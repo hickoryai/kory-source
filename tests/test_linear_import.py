@@ -2118,3 +2118,21 @@ def test_every_query_is_read_only():
     for document in lin.QUERIES:
         assert_read_only_graphql(document)
         assert "mutation" not in document.lower()
+
+
+def test_a_status_only_repair_counts_as_a_relink(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 1000)  # outside the walk's watermark overlap
+    fake.issue("HAI-3", t=T0 - 1000)
+    fake.relate("HAI-3", ["HAI-1"])
+    imp = importer(reg, client, clock, teams=None)
+    imp.run(apply=True)
+    hai3 = reg.by_source("linear", "uuid-HAI-3")
+    # Links already right, status stale (as a refused target later removed leaves it).
+    reg.db.execute("UPDATE registry_objects SET sync_status = 'error' WHERE id = ?", (hai3["id"],))
+
+    due(clock)
+    out = imp.run(apply=True, incremental_only=True)["relation_reconcile"]
+
+    assert out["totals"]["relinked"] == 1
+    assert wrote(out) == 1
+    assert reg.get(hai3["id"])["sync_status"] == "synced"

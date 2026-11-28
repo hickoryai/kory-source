@@ -2567,13 +2567,14 @@ class Registry:
                     }
                 )
                 continue
+            before = obj["sync_status"]
             with self.db.transaction():
                 sync, errors = self._import_links(source_system, item, obj, actor)
             # A link the registry refuses again leaves the same links and status:
             # the item was re-checked, not changed, so it is not counted as a write.
             same = (
                 current is not None
-                and sync == obj["sync_status"]
+                and sync == before
                 and self._owned_links(source_system, [obj]).get(obj["id"]) == current
             )
             res = {
