@@ -525,6 +525,17 @@ def test_new_bullet_with_an_edited_rules_first_text_is_a_new_rule(reg, reader):
     edit_root(reader, "in library code", "in any library module")
     sync(reg, reader)
     edit_root(reader, "- Keep imports sorted.", f"- {original}\n- Keep imports sorted.")
+    [held] = reg.db.execute(
+        "SELECT identity_id FROM registry_agent_rule_identities WHERE object_id = ?", (obj["id"],)
+    )
+    names = ar.HookNames(ar.hook_files(reader.files, HOOKS))
+    [bullet] = [
+        b
+        for b in ar.parse("AGENTS.md", reader.files["AGENTS.md"], names).bullets
+        if b.text == original
+    ]
+    first = ar._new_identity_id(reg, REPO, bullet)
+    assert first == ar._new_identity_id(reg, REPO, bullet) != held[0]  # deterministic
     run = sync(reg, reader)
     assert run["status"] == "finished" and run["counts"]["create"] == 1
     assert len(rules(reg)) == 6

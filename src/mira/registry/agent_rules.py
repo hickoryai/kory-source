@@ -435,10 +435,14 @@ def _new_identity_id(registry: Any, repo: str, bullet: Bullet) -> str:
     moves, so a new bullet with that first text must not take it over.
     """
     candidate = identity_id(repo, bullet)
-    taken = registry.db.execute(
-        "SELECT 1 FROM registry_agent_rule_identities WHERE identity_id = ?", (candidate,)
-    )
-    return uuid.uuid4().hex if taken else candidate
+    alt, n = candidate, 1
+    # Deterministic fallback: writers that see the same table pick the same id.
+    while registry.db.execute(
+        "SELECT 1 FROM registry_agent_rule_identities WHERE identity_id = ?", (alt,)
+    ):
+        n += 1
+        alt = _sha(f"{candidate}\n#{n}")[:32]
+    return alt
 
 
 # ── sync ────────────────────────────────────────────────────────────────
