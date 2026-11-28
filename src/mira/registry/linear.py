@@ -519,9 +519,13 @@ def complete_relations(
         conn = issue.get("relations") or {}
         found += conn.get("nodes") or []
         page = conn.get("pageInfo") or {}
-        after = page.get("endCursor") if page.get("hasNextPage") else None
-        if after is None:
+        if not page.get("hasNextPage"):
             break
+        after = page.get("endCursor")
+        if not after:
+            raise LinearError(
+                f"issue {node['id']} relations reported another page without a cursor"
+            )
         if after in seen:
             raise LinearError(f"issue {node['id']} relations repeated cursor {after}")
         seen.add(after)
@@ -1030,16 +1034,24 @@ class LinearImporter:
         if SWEEP_PAUSE_SECONDS > 0:
             self.sleep(SWEEP_PAUSE_SECONDS)
 
-    def _stored_versions(self, kind: str, ids: list[str]) -> dict[str, int]:
+    def _stored_documents(self, ids: list[str]) -> dict[str, tuple[int, str]]:
+        """``{source_id: (source_version, issue_id)}`` for stored document records."""
         if not ids:
             return {}
         marks = ", ".join("?" for _ in ids)
         rows = self.registry.db.execute(
-            "SELECT source_id, source_version FROM registry_objects WHERE source_system = ? "
-            f"AND kind = ? AND source_id IN ({marks})",
-            (SOURCE_SYSTEM, kind, *ids),
+            "SELECT source_id, source_version, source_refs FROM registry_objects "
+            f"WHERE source_system = ? AND kind = 'document' AND source_id IN ({marks})",
+            (SOURCE_SYSTEM, *ids),
         )
-        return {r[0]: int(r[1] or 0) for r in rows}
+        out: dict[str, tuple[int, str]] = {}
+        for sid, ver, refs in rows:
+            try:
+                issue = (json.loads(refs) if refs else {}).get("issue_id") or ""
+            except (ValueError, AttributeError):
+                issue = ""
+            out[sid] = (int(ver or 0), issue)
+        return out
 
     def _import_documents(self, nodes: list[dict], totals: Counter[str], errors: list) -> None:
         """Evidence and records for full document nodes, as the documents walk writes them."""
@@ -1101,11 +1113,16 @@ class LinearImporter:
             ids = [n["id"] for n in nodes]
             totals["read"] += len(ids)
             self._mark_seen(sweep, ids)
-            stored = self._stored_versions("document", ids)
+            stored = self._stored_documents(ids)
+            # Re-read a document with no record, a newer version, or a different
+            # issue: Linear may move a document without bumping its ``updatedAt``,
+            # and its ``source_refs`` must name the issue it links to.
             reread = [
                 n["id"]
                 for n in nodes
-                if n["id"] not in stored or version(n.get("updatedAt")) > stored[n["id"]]
+                if n["id"] not in stored
+                or version(n.get("updatedAt")) > stored[n["id"]][0]
+                or ((n.get("issue") or {}).get("id") or "") != stored[n["id"]][1]
             ]
             self._import_documents(self._documents_by_id(reread), totals, errors)
             current = [n for n in nodes if n["id"] in stored and n["id"] not in reread]
@@ -1146,43 +1163,81 @@ class LinearImporter:
     def _confirm_absent_documents(
         self, st: dict, progress: dict, totals: Counter[str], errors: list
     ) -> bool:
-        absent = self._absent_documents()
+        """Re-read stored documents the enumeration did not list; retire the deleted.
+
+        Budgeted and resumable like the enumeration. A document read back is
+        imported and marked seen; an id is retired only on Linear's
+        ``Entity not found``. Its outcome is kept in the sweep progress, so a
+        resumed run never asks for it again. Reading stops, retiring nothing,
+        once more ids are gone (or unreadable) than a pass may retire.
+        """
+        sweep = "document_reconcile"
+        confirmed: list[str] = list(progress.get("confirmed") or [])
+        unconfirmed: list[str] = list(progress.get("unconfirmed") or [])
+        retired = int(progress.get("retired", 0))
+        decided = set(confirmed) | set(unconfirmed)
+        absent = [sid for sid in self._absent_documents() if sid not in decided]
         totals["absent_from_enumeration"] += len(absent)
-        if not absent:
+        if not absent and not confirmed:
             return True
         if progress.get("restarted"):
-            totals["retirement_skipped_restarted"] += len(absent)
+            totals["retirement_skipped_restarted"] += len(absent) + len(confirmed)
             return True
-        # Some documents the list omits (trashed ones, for one) are still readable by id.
-        found = self._documents_by_id(absent)
-        self._import_documents(found, totals, errors)
-        confirmed: list[str] = []
-        for sid in sorted(set(absent) - {n["id"] for n in found}):
+        limit = max(MASS_ABSENCE_FLOOR, MASS_ABSENCE_FRACTION * int(progress.get("stored", 0)))
+
+        def save() -> None:
+            progress.update(confirmed=confirmed, unconfirmed=unconfirmed)
+            self._save_progress(sweep, st, progress)
+
+        def over_limit() -> bool:
+            return max(len(confirmed) + retired, len(unconfirmed)) > limit
+
+        # Some documents the list omits (trashed ones, for one) are still readable
+        # by id: import them and mark them seen, so a resumed run skips them.
+        for start in range(0, len(absent), PENDING_BATCH):
+            if start and not self._budget_left():
+                return False
+            found = self._documents_by_id(absent[start : start + PENDING_BATCH])
+            self._import_documents(found, totals, errors)
+            self._mark_seen(sweep, [n["id"] for n in found])
+            self._sweep_page_pause()
+        absent = [sid for sid in self._absent_documents() if sid not in decided]
+        for sid in absent:
+            if over_limit():
+                break
+            if not self._budget_left():
+                save()
+                return False
             self._renew_lease()
             try:
                 node = self.client.query(DOCUMENT_QUERY, {"id": sid}).get("document")
             except LinearGraphQLError as exc:
-                if not _not_found(exc):
-                    totals["absence_unconfirmed"] += 1
-                    continue
-                node = None
-            if node:
-                self._import_documents([node], totals, errors)
+                (confirmed if _not_found(exc) else unconfirmed).append(sid)
             else:
-                confirmed.append(sid)
-        retired = int(progress.get("retired", 0))
-        limit = max(MASS_ABSENCE_FLOOR, MASS_ABSENCE_FRACTION * int(progress.get("stored", 0)))
-        if len(confirmed) + retired > limit:
+                if node:
+                    self._import_documents([node], totals, errors)
+                    self._mark_seen(sweep, [sid])
+                else:
+                    # Only the not-found error proves a deletion; an empty answer does not.
+                    unconfirmed.append(sid)
+            save()
+            self._sweep_page_pause()
+        totals["absence_unconfirmed"] += len(unconfirmed)
+        if over_limit():
             totals["retirement_blocked_mass_absence"] += len(confirmed)
+            gone = max(len(confirmed) + retired, len(unconfirmed))
             errors.append(
-                f"documents: {len(confirmed) + retired} stored documents are gone from Linear, "
-                f"over the {int(limit)} a pass may retire; none retired. Check the sync "
-                "credential's access, then rerun"
+                f"documents: over {int(limit)} stored documents are gone from or unreadable "
+                f"in Linear ({gone} so far), more than a pass may retire; reading stopped and "
+                "none retired. Check the sync credential's access, then rerun"
             )
             return True
-        for sid in confirmed:
+        while confirmed:
             if not self._budget_left():
+                save()
                 return False
+            sid = confirmed[0]
+            self._renew_lease()
             self.provenance.tombstone(
                 SOURCE_SYSTEM,
                 "linear_document",
@@ -1193,8 +1248,10 @@ class LinearImporter:
             )
             if self.registry.retire_source_deleted(SOURCE_SYSTEM, sid):
                 self._spend([{"outcome": "retired"}], totals)
-                progress["retired"] = retired = retired + 1
-                self._save_progress("document_reconcile", st, progress)
+                retired += 1
+            confirmed.pop(0)
+            progress["retired"] = retired
+            save()
         return True
 
     def _sweep_relations(self, st: dict, totals: Counter[str], errors: list) -> bool:

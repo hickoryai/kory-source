@@ -188,12 +188,14 @@ Two sweeps catch what an `updatedAt` walk misses. They run inside the same
 record writes and 5 minutes per run:
 
 - `document_reconcile` lists every workspace document's id and version,
-  imports any document with no record or an older one, and fixes a document's
-  issue link when it changed. When the listing completes, a stored document it
-  did not see is re-read by id; only Linear answering that the document does
-  not exist retires it, with a tombstone. A pass whose cursor was rejected
-  retires nothing, and a pass that would retire more than 25 documents or 10%
-  of those stored retires none and records an error.
+  imports any document with no record, an older one, or one moved to another
+  issue, and fixes a document's issue link when it changed. When the listing
+  completes, a stored document it did not see is re-read by id, within the
+  same budget and resumable without asking for an id twice; only Linear's
+  `Entity not found` error retires it, with a tombstone. An empty answer or
+  any other error retires nothing. A pass whose cursor was rejected retires
+  nothing, and once more than 25 documents or 10% of those stored are gone or
+  unreadable, the pass stops reading, retires none and records an error.
 - `relation_reconcile` reads each manifest team's issues with their parent and
   every relation, and rewrites an issue's owned links only when they differ.
   It runs only when the import covers every manifest team.

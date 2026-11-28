@@ -2391,7 +2391,18 @@ class Registry:
             self._write(existing)
         if existing is not None:
             if version == existing["source_version"]:
-                return "unchanged", existing
+                refs = item.get("source_refs")
+                if refs is None or (refs or {}) == (existing["source_refs"] or {}):
+                    return "unchanged", existing
+                # A source can re-parent an item without bumping its version (a
+                # Linear document moved to another issue): take only the new refs.
+                existing.update(
+                    source_refs=refs,
+                    sync_status="pending_links" if item.get("links") else "synced",
+                    synced_at=self.clock(),
+                )
+                self._write(existing)
+                return "updated", existing
             if version < existing["source_version"]:
                 return "stale", existing
             obj = existing
@@ -2546,11 +2557,7 @@ class Registry:
                 )
             current = owned.get(obj["id"])
             expected = "pending_links" if missing else "synced"
-            if current is not None and (
-                (current == wanted and obj["sync_status"] == expected)
-                # A link the registry refused stays refused until the source changes.
-                or (obj["sync_status"] == "error" and current <= wanted)
-            ):
+            if current is not None and current == wanted and obj["sync_status"] == expected:
                 results.append(
                     {
                         "source_id": sid,
@@ -2562,7 +2569,18 @@ class Registry:
                 continue
             with self.db.transaction():
                 sync, errors = self._import_links(source_system, item, obj, actor)
-            res = {"source_id": sid, "object_id": obj["id"], "outcome": "relinked"}
+            # A link the registry refuses again leaves the same links and status:
+            # the item was re-checked, not changed, so it is not counted as a write.
+            same = (
+                current is not None
+                and sync == obj["sync_status"]
+                and self._owned_links(source_system, [obj]).get(obj["id"]) == current
+            )
+            res = {
+                "source_id": sid,
+                "object_id": obj["id"],
+                "outcome": "unchanged" if same else "relinked",
+            }
             res["sync_status"] = sync
             if errors:
                 res["link_errors"] = errors

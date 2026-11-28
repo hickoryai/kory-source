@@ -1896,16 +1896,13 @@ def test_upgrade_backfills_document_records_without_rewalking(reg, client, fake,
 
 
 def test_a_document_on_an_issue_imported_later_links_on_the_sweep(reg, client, fake, clock):
-    fake.document("doc-1", None, t=T0 - 10)
+    fake.document("doc-1", None, t=T0 - 1000)  # outside the walk's watermark overlap
     imp = importer(reg, client, clock)
     imp.run(apply=True)
     # The document moves to an issue without its updatedAt changing.
     fake.issue("HAI-1", t=T0 + 50)
-    fake.documents["doc-1"]["issue"] = {
-        "id": "uuid-HAI-1",
-        "identifier": "HAI-1",
-        "team": {"id": "team-HAI", "key": "HAI"},
-    }
+    fake.issue("HAI-2", t=T0 + 50)
+    move_document(fake, "doc-1", "HAI-1")
     clock.now = T0 + 100
     imp.run(apply=True, incremental_only=True)
     assert ticket_docs(reg, "HAI-1") == []
@@ -1913,8 +1910,190 @@ def test_a_document_on_an_issue_imported_later_links_on_the_sweep(reg, client, f
     due(clock)
     out = imp.run(apply=True, incremental_only=True)
 
-    assert out["document_reconcile"]["totals"]["relinked"] == 1
+    assert out["document_reconcile"]["totals"]["updated"] == 1
     assert ticket_docs(reg, "HAI-1") == ["doc-1"]
+    refs = doc(reg, "doc-1")["source_refs"]
+    assert (refs["issue_id"], refs["issue"]) == ("uuid-HAI-1", "HAI-1")
+
+    # Moved again, still without an updatedAt bump: refs and link follow together.
+    move_document(fake, "doc-1", "HAI-2")
+    due(clock)
+    imp.run(apply=True, incremental_only=True)
+
+    refs = doc(reg, "doc-1")["source_refs"]
+    assert (refs["issue_id"], refs["issue"]) == ("uuid-HAI-2", "HAI-2")
+    assert ticket_docs(reg, "HAI-1") == []
+    assert ticket_docs(reg, "HAI-2") == ["doc-1"]
+    assert doc(reg, "doc-1")["source_version"] == lin.version(iso(T0 - 1000))
+
+
+def move_document(fake: FakeLinear, did: str, key: str) -> None:
+    issue = fake.issues[f"uuid-{key}"]
+    fake.documents[did]["issue"] = {
+        "id": issue["id"],
+        "identifier": key,
+        "team": issue["team"],
+    }
+
+
+def test_an_empty_document_answer_does_not_confirm_a_deletion(
+    reg, client, fake, clock, monkeypatch
+):
+    fake.document("doc-1", None, t=T0 - 10)
+    imp = importer(reg, client, clock)
+    imp.run(apply=True)
+    del fake.documents["doc-1"]
+    original = fake.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if operation(json.loads(request.content)) == "RegistryDocument":
+            return httpx.Response(200, json={"data": {"document": None}})
+        return original(request)
+
+    monkeypatch.setattr(fake, "handler", handler)
+    due(clock)
+    out = imp.run(apply=True, incremental_only=True)
+
+    assert out["document_reconcile"]["status"] == "complete"
+    assert out["document_reconcile"]["totals"]["absence_unconfirmed"] == 1
+    assert doc(reg, "doc-1")["status"] == "approved"
+    assert tombstones(reg) == []
+
+
+def test_confirming_absences_stops_at_the_time_budget_and_resumes(
+    reg, client, fake, clock, monkeypatch
+):
+    for i in range(3):
+        fake.document(f"doc-{i}", None, t=T0 - 1000)
+    imp = importer(reg, client, clock)
+    imp.run(apply=True)
+    for i in range(3):
+        del fake.documents[f"doc-{i}"]
+    original = fake.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if operation(json.loads(request.content)) == "RegistryDocument":
+            clock.now += lin.SWEEP_TIME_BUDGET_SECONDS + 1  # this read spends the budget
+        return original(request)
+
+    monkeypatch.setattr(fake, "handler", handler)
+    due(clock)
+    fake.requests.clear()
+    out = imp.run(apply=True, incremental_only=True)
+
+    assert out["document_reconcile"]["status"] == "in_progress"
+    asked = [r["variables"]["id"] for r in fake.requests if operation(r) == "RegistryDocument"]
+    assert asked == ["doc-0"]
+    assert {doc(reg, f"doc-{i}")["status"] for i in range(3)} == {"approved"}
+
+    statuses = []
+    for _ in range(4):
+        statuses.append(imp.run(apply=True, incremental_only=True)["document_reconcile"])
+        if statuses[-1]["status"] == "complete":
+            break
+    asked = [r["variables"]["id"] for r in fake.requests if operation(r) == "RegistryDocument"]
+    assert asked == ["doc-0", "doc-1", "doc-2"]  # no id asked twice
+    assert statuses[-1]["status"] == "complete"
+    assert {doc(reg, f"doc-{i}")["status"] for i in range(3)} == {"retired"}
+    assert sorted(tombstones(reg)) == ["doc-0", "doc-1", "doc-2"]
+
+
+def test_confirming_absences_stays_inside_the_write_budget(reg, client, fake, clock, monkeypatch):
+    fake.lists_hide_trashed = True
+    for i in range(5):
+        fake.document(f"doc-{i}", None, t=T0 - 1000)
+    imp = importer(reg, client, clock)
+    imp.run(apply=True)
+    for i in range(5):  # trashed: gone from every list, still readable by id
+        fake.document(f"doc-{i}", None, t=T0 - 500, trashed=True)
+    monkeypatch.setattr(lin, "SWEEP_WRITE_BUDGET", 2)
+    due(clock)
+    fake.requests.clear()
+
+    statuses = []
+    for _ in range(4):
+        out = imp.run(apply=True, incremental_only=True)["document_reconcile"]
+        assert wrote(out) <= 2
+        statuses.append(out["status"])
+        clock.now += 900
+
+    assert statuses[:3] == ["in_progress", "in_progress", "complete"]
+    assert {doc(reg, f"doc-{i}")["status_reason"] for i in range(5)} == {"source_deleted"}
+    asked = [r["variables"]["id"] for r in fake.requests if operation(r) == "RegistryDocument"]
+    assert sorted(asked) == [f"doc-{i}" for i in range(5)]
+    assert tombstones(reg) == []
+
+
+def test_a_mass_absence_stops_reading_by_id(reg, client, fake, clock, monkeypatch):
+    monkeypatch.setattr(lin, "MASS_ABSENCE_FLOOR", 2)
+    for i in range(10):
+        fake.document(f"doc-{i}", None, t=T0 - 1000)
+    imp = importer(reg, client, clock)
+    imp.run(apply=True)
+    fake.documents.clear()
+    due(clock)
+    fake.requests.clear()
+
+    out = imp.run(apply=True, incremental_only=True)["document_reconcile"]
+
+    assert out["status"] == "complete_with_errors"
+    assert "none retired" in out["errors"][0]
+    assert sum(operation(r) == "RegistryDocument" for r in fake.requests) == 3
+    assert tombstones(reg) == []
+
+
+def test_a_relation_page_without_a_cursor_writes_no_truncated_set(
+    reg, client, fake, clock, monkeypatch
+):
+    for i in range(121):
+        fake.issue(f"HAI-{i}", t=T0 - 200)
+    imp = importer(reg, client, clock)
+    imp.run(apply=True)
+    clock.now = T0 + 100
+    fake.issue("HAI-0", t=T0 + 50, title="Now related to many")
+    fake.relate("HAI-0", [f"HAI-{i}" for i in range(1, 121)])
+    original = fake.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = original(request)
+        if operation(json.loads(request.content)) == "RegistryIssueRelations":
+            body = response.json()
+            body["data"]["issue"]["relations"]["pageInfo"]["endCursor"] = None
+            return httpx.Response(200, json=body)
+        return response
+
+    monkeypatch.setattr(fake, "handler", handler)
+    out = imp.run(apply=True, incremental_only=True)
+
+    assert out["issues"]["status"] == "incomplete"
+    assert imp.state("issues")["watermark"] == T0
+    work = reg.work_by_ticket("HAI-0", rp.reader())
+    assert work["title"] == "HAI-0"
+    assert reg.relationships(work["id"]) == []
+
+
+def test_an_issue_with_a_refused_link_still_gains_new_links(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 1000)  # outside the walk's watermark overlap
+    fake.issue("HAI-3", t=T0 - 1000)
+    fake.relate("HAI-3", ["HAI-3"])  # a self-link the registry refuses
+    imp = importer(reg, client, clock, teams=None)
+    imp.run(apply=True)
+    hai3 = reg.by_source("linear", "uuid-HAI-3")
+    assert hai3["sync_status"] == "error"
+    # Linear adds HAI-3 relates HAI-1 without bumping HAI-3.
+    fake.relate("HAI-3", ["HAI-3", "HAI-1"])
+
+    due(clock)
+    out = imp.run(apply=True, incremental_only=True)["relation_reconcile"]
+
+    assert out["totals"]["relinked"] == 1
+    ctx = reg.work_context(hai3["id"], rp.reader())
+    assert "HAI-1" in [o["ticket"] for o in ctx["dependencies"]["relates"]]
+    # Re-refusing the same link is a check, not a write.
+    due(clock)
+    again = imp.run(apply=True, incremental_only=True)["relation_reconcile"]
+    assert wrote(again) == 0
+    assert again["totals"]["unchanged"] >= 1
 
 
 def test_dry_run_reports_due_sweeps_and_writes_nothing(reg, client, fake, clock):
