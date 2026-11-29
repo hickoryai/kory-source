@@ -62,3 +62,7 @@ failed check or a failed build withdraws it, and the release waits for a new
 approval. It covers no other tag, no later refresh and no change of package
 visibility. Record the instruction on the release pull request. The script
 never tags and never publishes.
+
+# Author self-review
+
+On a ticket branch (`HAI-<digits>-...`), run the `review-pr` author pass (`references/author-pass.md` in the installed pack) before every push: `scripts/review_pr_hook.py`, wired in `.claude/settings.json` and `.codex/hooks.json`, refuses `git push` and `gh pr create` without a passing record for that commit, and refuses both when the pack at `~/.claude/skills/review-pr` is missing.

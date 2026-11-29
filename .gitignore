@@ -62,5 +62,6 @@ ui/mira/node_modules/
 ui/mira/dist/
 ui/mira/.vite/
 
-# Claude Code workspace artifacts
-.claude/
+# Claude Code workspace artifacts; the shared hook config is tracked
+.claude/*
+!.claude/settings.json
