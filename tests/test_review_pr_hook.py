@@ -14,7 +14,18 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "scripts" / "review_pr_hook.py"
-INSTALLED_PACK = Path("~/.claude/skills/review-pr").expanduser()
+INSTALLED_PACK = next(
+    (
+        root
+        for root in (
+            Path("~/.agents/skills/review-pr").expanduser(),
+            Path("~/.claude/skills/review-pr").expanduser(),
+        )
+        if (root / "hooks" / "entry.py").is_file()
+    ),
+    Path("~/.agents/skills/review-pr").expanduser(),
+)
+NEUTRAL_PATH = "~/.agents/skills/review-pr"
 TICKET = "HAI-1-feature"
 OTHER = "feature-cleanup"
 
@@ -66,29 +77,41 @@ def home(tmp_path: Path) -> Path:
     return path
 
 
-def _fake_pack(home: Path, source: str) -> None:
-    hooks = home / ".claude" / "skills" / "review-pr" / "hooks"
+def _fake_pack(home: Path, source: str, skills: str = ".agents/skills") -> None:
+    hooks = home / skills / "review-pr" / "hooks"
     hooks.mkdir(parents=True)
     (hooks / "entry.py").write_text(source)
+
+
+def _named_pack(root: Path, name: str) -> None:
+    hooks = root / "review-pr" / "hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "entry.py").write_text(f"import sys\nsys.stdin.read()\nprint({name!r})\n")
 
 
 def _installed_pack(home: Path) -> None:
     if not (INSTALLED_PACK / "hooks" / "entry.py").is_file():
         pytest.skip("review-pr pack is not installed")
-    skills = home / ".claude" / "skills"
+    skills = home / ".agents" / "skills"
     skills.mkdir(parents=True)
     (skills / "review-pr").symlink_to(INSTALLED_PACK.resolve())
 
 
-def _run(hook: Path, home: Path, cwd: Path, command: str) -> subprocess.CompletedProcess[str]:
+def _run(
+    hook: Path, home: Path, cwd: Path, command: str, skills_dir: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(cwd)}
+    env = {key: value for key, value in os.environ.items() if key != "KORY_SKILLS_DIR"}
+    env["HOME"] = str(home)
+    if skills_dir is not None:
+        env["KORY_SKILLS_DIR"] = str(skills_dir)
     return subprocess.run(
         [sys.executable, str(hook)],
         input=json.dumps(payload),
         capture_output=True,
         text=True,
         cwd=cwd,
-        env={**os.environ, "HOME": str(home)},
+        env=env,
         check=False,
     )
 
@@ -115,7 +138,7 @@ def test_missing_pack_refuses_publish_on_ticket_branch(
 ) -> None:
     result = _run(hook, home, ticket_repo, command)
     assert result.returncode == 2, command
-    assert "~/.claude/skills/review-pr" in result.stderr
+    assert NEUTRAL_PATH in result.stderr
     assert json.loads(result.stdout)["decision"] == "deny"
 
 
@@ -190,7 +213,7 @@ def test_hung_pack_fails_closed_before_the_hook_deadline(
     started = time.monotonic()
     result = _run(hook, home, ticket_repo, "git push")
     assert result.returncode == 2
-    assert "~/.claude/skills/review-pr" in result.stderr
+    assert NEUTRAL_PATH in result.stderr
     assert time.monotonic() - started < 30
 
 
@@ -204,16 +227,48 @@ def test_pack_output_and_exit_code_are_forwarded(
     assert result.stdout.strip() == f"pack-says-{code}"
 
 
-def test_checkout_pack_wins_over_the_installed_pack(
-    hook: Path, home: Path, ticket_repo: Path
+# Lookup order, first match wins. The Claude paths are a legacy fallback.
+_LOOKUP = ["checkout-agents", "skills-dir", "home-agents", "checkout-claude", "home-claude"]
+
+
+@pytest.mark.parametrize("winner", _LOOKUP)
+def test_pack_lookup_order(
+    hook: Path, home: Path, tmp_path: Path, ticket_repo: Path, winner: str
 ) -> None:
-    checkout_hooks = hook.parents[1] / ".claude" / "skills" / "review-pr" / "hooks"
-    checkout_hooks.mkdir(parents=True)
-    (checkout_hooks / "entry.py").write_text("import sys\nprint('checkout-pack')\n")
-    _fake_pack(home, "import sys\nprint('home-pack')\nsys.exit(2)\n")
+    checkout = hook.parents[1]
+    skills_dir = tmp_path / "kory-skills"
+    roots = {
+        "checkout-agents": checkout / ".agents" / "skills",
+        "skills-dir": skills_dir,
+        "home-agents": home / ".agents" / "skills",
+        "checkout-claude": checkout / ".claude" / "skills",
+        "home-claude": home / ".claude" / "skills",
+    }
+    for name in _LOOKUP[_LOOKUP.index(winner) :]:
+        _named_pack(roots[name], name)
+    result = _run(hook, home, ticket_repo, "git push", skills_dir=skills_dir)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == winner
+
+
+def test_unset_skills_dir_is_skipped(
+    hook: Path, home: Path, tmp_path: Path, ticket_repo: Path
+) -> None:
+    _named_pack(tmp_path / "kory-skills", "skills-dir")
+    _named_pack(home / ".agents" / "skills", "home-agents")
     result = _run(hook, home, ticket_repo, "git push")
-    assert result.returncode == 0
-    assert result.stdout.strip() == "checkout-pack"
+    assert result.stdout.strip() == "home-agents"
+
+
+def test_legacy_pack_alone_still_gates(hook: Path, home: Path, ticket_repo: Path) -> None:
+    _fake_pack(
+        home,
+        "import sys\nsys.stdin.read()\nprint('legacy')\nsys.exit(2)\n",
+        skills=".claude/skills",
+    )
+    result = _run(hook, home, ticket_repo, "git push")
+    assert result.returncode == 2
+    assert result.stdout.strip() == "legacy"
 
 
 def test_installed_pack_gates_ticket_branch_push_on_the_record(

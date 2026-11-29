@@ -65,4 +65,4 @@ never tags and never publishes.
 
 # Author self-review
 
-On a ticket branch (`HAI-<digits>-...`), run the `review-pr` author pass (`references/author-pass.md` in the installed pack) before every push: `scripts/review_pr_hook.py`, wired in `.claude/settings.json` and `.codex/hooks.json`, refuses `git push` and `gh pr create` without a passing record for that commit, and refuses both when the pack at `~/.claude/skills/review-pr` is missing.
+On a ticket branch (`HAI-<digits>-...`), run the `review-pr` author pass (`references/author-pass.md` in the installed pack) before every push. The pre-tool hook `scripts/review_pr_hook.py` refuses `git push` and `gh pr create` without a passing record for that commit, and refuses both when the pack at `~/.agents/skills/review-pr` is missing.

@@ -2,9 +2,14 @@
 """PreToolUse hook: run the shared review-pr author self-review gate.
 
 The gate lives in the review-pr skill pack, not in this repository. This
-shim finds the pack the way the pack documents it (a checkout copy at
-``.claude/skills/review-pr``, else ``~/.claude/skills/review-pr``) and runs
-its ``hooks/entry.py`` with the same hook payload.
+shim looks for the pack in this order and runs the first ``hooks/entry.py``
+it finds with the same hook payload:
+
+1. the checkout's ``.agents/skills/review-pr``
+2. ``$KORY_SKILLS_DIR/review-pr`` when ``KORY_SKILLS_DIR`` is set
+3. ``~/.agents/skills/review-pr``
+4. legacy fallback: the checkout's ``.claude/skills/review-pr``, then
+   ``~/.claude/skills/review-pr``
 
 On a ticket branch the pack refuses ``git push`` without a passing author
 record for the pushed commit, and ``gh pr create`` whose description does
@@ -30,7 +35,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PACK_LINK = "~/.claude/skills/review-pr"
+PACK_LINK = "~/.agents/skills/review-pr"
+LEGACY_PACK_LINK = "~/.claude/skills/review-pr"
 TICKET_BRANCH_RE = re.compile(r"(?<![A-Za-z])HAI-\d+-", re.IGNORECASE)
 # The hooks are killed at 30s. A hung pack plus the branch lookups below
 # must still leave time to print the refusal.
@@ -60,8 +66,18 @@ class Target:
     refs: list[str] = field(default_factory=list)
 
 
+def pack_roots() -> list[Path]:
+    roots = [REPO_ROOT / ".agents/skills/review-pr"]
+    skills_dir = os.environ.get("KORY_SKILLS_DIR", "").strip()
+    if skills_dir:
+        roots.append(Path(skills_dir).expanduser() / "review-pr")
+    roots.append(Path(PACK_LINK).expanduser())
+    roots += [REPO_ROOT / ".claude/skills/review-pr", Path(LEGACY_PACK_LINK).expanduser()]
+    return roots
+
+
 def pack_entry() -> Path | None:
-    for root in (REPO_ROOT / ".claude/skills/review-pr", Path(PACK_LINK).expanduser()):
+    for root in pack_roots():
         entry = root / "hooks" / "entry.py"
         if entry.is_file():
             return entry
@@ -267,8 +283,7 @@ def fail_closed(payload: object, problem: str) -> int:
             continue
         message = (
             f"BLOCKED by review-pr: refusing `{target.verb}`, which {reason}. {problem} "
-            f"Install the review-pr skill pack at {PACK_LINK} "
-            "(Kory Code code-install publishes it to relay/current/skills/review-pr and links that path)."
+            f"Install the review-pr skill pack at {PACK_LINK} (Kory Code code-install publishes it there)."
         )
         print(message, file=sys.stderr)
         print(json.dumps({"decision": "deny", "reason": message}))
