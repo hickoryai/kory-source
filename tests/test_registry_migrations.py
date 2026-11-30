@@ -77,6 +77,10 @@ def test_upgrade_from_todays_schema_keeps_rows(tmp_path):
         "SELECT source_created_at, source_updated_at, source_archived_at, source_refs "
         "FROM registry_objects"
     ) == [(0, 0, 0, "")]
+    # 008: a ticket's planning fields default to empty on rows written before them.
+    assert db.execute(
+        "SELECT priority, priority_label, due_date, status_name FROM registry_objects"
+    ) == [(0, "", "", "")]
     db.close()
 
 
@@ -118,6 +122,8 @@ def _stamp(path: Path, sha: str) -> None:
         for column in ("source_created_at", "source_updated_at", "source_archived_at"):
             conn.execute(f"ALTER TABLE registry_objects DROP COLUMN {column}")
         conn.execute("ALTER TABLE registry_objects DROP COLUMN source_refs")
+        for column in ("priority", "priority_label", "due_date", "status_name"):
+            conn.execute(f"ALTER TABLE registry_objects DROP COLUMN {column}")
         conn.execute("UPDATE registry_schema_migrations SET sha256 = ? WHERE version = 1", (sha,))
 
 

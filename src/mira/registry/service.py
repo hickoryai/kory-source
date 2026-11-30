@@ -105,9 +105,16 @@ COLUMNS = (
     "source_updated_at",
     "source_archived_at",
     "source_refs",
+    "priority",
+    "priority_label",
+    "due_date",
+    "status_name",
 )
 # Source-side fields an importer may set on its rows (migration 007).
 _SOURCE_FIELDS = ("source_created_at", "source_updated_at", "source_archived_at", "source_refs")
+# A source ticket's planning fields on its imported work (migration 008). Only an
+# importer sets them; no caller field or work update writes them.
+SOURCE_WORK_FIELDS = ("priority", "priority_label", "due_date", "status_name")
 _COLS = ", ".join(COLUMNS)
 _REL_COLS = (
     "id",
@@ -188,7 +195,7 @@ AnchorLookup = Callable[[str, str], "dict | None"]
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
 # Work fields the Linear importer writes. While Linear is authoritative an edit
 # to them through the registry would be overwritten or drift.
-_MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state")
+_MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state", *SOURCE_WORK_FIELDS)
 # Work links that mirror a Linear relation when both ends came from Linear.
 _MIRRORED_WORK_LINKS = ("parent_of", "blocks", "relates")
 
@@ -441,6 +448,7 @@ class Registry:
             source_updated_at=0.0,
             source_archived_at=0.0,
             source_refs={},
+            priority=0,
         )
         if kind == "work":
             obj["delivery_state"] = "planned"
@@ -2425,7 +2433,14 @@ class Registry:
         for key in _CALLER_FIELDS - {"basis"}:
             if key in item and item[key] is not None:
                 obj[key] = item[key]
-        for key in ("tested_revision", "method", "result", "artifact_url", *_SOURCE_FIELDS):
+        for key in (
+            "tested_revision",
+            "method",
+            "result",
+            "artifact_url",
+            *_SOURCE_FIELDS,
+            *SOURCE_WORK_FIELDS,
+        ):
             if key in item and item[key] is not None:
                 obj[key] = item[key]
         if item.get("status") == "retired" and obj["status"] == "approved":
@@ -2587,6 +2602,48 @@ class Registry:
                 res["link_errors"] = errors
             results.append(res)
         return results
+
+    def fill_source_work_fields(self, source_system: str, items: list[dict]) -> list[dict]:
+        """Set ``SOURCE_WORK_FIELDS`` on imported work already at the item's version.
+
+        Each item is ``{"source_id", "source_version", <SOURCE_WORK_FIELDS>}``.
+        Only those fields are written; the version, links and every other field
+        are left alone. A row at another version is not touched: a newer source
+        version is the import walk's to take (it writes these fields with the
+        rest), and an older one is stale. An unknown ``source_id`` is ``missing``;
+        nothing is created.
+        """
+        results: list[dict] = []
+        for item in items:
+            sid = str(item.get("source_id") or "")
+            with self.db.transaction():
+                obj = self.by_source(source_system, sid)
+                if obj is None or obj["kind"] != "work":
+                    results.append({"source_id": sid, "outcome": "missing"})
+                    continue
+                self._lock_row(obj["id"])
+                obj = self.get(obj["id"])
+                res = {"source_id": sid, "object_id": obj["id"]}
+                version = int(item.get("source_version") or 0)
+                if version != obj["source_version"]:
+                    outcome = "newer_in_source" if version > obj["source_version"] else "stale"
+                    results.append(res | {"outcome": outcome})
+                    continue
+                wanted = {k: item[k] for k in SOURCE_WORK_FIELDS if item.get(k) is not None}
+                if all(obj[k] == v for k, v in wanted.items()):
+                    results.append(res | {"outcome": "unchanged"})
+                    continue
+                obj.update(wanted)
+                # Keep updated_at: only mirrored fields changed, not the record.
+                self._write_fields(obj["id"], wanted)
+                results.append(res | {"outcome": "updated"})
+        return results
+
+    def _write_fields(self, object_id: str, fields: dict) -> None:
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.db.execute(
+            f"UPDATE registry_objects SET {sets} WHERE id = ?", [*fields.values(), object_id]
+        )
 
     def retire_source_deleted(self, source_system: str, source_id: str) -> bool:
         """Retire an imported row its source confirmed deleted. True if it changed.

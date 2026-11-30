@@ -18,6 +18,9 @@ Linear: the client refuses any GraphQL mutation. It has three parts:
   and budgeted per run, they store documents the walks missed, confirm by id
   before retiring a deleted document, and mirror relation changes Linear made
   without updating the issue.
+- The work-field fill (``fill_work_fields``, ``import --fill-work-fields``):
+  a one-time, operator-run, resumable pass that sets priority, due date and
+  status name on work imported before importer 6 stored them. No AI calls.
 
 Run with ``python -m mira.registry.linear inventory|import``. It covers every
 team the corpus access policy enumerates and every state, archived
@@ -75,11 +78,12 @@ logger = logging.getLogger(__name__)
 
 SOURCE_SYSTEM = "linear"
 IMPORTER = "kory-source.linear"
-IMPORTER_VERSION = "5"
+IMPORTER_VERSION = "6"
 # Importer versions from 3 on extract decisions from evidence. A run by an older
 # version leaves a watermark that must not hide that evidence from an upgrade;
-# a newer version (5 adds document records and paged relations) does not re-walk:
-# its reconciliation sweeps fill in what the older version did not store.
+# a newer version (5 adds document records and paged relations; 6 adds priority,
+# due date and status name) does not re-walk: its reconciliation sweeps, and for
+# 6 the operator-run work-field fill, fill in what the older version did not store.
 EXTRACTION_SINCE_VERSION = 3
 DEFAULT_ENDPOINT = "https://api.linear.app/graphql"
 IMPORT_ACTOR = Actor("human", "linear-import")
@@ -110,6 +114,10 @@ PENDING_BATCH = 50  # ids per ``id: {in: [...]}`` re-read of pending issues or d
 # without bumping the issue. A sweep pass resumes across runs from its saved
 # progress and starts again every SWEEP_INTERVAL_SECONDS after the last pass began.
 SWEEPS = ("document_reconcile", "relation_reconcile")
+# The one-time fill of priority, due date and status name on work imported
+# before importer 6 stored them. It never runs on its own: an operator starts it
+# with ``import --apply --fill-work-fields``, and it resumes from saved progress.
+WORK_FIELDS_FILL = "work_fields_fill"
 SWEEP_INTERVAL_SECONDS = 6 * 3600
 # Per run, across both sweeps: record writes (creates, updates, relinks and
 # retirements) and wall time. Checked between pages, so a page may finish over.
@@ -131,7 +139,8 @@ query RegistryIssues($filter: IssueFilter!, $after: String, $first: Int!) {
       team { id key }
       creator { id displayName email app }
       botActor { id name type subType userDisplayName }
-      state { type }
+      priority priorityLabel dueDate
+      state { name type }
       assignee { displayName email }
       project { id }
       parent { id }
@@ -171,6 +180,22 @@ query RegistryIssueLinks($filter: IssueFilter!, $after: String, $first: Int!) {
         pageInfo { hasNextPage endCursor }
         nodes { type relatedIssue { id } }
       }
+    }
+  }
+}
+"""
+
+# The one-time work-field fill: each manifest team's issues with only the
+# planning fields, in creation order so a resumed pass does not skip edits.
+ISSUE_WORK_FIELDS_QUERY = """
+query RegistryIssueWorkFields($filter: IssueFilter!, $after: String, $first: Int!) {
+  issues(filter: $filter, after: $after, first: $first, orderBy: createdAt, includeArchived: true) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id identifier updatedAt
+      team { id key }
+      priority priorityLabel dueDate
+      state { name type }
     }
   }
 }
@@ -252,6 +277,7 @@ WALK_QUERIES = (
     DOCUMENTS_QUERY,
     ISSUE_LINKS_QUERY,
     DOCUMENT_IDS_QUERY,
+    ISSUE_WORK_FIELDS_QUERY,
 )
 # Every GraphQL document this module sends; tests validate each against Linear's schema.
 QUERIES = (*WALK_QUERIES, ISSUE_RELATIONS_QUERY, DOCUMENT_QUERY)
@@ -423,6 +449,7 @@ def issue_item(node: dict) -> dict:
         "source_id": node["id"],
         "source_version": version(node.get("updatedAt")),
         "kind": "work",
+        **work_fields(node),
         "title": node.get("title") or "",
         "body": node.get("description") or "",
         "ticket": node.get("identifier") or "",
@@ -436,6 +463,25 @@ def issue_item(node: dict) -> dict:
         "source_updated_at": to_epoch(node.get("updatedAt")),
         "source_archived_at": to_epoch(node.get("archivedAt")),
         "links": links,
+    }
+
+
+def work_fields(node: dict) -> dict:
+    """An issue's planning fields as ``SOURCE_WORK_FIELDS``: Linear's own values.
+
+    ``priority`` is Linear's number (0 no priority, 1 urgent .. 4 low) with its
+    label; ``due_date`` is the ISO date or empty; ``status_name`` is the exact
+    workflow state name, such as "In Review", beside the coarse delivery_state.
+    """
+    try:
+        priority = int(node.get("priority") or 0)
+    except (TypeError, ValueError):
+        priority = 0
+    return {
+        "priority": priority,
+        "priority_label": node.get("priorityLabel") or "",
+        "due_date": node.get("dueDate") or "",
+        "status_name": (node.get("state") or {}).get("name") or "",
     }
 
 
@@ -1315,6 +1361,104 @@ class LinearImporter:
             self._sweep_page_pause()
         return True
 
+    # one-time work-field fill
+
+    def fill_work_fields(self, *, apply: bool = False) -> dict:
+        """Fill priority, due date and status name on already imported work.
+
+        One pass over every manifest team's issues reads only those fields and
+        writes them where the stored work is at the same Linear version
+        (``Registry.fill_source_work_fields``). Nothing else on the record
+        changes and nothing is extracted, so it makes no AI calls. Progress is
+        saved after every page: an interrupted pass resumes, and a completed
+        pass is never repeated. Without ``apply`` it only reports its state.
+        """
+        self.policy = require_import(self.access)
+        self.teams = manifest_teams(self.policy, self.requested_teams)
+        out: dict = {"apply": apply, "corpus_id": self.policy.corpus_id}
+        if self.requested_teams is not None:
+            # A pass must cover every manifest team before it may count as done.
+            raise LinearError("the work-field fill covers every manifest team; omit --team")
+        st = self.state(WORK_FIELDS_FILL)
+        if st["watermark"] and not st["after_cursor"]:
+            return out | {
+                "status": "complete",
+                "completed_pass_started_at": to_iso(st["watermark"]),
+            }
+        if not self.state("issues")["watermark"]:
+            # Nothing imported yet: the first issue walk stores these fields itself.
+            return out | {"status": "waiting_for_backfill"}
+        if not apply:
+            return out | {"status": "in_progress" if st["after_cursor"] else "not_started"}
+        owner = self._claim_incremental_lease()
+        if owner is None:
+            raise LinearError("a Linear import is already running")
+        self._lease_owner = owner
+        totals: Counter[str] = Counter()
+        try:
+            if not st["after_cursor"]:
+                st.update(walk_started_at=self.clock(), walk_since=0.0)
+                self._save_progress(WORK_FIELDS_FILL, st, {"teams": self.teams, "team_index": 0})
+            progress = self._progress(st)
+            if progress.get("teams") != self.teams:
+                # The manifest changed under the pass: start over with the new one.
+                progress = {"teams": self.teams, "team_index": 0}
+                self._save_progress(WORK_FIELDS_FILL, st, progress)
+            teams = progress["teams"]
+            while int(progress.get("team_index", 0)) < len(teams):
+                team = teams[int(progress.get("team_index", 0))]
+                try:
+                    self._fill_team(st, progress, team, totals)
+                except LinearCursorRejected as exc:
+                    logger.warning(
+                        "Linear work-field fill cursor rejected (%s); restarting team", exc
+                    )
+                    totals["walk_restarted"] += 1
+                    progress["after"] = None
+                    self._save_progress(WORK_FIELDS_FILL, st, progress)
+                    self._fill_team(st, progress, team, totals)
+                progress.update(team_index=int(progress.get("team_index", 0)) + 1, after=None)
+                self._save_progress(WORK_FIELDS_FILL, st, progress)
+            self._renew_lease()
+            st.update(watermark=st["walk_started_at"], after_cursor="")
+            self._save(WORK_FIELDS_FILL, st)
+        finally:
+            self._lease_owner = None
+            self.registry.db.execute(
+                "DELETE FROM registry_sync_state "
+                "WHERE source_system = ? AND stream = ? AND after_cursor = ?",
+                (SOURCE_SYSTEM, INCREMENTAL_LEASE_STREAM, owner),
+            )
+        return out | {
+            "status": "complete",
+            "completed_pass_started_at": to_iso(st["watermark"]),
+            "totals": dict(totals),
+        }
+
+    def _fill_team(self, st: dict, progress: dict, team: str, totals: Counter[str]) -> None:
+        after = progress.get("after")
+        for nodes, end_cursor in self.client.pages(
+            ISSUE_WORK_FIELDS_QUERY, "issues", _team_filter([team]), after
+        ):
+            self._renew_lease()
+            kept = [n for n in nodes if _admitted(self._policy(), n.get("team"))]
+            totals["read"] += len(kept)
+            results = self.registry.fill_source_work_fields(
+                SOURCE_SYSTEM,
+                [
+                    {"source_id": n["id"], "source_version": version(n.get("updatedAt"))}
+                    | work_fields(n)
+                    for n in kept
+                ],
+            )
+            for res in results:
+                totals[res["outcome"]] += 1
+            if end_cursor is None:
+                return
+            progress["after"] = end_cursor
+            self._save_progress(WORK_FIELDS_FILL, st, progress)
+            self._sweep_page_pause()
+
     # state rows
 
     def state(self, stream: str) -> dict:
@@ -1650,9 +1794,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="import only streams with a completed backfill",
     )
+    parser.add_argument(
+        "--fill-work-fields",
+        action="store_true",
+        help="run the one-time fill of priority, due date and status name on imported work",
+    )
     args = parser.parse_args(argv)
     if args.incremental_only and args.command != "import":
         parser.error("--incremental-only requires import")
+    if args.fill_work_fields and (args.command != "import" or args.incremental_only):
+        parser.error("--fill-work-fields requires import and excludes --incremental-only")
     logging.basicConfig(level=logging.INFO)
     from mira.registry.access import operator_context
 
@@ -1666,9 +1817,11 @@ def main(argv: list[str] | None = None) -> int:
 
         registry = get_registry()
         assert registry is not None
-        out = LinearImporter(registry, client, args.team, access=access).run(
-            apply=args.apply, incremental_only=args.incremental_only
-        )
+        importer = LinearImporter(registry, client, args.team, access=access)
+        if args.fill_work_fields:
+            out = importer.fill_work_fields(apply=args.apply)
+        else:
+            out = importer.run(apply=args.apply, incremental_only=args.incremental_only)
     json.dump(out, sys.stdout, indent=None if args.incremental_only else 2, default=str)
     sys.stdout.write("\n")
     return 0

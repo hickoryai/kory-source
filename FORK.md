@@ -412,11 +412,16 @@ Fork-owned, with no upstream drift:
     `canceled`), or `archived`.
   - A trashed issue becomes `retired` with reason `source_deleted`, and
     untrashing restores it.
+  - Priority (number and label), due date and the exact workflow status name
+    are kept on the work record (HAI-14791, migration `008`). Work imported
+    before importer 6 is filled by the operator-run
+    `import --apply --fill-work-fields`, which makes no AI calls.
 - **Comments go in `registry_comments`.** `get_context` returns them and also
   accepts `ticket`.
 - **Walk cursors are saved in `registry_sync_state`.**
 - **Linear is authoritative.** `update_work` refuses to change `title`,
-  `owner`, or `delivery_state` on a Linear-mirrored work object. `link_work`
+  `owner`, `delivery_state`, or the planning fields below on a Linear-mirrored
+  work object. `link_work`
   refuses `parent_of`, `blocks`, and `relates` between two Linear tickets.
   Registry-only fields and links are still allowed: `plan`, `goal`,
   `records`, and `addresses`.
