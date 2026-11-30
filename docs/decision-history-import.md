@@ -205,6 +205,31 @@ the backfill for document records and relations past the first 50.
 `python -m mira.registry.linear inventory` counts documents by parent, archived
 and trashed, all relations, and issues over 50 relations.
 
+## Linear priority, due date and status name
+
+Importer version 6 stores three more Linear fields on each issue's `work`
+record (migration `008`): `priority` (Linear's number: 0 no priority, 1 urgent
+to 4 low) with `priority_label`, `due_date` (ISO date, or empty), and
+`status_name`, the exact workflow state name such as `In Review`.
+`delivery_state` still follows the coarse state type. `work_by_ticket` and
+`get_context` return the new fields. They mirror Linear and are read-only in
+the registry: `update_work` refuses to change them on a Linear ticket, and
+they are not caller fields.
+
+Upgrading from version 5 does not re-walk the streams. A newer Linear version
+of an issue carries the fields in the normal walk. Work imported earlier is
+filled by a one-time pass that never runs on its own:
+
+    python -m mira.registry.linear import --fill-work-fields          # report state only
+    python -m mira.registry.linear import --apply --fill-work-fields  # run the fill
+
+The fill holds the import lease, reads every manifest team's issues with only
+those fields (it refuses `--team`), and writes them only where the stored
+record is at the same Linear version. A ticket Linear changed since the walk is
+left for the walk, which writes it whole. Nothing else on the record changes,
+nothing is extracted, and it makes no AI calls. Progress is saved after every
+page, so an interrupted fill resumes, and a completed fill is not repeated.
+
 Deployments may exclude GitHub PRs and reviews as decision sources; repository
 history is independent of that importer. Image publication requires the separate
 artifact and package-history audits and recorded maintainer approval in AGENTS.md.

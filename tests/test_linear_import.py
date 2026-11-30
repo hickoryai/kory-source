@@ -67,7 +67,10 @@ class FakeLinear:
             "archivedAt": None,
             "trashed": False,
             "team": {"id": f"team-{key.split('-')[0]}", "key": key.split("-")[0]},
-            "state": {"type": fields.pop("state", "unstarted")},
+            "state": {
+                "type": fields.pop("state", "unstarted"),
+                "name": fields.pop("state_name", "Todo"),
+            },
             "assignee": None,
             "project": None,
             "parent": None,
@@ -209,6 +212,7 @@ class FakeLinear:
         name, order = {
             "RegistryIssues": ("issues", "updatedAt"),
             "RegistryIssueLinks": ("issues", "createdAt"),
+            "RegistryIssueWorkFields": ("issues", "createdAt"),
             "RegistryComments": ("comments", "updatedAt"),
             "RegistryTeams": ("teams", "updatedAt"),
             "RegistryDocuments": ("documents", "updatedAt"),
@@ -429,6 +433,24 @@ def test_issue_mapping(fake):
         {"type": "relates", "target_source_id": "uuid-HAI-2"},
         {"type": "relates", "target_source_id": "uuid-HAI-3"},
     ]
+    # Without priority, due date or a state name, the planning fields are empty.
+    assert (item["priority"], item["priority_label"], item["due_date"]) == (0, "", "")
+    assert item["status_name"] == "Todo"
+    planned = lin.issue_item(
+        {
+            **node,
+            "priority": 2.0,
+            "priorityLabel": "High",
+            "dueDate": "2026-12-15",
+            "state": {"type": "started", "name": "In Review"},
+        }
+    )
+    assert planned["priority"] == 2
+    assert planned["priority_label"] == "High"
+    assert planned["due_date"] == "2026-12-15"
+    assert planned["status_name"] == "In Review"
+    # The exact status name sits beside the coarse delivery state, which is unchanged.
+    assert planned["delivery_state"] == "active"
     archived = lin.issue_item({**node, "archivedAt": iso(T0)})
     assert archived["delivery_state"] == "archived"
     trashed = lin.issue_item({**node, "trashed": True})
@@ -1170,6 +1192,7 @@ def test_sent_filters_are_valid_linear_inputs(linear_schema, reg, client, fake, 
     del fake.documents["doc-2"]  # confirmed by document(id) before it is retired
     clock.now += lin.SWEEP_INTERVAL_SECONDS
     LinearImporter(reg, client, access=rp.operator(), clock=clock).run(apply=True)
+    LinearImporter(reg, client, access=rp.operator(), clock=clock).fill_work_fields(apply=True)
     sent = {json.dumps(r, sort_keys=True): r for r in fake.requests}.values()
     assert {operation(r) for r in sent} == {
         "RegistryIssues",
@@ -1180,6 +1203,7 @@ def test_sent_filters_are_valid_linear_inputs(linear_schema, reg, client, fake, 
         "RegistryDocumentIds",
         "RegistryIssueRelations",
         "RegistryDocument",
+        "RegistryIssueWorkFields",
     }
     assert any('"in"' in json.dumps(r["variables"]) for r in sent)  # the pending re-read
     for r in sent:
@@ -2136,3 +2160,228 @@ def test_a_status_only_repair_counts_as_a_relink(reg, client, fake, clock):
     assert out["totals"]["relinked"] == 1
     assert wrote(out) == 1
     assert reg.get(hai3["id"])["sync_status"] == "synced"
+
+
+# ── priority, due date and status name (HAI-14791) ──────────────────────
+
+
+def plan_fields(reg: Registry, ticket: str) -> tuple:
+    work = reg.work_by_ticket(ticket, rp.reader())
+    return (work["priority"], work["priority_label"], work["due_date"], work["status_name"])
+
+
+def seed_planned(fake: FakeLinear) -> None:
+    seed(fake)
+    fake.issues["uuid-HAI-2"].update(
+        priority=1,
+        priorityLabel="Urgent",
+        dueDate="2026-12-01",
+        state={"type": "started", "name": "In Review"},
+    )
+    fake.issues["uuid-HAI-4"].update(
+        priority=4, priorityLabel="Low", state={"type": "completed", "name": "Done"}
+    )
+
+
+async def test_import_keeps_priority_due_date_and_status_name(reg, client, fake, clock):
+    from mira.registry.mcp import call_tool
+
+    seed_planned(fake)
+    importer(reg, client, clock).run(apply=True)
+    assert plan_fields(reg, "HAI-2") == (1, "Urgent", "2026-12-01", "In Review")
+    assert plan_fields(reg, "HAI-4") == (4, "Low", "", "Done")
+    assert plan_fields(reg, "HAI-1") == (0, "", "", "Todo")
+    assert reg.work_by_ticket("HAI-2", rp.reader())["delivery_state"] == "active"
+    # get_context by ticket returns them on its work.
+    reader = Actor("agent", rp.READER_SUB)
+    ctx = await call_tool("get_context", {"ticket": "HAI-2"}, reader)
+    work = ctx["work"]
+    assert (work["priority"], work["priority_label"]) == (1, "Urgent")
+    assert (work["due_date"], work["status_name"]) == ("2026-12-01", "In Review")
+
+    # A newer Linear version carries a changed status, priority and due date.
+    clock.now = T0 + 100
+    fake.issues["uuid-HAI-2"].update(
+        updatedAt=iso(T0 + 90),
+        priority=3,
+        priorityLabel="Medium",
+        dueDate=None,
+        state={"type": "started", "name": "In Progress"},
+    )
+    importer(reg, client, clock).run(apply=True)
+    assert plan_fields(reg, "HAI-2") == (3, "Medium", "", "In Progress")
+
+
+async def test_registry_edits_of_linear_planning_fields_are_refused(reg, client, fake, clock):
+    seed_planned(fake)
+    importer(reg, client, clock).run(apply=True)
+    work = reg.work_by_ticket("HAI-2", rp.reader())
+    for field, value in (
+        ("priority", 4),
+        ("priority_label", "Low"),
+        ("due_date", "2027-01-01"),
+        ("status_name", "Done"),
+    ):
+        with pytest.raises(RegistryError, match=f"Linear is authoritative for {field}"):
+            reg.update_work(work["id"], {field: value}, HUMAN, rp.reader())
+    assert plan_fields(reg, "HAI-2") == (1, "Urgent", "2026-12-01", "In Review")
+
+
+async def test_planning_fields_are_not_caller_fields(reg):
+    work = await reg.put_work(
+        {"title": "Local", "scope": "org", "priority": 1, "status_name": "In Review"}, HUMAN
+    )
+    assert (work["priority"], work["status_name"]) == (0, "")
+    updated = reg.update_work(work["id"], {"priority": 2, "due_date": "2027-01-01"}, HUMAN)
+    assert (updated["priority"], updated["due_date"]) == (0, "")
+
+
+def blank_plan_fields(reg: Registry) -> None:
+    """Rows as importer 5 left them: imported before migration 008 existed."""
+    reg.db.execute(
+        "UPDATE registry_objects SET priority = 0, priority_label = '', due_date = '', "
+        "status_name = ''"
+    )
+
+
+def test_fill_waits_for_the_first_issue_walk(reg, client, fake, clock):
+    seed_planned(fake)
+    out = importer(reg, client, clock, teams=None).fill_work_fields(apply=True)
+    assert out["status"] == "waiting_for_backfill"
+    assert not fake.requests
+
+
+def test_fill_needs_every_manifest_team(reg, client, fake, clock):
+    with pytest.raises(LinearError, match="omit --team"):
+        importer(reg, client, clock).fill_work_fields(apply=True)
+    assert not fake.requests
+
+
+def test_fill_writes_only_the_planning_fields_once(reg, client, fake, clock, monkeypatch):
+    seed_planned(fake)
+    imp = importer(reg, client, clock, teams=None)
+    imp.run(apply=True)
+    blank_plan_fields(reg)
+    before = {o["id"]: o for o in reg._select()}
+    decisions = _decisions(reg)
+    fake.requests.clear()
+
+    # A dry run only reports; it reads nothing from Linear.
+    assert imp.fill_work_fields()["status"] == "not_started"
+    assert not fake.requests
+
+    # The fill makes no AI calls: it never extracts or materializes decisions.
+    def no_extraction(*args, **kwargs):
+        raise AssertionError("the work-field fill must not extract decisions")
+
+    monkeypatch.setattr(lin, "extract_decisions", no_extraction)
+    monkeypatch.setattr(lin, "materialize", no_extraction)
+    clock.now = T0 + 500
+    out = imp.fill_work_fields(apply=True)
+    assert out["status"] == "complete"
+    assert out["totals"]["read"] == 5
+    assert out["totals"]["updated"] == 5
+    assert {operation(r) for r in fake.requests} == {"RegistryIssueWorkFields"}
+    assert plan_fields(reg, "HAI-2") == (1, "Urgent", "2026-12-01", "In Review")
+    assert plan_fields(reg, "OPS-1") == (0, "", "", "Todo")
+    assert _decisions(reg) == decisions
+    plan = ("priority", "priority_label", "due_date", "status_name")
+    for obj in reg._select():
+        old = before[obj["id"]]
+        assert {k: v for k, v in obj.items() if k not in plan} == {
+            k: v for k, v in old.items() if k not in plan
+        }
+    assert not reg.db.execute(
+        "SELECT stream FROM registry_sync_state WHERE stream = 'incremental_lease'"
+    )
+
+    # A completed pass is never repeated.
+    fake.requests.clear()
+    again = imp.fill_work_fields(apply=True)
+    assert again == {
+        "apply": True,
+        "corpus_id": again["corpus_id"],
+        "status": "complete",
+        "completed_pass_started_at": out["completed_pass_started_at"],
+    }
+    assert not fake.requests
+
+
+def test_fill_leaves_a_newer_ticket_to_the_walk(reg, client, fake, clock):
+    seed_planned(fake)
+    imp = importer(reg, client, clock, teams=None)
+    imp.run(apply=True)
+    blank_plan_fields(reg)
+    # Linear moved on after the walk: the fill does not write a half-new record.
+    fake.issues["uuid-HAI-2"].update(updatedAt=iso(T0 + 50), title="Renamed")
+    out = imp.fill_work_fields(apply=True)
+    assert out["totals"]["newer_in_source"] == 1
+    assert plan_fields(reg, "HAI-2") == (0, "", "", "")
+    assert reg.work_by_ticket("HAI-2", rp.reader())["title"] != "Renamed"
+    clock.now = T0 + 100
+    imp.run(apply=True)
+    assert plan_fields(reg, "HAI-2") == (1, "Urgent", "2026-12-01", "In Review")
+
+
+def test_fill_resumes_after_a_crash(reg, client, fake, clock):
+    seed_planned(fake)
+    for i in range(5, 10):
+        fake.issue(f"HAI-{i}", t=T0 - 15 + i, priority=2, priorityLabel="High")
+    imp = importer(reg, client, clock, teams=None)
+    imp.run(apply=True)
+    blank_plan_fields(reg)
+
+    fake.crash_after_pages = fake.pages_served + 2
+    with pytest.raises(LinearError):
+        imp.fill_work_fields(apply=True)
+    assert imp.fill_work_fields()["status"] == "in_progress"
+    progress = json.loads(imp.state(lin.WORK_FIELDS_FILL)["after_cursor"])
+    assert (progress["team_index"], progress["after"]) == (0, "c4")
+    assert not reg.db.execute(
+        "SELECT stream FROM registry_sync_state WHERE stream = 'incremental_lease'"
+    )
+
+    fake.crash_after_pages = None
+    fake.requests.clear()
+    out = imp.fill_work_fields(apply=True)
+    assert out["status"] == "complete"
+    assert fake.requests[0]["variables"]["after"] == "c4"
+    assert all(plan_fields(reg, f"HAI-{i}")[:2] == (2, "High") for i in range(5, 10))
+    assert plan_fields(reg, "HAI-2") == (1, "Urgent", "2026-12-01", "In Review")
+
+
+def test_fill_waits_for_a_running_import(reg, client, fake, clock):
+    seed_planned(fake)
+    imp = importer(reg, client, clock, teams=None)
+    imp.run(apply=True)
+    fake.requests.clear()
+    assert imp._claim_incremental_lease()
+    with pytest.raises(LinearError, match="already running"):
+        imp.fill_work_fields(apply=True)
+    assert not fake.requests
+
+
+def test_fill_runs_only_on_the_operator_flag(reg, client, fake, clock, monkeypatch):
+    seed_planned(fake)
+    imp = importer(reg, client, clock, teams=None)
+    imp.run(apply=True)
+    blank_plan_fields(reg)
+    clock.now += lin.SWEEP_INTERVAL_SECONDS
+    out = imp.run(apply=True)
+    imp.run(apply=True, incremental_only=True)
+    assert lin.WORK_FIELDS_FILL not in out
+    assert plan_fields(reg, "HAI-4") == (0, "", "", "")
+
+    seen: list = []
+    monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
+    monkeypatch.setattr(lin.LinearClient, "from_env", classmethod(lambda cls: client))
+    monkeypatch.setattr(
+        lin.LinearImporter, "fill_work_fields", lambda self, apply: seen.append(apply) or {}
+    )
+    lin.main(["import", "--fill-work-fields"])
+    lin.main(["import", "--fill-work-fields", "--apply"])
+    assert seen == [False, True]
+    with pytest.raises(SystemExit):
+        lin.main(["import", "--fill-work-fields", "--incremental-only"])
+    with pytest.raises(SystemExit):
+        lin.main(["inventory", "--fill-work-fields"])
