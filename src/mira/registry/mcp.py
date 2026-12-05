@@ -82,7 +82,8 @@ TOOLS = [
     ),
     _tool(
         "search_decisions",
-        "Search by concept, file path, or symbol (and optionally words). Ranked by "
+        "Search by concept, file path, or symbol (and optionally words). A word "
+        "query matches any word and ranks by how many words match, then by "
         "confidence. Proposals are included and flagged unless status is set.",
         {
             "query": _STR,
@@ -288,6 +289,7 @@ async def call_tool(name: str, args: dict, actor: Actor) -> Any:
             statuses=args.get("status") or None,
             limit=int(args.get("limit") or 20),
             access=access,
+            match="any",
         )
     if name == "supersede_decision":
         return reg.supersede(args["new_id"], args["old_id"], actor, access)
