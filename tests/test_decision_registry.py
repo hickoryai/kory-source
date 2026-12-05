@@ -16,7 +16,12 @@ from mira.registry.conflicts import parse_judgment
 from mira.registry.db import RegistryDB
 from mira.registry.learned import SOURCE_SYSTEM, import_learned_rules
 from mira.registry.model import compute_confidence
-from mira.registry.prompt import RegistryToolExecutor, registry_rule, render_block
+from mira.registry.prompt import (
+    RegistryToolExecutor,
+    registry_rule,
+    render_block,
+    search_approved,
+)
 from mira.registry.realization import observe_github
 from mira.registry.service import Registry
 
@@ -516,6 +521,102 @@ async def test_get_context_ranks_merged_approval_above_stated_proposal(reg):
     assert ctx[0]["proposal"] is False and ctx[1]["proposal"] is True
     by_symbol = reg.context_for_paths(REPO, symbols=["can_edit"])
     assert [o["id"] for o in by_symbol] == [merged["id"], stated["id"]]
+
+
+_OWNER_BODY = (
+    "Historical scorecards stay fresh by on-demand reloading. "
+    "Viewing a historical scorecard corrects its data, while current "
+    "scorecards stay fresh via jobs."
+)
+
+
+async def test_any_word_search_ranks_replay_queries_and_keeps_every_word_mode(reg, clock):
+    """The agent search matches either replay query. The review search still needs every word."""
+    owner = await approved(reg, title="Historical scorecards", body=_OWNER_BODY)
+    clock.now += 10
+    await approved(
+        reg,
+        title="Week notes",
+        body="Only the week is discussed here.",
+        branch="feat/week",
+        session="sess-week",
+    )
+    clock.now += 10
+    only_scorecard = await approved(
+        reg,
+        title="Scorecard blank",
+        body="A scorecard.",
+        branch="feat/scorecard",
+        session="sess-scorecard",
+    )
+    clock.now += 10
+    only_current = await approved(
+        reg,
+        title="Current blank",
+        body="It is current.",
+        branch="feat/current",
+        session="sess-current",
+    )
+
+    replay = "scorecard refresh current week"
+    any_hits = reg.search(replay, match="any")
+    assert any_hits[0]["id"] == owner["id"]
+    assert only_scorecard["id"] in {row["id"] for row in any_hits}
+    assert reg.search(replay, match="any", limit=1)[0]["id"] == owner["id"]
+    assert reg.search(replay) == []
+    assert reg.search("purple widget", match="any") == []
+
+    viewed = reg.search("first view hourly refresher", match="any")
+    assert owner["id"] in {row["id"] for row in viewed}
+    assert reg.search("first view hourly refresher") == []
+
+    repeated = reg.search("scorecard scorecard current", match="any")
+    ids = [row["id"] for row in repeated]
+    assert ids[0] == owner["id"]
+    assert ids.index(only_current["id"]) < ids.index(only_scorecard["id"])
+
+    assert search_approved(reg, REPO, {"query": replay}) == "[no approved registry entries match]"
+    assert owner["id"] in search_approved(reg, REPO, {"query": "scorecard current"})
+
+    seen: list[str] = []
+    original = reg.db.execute
+
+    def spy(sql, params=()):
+        seen.append(sql)
+        return original(sql, params)
+
+    reg.db.execute = spy
+    reg.search(replay, match="any", limit=5)
+    reg.db.execute = original
+    assert any(" LIMIT ?" in sql for sql in seen)
+    with pytest.raises(RegistryError, match="match must be all or any"):
+        reg.search(replay, match="most")
+
+
+async def test_agent_search_tool_matches_any_replay_word(mcp_client, reg):
+    owner = await approved(reg, title="Historical scorecards", body=_OWNER_BODY)
+    await approved(
+        reg,
+        title="Week notes",
+        body="Only the week is discussed here.",
+        branch="feat/week-tool",
+        session="sess-week-tool",
+    )
+    agent = token("agent", "codex-session-9", "gpt-5.5")
+
+    def ask(query: str) -> list[dict]:
+        result = rpc(
+            mcp_client,
+            agent,
+            "tools/call",
+            {"name": "search_decisions", "arguments": {"query": query}},
+        ).json()["result"]
+        assert result["isError"] is False
+        return result["structuredContent"]["items"]
+
+    assert ask("scorecard refresh current week")[0]["id"] == owner["id"]
+    assert ask("purple widget") == []
+    assert owner["id"] in {row["id"] for row in ask("first view hourly refresher")}
 
 
 async def test_search_by_concept_and_symbol_without_prose(reg):

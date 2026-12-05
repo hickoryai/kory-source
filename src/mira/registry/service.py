@@ -2035,8 +2035,24 @@ class Registry:
         statuses: Iterable[str] | None = None,
         limit: int = 20,
         access: AccessContext | None = None,
+        match: str = "all",
     ) -> list[dict]:
-        """Structured search, ranked by confidence. Concept and symbol never match prose."""
+        """Structured search. Concept and symbol never match prose.
+
+        ``match="all"`` requires every query word. That is the default, and
+        the review tool keeps it. ``match="any"`` keeps a row when one word
+        appears and ranks by how many distinct words match, then confidence.
+        The row limit is applied in the query.
+        """
+        if match not in ("all", "any"):
+            raise RegistryError("match must be all or any")
+        statement = "LOWER(title || ' ' || summary || ' ' || body)"
+        words: list[str] = []
+        seen: set[str] = set()
+        for word in query.lower().split():
+            if word and word not in seen:
+                seen.add(word)
+                words.append(word)
         pred, pparams = _access.visible_sql(access)
         where, params = [pred], list(pparams)
         if kind:
@@ -2051,9 +2067,19 @@ class Registry:
         if repo and not (path or symbol):
             where.append("(LOWER(repo) = ? OR scope = 'org')")
             params.append(repo.lower())
-        for word in query.lower().split():
-            where.append("LOWER(title || ' ' || summary || ' ' || body) LIKE ?")
-            params.append(f"%{word}%")
+        order = "ORDER BY confidence DESC, created_at DESC"
+        order_params: list[str] = []
+        if words and match == "any":
+            where.append("(" + " OR ".join(f"{statement} LIKE ?" for _ in words) + ")")
+            word_params = [f"%{word}%" for word in words]
+            params.extend(word_params)
+            score = " + ".join(f"(CASE WHEN {statement} LIKE ? THEN 1 ELSE 0 END)" for _ in words)
+            order = f"ORDER BY ({score}) DESC, confidence DESC, created_at DESC"
+            order_params = word_params
+        else:
+            for word in words:
+                where.append(f"{statement} LIKE ?")
+                params.append(f"%{word}%")
         ids: set[str] | None = None
         if concept:
             ids = set(self.concept_members(concept))
@@ -2079,10 +2105,11 @@ class Registry:
             params = [*pparams, *CLAIM_KINDS, *id_list, *params[len(pparams) :]]
             where.append(f"id IN ({marks})")
             params += id_list
-        rows = self._select(
-            " AND ".join(where) + " ORDER BY confidence DESC, created_at DESC", params
+        limit_n = max(1, min(int(limit), 100))
+        return self._select(
+            " AND ".join(where) + f" {order} LIMIT ?",
+            [*params, *order_params, limit_n],
         )
-        return rows[: max(1, min(int(limit), 100))]
 
     def chain(self, object_id: str, access: AccessContext | None = None) -> list[dict]:
         """The supersession chain through ``object_id``, oldest first, retired included.
