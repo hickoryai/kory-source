@@ -18,7 +18,6 @@ from mira.registry.imports import (
     extract_decisions,
     materialize,
     named_paths,
-    named_repo,
 )
 from mira.registry.model import Actor, Forbidden
 from mira.registry.prompt import registry_rule, search_approved
@@ -288,7 +287,6 @@ def test_named_paths_skip_urls_and_keep_a_directory_prefix():
     ]
     assert named_paths("see https://example.test/src/apps/perm.py today") == []
     assert named_paths("owner/name is a repo, src/** is a tree") == ["src/"]
-    assert named_repo("repo example/widget owns src/apps/perm.py") == "example/widget"
 
 
 def test_imported_skill_quotes_are_found_by_path_and_by_concept(tmp_path):

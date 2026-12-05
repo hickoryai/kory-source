@@ -517,7 +517,6 @@ IMPORT_ACTOR_SUB = "history-import"
 
 _BACKTICK_PATH = re.compile(r"`([^`\n]+)`")
 _BARE_PATH = re.compile(r"(?<![\w`@/])(\.?[\w.+-]+(?:/\*\*|(?:/[\w.+-]+)+(?:/\*\*)?))(?![\w./])")
-_REPO_TOKEN = re.compile(r"(?<![\w./])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\w./])")
 
 
 def _inside_url(source: str, start: int) -> bool:
@@ -563,20 +562,6 @@ def named_paths(text: str) -> list[str]:
             continue
         add(_clean_path(match.group(1)))
     return found
-
-
-def named_repo(text: str) -> str:
-    """The first owner/name in ``text`` that is not a file path. Empty when none."""
-    source = text or ""
-    for match in _REPO_TOKEN.finditer(source):
-        if _inside_url(source, match.start()):
-            continue
-        token = match.group(1)
-        left, _, right = token.partition("/")
-        if "." in left or "." in right:
-            continue
-        return token
-    return ""
 
 
 def materialize(
@@ -690,9 +675,8 @@ def materialize(
                 )
         human_statement = session_history and values.get("actor_kind") == "human"
         body = cand.quote if human_statement else (cand.statement or cand.quote)
+        # Session history names the checkout's repo or none; text never names it.
         item_repo = repo
-        if session_history and not item_repo:
-            item_repo = named_repo(touch_text or cand.quote) or named_repo(cand.quote)
         link = source_url
         if human_statement and not link:
             session_id = str(values.get("source_session_id") or "")

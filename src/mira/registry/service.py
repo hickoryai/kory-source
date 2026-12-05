@@ -814,17 +814,15 @@ class Registry:
         """Anchor paths named in ``text`` and link concepts that already exist.
 
         This does not create a concept. An unresolved path stays a pending
-        anchor. ``repo`` may be empty when the text names no owner/name.
+        anchor. ``repo`` is the source's own repository, or empty when the
+        source names none. Text never names it: prose mentions any owner/name.
         """
-        from mira.registry.imports import named_paths, named_repo
+        from mira.registry.imports import named_paths
         from mira.registry.provenance import ProvenanceStore
 
         obj = self.get(object_id)
         corpus_id = corpus_id or obj["corpus_id"]
-        named = named_repo(text)
-        anchor_repo = named if _REPO_RE.match(named or "") else ""
-        if not anchor_repo and _REPO_RE.match(repo or ""):
-            anchor_repo = repo
+        anchor_repo = repo if _REPO_RE.match(repo or "") else ""
         store = ProvenanceStore(self)
         for path in named_paths(text):
             self.db.execute(

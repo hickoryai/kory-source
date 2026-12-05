@@ -522,3 +522,99 @@ def test_tool_only_transcript_is_reported_empty_and_cannot_mark_cutover(setup, m
     )
     for table in ("source_revisions", "sync_state", "import_runs"):
         assert registry.db.execute(f"SELECT 1 FROM registry_{table}") == []  # noqa: S608
+
+
+class OpeningClassifier(Classifier):
+    """Every passage that opens with "We decided" is one quote: its first sentence."""
+
+    def classify(self, passages):
+        self.calls += 1
+        found = []
+        for p in passages:
+            if p.text.startswith("We decided"):
+                quote = p.text[: p.text.index(".") + 1]
+                found.append(
+                    Candidate(
+                        p.start,
+                        p.start + len(quote),
+                        quote,
+                        p.section,
+                        "source quote",
+                        extractor_model=self.model,
+                    )
+                )
+        return found
+
+
+TOKENS = " Read ALARMS/MONITORS, send application/json, and edit `src/app.py`."
+
+
+def _write_events(transcript: Path, events: list[dict], **meta):
+    transcript.write_text("\n".join(map(json.dumps, events)) + "\n")
+    transcript.with_suffix(".meta.json").write_text(json.dumps({"id": "session-id", **meta}))
+
+
+def _decisions(registry):
+    return {row["body"]: row for row in registry._select("source_system = 'kory_code_session'")}
+
+
+@pytest.mark.parametrize(
+    ("meta", "repo"),
+    [({"repo": "example/widget"}, "example/widget"), ({}, ""), ({"repo": "not a repo"}, "")],
+)
+def test_session_repo_comes_from_the_sidecar_never_from_text(setup, meta, repo):
+    tmp_path, _, registry, sources, transcript, _ = setup
+    _write_events(
+        transcript,
+        [{"type": "user", "origin": "human", "content": "We decided to page on alarms." + TOKENS}],
+        **meta,
+    )
+    _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
+    [decision] = _decisions(registry).values()
+    assert decision["repo"] == repo
+    assert decision["scope"] == ("repo" if repo else "org")
+    anchors = registry.db.execute("SELECT repo, path FROM registry_anchors")
+    assert anchors == [(repo, "src/app.py")]
+
+
+def test_relay_and_spawn_brief_text_is_never_a_human_decision(setup):
+    tmp_path, _, registry, sources, transcript, _ = setup
+    _write_events(
+        transcript,
+        [
+            # A coordinator brief logged before the relay tagged it.
+            {
+                "type": "user",
+                "origin": "human",
+                "content": "We decided the brief is binding." + TOKENS,
+            },
+            {"type": "user", "origin": "relay", "content": "We decided a relay nudge counts."},
+            {"type": "user", "origin": "human", "content": "We decided the owner can approve."},
+        ],
+        spawnedBy="parent-session",
+    )
+    _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
+    rows = _decisions(registry)
+    for body in ("We decided the brief is binding.", "We decided a relay nudge counts."):
+        row = rows[next(key for key in rows if key.startswith(body.split(".")[0]))]
+        assert (row["author_kind"], row["authority_tier"], row["status"]) == (
+            "agent",
+            "bot_proposal",
+            "proposed",
+        )
+    owner = rows["We decided the owner can approve."]
+    assert (owner["author_kind"], owner["authority_tier"], owner["status"]) == (
+        "human",
+        "explicit_human",
+        "approved",
+    )
+
+
+def test_unspawned_first_human_event_stays_a_human_decision(setup):
+    tmp_path, _, registry, sources, transcript, _ = setup
+    _write_events(
+        transcript, [{"type": "user", "origin": "human", "content": "We decided to ship weekly."}]
+    )
+    _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
+    [row] = _decisions(registry).values()
+    assert (row["author_kind"], row["status"]) == ("human", "approved")

@@ -139,6 +139,10 @@ def _object(data: bytes) -> dict:
     return obj
 
 
+REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+META_KEYS = {"session", "model", "branch", "ticket", "repo", "spawned"}
+
+
 def _label(value: Any) -> str:
     return value if isinstance(value, str) and value.strip() else ""
 
@@ -193,11 +197,16 @@ def _sidecar(path: Path) -> dict[str, str]:
         return {}
     links = meta.get("links")
     ticket = links.get("ticket") if isinstance(links, dict) else None
+    repo = _label(meta.get("repo"))
     fields = {
         "session": _label(meta.get("id")) or _label(meta.get("sessionId")),
         "model": _label(meta.get("model")),
         "branch": _label(meta.get("branch")),
         "ticket": _label(ticket.get("id") if isinstance(ticket, dict) else ticket),
+        # The checkout's owner/name, as the session host recorded it.
+        "repo": repo if REPO_NAME.fullmatch(repo) else "",
+        # A session another agent spawned opens with that agent's brief.
+        "spawned": "true" if _label(meta.get("spawnedBy")) else "",
     }
     return {key: value for key, value in fields.items() if value}
 
@@ -355,8 +364,10 @@ class BundleEntry:
             or type(self.excluded) is not int
             or self.excluded < 0
             or not isinstance(self.meta, dict)
-            or set(self.meta) - {"session", "model", "branch", "ticket"}
+            or set(self.meta) - META_KEYS
             or not all(_label(value) for value in self.meta.values())
+            or ("repo" in self.meta and not REPO_NAME.fullmatch(self.meta["repo"]))
+            or self.meta.get("spawned", "true") != "true"
         ):
             raise ValueError("invalid file entry")
 
@@ -430,6 +441,9 @@ class BundleFile:
         if span:
             if span.kind == "text":
                 author.set("actor_kind", "bot", "stated", pointer="event.type")
+            elif self.meta.get("spawned") and span is self._first_user_span():
+                # The spawning agent wrote this brief, whatever its origin tag says.
+                author.set("actor_kind", "automation", "stated", pointer="meta.spawned")
             elif span.origin in ("human", "relay"):
                 kind = "human" if span.origin == "human" else "automation"
                 author.set("actor_kind", kind, "stated", pointer="event.origin")
@@ -437,6 +451,9 @@ class BundleFile:
                 author.set("occurred_at", span.timestamp, "stated", pointer="event.ts")
         self._session_fields(author, include_model=bool(span and span.kind == "text"))
         return author
+
+    def _first_user_span(self) -> EventSpan | None:
+        return next((span for span in self.spans if span.kind == "user"), None)
 
     def _session_fields(self, row: Attribution, *, include_model: bool) -> None:
         if self.meta.get("session"):
@@ -754,7 +771,7 @@ class SessionHistoryImporter:
                 source_system=rev.source_system,
                 evidence_id=eid,
                 source_url="",
-                repo="",
+                repo=file.meta.get("repo", ""),
                 candidates=[candidate],
                 attributions=[author],
                 counts=counts,
