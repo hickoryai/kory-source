@@ -560,7 +560,16 @@ def _decisions(registry):
 
 @pytest.mark.parametrize(
     ("meta", "repo"),
-    [({"repo": "example/widget"}, "example/widget"), ({}, ""), ({"repo": "not a repo"}, "")],
+    [
+        ({"repo": "example/widget"}, "example/widget"),
+        ({"repo": "example.dev/widget.py"}, "example.dev/widget.py"),
+        ({}, ""),
+        ({"repo": "not a repo"}, ""),
+        ({"repo": "./widget"}, ""),
+        ({"repo": "../widget"}, ""),
+        ({"repo": "example/."}, ""),
+        ({"repo": "example/.."}, ""),
+    ],
 )
 def test_session_repo_comes_from_the_sidecar_never_from_text(setup, meta, repo):
     tmp_path, _, registry, sources, transcript, _ = setup

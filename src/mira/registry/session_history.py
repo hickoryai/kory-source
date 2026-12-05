@@ -139,7 +139,7 @@ def _object(data: bytes) -> dict:
     return obj
 
 
-REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+REPO_NAME = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}\Z)[A-Za-z0-9_.-]+")
 META_KEYS = {"session", "model", "branch", "ticket", "repo", "spawned"}
 
 
