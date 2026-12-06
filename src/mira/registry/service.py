@@ -2035,7 +2035,38 @@ class Registry:
         access: AccessContext | None = None,
         match: str = "all",
     ) -> list[dict]:
-        """Structured search. Concept and symbol never match prose.
+        """Return the matching registry items."""
+        items, _ = self.search_page(
+            query,
+            kind=kind,
+            concept=concept,
+            repo=repo,
+            path=path,
+            symbol=symbol,
+            statuses=statuses,
+            limit=limit,
+            access=access,
+            match=match,
+        )
+        return items
+
+    def search_page(
+        self,
+        query: str = "",
+        *,
+        kind: str | None = None,
+        concept: str | None = None,
+        repo: str | None = None,
+        path: str | None = None,
+        symbol: str | None = None,
+        statuses: Iterable[str] | None = None,
+        limit: int = 20,
+        access: AccessContext | None = None,
+        match: str = "all",
+    ) -> tuple[list[dict], bool]:
+        """Return matching registry items and whether more matches exist.
+
+        Concept and symbol never match prose.
 
         ``match="all"`` requires every query word. That is the default, and
         the review tool keeps it. ``match="any"`` keeps a row when one word
@@ -2090,7 +2121,7 @@ class Registry:
             ids = hits if ids is None else ids & hits
         if ids is not None:
             if not ids:
-                return []
+                return [], False
             # A path, symbol, or concept already narrowed the set. An approved
             # claim in that set is readable even when its corpus is hidden from
             # an unscoped search.
@@ -2104,10 +2135,11 @@ class Registry:
             where.append(f"id IN ({marks})")
             params += id_list
         limit_n = max(1, min(int(limit), 100))
-        return self._select(
+        rows = self._select(
             " AND ".join(where) + f" {order} LIMIT ?",
-            [*params, *order_params, limit_n],
+            [*params, *order_params, limit_n + 1],
         )
+        return rows[:limit_n], len(rows) > limit_n
 
     def chain(self, object_id: str, access: AccessContext | None = None) -> list[dict]:
         """The supersession chain through ``object_id``, oldest first, retired included.

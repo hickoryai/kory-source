@@ -619,6 +619,37 @@ async def test_agent_search_tool_matches_any_replay_word(mcp_client, reg):
     assert owner["id"] in {row["id"] for row in ask("first view hourly refresher")}
 
 
+@pytest.mark.parametrize(
+    ("limit", "returned_count", "has_more"), [(1, 1, True), (2, 2, False), (3, 2, False)]
+)
+async def test_agent_search_tool_reports_more_matches(
+    mcp_client, reg, limit, returned_count, has_more
+):
+    first = await approved(reg, title="Garden irrigation", body="Irrigate the whole garden.")
+    second = await approved(
+        reg,
+        title="Garden tools",
+        body="Store the tools in a dry place.",
+        branch="feat/tools",
+        session="sess-tools",
+    )
+    result = rpc(
+        mcp_client,
+        token("agent", "codex-session-9", "gpt-5.5"),
+        "tools/call",
+        {
+            "name": "search_decisions",
+            "arguments": {"query": "garden irrigation", "limit": limit},
+        },
+    ).json()["result"]
+
+    assert result["isError"] is False
+    payload = result["structuredContent"]
+    assert payload["has_more"] is has_more
+    assert [row["id"] for row in payload["items"]] == [first["id"], second["id"]][:returned_count]
+    assert json.loads(result["content"][0]["text"]) == payload
+
+
 async def test_search_by_concept_and_symbol_without_prose(reg):
     obj = (
         await reg.put_object(claim(title="Zzz", body="Qqq", concepts=["App permissions"]), AGENT)

@@ -84,7 +84,9 @@ TOOLS = [
         "search_decisions",
         "Search by concept, file path, or symbol (and optionally words). A word "
         "query matches any word and ranks by how many words match, then by "
-        "confidence. Proposals are included and flagged unless status is set.",
+        "confidence. Proposals are included and flagged unless status is set. "
+        "If has_more is true, more matches exist. Repeat the same search with a larger "
+        "limit, up to 100, to retrieve more matches.",
         {
             "query": _STR,
             "concept": _STR,
@@ -279,7 +281,7 @@ async def call_tool(name: str, args: dict, actor: Actor) -> Any:
     if name == "put_decision":
         return await reg.put_object(args, actor)
     if name == "search_decisions":
-        return reg.search(
+        items, has_more = reg.search_page(
             str(args.get("query") or ""),
             kind=args.get("kind") or None,
             concept=args.get("concept") or None,
@@ -291,6 +293,7 @@ async def call_tool(name: str, args: dict, actor: Actor) -> Any:
             access=access,
             match="any",
         )
+        return {"items": items, "has_more": has_more}
     if name == "supersede_decision":
         return reg.supersede(args["new_id"], args["old_id"], actor, access)
     if name == "get_decision_chain":
