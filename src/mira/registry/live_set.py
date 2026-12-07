@@ -6,7 +6,7 @@ import hashlib
 import unicodedata
 from collections import defaultdict
 
-from mira.registry.authority import TIER_RANK
+from mira.registry.authority import authority_rank
 
 _LIVE_STATUS_RANK = {"approved": 0, "proposed": 1, "rejected": 2}
 _MEMBER_FIELDS = (
@@ -27,15 +27,17 @@ _HISTORY_FIELDS = (*_MEMBER_FIELDS, "kind", "title", "status_reason")
 def _text_hash(record: dict) -> str:
     text = "\n".join(record[field] for field in ("title", "summary", "body"))
     normalized = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
-    return hashlib.sha256(normalized.encode()).hexdigest() if normalized else record["id"]
+    if not normalized:
+        return record["id"]
+    return hashlib.sha256(f"{record['kind']}\n{normalized}".encode()).hexdigest()
 
 
 def _representative_rank(record: dict) -> tuple[int, int, float, float, str]:
     return (
         _LIVE_STATUS_RANK[record["status"]],
-        TIER_RANK.get(record["authority_tier"], len(TIER_RANK)),
-        -record["confidence"],
-        -record["decided_at"],
+        authority_rank(record.get("authority_tier"), record.get("author_kind")),
+        -float(record.get("confidence") or 0),
+        -float(record.get("decided_at") or 0),
         record["id"],
     )
 

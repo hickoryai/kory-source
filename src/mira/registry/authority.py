@@ -33,6 +33,12 @@ TIER_RANK = {t: i for i, t in enumerate(TIERS)}
 CONFIDENCE_LABELS = ("high", "medium", "low", "unknown")
 
 
+def authority_rank(tier: str | None, author_kind: str | None) -> int:
+    """Lower is stronger. A human author ranks at least as explicit human."""
+    rank = TIER_RANK.get(tier or "", len(TIER_RANK))
+    return min(rank, TIER_RANK["explicit_human"]) if author_kind == "human" else rank
+
+
 def _kind(attr: dict | None) -> tuple[str, str]:
     """(actor_kind, its state) from an attribution row or dict."""
     if not attr:

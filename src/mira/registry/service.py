@@ -26,8 +26,8 @@ from typing import Any
 from mira.registry import access as _access
 from mira.registry.access import AccessContext
 from mira.registry.authority import (
-    TIER_RANK,
     CycleError,
+    authority_rank,
     check_ancestry_edge,
     check_symmetric,
     pair_key,
@@ -283,11 +283,10 @@ def _candidate_rank(obj: dict) -> tuple:
     Lower is stronger. ``author_kind == human`` ranks with ``explicit_human``
     even when the tier column is blank. Confidence breaks remaining ties.
     """
-    tier = str(obj.get("authority_tier") or "")
-    rank = TIER_RANK.get(tier, len(TIER_RANK))
-    if obj.get("author_kind") == "human":
-        rank = min(rank, TIER_RANK["explicit_human"])
-    return (rank, -float(obj.get("confidence") or 0))
+    return (
+        authority_rank(obj.get("authority_tier"), obj.get("author_kind")),
+        -float(obj.get("confidence") or 0),
+    )
 
 
 def _phrase_in(text: str, phrase: str) -> bool:
@@ -2158,35 +2157,36 @@ class Registry:
         access: AccessContext | None = None,
     ) -> dict:
         """Read and group one search page or an explicit set of visible ids."""
-        omitted_count = 0
-        if ids is None:
-            records, has_more = self.search_page(
-                query,
-                kind=kind,
-                concept=concept,
-                repo=repo,
-                path=path,
-                symbol=symbol,
-                statuses=statuses,
-                limit=limit,
-                access=access,
-                match="any",
-            )
-        else:
-            requested = list(dict.fromkeys(ids))
-            marks = ", ".join("?" for _ in requested)
-            records = (
-                self._select_visible(access, f"id IN ({marks})", requested) if requested else []
-            )
-            omitted_count = len(requested) - len(records)
-            has_more = False
+        with self.db.transaction(snapshot=True):
+            omitted_count = 0
+            if ids is None:
+                records, has_more = self.search_page(
+                    query,
+                    kind=kind,
+                    concept=concept,
+                    repo=repo,
+                    path=path,
+                    symbol=symbol,
+                    statuses=statuses,
+                    limit=limit,
+                    access=access,
+                    match="any",
+                )
+            else:
+                requested = list(dict.fromkeys(ids))
+                marks = ", ".join("?" for _ in requested)
+                records = (
+                    self._select_visible(access, f"id IN ({marks})", requested) if requested else []
+                )
+                omitted_count = len(requested) - len(records)
+                has_more = False
 
-        record_ids = [record["id"] for record in records]
-        supersedes = {}
-        superseded_by = {}
-        if record_ids:
-            supersedes = self._live_links(record_ids, "source_id", "target_id", access)
-            superseded_by = self._live_links(record_ids, "target_id", "source_id", access)
+            record_ids = [record["id"] for record in records]
+            supersedes = {}
+            superseded_by = {}
+            if record_ids:
+                supersedes = self._live_links(record_ids, "source_id", "target_id", access)
+                superseded_by = self._live_links(record_ids, "target_id", "source_id", access)
         groups, history = group_records(records, supersedes, superseded_by)
         return {
             "scoped_by": "search" if ids is None else "ids",

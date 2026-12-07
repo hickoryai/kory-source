@@ -1,6 +1,7 @@
 """The read-only live set and its MCP response."""
 
 import json
+from contextlib import ExitStack, closing
 
 import pytest
 
@@ -8,8 +9,10 @@ from mira import registry
 from mira.registry import Actor
 from mira.registry.access import AccessContext
 from mira.registry.db import RegistryDB
+from mira.registry.live_set import group_records
 from mira.registry.mcp import handle_message
 from mira.registry.service import Registry
+from tests.server_db import BACKENDS, fresh_database
 
 HUMAN = Actor("human", "reviewer")
 AGENT = Actor("agent", "assistant")
@@ -79,6 +82,68 @@ def test_representative_order(reg):
         "bot-approved",
         "human-proposal",
     ]
+
+
+def test_identical_text_of_different_kinds_stays_separate(reg):
+    decision = record(reg, "Keep the receipt")
+    rule = record(reg, "Keep the receipt", kind="rule")
+
+    out = reg.live_set(ids=[decision["id"], rule["id"]])
+
+    assert {group["representative"]["kind"] for group in out["groups"]} == {"decision", "rule"}
+    assert all(group["count"] == 1 for group in out["groups"])
+
+
+@pytest.mark.parametrize("tier", ["", "inference"])
+def test_legacy_human_ranks_above_bot_copy(reg, tier):
+    human = record(reg, "Keep the receipt", authority_tier=tier)
+    bot = record(reg, "Keep the receipt", actor=AGENT, authority_tier="bot_proposal")
+    human.update(confidence=None, decided_at=None)
+
+    groups, _ = group_records([bot, human], {}, {})
+
+    [group] = groups
+    assert group["representative"]["id"] == human["id"]
+    assert group["members"][0]["id"] == human["id"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_live_set_keeps_one_snapshot_during_approval(backend, tmp_path, monkeypatch):
+    with ExitStack() as stack:
+        connection = (
+            {"path": str(tmp_path / "snapshot.db")}
+            if backend == "sqlite"
+            else {"url": stack.enter_context(fresh_database(backend))}
+        )
+        reader = Registry(stack.enter_context(closing(RegistryDB(**connection))))
+        writer = Registry(stack.enter_context(closing(RegistryDB(**connection))))
+        older = record(writer, "Snapshot policy")
+        newer = record(writer, "Snapshot replacement", actor=AGENT, status="proposed")
+        writer.supersede(newer["id"], older["id"], AGENT)
+        original_links = reader._live_links
+
+        def approve_between_reads(*args):
+            monkeypatch.setattr(reader, "_live_links", original_links)
+            writer.approve(newer["id"], HUMAN)
+            return original_links(*args)
+
+        monkeypatch.setattr(reader, "_live_links", approve_between_reads)
+        before_approval = reader.live_set("Snapshot")
+        by_status = {
+            group["representative"]["status"]: group["members"][0]
+            for group in before_approval["groups"]
+        }
+        assert by_status["approved"]["superseded_by"] == [
+            {"id": newer["id"], "edge_status": "proposed"}
+        ]
+        assert by_status["proposed"]["supersedes"] == [
+            {"id": older["id"], "edge_status": "proposed"}
+        ]
+
+        after_approval = reader.live_set(ids=[older["id"], newer["id"]])
+        [historical] = after_approval["history"]
+        assert historical["status"] == "superseded"
+        assert historical["superseded_by"] == [{"id": newer["id"], "edge_status": "active"}]
 
 
 def test_supersedes_proposal_and_approval(reg):

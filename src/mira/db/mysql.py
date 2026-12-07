@@ -313,7 +313,7 @@ class MySQLConnection:
         return cur
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self, *, snapshot: bool = False) -> Iterator[None]:
         """One transaction; locks from ``pg_advisory_xact_lock`` end with it.
 
         MySQL commits implicitly on DDL. A schema statement inside the block
@@ -324,6 +324,9 @@ class MySQLConnection:
             if self._in_transaction:
                 yield
                 return
+            if snapshot:
+                with self.raw.cursor() as cur:
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             self.raw.begin()
             self._in_transaction = True
             try:
