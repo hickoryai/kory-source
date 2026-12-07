@@ -340,7 +340,12 @@ class DecisionClassifier:
             )
         # claim() pads the lease by 30s, then clamps the prompt to lease-30s.
         # With 30s or less left that prompt is 1s and the seat times out.
-        if self.worker_transport and remaining <= _WORKER_LEASE_PADDING_SECONDS:
+        # A fallback attempt can still finish inside that window, so it is queued.
+        if (
+            self.worker_transport
+            and not self.allow_model_fallback
+            and remaining <= _WORKER_LEASE_PADDING_SECONDS
+        ):
             raise RuntimeError(
                 "classification time budget reached; resume reuses completed batches"
             )
