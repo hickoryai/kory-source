@@ -264,11 +264,24 @@ _AGENT_NAMES = re.compile(r"\b(claude|codex|gpt|copilot|gemini|cursor|devin|kory
 # A note that opens with a robot emoji, and a line "<tool> provenance: agent-authored".
 # Both say an agent wrote the text, whichever account posted it.
 _BOT_NOTE = re.compile(r"\A\s*\U0001F916[^\n]*")
+# The stamp is a line of its own: an optional tool name, the marker, then the end of
+# the line or a comma or period. A sentence that mentions the marker is not a stamp.
+_TOOL_WORD = r"(?:[A-Z][\w.-]*|[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)+)"
 _AGENT_AUTHORED = re.compile(
-    r"^[ \t]*(?:[\w.-]+[ \t]+){0,4}provenance[ \t]*:[ \t]*agent-authored\b[^\n]*$", re.I | re.M
+    r"^[ \t]*(?!(?i:see|note|update|read|reads|the|this|that|please|for|a|an|i|we|it)\b)"
+    rf"(?:[\w.-]+[ \t]+|(?:{_TOOL_WORD}[ \t]+){{2,4}})?"
+    r"(?i:provenance[ \t]*:[ \t]*agent-authored)(?=[ \t]*$|[,.])[^\n]*$",
+    re.M,
 )
 # Marker keys that state an agent author. ``co-authored-by`` counts only for an agent name.
-AGENT_AUTHOR_KEYS = ("model", "generated-with", "generated-by", "bot-note", "agent-authored")
+AGENT_AUTHOR_KEYS = (
+    "model",
+    "client",
+    "generated-with",
+    "generated-by",
+    "bot-note",
+    "agent-authored",
+)
 _EMAIL = re.compile(r"<(?P<email>[^>]+)>")
 
 

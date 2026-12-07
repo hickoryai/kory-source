@@ -202,6 +202,12 @@ def test_a_bot_note_or_an_agent_authored_line_states_an_agent_author(text):
         "Pat wrote: \U0001f916 Bot note: reopened.",
         "> \U0001f916 Bot note: reopened.\n\nI disagree. We decided to keep it closed.",
         "The stamp reads 'Example Tool provenance: agent-authored' on agent tickets.",
+        # A sentence that mentions the marker is not a stamp.
+        "I saw provenance: agent-authored on the ticket.",
+        "Fix provenance: agent-authored handling.",
+        "The bot stamp provenance: agent-authored does not apply.",
+        "The docs call this provenance: agent-authored.",
+        "See provenance: agent-authored below.",
     ],
 )
 def test_a_person_s_own_text_stays_human(text):
@@ -217,3 +223,26 @@ def test_an_unknown_or_bot_account_is_never_a_human_author():
     unknown = attr.github_account("ev", None)
     assert attr.stated_author(bot, []) == ("agent", "")
     assert attr.stated_author(unknown, []) == ("agent", "")
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "Example Tool provenance: agent-authored, not human-approved. Authority: the plan.",
+        "Example Tool provenance: agent-authored",
+        "kory-source provenance: agent-authored.",
+        "claude provenance: agent-authored",
+        "Provenance: agent-authored",
+    ],
+)
+def test_the_stamp_forms_state_an_agent_author(stamp):
+    assert attr.agent_authored(attr.markers("Intro.\n\n" + stamp + "\n\nBody."))
+
+
+def test_a_client_trailer_states_the_agent_author_once():
+    account = attr.github_account("ev", {"login": "pat", "id": 1, "type": "User"})
+    found = attr.markers("We decided to cache it.\n\nClient: vscode")
+    assert attr.agent_authored(found)
+    assert attr.author_from_account(account, found) is None
+    authors = [a for a in attr.from_markers("ev", found) if a.role == "decision_author"]
+    assert [a.values["actor_kind"] for a in authors] == ["bot"]
