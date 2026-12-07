@@ -41,6 +41,7 @@ from mira.providers.review_classification import (
     classify_review_comment,
     is_own_review,
 )
+from mira.review_text import any_ci_config, strip_check_status
 
 logger = logging.getLogger(__name__)
 
@@ -334,23 +335,38 @@ class ForgejoProvider(BaseProvider):
             return
 
         summary_text = ""
-        if result.summary:
-            summary_text = f"{REVIEW_SUMMARY_HEADING}\n\n{result.summary}"
+        summary = strip_check_status(
+            result.summary or "",
+            keep_file_defects=any_ci_config(c.path for c in result.comments)
+            or (
+                result.walkthrough is not None
+                and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
+            ),
+        )
+        if summary:
+            summary_text = f"{REVIEW_SUMMARY_HEADING}\n\n{summary}"
         if result.key_issues:
             summary_text += format_key_issues(result.key_issues)
+        comments = []
+        for comment in result.comments:
+            body = format_comment_body(comment, bot_name=bot_name)
+            if not body.strip():
+                continue
+            comments.append(
+                {
+                    "path": comment.path,
+                    "body": body,
+                    "new_position": comment.line,
+                }
+            )
+        if not comments and not summary_text.strip():
+            return
 
         review_body = {
             "event": "COMMENT",
             "body": summary_text or None,
             "commit_id": pr_info.head_sha,
-            "comments": [
-                {
-                    "path": comment.path,
-                    "body": format_comment_body(comment, bot_name=bot_name),
-                    "new_position": comment.line,
-                }
-                for comment in result.comments
-            ],
+            "comments": comments,
         }
 
         try:
@@ -365,6 +381,8 @@ class ForgejoProvider(BaseProvider):
                         logger.warning("Failed to post PR summary comment (fallback)")
                 for comment in result.comments:
                     body = format_comment_body(comment, bot_name=bot_name)
+                    if not body.strip():
+                        continue
                     note = f"**`{comment.path}:{comment.line}`**\n\n{body}"
                     try:
                         await self.post_comment(pr_info, note)

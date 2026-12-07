@@ -30,6 +30,7 @@ from mira.llm.response_parser import (
 )
 from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL, SUBMIT_REVIEW_TOOL
 from mira.models import KeyIssue, ReviewComment, Severity, WalkthroughResult
+from mira.review_text import independent_of_checks_rule, is_ci_config_path, strip_check_status
 
 logger = logging.getLogger(__name__)
 
@@ -634,6 +635,7 @@ async def regenerate_summary(
     title_line = f"PR title: {pr_title}\n" if pr_title else ""
     desc_line = f"PR description: {pr_description[:400]}\n" if pr_description else ""
     prompt = (
+        f"{independent_of_checks_rule()}\n\n"
         "Write 2-3 sentences of fix instructions for the LLM that will "
         "apply this review. The only reader is that agent. Describe ONLY "
         "the issues listed below — do NOT invent, speculate, or mention "
@@ -681,14 +683,24 @@ async def generate_pr_summary(
     if walkthrough is None or not walkthrough.summary:
         return ""
 
+    keep_files = any(is_ci_config_path(fc.path) for fc in walkthrough.file_changes)
     change_lines: list[str] = []
     for fc in walkthrough.file_changes:
+        description = strip_check_status(
+            fc.description, keep_file_defects=is_ci_config_path(fc.path)
+        )
+        if not description.strip():
+            continue
         grp = fc.group or "General"
-        change_lines.append(f"- [{grp}] {fc.path} ({fc.change_type.name}): {fc.description}")
+        change_lines.append(f"- [{grp}] {fc.path} ({fc.change_type.name}): {description}")
+    summary = strip_check_status(walkthrough.summary, keep_file_defects=keep_files)
+    if not summary and not change_lines:
+        return ""
 
     title_line = f"PR title: {pr_title}\n" if pr_title else ""
     desc_line = f"PR description: {pr_description[:400]}\n" if pr_description else ""
     prompt = (
+        f"{independent_of_checks_rule()}\n\n"
         "Write release notes for this pull request, grouped by change type. "
         "Use ONLY the changes described below — do NOT invent, speculate, or mention "
         "anything not listed. Group bullets under bold headings chosen from: "
@@ -698,7 +710,7 @@ async def generate_pr_summary(
         "describing one user-facing or code-level change (not a per-file list). Plain "
         "markdown bullets only, no HTML, no code fences.\n\n"
         f"{title_line}{desc_line}"
-        f"Walkthrough summary: {walkthrough.summary}\n\n"
+        f"Walkthrough summary: {summary}\n\n"
         "## Changes\n\n"
         + "\n".join(change_lines)
         + "\n\nReturn just the grouped bullets — no preamble, no quotes."
@@ -714,4 +726,4 @@ async def generate_pr_summary(
     except Exception as exc:
         logger.warning("PR summary generation failed: %s", exc)
         return ""
-    return (text or "").strip()
+    return strip_check_status((text or "").strip(), keep_file_defects=keep_files)

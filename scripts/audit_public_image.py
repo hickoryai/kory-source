@@ -93,6 +93,9 @@ UPSTREAM_STRINGS = {
         *_DNS_LIBRARY,
         b"api.github.com/repos/hickoryai/goose",
         b"github.com/hickoryai/goose",
+        # kory-cli 58dcc49 renamed the updater and doc host from goose to kory-cli.
+        b"api.github.com/repos/hickoryai/kory-cli",
+        b"github.com/hickoryai/kory-cli",
     ),
     "usr/local/bin/router-acp": _DNS_LIBRARY,
     "usr/local/bin/node": (
