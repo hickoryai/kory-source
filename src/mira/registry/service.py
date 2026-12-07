@@ -18,6 +18,7 @@ import logging
 import re
 import secrets
 import time
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -33,6 +34,7 @@ from mira.registry.authority import (
 )
 from mira.registry.conflicts import MAX_CANDIDATES, Judge
 from mira.registry.db import RegistryDB, is_unique_violation
+from mira.registry.live_set import group_records
 from mira.registry.model import (
     ANCESTRY_TYPES,
     CLAIM_KINDS,
@@ -2140,6 +2142,83 @@ class Registry:
             [*params, *order_params, limit_n + 1],
         )
         return rows[:limit_n], len(rows) > limit_n
+
+    def live_set(
+        self,
+        query: str = "",
+        *,
+        ids: Iterable[str] | None = None,
+        kind: str | None = None,
+        concept: str | None = None,
+        repo: str | None = None,
+        path: str | None = None,
+        symbol: str | None = None,
+        statuses: Iterable[str] | None = None,
+        limit: int = 20,
+        access: AccessContext | None = None,
+    ) -> dict:
+        """Read and group one search page or an explicit set of visible ids."""
+        omitted_count = 0
+        if ids is None:
+            records, has_more = self.search_page(
+                query,
+                kind=kind,
+                concept=concept,
+                repo=repo,
+                path=path,
+                symbol=symbol,
+                statuses=statuses,
+                limit=limit,
+                access=access,
+                match="any",
+            )
+        else:
+            requested = list(dict.fromkeys(ids))
+            marks = ", ".join("?" for _ in requested)
+            records = (
+                self._select_visible(access, f"id IN ({marks})", requested) if requested else []
+            )
+            omitted_count = len(requested) - len(records)
+            has_more = False
+
+        record_ids = [record["id"] for record in records]
+        supersedes = {}
+        superseded_by = {}
+        if record_ids:
+            supersedes = self._live_links(record_ids, "source_id", "target_id", access)
+            superseded_by = self._live_links(record_ids, "target_id", "source_id", access)
+        groups, history = group_records(records, supersedes, superseded_by)
+        return {
+            "scoped_by": "search" if ids is None else "ids",
+            "has_more": has_more,
+            "omitted_count": omitted_count,
+            "groups": groups,
+            "history": history,
+        }
+
+    def _live_links(
+        self,
+        ids: list[str],
+        local_endpoint: str,
+        other_endpoint: str,
+        access: AccessContext | None,
+    ) -> dict[str, list[dict]]:
+        marks = ", ".join("?" for _ in ids)
+        visible, params = _access.visible_sql(access, alias="other")
+        rows = self.db.execute(
+            f"SELECT rel.{local_endpoint}, rel.{other_endpoint}, rel.status "
+            "FROM registry_relationships rel "
+            f"WHERE rel.{local_endpoint} IN ({marks}) AND rel.type = 'supersedes' "
+            "AND rel.status IN ('active', 'proposed') "
+            "AND EXISTS (SELECT 1 FROM registry_objects other "
+            f"WHERE other.id = rel.{other_endpoint} AND {visible}) "
+            "ORDER BY rel.created_at, rel.id",
+            [*ids, *params],
+        )
+        links = defaultdict(list)
+        for local_id, other_id, status in rows:
+            links[local_id].append({"id": other_id, "edge_status": status})
+        return links
 
     def chain(self, object_id: str, access: AccessContext | None = None) -> list[dict]:
         """The supersession chain through ``object_id``, oldest first, retired included.
