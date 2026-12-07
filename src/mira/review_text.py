@@ -44,14 +44,11 @@ _CHECK_STATUS = re.compile(
             r"\btests?\s+(?:haven'?t|have not|has not)\s+(?:been\s+)?run\b",
             r"\btest runs?\s+(?:is|are|stays|remains)\s+"
             r"(?:red|green|pending|failing|failed)\b",
-            r"\bstatus checks?\b.{0,40}?\b(?:pending|failing|failed|passing|passed|"
-            r"red|green|unchecked|required|missing|blocked)\b",
-            r"\b(?:pending|failing|failed|passing|passed|red|green|unchecked|"
-            r"required|missing|blocked)\b.{0,40}?\bstatus checks?\b",
-            rf"(?:{_CI}|GitHub|Actions).{{0,40}}?\bstatus checks?\b",
-            rf"\bstatus checks?\b.{{0,40}}?(?:{_CI}|GitHub|Actions)",
-            rf"\brequired checks?\b.{{0,40}}?(?:{_CI}|GitHub|Actions|pull request)",
-            rf"(?:{_CI}|GitHub|Actions).{{0,40}}?\brequired checks?\b",
+            r"\bstatus checks?\s+(?:is|are|was|were|stays|remains|goes|went|turns|left|shows?)?\s*"
+            r"(?:pending|failing|failed|passing|passed|red|green|unchecked)\b",
+            r"\b(?:pending|failing|failed|passing|passed|red|green|unchecked)\s+status checks?\b",
+            r"\brequired checks?\s+(?:is|are|was|were|stays|remains|goes|went|turns|left|shows?)?\s*"
+            r"(?:pending|failing|failed|passing|passed|red|green|unchecked|missing|blocked)\b",
         )
     ),
     re.IGNORECASE,
@@ -132,8 +129,6 @@ def _is_file_defect(sentence: str) -> bool:
 
 
 def _tidy(text: str) -> str:
-    text = re.sub(r"(?<=\S) {2,}", " ", text)
-    text = re.sub(r"(?m)^[ \t]*[-*][ \t]*$", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 

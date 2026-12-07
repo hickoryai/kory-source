@@ -29,7 +29,11 @@ def _review_body(result: ReviewResult, head_sha: str, role: str) -> str:
     parts = [review_preamble(head_sha, role)]
     summary = strip_check_status(
         result.summary or "",
-        keep_file_defects=any_ci_config(c.path for c in result.comments),
+        keep_file_defects=any_ci_config(c.path for c in result.comments)
+        or (
+            result.walkthrough is not None
+            and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
+        ),
     )
     if summary:
         parts.append(summary)

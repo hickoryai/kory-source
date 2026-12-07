@@ -245,8 +245,8 @@ class WalkthroughResult:
             filled = "\u25c9" * score  # ◉
             empty = "\u25cb" * (5 - score)  # ○
             # The number stays. Only the words that weigh other checks are removed.
-            label = strip_check_status(cs.label or "", keep_file_defects=False)
-            reason = strip_check_status(cs.reason or "", keep_file_defects=False)
+            label = strip_check_status(cs.label or "", keep_file_defects=keep_files)
+            reason = strip_check_status(cs.reason or "", keep_file_defects=keep_files)
             parts.append("")
             parts.append(
                 f"<details>\n"

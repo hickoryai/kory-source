@@ -45,7 +45,11 @@ def _format_text(result: ReviewResult) -> str:
 
     summary = strip_check_status(
         result.summary or "",
-        keep_file_defects=any_ci_config(c.path for c in result.comments),
+        keep_file_defects=any_ci_config(c.path for c in result.comments)
+        or (
+            result.walkthrough is not None
+            and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
+        ),
     )
     if summary:
         lines.append(summary)
@@ -140,7 +144,11 @@ def _format_json(result: ReviewResult) -> str:
     data = {
         "summary": strip_check_status(
             result.summary or "",
-            keep_file_defects=any_ci_config(c.path for c in result.comments),
+            keep_file_defects=any_ci_config(c.path for c in result.comments)
+            or (
+                result.walkthrough is not None
+                and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
+            ),
         ),
         "walkthrough": walkthrough_data,
         "comments": comments,

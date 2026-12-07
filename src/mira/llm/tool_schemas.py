@@ -97,7 +97,8 @@ SUBMIT_REVIEW_TOOL = {
                     "description": (
                         "1-3 most critical findings the fixing agent must handle first. "
                         "Imperative text. Start with 'HUMAN ATTENTION:' when a human must decide. "
-                        "Do not mention CI, status checks, test runs, or checklist items about them."
+                        "Do not mention CI, status checks, test runs, or checklist items about them. "
+                        "A defect in a CI config file this diff changes is still in scope."
                     ),
                     "items": {
                         "type": "object",
@@ -114,7 +115,8 @@ SUBMIT_REVIEW_TOOL = {
                     "description": (
                         "Instructions for the fixing agent covering only the filed findings. "
                         "Name files. No courtesy. Mark HUMAN ATTENTION findings. "
-                        "Do not mention CI, status checks, test runs, or checklist items about them."
+                        "Do not mention CI, status checks, test runs, or checklist items about them. "
+                        "A defect in a CI config file this diff changes is still in scope."
                     ),
                 },
                 "metadata": {
@@ -237,7 +239,8 @@ SUBMIT_WALKTHROUGH_TOOL = {
                     "type": "string",
                     "description": (
                         "Brief overall summary of the pull request. Do not mention CI, "
-                        "status checks, test runs, or checklist items about them."
+                        "status checks, test runs, or checklist items about them. "
+                        "A defect in a CI config file this diff changes is still in scope."
                     ),
                 },
                 "confidence_score": {
@@ -250,7 +253,8 @@ SUBMIT_WALKTHROUGH_TOOL = {
                             "description": (
                                 "One sentence on the diff. Do not mention CI, status checks, "
                                 "test runs, or checklist items about them, and do not lower "
-                                "the score because of them."
+                                "the score because of them. "
+                                "A defect in a CI config file this diff changes is still in scope."
                             ),
                         },
                     },

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from jinja2 import Environment, FileSystemLoader
 
+from mira.auto_review.poster import _review_body
+from mira.cli import _format_json, _format_text
 from mira.config import MiraConfig
 from mira.llm.prompts.review import (
     build_conversation_prompt,
@@ -14,6 +17,7 @@ from mira.llm.prompts.review import (
     build_security_review_prompt,
     build_walkthrough_prompt,
 )
+from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 from mira.models import (
     FileChangeType,
     FileDiff,
@@ -24,12 +28,17 @@ from mira.models import (
     PRFingerprint,
     PRInfo,
     ReviewComment,
+    ReviewResult,
     Severity,
     WalkthroughConfidenceScore,
     WalkthroughFileEntry,
     WalkthroughResult,
 )
+from mira.platforms.handlers import run_pr_command
+from mira.providers.forgejo import ForgejoProvider
 from mira.providers.formatting import format_comment_body, format_key_issues
+from mira.providers.github import GitHubProvider, _async_constant
+from mira.providers.gitlab import GitLabProvider
 from mira.review_text import is_ci_config_path, strip_check_status
 
 _RULE = "This review runs before other checks and stays independent of them."
@@ -315,3 +324,223 @@ def test_workflow_checklist_item_stays() -> None:
     cleaned = strip_check_status(text)
     assert "- [x] Pin the CI image." in cleaned
     assert "Keep the null check." in cleaned
+
+
+def test_status_check_defects_stay_and_a_failed_check_is_removed() -> None:
+    missing = "The missing status check lets cancelled orders through."
+    payload = "The GitHub client drops a status check payload when the body is empty."
+    ignores = "The status check ignores cancelled orders."
+    failed = "The status check failed."
+    body = format_comment_body(
+        _comment("src/orders.py", "Orders", f"{missing} {payload} {ignores} {failed}")
+    )
+    assert missing in body
+    assert payload in body
+    assert ignores in body
+    assert failed not in body
+
+
+def test_strip_does_not_rewrite_code_spaces_or_lone_bullets() -> None:
+    suggestion = 'return "a  b"\n# CI stays red until that PR merges.\n'
+    cleaned = strip_check_status(suggestion)
+    assert 'return "a  b"' in cleaned
+    assert "CI stays red" not in cleaned
+
+    fenced = "```\na  b\n```\n\nCI on the pull request is still unchecked."
+    cleaned = strip_check_status(fenced)
+    assert "a  b" in cleaned
+    assert _UNCHECKED not in cleaned
+
+    bullet = "Keep this.\n-\nCI stays red until that PR merges.\n"
+    cleaned = strip_check_status(bullet)
+    assert "Keep this." in cleaned
+    assert "\n-" in cleaned
+    assert "CI stays red" not in cleaned
+
+
+_DEFECT = "The workflow omits pull_request, so CI stays red for every pull request."
+
+
+def _walkthrough(path: str) -> WalkthroughResult:
+    return WalkthroughResult(
+        summary="Adds a helper.",
+        file_changes=[
+            WalkthroughFileEntry(
+                path=path,
+                change_type=FileChangeType.MODIFIED,
+                description="change",
+            )
+        ],
+    )
+
+
+def _summary_result(path: str) -> ReviewResult:
+    return ReviewResult(
+        comments=[_comment("src/app.py", "Null id", "Return 400.")],
+        summary=_DEFECT,
+        walkthrough=_walkthrough(path),
+    )
+
+
+def _pr() -> PRInfo:
+    return PRInfo(
+        title="t",
+        description="d",
+        base_branch="main",
+        head_branch="b",
+        url="u",
+        number=1,
+        owner="o",
+        repo="r",
+        head_sha="abc",
+    )
+
+
+def test_confidence_reason_keeps_a_workflow_defect_on_a_ci_file() -> None:
+    kept = WalkthroughResult(
+        summary="Adds a helper.",
+        confidence_score=WalkthroughConfidenceScore(score=3, label="Safe", reason=_DEFECT),
+        file_changes=_walkthrough(".github/workflows/ci.yml").file_changes,
+    ).to_markdown()
+    assert _DEFECT in kept
+    assert "Confidence: 3/5" in kept
+
+    dropped = WalkthroughResult(
+        summary="Adds a helper.",
+        confidence_score=WalkthroughConfidenceScore(score=3, label="Safe", reason=_DEFECT),
+        file_changes=_walkthrough("src/app.py").file_changes,
+    ).to_markdown()
+    assert _DEFECT not in dropped
+    assert "Confidence: 3/5" in dropped
+
+    pure = WalkthroughResult(
+        summary="Adds a helper.",
+        confidence_score=WalkthroughConfidenceScore(
+            score=2, label="Needs changes", reason=_STAYS_RED
+        ),
+        file_changes=_walkthrough(".github/workflows/ci.yml").file_changes,
+    ).to_markdown()
+    assert _STAYS_RED not in pure
+    assert "Confidence: 2/5" in pure
+
+
+def test_cli_summary_keeps_a_workflow_defect_from_the_walkthrough() -> None:
+    kept = _summary_result(".github/workflows/ci.yml")
+    assert _DEFECT in _format_text(kept)
+    assert _DEFECT in _format_json(kept)
+    dropped = _summary_result("src/app.py")
+    assert _DEFECT not in _format_text(dropped)
+    assert _DEFECT not in _format_json(dropped)
+
+
+def test_poster_summary_keeps_a_workflow_defect_from_the_walkthrough() -> None:
+    assert _DEFECT in _review_body(_summary_result(".github/workflows/ci.yml"), "a" * 40, "gate")
+    assert _DEFECT not in _review_body(_summary_result("src/app.py"), "a" * 40, "gate")
+
+
+def test_tool_schemas_state_the_ci_config_exception() -> None:
+    review = SUBMIT_REVIEW_TOOL["function"]["parameters"]["properties"]
+    walk = SUBMIT_WALKTHROUGH_TOOL["function"]["parameters"]["properties"]
+    descriptions = (
+        review["key_issues"]["description"],
+        review["summary"]["description"],
+        walk["summary"]["description"],
+        walk["confidence_score"]["properties"]["reason"]["description"],
+    )
+    for description in descriptions:
+        assert "Do not mention CI" in description
+        assert "A defect in a CI config file this diff changes is still in scope." in description
+
+
+async def test_github_summary_uses_walkthrough_ci_files() -> None:
+    provider = GitHubProvider.__new__(GitHubProvider)
+    provider._token_supplier = _async_constant("test-token")
+    mock_pr = MagicMock()
+    mock_pr.get_commits.return_value = [MagicMock()]
+    mock_repo = MagicMock()
+    mock_repo.get_pull.return_value = mock_pr
+    mock_gh = MagicMock()
+    mock_gh.get_repo.return_value = mock_repo
+
+    with patch("mira.providers.github.Github", return_value=mock_gh):
+        await provider.post_review(_pr(), _summary_result(".github/workflows/ci.yml"))
+    assert _DEFECT in mock_pr.create_review.call_args.kwargs["body"]
+
+    mock_pr.create_review.reset_mock()
+    with patch("mira.providers.github.Github", return_value=mock_gh):
+        await provider.post_review(_pr(), _summary_result("src/app.py"))
+    assert _DEFECT not in mock_pr.create_review.call_args.kwargs["body"]
+
+
+async def test_forgejo_and_gitlab_summaries_use_walkthrough_ci_files() -> None:
+    forgejo = ForgejoProvider.__new__(ForgejoProvider)
+    bodies: list[str | None] = []
+
+    async def _request(_method: str, _path: str, **kwargs: object) -> None:
+        body = kwargs.get("json")
+        if isinstance(body, dict):
+            text = body.get("body")
+            bodies.append(text if isinstance(text, str) else None)
+
+    forgejo._request = _request  # type: ignore[method-assign]
+    forgejo._pr = lambda _pr: "/repos/o/r/pulls/1"  # type: ignore[method-assign]
+    await forgejo.post_review(_pr(), _summary_result(".github/workflows/ci.yml"))
+    await forgejo.post_review(_pr(), _summary_result("src/app.py"))
+    assert _DEFECT in (bodies[0] or "")
+    assert _DEFECT not in (bodies[1] or "")
+
+    gitlab = GitLabProvider.__new__(GitLabProvider)
+    notes: list[str] = []
+
+    async def _changes(_pr: PRInfo) -> dict[str, dict[str, str]]:
+        return {"diff_refs": {}}
+
+    async def _gitlab_request(_method: str, _path: str, **_kwargs: object) -> None:
+        return None
+
+    async def _post_comment(_pr: PRInfo, body: str) -> None:
+        notes.append(body)
+
+    gitlab._changes = _changes  # type: ignore[method-assign]
+    gitlab._request = _gitlab_request  # type: ignore[method-assign]
+    gitlab._mr = lambda _pr: "/projects/1/merge_requests/1"  # type: ignore[method-assign]
+    gitlab.post_comment = _post_comment  # type: ignore[method-assign]
+    await gitlab.post_review(_pr(), _summary_result(".github/workflows/ci.yml"))
+    await gitlab.post_review(_pr(), _summary_result("src/app.py"))
+    assert _DEFECT in notes[0]
+    assert all(_DEFECT not in note for note in notes[1:])
+
+
+async def test_conversation_keeps_a_workflow_defect_only_for_a_ci_diff() -> None:
+    sentence = _DEFECT
+
+    async def _run(diff: str) -> str:
+        provider = AsyncMock()
+        provider.get_pr_info.return_value = _pr()
+        provider.get_pr_diff.return_value = diff
+        llm = AsyncMock()
+        llm.complete.return_value = sentence
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=MagicMock()),
+            patch("mira.platforms.handlers.is_command_allowed", new=AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers.llm_config_for", return_value=MagicMock()),
+            patch("mira.platforms.handlers.create_llm", return_value=llm),
+        ):
+            await run_pr_command(
+                provider,
+                "o",
+                "r",
+                1,
+                "u",
+                "What does this change?",
+                "dev",
+                "kory-source",
+            )
+        if not provider.post_comment.await_args:
+            return ""
+        return provider.post_comment.await_args.args[1]
+
+    ci_diff = "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+    app_diff = "diff --git a/src/app.py b/src/app.py\n"
+    assert sentence in await _run(ci_diff)
+    assert sentence not in await _run(app_diff)
