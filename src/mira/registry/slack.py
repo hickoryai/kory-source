@@ -607,9 +607,7 @@ class _ChannelImport:
         if observed.classification_skips:
             return  # an unclassified passage says nothing about what the message still states
         # An edit that drops a passage retires its record; a deleted message retires them all.
-        changed = self.registry.follow_source(
-            SOURCE, rev.source_type, rev.source_id, identity=rev.source_id
-        )
+        changed = self.registry.follow_source(SOURCE, rev.source_type, rev.source_id)
         counts["retired_passages"] += changed["retired"]
         counts["restored_passages"] += changed["restored"]
 

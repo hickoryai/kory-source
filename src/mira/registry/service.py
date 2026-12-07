@@ -197,9 +197,6 @@ AnchorLookup = Callable[[str, str], "dict | None"]
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
 # Sources that are maintained files. Their records follow the file's text and never expire.
 _FILE_SOURCES = ("git", "agents_md_rule", "mira_learned_rule")
-# The tail of an extracted record's source id: the passage hash, or its agent summary.
-_PASSAGE_KEY = re.compile(r"[0-9a-f]{16}(?::agent-summary)?")
-_SECTION_PASSAGE_KEY = re.compile(r"(?:.*:)?[0-9a-f]{16}(?::agent-summary)?", re.S)
 # Work fields the Linear importer writes. While Linear is authoritative an edit
 # to them through the registry would be overwritten or drift.
 _MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state", *SOURCE_WORK_FIELDS)
@@ -2856,7 +2853,6 @@ class Registry:
         source_type: str,
         source_id: str,
         *,
-        identity: str = "",
         withdrawn: bool = False,
     ) -> dict[str, int]:
         """Make one source text's extracted records follow its latest stored revision.
@@ -2874,103 +2870,86 @@ class Registry:
             "WHERE source_system = ? AND source_type = ? AND source_id = ?",
             (source_system, source_type, source_id),
         )
-        stated: list[str] = []
-        if revisions and not withdrawn:
-            # A deletion record carries only its deletion time.
-            latest = max(revisions, key=lambda r: (max(r[2], r[3], r[4]), r[5]))
-            if latest[1] == "available":
-                stated = [
-                    row[0]
-                    for row in self.db.execute(
-                        "SELECT DISTINCT object_id FROM registry_decision_evidence "
-                        "WHERE evidence_id = ?",
-                        (latest[0],),
-                    )
-                ]
-        return self.reconcile_passages(
-            source_system, identity or f"{source_type}:{source_id}", stated
-        )
+        if not revisions:
+            return {"retired": 0, "restored": 0}
+        cited = self._cited_quotes([r[0] for r in revisions])
+        stated: set[str] = set()
+        # A deletion record carries only its deletion time.
+        latest = max(revisions, key=lambda r: (max(r[2], r[3], r[4]), r[5]))
+        if not withdrawn and latest[1] == "available":
+            stated = {oid for oid, eid, _ in cited if eid == latest[0]}
+        return self._settle_passages(source_system, {oid for oid, _, _ in cited}, stated)
 
     def follow_text(
-        self, source_system: str, identity: str, text: str, *, sections: bool = False
+        self, source_system: str, source_type: str, source_id: str, text: str
     ) -> dict[str, int]:
         """Make one file's extracted records follow the text it holds now.
 
         For a source whose revisions are not whole texts (a file read along its
         history, passage by passage). A record is still stated when one of its
-        quotes is in ``text``; an absent file is the empty text. ``sections``
-        covers records keyed by a section under ``identity`` (data files).
+        quotes is in ``text``; an absent file is the empty text.
         """
-        rows = self._passage_rows(source_system, identity, sections)
-        stated: list[str] = []
-        for start in range(0, len(rows), _IN_BATCH):
-            chunk = [r["id"] for r in rows[start : start + _IN_BATCH]]
+        revisions = self.db.execute(
+            "SELECT evidence_id FROM registry_source_revisions "
+            "WHERE source_system = ? AND source_type = ? AND source_id = ?",
+            (source_system, source_type, source_id),
+        )
+        cited = self._cited_quotes([r[0] for r in revisions])
+        stated = {oid for oid, _, quote in cited if quote and quote in text}
+        return self._settle_passages(source_system, {oid for oid, _, _ in cited}, stated)
+
+    def _cited_quotes(self, evidence_ids: list[str]) -> list[tuple[str, str, str]]:
+        """``(object_id, evidence_id, quote)`` for every record that cites these revisions."""
+        out: list[tuple[str, str, str]] = []
+        for start in range(0, len(evidence_ids), _IN_BATCH):
+            chunk = evidence_ids[start : start + _IN_BATCH]
             marks = ", ".join("?" for _ in chunk)
-            stated += [
-                object_id
-                for object_id, quote in self.db.execute(
-                    "SELECT object_id, quote FROM registry_decision_evidence "
-                    f"WHERE object_id IN ({marks})",
+            out += [
+                (row[0], row[1], row[2])
+                for row in self.db.execute(
+                    "SELECT object_id, evidence_id, quote FROM registry_decision_evidence "
+                    f"WHERE evidence_id IN ({marks})",
                     chunk,
                 )
-                if quote and quote in text
             ]
-        return self.reconcile_passages(source_system, identity, stated, sections=sections)
+        return out
 
-    def _passage_rows(self, source_system: str, identity: str, sections: bool) -> list[dict]:
-        """The records extracted from one source text, by their source id."""
-        prefix = f"{identity}:"
-        tail = _SECTION_PASSAGE_KEY if sections else _PASSAGE_KEY
-        return [
-            r
-            for r in self._select(
-                "source_system = ? AND source_id >= ? AND source_id < ? "
-                "AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
-                (source_system, prefix, f"{identity};"),
-            )
-            if tail.fullmatch(r["source_id"][len(prefix) :])
-        ]
-
-    def reconcile_passages(
-        self,
-        source_system: str,
-        identity: str,
-        present: Iterable[str],
-        *,
-        sections: bool = False,
+    def _settle_passages(
+        self, source_system: str, records: set[str], stated: set[str]
     ) -> dict[str, int]:
-        """Make one source text's extracted records follow its latest revision.
+        """Retire the live ``records`` not in ``stated``; restore the stated ones a source retired.
 
-        ``present`` holds the ids of the records the latest revision still
-        states. A live record of this text that is not among them is retired as
-        ``source_retired``: the passage was edited or removed. One the text
-        states again is restored to the status it held. A record a person
-        rejected, retired or superseded keeps its state. Importers reach this
-        through ``follow_source``, which finds the latest revision.
+        A record a person rejected, retired or superseded keeps its state. An
+        agent summary of a quote follows that quote.
         """
-        keep = set(present)
         counts = {"retired": 0, "restored": 0}
-        rows = self._passage_rows(source_system, identity, sections)
-        stated = {r["source_id"] for r in rows if r["id"] in keep}
-        for listed in rows:
-            # An agent summary follows the quote it summarizes.
-            current = listed["source_id"].removesuffix(":agent-summary") in stated
-            with self._object_lock(listed["id"]):
-                obj = self.get(listed["id"])
-                if not current and obj["status"] in ("proposed", "approved"):
-                    obj.update(status="retired", status_reason="source_retired")
-                    self._write(obj)
-                    self._lifecycle(obj, "retired", None)
-                    counts["retired"] += 1
-                elif (
-                    current
-                    and obj["status"] == "retired"
-                    and obj["status_reason"] == "source_retired"
-                ):
-                    obj.update(status=self._status_before_source_retire(obj), status_reason="")
-                    self._write(obj)
-                    self._lifecycle(obj, "restored", None)
-                    counts["restored"] += 1
+        for object_id in sorted(records):
+            try:
+                quoted = self.get(object_id)
+            except NotFound:
+                continue
+            if quoted["source_system"] != source_system or quoted["kind"] not in CLAIM_KINDS:
+                continue
+            summary = self.by_source(source_system, f"{quoted['source_id']}:agent-summary")
+            for listed in (quoted, summary):
+                if listed is None:
+                    continue
+                with self._object_lock(listed["id"]):
+                    obj = self.get(listed["id"])
+                    live = obj["status"] in ("proposed", "approved")
+                    source_retired = (
+                        obj["status"] == "retired" and obj["status_reason"] == "source_retired"
+                    )
+                    if object_id not in stated and live:
+                        obj.update(status="retired", status_reason="source_retired")
+                        self._write(obj)
+                        self._lifecycle(obj, "retired", None)
+                        counts["retired"] += 1
+                    elif object_id in stated and source_retired:
+                        obj.update(status=self._status_before_source_retire(obj), status_reason="")
+                        self._write(obj)
+                        self._lifecycle(obj, "restored", None)
+                        counts["restored"] += 1
         return counts
 
     def _status_before_source_retire(self, obj: dict) -> str:

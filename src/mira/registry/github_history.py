@@ -382,13 +382,11 @@ class GitHubHistoryImporter:
         raises before this point, so a partial listing never deletes.
         """
         corpus = (run["corpus_id"], run["policy_version"])
-        # Ids of one stream under one pull request share a prefix, which the source index serves.
-        prefix = f"{repo}#{number}/{source_type.removeprefix('github_').replace('issue_', '')}/"
         stored = self.registry.db.execute(
             "SELECT source_id, MAX(CASE WHEN availability = 'deleted' THEN 1 ELSE 0 END) "
-            "FROM registry_source_revisions WHERE source_system = ? AND source_type = ? "
-            "AND source_id >= ? AND source_id < ? AND corpus_id = ? GROUP BY source_id",
-            (SOURCE_SYSTEM, source_type, prefix, prefix[:-1] + "0", corpus[0]),
+            "FROM registry_source_revisions WHERE source_system = ? AND parent_source_id = ? "
+            "AND source_type = ? AND corpus_id = ? GROUP BY source_id",
+            (SOURCE_SYSTEM, f"{repo}#{number}", source_type, corpus[0]),
         )
         for source_id, deleted in stored:
             if source_id in listed or deleted:

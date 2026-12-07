@@ -1601,9 +1601,13 @@ class RepositoryHistoryImporter:
         History is read so an old passage keeps its evidence. Its record must
         not stay live once the file no longer says it, or no longer exists.
         """
-        identity = f"{self.repo}:{path}" + (":code" if kind == "code" else "")
         text = self.reader.show(frozen, path) or ""
-        changed = self.registry.follow_text(SOURCE_SYSTEM, identity, text, sections=kind == "data")
+        changed = self.registry.follow_text(
+            SOURCE_SYSTEM,
+            "git_markdown" if kind == "md" else "git_source_file",
+            f"{self.repo}:{path}",
+            text,
+        )
         counts["retired_passages"] += changed["retired"]
         counts["restored_passages"] += changed["restored"]
 
