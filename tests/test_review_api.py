@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 
 import mira.config
 import mira.dashboard.api as dashboard_api
+from mira.core.repository_checks import RULE_PACK_PATH
 from mira.dashboard.db import AppDatabase
 from mira.llm.router_acp import RouterAcpProvider, RouterTransportError
 from mira.models import PRInfo, ReviewResult
@@ -133,6 +134,9 @@ class FakeGitHub:
                     "files": files if page == 1 else [],
                 },
             )
+        if rest == f"/contents/{RULE_PACK_PATH}":
+            assert "ref" not in request.url.params
+            return httpx.Response(404, json={})
         if rest.startswith("/contents/"):
             content = base64.b64encode(b"def handle(x):\n    y = x / 0\n    return y\n").decode()
             return httpx.Response(200, json={"content": content})
@@ -380,7 +384,9 @@ def test_review_succeeds_without_touching_github(env):
     reads = env["github"].requests
     for r in reads:
         path = r.url.path
-        if "/contents/" in path:
+        if path.endswith(f"/contents/{RULE_PACK_PATH}"):
+            assert "ref" not in r.url.params
+        elif "/contents/" in path:
             assert r.url.params["ref"] == HEAD
         if "/git/trees/" in path:
             assert path.endswith(HEAD)
@@ -679,7 +685,9 @@ async def test_push_after_capture_does_not_change_the_review(env):
     assert outcome.result is not None
     assert outcome.result["coverage"]["reviewed_paths"] == ["app/handler.py"]
     for r in github.requests:
-        if "/contents/" in r.url.path:
+        if r.url.path.endswith(f"/contents/{RULE_PACK_PATH}"):
+            assert "ref" not in r.url.params
+        elif "/contents/" in r.url.path:
             assert r.url.params["ref"] == HEAD
         if "/git/trees/" in r.url.path:
             assert r.url.path.endswith(HEAD)
