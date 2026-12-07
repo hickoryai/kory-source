@@ -197,6 +197,7 @@ AnchorLookup = Callable[[str, str], "dict | None"]
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
 # The tail of an extracted record's source id: the passage hash, or its agent summary.
 _PASSAGE_KEY = re.compile(r"[0-9a-f]{16}(?::agent-summary)?")
+_SECTION_PASSAGE_KEY = re.compile(r"(?:.*:)?[0-9a-f]{16}(?::agent-summary)?", re.S)
 # Work fields the Linear importer writes. While Linear is authoritative an edit
 # to them through the registry would be overwritten or drift.
 _MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state", *SOURCE_WORK_FIELDS)
@@ -2873,8 +2874,53 @@ class Registry:
             source_system, identity or f"{source_type}:{source_id}", stated
         )
 
+    def follow_text(
+        self, source_system: str, identity: str, text: str, *, sections: bool = False
+    ) -> dict[str, int]:
+        """Make one file's extracted records follow the text it holds now.
+
+        For a source whose revisions are not whole texts (a file read along its
+        history, passage by passage). A record is still stated when one of its
+        quotes is in ``text``; an absent file is the empty text. ``sections``
+        covers records keyed by a section under ``identity`` (data files).
+        """
+        rows = self._passage_rows(source_system, identity, sections)
+        stated: list[str] = []
+        for start in range(0, len(rows), _IN_BATCH):
+            chunk = [r["id"] for r in rows[start : start + _IN_BATCH]]
+            marks = ", ".join("?" for _ in chunk)
+            stated += [
+                object_id
+                for object_id, quote in self.db.execute(
+                    "SELECT object_id, quote FROM registry_decision_evidence "
+                    f"WHERE object_id IN ({marks})",
+                    chunk,
+                )
+                if quote and quote in text
+            ]
+        return self.reconcile_passages(source_system, identity, stated, sections=sections)
+
+    def _passage_rows(self, source_system: str, identity: str, sections: bool) -> list[dict]:
+        """The records extracted from one source text, by their source id."""
+        prefix = f"{identity}:"
+        tail = _SECTION_PASSAGE_KEY if sections else _PASSAGE_KEY
+        return [
+            r
+            for r in self._select(
+                "source_system = ? AND source_id >= ? AND source_id < ? "
+                "AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
+                (source_system, prefix, f"{identity};"),
+            )
+            if tail.fullmatch(r["source_id"][len(prefix) :])
+        ]
+
     def reconcile_passages(
-        self, source_system: str, identity: str, present: Iterable[str]
+        self,
+        source_system: str,
+        identity: str,
+        present: Iterable[str],
+        *,
+        sections: bool = False,
     ) -> dict[str, int]:
         """Make one source text's extracted records follow its latest revision.
 
@@ -2885,18 +2931,9 @@ class Registry:
         rejected, retired or superseded keeps its state. Importers reach this
         through ``follow_source``, which finds the latest revision.
         """
-        prefix = f"{identity}:"
         keep = set(present)
         counts = {"retired": 0, "restored": 0}
-        rows = [
-            r
-            for r in self._select(
-                "source_system = ? AND source_id >= ? AND source_id < ? "
-                "AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
-                (source_system, prefix, f"{identity};"),
-            )
-            if _PASSAGE_KEY.fullmatch(r["source_id"][len(prefix) :])
-        ]
+        rows = self._passage_rows(source_system, identity, sections)
         stated = {r["source_id"] for r in rows if r["id"] in keep}
         for listed in rows:
             # An agent summary follows the quote it summarizes.

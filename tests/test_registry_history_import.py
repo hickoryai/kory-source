@@ -563,12 +563,20 @@ def test_incremental_keeps_revisions_of_a_file_removed_inside_the_range(reg, che
     head = _git(repo, "rev-parse", "HEAD")
     out = incremental(reg, checkout).run(apply=True)
     assert out["status"] == "complete"
-    rows = reg.db.execute("SELECT source_type, commit_sha FROM registry_source_revisions")
+    rows = reg.db.execute(
+        "SELECT source_type, commit_sha FROM registry_source_revisions WHERE source_system = 'git'"
+    )
     assert set(rows) == {
         ("git_markdown", shas[1]),
         ("git_source_file", head),
         ("git_commit_message", empty),
     }
+    # The evidence is kept. The removed file's records are no longer live.
+    removed = reg._select(
+        "source_system = 'git' AND source_id LIKE ?", (f"{REPO}:docs/design.md:%",)
+    )
+    assert removed
+    assert {(o["status"], o["status_reason"]) for o in removed} == {("retired", "source_retired")}
 
 
 def test_incremental_cannot_overwrite_a_cursor_advanced_by_another_run(reg, checkout, monkeypatch):
@@ -754,3 +762,31 @@ def test_a_pr_closed_without_merging_retires_its_text_and_reopening_restores_it(
     _gh_import(reg, client)
     states = _gh_states(reg)
     assert {states[body] for body in from_13} == {("proposed", "")}
+
+
+def test_a_passage_rewritten_in_a_file_is_retired_and_the_kept_one_stays(reg, checkout):
+    repo, shas = checkout
+    RepositoryHistoryImporter(
+        reg, GitReader(repo), repo=REPO, access=rp.operator(), commit=shas[1]
+    ).run(apply=True)
+
+    def design() -> dict[str, tuple[str, str]]:
+        rows = reg._select(
+            "source_system = 'git' AND source_id LIKE ?", (f"{REPO}:docs/design.md:%",)
+        )
+        return {o["body"]: (o["status"], o["status_reason"]) for o in rows}
+
+    assert design() == {
+        "Registry rows carry a corpus id.": ("proposed", ""),
+        "Merges are realization only.": ("proposed", ""),
+    }
+    text = "# Design\n\n## Decisions\n- Registry rows carry a corpus id.\n- Merges need a review.\n"
+    (repo / "docs/design.md").write_text(text)
+    _git(repo, "commit", "-q", "-am", "Change the merge rule")
+    head = _git(repo, "rev-parse", "HEAD")
+    RepositoryHistoryImporter(
+        reg, GitReader(repo), repo=REPO, access=rp.operator(), commit=head
+    ).run(apply=True)
+    now = design()
+    assert now["Registry rows carry a corpus id."] == ("proposed", "")
+    assert now["Merges are realization only."] == ("retired", "source_retired")
