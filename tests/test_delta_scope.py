@@ -161,3 +161,52 @@ def test_guard_drops_the_sentence_from_a_walkthrough() -> None:
     assert scrubbed.confidence_score.score == 2
     assert scrubbed.confidence_score.reason == ""
     assert scrubbed.file_changes[0].path == "src/endpoint.py"
+
+
+def test_guard_drops_a_claim_wrapped_across_one_newline() -> None:
+    wrapped = PR_14966_SENTENCE.replace(" so most of the described", "\nso most of the described")
+    assert "\n" in wrapped
+    assert strip_description_completeness(wrapped) == ""
+
+
+def test_guard_keeps_a_defect_after_a_wrapped_claim() -> None:
+    defect = "Return an error when the id is empty."
+    wrapped = PR_14966_SENTENCE.replace(" so most of the described", "\nso most of the described")
+    assert strip_description_completeness(f"{wrapped}\n{defect}") == defect
+
+
+def test_guard_keeps_list_items_and_fences_beside_a_claim() -> None:
+    fence = "```python\nif not item_id:\n    raise ValueError(item_id)\n```"
+    text = f"**Findings**\n- Return an error when the id is empty\n- {PR_14966_SENTENCE}\n{fence}"
+    expected = f"**Findings**\n- Return an error when the id is empty\n{fence}"
+    assert strip_description_completeness(text) == expected
+
+
+def test_guard_drops_claims_that_name_the_pr_body() -> None:
+    claims = [
+        "The PR says the prompt templates were updated, but those files are not in this diff.",
+        "The PR body lists three test suites that were never pushed.",
+        "The pull request says retries are added, and they are missing from the diff.",
+    ]
+    for claim in claims:
+        assert strip_description_completeness(claim) == ""
+
+
+def test_guard_keeps_a_wrapped_defect_that_only_names_the_pr() -> None:
+    defect = (
+        "The PR says the handler retries, but `fetch` returns None on the first\n"
+        "failure and the retry branch is missing."
+    )
+    assert strip_description_completeness(defect) == defect
+
+
+def test_guard_keeps_an_unpunctuated_defect_line_before_a_claim() -> None:
+    defect = "Return an error when the id is empty"
+    claim = "The PR description lists retries that are not in this diff."
+    assert strip_description_completeness(f"{defect}\n{claim}") == defect
+
+
+def test_guard_drops_a_claim_wrapped_after_a_comma() -> None:
+    wrapped = PR_14966_SENTENCE.replace("file, so", "file,\nSo")
+    assert "\n" in wrapped
+    assert strip_description_completeness(wrapped) == ""
