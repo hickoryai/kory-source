@@ -16,7 +16,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 # A following or preceding dot, slash, or hyphen is a path, not the word CI.
-_CI = r"(?<![\w./-])CI(?![\w.-])"
+_CI = r"(?<![\w./-])CI(?![\w./-])"
 
 _RULE_PATH = (
     Path(__file__).resolve().parent
@@ -32,6 +32,12 @@ def independent_of_checks_rule() -> str:
     return _RULE_PATH.read_text(encoding="utf-8").strip()
 
 
+# Words that may sit between the noun and the result. At most three.
+_CHECK_FILLER = (
+    r"(?:is|are|was|were|stays|remains|goes|went|turns|left|shows?"
+    r"|still|currently|now|not|yet|have|has|been)"
+)
+
 _CHECK_STATUS = re.compile(
     "|".join(
         (
@@ -44,11 +50,19 @@ _CHECK_STATUS = re.compile(
             r"\btests?\s+(?:haven'?t|have not|has not)\s+(?:been\s+)?run\b",
             r"\btest runs?\s+(?:is|are|stays|remains)\s+"
             r"(?:red|green|pending|failing|failed)\b",
-            r"\bstatus checks?\s+(?:is|are|was|were|stays|remains|goes|went|turns|left|shows?)?\s*"
-            r"(?:pending|failing|failed|passing|passed|red|green|unchecked)\b",
+            (
+                r"\bstatus checks?\s+(?:"
+                + _CHECK_FILLER
+                + r"\s+){0,3}"
+                + r"(?:pending|failing|failed|passing|passed|red|green|unchecked)\b"
+            ),
             r"\b(?:pending|failing|failed|passing|passed|red|green|unchecked)\s+status checks?\b",
-            r"\brequired checks?\s+(?:is|are|was|were|stays|remains|goes|went|turns|left|shows?)?\s*"
-            r"(?:pending|failing|failed|passing|passed|red|green|unchecked|missing|blocked)\b",
+            (
+                r"\brequired checks?\s+(?:"
+                + _CHECK_FILLER
+                + r"\s+){0,3}"
+                + r"(?:pending|failing|failed|passing|passed|red|green|unchecked|missing|blocked)\b"
+            ),
         )
     ),
     re.IGNORECASE,

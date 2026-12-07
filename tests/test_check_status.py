@@ -340,6 +340,23 @@ def test_status_check_defects_stay_and_a_failed_check_is_removed() -> None:
     assert failed not in body
 
 
+def test_status_checks_with_filler_words_are_removed() -> None:
+    assert strip_check_status("Keep this. Status checks are still pending.") == "Keep this."
+    assert strip_check_status("Keep this. The status check is currently failing.") == "Keep this."
+    assert strip_check_status("Keep this. GitHub status checks are now green.") == "Keep this."
+    assert strip_check_status("Keep this. Required checks have not passed yet.") == "Keep this."
+    ignores = "The status check ignores cancelled orders."
+    missing = "The missing status check lets cancelled orders through."
+    assert strip_check_status(ignores) == ignores
+    assert strip_check_status(missing) == missing
+
+
+def test_ci_slash_is_not_the_word_ci() -> None:
+    sentence = "The CI/CD script is failing closed when the token is empty."
+    assert strip_check_status(sentence) == sentence
+    assert strip_check_status(f"Keep this. {_STAYS_RED}") == "Keep this."
+
+
 def test_strip_does_not_rewrite_code_spaces_or_lone_bullets() -> None:
     suggestion = 'return "a  b"\n# CI stays red until that PR merges.\n'
     cleaned = strip_check_status(suggestion)
