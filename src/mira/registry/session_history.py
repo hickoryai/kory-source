@@ -1,4 +1,4 @@
-"""One-time import of explicit, filtered session-history bundles."""
+"""Import explicit, filtered session-history bundles."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from mira.registry.attribution import Attribution, tool_attribution
 from mira.registry.decision_passages import Passage, nominate
 from mira.registry.imports import (
     IMPORT_ACTOR_SUB,
+    Candidate,
     ImportRuns,
     materialize,
     record_cursor,
@@ -158,7 +159,24 @@ def _timestamp(value: str) -> float:
     return 0.0
 
 
-def _events(data: bytes) -> tuple[list[dict], int]:
+def _answer(event: dict) -> str:
+    if event.get("superseded") or event.get("action") not in ("accept", "decline"):
+        return ""
+    answers = event.get("answers")
+    values = (
+        answers.values()
+        if isinstance(answers, dict)
+        else answers
+        if isinstance(answers, list)
+        else ()
+    )
+    text = "\n".join(value for value in values if isinstance(value, str) and value.strip())
+    if not text and event.get("origin") == "human" and event.get("action") == "decline":
+        return "decline"
+    return text
+
+
+def _events(data: bytes, answers: dict[str, dict] | None = None) -> tuple[list[dict], int]:
     events = []
     excluded = 0
     for line in data.splitlines():
@@ -168,6 +186,12 @@ def _events(data: bytes) -> tuple[list[dict], int]:
             excluded += 1
             continue
         kind, content = event.get("type"), event.get("content")
+        request = ""
+        origin = _label(event.get("origin"))
+        if kind == "elicitation_answered" and answers is not None:
+            request = _label(event.get("id"))
+            kind, content = ("user", _answer(event)) if request else ("", None)
+            origin = "human" if origin == "human" else "relay"
         if kind not in EVENT_TYPES or not isinstance(content, str) or "\x00" in content:
             excluded += 1
             continue
@@ -176,14 +200,20 @@ def _events(data: bytes) -> tuple[list[dict], int]:
         except UnicodeEncodeError:
             excluded += 1
             continue
-        events.append(
-            {
-                "type": kind,
-                "content": content,
-                "ts": _label(event.get("ts")),
-                "origin": _label(event.get("origin")),
-            }
-        )
+        filtered = {
+            "type": kind,
+            "content": content,
+            "ts": _label(event.get("ts")),
+            "origin": origin,
+        }
+        if request:
+            if content:
+                assert answers is not None
+                answers.setdefault(request, filtered)
+            else:
+                excluded += 1
+        else:
+            events.append(filtered)
     return events, excluded
 
 
@@ -279,32 +309,37 @@ def _write_bundle(
             ):
                 continue
             raw = path.read_bytes()
+            source_id = f"{root_id}/{path.relative_to(root).as_posix()}"
             excluded = 0
             meta = {}
+            answers: dict[str, dict] = {}
             if system == "agent_memory":
                 text = raw.decode("utf-8")
                 if "\x00" in text:
                     raise RegistryError("memory file contains a NUL character")
                 data = raw
             else:
-                events, excluded = _events(raw)
+                events, excluded = _events(raw, answers)
                 data = b"".join(_json_bytes(event) for event in events)
                 text = "\n\n".join(event["content"] for event in events)
                 meta = _sidecar(path)
-            source_id = f"{root_id}/{path.relative_to(root).as_posix()}"
-            checksum = digest(data)
-            name = f"{checksum}.data"
-            (bundle / name).write_bytes(data)
             files.append(
-                {
-                    "system": system,
-                    "source_id": source_id,
-                    "sha256": checksum,
-                    "text_sha256": sha256_text(text) if text.strip() else EMPTY_TEXT_SHA256,
-                    "excluded": excluded,
-                    "meta": meta,
-                }
+                _write_file(bundle, system, source_id, data, text, meta, excluded=excluded)
             )
+            if answers:
+                answer_meta = {key: value for key, value in meta.items() if key != "spawned"}
+                for request, answer in answers.items():
+                    answer_id = f"{source_id}/answers/{digest(_json_bytes(request))}"
+                    files.append(
+                        _write_file(
+                            bundle,
+                            system,
+                            answer_id,
+                            _json_bytes(answer),
+                            answer["content"],
+                            answer_meta,
+                        )
+                    )
     manifest = {
         "schema": VERSION,
         "user": user,
@@ -317,6 +352,28 @@ def _write_bundle(
         "empty_files": sum(entry["text_sha256"] == EMPTY_TEXT_SHA256 for entry in files),
         "excluded_events": sum(entry["excluded"] for entry in files),
         "unavailable": manifest["unavailable"],
+    }
+
+
+def _write_file(
+    bundle: Path,
+    system: str,
+    source_id: str,
+    data: bytes,
+    text: str,
+    meta: dict,
+    *,
+    excluded: int = 0,
+) -> dict:
+    checksum = digest(data)
+    (bundle / f"{checksum}.data").write_bytes(data)
+    return {
+        "system": system,
+        "source_id": source_id,
+        "sha256": checksum,
+        "text_sha256": sha256_text(text) if text.strip() else EMPTY_TEXT_SHA256,
+        "excluded": excluded,
+        "meta": meta,
     }
 
 
@@ -333,6 +390,15 @@ def _text_evidence_id(namespace: str, text_sha256: str) -> str:
     return evidence_id_for(IMPORTER, "stored_text", namespace, text_sha256)
 
 
+def _is_answer(source_id: str) -> bool:
+    path = PurePosixPath(source_id)
+    return (
+        path.parent.name == "answers"
+        and path.parent.parent.suffix == ".jsonl"
+        and FILE_DIGEST.fullmatch(path.name) is not None
+    )
+
+
 class SessionRevision(SourceRevision):
     @property
     def observation_sha256(self) -> str:
@@ -340,7 +406,8 @@ class SessionRevision(SourceRevision):
 
     @property
     def evidence_id(self) -> str:
-        return _text_evidence_id(self.source_id.split("/", 1)[0], self.content_sha256)
+        identity = self.source_id if _is_answer(self.source_id) else self.source_id.split("/", 1)[0]
+        return _text_evidence_id(identity, self.content_sha256)
 
 
 @dataclass(frozen=True)
@@ -376,6 +443,8 @@ class BundleEntry:
         return "memory_file" if self.system == "agent_memory" else "transcript"
 
     def evidence_id(self, namespace: str) -> str:
+        if _is_answer(self.source_id):
+            namespace = f"{namespace}/{self.source_id}"
         return _text_evidence_id(namespace, self.text_sha256)
 
 
@@ -384,7 +453,6 @@ class BundleFile:
     revision: SourceRevision
     meta: dict
     spans: list[EventSpan]
-    passages: list[Passage]
     excluded: int
 
     @classmethod
@@ -398,12 +466,10 @@ class BundleFile:
         if digest(raw) != entry.sha256:
             raise ValueError("file digest mismatch")
         spans = []
-        passages = []
         if entry.system == "agent_memory":
             text = raw.decode()
             if "\x00" in text:
                 raise ValueError("invalid memory text")
-            passages = nominate(text, markdown=True)
         else:
             events, excluded_in_bundle = _events(raw)
             excluded += excluded_in_bundle
@@ -415,7 +481,6 @@ class BundleFile:
                 spans.append(
                     EventSpan(offset, offset + len(content), kind, timestamp, event["origin"])
                 )
-                passages.extend(nominate(content, section=kind, offset=offset))
                 pieces.append(content)
                 offset += len(content) + 2
             text = "\n\n".join(pieces)
@@ -434,7 +499,28 @@ class BundleFile:
             },
             source_created_at=next((span.timestamp for span in spans if span.timestamp), 0.0),
         )
-        return cls(revision, meta, spans, passages, excluded)
+        if _is_answer(entry.source_id) and (
+            len(spans) != 1 or spans[0].kind != "user" or meta.get("spawned")
+        ):
+            raise ValueError("invalid structured answer")
+        return cls(revision, meta, spans, excluded)
+
+    def passages(self, offset: int) -> list[Passage]:
+        text = self.revision.original_text
+        if self.revision.source_type == "memory_file":
+            return nominate(text, markdown=True)
+        passages = []
+        for span in self.spans:
+            if span.end > offset:
+                start = max(span.start, offset)
+                passages.extend(nominate(text[start : span.end], section=span.kind, offset=start))
+        return passages
+
+    def answer_candidate(self) -> Candidate:
+        text = self.revision.original_text
+        return Candidate(
+            0, len(text), text, "user", "recorded structured answer", extractor_name=IMPORTER
+        )
 
     def author(self, span: EventSpan | None) -> Attribution:
         author = Attribution("decision_author", self.revision.evidence_id)
@@ -535,6 +621,19 @@ class SessionHistoryImporter:
             raise RegistryError("session cutover is complete; the bundle contains a new revision")
         return pending
 
+    def _suffix_start(self, rev: SourceRevision) -> int:
+        if rev.source_type != "transcript":
+            return 0
+        previous = self.registry.db.execute(
+            "SELECT original_text FROM registry_source_revisions "
+            "WHERE source_system = ? AND source_type = ? AND source_id = ? "
+            "ORDER BY observed_at DESC, evidence_id DESC LIMIT 1",
+            (rev.source_system, rev.source_type, rev.source_id),
+        )
+        if previous and rev.original_text.startswith(previous[0][0]):
+            return len(previous[0][0])
+        return 0
+
     def _new_unavailable(
         self, exceptions: list[SourceRevision], namespace: str
     ) -> dict[str, SourceRevision]:
@@ -611,7 +710,11 @@ class SessionHistoryImporter:
                 if evidence_id in seen:
                     continue
                 seen.add(evidence_id)
-                candidate_passages += len(file.passages)
+                candidate_passages += (
+                    1
+                    if _is_answer(entry.source_id)
+                    else len(file.passages(self._suffix_start(file.revision)))
+                )
             return {**out, "new_revisions": len(seen), "candidate_passages": candidate_passages}
 
         run = None
@@ -630,7 +733,7 @@ class SessionHistoryImporter:
                         )
                     return {**out, "cutover": self._cutover(namespace)}
                 classifier = None
-                if pending:
+                if any(not _is_answer(entry.source_id) for entry in pending):
                     classifier = self.classifier or decision_llm.default_classifier(
                         self.registry, corpus_id=policy.corpus_id, allow_model_fallback=True
                     )
@@ -658,7 +761,6 @@ class SessionHistoryImporter:
             if classifier is not None:
                 classifier.import_run_id = run["run_id"]
             for index, entry in enumerate(pending, 1):
-                assert classifier is not None
                 self.failure_position = (index, len(pending), "load")
                 with self._lock(namespace):
                     if not self._new_files([entry], namespace):
@@ -666,18 +768,20 @@ class SessionHistoryImporter:
                 file = BundleFile.load(self.bundle, entry, namespace=namespace)
                 self.failure_position = (index, len(pending), "classify")
                 classify_position = self.failure_position
-                candidates = classifier.classify(file.passages)
-                if getattr(classifier, "skipped", None):
-                    raise RegistryError("classification incomplete for a session-history file")
-                unresolved = getattr(classifier, "unresolved", {})
-                unresolved_count = (
-                    sum(
+                unresolved_count = 0
+                if _is_answer(entry.source_id):
+                    candidates = [file.answer_candidate()]
+                else:
+                    assert classifier is not None
+                    passages = file.passages(self._suffix_start(file.revision))
+                    candidates = classifier.classify(passages)
+                    if getattr(classifier, "skipped", None):
+                        raise RegistryError("classification incomplete for a session-history file")
+                    unresolved = getattr(classifier, "unresolved", {})
+                    unresolved_count = sum(
                         decision_llm.passage_hash(passage.text) in unresolved
-                        for passage in file.passages
+                        for passage in passages
                     )
-                    if unresolved
-                    else 0
-                )
                 self.failure_position = (index, len(pending), "record")
                 with self._lock(namespace):
                     if not self._new_files([entry], namespace):
