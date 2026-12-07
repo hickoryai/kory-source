@@ -650,6 +650,31 @@ async def test_agent_search_tool_reports_more_matches(
     assert json.loads(result["content"][0]["text"]) == payload
 
 
+@pytest.mark.parametrize(("match_count", "has_more"), [(100, False), (101, True)])
+async def test_agent_search_tool_reports_more_matches_at_the_limit_cap(
+    mcp_client, reg, match_count, has_more
+):
+    for index in range(match_count):
+        await reg.put_object(
+            claim(title=f"Garden plot {index}", body="Review garden access."), AGENT
+        )
+
+    result = rpc(
+        mcp_client,
+        token("agent", "codex-session-9", "gpt-5.5"),
+        "tools/call",
+        {
+            "name": "search_decisions",
+            "arguments": {"query": "garden", "limit": 500},
+        },
+    ).json()["result"]
+
+    assert result["isError"] is False
+    payload = result["structuredContent"]
+    assert len(payload["items"]) == 100
+    assert payload["has_more"] is has_more
+
+
 async def test_search_by_concept_and_symbol_without_prose(reg):
     obj = (
         await reg.put_object(claim(title="Zzz", body="Qqq", concepts=["App permissions"]), AGENT)
