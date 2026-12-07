@@ -783,6 +783,7 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
     assert names == {
         "put_decision",
         "search_decisions",
+        "get_live_decisions",
         "supersede_decision",
         "get_decision_chain",
         "link_anchor",
