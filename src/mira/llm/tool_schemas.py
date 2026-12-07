@@ -96,7 +96,8 @@ SUBMIT_REVIEW_TOOL = {
                     "type": "array",
                     "description": (
                         "1-3 most critical findings the fixing agent must handle first. "
-                        "Imperative text. Start with 'HUMAN ATTENTION:' when a human must decide."
+                        "Imperative text. Start with 'HUMAN ATTENTION:' when a human must decide. "
+                        "Do not mention CI, status checks, test runs, or checklist items about them."
                     ),
                     "items": {
                         "type": "object",
@@ -112,7 +113,8 @@ SUBMIT_REVIEW_TOOL = {
                     "type": "string",
                     "description": (
                         "Instructions for the fixing agent covering only the filed findings. "
-                        "Name files. No courtesy. Mark HUMAN ATTENTION findings."
+                        "Name files. No courtesy. Mark HUMAN ATTENTION findings. "
+                        "Do not mention CI, status checks, test runs, or checklist items about them."
                     ),
                 },
                 "metadata": {
@@ -231,13 +233,26 @@ SUBMIT_WALKTHROUGH_TOOL = {
         "parameters": {
             "type": "object",
             "properties": {
-                "summary": {"type": "string", "description": "Brief overall summary of the PR."},
+                "summary": {
+                    "type": "string",
+                    "description": (
+                        "Brief overall summary of the pull request. Do not mention CI, "
+                        "status checks, test runs, or checklist items about them."
+                    ),
+                },
                 "confidence_score": {
                     "type": "object",
                     "properties": {
                         "score": {"type": "integer", "minimum": 1, "maximum": 5},
                         "label": {"type": "string"},
-                        "reason": {"type": "string"},
+                        "reason": {
+                            "type": "string",
+                            "description": (
+                                "One sentence on the diff. Do not mention CI, status checks, "
+                                "test runs, or checklist items about them, and do not lower "
+                                "the score because of them."
+                            ),
+                        },
                     },
                     "required": ["score", "label", "reason"],
                 },

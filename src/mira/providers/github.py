@@ -47,6 +47,7 @@ from mira.providers.review_classification import (
     is_own_review,
     normalize_login,
 )
+from mira.review_text import any_ci_config, strip_check_status
 
 # Transient errors worth retrying — network issues and GitHub server errors.
 _RETRYABLE = (ConnectionError, TimeoutError, httpx.TransportError, GithubException)
@@ -532,8 +533,11 @@ class GitHubProvider(BaseProvider):
             return c.end_line if (c.end_line and c.end_line > c.line) else c.line
 
         review_comments: list[dict[str, str | int]] = []
-        for comment in result.comments:
+        posted_index: list[int] = []
+        for index, comment in enumerate(result.comments):
             body = _format_comment_body(comment, bot_name=bot_name)
+            if not body.strip():
+                continue
             if comment_prefix:
                 body = f"{comment_prefix}\n\n{body}"
             rc: dict[str, str | int] = {
@@ -547,13 +551,20 @@ class GitHubProvider(BaseProvider):
                 rc["line"] = comment.line
 
             review_comments.append(rc)
+            posted_index.append(index)
 
         if review_body is None:
             review_body = ""
-            if result.summary:
-                review_body = f"{REVIEW_SUMMARY_HEADING}\n\n{result.summary}"
+            summary = strip_check_status(
+                result.summary or "",
+                keep_file_defects=any_ci_config(c.path for c in result.comments),
+            )
+            if summary:
+                review_body = f"{REVIEW_SUMMARY_HEADING}\n\n{summary}"
             if result.key_issues:
                 review_body += _format_key_issues(result.key_issues)
+        if not review_comments and not (review_body or "").strip():
+            return []
         review_body = append_model_footer(review_body, result.actual_models)
         if review_footer_suffix:
             review_body += f"  \n{review_footer_suffix}"
@@ -629,7 +640,7 @@ class GitHubProvider(BaseProvider):
             # than /reviews. Inlines aren't grouped under a review object,
             # but they still show up on the PR.
             posted = 0
-            for i, rc in enumerate(review_comments):
+            for i, rc in zip(posted_index, review_comments, strict=True):
                 try:
                     kwargs: dict = {
                         "body": rc["body"],

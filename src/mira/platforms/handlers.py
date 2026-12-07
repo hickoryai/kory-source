@@ -25,6 +25,7 @@ from mira.llm.tool_schemas import SUBMIT_THREAD_REPLY_TOOL
 from mira.llm.utils import strip_code_fences, strip_think_blocks
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.mentions import strip_mentions
+from mira.review_text import is_ci_config_path, strip_check_status
 
 logger = logging.getLogger(__name__)
 
@@ -326,7 +327,10 @@ async def run_pr_command(
             pr_title=pr_info.title,
             pr_description=pr_info.description,
         )
-        response = await llm.complete(messages, json_mode=False)
+        response = strip_check_status(await llm.complete(messages, json_mode=False))
+        if not response.strip():
+            logger.info("Conversation reply on %s was only check status; not posting", pr_url)
+            return
         await provider.post_comment(pr_info, f"> @{actor} asked: {question}\n\n{response}")
         logger.info("Replied to comment on %s", pr_url)
 
@@ -384,7 +388,10 @@ async def run_thread_reply(
         return
 
     intent = str(data.get("intent", "other")).lower()
-    reply_text = str(data.get("reply", "")).strip()
+    reply_text = strip_check_status(
+        str(data.get("reply", "")).strip(),
+        keep_file_defects=is_ci_config_path(comment_path),
+    )
     if not reply_text:
         logger.warning("Free-form thread reply: empty reply (intent=%s). Skipping.", intent)
         return

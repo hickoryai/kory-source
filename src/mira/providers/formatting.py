@@ -12,6 +12,7 @@ import html
 import re
 
 from mira.models import KeyIssue, ReviewComment, Severity
+from mira.review_text import is_ci_config_path, strip_check_status
 
 # Heading on the review summary comment. Older posts used the legacy heading;
 # callers that recognize a summary must accept both.
@@ -125,6 +126,14 @@ def is_review_summary_body(body: str) -> bool:
 
 def format_key_issues(key_issues: list[KeyIssue]) -> str:
     """Format key issues as fix instructions for the agent reading the review."""
+    rows: list[str] = []
+    for ki in key_issues:
+        issue = strip_check_status(ki.issue, keep_file_defects=is_ci_config_path(ki.path))
+        if not issue.strip():
+            continue
+        rows.append(f"| :red_circle: | {issue} | `{ki.path}:{ki.line}` |")
+    if not rows:
+        return ""
     lines = [
         "",
         "",
@@ -136,9 +145,8 @@ def format_key_issues(key_issues: list[KeyIssue]) -> str:
         "",
         "| | Fix | Location |",
         "|---|---|---|",
+        *rows,
     ]
-    for ki in key_issues:
-        lines.append(f"| :red_circle: | {ki.issue} | `{ki.path}:{ki.line}` |")
     return "\n".join(lines)
 
 
@@ -217,7 +225,16 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
     """
     label = _CATEGORY_DISPLAY.get(comment.category, ("\U0001f4cc", "Note"))[1]
     badge = _SEVERITY_BADGE.get(comment.severity, "")
-    attention, cleaned = _hoist_human_attention(comment.body or "", comment.agent_prompt or "")
+    keep = is_ci_config_path(comment.path)
+    title = strip_check_status(comment.title, keep_file_defects=keep)
+    body_in = strip_check_status(comment.body or "", keep_file_defects=keep)
+    prompt_in = strip_check_status(comment.agent_prompt or "", keep_file_defects=keep)
+    suggestion_in = (
+        strip_check_status(comment.suggestion, keep_file_defects=keep) if comment.suggestion else ""
+    )
+    if not any(part.strip() for part in (title, body_in, prompt_in, suggestion_in)):
+        return ""
+    attention, cleaned = _hoist_human_attention(body_in, prompt_in)
     body_text = cleaned[0]
     prompt_text = cleaned[1]
 
@@ -232,15 +249,16 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
     if badge:
         parts.append(badge)
     parts.append("")
-    parts.append(f"**{comment.title}**")
-    parts.append("")
+    if title.strip():
+        parts.append(f"**{title}**")
+        parts.append("")
     parts.append(f"Fix `{_location(comment)}`.")
     if body_text:
         parts.append("")
         parts.append(body_text)
 
-    if comment.suggestion:
-        clean_suggestion = html.unescape(comment.suggestion)
+    if suggestion_in.strip():
+        clean_suggestion = html.unescape(suggestion_in)
         clean_suggestion = _strip_suggestion_fences(clean_suggestion)
         # Close any unbalanced fence in the body so it doesn't swallow the suggestion.
         _close_open_fences(parts)
@@ -250,8 +268,8 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
         parts.append("```")
 
     if prompt_text:
-        if comment.suggestion:
-            prompt_text += f"\n\nApply this code change:\n\n{html.unescape(comment.suggestion)}"
+        if suggestion_in.strip():
+            prompt_text += f"\n\nApply this code change:\n\n{html.unescape(suggestion_in)}"
 
         # A fenced block (not <pre>) — GitHub 422'd on <pre>-wrapped prompts.
         max_run = 0

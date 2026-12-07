@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from mira.models import OpenPRRef, PRFingerprint, PRInfo
+from mira.review_text import independent_of_checks_rule
 
 # Keep candidate bodies from blowing up the prompt — the title plus the lede of
 # the description carries the intent; the full body rarely adds signal.
@@ -28,6 +29,7 @@ def build_overlap_prompt(
     relative to the PR under review and returns a JSON verdict per candidate.
     """
     system = (
+        f"{independent_of_checks_rule()}\n\n"
         "You are a code-review assistant judging whether two open pull requests "
         "are stepping on each other. For each candidate PR, decide its "
         "relationship to the PR under review and classify it as one of:\n"

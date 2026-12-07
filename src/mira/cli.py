@@ -16,6 +16,7 @@ from mira.core.engine import ReviewEngine
 from mira.exceptions import MiraError
 from mira.llm import create_llm
 from mira.models import ReviewResult, Severity
+from mira.review_text import any_ci_config, is_ci_config_path, strip_check_status
 
 
 def _format_text(result: ReviewResult) -> str:
@@ -42,22 +43,38 @@ def _format_text(result: ReviewResult) -> str:
         lines.append("---")
         lines.append("")
 
-    if result.summary:
-        lines.append(result.summary)
+    summary = strip_check_status(
+        result.summary or "",
+        keep_file_defects=any_ci_config(c.path for c in result.comments),
+    )
+    if summary:
+        lines.append(summary)
         lines.append("")
 
-    if not result.comments:
+    visible = []
+    for c in result.comments:
+        keep = is_ci_config_path(c.path)
+        title = strip_check_status(c.title, keep_file_defects=keep)
+        body = strip_check_status(c.body or "", keep_file_defects=keep)
+        suggestion = (
+            strip_check_status(c.suggestion, keep_file_defects=keep) if c.suggestion else ""
+        )
+        if not any(part.strip() for part in (title, body, suggestion)):
+            continue
+        visible.append((c, title, body, suggestion))
+
+    if not visible:
         lines.append("No issues found.")
         return "\n".join(lines)
 
-    for i, c in enumerate(result.comments, 1):
-        lines.append(f"{i}. [{c.severity.name}] {c.path}:{c.line} — {c.title}")
-        lines.append(f"   {c.body}")
-        if c.suggestion:
-            lines.append(f"   Suggestion: {c.suggestion}")
+    for i, (c, title, body, suggestion) in enumerate(visible, 1):
+        lines.append(f"{i}. [{c.severity.name}] {c.path}:{c.line} — {title}")
+        lines.append(f"   {body}")
+        if suggestion:
+            lines.append(f"   Suggestion: {suggestion}")
         lines.append("")
 
-    lines.append(f"Reviewed {result.reviewed_files} files, {len(result.comments)} comments.")
+    lines.append(f"Reviewed {result.reviewed_files} files, {len(visible)} comments.")
     if result.token_usage:
         lines.append(f"Tokens used: {result.token_usage.get('total_tokens', 0)}")
 
@@ -72,11 +89,14 @@ def _format_json(result: ReviewResult) -> str:
         groups: dict[str, list[dict[str, str]]] = {}
         for fc in result.walkthrough.file_changes:
             label = fc.group or "Other"
+            description = strip_check_status(
+                fc.description, keep_file_defects=is_ci_config_path(fc.path)
+            )
             groups.setdefault(label, []).append(
                 {
                     "path": fc.path,
                     "change_type": fc.change_type.value,
-                    "description": fc.description,
+                    "description": description,
                 }
             )
         effort_data = None
@@ -86,30 +106,44 @@ def _format_json(result: ReviewResult) -> str:
                 "label": result.walkthrough.effort.label,
                 "minutes": result.walkthrough.effort.minutes,
             }
+        keep_files = any_ci_config(fc.path for fc in result.walkthrough.file_changes)
         walkthrough_data = {
-            "summary": result.walkthrough.summary,
+            "summary": strip_check_status(result.walkthrough.summary, keep_file_defects=keep_files),
             "change_groups": [{"label": label, "files": files} for label, files in groups.items()],
             "effort": effort_data,
             "sequence_diagram": result.walkthrough.sequence_diagram,
         }
 
-    data = {
-        "summary": result.summary,
-        "walkthrough": walkthrough_data,
-        "comments": [
+    comments = []
+    for c in result.comments:
+        keep = is_ci_config_path(c.path)
+        title = strip_check_status(c.title, keep_file_defects=keep)
+        body = strip_check_status(c.body or "", keep_file_defects=keep)
+        suggestion = (
+            strip_check_status(c.suggestion, keep_file_defects=keep) if c.suggestion else None
+        )
+        if not any(part and part.strip() for part in (title, body, suggestion)):
+            continue
+        comments.append(
             {
                 "path": c.path,
                 "line": c.line,
                 "end_line": c.end_line,
                 "severity": c.severity.name.lower(),
                 "category": c.category,
-                "title": c.title,
-                "body": c.body,
+                "title": title,
+                "body": body,
                 "confidence": c.confidence,
-                "suggestion": c.suggestion,
+                "suggestion": suggestion,
             }
-            for c in result.comments
-        ],
+        )
+    data = {
+        "summary": strip_check_status(
+            result.summary or "",
+            keep_file_defects=any_ci_config(c.path for c in result.comments),
+        ),
+        "walkthrough": walkthrough_data,
+        "comments": comments,
         "reviewed_files": result.reviewed_files,
         "token_usage": result.token_usage,
     }

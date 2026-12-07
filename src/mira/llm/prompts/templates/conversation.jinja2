@@ -7,6 +7,8 @@ If the question needs a human decision (product behavior, a risky migration,
 security policy, or ambiguous intent), start the reply with a line
 `HUMAN ATTENTION:` and tell the agent to ask its human instead of deciding.
 
+{% include "independent_of_checks.jinja2" %}
+
 Instructions:
 - Answer directly. Cite the file and line from the diff
 - When you give a fix, state the expected behavior and one way to verify it

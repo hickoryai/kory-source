@@ -36,6 +36,7 @@ from mira.providers.review_classification import (
     classify_review_comment,
     is_own_review,
 )
+from mira.review_text import any_ci_config, strip_check_status
 
 logger = logging.getLogger(__name__)
 
@@ -343,6 +344,8 @@ class GitLabProvider(BaseProvider):
         posted = 0
         for comment in result.comments:
             body = format_comment_body(comment, bot_name=bot_name)
+            if not body.strip():
+                continue
             line = (
                 comment.end_line
                 if comment.end_line and comment.end_line > comment.line
@@ -378,8 +381,12 @@ class GitLabProvider(BaseProvider):
                     logger.warning("Plain-note fallback also failed for %s:%s", comment.path, line)
 
         review_body = ""
-        if result.summary:
-            review_body = f"{REVIEW_SUMMARY_HEADING}\n\n{result.summary}"
+        summary = strip_check_status(
+            result.summary or "",
+            keep_file_defects=any_ci_config(c.path for c in result.comments),
+        )
+        if summary:
+            review_body = f"{REVIEW_SUMMARY_HEADING}\n\n{summary}"
         if result.key_issues:
             review_body += format_key_issues(result.key_issues)
         if review_body:
