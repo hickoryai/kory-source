@@ -46,7 +46,7 @@ LINEAR_STREAMS = ("issues", "comments", "documents")
 LINEAR_THRESHOLD_SECONDS = 45 * 60
 # The sweeps the Linear importer runs (``linear.SWEEPS``) and the age of the
 # last completed pass after which one is stale: four missed six-hour passes.
-LINEAR_SWEEPS = ("document_reconcile", "relation_reconcile")
+LINEAR_SWEEPS = ("document_reconcile", "relation_reconcile", "comment_reconcile")
 LINEAR_SWEEP_THRESHOLD_SECONDS = 24 * 3600
 GIT_THRESHOLD_SECONDS = 30 * 60
 SESSION_SYSTEM = "session_history"
