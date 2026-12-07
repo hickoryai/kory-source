@@ -5,6 +5,8 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass, field
 
+REPOSITORY_CHECK_PASS = "repository-check"
+
 WALKTHROUGH_MARKER = "<!-- mira-walkthrough -->"
 WALKTHROUGH_HEADING = "## Kory Source PR Walkthrough"
 PR_SUMMARY_START = "<!-- mira-pr-summary-start -->"
@@ -459,6 +461,7 @@ class PRInfo:
     # and surfaced (with avatar) in the activity dashboard.
     author: str = ""
     author_avatar_url: str = ""
+    base_sha: str = ""
 
 
 @dataclass

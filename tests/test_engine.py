@@ -22,6 +22,7 @@ from mira.core.engine import (
 from mira.core.threads import _extract_sections
 from mira.llm.provider import LLMProvider
 from mira.models import (
+    REPOSITORY_CHECK_PASS,
     WALKTHROUGH_MARKER,
     FileChangeType,
     FileDiff,
@@ -141,6 +142,43 @@ def mock_provider(sample_diff_text: str) -> AsyncMock:
 
 
 class TestReviewEngine:
+    @pytest.mark.asyncio
+    async def test_repository_findings_share_delta_and_status_guards(
+        self, mock_llm, mock_provider, sample_diff_text, monkeypatch
+    ):
+        from mira.providers.formatting import format_comment_body
+
+        info = mock_provider.get_pr_info.return_value
+        info.head_sha = "a" * 40
+        repo_finding = ReviewComment(
+            path=parse_diff(sample_diff_text).files[0].path,
+            line=1,
+            end_line=None,
+            severity=Severity.WARNING,
+            category="repository-rule",
+            title="Verify the input",
+            body=(
+                "The description promises tests that are missing from this diff. "
+                "CI stays red until that PR merges. "
+                "Reject empty input before saving."
+            ),
+            confidence=0.95,
+            source_pass=REPOSITORY_CHECK_PASS,
+        )
+        repository_pass = AsyncMock(return_value=([repo_finding], []))
+        monkeypatch.setattr("mira.core.engine.repository_review_pass", repository_pass)
+        config = MiraConfig()
+        config.review.self_critique = False
+        engine = ReviewEngine(config=config, llm=mock_llm, provider=mock_provider)
+        result = await engine.review_snapshot(info, sample_diff_text, incremental=True)
+
+        assert repository_pass.await_args.kwargs["incremental"] is True
+        finding = next(c for c in result.comments if c.source_pass == REPOSITORY_CHECK_PASS)
+        assert "missing from this diff" not in finding.body
+        rendered = format_comment_body(finding)
+        assert "CI stays red" not in rendered
+        assert "Reject empty input before saving." in rendered
+
     @pytest.mark.asyncio
     async def test_review_diff(self, mock_llm: LLMProvider, sample_diff_text: str):
         engine = ReviewEngine(config=MiraConfig(), llm=mock_llm)

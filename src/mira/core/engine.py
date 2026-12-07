@@ -30,10 +30,11 @@ from mira.core.passes import (
     self_critique,
 )
 from mira.core.priority import rank_files
+from mira.core.repository_checks import repository_review_pass
+from mira.core.review_entrypoints import _review_diff_internal, review_snapshot
 from mira.core.threads import resolve_verified_threads, short_thread_description
 from mira.delta_scope import (
-    scrub_comment,
-    scrub_key_issue,
+    scrub_delta_findings,
     scrub_walkthrough,
     strip_description_completeness,
 )
@@ -573,6 +574,7 @@ class ReviewEngine:
 
         pr_info = await self.provider.get_pr_info(pr_url)
         self._pr_info = pr_info
+        self._repository_review_base = pr_info.base_sha or pr_info.base_branch
 
         async def _resolve_threads() -> tuple[
             int, int, list[UnresolvedThread], list[ThreadDecision]
@@ -698,6 +700,7 @@ class ReviewEngine:
                             len(incremental),
                         )
                         diff_text = incremental
+                        self._repository_review_base = last_sha
                         reviewing_delta = True
                     else:
                         logger.info(
@@ -1075,71 +1078,8 @@ class ReviewEngine:
         """Review a diff from stdin — no provider needed."""
         return await self._review_diff_internal(diff_text)
 
-    async def review_snapshot(
-        self,
-        pr_info: PRInfo,
-        diff_text: str,
-        *,
-        team_conventions: str = "",
-        extra_custom_rules: list[dict[str, str]] | None = None,
-        previous_result: ReviewResult | None = None,
-        full_diff_text: str = "",
-        incremental: bool = False,
-    ) -> ReviewResult:
-        """Review one frozen diff. Posts nothing and records no review history."""
-        self._pr_info = pr_info
-        return await self._review_diff_internal(
-            diff_text,
-            pr_title=pr_info.title,
-            pr_description=pr_info.description,
-            team_conventions=team_conventions,
-            extra_custom_rules=extra_custom_rules,
-            previous_result=previous_result,
-            full_diff_text=full_diff_text,
-            incremental=incremental,
-        )
-
-    async def _review_diff_internal(
-        self,
-        diff_text: str,
-        pr_title: str = "",
-        pr_description: str = "",
-        existing_comments: list[UnresolvedThread] | None = None,
-        on_walkthrough_ready: Callable[[WalkthroughResult | None], Awaitable[None]] | None = None,
-        review_round: int = 1,
-        resolved_threads: list[dict] | None = None,
-        team_conventions: str = "",
-        extra_custom_rules: list[dict[str, str]] | None = None,
-        previous_result: ReviewResult | None = None,
-        full_diff_text: str = "",
-        incremental: bool = False,
-    ) -> ReviewResult:
-        """Run the review and keep the seat-reported models that produced it."""
-        from mira.llm.model_name import stop_model_watch, watch_actual_models
-
-        collected: list[str] = []
-        token = watch_actual_models(collected)
-        try:
-            result = await self._review_diff_pipeline(
-                diff_text,
-                pr_title=pr_title,
-                pr_description=pr_description,
-                existing_comments=existing_comments,
-                on_walkthrough_ready=on_walkthrough_ready,
-                review_round=review_round,
-                resolved_threads=resolved_threads,
-                team_conventions=team_conventions,
-                extra_custom_rules=extra_custom_rules,
-                previous_result=previous_result,
-                full_diff_text=full_diff_text,
-                incremental=incremental,
-            )
-        finally:
-            stop_model_watch(token)
-        result.actual_models = list(
-            dict.fromkeys((previous_result.actual_models if previous_result else []) + collected)
-        )
-        return result
+    review_snapshot = review_snapshot
+    _review_diff_internal = _review_diff_internal
 
     async def _review_diff_pipeline(
         self,
@@ -1656,8 +1596,24 @@ class ReviewEngine:
             dependency_comments,
             osv_comments,
             secrets_comments,
+            (repository_comments, repository_rules),
         ) = await _asyncio.gather(
-            review_task, security_task, dependency_task, osv_task, secrets_task
+            review_task,
+            security_task,
+            dependency_task,
+            osv_task,
+            secrets_task,
+            repository_review_pass(
+                self.llm,
+                self.provider,
+                info,
+                filtered,
+                patch.files,
+                getattr(self, "_repository_review_base", None),
+                pr_description,
+                incremental=incremental,
+                audit=audit,
+            ),
         )
 
         all_comments: list[ReviewComment] = []
@@ -1677,33 +1633,12 @@ class ReviewEngine:
         all_comments.extend(osv_comments)
         audit.append({"stage": "drafted", "chunk": "secrets", "count": len(secrets_comments)})
         all_comments.extend(secrets_comments)
+        all_comments.extend(repository_comments)
 
         if incremental:
-            kept_comments = []
-            dropped_comments = 0
-            for comment in all_comments:
-                scrubbed = scrub_comment(comment)
-                if scrubbed is None:
-                    dropped_comments += 1
-                    continue
-                kept_comments.append(scrubbed)
-            if dropped_comments:
-                logger.info(
-                    "Dropped %d incremental completeness comment(s)",
-                    dropped_comments,
-                )
-            all_comments = kept_comments
-            kept_issues: list[KeyIssue] = []
-            for issue in all_key_issues:
-                kept_issue = scrub_key_issue(issue)
-                if kept_issue is not None:
-                    kept_issues.append(kept_issue)
-            all_key_issues = kept_issues
-            summaries = [
-                text
-                for text in (strip_description_completeness(part) for part in summaries)
-                if text.strip()
-            ]
+            all_comments, all_key_issues, summaries = scrub_delta_findings(
+                all_comments, all_key_issues, summaries
+            )
 
         if previous_result is not None:
             all_comments = previous_result.comments + all_comments
@@ -1759,7 +1694,7 @@ class ReviewEngine:
                     self.llm,
                     final_comments,
                     learned_rules=learned_rules or None,
-                    custom_rules=custom_rules or None,
+                    custom_rules=(custom_rules + repository_rules) or None,
                     indexing_llm=self.indexing_llm,
                     diff_files=critique_files,
                     audit=audit,

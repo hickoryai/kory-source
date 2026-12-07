@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from mira.config import FilterConfig
-from mira.models import ReviewComment, Severity
+from mira.models import REPOSITORY_CHECK_PASS, ReviewComment, Severity
 
 
 def _jaccard_similarity(a: str, b: str) -> float:
@@ -142,18 +142,28 @@ def filter_noise(
     def _floor(c: ReviewComment) -> float:
         return max(confidence_floor, category_floors.get(c.category, 0.0))
 
-    result = [c for c in comments if c.confidence >= _floor(c)]
+    result = [
+        c for c in comments if c.source_pass == REPOSITORY_CHECK_PASS or c.confidence >= _floor(c)
+    ]
     if config.drop_test_coverage_requests:
         result = drop_test_coverage_requests(result)
-    result = [c for c in result if c.severity >= min_severity]
+    result = [
+        c for c in result if c.source_pass == REPOSITORY_CHECK_PASS or c.severity >= min_severity
+    ]
     result.sort(key=lambda c: (c.severity, c.confidence), reverse=True)
     result = _deduplicate(result)
 
     # Split: blockers + warnings always post; suggestions + nitpicks share
     # the cap so they can't drown out real findings.
-    urgent = [c for c in result if c.severity >= Severity.WARNING]
-    low_priority = [c for c in result if c.severity < Severity.WARNING]
-    return urgent + low_priority[: config.max_comments]
+    kept = []
+    low_priority = 0
+    for comment in result:
+        if comment.severity < Severity.WARNING and comment.source_pass != REPOSITORY_CHECK_PASS:
+            if low_priority >= config.max_comments:
+                continue
+            low_priority += 1
+        kept.append(comment)
+    return kept
 
 
 def drop_already_posted(

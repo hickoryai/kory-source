@@ -97,6 +97,18 @@ class BaseProvider(abc.ABC):
         """Fetch file content at a specific ref."""
         return ""
 
+    async def get_default_branch_file(self, pr_info: PRInfo, path: str) -> str | None:
+        """Read a file on the base repository's default branch."""
+        return None
+
+    async def get_review_base_file(self, pr_info: PRInfo, path: str, ref: str) -> str:
+        """Read file content from the old side of a review comparison."""
+        return await self.get_file_content(pr_info, path, ref)
+
+    async def get_review_merge_base(self, pr_info: PRInfo, base: str) -> str:
+        """The commit that supplies old-side line numbers for a comparison."""
+        return base
+
     async def get_repo_permission(
         self,
         owner: str,

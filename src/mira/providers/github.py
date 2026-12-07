@@ -275,6 +275,7 @@ class GitHubProvider(BaseProvider):
                 owner=owner,
                 repo=repo,
                 head_sha=pr.head.sha or "",
+                base_sha=pr.base.sha or "",
                 author=(user.login or "") if user else "",
                 author_avatar_url=(user.avatar_url or "") if user else "",
             )
@@ -1075,6 +1076,14 @@ class GitHubProvider(BaseProvider):
 
     async def get_file_content(self, pr_info: PRInfo, path: str, ref: str) -> str:
         """Fetch file content at a specific ref via the REST API."""
+        content = await self._read_content(pr_info, path, ref)
+        assert content is not None
+        return content
+
+    async def get_default_branch_file(self, pr_info: PRInfo, path: str) -> str | None:
+        return await self._read_content(pr_info, path, None)
+
+    async def _read_content(self, pr_info: PRInfo, path: str, ref: str | None) -> str | None:
         url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/contents/{path}"
         token = await self._resolve_token()
         headers = {
@@ -1083,11 +1092,16 @@ class GitHubProvider(BaseProvider):
         }
 
         @_retry_transient
-        async def _fetch() -> str:
+        async def _fetch() -> str | None:
             async with httpx.AsyncClient() as client:
                 resp = await client.get(
-                    url, headers=headers, params={"ref": ref}, follow_redirects=True
+                    url,
+                    headers=headers,
+                    params=None if ref is None else {"ref": ref},
+                    follow_redirects=True,
                 )
+                if ref is None and resp.status_code == 404:
+                    return None
                 resp.raise_for_status()
                 data = resp.json()
                 content = data.get("content", "")
@@ -1099,6 +1113,27 @@ class GitHubProvider(BaseProvider):
             raise
         except Exception as e:
             raise ProviderError(f"Failed to fetch file content: {e}") from e
+
+    async def get_review_merge_base(self, pr_info: PRInfo, base: str) -> str:
+        if base == pr_info.head_sha:
+            return base
+        token = await self._resolve_token()
+        url = (
+            f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}"
+            f"/compare/{base}...{pr_info.head_sha}"
+        )
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                url,
+                headers={
+                    "Authorization": f"token {token}",
+                    "Accept": "application/vnd.github+json",
+                },
+                params={"per_page": 1},
+                follow_redirects=True,
+            )
+            response.raise_for_status()
+            return response.json()["merge_base_commit"]["sha"]
 
     async def resolve_threads(self, pr_info: PRInfo, thread_ids: list[str]) -> int:
         """Resolve review threads by ID. Returns count of successfully resolved."""

@@ -62,6 +62,10 @@ async def agentic_review_loop(
     llm: LLMProviderProtocol,
     messages: list[dict],
     executor: object,
+    *,
+    max_steps: int = AGENTIC_MAX_STEPS,
+    max_lookups: int = AGENTIC_MAX_LOOKUPS,
+    submit_tool: dict | None = None,
 ) -> str:
     """Run an agentic tool-use loop until the LLM submits a review.
 
@@ -76,7 +80,7 @@ async def agentic_review_loop(
     """
     from mira.llm.agentic_tools import AGENTIC_TOOLS
 
-    tools = [*AGENTIC_TOOLS, SUBMIT_REVIEW_TOOL]
+    tools = [*AGENTIC_TOOLS, submit_tool or SUBMIT_REVIEW_TOOL]
     convo: list[dict] = [dict(m) for m in messages]
     if convo and convo[0].get("role") == "system":
         convo[0]["content"] = (
@@ -90,12 +94,12 @@ async def agentic_review_loop(
             "fetch what you specifically need. Skip the tools entirely if "
             "the diff alone is enough. Request every lookup you need in the "
             "same step: they all run, and all results come back together. "
-            f"You get at most {AGENTIC_MAX_LOOKUPS} lookups for this review. "
+            f"You get at most {max_lookups} lookups for this review. "
             "Once you're ready, call `submit_review` with all your findings."
         )
 
     try:
-        return await _agentic_steps(llm, convo, executor, tools)
+        return await _agentic_steps(llm, convo, executor, tools, max_steps, max_lookups)
     finally:
         # A provider that keeps one session per transcript closes it here.
         end = getattr(type(llm), "end_agentic", None)
@@ -107,10 +111,15 @@ async def agentic_review_loop(
 
 
 async def _agentic_steps(
-    llm: LLMProviderProtocol, convo: list[dict], executor: object, tools: list[dict]
+    llm: LLMProviderProtocol,
+    convo: list[dict],
+    executor: object,
+    tools: list[dict],
+    max_steps: int,
+    max_lookups: int,
 ) -> str:
     lookups = 0
-    for step in range(AGENTIC_MAX_STEPS):
+    for step in range(max_steps):
         try:
             msg = await llm.complete_agentic(convo, tools=tools)
         except Exception as exc:
@@ -144,9 +153,9 @@ async def _agentic_steps(
         for call in tool_calls:
             fn = call.get("function") or {}
             name = fn.get("name") or ""
-            if lookups >= AGENTIC_MAX_LOOKUPS:
+            if lookups >= max_lookups:
                 tool_result = (
-                    f"[not run: this review's {AGENTIC_MAX_LOOKUPS}-lookup cap is used up; "
+                    f"[not run: this review's {max_lookups}-lookup cap is used up; "
                     "submit your review now]"
                 )
             else:

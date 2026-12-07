@@ -8,6 +8,7 @@ A full-diff review does not call this. Callers decide which round it is.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import replace
 
@@ -221,3 +222,36 @@ def scrub_walkthrough(walkthrough: WalkthroughResult | None) -> WalkthroughResul
         file_changes=files,
         confidence_score=confidence,
     )
+
+
+def scrub_delta_findings(
+    all_comments: list[ReviewComment], all_key_issues: list[KeyIssue], summaries: list[str]
+) -> tuple[list[ReviewComment], list[KeyIssue], list[str]]:
+    """Keep only findings that stay within the scope of an incremental diff."""
+    kept_comments = []
+    dropped_comments = 0
+    for comment in all_comments:
+        scrubbed = scrub_comment(comment)
+        if scrubbed is None:
+            dropped_comments += 1
+            continue
+        kept_comments.append(scrubbed)
+    if dropped_comments:
+        logging.getLogger(__name__).info(
+            "Dropped %d incremental completeness comment(s)",
+            dropped_comments,
+        )
+    all_comments = kept_comments
+    kept_issues: list[KeyIssue] = []
+    for issue in all_key_issues:
+        kept_issue = scrub_key_issue(issue)
+        if kept_issue is not None:
+            kept_issues.append(kept_issue)
+    all_key_issues = kept_issues
+    summaries = [
+        text
+        for text in (strip_description_completeness(part) for part in summaries)
+        if text.strip()
+    ]
+
+    return all_comments, all_key_issues, summaries
