@@ -32,6 +32,9 @@ These are illustrative — use your own judgment about whether two packages genu
 - **No nitpicks.** Distinct-purpose packages from the same author/ecosystem are fine. A dev-only tool overlapping a runtime dep is usually fine. When in doubt, stay silent.
 - **Set every comment's `category` to `dependency`** so they're recognised downstream.
 - For each comment, write an `agent_prompt` as one plain-text paragraph naming the file, line, the change (for example "remove the new dependency and migrate the call sites to <existing package>"), the expected result, and how to verify it. Start with `HUMAN ATTENTION:` when a human must choose which package to keep.
+{% if incremental %}
+{% include "delta_scope.jinja2" %}
+{% endif %}
 
 ## Output
 

@@ -1515,6 +1515,7 @@ class TestIncrementalDiff:
 
         async def fake_internal(self, diff_text, **kwargs):
             captured["diff_text"] = diff_text
+            captured["incremental"] = kwargs.get("incremental")
             from mira.models import ReviewResult
 
             return ReviewResult(comments=[], summary="")
@@ -1535,6 +1536,7 @@ class TestIncrementalDiff:
         assert args.args[1] == "OLD_SHA"
         assert args.args[2] == "HEAD_SHA"
         assert captured["diff_text"] == "INCR"
+        assert captured["incremental"] is True
 
     @pytest.mark.asyncio
     async def test_round_2_falls_back_to_full_diff_when_no_sha(self, monkeypatch):
@@ -1556,6 +1558,7 @@ class TestIncrementalDiff:
 
         async def fake_internal(self, diff_text, **kwargs):
             captured["diff_text"] = diff_text
+            captured["incremental"] = kwargs.get("incremental")
             from mira.models import ReviewResult
 
             return ReviewResult(comments=[], summary="")
@@ -1572,6 +1575,7 @@ class TestIncrementalDiff:
 
         mock_provider.get_compare_diff.assert_not_called()
         assert captured["diff_text"] == "FULL"
+        assert captured["incremental"] is False
 
     @pytest.mark.asyncio
     async def test_round_1_does_not_use_compare(self, monkeypatch):

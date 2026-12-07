@@ -224,6 +224,7 @@ class _Engine:
         self.pr_calls = 0
         self.skill_line = None
         self.last_diff = ""
+        self.last_incremental = False
         self.actual_models: list[str] = []
         self.llm = SimpleNamespace(close_conversations=AsyncMock())
 
@@ -232,6 +233,7 @@ class _Engine:
 
         self.skill_line = review_skill_line.get()
         self.last_diff = diff_text
+        self.last_incremental = bool(kwargs.get("incremental"))
         self.snapshot_calls += 1
         if self.write and self.provider is not None:
             self.provider.write_attempts.append(self.write)  # type: ignore[attr-defined]
@@ -533,6 +535,7 @@ async def test_later_head_reviews_the_delta_and_uses_stored_reviewer_company(
         poster=_post,
     )
     assert engine.last_diff == full.diff_text
+    assert engine.last_incremental is False
     assert engine.skill_line == "[router: skill=review-pr, prefer=grok|opus|sol]"
     incremental.assert_not_called()
 
@@ -577,6 +580,7 @@ async def test_later_head_reviews_the_delta_and_uses_stored_reviewer_company(
     )
     assert seen == [HEAD]
     assert later_engine.last_diff == delta_text
+    assert later_engine.last_incremental is True
     assert later_engine.skill_line == "[router: skill=review-pr, prefer=sol|opus|grok]"
     later_reader.posted_review_body.assert_not_awaited()
     assert poster.calls == [HEAD, HEAD_NEXT]

@@ -31,6 +31,12 @@ from mira.core.passes import (
 )
 from mira.core.priority import rank_files
 from mira.core.threads import resolve_verified_threads, short_thread_description
+from mira.delta_scope import (
+    scrub_comment,
+    scrub_key_issue,
+    scrub_walkthrough,
+    strip_description_completeness,
+)
 from mira.exceptions import MiraError, ResponseParseError
 from mira.index.context import build_code_context
 from mira.index.manifests import _is_lockfile_path, is_manifest
@@ -647,8 +653,10 @@ class ReviewEngine:
 
         # Round 2+ uses incremental diff to avoid re-flagging untouched files.
         # Overlap detection keeps the full diff — its fingerprint must cover the
-        # whole PR, not just the latest commits.
+        # whole PR, not just the latest commits. reviewing_delta is true only
+        # when the model is actually shown that delta, not a full-diff fallback.
         full_diff_text = diff_text
+        reviewing_delta = False
         if review_round >= 2 and pr_info.head_sha:
             try:
                 from mira.dashboard.api import _app_db
@@ -690,6 +698,7 @@ class ReviewEngine:
                             len(incremental),
                         )
                         diff_text = incremental
+                        reviewing_delta = True
                     else:
                         logger.info(
                             "Round %d: no new commits since %s on PR %s, skipping review",
@@ -732,6 +741,7 @@ class ReviewEngine:
                 review_round=review_round,
                 resolved_threads=resolved_thread_dicts or None,
                 team_conventions=team_conventions,
+                incremental=reviewing_delta,
             )
         except BaseException as exc:
             if overlap_task is not None:
@@ -1074,6 +1084,7 @@ class ReviewEngine:
         extra_custom_rules: list[dict[str, str]] | None = None,
         previous_result: ReviewResult | None = None,
         full_diff_text: str = "",
+        incremental: bool = False,
     ) -> ReviewResult:
         """Review one frozen diff. Posts nothing and records no review history."""
         self._pr_info = pr_info
@@ -1085,6 +1096,7 @@ class ReviewEngine:
             extra_custom_rules=extra_custom_rules,
             previous_result=previous_result,
             full_diff_text=full_diff_text,
+            incremental=incremental,
         )
 
     async def _review_diff_internal(
@@ -1100,6 +1112,7 @@ class ReviewEngine:
         extra_custom_rules: list[dict[str, str]] | None = None,
         previous_result: ReviewResult | None = None,
         full_diff_text: str = "",
+        incremental: bool = False,
     ) -> ReviewResult:
         """Run the review and keep the seat-reported models that produced it."""
         from mira.llm.model_name import stop_model_watch, watch_actual_models
@@ -1119,6 +1132,7 @@ class ReviewEngine:
                 extra_custom_rules=extra_custom_rules,
                 previous_result=previous_result,
                 full_diff_text=full_diff_text,
+                incremental=incremental,
             )
         finally:
             stop_model_watch(token)
@@ -1140,6 +1154,7 @@ class ReviewEngine:
         extra_custom_rules: list[dict[str, str]] | None = None,
         previous_result: ReviewResult | None = None,
         full_diff_text: str = "",
+        incremental: bool = False,
     ) -> ReviewResult:
         """Core review pipeline.
 
@@ -1220,10 +1235,14 @@ class ReviewEngine:
                     config=self.config,
                     pr_title=pr_title,
                     pr_description=pr_description,
+                    incremental=incremental,
                 )
                 wt_raw = await self.llm.walkthrough(wt_messages)
                 wt_parsed = parse_walkthrough_response(wt_raw)
-                return convert_to_walkthrough_result(wt_parsed)
+                walkthrough = convert_to_walkthrough_result(wt_parsed)
+                if incremental:
+                    walkthrough = scrub_walkthrough(walkthrough) or walkthrough
+                return walkthrough
             except Exception as exc:
                 logger.warning("Walkthrough generation failed, skipping: %s", exc)
                 return None
@@ -1444,6 +1463,7 @@ class ReviewEngine:
                         resolved_threads=resolved_threads,
                         team_conventions=team_conventions,
                         author_self_review=author_section,
+                        incremental=incremental,
                     )
 
                     def _parse(raw: str) -> tuple[list[ReviewComment], list[KeyIssue], str]:
@@ -1569,6 +1589,7 @@ class ReviewEngine:
                 pr_title,
                 security_llm=self.security_llm,
                 agentic_executor_factory=_security_executor_factory,
+                incremental=incremental,
             )
             if self.config.review.security_pass
             else _asyncio.sleep(0, result=[])
@@ -1609,6 +1630,7 @@ class ReviewEngine:
                 existing_packages,
                 pr_title,
                 indexing_llm=self.indexing_llm,
+                incremental=incremental,
             )
             if manifest_files
             else _asyncio.sleep(0, result=[])
@@ -1655,6 +1677,33 @@ class ReviewEngine:
         all_comments.extend(osv_comments)
         audit.append({"stage": "drafted", "chunk": "secrets", "count": len(secrets_comments)})
         all_comments.extend(secrets_comments)
+
+        if incremental:
+            kept_comments = []
+            dropped_comments = 0
+            for comment in all_comments:
+                scrubbed = scrub_comment(comment)
+                if scrubbed is None:
+                    dropped_comments += 1
+                    continue
+                kept_comments.append(scrubbed)
+            if dropped_comments:
+                logger.info(
+                    "Dropped %d incremental completeness comment(s)",
+                    dropped_comments,
+                )
+            all_comments = kept_comments
+            kept_issues: list[KeyIssue] = []
+            for issue in all_key_issues:
+                kept_issue = scrub_key_issue(issue)
+                if kept_issue is not None:
+                    kept_issues.append(kept_issue)
+            all_key_issues = kept_issues
+            summaries = [
+                text
+                for text in (strip_description_completeness(part) for part in summaries)
+                if text.strip()
+            ]
 
         if previous_result is not None:
             all_comments = previous_result.comments + all_comments
@@ -1740,6 +1789,8 @@ class ReviewEngine:
                 logger.warning("Summary regeneration failed, using original: %s", exc)
                 summary = original_summary or "No issues found."
             summary = cap_review_summary(summary)
+            if incremental:
+                summary = strip_description_completeness(summary)
         else:
             summary = ""
 
@@ -1766,6 +1817,8 @@ class ReviewEngine:
             except Exception as exc:
                 logger.warning("PR summary generation failed: %s", exc)
                 pr_summary_block = ""
+            if incremental and pr_summary_block:
+                pr_summary_block = strip_description_completeness(pr_summary_block)
 
         return ReviewResult(
             comments=final_comments,
