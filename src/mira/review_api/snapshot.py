@@ -87,6 +87,7 @@ class FrozenSnapshot:
             owner=self.meta.owner,
             repo=self.meta.repo,
             head_sha=self.meta.head_sha,
+            base_sha=self.meta.base_sha,
             author=self.meta.author,
         )
 
@@ -269,6 +270,13 @@ class SnapshotReader:
         content = resp.json().get("content", "")
         return base64.b64decode(content).decode("utf-8")
 
+    async def default_branch_file(self, path: str) -> str | None:
+        response = await self._get(f"/contents/{path}")
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return base64.b64decode(response.json()["content"]).decode("utf-8")
+
     async def tree(self, ref: str) -> list[str]:
         resp = await self._get(f"/git/trees/{ref}", params={"recursive": "1"})
         if resp.status_code >= 400:
@@ -383,6 +391,21 @@ class ReadOnlySnapshotProvider(BaseProvider):
         if self._reader is None:
             return ""
         return await self._reader.file_content(path, self._snapshot.meta.head_sha)
+
+    async def get_review_base_file(self, pr_info: PRInfo, path: str, ref: str) -> str:
+        if self._reader is None:
+            return ""
+        if ref != self._snapshot.merge_base_sha:
+            raise ProviderError("Old-side file read is outside the frozen comparison")
+        return await self._reader.file_content(path, ref)
+
+    async def get_default_branch_file(self, pr_info: PRInfo, path: str) -> str | None:
+        if self._reader is None:
+            return None
+        return await self._reader.default_branch_file(path)
+
+    async def get_review_merge_base(self, pr_info: PRInfo, base: str) -> str:
+        return self._snapshot.merge_base_sha
 
     async def get_repo_tree(self, pr_info: PRInfo, ref: str) -> list[str]:
         if self._reader is None:

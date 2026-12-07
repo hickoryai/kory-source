@@ -30,6 +30,7 @@ from mira.core.passes import (
     self_critique,
 )
 from mira.core.priority import rank_files
+from mira.core.repository_checks import repository_review_pass
 from mira.core.threads import resolve_verified_threads, short_thread_description
 from mira.exceptions import MiraError, ResponseParseError
 from mira.index.context import build_code_context
@@ -567,6 +568,7 @@ class ReviewEngine:
 
         pr_info = await self.provider.get_pr_info(pr_url)
         self._pr_info = pr_info
+        self._repository_review_base = pr_info.base_sha or pr_info.base_branch
 
         async def _resolve_threads() -> tuple[
             int, int, list[UnresolvedThread], list[ThreadDecision]
@@ -690,6 +692,7 @@ class ReviewEngine:
                             len(incremental),
                         )
                         diff_text = incremental
+                        self._repository_review_base = last_sha
                     else:
                         logger.info(
                             "Round %d: no new commits since %s on PR %s, skipping review",
@@ -1077,6 +1080,7 @@ class ReviewEngine:
     ) -> ReviewResult:
         """Review one frozen diff. Posts nothing and records no review history."""
         self._pr_info = pr_info
+        self._repository_review_base = pr_info.base_sha or pr_info.base_branch
         return await self._review_diff_internal(
             diff_text,
             pr_title=pr_info.title,
@@ -1574,6 +1578,20 @@ class ReviewEngine:
             else _asyncio.sleep(0, result=[])
         )
 
+        repository_rules_task = _asyncio.create_task(
+            repository_review_pass(
+                self.llm,
+                self.provider,
+                info,
+                filtered,
+                patch.files,
+                getattr(self, "_repository_review_base", info.base_sha or info.base_branch),
+                pr_description,
+            )
+            if self.provider is not None and info is not None and info.head_sha and filtered
+            else _asyncio.sleep(0, result=([], []))
+        )
+
         # Dependency-overlap pass: only when the PR touches a manifest file, so
         # most PRs pay nothing. When it does, fetch the repo's existing package
         # names from the index so the pass can spot a duplicate of one already
@@ -1634,8 +1652,14 @@ class ReviewEngine:
             dependency_comments,
             osv_comments,
             secrets_comments,
+            (repository_comments, repository_rules),
         ) = await _asyncio.gather(
-            review_task, security_task, dependency_task, osv_task, secrets_task
+            review_task,
+            security_task,
+            dependency_task,
+            osv_task,
+            secrets_task,
+            repository_rules_task,
         )
 
         all_comments: list[ReviewComment] = []
@@ -1655,6 +1679,11 @@ class ReviewEngine:
         all_comments.extend(osv_comments)
         audit.append({"stage": "drafted", "chunk": "secrets", "count": len(secrets_comments)})
         all_comments.extend(secrets_comments)
+        if repository_rules:
+            audit.append(
+                {"stage": "drafted", "chunk": "repository-check", "count": len(repository_comments)}
+            )
+            all_comments.extend(repository_comments)
 
         if previous_result is not None:
             all_comments = previous_result.comments + all_comments
@@ -1710,7 +1739,7 @@ class ReviewEngine:
                     self.llm,
                     final_comments,
                     learned_rules=learned_rules or None,
-                    custom_rules=custom_rules or None,
+                    custom_rules=(custom_rules + repository_rules) or None,
                     indexing_llm=self.indexing_llm,
                     diff_files=critique_files,
                     audit=audit,

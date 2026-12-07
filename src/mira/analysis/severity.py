@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
-from mira.models import ReviewComment, Severity
+from mira.models import REPOSITORY_CHECK_PASS, ReviewComment, Severity
 
 # Exploitable vulnerabilities — these deserve BLOCKER
 _EXPLOITABLE_KEYWORDS = [
@@ -71,6 +71,9 @@ def classify_severity(comment: ReviewComment) -> ReviewComment:
     - General security issues get upgraded to at least WARNING
     - Pure style issues get downgraded to at most NITPICK
     """
+    if comment.source_pass == REPOSITORY_CHECK_PASS:
+        return comment
+
     text = f"{comment.title} {comment.body}".lower()
     is_security = comment.category == "security"
 

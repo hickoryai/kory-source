@@ -1146,6 +1146,25 @@ class TestGetFileContent:
 
         assert result == file_text
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [200, 404])
+    async def test_rule_pack_reads_base_repository_default_branch(self, status):
+        provider = GitHubProvider("test-token")
+        info = _make_pr_info()
+
+        async def get(_client, url, *, params, **kwargs):
+            assert url.endswith(
+                f"/repos/{info.owner}/{info.repo}/contents/.github/review-rules.yml"
+            )
+            assert params is None  # GitHub resolves the base repository's default branch.
+            return httpx.Response(
+                status, json={"content": "cGFjaw=="}, request=httpx.Request("GET", url)
+            )
+
+        with patch.object(httpx.AsyncClient, "get", get):
+            content = await provider.get_default_branch_file(info, ".github/review-rules.yml")
+        assert content == ("pack" if status == 200 else None)
+
 
 class TestGetThreadIdForComment:
     def _make_provider(self) -> GitHubProvider:
