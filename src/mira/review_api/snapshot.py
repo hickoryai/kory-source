@@ -367,9 +367,18 @@ class ReadOnlySnapshotProvider(BaseProvider):
     the tree is the changed paths in the diff. Writes still raise.
     """
 
-    def __init__(self, reader: SnapshotReader | None, snapshot: FrozenSnapshot) -> None:  # type: ignore[override]
+    def __init__(
+        self,
+        reader: SnapshotReader | None,
+        snapshot: FrozenSnapshot,
+        *,
+        comparison_base_sha: str | None = None,
+        enable_repository_rules: bool = True,
+    ) -> None:
         self._reader = reader
         self._snapshot = snapshot
+        self._comparison_base_sha = comparison_base_sha or snapshot.merge_base_sha
+        self._enable_repository_rules = enable_repository_rules
         self.write_attempts: list[str] = []
 
     def _deny(self, op: str) -> ReadOnlyViolation:
@@ -395,17 +404,17 @@ class ReadOnlySnapshotProvider(BaseProvider):
     async def get_review_base_file(self, pr_info: PRInfo, path: str, ref: str) -> str:
         if self._reader is None:
             return ""
-        if ref != self._snapshot.merge_base_sha:
+        if ref != self._comparison_base_sha:
             raise ProviderError("Old-side file read is outside the frozen comparison")
         return await self._reader.file_content(path, ref)
 
     async def get_default_branch_file(self, pr_info: PRInfo, path: str) -> str | None:
-        if self._reader is None:
+        if self._reader is None or not self._enable_repository_rules:
             return None
         return await self._reader.default_branch_file(path)
 
     async def get_review_merge_base(self, pr_info: PRInfo, base: str) -> str:
-        return self._snapshot.merge_base_sha
+        return self._comparison_base_sha
 
     async def get_repo_tree(self, pr_info: PRInfo, ref: str) -> list[str]:
         if self._reader is None:

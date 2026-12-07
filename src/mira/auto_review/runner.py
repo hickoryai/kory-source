@@ -236,6 +236,7 @@ async def execute_request(
         result = None
         carried = None
         diff_text = snapshot.diff_text
+        comparison_base = snapshot.merge_base_sha
         prior = store.latest_posted_head(
             req.platform,
             req.owner,
@@ -247,6 +248,7 @@ async def execute_request(
             try:
                 delta = await reader.incremental(snapshot.meta, prior)
                 diff_text = _restrict_diff_to_paths(delta.diff_text, set(snapshot.changed_paths))
+                comparison_base = delta.merge_base_sha
             except SnapshotError as exc:
                 logger.info("auto review full fallback request=%s reason=%s", req.id, exc.code)
         while True:
@@ -266,7 +268,12 @@ async def execute_request(
             review_skill_line.set(
                 skill_line(role, prefer=routing.preference, exclude=routing.exclude)
             )
-            provider = ReadOnlySnapshotProvider(reader, snapshot)
+            provider = ReadOnlySnapshotProvider(
+                reader,
+                snapshot,
+                comparison_base_sha=comparison_base,
+                enable_repository_rules=role == "gate",
+            )
             engine = engine_factory(provider, seat_transport(store, req.id))
             kwargs: dict[str, Any] = (
                 {"previous_result": carried, "full_diff_text": snapshot.diff_text}
@@ -335,13 +342,15 @@ async def execute_request(
                         skill=req.skill,
                     )
                     carried = None
-                    diff_text = latest.diff_text
+                    next_diff_text = latest.diff_text
+                    next_comparison_base = latest.merge_base_sha
                     try:
                         delta = await reader.incremental(meta, snapshot.meta.head_sha)
                         carried = carry_findings(result, delta.diff_text, set(latest.changed_paths))
-                        diff_text = _restrict_diff_to_paths(
+                        next_diff_text = _restrict_diff_to_paths(
                             delta.diff_text, set(latest.changed_paths)
                         )
+                        next_comparison_base = delta.merge_base_sha
                     except SnapshotError as exc:
                         logger.info(
                             "auto review full fallback request=%s reason=%s", req.id, exc.code
@@ -364,6 +373,8 @@ async def execute_request(
                     if on_request_changed is not None:
                         on_request_changed(req)
                     snapshot = latest
+                    diff_text = next_diff_text
+                    comparison_base = next_comparison_base
                     advanced = True
                     break
                 store.supersede_queued_except(fresh, meta.head_sha)
