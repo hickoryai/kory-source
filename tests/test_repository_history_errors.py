@@ -449,6 +449,46 @@ def test_resume_retries_outage_entries_recorded_as_failed_by_an_older_batch(tmp_
         assert f"md:a.md: {legacy}" in resumed["errors"]
 
 
+WORKER_TIMEOUT = "import worker: timeout: http 504: session/prompt: session/prompt timed out"
+
+
+def _fail_timeout(provider):
+    async def transport(request):
+        raise RuntimeError(WORKER_TIMEOUT)
+
+    provider._transport = transport
+
+
+def test_shortened_worker_timeout_does_not_stop_the_batch(tmp_path, monkeypatch):
+    repo = _md_repo(tmp_path, ["a", "b", "c", "d", "e"])
+    monkeypatch.setattr("mira.registry.repository_history._GROUP_FILES", 1)
+    with rp.policy(rp.manifest(repositories=[{"id": "sample", "full_name": REPO}])):
+        reg, importer = _importer(tmp_path, repo, rp.operator())
+        importer.max_seconds = 40
+        _fail_timeout(importer.classifier._supplied_provider)
+        result = importer.run(apply=True)
+        assert result["per_source"]["md"]["nominated"] == 5
+        assert result["errors_by_type"].get("time_budget", 0) >= 5
+        assert "retryable_stop" not in result["errors_by_type"]
+        assert "failed" not in (ImportRuns(reg).get(result["run_id"])["checkpoint"] or {})
+
+
+def test_full_length_worker_timeout_still_stops_after_three_groups(tmp_path, monkeypatch):
+    repo = _md_repo(tmp_path, ["a", "b", "c", "d", "e"])
+    monkeypatch.setattr("mira.registry.repository_history._GROUP_FILES", 1)
+    with rp.policy(rp.manifest(repositories=[{"id": "sample", "full_name": REPO}])):
+        reg, importer = _importer(tmp_path, repo, rp.operator())
+        importer.max_seconds = 10_000
+        _fail_timeout(importer.classifier._supplied_provider)
+        result = importer.run(apply=True)
+        assert result["status"] == "incomplete"
+        assert result["per_source"]["md"]["nominated"] == 3
+        assert result["errors_by_type"] == {"classification_failure": 3, "retryable_stop": 1}
+        stored = ImportRuns(reg).get(result["run_id"])
+        assert "failed" not in stored["checkpoint"]
+        assert stored["checkpoint"]["done"] == []
+
+
 def test_batch_stops_after_three_consecutive_retryable_failures(tmp_path, monkeypatch):
     repo = _md_repo(tmp_path, ["a", "b", "c", "d", "e"])
     monkeypatch.setattr("mira.registry.repository_history._GROUP_FILES", 1)

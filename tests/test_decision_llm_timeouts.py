@@ -26,10 +26,12 @@ class Router:
         timeout_sizes: set[int] | None = None,
         timeout_at_or_below: int | None = None,
         fail_text: str | None = None,
+        fail_worker_timeout: bool = False,
     ):
         self.timeout_sizes = timeout_sizes or set()
         self.timeout_at_or_below = timeout_at_or_below
         self.fail_text = fail_text
+        self.fail_worker_timeout = fail_worker_timeout
         self.calls: list[list[dict]] = []
         self.traces = 0
         self.active = 0
@@ -51,6 +53,13 @@ class Router:
         self.peak = max(self.peak, self.active)
         try:
             await asyncio.sleep(0.01)
+            if self.fail_worker_timeout:
+                # The seat worker reports a prompt timeout as a failed completion,
+                # not as router_acp_timeout. Kind stays router_failed.
+                raise RouterTransportError(
+                    "import worker: timeout: http 504: session/prompt: session/prompt timed out",
+                    kind="router_failed",
+                )
             if len(passages) in self.timeout_sizes or (
                 self.timeout_at_or_below is not None
                 and request["body"]["timeout_seconds"] <= self.timeout_at_or_below
@@ -284,6 +293,79 @@ def test_deadline_reduced_timeout_is_not_cached_as_a_singleton_skip(tmp_path):
     subject.deadline = None
     router.timeout_at_or_below = None
     assert len(subject.classify(source)) == 1
+
+
+def test_worker_transport_stops_before_a_sub_30s_prompt(tmp_path, monkeypatch):
+    from tests import registry_policy as rp
+
+    monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
+    router = Router()
+    subject = classifier(tmp_path, router)
+    subject.corpus_id = rp.CORPUS
+    subject.worker_transport = True
+    subject.deadline = time.monotonic() + 20
+
+    with (
+        rp.policy(),
+        pytest.raises(RuntimeError, match="classification time budget reached"),
+    ):
+        subject.classify(passages(1))
+
+    assert router.calls == []
+    assert subject.skipped == {}
+
+
+def test_shortened_worker_timeout_is_the_time_budget(tmp_path):
+    router = Router(fail_worker_timeout=True)
+    subject = classifier(tmp_path, router)
+    subject.deadline = time.monotonic() + 40
+
+    with pytest.raises(RuntimeError, match="classification time budget reached"):
+        subject.classify(passages(1))
+
+    assert len(router.calls) == 1
+    assert subject.skipped == {}
+    assert subject.stats["llm_timeouts"] == 1
+
+
+def test_full_length_worker_timeout_stays_a_group_failure(tmp_path):
+    router = Router(fail_worker_timeout=True)
+    subject = classifier(tmp_path, router)
+    subject.deadline = time.monotonic() + 10_000
+
+    with pytest.raises(RuntimeError, match="import worker: timeout") as caught:
+        subject.classify(passages(1))
+
+    assert "time budget reached" not in str(caught.value)
+    assert subject.skipped == {}
+    assert subject.stats["llm_single_timeouts"] == 0
+
+
+def test_shortened_worker_timeout_uses_loaded_seat_timeout_without_a_supplied_provider(
+    tmp_path, monkeypatch
+):
+    router = Router(fail_worker_timeout=True)
+    subject = classifier(tmp_path, router)
+    built = subject._provider(timeout=40, retries=0)
+    subject._supplied_provider = None
+    subject.deadline = time.monotonic() + 40
+    monkeypatch.setattr(subject, "_provider", lambda **kwargs: built)
+
+    class _LLM:
+        router_acp_timeout_seconds = 900
+        router_acp_url = "https://router.example"
+        router_acp_token = "token"
+        router_acp_session = None
+
+    class _Cfg:
+        llm = _LLM()
+
+    monkeypatch.setattr("mira.config.load_config", lambda: _Cfg())
+
+    with pytest.raises(RuntimeError, match="classification time budget reached"):
+        subject.classify(passages(1))
+
+    assert subject.skipped == {}
 
 
 def test_singleton_timeout_is_auditable_in_import_coverage(tmp_path):
