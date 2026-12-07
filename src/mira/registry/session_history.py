@@ -621,17 +621,41 @@ class SessionHistoryImporter:
             raise RegistryError("session cutover is complete; the bundle contains a new revision")
         return pending
 
-    def _suffix_start(self, rev: SourceRevision) -> int:
-        if rev.source_type != "transcript":
-            return 0
-        previous = self.registry.db.execute(
-            "SELECT original_text FROM registry_source_revisions "
-            "WHERE source_system = ? AND source_type = ? AND source_id = ? "
-            "ORDER BY observed_at DESC, evidence_id DESC LIMIT 1",
-            (rev.source_system, rev.source_type, rev.source_id),
-        )
-        if previous and rev.original_text.startswith(previous[0][0]):
-            return len(previous[0][0])
+    def _previous_transcripts(
+        self, entries: list[BundleEntry], namespace: str
+    ) -> dict[str, tuple[str, int]]:
+        previous = {}
+        for system in SYSTEMS:
+            ids = [
+                f"{namespace}/{entry.source_id}"
+                for entry in entries
+                if entry.system == system
+                and entry.source_type == "transcript"
+                and not _is_answer(entry.source_id)
+            ]
+            for start in range(0, len(ids), 500):
+                batch = ids[start : start + 500]
+                marks = ", ".join("?" for _ in batch)
+                rows = self.registry.db.execute(
+                    "WITH ranked AS ("
+                    " SELECT evidence_id, ROW_NUMBER() OVER (PARTITION BY source_id"
+                    " ORDER BY observed_at DESC, evidence_id DESC) AS position"
+                    " FROM registry_source_revisions WHERE source_system = ?"
+                    f" AND source_type = 'transcript' AND source_id IN ({marks})"
+                    ") SELECT rev.source_id, rev.content_sha256, LENGTH(rev.original_text)"
+                    " FROM ranked JOIN registry_source_revisions rev USING (evidence_id)"
+                    " WHERE ranked.position = 1",
+                    (system, *batch),
+                )
+                previous.update((source_id, (checksum, size)) for source_id, checksum, size in rows)
+        return previous
+
+    @staticmethod
+    def _suffix_start(rev: SourceRevision, previous: dict[str, tuple[str, int]]) -> int:
+        if rev.source_id in previous:
+            checksum, size = previous[rev.source_id]
+            if size <= len(rev.original_text) and sha256_text(rev.original_text[:size]) == checksum:
+                return size
         return 0
 
     def _new_unavailable(
@@ -700,6 +724,7 @@ class SessionHistoryImporter:
         if not apply:
             pending = self._new_files(importable, namespace)
             self._new_unavailable(exceptions, namespace)
+            previous = self._previous_transcripts(pending, namespace)
             candidate_passages = 0
             seen = set()
             for entry in pending:
@@ -713,7 +738,7 @@ class SessionHistoryImporter:
                 candidate_passages += (
                     1
                     if _is_answer(entry.source_id)
-                    else len(file.passages(self._suffix_start(file.revision)))
+                    else len(file.passages(self._suffix_start(file.revision, previous)))
                 )
             return {**out, "new_revisions": len(seen), "candidate_passages": candidate_passages}
 
@@ -732,6 +757,7 @@ class SessionHistoryImporter:
                             cursor=checksum,
                         )
                     return {**out, "cutover": self._cutover(namespace)}
+                previous = self._previous_transcripts(pending, namespace)
                 classifier = None
                 if any(not _is_answer(entry.source_id) for entry in pending):
                     classifier = self.classifier or decision_llm.default_classifier(
@@ -773,7 +799,7 @@ class SessionHistoryImporter:
                     candidates = [file.answer_candidate()]
                 else:
                     assert classifier is not None
-                    passages = file.passages(self._suffix_start(file.revision))
+                    passages = file.passages(self._suffix_start(file.revision, previous))
                     candidates = classifier.classify(passages)
                     if getattr(classifier, "skipped", None):
                         raise RegistryError("classification incomplete for a session-history file")
