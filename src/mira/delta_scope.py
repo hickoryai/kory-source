@@ -15,9 +15,11 @@ from mira.models import KeyIssue, ReviewComment, WalkthroughResult
 
 # The description side of the claim. "the description" is the pull request
 # description in this prompt, which is the only description the model is given.
+# "the PR says" and "the PR body" come from posted review text on this repository.
 _DESCRIBED = re.compile(
     r"\b(?:pull request description|pr description|the description|"
-    r"described work|described tests|description promises|description promised)\b",
+    r"described work|described tests|description promises|description promised|"
+    r"(?:the )?(?:pr|pull request) body|the (?:pr|pull request) says)\b",
     re.IGNORECASE,
 )
 
@@ -33,7 +35,15 @@ _ABSENT = re.compile(
 )
 
 _FENCE = re.compile(r"```.*?```", re.DOTALL)
-_SPLIT = re.compile(r"((?<=[.!?])\s+|\n+)")
+_SENTENCE_END = re.compile(r"((?<=[.!?])\s+)")
+_LINE_BREAK = re.compile(r"(\n\s*)")
+# A line that starts its own block: a list item, heading, table row, quote or
+# fenced code. A newline before it ends the sentence even without punctuation.
+_BLOCK_START = re.compile(r"[ \t]*(?:[-*+][ \t]|\d+[.)][ \t]|#|\||>|\x00FENCE)")
+# A line that ends its own block: a heading, a table row, a label or bold
+# heading, or fenced code.
+_BLOCK_LINE = re.compile(r"[ \t]*(?:#|\||\x00FENCE)")
+_BLOCK_END = re.compile(r"(?::|\*\*|\||\x00)[ \t]*$")
 
 
 def _mask_fences(text: str) -> tuple[str, list[str]]:
@@ -51,6 +61,45 @@ def _unmask(text: str, fences: list[str]) -> str:
         return fences[int(match.group(1))]
 
     return re.sub(r"\x00FENCE(\d+)\x00", _restore, text)
+
+
+def _hard_break(separator: str, previous: str, following: str) -> bool:
+    if separator.count("\n") > 1:
+        return True
+    if _BLOCK_START.match(following):
+        return True
+    return bool(_BLOCK_LINE.match(previous) or _BLOCK_END.search(previous))
+
+
+def _split(text: str) -> list[str]:
+    """Split into alternating sentence and separator parts.
+
+    Sentences end at ``.``, ``!`` or ``?`` and at blank lines. A single newline
+    inside wrapped prose stays inside its sentence. A single newline next to a
+    list item, heading, table row, label or fenced code still ends the sentence.
+    Joining the parts gives back the text unchanged.
+    """
+    pieces = _LINE_BREAK.split(text)
+    blocks: list[str] = []
+    breaks: list[str] = []
+    block = pieces[0]
+    line = pieces[0]
+    for index in range(1, len(pieces), 2):
+        separator, following = pieces[index], pieces[index + 1]
+        if _hard_break(separator, line, following):
+            blocks.append(block)
+            breaks.append(separator)
+            block = following
+        else:
+            block += separator + following
+        line = following
+    blocks.append(block)
+    parts: list[str] = []
+    for index, block in enumerate(blocks):
+        if index:
+            parts.append(breaks[index - 1])
+        parts.extend(_SENTENCE_END.split(block))
+    return parts
 
 
 def _is_claim(sentence: str) -> bool:
@@ -72,7 +121,7 @@ def strip_description_completeness(text: str | None) -> str:
     if not text:
         return "" if text is None else text
     protected, fences = _mask_fences(text)
-    parts = _SPLIT.split(protected)
+    parts = _split(protected)
     kept: list[str] = []
     dropped = False
     index = 0
