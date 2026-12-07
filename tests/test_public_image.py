@@ -329,6 +329,9 @@ def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):
     reviewed = (
         b"\x00crate hickory-dns\x00https://github.com/hickoryai/goose/releases/download/\x00"
         b"https://api.github.com/repos/hickoryai/goose/attestations/sha256\x00"
+        b"https://github.com/hickoryai/kory-cli/releases/download/{tag}/{asset}\x00"
+        b"https://api.github.com/repos/hickoryai/kory-cli/attestations/sha256:{digest}\x00"
+        b"https://github.com/hickoryai/kory-cli\x00"
     )
     # Synthetic stand-ins for the two rebuilt programs.
     clean = _image(

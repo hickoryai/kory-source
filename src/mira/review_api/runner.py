@@ -33,6 +33,7 @@ from mira.review_api.snapshot import (
     local_snapshot,
 )
 from mira.review_api.store import ReviewJob, ReviewJobStore
+from mira.review_text import any_ci_config, is_ci_config_path, strip_check_status
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +187,10 @@ def _team_conventions(owner: str, repo: str) -> str:
 
 
 def _finding(index: int, c: Any) -> dict[str, Any]:
+    keep = is_ci_config_path(c.path)
+    suggestion = c.suggestion
+    if suggestion:
+        suggestion = strip_check_status(suggestion, keep_file_defects=keep)
     return {
         "id": f"f{index + 1}",
         "path": c.path,
@@ -193,10 +198,10 @@ def _finding(index: int, c: Any) -> dict[str, Any]:
         "end_line": c.end_line,
         "severity": c.severity.name.lower(),
         "category": c.category,
-        "title": c.title,
-        "body": c.body,
+        "title": strip_check_status(c.title, keep_file_defects=keep),
+        "body": strip_check_status(c.body or "", keep_file_defects=keep),
         "confidence": c.confidence,
-        "suggestion": c.suggestion,
+        "suggestion": suggestion,
         "source_pass": c.source_pass,
         # Validated registry citations are not wired in yet. Never guessed here.
         "registry_ids": [],
@@ -306,16 +311,33 @@ async def run_job(
         # still gets them. A GitHub-posting review gets them as one general PR
         # comment instead (registry.review_gate.finish).
         result.comments.extend(advisory_findings(snapshot.pr_info()))
-        findings = [_finding(i, c) for i, c in enumerate(result.comments)]
+        findings = [
+            item
+            for item in (_finding(i, c) for i, c in enumerate(result.comments))
+            if item["title"].strip() or item["body"].strip() or (item["suggestion"] or "").strip()
+        ]
+        keep_files = any_ci_config(c.path for c in result.comments)
+        if result.walkthrough is not None:
+            keep_files = keep_files or any_ci_config(
+                fc.path for fc in result.walkthrough.file_changes
+            )
+        key_issues = []
+        for issue in result.key_issues:
+            text = strip_check_status(issue.issue, keep_file_defects=is_ci_config_path(issue.path))
+            if text.strip():
+                key_issues.append({"issue": text, "path": issue.path, "line": issue.line})
+        walkthrough = None
+        if result.walkthrough is not None:
+            walkthrough = strip_check_status(
+                result.walkthrough.summary, keep_file_defects=keep_files
+            )
         return JobOutcome(
             state="succeeded",
             result={
-                "summary": result.summary,
-                "walkthrough": result.walkthrough.summary if result.walkthrough else None,
+                "summary": strip_check_status(result.summary or "", keep_file_defects=keep_files),
+                "walkthrough": walkthrough,
                 "findings": findings,
-                "key_issues": [
-                    {"issue": k.issue, "path": k.path, "line": k.line} for k in result.key_issues
-                ],
+                "key_issues": key_issues,
                 "coverage": _coverage(snapshot, result),
             },
             model_calls=calls,

@@ -25,6 +25,7 @@ from mira.llm.tool_schemas import SUBMIT_THREAD_REPLY_TOOL
 from mira.llm.utils import strip_code_fences, strip_think_blocks
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.mentions import strip_mentions
+from mira.review_text import any_ci_config, is_ci_config_path, strip_check_status
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,20 @@ def classify_command(text: str, names: list[str], *, inline: bool = False) -> st
 def _open_store(owner: str, repo: str, platform: str = "github") -> IndexStore:
     """Open an IndexStore for the given owner/repo."""
     return IndexStore.open(owner, repo, platform=platform)
+
+
+def _diff_paths(diff_text: str) -> list[str]:
+    """Return the paths named by ``diff --git`` headers."""
+    paths: list[str] = []
+    marker = " b/"
+    for line in (diff_text or "").splitlines():
+        if not line.startswith("diff --git "):
+            continue
+        index = line.rfind(marker)
+        if index == -1:
+            continue
+        paths.append(line[index + len(marker) :])
+    return paths
 
 
 def _help_message(bot_name: str) -> str:
@@ -326,7 +341,13 @@ async def run_pr_command(
             pr_title=pr_info.title,
             pr_description=pr_info.description,
         )
-        response = await llm.complete(messages, json_mode=False)
+        response = strip_check_status(
+            await llm.complete(messages, json_mode=False),
+            keep_file_defects=any_ci_config(_diff_paths(diff_text)),
+        )
+        if not response.strip():
+            logger.info("Conversation reply on %s was only check status; not posting", pr_url)
+            return
         await provider.post_comment(pr_info, f"> @{actor} asked: {question}\n\n{response}")
         logger.info("Replied to comment on %s", pr_url)
 
@@ -384,7 +405,10 @@ async def run_thread_reply(
         return
 
     intent = str(data.get("intent", "other")).lower()
-    reply_text = str(data.get("reply", "")).strip()
+    reply_text = strip_check_status(
+        str(data.get("reply", "")).strip(),
+        keep_file_defects=is_ci_config_path(comment_path),
+    )
     if not reply_text:
         logger.warning("Free-form thread reply: empty reply (intent=%s). Skipping.", intent)
         return

@@ -31,7 +31,13 @@ from mira.core.passes import (
 )
 from mira.core.priority import rank_files
 from mira.core.repository_checks import repository_review_pass
+from mira.core.review_entrypoints import _review_diff_internal, review_snapshot
 from mira.core.threads import resolve_verified_threads, short_thread_description
+from mira.delta_scope import (
+    scrub_delta_findings,
+    scrub_walkthrough,
+    strip_description_completeness,
+)
 from mira.exceptions import MiraError, ResponseParseError
 from mira.index.context import build_code_context
 from mira.index.manifests import _is_lockfile_path, is_manifest
@@ -649,8 +655,10 @@ class ReviewEngine:
 
         # Round 2+ uses incremental diff to avoid re-flagging untouched files.
         # Overlap detection keeps the full diff — its fingerprint must cover the
-        # whole PR, not just the latest commits.
+        # whole PR, not just the latest commits. reviewing_delta is true only
+        # when the model is actually shown that delta, not a full-diff fallback.
         full_diff_text = diff_text
+        reviewing_delta = False
         if review_round >= 2 and pr_info.head_sha:
             try:
                 from mira.dashboard.api import _app_db
@@ -693,6 +701,7 @@ class ReviewEngine:
                         )
                         diff_text = incremental
                         self._repository_review_base = last_sha
+                        reviewing_delta = True
                     else:
                         logger.info(
                             "Round %d: no new commits since %s on PR %s, skipping review",
@@ -735,6 +744,7 @@ class ReviewEngine:
                 review_round=review_round,
                 resolved_threads=resolved_thread_dicts or None,
                 team_conventions=team_conventions,
+                incremental=reviewing_delta,
             )
         except BaseException as exc:
             if overlap_task is not None:
@@ -1068,68 +1078,8 @@ class ReviewEngine:
         """Review a diff from stdin — no provider needed."""
         return await self._review_diff_internal(diff_text)
 
-    async def review_snapshot(
-        self,
-        pr_info: PRInfo,
-        diff_text: str,
-        *,
-        team_conventions: str = "",
-        extra_custom_rules: list[dict[str, str]] | None = None,
-        previous_result: ReviewResult | None = None,
-        full_diff_text: str = "",
-    ) -> ReviewResult:
-        """Review one frozen diff. Posts nothing and records no review history."""
-        self._pr_info = pr_info
-        self._repository_review_base = pr_info.base_sha or pr_info.base_branch
-        return await self._review_diff_internal(
-            diff_text,
-            pr_title=pr_info.title,
-            pr_description=pr_info.description,
-            team_conventions=team_conventions,
-            extra_custom_rules=extra_custom_rules,
-            previous_result=previous_result,
-            full_diff_text=full_diff_text,
-        )
-
-    async def _review_diff_internal(
-        self,
-        diff_text: str,
-        pr_title: str = "",
-        pr_description: str = "",
-        existing_comments: list[UnresolvedThread] | None = None,
-        on_walkthrough_ready: Callable[[WalkthroughResult | None], Awaitable[None]] | None = None,
-        review_round: int = 1,
-        resolved_threads: list[dict] | None = None,
-        team_conventions: str = "",
-        extra_custom_rules: list[dict[str, str]] | None = None,
-        previous_result: ReviewResult | None = None,
-        full_diff_text: str = "",
-    ) -> ReviewResult:
-        """Run the review and keep the seat-reported models that produced it."""
-        from mira.llm.model_name import stop_model_watch, watch_actual_models
-
-        collected: list[str] = []
-        token = watch_actual_models(collected)
-        try:
-            result = await self._review_diff_pipeline(
-                diff_text,
-                pr_title=pr_title,
-                pr_description=pr_description,
-                existing_comments=existing_comments,
-                on_walkthrough_ready=on_walkthrough_ready,
-                review_round=review_round,
-                resolved_threads=resolved_threads,
-                team_conventions=team_conventions,
-                extra_custom_rules=extra_custom_rules,
-                previous_result=previous_result,
-                full_diff_text=full_diff_text,
-            )
-        finally:
-            stop_model_watch(token)
-        result.actual_models = list(
-            dict.fromkeys((previous_result.actual_models if previous_result else []) + collected)
-        )
-        return result
+    review_snapshot = review_snapshot
+    _review_diff_internal = _review_diff_internal
 
     async def _review_diff_pipeline(
         self,
@@ -1144,6 +1094,7 @@ class ReviewEngine:
         extra_custom_rules: list[dict[str, str]] | None = None,
         previous_result: ReviewResult | None = None,
         full_diff_text: str = "",
+        incremental: bool = False,
     ) -> ReviewResult:
         """Core review pipeline.
 
@@ -1224,10 +1175,14 @@ class ReviewEngine:
                     config=self.config,
                     pr_title=pr_title,
                     pr_description=pr_description,
+                    incremental=incremental,
                 )
                 wt_raw = await self.llm.walkthrough(wt_messages)
                 wt_parsed = parse_walkthrough_response(wt_raw)
-                return convert_to_walkthrough_result(wt_parsed)
+                walkthrough = convert_to_walkthrough_result(wt_parsed)
+                if incremental:
+                    walkthrough = scrub_walkthrough(walkthrough) or walkthrough
+                return walkthrough
             except Exception as exc:
                 logger.warning("Walkthrough generation failed, skipping: %s", exc)
                 return None
@@ -1448,6 +1403,7 @@ class ReviewEngine:
                         resolved_threads=resolved_threads,
                         team_conventions=team_conventions,
                         author_self_review=author_section,
+                        incremental=incremental,
                     )
 
                     def _parse(raw: str) -> tuple[list[ReviewComment], list[KeyIssue], str]:
@@ -1573,23 +1529,10 @@ class ReviewEngine:
                 pr_title,
                 security_llm=self.security_llm,
                 agentic_executor_factory=_security_executor_factory,
+                incremental=incremental,
             )
             if self.config.review.security_pass
             else _asyncio.sleep(0, result=[])
-        )
-
-        repository_rules_task = _asyncio.create_task(
-            repository_review_pass(
-                self.llm,
-                self.provider,
-                info,
-                filtered,
-                patch.files,
-                getattr(self, "_repository_review_base", info.base_sha or info.base_branch),
-                pr_description,
-            )
-            if self.provider is not None and info is not None and info.head_sha and filtered
-            else _asyncio.sleep(0, result=([], []))
         )
 
         # Dependency-overlap pass: only when the PR touches a manifest file, so
@@ -1627,6 +1570,7 @@ class ReviewEngine:
                 existing_packages,
                 pr_title,
                 indexing_llm=self.indexing_llm,
+                incremental=incremental,
             )
             if manifest_files
             else _asyncio.sleep(0, result=[])
@@ -1659,7 +1603,17 @@ class ReviewEngine:
             dependency_task,
             osv_task,
             secrets_task,
-            repository_rules_task,
+            repository_review_pass(
+                self.llm,
+                self.provider,
+                info,
+                filtered,
+                patch.files,
+                getattr(self, "_repository_review_base", None),
+                pr_description,
+                incremental=incremental,
+                audit=audit,
+            ),
         )
 
         all_comments: list[ReviewComment] = []
@@ -1679,11 +1633,12 @@ class ReviewEngine:
         all_comments.extend(osv_comments)
         audit.append({"stage": "drafted", "chunk": "secrets", "count": len(secrets_comments)})
         all_comments.extend(secrets_comments)
-        if repository_rules:
-            audit.append(
-                {"stage": "drafted", "chunk": "repository-check", "count": len(repository_comments)}
+        all_comments.extend(repository_comments)
+
+        if incremental:
+            all_comments, all_key_issues, summaries = scrub_delta_findings(
+                all_comments, all_key_issues, summaries
             )
-            all_comments.extend(repository_comments)
 
         if previous_result is not None:
             all_comments = previous_result.comments + all_comments
@@ -1769,6 +1724,8 @@ class ReviewEngine:
                 logger.warning("Summary regeneration failed, using original: %s", exc)
                 summary = original_summary or "No issues found."
             summary = cap_review_summary(summary)
+            if incremental:
+                summary = strip_description_completeness(summary)
         else:
             summary = ""
 
@@ -1795,6 +1752,8 @@ class ReviewEngine:
             except Exception as exc:
                 logger.warning("PR summary generation failed: %s", exc)
                 pr_summary_block = ""
+            if incremental and pr_summary_block:
+                pr_summary_block = strip_description_completeness(pr_summary_block)
 
         return ReviewResult(
             comments=final_comments,

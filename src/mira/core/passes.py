@@ -30,6 +30,7 @@ from mira.llm.response_parser import (
 )
 from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL, SUBMIT_REVIEW_TOOL
 from mira.models import KeyIssue, ReviewComment, Severity, WalkthroughResult
+from mira.review_text import independent_of_checks_rule, is_ci_config_path, strip_check_status
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +201,7 @@ async def security_review_pass(
     pr_title: str = "",
     security_llm: LLMProviderProtocol | None = None,
     agentic_executor_factory: Callable[[], object] | None = None,
+    incremental: bool = False,
 ) -> list[ReviewComment]:
     """Dedicated security review on the security tier (``security_model`` → review model).
 
@@ -239,6 +241,7 @@ async def security_review_pass(
             target_files,
             pr_title,
             executor=agentic_executor_factory() if agentic_executor_factory else None,
+            incremental=incremental,
         )
 
     logger.info(
@@ -257,6 +260,7 @@ async def security_review_pass(
                 chunk_files_list,
                 pr_title,
                 executor=agentic_executor_factory() if agentic_executor_factory else None,
+                incremental=incremental,
             )
 
     results = await asyncio.gather(*[_bounded(c.files) for c in chunks])
@@ -269,6 +273,7 @@ async def _security_scan_once(
     files: list,
     pr_title: str,
     executor: object | None = None,
+    incremental: bool = False,
 ) -> list[ReviewComment]:
     """Run the security scan on a single chunk of files.
 
@@ -279,7 +284,7 @@ async def _security_scan_once(
     so the pass still returns ``[]`` on total failure rather than
     propagating into the main review.
     """
-    messages = build_security_review_prompt(files=files, pr_title=pr_title)
+    messages = build_security_review_prompt(files=files, pr_title=pr_title, incremental=incremental)
     raw = ""
     if executor is not None:
         try:
@@ -342,6 +347,7 @@ async def dependency_review_pass(
     existing_packages: list[str] | None = None,
     pr_title: str = "",
     indexing_llm: LLMProviderProtocol | None = None,
+    incremental: bool = False,
 ) -> list[ReviewComment]:
     """Flag newly-added dependencies that duplicate an existing one.
 
@@ -362,6 +368,7 @@ async def dependency_review_pass(
         files=manifest_files,
         existing_packages=existing_packages,
         pr_title=pr_title,
+        incremental=incremental,
     )
     try:
         raw = await dep_llm.complete_with_tools(
@@ -643,6 +650,7 @@ async def regenerate_summary(
     title_line = f"PR title: {pr_title}\n" if pr_title else ""
     desc_line = f"PR description: {pr_description[:400]}\n" if pr_description else ""
     prompt = (
+        f"{independent_of_checks_rule()}\n\n"
         "Write 2-3 sentences of fix instructions for the LLM that will "
         "apply this review. The only reader is that agent. Describe ONLY "
         "the issues listed below — do NOT invent, speculate, or mention "
@@ -690,14 +698,24 @@ async def generate_pr_summary(
     if walkthrough is None or not walkthrough.summary:
         return ""
 
+    keep_files = any(is_ci_config_path(fc.path) for fc in walkthrough.file_changes)
     change_lines: list[str] = []
     for fc in walkthrough.file_changes:
+        description = strip_check_status(
+            fc.description, keep_file_defects=is_ci_config_path(fc.path)
+        )
+        if not description.strip():
+            continue
         grp = fc.group or "General"
-        change_lines.append(f"- [{grp}] {fc.path} ({fc.change_type.name}): {fc.description}")
+        change_lines.append(f"- [{grp}] {fc.path} ({fc.change_type.name}): {description}")
+    summary = strip_check_status(walkthrough.summary, keep_file_defects=keep_files)
+    if not summary and not change_lines:
+        return ""
 
     title_line = f"PR title: {pr_title}\n" if pr_title else ""
     desc_line = f"PR description: {pr_description[:400]}\n" if pr_description else ""
     prompt = (
+        f"{independent_of_checks_rule()}\n\n"
         "Write release notes for this pull request, grouped by change type. "
         "Use ONLY the changes described below — do NOT invent, speculate, or mention "
         "anything not listed. Group bullets under bold headings chosen from: "
@@ -707,7 +725,7 @@ async def generate_pr_summary(
         "describing one user-facing or code-level change (not a per-file list). Plain "
         "markdown bullets only, no HTML, no code fences.\n\n"
         f"{title_line}{desc_line}"
-        f"Walkthrough summary: {walkthrough.summary}\n\n"
+        f"Walkthrough summary: {summary}\n\n"
         "## Changes\n\n"
         + "\n".join(change_lines)
         + "\n\nReturn just the grouped bullets — no preamble, no quotes."
@@ -723,4 +741,4 @@ async def generate_pr_summary(
     except Exception as exc:
         logger.warning("PR summary generation failed: %s", exc)
         return ""
-    return (text or "").strip()
+    return strip_check_status((text or "").strip(), keep_file_defects=keep_files)

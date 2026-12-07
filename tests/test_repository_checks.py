@@ -146,7 +146,9 @@ async def test_bad_pack_logs_once_and_skips_pass(caplog):
     provider = AsyncMock()
     provider.get_default_branch_file.return_value = "invalid: rules"
     llm = AsyncMock()
-    info = PRInfo("title", "", "default", "head", "https://example.test/1", 1, "org", "repo")
+    info = PRInfo(
+        "title", "", "default", "head", "https://example.test/1", 1, "org", "repo", head_sha="head"
+    )
     assert await repository_review_pass(llm, provider, info, [], [], "", "") == ([], [])
     llm.complete_agentic.assert_not_called()
     assert len(caplog.records) == 1

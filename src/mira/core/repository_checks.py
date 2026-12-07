@@ -203,14 +203,19 @@ async def select_lenses(
 
 async def repository_review_pass(
     llm: LLMProviderProtocol,
-    provider: BaseProvider,
-    info: PRInfo,
+    provider: BaseProvider | None,
+    info: PRInfo | None,
     files: list[FileDiff],
     trigger_files: list[FileDiff],
-    base: str,
+    base: str | None,
     description: str,
+    *,
+    incremental: bool = False,
+    audit: list[dict] | None = None,
 ) -> tuple[list[ReviewComment], list[dict[str, str]]]:
     """Load one default-branch blob. Never interpret PR content as runtime rules."""
+    if provider is None or info is None or not info.head_sha:
+        return [], []
     try:
         raw_pack = await provider.get_default_branch_file(info, RULE_PACK_PATH)
         if raw_pack is None:
@@ -219,6 +224,8 @@ async def repository_review_pass(
             )
             return [], []
         pack = RulePack.model_validate(yaml.safe_load(raw_pack))
+        if not files:
+            return [], []
         base_commit = ""
 
         async def read_file(added: bool, path: str) -> str:
@@ -226,7 +233,9 @@ async def repository_review_pass(
             if added:
                 return await provider.get_file_content(info, path, info.head_sha)
             if not base_commit:
-                base_commit = await provider.get_review_merge_base(info, base)
+                base_commit = await provider.get_review_merge_base(
+                    info, base or info.base_sha or info.base_branch
+                )
             return await provider.get_review_base_file(info, path, base_commit)
 
         lenses = await select_lenses(pack, trigger_files, read_file)
@@ -236,6 +245,7 @@ async def repository_review_pass(
             [lens.model_dump() for lens in lenses],
             info.title,
             description,
+            incremental=incremental,
         )
         tree = await provider.get_repo_tree(info, info.head_sha)
         executor = AgenticToolExecutor(ProviderSourceFetcher(provider, info, info.head_sha), tree)
@@ -283,6 +293,10 @@ async def repository_review_pass(
             finding.source_pass = REPOSITORY_CHECK_PASS
         rules = [{"title": rule.title, "content": rule.prompt} for rule in pack.checks]
         rules.extend({"title": lens.title, "content": lens.focus} for lens in lenses)
+        if audit is not None:
+            audit.append(
+                {"stage": "drafted", "chunk": REPOSITORY_CHECK_PASS, "count": len(findings)}
+            )
         return findings, rules
     except Exception as exc:
         logger.warning(

@@ -237,6 +237,7 @@ async def execute_request(
         carried = None
         diff_text = snapshot.diff_text
         comparison_base = snapshot.merge_base_sha
+        reviewing_delta = False
         prior = store.latest_posted_head(
             req.platform,
             req.owner,
@@ -249,6 +250,7 @@ async def execute_request(
                 delta = await reader.incremental(snapshot.meta, prior)
                 diff_text = _restrict_diff_to_paths(delta.diff_text, set(snapshot.changed_paths))
                 comparison_base = delta.merge_base_sha
+                reviewing_delta = True
             except SnapshotError as exc:
                 logger.info("auto review full fallback request=%s reason=%s", req.id, exc.code)
         while True:
@@ -280,6 +282,8 @@ async def execute_request(
                 if carried is not None
                 else {}
             )
+            if reviewing_delta:
+                kwargs["incremental"] = True
             # Already on the pull request, or absent. Never a wait.
             # A matching description is left as captured. A matching author
             # comment is appended so the review reads it from the description.
@@ -344,6 +348,7 @@ async def execute_request(
                     carried = None
                     next_diff_text = latest.diff_text
                     next_comparison_base = latest.merge_base_sha
+                    next_reviewing_delta = False
                     try:
                         delta = await reader.incremental(meta, snapshot.meta.head_sha)
                         carried = carry_findings(result, delta.diff_text, set(latest.changed_paths))
@@ -351,6 +356,7 @@ async def execute_request(
                             delta.diff_text, set(latest.changed_paths)
                         )
                         next_comparison_base = delta.merge_base_sha
+                        next_reviewing_delta = True
                     except SnapshotError as exc:
                         logger.info(
                             "auto review full fallback request=%s reason=%s", req.id, exc.code
@@ -375,6 +381,7 @@ async def execute_request(
                     snapshot = latest
                     diff_text = next_diff_text
                     comparison_base = next_comparison_base
+                    reviewing_delta = next_reviewing_delta
                     advanced = True
                     break
                 store.supersede_queued_except(fresh, meta.head_sha)

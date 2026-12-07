@@ -220,8 +220,11 @@ class WalkthroughResult:
         failure_notice: str | None = None,
     ) -> str:
         """Render as a markdown PR comment."""
+        from mira.review_text import is_ci_config_path, strip_check_status
+
+        keep_files = any(is_ci_config_path(fc.path) for fc in self.file_changes)
         parts = [WALKTHROUGH_MARKER, WALKTHROUGH_HEADING, ""]
-        parts.append(self.summary)
+        parts.append(strip_check_status(self.summary, keep_file_defects=keep_files))
 
         if self.sequence_diagram:
             # Hardening at render time — the single choke point every
@@ -243,19 +246,28 @@ class WalkthroughResult:
             score = cs.score
             filled = "\u25c9" * score  # ◉
             empty = "\u25cb" * (5 - score)  # ○
-            label = cs.label if cs.label else ""
+            # The number stays. Only the words that weigh other checks are removed.
+            label = strip_check_status(cs.label or "", keep_file_defects=keep_files)
+            reason = strip_check_status(cs.reason or "", keep_file_defects=keep_files)
             parts.append("")
             parts.append(
                 f"<details>\n"
                 f"<summary><b>Confidence: {score}/5</b> &nbsp; {filled}{empty} &nbsp; {label}</summary>\n"
             )
-            if cs.reason:
-                parts.append(f"- {cs.reason}")
+            if reason:
+                parts.append(f"- {reason}")
             if key_issues:
-                parts.append("")
-                parts.append("**Key files to review:**")
+                kept_issues: list[str] = []
                 for ki in key_issues:
-                    parts.append(f"- `{ki.path}:{ki.line}` — {ki.issue}")
+                    issue = strip_check_status(
+                        ki.issue, keep_file_defects=is_ci_config_path(ki.path)
+                    )
+                    if issue.strip():
+                        kept_issues.append(f"- `{ki.path}:{ki.line}` — {issue}")
+                if kept_issues:
+                    parts.append("")
+                    parts.append("**Key files to review:**")
+                    parts.extend(kept_issues)
             parts.append("")
             parts.append("</details>")
 
@@ -273,7 +285,18 @@ class WalkthroughResult:
             for ov in overlaps:
                 label = _kind_label.get(ov.kind, ov.kind)
                 link = f"[#{ov.pr_number}]({ov.url})" if ov.url else f"#{ov.pr_number}"
-                line = f"> - {link} ({label}) — {ov.reason}"
+                reason = strip_check_status(
+                    ov.reason or "",
+                    keep_file_defects=any(is_ci_config_path(p) for p in ov.shared_files),
+                )
+                # An unchanged reason keeps the original line, including its spacing.
+                if reason == (ov.reason or ""):
+                    line = f"> - {link} ({label}) — {ov.reason}"
+                else:
+                    reason = reason.strip()
+                    line = f"> - {link} ({label})"
+                    if reason:
+                        line += f" — {reason}"
                 if ov.shared_files:
                     shown = ", ".join(f"`{p}`" for p in ov.shared_files[:3])
                     if len(ov.shared_files) > 3:
