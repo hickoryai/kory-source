@@ -308,3 +308,10 @@ def test_checklist_line_is_removed() -> None:
     assert "Ship the helper." in cleaned
     assert "Keep the null check." in cleaned
     assert "CI on this pull request" not in cleaned
+
+
+def test_workflow_checklist_item_stays() -> None:
+    text = "Ship the helper.\n- [x] Pin the CI image.\nKeep the null check."
+    cleaned = strip_check_status(text)
+    assert "- [x] Pin the CI image." in cleaned
+    assert "Keep the null check." in cleaned

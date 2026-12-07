@@ -40,7 +40,6 @@ _CHECK_STATUS = re.compile(
             rf"{_CI}.{{0,40}}?\b(?:stays|remains|is|goes|went|turns|left)\b"
             rf".{{0,30}}?\b(?:red|green|pending|yellow|failing|failed)\b",
             rf"\b(?:fail(?:s|ed|ing)?|pass(?:es|ed|ing)?)\b.{{0,30}}?\bin\s+{_CI}",
-            rf"-\s*\[[ xX]\][^\n]{{0,80}}?{_CI}",
             rf"{_CI}\s+on this pull request\b",
             r"\btests?\s+(?:haven'?t|have not|has not)\s+(?:been\s+)?run\b",
             r"\btest runs?\s+(?:is|are|stays|remains)\s+"
