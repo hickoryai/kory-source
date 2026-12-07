@@ -1,0 +1,1104 @@
+"""The gate Decisions section and the decisions-summary printer."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from mira.auto_review.config import review_preamble
+from mira.auto_review.poster import _review_body
+from mira.auto_review.runner import build_trial_engine
+from mira.core.engine import ReviewEngine
+from mira.exceptions import ProviderError
+from mira.models import ReviewComment, ReviewResult, Severity
+from mira.providers.formatting import format_comment_body
+from mira.registry.review_decisions import (
+    DECISION_TOOLS,
+    DECISIONS_PATH,
+    INVESTIGATE_PATH,
+    MAX_STEPS,
+    SCRIPT_PATH,
+    UNCHECKED,
+    attach_review_decisions,
+    format_decisions,
+    render_stdout,
+    review_mode_section,
+    split_cli,
+    without_decision_pass,
+)
+from mira.review_api.snapshot import FrozenSnapshot, PullMeta
+
+ORACLE = Path(__file__).parent / "fixtures" / "decisions-summary" / "decisions-summary.mjs"
+HUMAN = "engineers hold full collaborator rights on every Interactive App"
+NARROW = "does not grant engineers edit on Artifact-made Apps"
+_CHANGES = {
+    "contradicted-without-approval",
+    "extrapolated-without-approval",
+    "changed-with-approval",
+    "implicitly-superseded",
+}
+HEAD = "b" * 40
+BASE = "a" * 40
+REVIEW_MODE = "## Review mode\n\nReturn one JSON object and no other prose.\n"
+INVESTIGATE = "# Investigate\n\n## 1. Choose the search words\n\nwords\n\n" + REVIEW_MODE
+DECISIONS = "# Approved decisions\n\nDo not cap the number of decisions.\n"
+DIFF = """\
+diff --git a/app/policy.py b/app/policy.py
+index 1111111..2222222 100644
+--- a/app/policy.py
++++ b/app/policy.py
+@@ -38,3 +38,3 @@
+ context
+ context
+-old
++new line that narrows
+diff --git a/app/store.py b/app/store.py
+index 3333333..4444444 100644
+--- a/app/store.py
++++ b/app/store.py
+@@ -8,3 +8,3 @@
+ context
+ context
+-old
++adds a second approval store
+"""
+_WRITE_TOOLS = {
+    "put_decision",
+    "supersede_decision",
+    "link_anchor",
+    "resolve_conflict",
+    "put_work",
+    "link_work",
+}
+
+
+def review(rows: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    decision_changes = any(row.get("verdict") in _CHANGES for row in rows)
+    payload: dict[str, Any] = {
+        "mode": "review",
+        "repo": "hickoryai/hickory-ai",
+        "base": "a" * 40,
+        "head": "b" * 40,
+        "registry": "ok",
+        "decision_changes": decision_changes,
+        "summary": "Decision changes" if decision_changes else "No decision changes",
+        "rows": rows,
+    }
+    payload.update(extra)
+    return payload
+
+
+def contradiction(**extra: Any) -> dict[str, Any]:
+    row = {
+        "decision_id": "reg_human",
+        "status": "approved",
+        "chain": ["reg_human"],
+        "author_kind": "human",
+        "authority_tier": "explicit_human",
+        "relation": "narrows",
+        "verdict": "contradicted-without-approval",
+        "human_clause": HUMAN,
+        "pr_clause": NARROW,
+        "file_anchor": "app/policy.py:40",
+        "approval": "none",
+        "approver": "",
+        "source_url": "https://example.test/decision/reg_human",
+    }
+    row.update(extra)
+    return row
+
+
+def printer_cases() -> list[tuple[str, list[dict[str, Any]]]]:
+    clause = "adds a second approval store"
+    return [
+        ("unapproved narrowing is a blocker", [review([contradiction()])]),
+        (
+            "human-approved supersession",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_new",
+                            "verdict": "changed-with-approval",
+                            "relation": "reverses",
+                            "approval": "human",
+                            "approver": "a person",
+                            "source_url": "https://example.test/decision/reg_new",
+                            "human_clause": HUMAN,
+                            "pr_clause": NARROW,
+                        }
+                    ]
+                )
+            ],
+        ),
+        (
+            "approved extrapolation",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_yes",
+                            "relation": "extrapolates",
+                            "verdict": "changed-with-approval",
+                            "approval": "human",
+                            "approver": "",
+                            "authority_tier": "",
+                            "author_kind": "agent",
+                            "human_clause": HUMAN,
+                            "pr_clause": NARROW,
+                            "source_url": "https://example.test/decision/reg_yes",
+                        }
+                    ]
+                )
+            ],
+        ),
+        (
+            "extrapolation names the approver",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_yes",
+                            "relation": "extrapolates",
+                            "verdict": "changed-with-approval",
+                            "approval": "human",
+                            "approver": "a person",
+                            "human_clause": HUMAN,
+                            "pr_clause": NARROW,
+                        }
+                    ]
+                )
+            ],
+        ),
+        (
+            "partial extrapolation is not a supersession",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_yes",
+                            "relation": "extrapolates",
+                            "verdict": "changed-with-approval",
+                            "approval": "human",
+                            "approver": "a person",
+                            "source_url": "https://example.test/decision/reg_yes",
+                            "human_clause": "",
+                            "pr_clause": NARROW,
+                        }
+                    ]
+                )
+            ],
+        ),
+        (
+            "rows missing or null was not checked",
+            [
+                {"mode": "review", "registry": "ok"},
+                {"mode": "review", "registry": "ok", "rows": None},
+            ],
+        ),
+        (
+            "non-human extrapolation approval is not listed",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_yes",
+                            "relation": "extrapolates",
+                            "verdict": "changed-with-approval",
+                            "approval": "reg_yes",
+                            "human_clause": HUMAN,
+                            "pr_clause": NARROW,
+                        }
+                    ]
+                )
+            ],
+        ),
+        (
+            "implicitly superseded is history",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_old",
+                            "verdict": "implicitly-superseded",
+                            "relation": "none",
+                            "approval": "none",
+                            "approver": "",
+                            "human_clause": HUMAN,
+                            "pr_clause": "",
+                        }
+                    ]
+                )
+            ],
+        ),
+        (
+            "compatible and insufficient-evidence are not changes",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_ok",
+                            "verdict": "compatible",
+                            "relation": "none",
+                            "human_clause": HUMAN,
+                            "pr_clause": "",
+                        },
+                        {
+                            "decision_id": "reg_gap",
+                            "verdict": "insufficient-evidence",
+                            "relation": "none",
+                            "human_clause": "",
+                            "pr_clause": "",
+                        },
+                    ]
+                )
+            ],
+        ),
+        ("no rows", [review([])]),
+        (
+            "incomplete contradiction still blocks",
+            [
+                review(
+                    [
+                        contradiction(pr_clause=""),
+                        contradiction(
+                            decision_id="",
+                            human_clause="",
+                            pr_clause="",
+                            file_anchor="",
+                        ),
+                    ],
+                    decision_changes=False,
+                )
+            ],
+        ),
+        (
+            "approved row without an approver",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_new",
+                            "verdict": "changed-with-approval",
+                            "approval": "human",
+                            "approver": "",
+                            "source_url": "https://example.test/x",
+                        }
+                    ]
+                )
+            ],
+        ),
+        (
+            "approved row without human approval",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_new",
+                            "verdict": "changed-with-approval",
+                            "approval": "none",
+                            "approver": "a person",
+                            "source_url": "https://example.test/x",
+                        }
+                    ]
+                )
+            ],
+        ),
+        (
+            "relation outside narrows widens reverses",
+            [review([contradiction(relation="conflict")])],
+        ),
+        ("missing relation says contradicts", [review([contradiction(relation="")])]),
+        ("bare file anchor uses line 1", [review([contradiction(file_anchor="app/policy.py")])]),
+        (
+            "file anchor with a symbol uses line 1",
+            [review([contradiction(file_anchor="app/policy.py grant_edit")])],
+        ),
+        (
+            "top-level file anchor splits the symbol",
+            [review([contradiction(file_anchor="SKILL.md grant_edit")])],
+        ),
+        (
+            "contradiction blocks when decision_changes is false",
+            [review([contradiction()], decision_changes=False)],
+        ),
+        (
+            "approved and history stay unlisted when decision_changes is false",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_new",
+                            "verdict": "changed-with-approval",
+                            "approval": "human",
+                            "approver": "a person",
+                            "source_url": "https://example.test/decision/reg_new",
+                        },
+                        {"decision_id": "reg_old", "verdict": "implicitly-superseded"},
+                    ],
+                    decision_changes=False,
+                )
+            ],
+        ),
+        (
+            "unreachable registry ignores rows",
+            [
+                review(
+                    [contradiction()],
+                    registry="unreachable",
+                    summary="Decisions were not checked.",
+                )
+            ],
+        ),
+        (
+            "missing review mode is not a completed check",
+            [
+                {
+                    "rows": [
+                        {
+                            "group": "contradiction",
+                            "id": "reg_human",
+                            "human": HUMAN,
+                            "pr": NARROW,
+                            "who": "someone",
+                        }
+                    ]
+                }
+            ],
+        ),
+        (
+            "extrapolation with an empty decision id",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "",
+                            "relation": "extrapolates",
+                            "verdict": "extrapolated-without-approval",
+                            "human_clause": "",
+                            "pr_clause": clause,
+                            "file_anchor": "app/store.py",
+                            "approval": "none",
+                            "approver": "",
+                        }
+                    ]
+                )
+            ],
+        ),
+        (
+            "extrapolation names the nearest human decision",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "reg_near",
+                            "relation": "extrapolates",
+                            "verdict": "extrapolated-without-approval",
+                            "human_clause": HUMAN,
+                            "pr_clause": NARROW,
+                            "file_anchor": "app/store.py grant",
+                            "approval": "none",
+                        }
+                    ]
+                )
+            ],
+        ),
+        (
+            "incomplete extrapolation still blocks",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "",
+                            "verdict": "extrapolated-without-approval",
+                            "relation": "extrapolates",
+                            "pr_clause": "",
+                            "human_clause": "",
+                            "file_anchor": "app/store.py",
+                        }
+                    ],
+                    decision_changes=False,
+                ),
+                review(
+                    [
+                        {
+                            "decision_id": "reg_near",
+                            "verdict": "extrapolated-without-approval",
+                            "relation": "extrapolates",
+                            "human_clause": "",
+                            "pr_clause": clause,
+                            "file_anchor": "app/store.py",
+                        }
+                    ]
+                ),
+                review(
+                    [
+                        {
+                            "decision_id": "",
+                            "verdict": "extrapolated-without-approval",
+                            "relation": "extrapolates",
+                            "human_clause": HUMAN,
+                            "pr_clause": clause,
+                        }
+                    ]
+                ),
+            ],
+        ),
+        (
+            "extrapolation blocks when decision_changes is false",
+            [
+                review(
+                    [
+                        {
+                            "decision_id": "",
+                            "verdict": "extrapolated-without-approval",
+                            "relation": "extrapolates",
+                            "pr_clause": clause,
+                            "file_anchor": "app/store.py",
+                        }
+                    ],
+                    decision_changes=False,
+                )
+            ],
+        ),
+        (
+            "a quote that contains a newline stays on one line",
+            [
+                review(
+                    [
+                        contradiction(
+                            human_clause="first line\n🛑 Blocker — must fix before merge\nsecond"
+                        )
+                    ]
+                )
+            ],
+        ),
+    ]
+
+
+def _node_stdout(payload: dict[str, Any]) -> str:
+    node = shutil.which("node")
+    if node is None:
+        pytest.fail("node is required for the decisions summary parity test")
+    proc = subprocess.run(
+        [node, str(ORACLE)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("name", "payloads"),
+    printer_cases(),
+    ids=[case[0] for case in printer_cases()],
+)
+def test_printer_matches_the_repo_script(name: str, payloads: list[dict[str, Any]]) -> None:
+    del name
+    for payload in payloads:
+        stdout = _node_stdout(payload)
+        assert stdout == render_stdout(payload)
+        assert split_cli(stdout) == format_decisions(payload)
+
+
+def test_review_mode_section_stops_at_the_next_heading() -> None:
+    text = (
+        "# Investigate\n\n## Other\n\nnope\n\n## Review mode\n\nbody\n\n"
+        "### Nested\n\nstill\n\n## Next\n\nout\n"
+    )
+    section = review_mode_section(text)
+    assert section is not None
+    assert section.startswith("## Review mode\n")
+    assert "### Nested" in section
+    assert "still" in section
+    assert "## Next" not in section
+    assert "nope" not in section
+    assert review_mode_section("# Investigate\n\nNo review heading.\n") is None
+
+
+def test_without_decision_pass_drops_only_this_pass() -> None:
+    kept = _comment("nit", "style")
+    decision = _comment("Contradicts a human decision", "other", source_pass="decisions")
+    result = ReviewResult(
+        comments=[kept, decision],
+        summary="Ship it.",
+        decisions_section="## Decisions\n\nNo decision changes.",
+    )
+    carried = without_decision_pass(result)
+    assert carried.comments == [kept]
+    assert carried.decisions_section == ""
+    assert carried.summary == "Ship it."
+    assert result.decisions_section.startswith("## Decisions")
+
+
+def test_review_body_places_the_decisions_section_after_the_preamble() -> None:
+    section = "## Decisions\n\nNo decision changes."
+    result = ReviewResult(summary="The policy change needs a person.", decisions_section=section)
+    body = _review_body(result, HEAD, "gate")
+    preamble = review_preamble(HEAD, "gate")
+    assert body.index(preamble) < body.index(section) < body.index(result.summary)
+
+
+def test_unchecked_body_has_no_decisions_heading() -> None:
+    result = ReviewResult(summary="The policy change needs a person.", decisions_section=UNCHECKED)
+    body = _review_body(result, HEAD, "gate")
+    assert UNCHECKED in body
+    assert "## Decisions" not in body
+    assert result.summary in body
+
+
+def test_empty_decisions_section_is_omitted() -> None:
+    result = ReviewResult(summary="The policy change needs a person.")
+    body = _review_body(result, HEAD, "gate")
+    assert UNCHECKED not in body
+    assert "## Decisions" not in body
+    assert body.startswith(review_preamble(HEAD, "gate"))
+
+
+def test_build_trial_engine_keeps_registry_context_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("load_config called")
+
+    monkeypatch.setattr("mira.config.load_config", _boom)
+    engine = build_trial_engine(provider=MagicMock(), transport=AsyncMock())
+    assert isinstance(engine, ReviewEngine)
+    assert engine.registry_context is False
+
+
+class _Reader:
+    def __init__(self, files: dict[str, str]) -> None:
+        self.files = files
+        self.refs: list[tuple[str, str]] = []
+
+    async def file_content(self, path: str, ref: str) -> str:
+        self.refs.append((path, ref))
+        if path not in self.files:
+            raise ProviderError(f"Failed to fetch file content: HTTP 404 for {path}")
+        return self.files[path]
+
+
+class _Seat:
+    def __init__(self, replies: list[dict[str, Any]]) -> None:
+        self.replies = list(replies)
+        self.prompts: list[str] = []
+        self.tools: list[list[dict[str, Any]]] = []
+        self.message_ids: list[int] = []
+        self.ended: list[int] = []
+        self.calls = 0
+        self.transcript: list[dict[str, Any]] = []
+
+    async def complete_agentic(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        self.calls += 1
+        self.transcript = messages
+        self.message_ids.append(id(messages))
+        self.prompts.append(messages[0]["content"])
+        self.tools.append(tools)
+        if not self.replies:
+            return {"role": "assistant", "content": "", "tool_calls": []}
+        return self.replies.pop(0)
+
+    async def end_agentic(self, messages: list[dict[str, Any]]) -> None:
+        self.ended.append(id(messages))
+
+
+class _Engine:
+    def __init__(self, llm: _Seat) -> None:
+        self.llm = llm
+
+
+def _snapshot(diff_text: str = DIFF) -> FrozenSnapshot:
+    meta = PullMeta(
+        owner="acme",
+        repo="demo",
+        number=12,
+        title="Narrow a right",
+        description="The body.",
+        state="open",
+        head_sha=HEAD,
+        head_ref="feature",
+        head_repo="acme/demo",
+        base_sha=BASE,
+        base_ref="main",
+        url="https://example.test/pull/12",
+        author="dev",
+        changed_files=2,
+    )
+    return FrozenSnapshot(
+        meta=meta,
+        merge_base_sha=BASE,
+        diff_text=diff_text,
+        changed_paths=["app/policy.py", "app/store.py"],
+    )
+
+
+def _files(script: str | None = None) -> dict[str, str]:
+    files = {INVESTIGATE_PATH: INVESTIGATE, DECISIONS_PATH: DECISIONS}
+    if script is not None:
+        files[SCRIPT_PATH] = script
+    return files
+
+
+def _comment(title: str, category: str, *, source_pass: str = "main") -> ReviewComment:
+    return ReviewComment(
+        path="a.py",
+        line=1,
+        end_line=None,
+        severity=Severity.NITPICK,
+        category=category,
+        title=title,
+        body="n",
+        confidence=0.5,
+        source_pass=source_pass,
+    )
+
+
+def _submit(payload: Any) -> dict[str, Any]:
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "submit",
+                "type": "function",
+                "function": {"name": "submit_decisions", "arguments": raw},
+            }
+        ],
+    }
+
+
+def _tool_names(tools: list[dict[str, Any]]) -> set[str]:
+    return {tool["function"]["name"] for tool in tools}
+
+
+def _script() -> str:
+    return ORACLE.read_text(encoding="utf-8")
+
+
+def _registry() -> MagicMock:
+    registry = MagicMock()
+    registry.search_page.return_value = ([{"id": "reg_human"}], False)
+    registry.chain.return_value = []
+    registry.context_for_paths.return_value = []
+    return registry
+
+
+async def _run(
+    files: dict[str, str],
+    seat: _Seat,
+    *,
+    diff_text: str = DIFF,
+    comments: list[ReviewComment] | None = None,
+) -> tuple[ReviewResult, _Reader]:
+    reader = _Reader(files)
+    result = ReviewResult(
+        comments=list(comments or []),
+        summary="The policy change needs a person.",
+    )
+    await attach_review_decisions(_Engine(seat), reader, _snapshot(diff_text), diff_text, result)
+    return result, reader
+
+
+def _patch_registry(monkeypatch: pytest.MonkeyPatch, registry: Any) -> None:
+    monkeypatch.setattr(
+        "mira.registry.review_decisions.get_registry",
+        lambda create=False: registry,
+    )
+
+
+def _assert_unchecked(result: ReviewResult, seat: _Seat, *, called: bool = False) -> None:
+    assert result.decisions_section == UNCHECKED
+    body = _review_body(result, HEAD, "gate")
+    assert body.index(review_preamble(HEAD, "gate")) < body.index(UNCHECKED)
+    assert result.summary in body
+    assert "## Decisions" not in body
+    if not called:
+        assert seat.calls == 0
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {},
+        {INVESTIGATE_PATH: INVESTIGATE},
+        {INVESTIGATE_PATH: "# Investigate\n\nNo review heading.\n", DECISIONS_PATH: DECISIONS},
+    ],
+    ids=["missing investigate", "missing decisions", "missing review mode"],
+)
+async def test_missing_skill_text_posts_the_unchecked_line(files: dict[str, str]) -> None:
+    seat = _Seat([_submit(review([]))])
+    result, _reader = await _run(files, seat)
+    _assert_unchecked(result, seat)
+    assert result.comments == []
+
+
+async def test_bad_json_and_head_mismatch_and_missing_registry_are_unchecked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _script()
+    _patch_registry(monkeypatch, _registry())
+    ran: list[str] = []
+
+    def _spy(script_text: str, payload: dict[str, Any]) -> str:
+        ran.append(script_text)
+        del payload
+        raise AssertionError("printer ran")
+
+    monkeypatch.setattr("mira.registry.review_decisions._run_node", _spy)
+    files = _files(script)
+
+    bad = _Seat([_submit("{")])
+    result, _reader = await _run(files, bad)
+    _assert_unchecked(result, bad, called=True)
+    assert ran == []
+
+    mismatch = review([contradiction()], head="c" * 40)
+    seat = _Seat([_submit(mismatch)])
+    result, reader = await _run(files, seat)
+    _assert_unchecked(result, seat, called=True)
+    assert result.comments == []
+    assert ran == []
+    assert reader.refs
+    assert {ref for _path, ref in reader.refs} == {BASE}
+
+    _patch_registry(monkeypatch, None)
+    skipped = _Seat([_submit(review([contradiction()], head=HEAD))])
+    result, _reader = await _run(files, skipped)
+    _assert_unchecked(result, skipped)
+
+
+async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = _script()
+    _patch_registry(monkeypatch, _registry())
+    recorded: list[tuple[str, dict[str, Any]]] = []
+    real = __import__("mira.registry.review_decisions", fromlist=["_run_node"])._run_node
+
+    def _spy(script_text: str, payload: dict[str, Any]) -> str:
+        recorded.append((script_text, payload))
+        return real(script_text, payload)
+
+    monkeypatch.setattr("mira.registry.review_decisions._run_node", _spy)
+    payload = review(
+        [
+            contradiction(),
+            {
+                "decision_id": "",
+                "relation": "extrapolates",
+                "verdict": "extrapolated-without-approval",
+                "human_clause": "",
+                "pr_clause": "adds a second approval store",
+                "file_anchor": "app/store.py:10",
+                "approval": "none",
+            },
+            {
+                "decision_id": "reg_new",
+                "verdict": "changed-with-approval",
+                "relation": "reverses",
+                "approval": "human",
+                "approver": "a person",
+                "source_url": "https://example.test/decision/reg_new",
+                "human_clause": HUMAN,
+                "pr_clause": NARROW,
+            },
+            {"decision_id": "reg_old", "verdict": "implicitly-superseded"},
+        ],
+        head=HEAD,
+        base=BASE,
+    )
+    existing = _comment("nit", "style")
+    seat = _Seat([_submit(payload)])
+    result, reader = await _run(_files(script), seat, comments=[existing])
+
+    assert shutil.which("node")
+    assert recorded and recorded[0][0] == script
+    assert recorded[0][1]["head"] == HEAD
+    assert reader.refs
+    assert {ref for _path, ref in reader.refs} == {BASE}
+    assert HEAD not in {ref for _path, ref in reader.refs}
+    section, findings = format_decisions(payload)
+    assert findings
+    assert result.decisions_section == section
+    assert result.decisions_section.startswith("## Decisions")
+    assert result.comments[0] is existing
+    blockers = result.comments[1:]
+    assert [comment.title for comment in blockers] == [
+        "Contradicts a human decision",
+        "Extrapolates without a human approval",
+    ]
+    assert [(comment.path, comment.line) for comment in blockers] == [
+        ("app/policy.py", 40),
+        ("app/store.py", 10),
+    ]
+    assert all(comment.severity is Severity.BLOCKER for comment in blockers)
+    assert all(comment.category == "other" for comment in blockers)
+    assert all(comment.confidence == 0.99 for comment in blockers)
+    assert all(comment.source_pass == "decisions" for comment in blockers)
+    assert all(
+        comment.body.startswith("🛑 Blocker — must fix before merge") for comment in blockers
+    )
+    body = _review_body(result, HEAD, "gate")
+    assert (
+        body.index(review_preamble(HEAD, "gate"))
+        < body.index("## Decisions")
+        < body.index(result.summary)
+    )
+    inline = f"{review_preamble(HEAD, 'gate')}\n\n{format_comment_body(blockers[0])}"
+    assert HEAD in inline
+    assert "Role: gate" in inline
+    assert any(line.startswith("🛑") for line in inline.splitlines())
+    assert seat.ended == [seat.message_ids[0]]
+    assert _tool_names(seat.tools[0]) == {tool["function"]["name"] for tool in DECISION_TOOLS}
+    assert _tool_names(seat.tools[0]).isdisjoint(_WRITE_TOOLS)
+    assert REVIEW_MODE in seat.prompts[0]
+    assert DECISIONS in seat.prompts[0]
+    assert "new line that narrows" in seat.prompts[0]
+
+
+async def test_anchor_falls_back_to_a_hunk_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = _script()
+    _patch_registry(monkeypatch, _registry())
+    payload = review([contradiction(file_anchor="nope.py:9")], head=HEAD, base=BASE)
+    result, _reader = await _run(_files(script), _Seat([_submit(payload)]))
+    assert result.decisions_section.startswith("## Decisions")
+    assert len(result.comments) == 1
+    assert (result.comments[0].path, result.comments[0].line) == ("app/policy.py", 38)
+
+
+async def test_a_diff_with_no_hunk_still_prints_the_section(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _script()
+    _patch_registry(monkeypatch, _registry())
+    payload = review([contradiction()], head=HEAD, base=BASE)
+    result, _reader = await _run(_files(script), _Seat([_submit(payload)]), diff_text="")
+    assert result.decisions_section.startswith("## Decisions")
+    assert result.comments == []
+
+
+async def test_unreachable_registry_json_prints_the_unchecked_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _script()
+    _patch_registry(monkeypatch, _registry())
+    payload = review(
+        [contradiction()],
+        head=HEAD,
+        base=BASE,
+        registry="unreachable",
+        summary=UNCHECKED,
+    )
+    result, _reader = await _run(_files(script), _Seat([_submit(payload)]))
+    assert result.decisions_section == UNCHECKED
+    assert result.comments == []
+
+
+async def test_node_failure_and_a_missing_script_are_unchecked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _script()
+    _patch_registry(monkeypatch, _registry())
+
+    def _boom(script_text: str, payload: dict[str, Any]) -> str:
+        del script_text, payload
+        raise RuntimeError("node exited 1")
+
+    monkeypatch.setattr("mira.registry.review_decisions._run_node", _boom)
+    payload = review([], head=HEAD, base=BASE)
+    failed = _Seat([_submit(payload)])
+    result, _reader = await _run(_files(script), failed)
+    assert result.decisions_section == UNCHECKED
+    assert failed.calls == 1
+
+    skipped = _Seat([_submit(payload)])
+    result, reader = await _run(_files(None), skipped)
+    assert result.decisions_section == UNCHECKED
+    assert skipped.calls == 0
+    assert SCRIPT_PATH in {path for path, _ref in reader.refs}
+
+
+async def test_python_printer_runs_only_when_node_is_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_registry(monkeypatch, _registry())
+    monkeypatch.setattr("mira.registry.review_decisions.shutil.which", lambda _name: None)
+    ran: list[str] = []
+
+    def _spy(script_text: str, payload: dict[str, Any]) -> str:
+        ran.append(script_text)
+        del payload
+        raise AssertionError("node ran")
+
+    monkeypatch.setattr("mira.registry.review_decisions._run_node", _spy)
+    payload = review([contradiction()], head=HEAD, base=BASE)
+    result, reader = await _run(_files(_script()), _Seat([_submit(payload)]))
+    section, _findings = format_decisions(payload)
+    assert result.decisions_section == section
+    assert len(result.comments) == 1
+    assert result.comments[0].line == 40
+    assert ran == []
+    assert SCRIPT_PATH not in {path for path, _ref in reader.refs}
+
+
+async def test_the_pass_does_not_call_put_decision(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = _registry()
+    registry.put_object.side_effect = AssertionError("put_decision")
+    _patch_registry(monkeypatch, registry)
+    explained: list[tuple[Any, ...]] = []
+
+    async def _explain(
+        self: Any,
+        repo: str,
+        pr_number: int,
+        access: Any,
+        *,
+        expected_head_sha: str | None = None,
+    ) -> dict[str, str]:
+        del self, access
+        explained.append((repo, pr_number, expected_head_sha))
+        return {"verdict": "compatible"}
+
+    monkeypatch.setattr(
+        "mira.registry.questions.QuestionService.explain_pr_decisions",
+        _explain,
+    )
+    monkeypatch.setattr("mira.registry.review_decisions.shutil.which", lambda _name: None)
+    lookups = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "1",
+                "type": "function",
+                "function": {"name": "explain_pr_decisions", "arguments": "{}"},
+            },
+            {
+                "id": "2",
+                "type": "function",
+                "function": {
+                    "name": "explain_pr_decisions",
+                    "arguments": json.dumps({"expected_head_sha": "sent-by-model"}),
+                },
+            },
+            {
+                "id": "3",
+                "type": "function",
+                "function": {
+                    "name": "search_decisions",
+                    "arguments": json.dumps({"query": "rights", "limit": 20}),
+                },
+            },
+            {
+                "id": "4",
+                "type": "function",
+                "function": {
+                    "name": "get_decision_chain",
+                    "arguments": json.dumps({"id": "reg_human"}),
+                },
+            },
+            {
+                "id": "5",
+                "type": "function",
+                "function": {
+                    "name": "get_context",
+                    "arguments": json.dumps(
+                        {
+                            "paths": ["app/policy.py"],
+                            "work_id": "w",
+                            "ticket": "HAI-1",
+                        }
+                    ),
+                },
+            },
+            {
+                "id": "6",
+                "type": "function",
+                "function": {"name": "put_decision", "arguments": "{}"},
+            },
+        ],
+    }
+    payload = review([], head=HEAD, base=BASE)
+    seat = _Seat([lookups, _submit(payload)])
+    result, _reader = await _run(_files(None), seat)
+    assert result.decisions_section.startswith("## Decisions")
+    assert registry.put_object.call_count == 0
+    assert explained == [("acme/demo", 12, HEAD), ("acme/demo", 12, "sent-by-model")]
+    registry.search_page.assert_called_once()
+    assert registry.search_page.call_args.kwargs["match"] == "any"
+    assert registry.search_page.call_args.kwargs["limit"] == 20
+    registry.chain.assert_called_once()
+    assert registry.chain.call_args.args[0] == "reg_human"
+    registry.context_for_paths.assert_called_once()
+    assert registry.context_for_paths.call_args.args[0] == "acme/demo"
+    assert list(registry.context_for_paths.call_args.args[1]) == ["app/policy.py"]
+    assert "work_id" not in registry.context_for_paths.call_args.kwargs
+    assert "ticket" not in registry.context_for_paths.call_args.kwargs
+    tool_messages = [message for message in seat.transcript if message["role"] == "tool"]
+    assert json.loads(tool_messages[-1]["content"]) == {"error": "UnknownTool"}
+    assert seat.ended == [seat.message_ids[0]]
+
+
+async def test_step_cap_posts_the_unchecked_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = _registry()
+    _patch_registry(monkeypatch, registry)
+    monkeypatch.setattr("mira.registry.review_decisions.shutil.which", lambda _name: None)
+    lookup = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "chain",
+                "type": "function",
+                "function": {
+                    "name": "get_decision_chain",
+                    "arguments": json.dumps({"id": "reg_human"}),
+                },
+            }
+        ],
+    }
+    seat = _Seat([lookup for _index in range(MAX_STEPS + 5)])
+    result, _reader = await _run(_files(None), seat)
+    assert result.decisions_section == UNCHECKED
+    assert seat.calls == MAX_STEPS
+    assert registry.chain.call_count == MAX_STEPS
+    assert seat.ended == [seat.message_ids[0]]
+
+
+async def test_attach_swallows_reader_and_seat_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Boom:
+        async def file_content(self, path: str, ref: str) -> str:
+            del path, ref
+            raise RuntimeError("github down")
+
+    result = ReviewResult(summary="The policy change needs a person.")
+    await attach_review_decisions(_Engine(_Seat([])), _Boom(), _snapshot(), DIFF, result)
+    assert result.decisions_section == UNCHECKED
+    assert result.summary == "The policy change needs a person."
+
+    class _BadSeat(_Seat):
+        async def complete_agentic(
+            self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+        ) -> dict[str, Any]:
+            del messages, tools
+            self.calls += 1
+            raise RuntimeError("seat down")
+
+    _patch_registry(monkeypatch, _registry())
+    monkeypatch.setattr("mira.registry.review_decisions.shutil.which", lambda _name: None)
+    seat = _BadSeat([])
+    failed, _reader = await _run(_files(None), seat)
+    assert failed.decisions_section == UNCHECKED
+    assert seat.calls == 1

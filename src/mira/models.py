@@ -439,6 +439,8 @@ class ReviewResult:
     # Seat-reported model ids that produced this review, in report order.
     # Never the requested model. Empty when nothing was reported.
     actual_models: list[str] = field(default_factory=list)
+    # Decisions section printed on the review, or the exact unchecked line.
+    decisions_section: str = ""
 
 
 @dataclass
