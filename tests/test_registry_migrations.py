@@ -124,6 +124,7 @@ def _stamp(path: Path, sha: str) -> None:
         conn.execute("ALTER TABLE registry_objects DROP COLUMN source_refs")
         for column in ("priority", "priority_label", "due_date", "status_name"):
             conn.execute(f"ALTER TABLE registry_objects DROP COLUMN {column}")
+        conn.execute("ALTER TABLE registry_comments DROP COLUMN author_kind")
         conn.execute("UPDATE registry_schema_migrations SET sha256 = ? WHERE version = 1", (sha,))
 
 

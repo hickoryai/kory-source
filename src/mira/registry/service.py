@@ -2579,8 +2579,12 @@ class Registry:
         ):
             if key in item and item[key] is not None:
                 obj[key] = item[key]
-        if item.get("status") == "retired" and obj["status"] == "approved":
-            # A source may withdraw what it holds approved; it never approves a proposal.
+        held = obj["status"] == "approved" or (
+            obj["status"] == "proposed" and obj["status_reason"] == "agent_authored"
+        )
+        if item.get("status") == "retired" and held:
+            # A source may withdraw what it holds approved, or holds as its own
+            # agent-authored record; it never approves a proposal.
             reason = item.get("status_reason")
             reason = reason if reason in _SOURCE_RETIRE_REASONS else "source_retired"
             obj.update(status="retired", status_reason=reason)
@@ -2591,6 +2595,7 @@ class Registry:
         ):
             # The source restored what it had withdrawn (an untrashed ticket).
             obj.update(status="approved", status_reason="")
+        self._apply_source_author(obj, item.get("source_author"), actor)
         if isinstance(obj["alternatives"], str):
             obj["alternatives"] = [obj["alternatives"]]
         if not obj["repo"]:
@@ -2610,6 +2615,31 @@ class Registry:
         if item.get("concepts"):
             self._attach_concepts(obj["id"], item["concepts"], actor)
         return outcome, obj
+
+    @staticmethod
+    def _apply_source_author(obj: dict, stated: dict | None, actor: Actor) -> None:
+        """Label an imported record with the author its own source states.
+
+        A record a person wrote is theirs and holds. A record an agent wrote is
+        a proposal, whichever account posted it. The label follows the source:
+        a later version that gains or loses an agent marker changes it. A
+        status a person set through the registry (``decided_by`` is no longer
+        the importer) is left alone.
+        """
+        if not stated or obj["kind"] in CLAIM_KINDS:
+            return
+        human = stated.get("kind") == "human"
+        obj.update(
+            author_kind="human" if human else "agent",
+            author=(stated.get("identity") or actor.sub) if human else actor.sub,
+            authority_tier="explicit_human" if human else "bot_proposal",
+        )
+        if obj["decided_by"] != actor.sub:
+            return
+        if human and obj["status"] == "proposed" and obj["status_reason"] == "agent_authored":
+            obj.update(status="approved", status_reason="")
+        elif not human and obj["status"] == "approved":
+            obj.update(status="proposed", status_reason="agent_authored")
 
     def _import_links(
         self, system: str, item: dict, obj: dict, actor: Actor
@@ -2861,6 +2891,7 @@ class Registry:
             version = int(c.get("source_version") or 0)
             values = (
                 str(c.get("author") or ""),
+                str(c.get("author_kind") or ""),
                 str(c.get("body") or ""),
                 str(c.get("source_url") or ""),
                 version,
@@ -2886,9 +2917,9 @@ class Registry:
             # first, nothing is returned and the outcome is read from its row.
             inserted = self.db.execute(
                 "INSERT INTO registry_comments (id, source_system, source_id, "
-                "parent_source_id, author, body, source_url, source_version, "
+                "parent_source_id, author, author_kind, body, source_url, source_version, "
                 "source_created_at, archived, synced_at, corpus_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (source_system, source_id) DO NOTHING RETURNING id",
                 (new_id("cmt_"), source_system, source_id, parent, *values),
             )
@@ -2907,7 +2938,7 @@ class Registry:
         if version < rows[0][0]:
             return "stale"
         self.db.execute(
-            "UPDATE registry_comments SET parent_source_id = ?, author = ?, "
+            "UPDATE registry_comments SET parent_source_id = ?, author = ?, author_kind = ?, "
             "body = ?, source_url = ?, source_version = ?, source_created_at = ?, "
             "archived = ?, synced_at = ?, corpus_id = ? "
             "WHERE source_system = ? AND source_id = ?",
@@ -2920,12 +2951,12 @@ class Registry:
         if not obj.get("source_system"):
             return []
         rows = self.db.execute(
-            "SELECT id, source_id, author, body, source_url, source_created_at "
+            "SELECT id, source_id, author, author_kind, body, source_url, source_created_at "
             "FROM registry_comments WHERE source_system = ? AND parent_source_id = ? "
             "AND archived = 0 ORDER BY source_created_at, source_id",
             (obj["source_system"], obj["source_id"]),
         )
-        keys = ("id", "source_id", "author", "body", "source_url", "created_at")
+        keys = ("id", "source_id", "author", "author_kind", "body", "source_url", "created_at")
         return [dict(zip(keys, r, strict=True)) for r in rows]
 
     def work_by_ticket(self, ticket: str, access: AccessContext | None = None) -> dict:

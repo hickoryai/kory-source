@@ -487,14 +487,21 @@ class _ChannelImport:
             )
         else:
             account.unknown("actor_kind", error or "Slack did not identify the account type")
-        author = attr.author_from_account(account, [])
+        # A message posted through a person's account may still say an agent wrote it.
+        found = attr.markers(revision.original_text)
+        author = attr.author_from_account(account, found)
         tool = attr.tool_attribution(
             "importer",
             revision.evidence_id,
             identity=self.access.principal,
             version=f"{IMPORTER}/{VERSION}",
         )
-        observed.attributions = [account, tool, *([author] if author else [])]
+        observed.attributions = [
+            account,
+            *attr.from_markers(revision.evidence_id, found),
+            tool,
+            *([author] if author else []),
+        ]
         observed.author_error = error
 
     def classify(self, observations: list[Observation]) -> None:

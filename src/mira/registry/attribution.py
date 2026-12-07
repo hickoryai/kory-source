@@ -261,6 +261,14 @@ _GENERATED_WITH = re.compile(
     r"generated with \[?(?P<client>[A-Za-z][\w .-]*?)\]?(?:\(|\s*$)", re.I | re.M
 )
 _AGENT_NAMES = re.compile(r"\b(claude|codex|gpt|copilot|gemini|cursor|devin|kory)\b", re.I)
+# A note that opens with a robot emoji, and a line "<tool> provenance: agent-authored".
+# Both say an agent wrote the text, whichever account posted it.
+_BOT_NOTE = re.compile(r"\A\s*\U0001F916[^\n]*")
+_AGENT_AUTHORED = re.compile(
+    r"^[ \t]*(?:[\w.-]+[ \t]+){0,4}provenance[ \t]*:[ \t]*agent-authored\b[^\n]*$", re.I | re.M
+)
+# Marker keys that state an agent author. ``co-authored-by`` counts only for an agent name.
+AGENT_AUTHOR_KEYS = ("model", "generated-with", "generated-by", "bot-note", "agent-authored")
 _EMAIL = re.compile(r"<(?P<email>[^>]+)>")
 
 
@@ -279,7 +287,17 @@ def markers(text: str) -> list[Marker]:
         found.append(Marker(m["key"].lower(), m["value"], m.group(0).strip(), m.start()))
     for m in _GENERATED_WITH.finditer(text or ""):
         found.append(Marker("generated-with", m["client"].strip(), m.group(0).strip(), m.start()))
+    note = _BOT_NOTE.match(text or "")
+    if note:
+        found.append(Marker("bot-note", "", note.group(0).strip(), note.start()))
+    for m in _AGENT_AUTHORED.finditer(text or ""):
+        found.append(Marker("agent-authored", "", m.group(0).strip(), m.start()))
     return found
+
+
+def agent_authored(found: list[Marker]) -> bool:
+    """The text states that an agent wrote it."""
+    return bool(agent_coauthors(found)) or any(m.key in AGENT_AUTHOR_KEYS for m in found)
 
 
 def agent_coauthors(found: list[Marker]) -> list[Marker]:
@@ -301,7 +319,12 @@ def from_markers(
     agents = agent_coauthors(found)
     model_markers = by_key.get("model", [])
     client_markers = by_key.get("client", []) + by_key.get("generated-with", [])
-    if agents or model_markers or client_markers or by_key.get("generated-by"):
+    stated_agent = (
+        by_key.get("generated-by", [])
+        + by_key.get("bot-note", [])
+        + by_key.get("agent-authored", [])
+    )
+    if agents or model_markers or client_markers or stated_agent:
         attr = Attribution(
             "decision_author",
             evidence_id,
@@ -313,7 +336,7 @@ def from_markers(
             "actor_kind",
             "bot",
             "stated",
-            pointer=(agents or model_markers or client_markers or by_key["generated-by"])[0].quote,
+            pointer=(agents or model_markers or client_markers or stated_agent)[0].quote,
         )
         if agents:
             name = _EMAIL.sub("", agents[0].value).strip()
@@ -416,14 +439,24 @@ def github_account(
     return attr
 
 
+def stated_author(account: Attribution, found: list[Marker]) -> tuple[str, str]:
+    """``(kind, identity)`` for the author of one source record's text.
+
+    ``kind`` is ``human`` only when no marker states an agent author and the
+    posting account is a person's. Anything else, an unknown account included,
+    is ``agent``: it is a proposal until a person approves it.
+    """
+    if not agent_authored(found) and account.values.get("actor_kind") == "human":
+        return "human", str(account.values.get("original_identity") or "")
+    return "agent", ""
+
+
 def author_from_account(account: Attribution, found: list[Marker]) -> Attribution | None:
     """decision_author inferred from the posting account when the text names no agent.
 
     Returns None when markers already state the author.
     """
-    if agent_coauthors(found) or any(
-        m.key in ("model", "generated-with", "generated-by") for m in found
-    ):
+    if agent_authored(found):
         return None
     attr = Attribution(
         "decision_author",

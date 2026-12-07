@@ -91,6 +91,46 @@ def _decisions(reg) -> list[dict]:
     return reg._select("kind = 'decision' AND source_system = 'github' ORDER BY title")
 
 
+def test_a_bot_note_pr_comment_from_a_person_s_account_is_an_agent_proposal(
+    reg, client, fake, monkeypatch
+):
+    person = {"login": "pat", "id": 2, "node_id": "U_2", "type": "User"}
+
+    def comment(cid: int, body: str) -> dict:
+        return {
+            "id": cid,
+            "body": body,
+            "html_url": f"https://github.com/{REPO}/pull/11#issuecomment-{cid}",
+            "created_at": "2026-10-31T00:00:00Z",
+            "updated_at": "2026-10-31T00:00:00Z",
+            "user": person,
+        }
+
+    comments = {
+        "11": [
+            comment(601, "\U0001f916 Bot note: review addressed. We decided to cache the lookup."),
+            comment(602, "Agreed. We decided to keep the retry limit."),
+        ]
+    }
+    monkeypatch.setitem(GH, "comments", comments)
+    GitHubHistoryImporter(reg, client, access=rp.operator(), repos=[REPO]).run(apply=True)
+    by_body = {d["body"]: d for d in _decisions(reg)}
+    bot, own = (
+        by_body["We decided to cache the lookup."],
+        by_body["We decided to keep the retry limit."],
+    )
+    assert (bot["status"], bot["author_kind"], bot["authority_tier"]) == (
+        "proposed",
+        "agent",
+        "bot_proposal",
+    )
+    assert (own["status"], own["author_kind"], own["authority_tier"]) == (
+        "proposed",
+        "human",
+        "explicit_human",
+    )
+
+
 # ── read-only clients ───────────────────────────────────────────────────
 
 

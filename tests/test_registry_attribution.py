@@ -7,6 +7,7 @@ import json
 import pytest
 
 from mira.registry import attribution as attr
+from mira.registry.authority import classify
 
 
 @pytest.mark.parametrize(
@@ -165,3 +166,54 @@ def test_attribution_ids_are_stable_for_replay():
     assert a.attribution_id == b.attribution_id
     c = attr.github_account("ev2", {"login": "z", "id": 1, "type": "User"})
     assert c.attribution_id != a.attribution_id
+
+
+# ── agent-author markers on text posted through a person's account ──────
+
+BOT_NOTE = (
+    "\U0001f916 Bot note: reopened by the coordinator. We decided the import blocks the proof."
+)
+AGENT_STAMP = (
+    "Example Tool provenance: agent-authored, not human-approved. Authority: the approved plan.\n\n"
+    "We decided to replay every case."
+)
+PERSON_NOTE = "We decided the refresher works from the demand rows."
+
+
+@pytest.mark.parametrize("text", [BOT_NOTE, AGENT_STAMP, "\n  " + BOT_NOTE])
+def test_a_bot_note_or_an_agent_authored_line_states_an_agent_author(text):
+    account = attr.github_account("ev", {"login": "pat", "id": 1, "type": "User"})
+    found = attr.markers(text)
+    assert attr.agent_authored(found)
+    assert attr.author_from_account(account, found) is None
+    [author] = [a for a in attr.from_markers("ev", found) if a.role == "decision_author"]
+    assert author.values["actor_kind"] == "bot"
+    assert author.states["actor_kind"]["state"] == "stated"
+    assert attr.stated_author(account, found) == ("agent", "")
+    tier, _ = classify(author=author.row())
+    assert tier == "bot_proposal"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        PERSON_NOTE,
+        # A person quoting or discussing a bot note did not write one.
+        "Pat wrote: \U0001f916 Bot note: reopened.",
+        "> \U0001f916 Bot note: reopened.\n\nI disagree. We decided to keep it closed.",
+        "The stamp reads 'Example Tool provenance: agent-authored' on agent tickets.",
+    ],
+)
+def test_a_person_s_own_text_stays_human(text):
+    account = attr.github_account("ev", {"login": "pat", "id": 1, "type": "User"})
+    found = attr.markers(text)
+    assert not attr.agent_authored(found)
+    assert attr.author_from_account(account, found).values["actor_kind"] == "human"
+    assert attr.stated_author(account, found) == ("human", "pat")
+
+
+def test_an_unknown_or_bot_account_is_never_a_human_author():
+    bot = attr.github_account("ev", {"login": "ci[bot]", "id": 9, "type": "Bot"})
+    unknown = attr.github_account("ev", None)
+    assert attr.stated_author(bot, []) == ("agent", "")
+    assert attr.stated_author(unknown, []) == ("agent", "")
