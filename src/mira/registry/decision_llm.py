@@ -31,6 +31,9 @@ EXTRACTOR_VERSION = "3"
 BATCH_SIZE = 16
 BATCH_CHARS = 12_000
 DEFAULT_MAX_CONCURRENCY = 2
+# import_work.claim leases a call for timeout+30s, then clamps the prompt to
+# the lease minus that same 30s. At or under 30s left the prompt is 1s.
+_WORKER_LEASE_PADDING_SECONDS = 30
 _ACCOUNT_ERRORS = frozenset(
     {"router_acp_workstation_outage", "router_acp_seat_exhausted", "router_acp_model_mismatch"}
 )
@@ -335,11 +338,34 @@ class DecisionClassifier:
             raise RuntimeError(
                 "classification time budget reached; resume reuses completed batches"
             )
+        # claim() pads the lease by 30s, then clamps the prompt to lease-30s.
+        # With 30s or less left that prompt is 1s and the seat times out.
+        if self.worker_transport and remaining <= _WORKER_LEASE_PADDING_SECONDS:
+            raise RuntimeError(
+                "classification time budget reached; resume reuses completed batches"
+            )
         # A deadline-scoped call gets no provider-level retries; retries could
         # otherwise begin after the importer's budget has expired.
         base = self._supplied_provider.config if self._supplied_provider is not None else None
         configured = base.router_acp_timeout_seconds if base is not None else None
         return max(1, min(configured or 900, math.ceil(remaining))), 0
+
+    def _configured_router_timeout(self) -> int:
+        """Seat timeout before a deadline shortens this call."""
+        supplied = self._supplied_provider
+        if supplied is not None:
+            return int(supplied.config.router_acp_timeout_seconds)
+        from mira.config import load_config
+
+        return int(load_config().llm.router_acp_timeout_seconds)
+
+    def _deadline_reduced(self, provider) -> bool:
+        """True when this call's prompt was shorter than the configured seat timeout."""
+        if self.deadline is None:
+            return False
+        if time.monotonic() >= self.deadline - 1:
+            return True
+        return provider.config.router_acp_timeout_seconds < self._configured_router_timeout()
 
     async def _classify_batch(self, batch: list[Passage]) -> dict[str, dict]:
         by_id = {str(index): passage for index, passage in enumerate(batch)}
@@ -404,21 +430,19 @@ class DecisionClassifier:
             code = getattr(exc, "code", "")
             if code == "router_acp_timeout" or isinstance(exc, TimeoutError):
                 self.stats["llm_timeouts"] += 1
-                supplied = self._supplied_provider
-                configured = (
-                    supplied.config.router_acp_timeout_seconds if supplied is not None else None
-                )
-                if self.deadline is not None and (
-                    time.monotonic() >= self.deadline - 1
-                    or (
-                        configured is not None
-                        and provider.config.router_acp_timeout_seconds < configured
-                    )
-                ):
+                if self._deadline_reduced(provider):
                     raise RuntimeError(
                         "classification time budget reached; resume reuses completed batches"
                     ) from exc
                 raise ClassificationTimeout(str(exc)) from exc
+            # A worker timeout is router_acp_failed, not router_acp_timeout.
+            # A full-length timeout still fails the group. One shortened to fit
+            # the remaining budget is the budget ending, same as above.
+            if "import worker: timeout" in str(exc) and self._deadline_reduced(provider):
+                self.stats["llm_timeouts"] += 1
+                raise RuntimeError(
+                    "classification time budget reached; resume reuses completed batches"
+                ) from exc
             if self.allow_model_fallback and code in {
                 "router_acp_bad_response",
                 "router_acp_empty_response",
