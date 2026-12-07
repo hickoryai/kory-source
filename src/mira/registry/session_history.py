@@ -170,10 +170,7 @@ def _answer(event: dict) -> str:
         if isinstance(answers, list)
         else ()
     )
-    text = "\n".join(value for value in values if isinstance(value, str) and value.strip())
-    if not text and event.get("origin") == "human" and event.get("action") == "decline":
-        return "decline"
-    return text
+    return "\n".join(value for value in values if isinstance(value, str) and value.strip())
 
 
 def _events(data: bytes, answers: dict[str, dict] | None = None) -> tuple[list[dict], int]:

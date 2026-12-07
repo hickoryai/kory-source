@@ -312,7 +312,7 @@ def test_structured_answers_keep_full_text_and_actor_in_distinct_files(setup):
     files = json.loads((bundle / "manifest.json").read_text())["files"]
     main, *answers = files
     assert main["meta"]["spawned"] == "true"
-    assert len(answers) == 3
+    assert len(answers) == 2
     assert all(
         answer["source_id"].startswith(main["source_id"] + "/answers/")
         and answer["meta"] == {"session": "session-id", "repo": "example/project"}
@@ -321,7 +321,7 @@ def test_structured_answers_keep_full_text_and_actor_in_distinct_files(setup):
     assert "Keep it" not in (bundle / f"{main['sha256']}.data").read_text()
     assert all(b"Private question" not in path.read_bytes() for path in bundle.iterdir())
     importer = _importer(registry, bundle, classifier)
-    assert importer.run(apply=True)["counts"]["stored_evidence"] == 4
+    assert importer.run(apply=True)["counts"]["stored_evidence"] == 3
     assert importer.run(apply=True)["counts"]["stored_evidence"] == 0
     assert classifier.calls == 1
     decisions = registry._select("source_system = 'kory_code_session'")
@@ -329,7 +329,6 @@ def test_structured_answers_keep_full_text_and_actor_in_distinct_files(setup):
         ("Keep it\nUse the short title", "agent", "proposed", "example/project"),
         ("Keep it\nUse the short title", "human", "approved", "example/project"),
         (QUOTE, "agent", "proposed", "example/project"),
-        ("decline", "human", "approved", "example/project"),
     ]
 
 
