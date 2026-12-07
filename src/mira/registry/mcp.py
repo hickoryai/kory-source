@@ -100,6 +100,23 @@ TOOLS = [
         [],
     ),
     _tool(
+        "get_live_decisions",
+        "Read duplicate decision groups, history, and visible supersedes links. "
+        "Pass ids to ignore search filters. Search defaults to 20 and supports up to 100.",
+        {
+            "ids": _STRS,
+            "query": _STR,
+            "concept": _STR,
+            "repo": _STR,
+            "path": _STR,
+            "symbol": _STR,
+            "kind": _STR,
+            "status": _STRS,
+            "limit": {"type": "integer"},
+        },
+        [],
+    ),
+    _tool(
         "supersede_decision",
         "Mark new_id as replacing old_id. A proposal is replaced at once. An approved "
         "object is replaced when new_id is approved.",
@@ -294,6 +311,25 @@ async def call_tool(name: str, args: dict, actor: Actor) -> Any:
             match="any",
         )
         return {"items": items, "has_more": has_more}
+    if name == "get_live_decisions":
+        ids = args.get("ids")
+        if ids is not None:
+            if not isinstance(ids, list) or not all(
+                isinstance(record_id, str) for record_id in ids
+            ):
+                raise RegistryError("ids must be a list of strings")
+            return reg.live_set(ids=ids, access=access)
+        return reg.live_set(
+            str(args.get("query") or ""),
+            kind=args.get("kind") or None,
+            concept=args.get("concept") or None,
+            repo=args.get("repo") or None,
+            path=args.get("path") or None,
+            symbol=args.get("symbol") or None,
+            statuses=args.get("status") or None,
+            limit=int(args.get("limit") or 20),
+            access=access,
+        )
     if name == "supersede_decision":
         return reg.supersede(args["new_id"], args["old_id"], actor, access)
     if name == "get_decision_chain":

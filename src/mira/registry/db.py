@@ -296,9 +296,10 @@ class RegistryDB:
             return [tuple(r) for r in cur.fetchall()], cur.rowcount
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self, *, snapshot: bool = False) -> Iterator[None]:
         """Run the enclosed statements atomically. Nested calls join the outer one.
 
+        A snapshot transaction uses one consistent view for reads.
         Holds the connection lock for the whole block, so other threads wait.
         A server socket that is already dead reconnects once before any
         statement runs. A failure after that still raises. On MySQL, locks
@@ -313,14 +314,14 @@ class RegistryDB:
                     self._depth -= 1
                 return
             if self.server:
-                with self._server_transaction():
+                with self._server_transaction(snapshot=snapshot):
                     self._depth = 1
                     try:
                         yield
                     finally:
                         self._depth = 0
                 return
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("BEGIN" if snapshot else "BEGIN IMMEDIATE")
             self._depth = 1
             try:
                 yield
@@ -333,7 +334,7 @@ class RegistryDB:
                 self._depth = 0
 
     @contextmanager
-    def _server_transaction(self) -> Iterator[None]:
+    def _server_transaction(self, *, snapshot: bool = False) -> Iterator[None]:
         """Enter one Postgres or MySQL transaction.
 
         The server can close an idle socket. The next ``transaction()`` then
@@ -343,19 +344,28 @@ class RegistryDB:
         """
         from mira.db.postgres import is_lost_connection, reconnect
 
-        started = False
-        try:
-            with self._conn.transaction():
-                started = True
-                yield
-        except Exception as exc:
-            if started or not is_lost_connection(exc):
-                raise
-            self._conn = reconnect(self._url or "", self._conn)
-            if self._read_only:
-                self._conn.execute(_READ_ONLY)
-            with self._conn.transaction():
-                yield
+        for attempt in range(2):
+            started = False
+            try:
+                txn = (
+                    self._conn.transaction(snapshot=snapshot)
+                    if self.mysql
+                    else self._conn.transaction()
+                )
+                with txn:
+                    if snapshot and self.postgres:
+                        self._conn.execute(
+                            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+                        )
+                    started = True
+                    yield
+                return
+            except Exception as exc:
+                if attempt or started or not is_lost_connection(exc):
+                    raise
+                self._conn = reconnect(self._url or "", self._conn)
+                if self._read_only:
+                    self._conn.execute(_READ_ONLY)
 
     @contextmanager
     def import_lock(self, key: int) -> Iterator[bool]:
