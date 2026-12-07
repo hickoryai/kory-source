@@ -619,6 +619,62 @@ async def test_agent_search_tool_matches_any_replay_word(mcp_client, reg):
     assert owner["id"] in {row["id"] for row in ask("first view hourly refresher")}
 
 
+@pytest.mark.parametrize(
+    ("limit", "returned_count", "has_more"), [(1, 1, True), (2, 2, False), (3, 2, False)]
+)
+async def test_agent_search_tool_reports_more_matches(
+    mcp_client, reg, limit, returned_count, has_more
+):
+    first = await approved(reg, title="Garden irrigation", body="Irrigate the whole garden.")
+    second = await approved(
+        reg,
+        title="Garden tools",
+        body="Store the tools in a dry place.",
+        branch="feat/tools",
+        session="sess-tools",
+    )
+    result = rpc(
+        mcp_client,
+        token("agent", "codex-session-9", "gpt-5.5"),
+        "tools/call",
+        {
+            "name": "search_decisions",
+            "arguments": {"query": "garden irrigation", "limit": limit},
+        },
+    ).json()["result"]
+
+    assert result["isError"] is False
+    payload = result["structuredContent"]
+    assert payload["has_more"] is has_more
+    assert [row["id"] for row in payload["items"]] == [first["id"], second["id"]][:returned_count]
+    assert json.loads(result["content"][0]["text"]) == payload
+
+
+@pytest.mark.parametrize(("match_count", "has_more"), [(100, False), (101, True)])
+async def test_agent_search_tool_reports_more_matches_at_the_limit_cap(
+    mcp_client, reg, match_count, has_more
+):
+    for index in range(match_count):
+        await reg.put_object(
+            claim(title=f"Garden plot {index}", body="Review garden access."), AGENT
+        )
+
+    result = rpc(
+        mcp_client,
+        token("agent", "codex-session-9", "gpt-5.5"),
+        "tools/call",
+        {
+            "name": "search_decisions",
+            "arguments": {"query": "garden", "limit": 500},
+        },
+    ).json()["result"]
+
+    assert result["isError"] is False
+    payload = result["structuredContent"]
+    assert len(payload["items"]) == 100
+    assert payload["has_more"] is has_more
+
+
 async def test_search_by_concept_and_symbol_without_prose(reg):
     obj = (
         await reg.put_object(claim(title="Zzz", body="Qqq", concepts=["App permissions"]), AGENT)
