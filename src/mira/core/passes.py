@@ -191,6 +191,7 @@ async def security_review_pass(
     pr_title: str = "",
     security_llm: LLMProviderProtocol | None = None,
     agentic_executor_factory: Callable[[], object] | None = None,
+    incremental: bool = False,
 ) -> list[ReviewComment]:
     """Dedicated security review on the security tier (``security_model`` → review model).
 
@@ -230,6 +231,7 @@ async def security_review_pass(
             target_files,
             pr_title,
             executor=agentic_executor_factory() if agentic_executor_factory else None,
+            incremental=incremental,
         )
 
     logger.info(
@@ -248,6 +250,7 @@ async def security_review_pass(
                 chunk_files_list,
                 pr_title,
                 executor=agentic_executor_factory() if agentic_executor_factory else None,
+                incremental=incremental,
             )
 
     results = await asyncio.gather(*[_bounded(c.files) for c in chunks])
@@ -260,6 +263,7 @@ async def _security_scan_once(
     files: list,
     pr_title: str,
     executor: object | None = None,
+    incremental: bool = False,
 ) -> list[ReviewComment]:
     """Run the security scan on a single chunk of files.
 
@@ -270,7 +274,7 @@ async def _security_scan_once(
     so the pass still returns ``[]`` on total failure rather than
     propagating into the main review.
     """
-    messages = build_security_review_prompt(files=files, pr_title=pr_title)
+    messages = build_security_review_prompt(files=files, pr_title=pr_title, incremental=incremental)
     raw = ""
     if executor is not None:
         try:
@@ -333,6 +337,7 @@ async def dependency_review_pass(
     existing_packages: list[str] | None = None,
     pr_title: str = "",
     indexing_llm: LLMProviderProtocol | None = None,
+    incremental: bool = False,
 ) -> list[ReviewComment]:
     """Flag newly-added dependencies that duplicate an existing one.
 
@@ -353,6 +358,7 @@ async def dependency_review_pass(
         files=manifest_files,
         existing_packages=existing_packages,
         pr_title=pr_title,
+        incremental=incremental,
     )
     try:
         raw = await dep_llm.complete_with_tools(

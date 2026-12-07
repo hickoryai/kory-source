@@ -236,6 +236,7 @@ async def execute_request(
         result = None
         carried = None
         diff_text = snapshot.diff_text
+        reviewing_delta = False
         prior = store.latest_posted_head(
             req.platform,
             req.owner,
@@ -247,6 +248,7 @@ async def execute_request(
             try:
                 delta = await reader.incremental(snapshot.meta, prior)
                 diff_text = _restrict_diff_to_paths(delta.diff_text, set(snapshot.changed_paths))
+                reviewing_delta = True
             except SnapshotError as exc:
                 logger.info("auto review full fallback request=%s reason=%s", req.id, exc.code)
         while True:
@@ -273,6 +275,8 @@ async def execute_request(
                 if carried is not None
                 else {}
             )
+            if reviewing_delta:
+                kwargs["incremental"] = True
             # Already on the pull request, or absent. Never a wait.
             # A matching description is left as captured. A matching author
             # comment is appended so the review reads it from the description.
@@ -336,12 +340,14 @@ async def execute_request(
                     )
                     carried = None
                     diff_text = latest.diff_text
+                    reviewing_delta = False
                     try:
                         delta = await reader.incremental(meta, snapshot.meta.head_sha)
                         carried = carry_findings(result, delta.diff_text, set(latest.changed_paths))
                         diff_text = _restrict_diff_to_paths(
                             delta.diff_text, set(latest.changed_paths)
                         )
+                        reviewing_delta = True
                     except SnapshotError as exc:
                         logger.info(
                             "auto review full fallback request=%s reason=%s", req.id, exc.code

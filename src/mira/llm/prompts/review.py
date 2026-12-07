@@ -40,6 +40,7 @@ def build_review_prompt(
     team_conventions: str = "",
     author_self_review: str | None = None,
     head_sha: str = "",
+    incremental: bool = False,
 ) -> list[dict[str, str]]:
     """Build the review prompt messages for the LLM.
 
@@ -106,6 +107,7 @@ def build_review_prompt(
         team_conventions=team_conventions,
         footguns=footguns,
         author_self_review=author_self_review,
+        incremental=incremental,
     )
 
     # Build user message with optional code context before diffs
@@ -123,6 +125,7 @@ def build_review_prompt(
 def build_security_review_prompt(
     files: list[FileDiff],
     pr_title: str = "",
+    incremental: bool = False,
 ) -> list[dict[str, str]]:
     """Build the security-focused review prompt messages for the LLM.
 
@@ -134,7 +137,11 @@ def build_security_review_prompt(
     template = env.get_template("security_review.jinja2")
     file_contexts = [build_file_context_string(f) for f in files]
     file_paths = [f.path for f in files]
-    system_content = template.render(pr_title=pr_title, file_paths=file_paths)
+    system_content = template.render(
+        pr_title=pr_title,
+        file_paths=file_paths,
+        incremental=incremental,
+    )
     return [
         {"role": "system", "content": system_content},
         {"role": "user", "content": "\n\n".join(file_contexts)},
@@ -145,6 +152,7 @@ def build_dependency_review_prompt(
     files: list[FileDiff],
     existing_packages: list[str] | None = None,
     pr_title: str = "",
+    incremental: bool = False,
 ) -> list[dict[str, str]]:
     """Build the dependency-overlap review prompt messages for the LLM.
 
@@ -162,6 +170,7 @@ def build_dependency_review_prompt(
         pr_title=pr_title,
         file_paths=file_paths,
         existing_packages=existing_packages or [],
+        incremental=incremental,
     )
     return [
         {"role": "system", "content": system_content},
@@ -186,6 +195,7 @@ def build_walkthrough_prompt(
     config: MiraConfig,
     pr_title: str = "",
     pr_description: str = "",
+    incremental: bool = False,
 ) -> list[dict[str, str]]:
     """Build the walkthrough prompt messages for the LLM.
 
@@ -212,6 +222,7 @@ def build_walkthrough_prompt(
         pr_description=pr_description,
         files_metadata=files_metadata,
         include_sequence_diagram=config.review.walkthrough_sequence_diagram,
+        incremental=incremental,
     )
 
     return [

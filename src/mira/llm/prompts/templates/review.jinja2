@@ -121,6 +121,10 @@ Only use these file paths in your comments:
 {% endif %}
 {% endif %}
 
+{% if incremental %}
+{% include "delta_scope.jinja2" %}
+{% endif %}
+
 {% if author_self_review %}
 ## Author self-review (not authoritative)
 
