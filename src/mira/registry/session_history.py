@@ -209,8 +209,10 @@ def _events(data: bytes, answers: dict[str, dict] | None = None) -> tuple[list[d
         if request:
             if content:
                 assert answers is not None
-                answers.setdefault(request, filtered)
+                answers[request] = filtered
             else:
+                assert answers is not None
+                answers.pop(request, None)
                 excluded += 1
         else:
             events.append(filtered)
@@ -513,6 +515,10 @@ class BundleFile:
         for span in self.spans:
             if span.end > offset:
                 start = max(span.start, offset)
+                if start > span.start and not text.startswith("\n\n", start):
+                    # A decision cue can appear before an append within the same paragraph.
+                    previous_break = text.rfind("\n\n", span.start, start)
+                    start = span.start if previous_break < 0 else previous_break + 2
                 passages.extend(nominate(text[start : span.end], section=span.kind, offset=start))
         return passages
 

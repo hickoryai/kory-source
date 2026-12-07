@@ -241,6 +241,23 @@ def test_growing_transcript_classifies_only_the_new_text(setup):
     assert len(registry._select("source_system = 'kory_code_session'")) == 2
 
 
+@pytest.mark.parametrize("preamble", ["", "An earlier paragraph.\n\n"])
+def test_growing_paragraph_keeps_its_full_quote(setup, preamble):
+    tmp_path, _, registry, sources, transcript, classifier = setup
+    event = {"type": "user", "origin": "human"}
+    transcript.write_text(json.dumps({**event, "content": preamble + "We decided"}) + "\n")
+    _importer(registry, _bundle(tmp_path / "partial", sources), classifier).run(apply=True)
+    assert not registry._select("source_system = 'kory_code_session'")
+    transcript.write_text(json.dumps({**event, "content": preamble + QUOTE}) + "\n")
+    grown = _bundle(tmp_path / "complete", sources)
+    assert _importer(registry, grown, classifier).run()["candidate_passages"] == 1
+    _importer(registry, grown, classifier).run(apply=True)
+    [decision] = registry._select("source_system = 'kory_code_session'")
+    evidence = ProvenanceStore(registry).evidence_for(decision["id"], rp.reader())
+    assert decision["body"] == evidence["quotes"][0]["quote"] == QUOTE
+    assert evidence["quotes"][0]["quote_start"] == len(preamble)
+
+
 def test_structured_answers_keep_full_text_and_actor_in_distinct_files(setup):
     tmp_path, _, registry, sources, transcript, classifier = setup
     brief = {"type": "user", "origin": "human", "content": QUOTE}
@@ -314,6 +331,30 @@ def test_structured_answers_keep_full_text_and_actor_in_distinct_files(setup):
         (QUOTE, "agent", "proposed", "example/project"),
         ("decline", "human", "approved", "example/project"),
     ]
+
+
+def test_export_folds_structured_answers_to_the_last_event_for_each_request(setup):
+    tmp_path, _, _, sources, transcript, _ = setup
+    first = {"type": "elicitation_answered", "id": "request", "origin": "human", "action": "accept"}
+    first["answers"] = {"title": "Original title"}
+    corrected = {**first, "answers": {"title": "Corrected title"}}
+    transcript.write_text(json.dumps(first) + "\n" + json.dumps(corrected) + "\n")
+    bundle = _bundle(tmp_path / "corrected", sources)
+    _, answer = json.loads((bundle / "manifest.json").read_text())["files"]
+    exported = json.loads((bundle / f"{answer['sha256']}.data").read_text())
+    assert exported["content"] == "Corrected title"
+
+    for name, close in [
+        ("canceled", {"action": "cancel"}),
+        ("empty", {"answers": {}}),
+        ("superseded", {"superseded": True}),
+    ]:
+        transcript.write_text(
+            json.dumps(corrected) + "\n" + json.dumps({**corrected, **close}) + "\n"
+        )
+        bundle = _bundle(tmp_path / name, sources)
+        [main] = json.loads((bundle / "manifest.json").read_text())["files"]
+        assert main["source_id"].endswith(".jsonl")
 
 
 def test_policy_missing_subject_denies_before_bundle_read(setup):
