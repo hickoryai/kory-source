@@ -198,3 +198,15 @@ def test_guard_keeps_a_wrapped_defect_that_only_names_the_pr() -> None:
         "failure and the retry branch is missing."
     )
     assert strip_description_completeness(defect) == defect
+
+
+def test_guard_keeps_an_unpunctuated_defect_line_before_a_claim() -> None:
+    defect = "Return an error when the id is empty"
+    claim = "The PR description lists retries that are not in this diff."
+    assert strip_description_completeness(f"{defect}\n{claim}") == defect
+
+
+def test_guard_drops_a_claim_wrapped_after_a_comma() -> None:
+    wrapped = PR_14966_SENTENCE.replace("file, so", "file,\nSo")
+    assert "\n" in wrapped
+    assert strip_description_completeness(wrapped) == ""

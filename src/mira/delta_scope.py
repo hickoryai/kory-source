@@ -44,6 +44,11 @@ _BLOCK_START = re.compile(r"[ \t]*(?:[-*+][ \t]|\d+[.)][ \t]|#|\||>|\x00FENCE)")
 # heading, or fenced code.
 _BLOCK_LINE = re.compile(r"[ \t]*(?:#|\||\x00FENCE)")
 _BLOCK_END = re.compile(r"(?::|\*\*|\||\x00)[ \t]*$")
+# Wrapped prose: the next line goes on in lowercase, or this line stops at a
+# comma, semicolon or open parenthesis. Any other single newline ends the part,
+# so an unpunctuated line is never dropped with a claim on the next line.
+_CONTINUES = re.compile(r"[ \t]*[a-z]")
+_OPEN_END = re.compile(r"[,;(][ \t]*$")
 
 
 def _mask_fences(text: str) -> tuple[str, list[str]]:
@@ -68,15 +73,18 @@ def _hard_break(separator: str, previous: str, following: str) -> bool:
         return True
     if _BLOCK_START.match(following):
         return True
-    return bool(_BLOCK_LINE.match(previous) or _BLOCK_END.search(previous))
+    if _BLOCK_LINE.match(previous) or _BLOCK_END.search(previous):
+        return True
+    return not (_CONTINUES.match(following) or _OPEN_END.search(previous))
 
 
 def _split(text: str) -> list[str]:
     """Split into alternating sentence and separator parts.
 
     Sentences end at ``.``, ``!`` or ``?`` and at blank lines. A single newline
-    inside wrapped prose stays inside its sentence. A single newline next to a
-    list item, heading, table row, label or fenced code still ends the sentence.
+    stays inside its sentence only in wrapped prose: the next line starts in
+    lowercase, or the line ends at a comma, semicolon or open parenthesis, and
+    neither side is a list item, heading, table row, label or fenced code.
     Joining the parts gives back the text unchanged.
     """
     pieces = _LINE_BREAK.split(text)
