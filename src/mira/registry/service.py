@@ -195,6 +195,8 @@ AnchorLookup = Callable[[str, str], "dict | None"]
 
 # Reasons an import may retire an approved object, and so may later undo.
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
+# Sources that are maintained files. Their records follow the file's text and never expire.
+_FILE_SOURCES = ("git", "agents_md_rule", "mira_learned_rule")
 # The tail of an extracted record's source id: the passage hash, or its agent summary.
 _PASSAGE_KEY = re.compile(r"[0-9a-f]{16}(?::agent-summary)?")
 _SECTION_PASSAGE_KEY = re.compile(r"(?:.*:)?[0-9a-f]{16}(?::agent-summary)?", re.S)
@@ -1880,14 +1882,24 @@ class Registry:
             return self.get(object_id)
 
     def expire(self) -> list[str]:
-        """Reject agent proposals that reached no PR within 14 days of creation or restore."""
+        """Reject agent proposals that reached no merge within 14 days.
+
+        A proposal made in the registry ages from its creation. An imported one
+        ages from the time its source said it, so an old agent note does not
+        become fresh by being imported late. A restore starts the 14 days
+        again. A record extracted from a maintained file is exempt: it follows
+        the file's text instead of a clock.
+        """
         cutoff = self.clock() - EXPIRY_DAYS * _DAY
+        files = ", ".join("?" for _ in _FILE_SOURCES)
         stale = self._select(
-            "status = 'proposed' AND author_kind = 'agent' AND source_system = '' "
-            "AND realization IN ('stated', 'in_progress') "
+            f"status = 'proposed' AND author_kind = 'agent' AND source_system NOT IN ({files}) "
+            "AND realization IN ('stated', 'in_progress', 'abandoned') "
             "AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
-            "AND (CASE WHEN restored_at > created_at THEN restored_at ELSE created_at END) <= ?",
-            (cutoff,),
+            "AND (CASE WHEN restored_at > created_at THEN restored_at "
+            "WHEN source_system <> '' AND decided_at > 0 AND decided_at < created_at "
+            "THEN decided_at ELSE created_at END) <= ?",
+            (*_FILE_SOURCES, cutoff),
         )
         expired: list[str] = []
         for listed in stale:
@@ -1903,13 +1915,18 @@ class Registry:
 
     @staticmethod
     def _expirable(obj: dict, cutoff: float) -> bool:
+        said_at = obj["created_at"]
+        if obj["created_at"] < obj["restored_at"]:
+            said_at = obj["restored_at"]
+        elif obj["source_system"] and 0 < obj["decided_at"] < obj["created_at"]:
+            said_at = obj["decided_at"]
         return (
             obj["status"] == "proposed"
             and obj["author_kind"] == "agent"
-            and obj["source_system"] == ""
-            and obj["realization"] in ("stated", "in_progress")
+            and obj["source_system"] not in _FILE_SOURCES
+            and obj["realization"] in ("stated", "in_progress", "abandoned")
             and obj["kind"] in CLAIM_KINDS
-            and max(obj["restored_at"], obj["created_at"]) <= cutoff
+            and said_at <= cutoff
         )
 
     def refresh_confidence(self) -> int:
