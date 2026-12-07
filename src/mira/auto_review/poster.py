@@ -27,6 +27,8 @@ review_routing_context: ContextVar[ReviewerRouting | None] = ContextVar(
 
 def _review_body(result: ReviewResult, head_sha: str, role: str) -> str:
     parts = [review_preamble(head_sha, role)]
+    if result.decisions_section:
+        parts.append(result.decisions_section)
     summary = strip_check_status(
         result.summary or "",
         keep_file_defects=any_ci_config(c.path for c in result.comments)

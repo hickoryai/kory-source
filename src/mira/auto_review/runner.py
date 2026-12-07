@@ -35,6 +35,7 @@ from mira.auto_review.incremental import carry_findings
 from mira.auto_review.poster import post_if_current, review_routing_context
 from mira.auto_review.reviewer_routing import commit_companies, legacy_company, review_routing
 from mira.auto_review.store import AutoReviewRequest, AutoReviewStore, AutoReviewWork
+from mira.registry.review_decisions import attach_review_decisions, without_decision_pass
 from mira.review_api.snapshot import (
     FrozenSnapshot,
     ReadOnlySnapshotProvider,
@@ -293,6 +294,7 @@ async def execute_request(
                 body = (pr_info.description or "").rstrip()
                 pr_info = replace(pr_info, description=f"{body}\n\n{section}" if body else section)
             result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
+            await attach_review_decisions(engine, reader, snapshot, snapshot.diff_text, result)
             if provider.write_attempts:
                 store.mark_skipped(
                     req.id,
@@ -351,7 +353,11 @@ async def execute_request(
                     next_reviewing_delta = False
                     try:
                         delta = await reader.incremental(meta, snapshot.meta.head_sha)
-                        carried = carry_findings(result, delta.diff_text, set(latest.changed_paths))
+                        carried = carry_findings(
+                            without_decision_pass(result),
+                            delta.diff_text,
+                            set(latest.changed_paths),
+                        )
                         next_diff_text = _restrict_diff_to_paths(
                             delta.diff_text, set(latest.changed_paths)
                         )
