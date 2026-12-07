@@ -119,6 +119,14 @@ def test_guard_drops_a_comment_that_is_only_the_pr_14966_sentence() -> None:
     assert scrub_comment(comment) is None
 
 
+def test_guard_drops_a_comment_whose_body_is_only_the_claim() -> None:
+    comment = _comment(
+        body=PR_14966_SENTENCE,
+        agent_prompt="Fix the null check in src/endpoint.py line 12.",
+    )
+    assert scrub_comment(comment) is None
+
+
 def test_guard_keeps_the_defect_inside_a_comment() -> None:
     defect = "Return an error when the id is empty."
     comment = _comment(body=f"{defect} {PR_14966_SENTENCE}")

@@ -102,7 +102,10 @@ def scrub_comment(comment: ReviewComment) -> ReviewComment | None:
         if comment.suggestion
         else comment.suggestion
     )
-    had_prose = bool((comment.body or "").strip() or (comment.agent_prompt or "").strip())
+    had_body = bool((comment.body or "").strip())
+    had_prose = had_body or bool((comment.agent_prompt or "").strip())
+    if had_body and not body.strip():
+        return None
     if had_prose and not (body.strip() or prompt.strip()):
         return None
     if not any(part.strip() for part in (title, body, prompt)):
