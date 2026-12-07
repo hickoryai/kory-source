@@ -195,6 +195,8 @@ AnchorLookup = Callable[[str, str], "dict | None"]
 
 # Reasons an import may retire an approved object, and so may later undo.
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
+# The tail of an extracted record's source id: the passage hash, or its agent summary.
+_PASSAGE_KEY = re.compile(r"[0-9a-f]{16}(?::agent-summary)?")
 # Work fields the Linear importer writes. While Linear is authoritative an edit
 # to them through the registry would be overwritten or drift.
 _MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state", *SOURCE_WORK_FIELDS)
@@ -2829,6 +2831,103 @@ class Registry:
             obj.update(status="retired", status_reason="source_deleted", synced_at=self.clock())
             self._write(obj)
             return True
+
+    def follow_source(
+        self,
+        source_system: str,
+        source_type: str,
+        source_id: str,
+        *,
+        identity: str = "",
+        withdrawn: bool = False,
+    ) -> dict[str, int]:
+        """Make one source text's extracted records follow its latest stored revision.
+
+        The records that revision cites are the ones the text still states. A
+        deleted source states none, and neither does a ``withdrawn`` one (a
+        canceled ticket, a pull request closed without merging). Every other
+        live record of the text is retired, and one stated again is restored.
+        The newest revision is found here, so importers may call this in any
+        order.
+        """
+        revisions = self.db.execute(
+            "SELECT evidence_id, availability, source_created_at, source_updated_at, "
+            "source_deleted_at, observed_at FROM registry_source_revisions "
+            "WHERE source_system = ? AND source_type = ? AND source_id = ?",
+            (source_system, source_type, source_id),
+        )
+        stated: list[str] = []
+        if revisions and not withdrawn:
+            # A deletion record carries only its deletion time.
+            latest = max(revisions, key=lambda r: (max(r[2], r[3], r[4]), r[5]))
+            if latest[1] == "available":
+                stated = [
+                    row[0]
+                    for row in self.db.execute(
+                        "SELECT DISTINCT object_id FROM registry_decision_evidence "
+                        "WHERE evidence_id = ?",
+                        (latest[0],),
+                    )
+                ]
+        return self.reconcile_passages(
+            source_system, identity or f"{source_type}:{source_id}", stated
+        )
+
+    def reconcile_passages(
+        self, source_system: str, identity: str, present: Iterable[str]
+    ) -> dict[str, int]:
+        """Make one source text's extracted records follow its latest revision.
+
+        ``present`` holds the ids of the records the latest revision still
+        states. A live record of this text that is not among them is retired as
+        ``source_retired``: the passage was edited or removed. One the text
+        states again is restored to the status it held. A record a person
+        rejected, retired or superseded keeps its state. Importers reach this
+        through ``follow_source``, which finds the latest revision.
+        """
+        prefix = f"{identity}:"
+        keep = set(present)
+        counts = {"retired": 0, "restored": 0}
+        rows = [
+            r
+            for r in self._select(
+                "source_system = ? AND source_id >= ? AND source_id < ? "
+                "AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
+                (source_system, prefix, f"{identity};"),
+            )
+            if _PASSAGE_KEY.fullmatch(r["source_id"][len(prefix) :])
+        ]
+        stated = {r["source_id"] for r in rows if r["id"] in keep}
+        for listed in rows:
+            # An agent summary follows the quote it summarizes.
+            current = listed["source_id"].removesuffix(":agent-summary") in stated
+            with self._object_lock(listed["id"]):
+                obj = self.get(listed["id"])
+                if not current and obj["status"] in ("proposed", "approved"):
+                    obj.update(status="retired", status_reason="source_retired")
+                    self._write(obj)
+                    self._lifecycle(obj, "retired", None)
+                    counts["retired"] += 1
+                elif (
+                    current
+                    and obj["status"] == "retired"
+                    and obj["status_reason"] == "source_retired"
+                ):
+                    obj.update(status=self._status_before_source_retire(obj), status_reason="")
+                    self._write(obj)
+                    self._lifecycle(obj, "restored", None)
+                    counts["restored"] += 1
+        return counts
+
+    def _status_before_source_retire(self, obj: dict) -> str:
+        """Approved if a person approved it or the import stored it approved; else proposed."""
+        approved = self.db.execute(
+            "SELECT 1 FROM registry_source_revisions WHERE source_system = 'registry' "
+            "AND source_type = 'registry_lifecycle_event' AND source_id = ? LIMIT 1",
+            (f"{obj['id']}:approved",),
+        )
+        statement = obj["author_kind"] == "human" and obj["basis"] == "statement"
+        return "approved" if approved or statement else "proposed"
 
     def _by_sources(self, system: str, items: list[dict]) -> list[dict]:
         wanted = sorted({str(i.get("source_id") or "") for i in items} - {""})

@@ -239,6 +239,8 @@ class GitHubHistoryImporter:
         base = (pr.get("base") or {}).get("sha") or ""
         head = (pr.get("head") or {}).get("sha") or ""
         url = pr.get("html_url") or ""
+        # Closed without merging: what its text proposed was not adopted.
+        withdrawn = pr.get("state") == "closed" and not pr.get("merged_at")
         self._record(
             run,
             counts,
@@ -264,9 +266,12 @@ class GitHubHistoryImporter:
                 head_sha=head,
             ),
             pr.get("user"),
+            withdrawn=withdrawn,
         )
+        listed: set[str] = set()
         for _, comments in self.client.pages(f"/repos/{repo}/issues/{number}/comments"):
             for c in comments:
+                listed.add(f"{repo}#{number}/comment/{c['id']}")
                 self._record(
                     run,
                     counts,
@@ -285,9 +290,13 @@ class GitHubHistoryImporter:
                         repository=repo,
                     ),
                     c.get("user"),
+                    withdrawn=withdrawn,
                 )
+        self._retire_absent(run, counts, repo, number, "github_issue_comment", listed)
+        listed = set()
         for _, reviews in self.client.pages(f"/repos/{repo}/pulls/{number}/reviews"):
             for r in reviews:
+                listed.add(f"{repo}#{number}/review/{r['id']}")
                 self._record(
                     run,
                     counts,
@@ -310,9 +319,13 @@ class GitHubHistoryImporter:
                     ),
                     r.get("user"),
                     reviewer=True,
+                    withdrawn=withdrawn,
                 )
+        self._retire_absent(run, counts, repo, number, "github_review", listed)
+        listed = set()
         for _, inline in self.client.pages(f"/repos/{repo}/pulls/{number}/comments"):
             for c in inline:
+                listed.add(f"{repo}#{number}/review_comment/{c['id']}")
                 commit = c.get("commit_id") or ""
                 anchor = {
                     "repository": repo,
@@ -350,7 +363,47 @@ class GitHubHistoryImporter:
                     ),
                     c.get("user"),
                     anchor=anchor if anchor["path"] else None,
+                    withdrawn=withdrawn,
                 )
+        self._retire_absent(run, counts, repo, number, "github_review_comment", listed)
+
+    def _retire_absent(
+        self,
+        run: dict,
+        counts: Counter[str],
+        repo: str,
+        number: int,
+        source_type: str,
+        listed: set[str],
+    ) -> None:
+        """Record the deletion of a stored comment the complete listing no longer returns.
+
+        Called only after every page of the listing was read: a failed page
+        raises before this point, so a partial listing never deletes.
+        """
+        corpus = (run["corpus_id"], run["policy_version"])
+        # Ids of one stream under one pull request share a prefix, which the source index serves.
+        prefix = f"{repo}#{number}/{source_type.removeprefix('github_').replace('issue_', '')}/"
+        stored = self.registry.db.execute(
+            "SELECT source_id, MAX(CASE WHEN availability = 'deleted' THEN 1 ELSE 0 END) "
+            "FROM registry_source_revisions WHERE source_system = ? AND source_type = ? "
+            "AND source_id >= ? AND source_id < ? AND corpus_id = ? GROUP BY source_id",
+            (SOURCE_SYSTEM, source_type, prefix, prefix[:-1] + "0", corpus[0]),
+        )
+        for source_id, deleted in stored:
+            if source_id in listed or deleted:
+                continue
+            self.store.tombstone(
+                SOURCE_SYSTEM,
+                source_type,
+                source_id,
+                corpus=corpus,
+                run_id=run["run_id"],
+                authoritative=True,
+            )
+            changed = self.registry.follow_source(SOURCE_SYSTEM, source_type, source_id)
+            counts["deleted_sources"] += 1
+            counts["retired_passages"] += changed["retired"]
 
     def _record(
         self,
@@ -362,6 +415,7 @@ class GitHubHistoryImporter:
         *,
         reviewer: bool = False,
         anchor: dict | None = None,
+        withdrawn: bool = False,
     ) -> None:
         corpus = (run["corpus_id"], run["policy_version"])
         eid, created = self.store.record_revision(rev, corpus=corpus, run_id=run["run_id"])
@@ -401,9 +455,10 @@ class GitHubHistoryImporter:
                     "unknown_fields" if state["state"] == "unknown" else "attributed_fields"
                 ] += 1
         self.store.record_attributions(attrs, corpus_id=corpus[0])
-        if not created:
-            return  # same text already imported and extracted
-        candidates = extract_decisions(rev.original_text)
+        # The same text was already extracted; its records still follow the source.
+        candidates = extract_decisions(rev.original_text) if created else []
+        # One decision per passage per source record, across heads and edits.
+        identity = f"{rev.source_type}:{rev.source_id}"
         if candidates:
             materialize(
                 self.registry,
@@ -418,9 +473,15 @@ class GitHubHistoryImporter:
                 counts=counts,
                 anchor=anchor,
                 occurred_at=rev.source_created_at,
-                # One decision per passage per source record, across heads and edits.
-                identity=f"{rev.source_type}:{rev.source_id}",
+                identity=identity,
             )
+        # A passage an edit removed is retired, and so is the text of a pull
+        # request closed without merging. Reopening it restores them.
+        changed = self.registry.follow_source(
+            SOURCE_SYSTEM, rev.source_type, rev.source_id, withdrawn=withdrawn
+        )
+        counts["retired_passages"] += changed["retired"]
+        counts["restored_passages"] += changed["restored"]
 
 
 def main(argv: list[str] | None = None) -> int:

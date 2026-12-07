@@ -2523,3 +2523,67 @@ def test_an_agent_authored_document_is_a_proposal(reg, client, fake, clock):
         for d in reg._select("kind = 'document' AND source_system = 'linear'")
     }
     assert docs == {"doc-agent": ("proposed", "agent"), "doc-own": ("approved", "human")}
+
+
+# ── extracted records follow the latest text ────────────────────────────
+
+
+def _decision_states(reg) -> dict[str, tuple[str, str]]:
+    return {
+        o["body"]: (o["status"], o["status_reason"])
+        for o in reg._select()
+        if o["kind"] == "decision"
+    }
+
+
+def test_a_passage_edited_out_is_retired_and_a_kept_passage_is_not(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="We decided v1.\n\nWe decided to keep the cap.")
+    fake.comment("cm-1", "HAI-1", "We decided the refresher reads demand rows.", t=T0 - 40)
+    importer(reg, client, clock).run(apply=True)
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description="We decided v2.\n\nWe decided to keep the cap.")
+    fake.comment("cm-1", "HAI-1", "Withdrawn.", t=T0 + 95)
+    importer(reg, client, clock).run(apply=True)
+    assert _decision_states(reg) == {
+        "We decided v1.": ("retired", "source_retired"),
+        "We decided v2.": ("proposed", ""),
+        "We decided to keep the cap.": ("proposed", ""),
+        "We decided the refresher reads demand rows.": ("retired", "source_retired"),
+    }
+    # The retired text is not served as a live decision.
+    page = reg.live_set("decided", access=rp.reader())
+    live = {g["representative"]["title"] for g in page["groups"]}
+    assert "We decided v2." in live and "We decided v1." not in live
+    assert "We decided v1." in {h["title"] for h in page["history"]}
+
+
+def test_a_passage_that_returns_gets_back_the_status_it_held(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="We decided v1.\n\nWe decided to keep the cap.")
+    importer(reg, client, clock).run(apply=True)
+    ids = {o["body"]: o["id"] for o in reg._select() if o["kind"] == "decision"}
+    reg.approve(ids["We decided v1."], HUMAN, rp.reader())
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description="Rewritten.")
+    importer(reg, client, clock).run(apply=True)
+    assert set(_decision_states(reg).values()) == {("retired", "source_retired")}
+    clock.now = T0 + 200
+    fake.issue("HAI-1", t=T0 + 190, description="We decided v1.\n\nWe decided to keep the cap.")
+    importer(reg, client, clock).run(apply=True)
+    assert _decision_states(reg) == {
+        "We decided v1.": ("approved", ""),
+        "We decided to keep the cap.": ("proposed", ""),
+    }
+
+
+def test_a_record_a_person_rejected_keeps_its_state_through_edits(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="We decided v1.")
+    importer(reg, client, clock).run(apply=True)
+    [decision] = [o for o in reg._select() if o["kind"] == "decision"]
+    reg.reject(decision["id"], HUMAN, "wrong", rp.reader())
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description="Rewritten.")
+    importer(reg, client, clock).run(apply=True)
+    clock.now = T0 + 200
+    fake.issue("HAI-1", t=T0 + 190, description="We decided v1.")
+    importer(reg, client, clock).run(apply=True)
+    assert _decision_states(reg) == {"We decided v1.": ("rejected", "wrong")}

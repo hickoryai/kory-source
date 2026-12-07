@@ -1667,7 +1667,9 @@ class LinearImporter:
 
     # immutable evidence
 
-    def _store(self, rev: SourceRevision, attrs: list, counts: Counter[str]) -> None:
+    def _store(
+        self, rev: SourceRevision, attrs: list, counts: Counter[str], *, withdrawn: bool = False
+    ) -> None:
         assert self._run is not None
         eid, created = self.provenance.record_revision(
             rev, corpus=self.corpus, run_id=self._run["run_id"]
@@ -1690,6 +1692,8 @@ class LinearImporter:
         # is idempotent and adds support evidence where applicable; an existing
         # evidence row must not hide provenance fields added by a newer importer.
         candidates = extract_decisions(rev.original_text)
+        # One decision per passage per Linear record, across edits.
+        identity = f"{rev.source_type}:{rev.source_id}"
         if candidates:
             materialize(
                 self.registry,
@@ -1703,9 +1707,14 @@ class LinearImporter:
                 attributions=[*attrs, tool],
                 counts=counts,
                 occurred_at=rev.source_created_at,
-                # One decision per passage per Linear record, across edits.
-                identity=f"{rev.source_type}:{rev.source_id}",
+                identity=identity,
             )
+        # A passage an edit removed is retired, and so is all of a withdrawn ticket's text.
+        changed = self.registry.follow_source(
+            SOURCE_SYSTEM, rev.source_type, rev.source_id, withdrawn=withdrawn
+        )
+        counts["retired_passages"] += changed["retired"]
+        counts["restored_passages"] += changed["restored"]
 
     def _issue_evidence(self, nodes: list[dict], counts: Counter[str]) -> None:
         for node in nodes:

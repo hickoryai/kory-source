@@ -320,8 +320,14 @@ def test_signed_inbox_replays_replies_edits_and_deletes(fixture, monkeypatch):
     )
     assert importer.run(apply=True)["status"] == "complete"
     assert registry.db.execute(
-        "SELECT availability, COUNT(*) FROM registry_source_revisions GROUP BY availability ORDER BY availability"
+        "SELECT availability, COUNT(*) FROM registry_source_revisions WHERE source_system = 'slack' "
+        "GROUP BY availability ORDER BY availability"
     ) == [("available", 2), ("deleted", 1)]
+    # The message is gone, so nothing extracted from it is still served as live.
+    statuses = registry.db.execute(
+        "SELECT status, status_reason FROM registry_objects WHERE source_system = 'slack'"
+    )
+    assert statuses and set(statuses) == {("retired", "source_retired")}
     assert registry.db.execute("SELECT DISTINCT processed, payload FROM registry_slack_events") == [
         (1, "")
     ]

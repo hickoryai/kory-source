@@ -574,6 +574,19 @@ class _ChannelImport:
         for reason, count in observed.classification_skips.items():
             counts[f"skipped_classification: {reason}"] += count
         self.store.record_attributions(observed.attributions, corpus_id=self.corpus[0])
+        # Events are not replayed in order. A deleted message stays deleted, and
+        # text an edit already replaced must not come back as a live record.
+        later = {
+            availability
+            for (availability,) in self.registry.db.execute(
+                "SELECT DISTINCT availability FROM registry_source_revisions "
+                "WHERE source_system = ? AND source_type = ? AND source_id = ? "
+                "AND evidence_id <> ? AND (availability = 'deleted' OR source_updated_at > ?)",
+                (SOURCE, rev.source_type, rev.source_id, eid, float(rev.source_updated_at or 0)),
+            )
+        }
+        if later:
+            observed.candidates = []
         if observed.candidates:
             materialize(
                 self.registry,
@@ -591,6 +604,14 @@ class _ChannelImport:
             )
             if counts["extraction_errors"]:
                 raise SlackError("decision materialization failed")
+        if observed.classification_skips:
+            return  # an unclassified passage says nothing about what the message still states
+        # An edit that drops a passage retires its record; a deleted message retires them all.
+        changed = self.registry.follow_source(
+            SOURCE, rev.source_type, rev.source_id, identity=rev.source_id
+        )
+        counts["retired_passages"] += changed["retired"]
+        counts["restored_passages"] += changed["restored"]
 
 
 def main(argv: list[str] | None = None) -> int:
