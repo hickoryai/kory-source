@@ -17,6 +17,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 VERDICTS = ("none", "narrows", "widens", "reverses")
+# Statement sizes, not request limits: any number of pairs is read in batches that stay
+# under every supported driver's bind-parameter limit (999 on older SQLite builds)
+# and SQLite's default limit of 500 UNION ALL branches.
+_IDS_PER_STATEMENT = 500
+_PAIRS_PER_STATEMENT = 150
 
 _PAIR_FIELDS = ("first_id", "first_revision", "second_id", "second_revision")
 _RESULT_FIELDS = (*_PAIR_FIELDS, "subject_id", "verdict", "reason", "model", "compared_at")
@@ -76,13 +81,37 @@ def _canonical_pair(pair: Any) -> tuple[str, str, str, str]:
     return first_id, first_revision, second_id, second_revision
 
 
+def _batches(items: list, size: int) -> list[list]:
+    return [items[start : start + size] for start in range(0, len(items), size)]
+
+
+def _marks(values: list) -> str:
+    return ", ".join("?" for _ in values)
+
+
 def _visible_revisions(reg: Registry, ids: set[str], access: AccessContext) -> dict[str, str]:
-    marks = ", ".join("?" for _ in ids)
     return {
         record["id"]: comparison_revision(record)
-        for record in reg._select_visible(access, f"id IN ({marks})", sorted(ids))
+        for batch in _batches(sorted(ids), _IDS_PER_STATEMENT)
+        for record in reg._select_visible(access, f"id IN ({_marks(batch)})", batch)
         if record["kind"] in CLAIM_KINDS
     }
+
+
+def _saved_rows(reg: Registry, access_key: str, keys: list[tuple[str, str, str, str]]) -> list:
+    exact_match = " AND ".join(f"{field} = ?" for field in ("access_key", *_PAIR_FIELDS))
+    lookup = (
+        f"SELECT {', '.join(_RESULT_FIELDS)} FROM registry_pair_comparisons WHERE {exact_match}"
+    )
+    rows = []
+    for batch in _batches(keys, _PAIRS_PER_STATEMENT):
+        # Each branch seeks one full primary key, so stale revisions are never read.
+        # A single OR can scan the reader's whole cache instead.
+        rows += reg.db.execute(
+            " UNION ALL ".join([lookup] * len(batch)),
+            [value for pair in batch for value in (access_key, *pair)],
+        )
+    return rows
 
 
 def get_pair_comparisons(reg: Registry, pairs: Any, access: AccessContext) -> dict:
@@ -103,17 +132,7 @@ def get_pair_comparisons(reg: Registry, pairs: Any, access: AccessContext) -> di
         ]
         if not keys:
             return {"items": []}
-        first_ids = sorted({pair[0] for pair in keys})
-        second_ids = sorted({pair[2] for pair in keys})
-        # One statement for any batch size: seek the reader and first ids, then keep exact keys.
-        rows = reg.db.execute(
-            f"SELECT {', '.join(_RESULT_FIELDS)} FROM registry_pair_comparisons "
-            f"WHERE access_key = ? AND first_id IN ({', '.join('?' for _ in first_ids)}) "
-            f"AND second_id IN ({', '.join('?' for _ in second_ids)})",
-            [access_key, *first_ids, *second_ids],
-        )
-    wanted = set(keys)
-    rows = [row for row in rows if tuple(row[: len(_PAIR_FIELDS)]) in wanted]
+        rows = _saved_rows(reg, access_key, keys)
     return {"items": [dict(zip(_RESULT_FIELDS, row, strict=True)) for row in sorted(rows)]}
 
 

@@ -7,6 +7,7 @@ from threading import Barrier
 import pytest
 
 from mira import registry
+from mira.registry import pair_comparisons
 from mira.registry.access import AccessContext
 from mira.registry.db import RegistryDB
 from mira.registry.mcp import handle_message
@@ -116,7 +117,10 @@ def test_timestamp_only_touch_keeps_saved_pair(reg):
     assert get_pair_comparisons(reg, [after], ACCESS) == {"items": [saved]}
 
 
-def test_large_batch_and_long_reason_are_accepted(reg):
+def test_large_batch_and_long_reason_are_accepted(reg, monkeypatch):
+    # Small statements make this batch span several lookups.
+    monkeypatch.setattr(pair_comparisons, "_IDS_PER_STATEMENT", 7)
+    monkeypatch.setattr(pair_comparisons, "_PAIRS_PER_STATEMENT", 11)
     claims = [add_claim(reg, f"claim {index}") for index in range(16)]
     pairs = [
         pair(reg, first, second)
@@ -132,6 +136,44 @@ def test_large_batch_and_long_reason_are_accepted(reg):
     items = get_pair_comparisons(reg, pairs, ACCESS)["items"]
     assert len(items) == 120
     assert {item["reason"] for item in items} == {reason.strip()}
+
+
+def test_lookup_beyond_bind_parameter_limits_returns_empty(reg):
+    revision = "0" * 64
+    pairs = [
+        {
+            "first_id": f"missing-{index}-a",
+            "first_revision": revision,
+            "second_id": f"missing-{index}-b",
+            "second_revision": revision,
+        }
+        for index in range(20_000)
+    ]
+    assert get_pair_comparisons(reg, pairs, ACCESS) == {"items": []}
+
+
+def test_lookup_reads_only_current_revision_rows(reg, monkeypatch):
+    a, b = [add_claim(reg, title) for title in ("a", "b")]
+    for edit in range(4):
+        if edit:
+            reg.db.execute(
+                "UPDATE registry_objects SET body = ? WHERE id = ?", (f"edit {edit}", a["id"])
+            )
+        current = pair(reg, a, b)
+        assert save_pair_comparison(reg, verdict(current), ACTOR, ACCESS) == {"saved": True}
+
+    execute = reg.db.execute
+    fetched = []
+
+    def record_rows(sql, params=()):
+        rows = execute(sql, params)
+        if "FROM registry_pair_comparisons" in sql:
+            fetched.extend(rows)
+        return rows
+
+    monkeypatch.setattr(reg.db, "execute", record_rows)
+    assert len(get_pair_comparisons(reg, [current], ACCESS)["items"]) == 1
+    assert len(fetched) == 1
 
 
 @pytest.mark.parametrize(("column", "value"), [("body", "edited"), ("status", "rejected")])
