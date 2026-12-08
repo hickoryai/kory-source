@@ -17,7 +17,6 @@ from mira.auto_review.runner import build_trial_engine
 from mira.core.engine import ReviewEngine
 from mira.exceptions import ProviderError
 from mira.models import ReviewComment, ReviewResult, Severity
-from mira.providers.formatting import format_comment_body
 from mira.registry.review_decisions import (
     DECISION_TOOLS,
     DECISIONS_PATH,
@@ -829,36 +828,23 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     assert {ref for _path, ref in reader.refs} == {BASE}
     assert HEAD not in {ref for _path, ref in reader.refs}
     section, findings = format_decisions(payload)
-    assert findings
+    assert findings == ""
     assert result.decisions_section == section
     assert result.decisions_section.startswith("## Decisions")
-    assert result.comments[0] is existing
-    blockers = result.comments[1:]
-    assert [comment.title for comment in blockers] == [
-        "Contradicts a human decision",
-        "Extrapolates without a human approval",
-    ]
-    assert [(comment.path, comment.line) for comment in blockers] == [
-        ("app/policy.py", 40),
-        ("app/store.py", 10),
-    ]
-    assert all(comment.severity is Severity.NITPICK for comment in blockers)
-    assert all(comment.category == "other" for comment in blockers)
-    assert all(comment.confidence == 0.99 for comment in blockers)
-    assert all(comment.source_pass == "decisions" for comment in blockers)
-    assert all(comment.body.startswith("FYI — for the author") for comment in blockers)
-    assert all("🛑" not in comment.body for comment in blockers)
+    assert "contradicted-without-approval" in section
+    assert "\nextrapolates\n" in section
+    assert "Who: unknown" in section
+    assert "adds a second approval store" in section
+    assert "These rows are FYI. They do not block a merge." in section
+    assert result.comments == [existing]
+    assert not any(comment.source_pass == "decisions" for comment in result.comments)
     body = _review_body(result, HEAD, "gate")
     assert (
         body.index(review_preamble(HEAD, "gate"))
         < body.index("## Decisions")
         < body.index(result.summary)
     )
-    inline = f"{review_preamble(HEAD, 'gate')}\n\n{format_comment_body(blockers[0])}"
-    assert HEAD in inline
-    assert "Role: gate" in inline
-    assert "FYI — for the author" in inline
-    assert not any(line.startswith("🛑") for line in inline.splitlines())
+    assert not any(line.startswith("🛑") for line in body.splitlines())
     assert seat.ended == [seat.message_ids[0]]
     assert _tool_names(seat.tools[0]) == {tool["function"]["name"] for tool in DECISION_TOOLS}
     assert _tool_names(seat.tools[0]).isdisjoint(_WRITE_TOOLS)
@@ -867,7 +853,7 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     assert "new line that narrows" in seat.prompts[0]
 
 
-def test_an_older_badge_is_posted_as_an_fyi() -> None:
+def test_an_older_badge_is_not_a_review_comment() -> None:
     findings = "\n".join(
         [
             "🛑 Blocker — must fix before merge",
@@ -879,14 +865,13 @@ def test_an_older_badge_is_posted_as_an_fyi() -> None:
             'This PR: "new line that narrows"',
         ]
     )
-    [comment] = _blocker_comments(findings, DIFF)
-    assert comment.severity is Severity.NITPICK
-    assert comment.title == "Contradicts a human decision"
-    assert comment.body.startswith("FYI — for the author")
-    assert not any(line.startswith("🛑") for line in comment.body.splitlines())
-    assert "🛑 Blocker — must fix before merge" not in comment.body
-    inline = format_comment_body(comment)
-    assert not any(line.startswith("🛑") for line in inline.splitlines())
+    assert _blocker_comments(findings, DIFF) == []
+    assert (
+        _blocker_comments(
+            "FYI — for the author\napp/policy.py:40\nContradicts a human decision", DIFF
+        )
+        == []
+    )
 
 
 async def test_anchor_falls_back_to_a_hunk_line(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -895,8 +880,8 @@ async def test_anchor_falls_back_to_a_hunk_line(monkeypatch: pytest.MonkeyPatch)
     payload = review([contradiction(file_anchor="nope.py:9")], head=HEAD, base=BASE)
     result, _reader = await _run(_files(script), _Seat([_submit(payload)]))
     assert result.decisions_section.startswith("## Decisions")
-    assert len(result.comments) == 1
-    assert (result.comments[0].path, result.comments[0].line) == ("app/policy.py", 38)
+    assert "contradicted-without-approval" in result.decisions_section
+    assert result.comments == []
 
 
 async def test_a_diff_with_no_hunk_still_prints_the_section(
@@ -966,10 +951,10 @@ async def test_python_printer_runs_only_when_node_is_absent(
     monkeypatch.setattr("mira.registry.review_decisions._run_node", _spy)
     payload = review([contradiction()], head=HEAD, base=BASE)
     result, reader = await _run(_files(_script()), _Seat([_submit(payload)]))
-    section, _findings = format_decisions(payload)
+    section, findings = format_decisions(payload)
+    assert findings == ""
     assert result.decisions_section == section
-    assert len(result.comments) == 1
-    assert result.comments[0].line == 40
+    assert result.comments == []
     assert ran == []
     assert SCRIPT_PATH not in {path for path, _ref in reader.refs}
 

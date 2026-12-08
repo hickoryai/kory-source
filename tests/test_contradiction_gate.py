@@ -261,16 +261,10 @@ async def test_unanswered_merge_stays_proposed_and_review_names_both_ids(gate: R
     assert hits[0]["existing_clause"] == OLD_CLAUSE
 
     result = await _quiet_engine().review_snapshot(_pr(), DIFF)
-    blockers = [c for c in result.comments if c.source_pass == "registry"]
-    assert len(blockers) == 1
-    comment = blockers[0]
-    assert comment.severity == Severity.NITPICK
-    assert comment.body.startswith("FYI — for the author")
-    assert "A person has to" not in comment.body
-    assert approved["id"] in comment.body
-    assert proposal_id in comment.body
-    assert NEW_CLAUSE in comment.body
-    assert OLD_CLAUSE in comment.body
+    registry_comments = [c for c in result.comments if c.source_pass == "registry"]
+    assert registry_comments == []
+    assert not any(comment.severity == Severity.BLOCKER for comment in result.comments)
+    assert "A person has to" not in "\n".join(comment.body for comment in result.comments)
     assert len(gate._select("1=1")) == before
 
 
@@ -279,14 +273,11 @@ async def test_review_without_put_decision_quotes_the_pr_clause(gate: Registry, 
     before = len(gate._select("1=1"))
     result = await _quiet_engine().review_snapshot(_pr(), DIFF)
     assert len(gate._select("1=1")) == before
-    [comment] = [c for c in result.comments if c.source_pass == "registry"]
-    assert comment.severity == Severity.NITPICK
-    assert comment.body.startswith("FYI — for the author")
-    assert "A person has to" not in comment.body
-    assert approved["id"] in comment.body
-    assert NEW_CLAUSE in comment.body
-    assert OLD_CLAUSE in comment.body
-    assert "Proposal (" not in comment.body
+    registry_comments = [c for c in result.comments if c.source_pass == "registry"]
+    assert registry_comments == []
+    assert not any(comment.severity == Severity.BLOCKER for comment in result.comments)
+    assert "A person has to" not in "\n".join(comment.body for comment in result.comments)
+    assert approved["id"]
 
     calls = len(seat.calls)
     quiet = await gate.review_findings(
@@ -369,7 +360,7 @@ async def test_http_and_mcp_session_query(gate: Registry):
 
 
 async def test_posting_review_keeps_the_blocker_and_posts_the_advisory(gate: Registry):
-    """HAI-12775: an uncited decision is a general comment beside the inline blocker."""
+    """An uncited decision is a general comment. A contradiction is not an inline comment."""
     from mira.registry.uncited import COMMENT_MARKER
 
     class Provider:
@@ -389,12 +380,12 @@ async def test_posting_review_keeps_the_blocker_and_posts_the_advisory(gate: Reg
     engine.dry_run = False
     body = NARROW + "\n\nDecisions I made:\n- Artifact Apps get a separate edit check\n"
     result = await engine.review_snapshot(_pr(body), DIFF)
-    [blocker] = [c for c in result.comments if c.source_pass == "registry"]
-    assert blocker.severity == Severity.NITPICK
-    assert blocker.body.startswith("FYI — for the author")
-    assert "A person has to" not in blocker.body
-    assert approved["id"] in blocker.body
-    assert all(c.path for c in result.comments)
+    registry_comments = [c for c in result.comments if c.source_pass == "registry"]
+    assert registry_comments == []
+    assert not any(comment.severity == Severity.BLOCKER for comment in result.comments)
+    assert "A person has to" not in "\n".join(comment.body for comment in result.comments)
+    assert approved["id"]
+    assert all(comment.path for comment in result.comments)
     [posted] = engine.provider.posted  # type: ignore[attr-defined]
     assert posted.startswith(COMMENT_MARKER)
     assert '"Artifact Apps get a separate edit check"' in posted

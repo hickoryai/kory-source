@@ -2,9 +2,9 @@
 
 The seat reads the investigate skill's review mode and the review-pr
 decisions reference from the pull request's base commit. This module prints
-that answer and files each contradicted or extrapolated row as an FYI
-comment. The comment is not a blocker. It writes no registry objects. A
-failure leaves the exact unchecked line and does not raise.
+that answer in the Decisions section. Findings stay empty. A decision row
+is not a review comment. It writes no registry objects. A failure leaves
+the exact unchecked line and does not raise.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from mira.models import ReviewComment, ReviewResult, Severity
+from mira.models import ReviewComment, ReviewResult
 from mira.registry import get_registry
 from mira.registry.access import reviewer_context
 
@@ -37,7 +37,6 @@ _BADGE = "🛑 Blocker — must fix before merge"
 _FYI = "FYI — for the author"
 _MISSING = "(missing from investigate output)"
 _NEXT_H2 = re.compile(r"^## [^#]")
-_ANCHOR = re.compile(r"^(.*):(\d+)$")
 _NEWLINES = re.compile(r"[\r\n]+")
 
 _READ_TOOLS: tuple[dict[str, Any], ...] = (
@@ -455,10 +454,11 @@ def _run_node(script: str, payload: Any) -> str:
 
 
 def split_cli(stdout: str) -> tuple[str, str]:
-    """Split printer stdout into the section and the finding blocks.
+    """Split printer stdout into the section and any trailing finding text.
 
-    The current printer starts a finding with the FYI line. An older base
-    script still starts one with the blocker badge. Either marker splits.
+    The current printer returns no findings. An older base script may still
+    print an FYI line or the blocker badge. The split keeps that text out of
+    the section. Callers do not post it as a review comment.
     """
     text = stdout[:-1] if stdout.endswith("\n") else stdout
     index = -1
@@ -493,7 +493,7 @@ def format_decisions(payload: Any) -> tuple[str, str]:
         verdict = _one_line(row.get("verdict"))
         if verdict == "contradicted-without-approval":
             contradictions.append(row)
-        elif verdict == "extrapolated-without-approval":
+        elif verdict in {"extrapolates", "extrapolated-without-approval"}:
             extrapolations.append(row)
         elif changes and verdict == "changed-with-approval" and _keep_approved(row):
             approved.append(row)
@@ -503,18 +503,18 @@ def format_decisions(payload: Any) -> tuple[str, str]:
     if not contradictions and not extrapolations and not approved and not history:
         lines.append("No decision changes.")
     else:
+        if contradictions or extrapolations:
+            lines.append("These rows are FYI. They do not block a merge.")
+            lines.append("")
         _append_group(lines, "contradicted-without-approval", contradictions, _contradiction_lines)
-        _append_group(lines, "extrapolated-without-approval", extrapolations, _extrapolation_lines)
+        _append_group(lines, "extrapolates", extrapolations, _extrapolation_lines)
         _append_group(lines, "changed-with-approval", approved, _approved_lines)
         if history:
             lines.append("implicitly-superseded")
             lines.extend(_history_line(row) for row in history)
             lines.append("")
     section = re.sub(r"\n+$", "", "\n".join(lines))
-    findings = "\n\n".join(
-        [*_map(_finding_block, contradictions), *_map(_extrapolation_block, extrapolations)]
-    )
-    return section, findings
+    return section, ""
 
 
 def _append_group(
@@ -529,10 +529,6 @@ def _append_group(
     for row in rows:
         lines.extend(render(row))
         lines.append("")
-
-
-def _map(render: Any, rows: list[dict[str, Any]]) -> list[str]:
-    return [render(row) for row in rows]
 
 
 def _is_review(payload: Any) -> bool:
@@ -568,20 +564,27 @@ def _is_approved_extrapolation(row: dict[str, Any]) -> bool:
 def _contradiction_lines(row: dict[str, Any]) -> list[str]:
     return [
         f"- {_shown_id(row)}",
+        f"- {_relation_sentence(_one_line(row.get('relation')))}",
         f'- Human: "{_shown_quote(row.get("human_clause"))}"',
         f'- This PR: "{_shown_quote(row.get("pr_clause"))}"',
     ]
 
 
+def _who_made(row: dict[str, Any]) -> str:
+    kind = _one_line(row.get("author_kind"))
+    if kind in {"human", "agent"}:
+        return kind
+    return "unknown"
+
+
 def _extrapolation_lines(row: dict[str, Any]) -> list[str]:
-    lines: list[str] = []
+    lines = [f"- Who: {_who_made(row)}"]
     decision = _decision_id(row)
     human = _quote(row.get("human_clause"))
     pair_incomplete = (decision == "") != (human == "")
     if decision != "" or pair_incomplete:
         lines.append(f"- {_MISSING if decision == '' else decision}")
-    if human != "" or pair_incomplete:
-        lines.append(f'- Human: "{_MISSING if human == "" else human}"')
+    lines.append(f'- Human: "{_MISSING if human == "" else human}"')
     lines.append(f'- This PR: "{_shown_quote(row.get("pr_clause"))}"')
     return lines
 
@@ -608,57 +611,10 @@ def _history_line(row: dict[str, Any]) -> str:
     return f"- {_decision_id(row)}. History."
 
 
-def _finding_block(row: dict[str, Any]) -> str:
-    path, line = _anchor(row)
-    lines = [
-        _FYI,
-        f"{path}:{line}",
-        "Contradicts a human decision",
-        "",
-        _relation_sentence(_one_line(row.get("relation"))),
-        f'Human ({_shown_id(row)}): "{_shown_quote(row.get("human_clause"))}"',
-        f'This PR: "{_shown_quote(row.get("pr_clause"))}"',
-    ]
-    return "\n".join(lines)
-
-
-def _extrapolation_block(row: dict[str, Any]) -> str:
-    path, line = _anchor(row)
-    decision = _decision_id(row)
-    human = _quote(row.get("human_clause"))
-    pair_incomplete = (decision == "") != (human == "")
-    lines = [
-        _FYI,
-        f"{path}:{line}",
-        "Extrapolates without a human approval",
-        "",
-        "This pull request extrapolates without a human approval.",
-    ]
-    if human != "" or pair_incomplete:
-        clause = _MISSING if human == "" else human
-        who = _MISSING if decision == "" else decision
-        lines.append(f'Human ({who}): "{clause}"')
-    lines.append(f'This PR: "{_shown_quote(row.get("pr_clause"))}"')
-    return "\n".join(lines)
-
-
 def _relation_sentence(relation: str) -> str:
     if relation in {"narrows", "widens", "reverses"}:
         return f"This pull request {relation} a human decision without a human approval."
     return "This pull request contradicts a human decision without a human approval."
-
-
-def _anchor(row: dict[str, Any]) -> tuple[str, int]:
-    raw = _one_line(row.get("file_anchor"))
-    if raw == "":
-        return "pull_request", 1
-    lined = _ANCHOR.fullmatch(raw)
-    if lined and lined.group(1) != "" and int(lined.group(2)) > 0:
-        return lined.group(1), int(lined.group(2))
-    space = raw.find(" ")
-    if space > 0:
-        return raw[:space], 1
-    return raw, 1
 
 
 def _one_line(value: Any) -> str:
@@ -690,78 +646,6 @@ def _decision_id(row: dict[str, Any]) -> str:
 
 
 def _blocker_comments(findings: str, diff_text: str) -> list[ReviewComment]:
-    from mira.core.engine import _diff_line_map
-
-    if not findings.startswith(_FYI) and not findings.startswith(_BADGE):
-        return []
-    line_map = _diff_line_map(diff_text)
-    comments: list[ReviewComment] = []
-    for block in _finding_blocks(findings):
-        body = _as_fyi(block)
-        located = _locate(body, line_map)
-        if located is None:
-            continue
-        path, line, title = located
-        comments.append(
-            ReviewComment(
-                path=path,
-                line=line,
-                end_line=None,
-                severity=Severity.NITPICK,
-                category="other",
-                title=title,
-                body=body,
-                confidence=0.99,
-                source_pass="decisions",
-            )
-        )
-    return comments
-
-
-def _as_fyi(block: str) -> str:
-    lines = block.split("\n")
-    if lines and lines[0] == _BADGE:
-        lines[0] = _FYI
-    return "\n".join(lines)
-
-
-def _finding_blocks(findings: str) -> list[str]:
-    marker = _FYI if findings.startswith(_FYI) else _BADGE
-    parts = findings.split("\n\n" + marker)
-    return [parts[0], *(marker + part for part in parts[1:])]
-
-
-def _locate(block: str, line_map: dict[str, set[int]]) -> tuple[str, int, str] | None:
-    lines = block.split("\n")
-    if len(lines) < 3:
-        return None
-    path, line = _printed_anchor(lines[1])
-    snapped = _snap(path, line, line_map)
-    if snapped is None:
-        return None
-    return snapped[0], snapped[1], lines[2]
-
-
-def _printed_anchor(text: str) -> tuple[str, int]:
-    path, separator, number = text.rpartition(":")
-    if separator == "" or path == "":
-        return text, 1
-    try:
-        line = int(number)
-    except ValueError:
-        return text, 1
-    if line <= 0:
-        return text, 1
-    return path, line
-
-
-def _snap(path: str, line: int, line_map: dict[str, set[int]]) -> tuple[str, int] | None:
-    covered = line_map.get(path) or set()
-    if line in covered:
-        return path, line
-    if covered:
-        return path, min(covered)
-    for other, lines in line_map.items():
-        if lines:
-            return other, min(lines)
-    return None
+    """A decision row is not a review comment, including an older badge block."""
+    del findings, diff_text
+    return []

@@ -1,6 +1,6 @@
-// Format the Decisions section and its FYI findings.
+// Format the Decisions section.
 // The investigate review mode classifies. This script only prints the rows.
-// A decision row is a comment for the author. It is not a blocker.
+// Findings are always empty. A decision row is not a review comment.
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -18,7 +18,7 @@ export function formatDecisions(input) {
     const verdict = oneLine(row?.verdict);
     if (verdict === "contradicted-without-approval") {
       contradictions.push(row);
-    } else if (verdict === "extrapolated-without-approval") {
+    } else if (verdict === "extrapolates" || verdict === "extrapolated-without-approval") {
       extrapolations.push(row);
     } else if (input.decision_changes === true && verdict === "changed-with-approval" && keepApproved(row)) {
       approved.push(row);
@@ -30,12 +30,15 @@ export function formatDecisions(input) {
   if (contradictions.length === 0 && extrapolations.length === 0 && approved.length === 0 && history.length === 0) {
     lines.push("No decision changes.");
   } else {
+    if (contradictions.length > 0 || extrapolations.length > 0) {
+      lines.push("These rows are FYI. They do not block a merge.", "");
+    }
     if (contradictions.length > 0) {
       lines.push("contradicted-without-approval");
       for (const row of contradictions) lines.push(...contradictionLines(row), "");
     }
     if (extrapolations.length > 0) {
-      lines.push("extrapolated-without-approval");
+      lines.push("extrapolates");
       for (const row of extrapolations) lines.push(...extrapolationLines(row), "");
     }
     if (approved.length > 0) {
@@ -49,8 +52,7 @@ export function formatDecisions(input) {
     }
   }
   const section = lines.join("\n").replace(/\n+$/, "");
-  const findings = [...contradictions.map(findingBlock), ...extrapolations.map(extrapolationBlock)].join("\n\n");
-  return { section, findings };
+  return { section, findings: "" };
 }
 
 function isReview(input) {
@@ -64,7 +66,6 @@ function isReview(input) {
 }
 
 const MISSING = "(missing from investigate output)";
-const FYI = "FYI — for the author";
 
 function keepApproved(row) {
   if (oneLine(row?.relation) === "extrapolates") return isApprovedExtrapolation(row);
@@ -82,18 +83,29 @@ function isApprovedExtrapolation(row) {
 }
 
 function contradictionLines(row) {
-  return [`- ${shownId(row)}`, `- Human: "${shownQuote(row?.human_clause)}"`, `- This PR: "${shownQuote(row?.pr_clause)}"`];
+  return [
+    `- ${shownId(row)}`,
+    `- ${relationSentence(oneLine(row?.relation))}`,
+    `- Human: "${shownQuote(row?.human_clause)}"`,
+    `- This PR: "${shownQuote(row?.pr_clause)}"`,
+  ];
 }
 
 function extrapolationLines(row) {
-  const lines = [];
+  const lines = [`- Who: ${whoMade(row)}`];
   const id = decisionId(row);
   const human = quote(row?.human_clause);
   const pairIncomplete = (id === "") !== (human === "");
   if (id !== "" || pairIncomplete) lines.push(`- ${id === "" ? MISSING : id}`);
-  if (human !== "" || pairIncomplete) lines.push(`- Human: "${human === "" ? MISSING : human}"`);
+  lines.push(`- Human: "${human === "" ? MISSING : human}"`);
   lines.push(`- This PR: "${shownQuote(row?.pr_clause)}"`);
   return lines;
+}
+
+function whoMade(row) {
+  const kind = oneLine(row?.author_kind);
+  if (kind === "human" || kind === "agent") return kind;
+  return "unknown";
 }
 
 function approvedLines(row) {
@@ -113,55 +125,11 @@ function historyLine(row) {
   return `- ${decisionId(row)}. History.`;
 }
 
-function findingBlock(row) {
-  const { path, line } = anchor(row);
-  const lines = [
-    FYI,
-    `${path}:${line}`,
-    "Contradicts a human decision",
-    "",
-    relationSentence(oneLine(row.relation)),
-    `Human (${shownId(row)}): "${shownQuote(row?.human_clause)}"`,
-    `This PR: "${shownQuote(row?.pr_clause)}"`,
-  ];
-  return lines.join("\n");
-}
-
-function extrapolationBlock(row) {
-  const { path, line } = anchor(row);
-  const id = decisionId(row);
-  const human = quote(row?.human_clause);
-  const pairIncomplete = (id === "") !== (human === "");
-  const lines = [
-    FYI,
-    `${path}:${line}`,
-    "Extrapolates without a human approval",
-    "",
-    "This pull request extrapolates without a human approval.",
-  ];
-  if (human !== "" || pairIncomplete) {
-    const clause = human === "" ? MISSING : human;
-    lines.push(id === "" ? `Human (${MISSING}): "${clause}"` : `Human (${id}): "${clause}"`);
-  }
-  lines.push(`This PR: "${shownQuote(row?.pr_clause)}"`);
-  return lines.join("\n");
-}
-
 function relationSentence(relation) {
   if (relation === "narrows" || relation === "widens" || relation === "reverses") {
     return `This pull request ${relation} a human decision without a human approval.`;
   }
   return "This pull request contradicts a human decision without a human approval.";
-}
-
-function anchor(row) {
-  const raw = oneLine(row?.file_anchor);
-  if (raw === "") return { path: "pull_request", line: 1 };
-  const lined = raw.match(/^(.*):(\d+)$/);
-  if (lined && lined[1] !== "" && Number(lined[2]) > 0) return { path: lined[1], line: Number(lined[2]) };
-  const space = raw.indexOf(" ");
-  if (space > 0) return { path: raw.slice(0, space), line: 1 };
-  return { path: raw, line: 1 };
 }
 
 function oneLine(value) {
