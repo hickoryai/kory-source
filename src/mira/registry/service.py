@@ -1359,13 +1359,20 @@ class Registry:
 
     # ── conflict check ────────────────────────────────────────────────
 
-    def conflict_candidates(self, obj: dict) -> tuple[list[dict], int]:
+    def conflict_candidates(self, obj: dict, *, live: bool = False) -> tuple[list[dict], int]:
         """Live claims to judge against ``obj`` and how many were left out.
 
         Shared-anchor and shared-concept candidates come first and count toward
         the cap. Org-scope candidates only fill the remaining slots, ranked by
         word overlap, so a large org rulebook does not cap every check.
+
+        ``live=True`` is the owner-correction pass over imported records: every
+        proposed or approved claim of the same corpus is a candidate, agent
+        records included, and earlier records of the same ticket join the
+        shared-anchor group. Who may be superseded is decided by the caller.
         """
+        if live:
+            return self._live_candidates(obj)
         # Org-wide word overlap stays on legacy rows. A shared anchor or concept
         # can surface a live human decision, including an imported one.
         legacy_live = (
@@ -1409,6 +1416,59 @@ class Registry:
             org = [c for c in org if mine & _words(f"{c['title']} {c['summary']} {c['body']}")]
             ranked += org[: MAX_CANDIDATES - len(ranked)]
         return ranked, remainder
+
+    def _live_candidates(self, obj: dict) -> tuple[list[dict], int]:
+        """Proposed or approved claims sharing an anchor, ticket or concept with ``obj``."""
+        live = (
+            "status IN ('proposed', 'approved') "
+            "AND kind IN ('decision', 'rule', 'constraint', 'requirement') AND corpus_id = ?"
+        )
+        anchor_ids: list[str] = []
+        for a in self.anchors(obj["id"]):
+            anchor_ids += self.objects_on_paths(
+                a["repo"], [a["path"]], [a["qualified_name"]] if a["qualified_name"] else []
+            )
+        if obj.get("ticket"):
+            # Bounded: a ticket's records, never the corpus.
+            anchor_ids += [
+                r[0]
+                for r in self.db.execute(
+                    "SELECT id FROM registry_objects WHERE ticket = ? AND corpus_id = ? "
+                    "ORDER BY id LIMIT ?",
+                    (obj["ticket"], obj["corpus_id"], MAX_CANDIDATES * 8),
+                )
+            ]
+        concept_ids: list[str] = []
+        for c in self._linked(obj["id"], "belongs_to"):
+            concept_ids += self.concept_members(c["id"])
+        ranked: list[dict] = []
+        seen = {obj["id"]}
+        for group in (anchor_ids, concept_ids):
+            batch = []
+            for oid in group:
+                if oid in seen:
+                    continue
+                seen.add(oid)
+                batch += self._select(f"id = ? AND {live}", (oid, obj["corpus_id"]))
+            ranked += sorted(batch, key=_candidate_rank)
+        return ranked[:MAX_CANDIDATES], max(0, len(ranked) - MAX_CANDIDATES)
+
+    def owner_supersede(self, new_id: str, old_id: str, actor: Actor, *, reason: str) -> bool:
+        """An owner correction replaces ``old_id`` now, with no click.
+
+        Writes an active ``supersedes`` link with its evidence and changes only
+        the old record's status. Nothing is deleted. Returns False when either
+        record no longer holds, so a concurrent change stands.
+        """
+        with self._object_lock(new_id):
+            new, old = self.get(new_id), self.get(old_id)
+            if new["status"] not in LIVE_STATUSES or old["status"] not in LIVE_STATUSES:
+                return False
+            with self._ancestry_guard():
+                self._add_rel(new_id, old_id, "supersedes", actor, status="active")
+                self._rel_receipt(new_id, old_id, "supersedes", actor, reason)
+                self._replace(old, actor)
+        return True
 
     async def check_conflicts(self, object_id: str, actor: Actor) -> list[dict]:
         obj = self.get(object_id)

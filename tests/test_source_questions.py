@@ -204,6 +204,14 @@ async def test_conflict_is_reported_as_conflict_not_override(reg, world):
     assert any("not an authorized override" in r for r in _finding(out, world["D"])["reasons"])
 
 
+async def test_a_retired_decision_no_longer_holds_but_stays_in_history(reg, world):
+    reg.retire(world["D"], HUMAN, rp.reader())
+    out = await _explain(reg)
+    assert world["D"] not in [f["decision"]["id"] for f in out["findings"]]
+    history = QuestionService(reg).decision_history(REPO, ["src/app/auth.py"], [], rp.reader())
+    assert world["D"] in history["graph"]["history_order"]
+
+
 async def test_compatible_decision(reg, world):
     reg.relate(world["D"], world["N"], "compatible_with", HUMAN, access=rp.reader())
     out = await _explain(reg)

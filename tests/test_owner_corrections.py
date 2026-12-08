@@ -1,0 +1,350 @@
+"""Owner corrections: a later owner statement supersedes the earlier record it reverses."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from mira.registry.access import AccessDenied
+from mira.registry.attribution import Attribution, github_account, linear_actor
+from mira.registry.db import RegistryDB
+from mira.registry.import_work import (
+    CORRECTION_EXTRACTOR,
+    CORRECTION_SYSTEM,
+    ImportWorkStore,
+    correction_stream,
+)
+from mira.registry.imports import ImportRuns
+from mira.registry.model import Actor
+from mira.registry.owner_corrections import OwnerCorrections, OwnerIdentity, preview_counts
+from mira.registry.provenance import ProvenanceStore, SourceRevision
+from mira.registry.service import Registry
+from tests import registry_policy as rp
+
+OWNER_EMAIL = "owner@example.com"
+MATE_EMAIL = "mate@example.com"
+OWNER_LINEAR = "lin-owner"
+OWNER_GITHUB = "U_owner"
+MATE_LINEAR = "lin-mate"
+IMPORTER = Actor("agent", "history-import")
+
+
+def manifest(mode: str = "apply", **identities) -> dict:
+    return rp.manifest(
+        session_subjects=[OWNER_EMAIL, MATE_EMAIL],
+        owner_corrections={
+            "mode": mode,
+            "identities": identities
+            or {"session": [OWNER_EMAIL], "linear": [OWNER_LINEAR], "github": [OWNER_GITHUB]},
+        },
+    )
+
+
+@pytest.fixture
+def reg(tmp_path, monkeypatch):
+    monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
+    with rp.policy(manifest()):
+        registry = Registry(RegistryDB(path=str(tmp_path / "registry.db")))
+        yield registry
+        registry.db.close()
+
+
+def _session_run(reg, subject: str) -> str:
+    run = ImportRuns(reg).start(
+        rp.operator(),
+        source_system="session_history",
+        stream=f"session:{subject}",
+        importer="session_history",
+        importer_version="1",
+        scope={"subject": subject},
+    )
+    return run["run_id"]
+
+
+def imported(
+    reg,
+    text: str,
+    *,
+    source: str,
+    at: float,
+    who: str = "",
+    author_kind: str = "human",
+    status: str = "proposed",
+    ticket: str = "HAI-1",
+    verified: bool = True,
+) -> dict:
+    """A claim stored the way an importer stores it: object, statement evidence, account."""
+    obj = reg._blank("decision", IMPORTER)
+    obj.update(
+        title=text,
+        body=text,
+        status=status,
+        author_kind=author_kind,
+        corpus_id=rp.CORPUS,
+        policy_version="test-1",
+        source_system=source,
+        source_id=f"{source}:{text}",
+        ticket=ticket,
+        decided_at=at,
+        authority_tier="explicit_human" if author_kind == "human" else "bot_proposal",
+    )
+    obj = reg._write(obj, insert=True)
+    store = ProvenanceStore(reg)
+    run_id = _session_run(reg, who) if source == "kory_code_session" else ""
+    eid, _ = store.record_revision(
+        SourceRevision(source, "comment", f"{source}:{text}", text, source_created_at=at),
+        corpus=rp.CORPUS_TAG,
+        run_id=run_id,
+    )
+    store.add_decision_evidence(
+        obj["id"], eid, role="statement", quote=text, start=0, end=len(text), corpus_id=rp.CORPUS
+    )
+    if source == "linear":
+        user = {"email": f"{who}@example.com", "app": False}
+        if verified:
+            user["id"] = who
+        account = linear_actor(eid, {"user": user})[0]
+        store.record_attributions([account], corpus_id=rp.CORPUS)
+    elif source == "github":
+        user = {"login": who, "type": "User"}
+        if verified:
+            user["node_id"] = who
+        store.record_attributions([github_account(eid, user)], corpus_id=rp.CORPUS)
+    elif source == "kory_code_session":
+        author = Attribution("decision_author", eid)
+        author.set("actor_kind", "human", "stated", pointer="event.origin")
+        store.record_attributions([author], corpus_id=rp.CORPUS)
+    return reg.get(obj["id"])
+
+
+class Judge:
+    """Reverses whenever the new text says "not"; records every call."""
+
+    def __init__(self, relation: str = "reverses", confidence: float = 0.95):
+        self.calls: list[tuple[str, str]] = []
+        self.relation = relation
+        self.confidence = confidence
+
+    async def __call__(self, new: dict, existing: dict) -> dict:
+        self.calls.append((new["id"], existing["id"]))
+        if " not " not in f" {new['body']} ":
+            return {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
+        return {
+            "relation": self.relation,
+            "new_clause": new["body"],
+            "existing_clause": existing["body"],
+            "confidence": self.confidence,
+        }
+
+
+def run(reg, judge, **kwargs):
+    return OwnerCorrections(reg, access=rp.operator(), judge=judge, model="m-1", **kwargs).run(
+        apply=True
+    )
+
+
+def test_owner_correction_from_another_source_supersedes_with_no_click(reg):
+    earlier = imported(
+        reg,
+        "Deploy on Fridays.",
+        source="kory_code_session",
+        who=OWNER_EMAIL,
+        at=100,
+        status="approved",
+    )
+    later = imported(reg, "Do not deploy on Fridays.", source="linear", who=OWNER_LINEAR, at=200)
+    out = run(reg, Judge())
+    assert out["status"] == "complete"
+    old = reg.get(earlier["id"])
+    assert old["status"] == "superseded"
+    rels = reg.relationships(later["id"], direction="out", type="supersedes")
+    assert [(r["target_id"], r["status"]) for r in rels] == [(earlier["id"], "active")]
+    # Nothing is deleted: the evidence stays, and the chain still shows it.
+    assert (
+        reg.db.execute(
+            "SELECT COUNT(*) FROM registry_decision_evidence WHERE object_id = ?", (earlier["id"],)
+        )[0][0]
+        == 1
+    )
+    assert [r["id"] for r in reg.chain(later["id"], rp.reader())] == [earlier["id"], later["id"]]
+    live = reg.live_set("deploy Fridays", access=rp.reader())
+    assert earlier["id"] not in {m["id"] for g in live["groups"] for m in g["members"]}
+    assert earlier["id"] not in {
+        r["id"] for r in reg.search("deploy Fridays", match="any", access=rp.reader())
+    }
+    assert preview_counts(reg, rp.CORPUS) == {"apply": {"superseded": 1}}
+
+
+def test_a_github_owner_correction_retires_an_earlier_agent_proposal(reg):
+    agent = imported(
+        reg,
+        "Cache tokens for a day.",
+        source="linear",
+        who=OWNER_LINEAR,
+        at=100,
+        author_kind="agent",
+    )
+    later = imported(reg, "Do not cache tokens.", source="github", who=OWNER_GITHUB, at=200)
+    run(reg, Judge())
+    old = reg.get(agent["id"])
+    assert (old["status"], old["status_reason"]) == ("retired", "superseded_before_realization")
+    assert reg.get(later["id"])["status"] == "proposed"
+
+
+def test_a_teammates_record_gets_a_conflict_link_not_a_retirement(reg):
+    mate = imported(
+        reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=100, status="approved"
+    )
+    later = imported(reg, "Do not use queue A.", source="linear", who=OWNER_LINEAR, at=200)
+    run(reg, Judge())
+    assert reg.get(mate["id"])["status"] == "approved"
+    [rel] = reg.relationships(later["id"], direction="out", type="conflicts_with")
+    assert (rel["target_id"], rel["status"], rel["relation"]) == (
+        mate["id"],
+        "proposed",
+        "reverses",
+    )
+    assert not reg.relationships(later["id"], direction="out", type="supersedes")
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        {"who": MATE_LINEAR},  # a teammate is not the owner
+        {"who": OWNER_LINEAR, "author_kind": "agent"},  # agent-marked text on the owner's account
+        {"who": OWNER_LINEAR, "verified": False},  # no stated account id
+        {"who": "Owner Name"},  # a display name never maps to the owner
+    ],
+    ids=["non_owner", "agent_marked", "unverified", "display_name"],
+)
+def test_only_verified_owner_text_supersedes(reg, later):
+    earlier = imported(
+        reg, "Ship weekly.", source="kory_code_session", who=OWNER_EMAIL, at=100, status="approved"
+    )
+    agent = imported(
+        reg, "Ship daily.", source="linear", who=OWNER_LINEAR, at=50, author_kind="agent"
+    )
+    text = imported(reg, "Do not ship weekly.", source="linear", at=200, **later)
+    judge = Judge()
+    run(reg, judge)
+    assert reg.get(earlier["id"])["status"] == "approved"
+    assert reg.get(agent["id"])["status"] == "proposed"
+    assert text["id"] not in {new for new, _ in judge.calls}
+
+
+def test_an_earlier_record_never_supersedes_a_later_one(reg):
+    later = imported(reg, "Keep logs 30 days.", source="linear", who=MATE_LINEAR, at=300)
+    imported(reg, "Do not keep logs.", source="linear", who=OWNER_LINEAR, at=100)
+    run(reg, Judge())
+    assert reg.get(later["id"])["status"] == "proposed"
+
+
+def test_order_is_when_the_source_said_it_not_when_a_person_approved_it(reg):
+    # The Linear record was said first and approved by a person afterwards.
+    first = imported(reg, "Do not shard the index.", source="linear", who=OWNER_LINEAR, at=100)
+    reg.approve(first["id"], Actor("human", "reviewer"), rp.reader())
+    assert reg.get(first["id"])["decided_at"] > 200
+    second = imported(reg, "Shard the index.", source="github", who=OWNER_GITHUB, at=200)
+    judge = Judge()
+    run(reg, judge)
+    # Only the later text is judged against the earlier one, never the reverse.
+    assert judge.calls == [(second["id"], first["id"])]
+    assert reg.get(first["id"])["status"] == "approved"
+
+
+def test_narrows_and_low_confidence_reversals_change_nothing(reg):
+    earlier = imported(
+        reg,
+        "Retry three times.",
+        source="kory_code_session",
+        who=OWNER_EMAIL,
+        at=100,
+        status="approved",
+    )
+    imported(reg, "Do not retry writes.", source="linear", who=OWNER_LINEAR, at=200)
+    run(reg, Judge(relation="narrows"))
+    assert reg.get(earlier["id"])["status"] == "approved"
+    assert preview_counts(reg, rp.CORPUS) == {"apply": {"below_threshold": 1}}
+
+
+def test_preview_records_outcomes_and_changes_no_record(reg):
+    rp.install(manifest("preview"))
+    earlier = imported(
+        reg,
+        "Pin the base image.",
+        source="kory_code_session",
+        who=OWNER_EMAIL,
+        at=100,
+        status="approved",
+    )
+    later = imported(reg, "Do not pin the base image.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+    run(reg, judge)
+    run(reg, judge)  # A rerun does not judge the same pair again.
+    assert len(judge.calls) == 1
+    assert reg.get(earlier["id"])["status"] == "approved"
+    assert not reg.relationships(later["id"], direction="out")
+    assert preview_counts(reg, rp.CORPUS) == {"preview": {"superseded": 1}}
+
+
+def test_off_mode_does_nothing_and_admits_no_work(reg):
+    rp.install(manifest("off"))
+    imported(reg, "Pin the base image.", source="kory_code_session", who=OWNER_EMAIL, at=100)
+    judge = Judge()
+    assert run(reg, judge)["mode"] == "off"
+    assert judge.calls == []
+
+
+def test_the_pass_pages_and_estimates_without_judging(reg):
+    for n in range(3):
+        imported(
+            reg,
+            f"Rule {n} holds.",
+            source="kory_code_session",
+            who=OWNER_EMAIL,
+            at=n + 1,
+            status="approved",
+        )
+    imported(reg, "Rule 1 also holds.", source="linear", who=OWNER_LINEAR, at=10)
+    passes = OwnerCorrections(reg, access=rp.operator(), judge=Judge(), model="m-1", page_size=1)
+    assert passes.estimate()["owner_records"] == 4
+    out = passes.run(apply=True)
+    assert out["coverage"]["owner_records"] == 4
+    # Each later record is judged against every earlier one on the ticket: 0+1+2+3.
+    assert out["coverage"]["pairs_none"] == 6
+
+
+def test_owner_identity_reads_ids_from_policy_only(reg):
+    from mira.registry.access import current_policy
+
+    identity = OwnerIdentity(reg, current_policy())
+    owner = imported(reg, "A.", source="github", who=OWNER_GITHUB, at=1)
+    named = imported(reg, "B.", source="github", who="owner", at=1, verified=True)
+    assert identity.is_owner(owner) and not identity.is_owner(named)
+
+
+def _correction_run(reg) -> dict:
+    return ImportRuns(reg).start(
+        rp.operator(),
+        source_system=CORRECTION_SYSTEM,
+        stream=correction_stream(rp.CORPUS),
+        importer="owner_corrections",
+        importer_version="1",
+        scope={},
+        extractor=CORRECTION_EXTRACTOR,
+        extractor_model="m-1",
+    )
+
+
+def test_the_correction_run_uses_the_existing_worker_admission(reg):
+    store = ImportWorkStore(reg)
+    run_row = _correction_run(reg)
+    body = {"prompt": "judge", "model": "m-1", "timeout_seconds": 10}
+    work_id = store.enqueue(run_row["run_id"], rp.CORPUS, body, time.time() + 100)
+    claimed = store.claim()
+    assert claimed and claimed["work_id"].startswith(work_id)
+    rp.install(manifest("off"))
+    assert not store.admitted(store.get(work_id))
+    with pytest.raises(AccessDenied):
+        store.enqueue(run_row["run_id"], rp.CORPUS, body, time.time() + 100)

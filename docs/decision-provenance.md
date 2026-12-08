@@ -159,6 +159,40 @@ header grant nothing.
 - The proposal-time conflict judge compares only legacy-visible claims, so a
   judgment returned to an agent never quotes corpus text.
 
+### Owner corrections
+
+An optional `owner_corrections` block names one owner's verified ids:
+
+```json
+"owner_corrections": {
+  "mode": "preview",
+  "identities": {
+    "session": ["owner@example.com"],
+    "linear": ["<Linear user id>"],
+    "github": ["<GitHub node id>"]
+  }
+}
+```
+
+`mode` is `off` (the default when the block is absent), `preview` or `apply`.
+An id is compared with the importer's stated account id (`linear-user:<id>`,
+`github:<node id>`) or, for sessions, the admitted `session:<email>` stream.
+A display name, an email in text or an account with no stated id never maps to
+the owner. Text an agent wrote, through any account, is never the owner's.
+
+`python -m mira.registry.owner_corrections run --apply` runs in the import job,
+not the serving process. It pages the corpus's imported Linear, GitHub and
+session records by id. Each live owner record is judged against earlier live
+claims that share an anchor, ticket or concept, by the proposal-time judge, on
+a worker-answered seat of an admitted `owner_corrections:<corpus>` run. A
+reversal at confidence 0.8 or more supersedes the owner's own earlier record or
+an agent record (`apply` only). A teammate's record gets a proposed
+`conflicts_with` link for a person to review. Narrowing, widening and
+low-confidence verdicts change nothing. Every judged pair, in either mode, is a
+`registry_owner_corrections` row. `report` prints the outcome counts per mode.
+Superseded and retired records stay stored and stay in chains and history; they
+are no longer read as decisions that hold.
+
 The SQL reader (`pg_read_all_data`) sees the whole database. It is not row
 isolation and needs its own approval for every accessible table; this policy
 neither grants nor implies it.

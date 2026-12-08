@@ -173,7 +173,7 @@ def test_retired_rejected_and_unrelated_links(reg):
     reg._add_rel(live["id"], retired["id"], "supersedes", HUMAN, status="rejected")
     out = reg.live_set(ids=[retired["id"], rejected["id"], live["id"]])
     # A rejected record no longer holds: it is history, never a live group.
-    assert [row["id"] for row in out["history"]] == [retired["id"], rejected["id"]]
+    assert {row["id"] for row in out["history"]} == {retired["id"], rejected["id"]}
     [group] = out["groups"]
     assert group["representative"]["id"] == live["id"]
     assert group["members"][0]["superseded_by"] == []

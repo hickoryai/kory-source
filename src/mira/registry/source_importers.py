@@ -248,6 +248,24 @@ def session_history_factory(registry: Any, config: Mapping[str, Any]) -> SourceI
     return SessionHistoryImporter(registry, **options)
 
 
+def owner_corrections_factory(registry: Any, config: Mapping[str, Any]) -> SourceImporter:
+    """Lazy adapter for the owner-correction pass over imported records.
+
+    Run it after the Linear, GitHub and session imports, in the import job.
+    """
+    from mira.registry.owner_corrections import OwnerCorrections
+
+    values = dict(config)
+    values.pop("repo", None)
+    try:
+        access = values.pop("access")
+    except KeyError:
+        raise SourceImporterError("owner_corrections source importer requires 'access'") from None
+    options = {key: values.pop(key) for key in ("judge", "model", "page_size") if key in values}
+    _reject_options("owner_corrections", values)
+    return OwnerCorrections(registry, access=access, **options)
+
+
 def default_source_importers() -> SourceImporterRegistry:
     """Return a new registry with the built-in adapters registered lazily."""
     sources = SourceImporterRegistry()
@@ -255,6 +273,7 @@ def default_source_importers() -> SourceImporterRegistry:
     sources.register("slack", slack_factory)
     sources.register("repository-history", repository_history_factory)
     sources.register("session_history", session_history_factory)
+    sources.register("owner_corrections", owner_corrections_factory)
     return sources
 
 

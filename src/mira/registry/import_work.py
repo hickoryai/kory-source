@@ -16,6 +16,15 @@ from mira.registry.access import AccessDenied, current_policy, operator_context,
 
 POLL_SECONDS = 0.5
 _DETAIL_CHARS = 500
+# Runs whose seat calls the worker answers: decision extraction, and the
+# owner-correction pass's contradiction judge over imported records.
+EXTRACTOR = "kory-source.decision-llm"
+CORRECTION_EXTRACTOR = "kory-source.owner-corrections"
+CORRECTION_SYSTEM = "owner_corrections"
+
+
+def correction_stream(corpus_id: str) -> str:
+    return f"{CORRECTION_SYSTEM}:{corpus_id}"
 
 
 def _worker_detail(raw: str | None) -> str:
@@ -82,6 +91,8 @@ class ImportWorkStore:
                 and channel_scope[0] == corpus
                 and channel_scope[2] in policy.slack_channels
             )
+        elif source == CORRECTION_SYSTEM:
+            in_scope = stream == correction_stream(corpus) and policy.owner_corrections != "off"
         elif source == "session_history":
             in_scope = (
                 stream.startswith("session:")
@@ -107,7 +118,7 @@ class ImportWorkStore:
                 m.key == principal and (not m.expires_at or m.expires_at > time.time())
                 for m in policy.import_operators
             )
-            and extractor == "kory-source.decision-llm"
+            and extractor == (CORRECTION_EXTRACTOR if source == CORRECTION_SYSTEM else EXTRACTOR)
             and (not allow_model_fallback or source == "session_history")
             and model_matches
         )
@@ -204,6 +215,8 @@ class ImportWorkStore:
             )
             streams = tuple("repository:" + repo for pair in policy.repositories for repo in pair)
             streams += tuple("session:" + subject for subject in policy.session_subjects)
+            if policy.owner_corrections != "off":
+                streams += (correction_stream(policy.corpus_id),)
             if not operators or not streams:
                 return None
 
@@ -216,13 +229,15 @@ class ImportWorkStore:
                 + " FROM registry_import_work w JOIN registry_import_runs r ON r.run_id = w.run_id "
                 "WHERE w.state = 'pending' AND w.corpus_id = ? AND w.policy_sha256 = ? "
                 "AND r.corpus_id = w.corpus_id AND r.policy_version = ? AND r.status = 'running' "
-                "AND r.extractor = 'kory-source.decision-llm' "
+                "AND r.extractor IN (?, ?) "
                 f"AND r.operator_principal IN ({marks(operators)}) AND r.stream IN ({marks(streams)}) "
                 "ORDER BY w.created_at, w.id LIMIT 1",
                 (
                     policy.corpus_id,
                     policy.manifest_sha256,
                     policy.policy_version,
+                    EXTRACTOR,
+                    CORRECTION_EXTRACTOR,
                     *operators,
                     *streams,
                 ),
