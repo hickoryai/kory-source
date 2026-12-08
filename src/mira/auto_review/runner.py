@@ -493,18 +493,17 @@ class AutoReviewExecutor:
         while not self._stopping:
             try:
                 self.store.interrupt_expired(grace_seconds=ROLLOUT_GRACE_SECONDS)
-                # Every claimable head starts now. Reviews have no concurrency cap.
-                while True:
+                # Leave other heads queued until this executor has a free slot.
+                if not self._tasks:
                     job = self.store.claim_next(
                         self.worker_id,
                         lease_seconds=LEASE_SECONDS,
                         deadline_seconds=DEADLINE_SECONDS,
                     )
-                    if job is None:
-                        break
-                    task = asyncio.create_task(self._run(job))
-                    self._tasks.add(task)
-                    task.add_done_callback(self._finished)
+                    if job is not None:
+                        task = asyncio.create_task(self._run(job))
+                        self._tasks.add(task)
+                        task.add_done_callback(self._finished)
             except Exception:
                 logger.exception("auto review executor poll failed")
             await self._wait()

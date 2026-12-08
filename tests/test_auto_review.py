@@ -1646,13 +1646,14 @@ async def test_auto_review_routes_are_mounted() -> None:
     assert response.status_code == 401
 
 
-async def test_executor_starts_every_queued_review_and_cancels_all_on_stop(
+async def test_executor_runs_one_queued_review_at_a_time_and_requeues_on_stop(
     db: AppDatabase,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = _store(db)
-    for number in range(30):
-        store.enqueue(
+    queued = set()
+    for number in range(1, 4):
+        job, _ = store.enqueue(
             platform="github",
             owner="example",
             repo="project",
@@ -1661,35 +1662,37 @@ async def test_executor_starts_every_queued_review_and_cancels_all_on_stop(
             base_sha=BASE,
             installation_id=1,
         )
-    started: list[str] = []
-    cancelled: list[str] = []
-    full = asyncio.Event()
+        queued.add(job.id)
+    started: asyncio.Queue[str] = asyncio.Queue()
+    finish: asyncio.Queue[None] = asyncio.Queue()
 
     async def execute(store, job, reader_factory, **_kwargs):
-        started.append(job.id)
-        if len(started) == 30:
-            full.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cancelled.append(job.id)
+        started.put_nowait(job.id)
+        await finish.get()
+        store.mark_skipped(job.id, "test_complete", "review finished")
 
-    # An old cap setting is ignored. Reviews have no concurrency cap.
-    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_CONCURRENCY", "3")
+    monkeypatch.setattr("mira.auto_review.runner.POLL_SECONDS", 60)
     monkeypatch.setattr("mira.auto_review.runner.execute_request", execute)
     executor = AutoReviewExecutor(store, AsyncMock())
     await executor.start()
     try:
-        await asyncio.wait_for(full.wait(), 2)
-        assert len(executor._tasks) == 30
-        assert store.claim_next("other", lease_seconds=30, deadline_seconds=30) is None
+        first = await asyncio.wait_for(started.get(), 2)
+        queued.remove(first)
+        assert store.get(first).state == "running"
+        assert all(store.get(job_id).state == "queued" for job_id in queued)
+
+        finish.put_nowait(None)
+        second = await asyncio.wait_for(started.get(), 2)
+        assert second in queued
+        queued.remove(second)
+        assert store.get(first).state == "skipped"
+        assert store.get(second).state == "running"
+        assert all(store.get(job_id).state == "queued" for job_id in queued)
     finally:
         await executor.stop()
-    assert len(started) == 30
-    assert set(cancelled) == set(started)
-    assert all(store.get(job).state == "queued" for job in started)
-    assert all(store.get(job).error_code == "" for job in started)
-    assert all(store.get(job).posted_review_id == "" for job in started)
+    assert store.get(second).state == "queued"
+    assert store.get(second).error_code == ""
+    assert store.get(second).posted_review_id == ""
 
 
 async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
