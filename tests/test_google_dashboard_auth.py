@@ -297,10 +297,33 @@ def test_google_user_binds_subject_once(backend, tmp_path):
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_nonce_is_single_use(backend, tmp_path):
     with app_database(backend, str(tmp_path / "app.db")) as db:
-        nonce = db.issue_google_nonce(60)
+        nonce = db.issue_google_nonce(60, 10)
         assert db.consume_google_nonce(nonce)
         assert not db.consume_google_nonce(nonce)
         assert not db.consume_google_nonce("never-issued")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_nonce_issue_is_capped(backend, tmp_path, monkeypatch):
+    with app_database(backend, str(tmp_path / "app.db")) as db:
+        issued = [db.issue_google_nonce(60, 2) for _ in range(2)]
+        assert all(issued)
+        assert db.issue_google_nonce(60, 2) is None
+        # Spending a nonce frees a slot.
+        assert db.consume_google_nonce(issued[0])
+        assert db.issue_google_nonce(60, 2)
+        # Expired nonces are purged before the cap is checked.
+        real_time = time.time
+        monkeypatch.setattr("mira.dashboard.db.time.time", lambda: real_time() + 61)
+        assert db.issue_google_nonce(60, 2)
+
+
+def test_nonce_endpoint_returns_429_at_cap(google_client, monkeypatch):
+    monkeypatch.setattr(auth, "GOOGLE_NONCE_LIMIT", 1)
+    assert google_client.post("/api/auth/google/nonce").status_code == 200
+    limited = google_client.post("/api/auth/google/nonce")
+    assert limited.status_code == 429
+    assert limited.headers["Cache-Control"] == "no-store"
 
 
 def test_unknown_key_id_is_rejected_without_fetching_keys(google_client, signing_key, key_fetches):
