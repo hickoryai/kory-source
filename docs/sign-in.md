@@ -44,9 +44,12 @@ can sign in even without a Workspace claim. Email comparisons ignore case.
 
 Kory Source verifies the ID token and issues its own dashboard session. Each
 sign-in uses a nonce that the browser tab requests from
-`POST /api/auth/google/nonce`. The nonce expires after ten minutes and is
-spent by the first sign-in that presents it, so a token cannot be replayed, and
-a token minted for another app on the same client is refused.
+`POST /api/auth/google/nonce`. The nonce is signed with a random key that Kory
+Source creates once and keeps in its database, so issuing one stores nothing.
+It expires after ten minutes and is spent by the first sign-in that presents it
+with a valid Google ID token; only then is it recorded, until it expires. A
+token cannot be replayed, and a token minted for another app on the same client
+is refused.
 
 The first Google sign-in binds the Google account (`sub`) to the dashboard user
 whose username is the verified email, creating that user if needed. Later

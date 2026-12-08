@@ -294,6 +294,14 @@ def test_google_user_binds_subject_once(backend, tmp_path):
         assert bound is not None and bound.id == created.id
 
 
+def count_rows(db, table):
+    if db._sqlite_conn is not None:
+        return db._sqlite_conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    with db._pg_cursor() as cur:
+        cur.execute(f"SELECT COUNT(*) FROM {table}")
+        return cur.fetchone()[0]
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_nonce_is_single_use(backend, tmp_path):
     with app_database(backend, str(tmp_path / "app.db")) as db:
@@ -301,6 +309,62 @@ def test_nonce_is_single_use(backend, tmp_path):
         assert db.consume_google_nonce(nonce)
         assert not db.consume_google_nonce(nonce)
         assert not db.consume_google_nonce("never-issued")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_issuing_nonces_writes_no_rows(backend, tmp_path):
+    with app_database(backend, str(tmp_path / "app.db")) as db:
+        db.issue_google_nonce(60)  # Creates the deployment's nonce key once.
+        settings = count_rows(db, "settings")
+        nonces = {db.issue_google_nonce(60) for _ in range(500)}
+        assert len(nonces) == 500
+        assert count_rows(db, "google_nonces") == 0
+        assert count_rows(db, "settings") == settings
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_nonce_key_is_shared_across_instances(backend, tmp_path):
+    with app_database(backend, str(tmp_path / "app.db")) as db:
+        nonce = db.issue_google_nonce(60)
+        other = AppDatabase(url=db._url, admin_password="admin")
+        try:
+            assert other.consume_google_nonce(nonce)
+            assert not db.consume_google_nonce(nonce)
+        finally:
+            if other._pg_conn is not None:
+                other._pg_conn.close()
+
+
+def test_tampered_or_foreign_nonce_is_refused(db, tmp_path):
+    nonce = db.issue_google_nonce(60)
+    expiry, random_part, mac = nonce.split(".")
+    flipped = "A" if random_part[0] != "A" else "B"
+    assert not db.consume_google_nonce(f"{expiry}.{flipped}{random_part[1:]}.{mac}")
+    assert not db.consume_google_nonce(f"{int(expiry) + 3600}.{random_part}.{mac}")
+    assert not db.consume_google_nonce(f"{expiry}.{random_part}.{mac[:-1]}")
+    assert not db.consume_google_nonce(f"{expiry}.{random_part}")
+    assert not db.consume_google_nonce("")
+    foreign = AppDatabase(str(tmp_path / "other.db"), admin_password="other-password")
+    assert not db.consume_google_nonce(foreign.issue_google_nonce(60))
+    assert db.consume_google_nonce(nonce)
+
+
+def test_tampered_nonce_cannot_sign_in(google_client, signing_key):
+    nonce = new_nonce(google_client)
+    expiry, random_part, mac = nonce.split(".")
+    forged = f"{int(expiry) + 3600}.{random_part}.{mac}"
+    _, token = google_token(signing_key, nonce=forged)
+    body = {"credential": token, "nonce": forged}
+    assert google_client.post("/api/auth/google", json=body).status_code == 401
+
+
+def test_spent_nonces_are_purged_after_expiry(db, monkeypatch):
+    assert db.consume_google_nonce(db.issue_google_nonce(60))
+    assert count_rows(db, "google_nonces") == 1
+    real_time = time.time
+    monkeypatch.setattr("mira.dashboard.db.time.time", lambda: real_time() + 61)
+    assert db.consume_google_nonce(db.issue_google_nonce(60))
+    assert count_rows(db, "google_nonces") == 1
 
 
 def test_unknown_key_id_is_rejected_without_fetching_keys(google_client, signing_key, key_fetches):

@@ -5,6 +5,7 @@ Supports PostgreSQL via DATABASE_URL or SQLite fallback for local dev.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -42,7 +43,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at REAL NOT NULL DEFAULT 0
 );
 
--- One-time Google sign-in nonces, stored as SHA-256 hashes.
+-- Spent Google sign-in nonces (SHA-256 hashes), kept until they expire.
 CREATE TABLE IF NOT EXISTS google_nonces (
     nonce_hash TEXT PRIMARY KEY,
     expires_at REAL NOT NULL
@@ -505,6 +506,7 @@ class AppDatabase:
         self._pg_conn = None
         self._pg_lock = threading.Lock()
         self._sqlite_conn: sqlite3.Connection | None = None
+        self._google_nonce_key: bytes | None = None
 
         kind = backend(url)
         if kind == "sqlite":
@@ -853,36 +855,77 @@ class AppDatabase:
         with self._pg_cursor() as cur:
             return resolve(cur, "%s")
 
-    def issue_google_nonce(self, lifetime: float) -> str:
-        """Store a new one-time sign-in nonce and return it."""
-        nonce = secrets.token_urlsafe(32)
-        now = time.time()
-        params = (hashlib.sha256(nonce.encode()).hexdigest(), now + lifetime)
+    _GOOGLE_NONCE_SECRET_KEY = "google_nonce_secret"
+
+    def _google_nonce_secret(self) -> bytes:
+        """The HMAC key for sign-in nonces: one random value per deployment.
+
+        Created on first use and shared through the settings table, so every
+        replica and restart accepts the same nonces.
+        """
+        if self._google_nonce_key is not None:
+            return self._google_nonce_key
+        sql = "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING"
+        params = (self._GOOGLE_NONCE_SECRET_KEY, secrets.token_urlsafe(32))
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             with self._sqlite_conn:
-                self._sqlite_conn.execute("DELETE FROM google_nonces WHERE expires_at <= ?", (now,))
-                self._sqlite_conn.execute(
-                    "INSERT INTO google_nonces (nonce_hash, expires_at) VALUES (?, ?)", params
-                )
+                self._sqlite_conn.execute(sql, params)
         else:
             with self._pg_cursor() as cur:
-                cur.execute("DELETE FROM google_nonces WHERE expires_at <= %s", (now,))
-                cur.execute(
-                    "INSERT INTO google_nonces (nonce_hash, expires_at) VALUES (%s, %s)", params
-                )
-        return nonce
+                cur.execute(sql.replace("?", "%s"), params)
+        # Read back so concurrent first uses all settle on the stored value.
+        value = self.get_setting(self._GOOGLE_NONCE_SECRET_KEY)
+        if not value:
+            raise RuntimeError("Google sign-in nonce key is missing")
+        self._google_nonce_key = value.encode()
+        return self._google_nonce_key
+
+    def _google_nonce_mac(self, payload: str) -> str:
+        digest = hmac.new(
+            self._google_nonce_secret(), f"google-nonce.{payload}".encode(), hashlib.sha256
+        ).digest()
+        return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+    def issue_google_nonce(self, lifetime: float) -> str:
+        """Return a signed one-time sign-in nonce. Writes nothing to the database.
+
+        The nonce is ``<expiry>.<random>.<HMAC>``, so redemption can check it
+        without any stored state for nonces that were never used.
+        """
+        payload = f"{int(time.time() + lifetime)}.{secrets.token_urlsafe(24)}"
+        return f"{payload}.{self._google_nonce_mac(payload)}"
 
     def consume_google_nonce(self, nonce: str) -> bool:
-        """Spend a nonce. True only for the first use of an unexpired nonce."""
-        params = (hashlib.sha256(nonce.encode()).hexdigest(), time.time())
-        sql = "DELETE FROM google_nonces WHERE nonce_hash = ? AND expires_at > ?"
+        """Spend a nonce. True only for the first use of an unexpired nonce we signed.
+
+        A spent nonce is recorded until it expires, so it cannot be used again.
+        """
+        expiry_text, _, rest = nonce.partition(".")
+        random_part, _, mac = rest.partition(".")
+        if not (expiry_text.isdigit() and random_part and mac):
+            return False
+        payload = f"{expiry_text}.{random_part}"
+        if not hmac.compare_digest(mac.encode(), self._google_nonce_mac(payload).encode()):
+            return False
+        now = time.time()
+        expires_at = float(expiry_text)
+        if expires_at <= now:
+            return False
+        nonce_hash = hashlib.sha256(nonce.encode()).hexdigest()
+        purge = "DELETE FROM google_nonces WHERE expires_at <= ?"
+        spend = (
+            "INSERT INTO google_nonces (nonce_hash, expires_at) VALUES (?, ?) "
+            "ON CONFLICT(nonce_hash) DO NOTHING"
+        )
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             with self._sqlite_conn:
-                return self._sqlite_conn.execute(sql, params).rowcount == 1
+                self._sqlite_conn.execute(purge, (now,))
+                return self._sqlite_conn.execute(spend, (nonce_hash, expires_at)).rowcount == 1
         with self._pg_cursor() as cur:
-            cur.execute(sql.replace("?", "%s"), params)
+            cur.execute(purge.replace("?", "%s"), (now,))
+            cur.execute(spend.replace("?", "%s"), (nonce_hash, expires_at))
             return cur.rowcount == 1
 
     def authenticate(self, username: str, password: str) -> User | None:
