@@ -15,11 +15,15 @@ from dataclasses import replace
 
 from mira.models import KeyIssue, ReviewComment, Severity
 
-_ATTENTION = re.compile(r"HUMAN ATTENTION", re.IGNORECASE)
 # The finding's own label: ``HUMAN ATTENTION:`` at the start of a line, the
 # way the review seat writes it and the formatter hoists it. The phrase
 # quoted inside a sentence is not the label.
 _ATTENTION_LABEL = re.compile(r"^[ \t>*_`]*HUMAN ATTENTION\s*:", re.IGNORECASE | re.MULTILINE)
+
+
+def has_attention_label(text: str) -> bool:
+    """True when a line of ``text`` opens with the ``HUMAN ATTENTION:`` label."""
+    return bool(_ATTENTION_LABEL.search(text or ""))
 
 
 def _word(pattern: str) -> str:
@@ -35,7 +39,7 @@ _JOINED = rf"(?:[\w']+-)*{_LIMIT}"
 _VERB = _word(r"(?:add|choose|set|pick|introduce|impose)")
 _GERUND = _word(r"(?:adding|choosing|setting|picking|introducing|imposing)")
 _PASSIVE = _word(r"(?:added|chosen|set|picked|introduced|imposed)")
-_MODAL = _word(r"(?:should|shall|must|ought\s+to|needs?\s+to|let'?s|let\s+us)")
+_MODAL = _word(r"(?:should|shall|must|ought\s+to|needs?\s+to|let['\u2019]s|let\s+us)")
 _REQUEST = _word(r"(?:ask|asks|asking|tell|need|needs|want|wants|decide|decides|whether|please)")
 _SUGGEST = _word(r"(?:consider|considers|suggest|suggests|recommend|recommends|propose|proposes)")
 _FEW = r"(?:\s+[\w'-]+){0,3}?"
@@ -43,11 +47,18 @@ _FEW = r"(?:\s+[\w'-]+){0,3}?"
 # starts a new phrase, so in "add tests for the limit" the limit is not
 # what is added.
 _LINK = r"(?:for|of|to|on|in|at|about|around|with|from|by|that|which|who)"
-_FILLER = rf"(?:\s+(?!{_LINK}(?![\w-]))[\w'-]+){{0,3}}?"
-# What the verb acts on: the limit itself ("a hard per-user cap"), or a
-# question about its size ("how many characters to truncate it to").
+# "some kind of cap" still names the cap: "kind of", "sort of", "type of" and
+# "form of" are filler, not a new phrase.
+_FILLER = rf"(?:\s+(?:(?:kind|sort|type|form)\s+of|(?!{_LINK}(?![\w-]))[\w'-]+)(?![\w-])){{0,3}}?"
+# What the verb acts on: the limit itself ("a hard per-user cap"), a choice
+# of limit ("which upper bound", "what kind of cap"), or a question about its
+# size ("how many characters to truncate it to"). The limit word must sit in
+# the same short phrase: in "pick which store should keep the existing cap"
+# the store is chosen, not the cap.
 _OBJECT = (
-    rf"(?:{_FILLER}\s+{_JOINED}|\s+(?:how\s+(?:many|much|long|large|big)|what|which)\b.*{_LIMIT})"
+    rf"(?:{_FILLER}\s+{_JOINED}"
+    rf"|\s+(?:what|which)(?:\s+(?:kind|sort|type|form)\s+of)?(?:\s+[\w'-]+)?\s+{_JOINED}"
+    rf"|\s+how\s+(?:many|much|long|large|big)(?:\s+[\w'-]+){{0,3}}?\s+{_JOINED})"
 )
 _ASKS_FOR_LIMIT = tuple(
     re.compile(pattern, re.IGNORECASE)
@@ -84,7 +95,7 @@ def needs_attention(comment: ReviewComment) -> bool:
     only quotes the phrase, such as a security Blocker about a check named
     HUMAN ATTENTION, keeps its severity.
     """
-    return any(_ATTENTION_LABEL.search(text) for text in _texts(comment))
+    return any(has_attention_label(text) for text in _texts(comment))
 
 
 def asks_for_a_limit(comment: ReviewComment) -> bool:
@@ -112,7 +123,7 @@ def attention_as_notes(
 
     The finding drops to the lowest severity and loses its suggestion. A
     finding that asks someone to add or choose a cap or limit is dropped. Key
-    Issues that carry HUMAN ATTENTION are dropped. A Key Issue at the place of
+    Issues labelled ``HUMAN ATTENTION:`` are dropped. A Key Issue at the place of
     a HUMAN ATTENTION finding is dropped too, unless an ordinary finding sits
     at the same place: that row may be the ordinary finding's, so it stays.
     """
@@ -132,7 +143,6 @@ def attention_as_notes(
     issues = [
         issue
         for issue in key_issues
-        if not _ATTENTION.search(issue.issue or "")
-        and (issue.path, issue.line) not in only_attention
+        if not has_attention_label(issue.issue) and (issue.path, issue.line) not in only_attention
     ]
     return kept, issues
