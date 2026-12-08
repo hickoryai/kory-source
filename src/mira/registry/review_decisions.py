@@ -670,6 +670,7 @@ _MONTHS = (
 )
 _HARD_BREAK = "  \n"
 _NOT_DESCRIBED = "The review did not describe this change in plain words."
+_NO_FACTS = "someone (name not recorded)"
 
 
 def _is_new_behavior(row: dict[str, Any]) -> bool:
@@ -679,11 +680,15 @@ def _is_new_behavior(row: dict[str, Any]) -> bool:
 
 def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
     behavior = _behavior(row)
-    earlier = _source_text(_earlier(row), with_in=True)
+    source = _earlier(row)
+    earlier = _source_text(source, with_in=True)
     key = _behavior_key(behavior) if behavior else "\0" + earlier
     for note in notes:
         if note["key"] == key:
-            if earlier not in note["earlier"]:
+            # A row with no facts adds nothing to a note that already has a
+            # line; a row with facts replaces the no-facts placeholder.
+            if _has_facts(source) and earlier not in note["earlier"]:
+                note["earlier"] = [item for item in note["earlier"] if item != _NO_FACTS]
                 note["earlier"].append(earlier)
             if note["chooser"] == "":
                 note["chooser"] = _conflict_chooser(row)
@@ -762,14 +767,25 @@ def _earlier(row: dict[str, Any]) -> dict[str, Any]:
 
 def _closest(row: dict[str, Any]) -> str:
     closest = _field(row.get("closest_request"))
-    if not closest:
+    if not _has_facts(closest):
         return ""
     return _source_text(closest, with_in=False)
 
 
+def _has_facts(source: dict[str, Any]) -> bool:
+    """True when a person, date, source, quote or link is recorded."""
+    return bool(
+        _clean(source.get("person"))
+        or _date(source.get("date"))
+        or _clean(source.get("source"))
+        or _clean(source.get("quote"))
+        or _url(source.get("url"))
+    )
+
+
 def _source_text(source: dict[str, Any], *, with_in: bool) -> str:
     """``Person, date, in Source: "quote" (link)``. Missing parts are left out."""
-    person = _clean(source.get("person")) or "someone (name not recorded)"
+    person = _clean(source.get("person")) or _NO_FACTS
     parts = [person]
     date = _date(source.get("date"))
     if date:

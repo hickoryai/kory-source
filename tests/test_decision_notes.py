@@ -125,6 +125,25 @@ def test_new_behavior_note_omits_the_closest_line_when_none() -> None:
     assert text.endswith("Chosen by: the coding agent (Grok 4.7)")
 
 
+def test_closest_line_is_left_out_when_every_field_is_blank() -> None:
+    blank = {"person": "", "date": "", "source": "", "quote": "", "url": ""}
+    text = section([addition(closest_request=blank)])
+    assert "Closest thing" not in text
+    assert "someone (name not recorded)" not in text
+    text = section([addition(closest_request={**blank, "quote": "keep it quiet"})])
+    assert 'Closest thing a person asked for: someone (name not recorded): "keep it quiet"' in text
+
+
+def test_a_conflict_row_with_no_facts_adds_no_extra_earlier_line() -> None:
+    empty = {"earlier": {}, "human_clause": "", "source_url": ""}
+    for rows in ([conflict(), conflict(**empty)], [conflict(**empty), conflict()]):
+        text = section(rows)
+        assert text.count("Earlier decision:") == 1
+        assert "someone (name not recorded)" not in text
+    text = section([conflict(**empty)])
+    assert text.count("Earlier decision: someone (name not recorded)") == 1
+
+
 def test_notes_show_no_ids_verdicts_or_approval_wording() -> None:
     rows = [
         conflict(
@@ -340,6 +359,15 @@ def parity_payloads() -> list[dict[str, Any]]:
         review([conflict(behavior=""), conflict(behavior="", earlier={"quote": "other"})]),
         review([addition(requested=True), addition(approval="human")]),
         review([None, 3, "row", [], addition(closest_request={})]),
+        review(
+            [
+                addition(closest_request={"person": "", "date": "", "quote": "", "url": ""}),
+                addition(behavior="Q.", closest_request={"quote": "only a quote"}),
+                conflict(earlier={}, human_clause="", source_url=""),
+                conflict(),
+                conflict(behavior="Z.", earlier={}, human_clause="", source_url=""),
+            ]
+        ),
         review([]),
         {"mode": "review", "registry": "unreachable", "rows": []},
     ]

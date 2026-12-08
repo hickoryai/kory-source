@@ -21,6 +21,7 @@ const MONTHS = [
 ];
 const HARD_BREAK = "  \n";
 const NOT_DESCRIBED = "The review did not describe this change in plain words.";
+const NO_FACTS = "someone (name not recorded)";
 
 export function formatDecisions(input) {
   if (!isReview(input)) return { section: UNCHECKED, findings: "" };
@@ -60,11 +61,15 @@ function isNewBehavior(row) {
 
 function mergeConflict(notes, row) {
   const change = behavior(row);
-  const earlier = sourceText(earlierOf(row), true);
+  const source = earlierOf(row);
+  const earlier = sourceText(source, true);
   const key = change ? behaviorKey(change) : "\0" + earlier;
   for (const note of notes) {
     if (note.key === key) {
-      if (!note.earlier.includes(earlier)) note.earlier.push(earlier);
+      if (hasFacts(source) && !note.earlier.includes(earlier)) {
+        note.earlier = note.earlier.filter((item) => item !== NO_FACTS);
+        note.earlier.push(earlier);
+      }
       if (note.chooser === "") note.chooser = conflictChooser(row);
       return;
     }
@@ -127,12 +132,18 @@ function earlierOf(row) {
 
 function closest(row) {
   const near = field(row.closest_request);
-  if (Object.keys(near).length === 0) return "";
+  if (!hasFacts(near)) return "";
   return sourceText(near, false);
 }
 
+function hasFacts(source) {
+  return Boolean(
+    clean(source.person) || date(source.date) || clean(source.source) || clean(source.quote) || url(source.url),
+  );
+}
+
 function sourceText(source, withIn) {
-  const parts = [clean(source.person) || "someone (name not recorded)"];
+  const parts = [clean(source.person) || NO_FACTS];
   const when = date(source.date);
   if (when) parts.push(when);
   const where = clean(source.source);
