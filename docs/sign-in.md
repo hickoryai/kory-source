@@ -13,37 +13,33 @@ owner-only permissions. Sign in, change the password and remove that file.
 
 ## Google
 
-1. Create a Google OAuth 2.0 **Web application** client in your organization's
-   Google Cloud project. Configure the consent screen for the intended users.
-   For a single Workspace organization, you can select an Internal audience.
-2. Register the callback for each dashboard URL, such as
-   `https://source.example.com/api/auth/google/callback`.
-3. Set the deployment variables below. Start Google sign-in from one of the
-   configured URLs.
+Use a Google Web application client. You can use an existing login page on an
+origin that the client already authorizes. If you set a login page, it must take a
+`return_to` URL and return the Google ID token in a `credential` fragment. It
+must preserve the return URL query and limit return destinations to your trusted
+origins. If you omit the login page, Google Identity Services runs on the
+dashboard origin, which must be authorized on the client.
 
 | Variable | Value |
 | --- | --- |
 | `AUTH_PROVIDER` | `google` |
 | `AUTH_GOOGLE_CLIENT_ID` | The Web application client ID |
-| `AUTH_GOOGLE_CLIENT_SECRET` | The client secret, injected at runtime |
-| `AUTH_GOOGLE_CLIENT_SECRET_SECRET_ID` | Alternative to a runtime value. Set the Secret Manager ID, such as `source-google-login`, or the resource name `projects/example-project/secrets/source-google-login`. Grant the runtime identity Secret Manager access to the secret. The app reads the latest version. A bare ID uses `GOOGLE_CLOUD_PROJECT` or the runtime metadata project. |
-| `AUTH_PUBLIC_BASE_URLS` | Comma-separated origins such as `https://source.example.com,https://source-alt.example.com`. Each needs a registered callback. Use HTTPS, except for loopback development. |
-| `AUTH_GOOGLE_ALLOWED_DOMAINS` | Comma-separated Google Workspace domain claims, such as `example.com`. |
-| `AUTH_GOOGLE_ALLOWED_EMAILS` | Comma-separated verified addresses, such as `reviewer@example.net`. Use a domain, an address, or both. |
-| `AUTH_ADMIN_EMAILS` | Optional comma-separated verified addresses that receive dashboard admin access, such as `admin@example.com`. This setting grants admin access only after the user passes the sign-in allowlist. With an empty list, all Google users sign in as members. |
+| `AUTH_GOOGLE_LOGIN_URL` | Optional shared HTTPS sign-in page, such as `https://login.example.com/login-proxy` |
+| `AUTH_GOOGLE_ALLOWED_DOMAINS` | Comma-separated Workspace domains, such as `example.com` |
+| `AUTH_GOOGLE_ALLOWED_EMAILS` | Comma-separated verified addresses, such as `reviewer@example.net` |
+| `AUTH_ADMIN_EMAILS` | Optional comma-separated addresses that receive dashboard admin access after passing the sign-in allowlist |
 
-An allowed domain must match Google's Workspace domain claim. An allowed
-address matches the verified email case-insensitively. Google sign-in uses the
-authorization-code flow with PKCE. Accounts are found by the Google subject,
-with the normalized email used to create or link a local account on first
-sign-in. Admin access is recalculated on each Google sign-in.
+Set at least one domain or address. Domain admission requires both the Workspace
+claim and the verified email domain to be allowed. An explicitly allowed email
+can sign in even without a Workspace claim. Email comparisons ignore case.
 
-Password sign-in is disabled while Google is selected. Changing providers
-requires dashboard users to sign in again. The existing password admin
-account is available if the deployment switches back to password. If the
-Google settings or secret are unavailable, a user cannot start sign-in.
-The status endpoint exposes only the selected provider and whether sign-in
-is configured.
+Kory Source verifies the ID token and issues its own dashboard session. The
+verified email identifies the dashboard user. Admin access is recalculated each
+time a Google user signs in. With an empty admin list, Google users sign in as
+members.
+
+Changing sign-in providers requires dashboard users to sign in again. If you
+switch back to password, the existing password admin account is available.
 
 ## Identity-Aware Proxy
 

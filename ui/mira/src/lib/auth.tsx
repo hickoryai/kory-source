@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react"
 
 const API_BASE = import.meta.env.VITE_API_URL || ""
 
@@ -13,6 +13,7 @@ interface AuthContextType {
   user: AuthUser | null
   loading: boolean
   login: (username: string, password: string) => Promise<string | null>
+  loginWithGoogle: (credential: string) => Promise<string | null>
   logout: () => Promise<void>
 }
 
@@ -45,12 +46,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .finally(() => setLoading(false))
   }, [])
 
-  const login = async (username: string, password: string): Promise<string | null> => {
-    const res = await fetch(`${API_BASE}/api/auth/login`, {
+  const signIn = useCallback(async (route: string, body: object): Promise<string | null> => {
+    const res = await fetch(`${API_BASE}/api/auth/${route}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "include",
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify(body),
     })
     const data = await res.json()
     if (res.ok && data.user) {
@@ -58,8 +59,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       applyTheme(data.user.theme)
       return null
     }
-    return data.error || "Login failed"
-  }
+    return data.error || data.detail || "Login failed"
+  }, [])
+
+  const login = (username: string, password: string) => signIn("login", { username, password })
+  const loginWithGoogle = useCallback((credential: string) => signIn("google", { credential }), [signIn])
 
   const logout = async () => {
     await fetch(`${API_BASE}/api/auth/logout`, {
@@ -70,7 +74,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout }}>
+    <AuthContext.Provider value={{ user, loading, login, loginWithGoogle, logout }}>
       {children}
     </AuthContext.Provider>
   )
