@@ -313,11 +313,36 @@ def test_registry_fills_the_earlier_decision() -> None:
     }
     assert rows[1]["earlier"]["person"] == "Ada Example"
     assert rows[1]["earlier"]["quote"] == "the seat's quote"
-    assert rows[2]["earlier"] == {}
+    assert rows[2]["earlier"] == {"person": "the coding agent, not a person"}
     assert "earlier" not in rows[3]
     text = format_decisions(payload)[0]
     assert f'Ada Example, November 30, 2026, in Linear: "q" ({LINK})' in text
     assert "reg_" not in text
+
+
+def test_agent_record_never_prints_a_guessed_person() -> None:
+    agent = {
+        "author_kind": "agent",
+        "author": "kory-code",
+        "created_at": 1795996800.0,
+        "source_system": "session_history",
+        "source_url": LINK,
+    }
+    rows = [
+        {
+            "decision_id": "reg_agent",
+            "verdict": "contradicted-without-approval",
+            "behavior": "Editors lose access to every app.",
+            "earlier": {"person": "Guessed Name", "quote": "keep the old rule"},
+        }
+    ]
+    payload = review(rows)
+    _add_sources(payload, _Registry({"reg_agent": agent}))
+    text = format_decisions(payload)[0]
+    assert "Guessed Name" not in text
+    assert "kory-code" not in text
+    earlier = "the coding agent, not a person, November 30, 2026, in Kory Code"
+    assert f'Earlier decision: {earlier}: "keep the old rule" ({LINK})' in text
 
 
 def _node_stdout(payload: dict[str, Any]) -> str:
