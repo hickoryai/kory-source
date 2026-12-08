@@ -1646,7 +1646,7 @@ async def test_auto_review_routes_are_mounted() -> None:
     assert response.status_code == 401
 
 
-async def test_executor_runs_one_queued_review_at_a_time_and_requeues_on_stop(
+async def test_executor_runs_two_queued_reviews_at_a_time_and_requeues_on_stop(
     db: AppDatabase,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1664,11 +1664,11 @@ async def test_executor_runs_one_queued_review_at_a_time_and_requeues_on_stop(
         )
         queued.add(job.id)
     started: asyncio.Queue[str] = asyncio.Queue()
-    finish: asyncio.Queue[None] = asyncio.Queue()
+    finish = {job_id: asyncio.Event() for job_id in queued}
 
     async def execute(store, job, reader_factory, **_kwargs):
         started.put_nowait(job.id)
-        await finish.get()
+        await finish[job.id].wait()
         store.mark_skipped(job.id, "test_complete", "review finished")
 
     monkeypatch.setattr("mira.auto_review.runner.POLL_SECONDS", 60)
@@ -1677,22 +1677,23 @@ async def test_executor_runs_one_queued_review_at_a_time_and_requeues_on_stop(
     await executor.start()
     try:
         first = await asyncio.wait_for(started.get(), 2)
-        queued.remove(first)
-        assert store.get(first).state == "running"
-        assert all(store.get(job_id).state == "queued" for job_id in queued)
-
-        finish.put_nowait(None)
         second = await asyncio.wait_for(started.get(), 2)
-        assert second in queued
-        queued.remove(second)
+        (third,) = queued - {first, second}
+        assert store.get(first).state == "running"
+        assert store.get(second).state == "running"
+        assert store.get(third).state == "queued"
+
+        finish[first].set()
+        assert await asyncio.wait_for(started.get(), 2) == third
         assert store.get(first).state == "skipped"
         assert store.get(second).state == "running"
-        assert all(store.get(job_id).state == "queued" for job_id in queued)
+        assert store.get(third).state == "running"
     finally:
         await executor.stop()
-    assert store.get(second).state == "queued"
-    assert store.get(second).error_code == ""
-    assert store.get(second).posted_review_id == ""
+    for job_id in (second, third):
+        assert store.get(job_id).state == "queued"
+        assert store.get(job_id).error_code == ""
+        assert store.get(job_id).posted_review_id == ""
 
 
 async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(

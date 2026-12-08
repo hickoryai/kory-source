@@ -46,6 +46,7 @@ from mira.review_api.snapshot import (
 logger = logging.getLogger(__name__)
 
 WORK_POLL_SECONDS = 0.5
+REVIEW_CONCURRENCY = 2
 LEASE_SECONDS = 120.0
 # A replacement instance waits this long before adopting a lapsed lease, so
 # shutdown can requeue the head itself. Measured rollouts overlap for about
@@ -494,16 +495,17 @@ class AutoReviewExecutor:
             try:
                 self.store.interrupt_expired(grace_seconds=ROLLOUT_GRACE_SECONDS)
                 # Leave other heads queued until this executor has a free slot.
-                if not self._tasks:
+                while len(self._tasks) < REVIEW_CONCURRENCY:
                     job = self.store.claim_next(
                         self.worker_id,
                         lease_seconds=LEASE_SECONDS,
                         deadline_seconds=DEADLINE_SECONDS,
                     )
-                    if job is not None:
-                        task = asyncio.create_task(self._run(job))
-                        self._tasks.add(task)
-                        task.add_done_callback(self._finished)
+                    if job is None:
+                        break
+                    task = asyncio.create_task(self._run(job))
+                    self._tasks.add(task)
+                    task.add_done_callback(self._finished)
             except Exception:
                 logger.exception("auto review executor poll failed")
             await self._wait()
