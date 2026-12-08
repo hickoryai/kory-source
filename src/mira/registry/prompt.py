@@ -1,7 +1,8 @@
 """The review prompt block and the ``search_decisions`` agentic tool.
 
-Every live record (approved, then proposed) reaches a review, with no count
-limit. Each line says whether a person or an agent said it. Superseded, retired, and rejected rows stay out.
+Every live record (approved, then proposed) reaches a review in full, and
+``search_decisions`` returns every match. Each line says whether a person or
+an agent said it. Superseded, retired, and rejected rows stay out.
 
 ``REVIEW_ACCESS`` stays empty. An unscoped word search therefore does not
 return an imported corpus row. A path, symbol, or concept can surface
@@ -19,7 +20,6 @@ logger = logging.getLogger(__name__)
 BLOCK_TITLE = "Kory Source registry (decisions and rules)"
 # No corpus membership, ever: see the module docstring.
 REVIEW_ACCESS = None
-_MAX_TOOL_HITS = 10
 
 SEARCH_DECISIONS_TOOL: dict[str, Any] = {
     "type": "function",
@@ -64,7 +64,7 @@ def _line(obj: dict) -> str:
     )
     out = f"{head} **{obj['title']}**"
     if text and text != obj["title"]:
-        out += f" — {text.strip()[:400]}"
+        out += f" — {text.strip()}"
     if where:
         out += f" (on {where})"
     elif obj["scope"] == "org":
@@ -123,7 +123,7 @@ def search_approved(registry: Any, repo: str, args: dict) -> str:
         path=args.get("path") or None,
         symbol=args.get("symbol") or None,
         statuses=("approved", "proposed"),
-        limit=_MAX_TOOL_HITS,
+        limit=None,
         access=REVIEW_ACCESS,
     )
     hits = [h for h in hits if h["kind"] in ("decision", "rule", "constraint", "requirement")]

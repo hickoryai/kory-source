@@ -2078,7 +2078,7 @@ class Registry:
         path: str | None = None,
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
-        limit: int = 20,
+        limit: int | None = 20,
         access: AccessContext | None = None,
         match: str = "all",
     ) -> list[dict]:
@@ -2107,7 +2107,7 @@ class Registry:
         path: str | None = None,
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
-        limit: int = 20,
+        limit: int | None = 20,
         access: AccessContext | None = None,
         match: str = "all",
     ) -> tuple[list[dict], bool]:
@@ -2118,7 +2118,8 @@ class Registry:
         ``match="all"`` requires every query word. That is the default, and
         the review tool keeps it. ``match="any"`` keeps a row when one word
         appears and ranks by how many distinct words match, then confidence.
-        The row limit is applied in the query.
+        The row limit is applied in the query. ``limit=None`` returns every
+        match.
         """
         if match not in ("all", "any"):
             raise RegistryError("match must be all or any")
@@ -2181,6 +2182,8 @@ class Registry:
             params = [*pparams, *CLAIM_KINDS, *id_list, *params[len(pparams) :]]
             where.append(f"id IN ({marks})")
             params += id_list
+        if limit is None:
+            return self._select(" AND ".join(where) + f" {order}", [*params, *order_params]), False
         limit_n = max(1, min(int(limit), 100))
         rows = self._select(
             " AND ".join(where) + f" {order} LIMIT ?",

@@ -251,6 +251,34 @@ async def test_search_decisions_tool_returns_live_records(reg):
     assert await executor.execute("read_file", {"path": "a"}) == "inner"
 
 
+async def test_search_decisions_returns_every_match(reg):
+    ids = [
+        (await approved(reg, title=f"Approved rule {i} on perm", body=f"Statement {i}."))["id"]
+        for i in range(12)
+    ]
+    out = search_approved(reg, REPO, {"path": "src/apps/perm.py"})
+    assert all(i in out for i in ids)
+    assert len(out.splitlines()) >= 12
+
+
+def test_a_long_record_reaches_the_block_in_full():
+    text = " ".join(f"word{i}" for i in range(120))
+    assert len(text) > 400
+    row = {
+        "id": "reg_long",
+        "kind": "decision",
+        "title": "Long",
+        "summary": "",
+        "body": text,
+        "scope": "repo",
+        "confidence": 0.5,
+        "status": "approved",
+    }
+    block = render_block([row])
+    assert block is not None
+    assert text in block["content"]
+
+
 # ── import idempotency (HAI-11606 seam) ─────────────────────────────────
 
 
