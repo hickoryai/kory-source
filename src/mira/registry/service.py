@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from mira.registry import access as _access
+from mira.registry import decision_evidence
 from mira.registry.access import AccessContext
 from mira.registry.authority import (
     CycleError,
@@ -34,6 +35,7 @@ from mira.registry.authority import (
 )
 from mira.registry.conflicts import MAX_CANDIDATES, Judge
 from mira.registry.db import RegistryDB, is_unique_violation
+from mira.registry.decision_evidence import Evidence
 from mira.registry.live_set import group_records
 from mira.registry.model import (
     ANCESTRY_TYPES,
@@ -156,7 +158,7 @@ _CALLER_FIELDS = {
     "owner",
     "delivery_state",
 }
-_INPUT_ONLY = {"kind", "concepts", "anchors"}
+_INPUT_ONLY = {"kind", "concepts", "anchors", "quote", "source"}
 _CALLER_BASES = ("statement", "repository_analysis")
 # Unresolved conflict checks: a pending, capped, or failed check keeps a merge
 # ``merged_with_conflict`` (a merge never approves).
@@ -181,12 +183,17 @@ _ANCESTRY_LOCK = 1282_5002
 _LEGACY_ONLY = "corpus_id = '' AND source_system IN ({})".format(
     ", ".join(f"'{s}'" for s in _access.LEGACY_VISIBLE_SOURCES)
 )
-# Touchpoint reads: a legacy row, or an approved human decision, including one
-# imported from a session. Org-wide word overlap stays on ``_LEGACY_ONLY``.
-_TOUCH_APPROVED = (
-    "status = 'approved' AND kind IN ('decision', 'rule', 'constraint', 'requirement') AND ("
-    + _LEGACY_ONLY
-    + " OR author_kind = 'human' OR authority_tier = 'explicit_human')"
+# A live record: proposed or approved. Superseded, retired, and rejected rows
+# are not live. Who said it, not approval, is what readers weigh.
+_LIVE = "status IN ('proposed', 'approved')"
+# Keep the existing scoped path and concept exception for approved claims.
+# Verified human attribution also qualifies a proposal for that exception.
+_EXPLICIT_HUMAN = "author_kind = 'human' AND authority_tier = 'explicit_human'"
+_SCOPED_CLAIM = f"({_LIVE} AND (status = 'approved' OR ({_EXPLICIT_HUMAN})))"
+_TOUCH_LIVE = (
+    "kind IN ('decision', 'rule', 'constraint', 'requirement') AND "
+    f"{_LIVE} AND ({_LEGACY_ONLY} OR ({_EXPLICIT_HUMAN}) "
+    "OR (status = 'approved' AND (author_kind = 'human' OR authority_tier = 'explicit_human')))"
 )
 # ``_linked`` without filtering: internal callers that never return rows.
 _UNFILTERED: Any = object()
@@ -892,7 +899,7 @@ class Registry:
                 found.append(concept_id)
         if path_list:
             for oid in self.objects_on_paths(repo, path_list):
-                if not self._select(f"id = ? AND {_TOUCH_APPROVED}", (oid,)):
+                if not self._select(f"id = ? AND {_TOUCH_LIVE}", (oid,)):
                     continue
                 for concept in self._linked(oid, "belongs_to"):
                     concept_id = concept["id"]
@@ -904,8 +911,20 @@ class Registry:
 
     # ── writes ────────────────────────────────────────────────────────
 
-    async def put_object(self, fields: dict, actor: Actor) -> dict:
-        """Record an object. Claims start ``proposed`` and run the conflict check."""
+    async def put_object(
+        self,
+        fields: dict,
+        actor: Actor,
+        *,
+        evidence: Evidence | None = None,
+        access: AccessContext | None = None,
+    ) -> dict:
+        """Record an object. Claims start ``proposed`` and run the conflict check.
+
+        An agent's claim is labelled at write time: a person's when its quote
+        matches what that person said (``decision_evidence.attribute``), else
+        the agent's. The label never comes from the body.
+        """
         kind = str(fields.get("kind") or "decision")
         if kind not in KINDS or kind in IMPORT_ONLY_KINDS:
             raise RegistryError(
@@ -925,6 +944,16 @@ class Registry:
             raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
         if kind in CLAIM_KINDS:
             obj["conflict_check"] = "pending"
+            if not actor.is_human:
+                said = decision_evidence.attribute(self, fields, evidence, access)
+                obj["authority_tier"] = "explicit_human" if said else "bot_proposal"
+                if said:
+                    obj.update(
+                        author_kind="human",
+                        author=said.author,
+                        decided_by=said.author,
+                        source_url=said.source_url,
+                    )
         self._write(obj, insert=True)
         self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
         for anchor in fields.get("anchors") or []:
@@ -1081,16 +1110,16 @@ class Registry:
     # ── conflict check ────────────────────────────────────────────────
 
     def conflict_candidates(self, obj: dict) -> tuple[list[dict], int]:
-        """Approved claims to judge against ``obj`` and how many were left out.
+        """Live claims to judge against ``obj`` and how many were left out.
 
         Shared-anchor and shared-concept candidates come first and count toward
         the cap. Org-scope candidates only fill the remaining slots, ranked by
         word overlap, so a large org rulebook does not cap every check.
         """
         # Org-wide word overlap stays on legacy rows. A shared anchor or concept
-        # can surface an approved human decision, including an imported one.
-        legacy_approved = (
-            "status = 'approved' AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
+        # can surface a live human decision, including an imported one.
+        legacy_live = (
+            f"{_LIVE} AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
             f"AND {_LEGACY_ONLY}"
         )
         own = self.anchors(obj["id"])
@@ -1111,7 +1140,7 @@ class Registry:
                 if oid in seen:
                     continue
                 seen.add(oid)
-                cand = self._select(f"id = ? AND {_TOUCH_APPROVED}", (oid,))
+                cand = self._select(f"id = ? AND {_TOUCH_LIVE}", (oid,))
                 batch += cand
             ranked += sorted(batch, key=_candidate_rank)
         remainder = max(0, len(ranked) - MAX_CANDIDATES)
@@ -1119,9 +1148,7 @@ class Registry:
         if len(ranked) < MAX_CANDIDATES:
             mine = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
             org = [
-                c
-                for c in self._select(f"scope = 'org' AND {legacy_approved}")
-                if c["id"] not in seen
+                c for c in self._select(f"scope = 'org' AND {legacy_live}") if c["id"] not in seen
             ]
             org.sort(
                 key=lambda c: (
@@ -1454,11 +1481,11 @@ class Registry:
         title: str = "",
         body: str = "",
     ) -> list[dict]:
-        """Approved claims the diff or its topic touches.
+        """Live claims the diff or its topic touches (``_TOUCH_LIVE``).
 
-        A path or symbol anchor qualifies. So does an approved claim that
-        belongs to a concept named in the title, body, or changed paths, or to
-        a concept that an approved claim on a touched path belongs to. An
+        A path or symbol anchor qualifies. So does a live claim that belongs
+        to a concept named in the title, body, or changed paths, or to a
+        concept that a live claim on a touched path belongs to. An
         explicit human decision ranks first. An unscoped corpus search does not.
         """
         paths = list(hunks)
@@ -1473,7 +1500,7 @@ class Registry:
             if oid in seen:
                 continue
             seen.add(oid)
-            rows = self._select(f"id = ? AND {_TOUCH_APPROVED}", (oid,))
+            rows = self._select(f"id = ? AND {_TOUCH_LIVE}", (oid,))
             if not rows:
                 continue
             obj = rows[0]
@@ -2051,7 +2078,7 @@ class Registry:
         path: str | None = None,
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
-        limit: int = 20,
+        limit: int | None = None,
         access: AccessContext | None = None,
         match: str = "all",
     ) -> list[dict]:
@@ -2080,7 +2107,7 @@ class Registry:
         path: str | None = None,
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
-        limit: int = 20,
+        limit: int | None = None,
         access: AccessContext | None = None,
         match: str = "all",
     ) -> tuple[list[dict], bool]:
@@ -2091,7 +2118,8 @@ class Registry:
         ``match="all"`` requires every query word. That is the default, and
         the review tool keeps it. ``match="any"`` keeps a row when one word
         appears and ranks by how many distinct words match, then confidence.
-        The row limit is applied in the query.
+        Every match is returned unless the caller passes a ``limit``; there is
+        no default or ceiling.
         """
         if match not in ("all", "any"):
             raise RegistryError("match must be all or any")
@@ -2142,19 +2170,21 @@ class Registry:
         if ids is not None:
             if not ids:
                 return [], False
-            # A path, symbol, or concept already narrowed the set. An approved
-            # claim in that set is readable even when its corpus is hidden from
-            # an unscoped search.
+            # A path, symbol, or concept already narrowed the set. Approved
+            # claims and live verified human claims can surface here; the
+            # unscoped search still requires corpus access.
             id_list = sorted(ids)
             marks = ", ".join("?" for _ in id_list)
             claim_marks = ", ".join("?" for _ in CLAIM_KINDS)
             where[0] = (
-                f"({pred} OR (status = 'approved' AND kind IN ({claim_marks}) AND id IN ({marks})))"
+                f"({pred} OR ({_SCOPED_CLAIM} AND kind IN ({claim_marks}) AND id IN ({marks})))"
             )
             params = [*pparams, *CLAIM_KINDS, *id_list, *params[len(pparams) :]]
             where.append(f"id IN ({marks})")
             params += id_list
-        limit_n = max(1, min(int(limit), 100))
+        if limit is None:
+            return self._select(" AND ".join(where) + f" {order}", [*params, *order_params]), False
+        limit_n = max(1, int(limit))
         rows = self._select(
             " AND ".join(where) + f" {order} LIMIT ?",
             [*params, *order_params, limit_n + 1],
@@ -2172,10 +2202,10 @@ class Registry:
         path: str | None = None,
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
-        limit: int = 20,
+        limit: int | None = None,
         access: AccessContext | None = None,
     ) -> dict:
-        """Read and group one search page or an explicit set of visible ids."""
+        """Read and group every search match, or an explicit set of visible ids."""
         with self.db.transaction(snapshot=True):
             omitted_count = 0
             if ids is None:
@@ -2297,10 +2327,9 @@ class Registry:
     ) -> list[dict]:
         """Claims on these files, symbols, or concepts, plus org-scope rules, by confidence.
 
-        An approved claim found by path, symbol, or concept is returned even
-        when it belongs to a corpus the caller cannot search by words. A
-        proposed corpus row stays hidden. Org-scope rules stay on the caller's
-        normal visibility.
+        Scoped lookups can include approved claims and live verified human
+        claims from protected corpora. Unscoped reads still use normal corpus
+        access.
         """
         statuses = ("approved", "proposed") if include_proposals else ("approved",)
         ids = list(self.objects_on_paths(repo, paths, symbols)) if repo else []
@@ -2312,15 +2341,18 @@ class Registry:
                 obj = self.get(oid)
             except NotFound:
                 continue
-            touched = obj["status"] == "approved" and obj["kind"] in CLAIM_KINDS
+            touched = obj["status"] == "approved" or (
+                obj["author_kind"] == "human" and obj["authority_tier"] == "explicit_human"
+            )
             if (
                 obj["kind"] in CLAIM_KINDS
                 and obj["status"] in statuses
                 and (_access.visible(obj, access) or touched)
             ):
                 found[oid] = obj
+        marks = ", ".join("?" for _ in statuses)
         for obj in self._select_visible(
-            access, "scope = 'org' AND kind = 'rule' AND status = 'approved'"
+            access, f"scope = 'org' AND kind = 'rule' AND status IN ({marks})", statuses
         ):
             found.setdefault(obj["id"], obj)
         out = sorted(found.values(), key=lambda o: (-o["confidence"], o["created_at"]))
@@ -2645,7 +2677,7 @@ class Registry:
         status a person set through the registry (``decided_by`` is no longer
         the importer) is left alone.
         """
-        if not stated or obj["kind"] in CLAIM_KINDS:
+        if not stated:
             return
         human = stated.get("kind") == "human"
         obj.update(

@@ -16,6 +16,11 @@ class AuthError(Exception):
 
 
 def actor_from_token(token: str) -> Actor:
+    return verify_token(token)[0]
+
+
+def verify_token(token: str) -> tuple[Actor, dict]:
+    """The caller and the token's verified claims."""
     import jwt
 
     secret = os.environ.get("REGISTRY_JWT_SECRET", "")
@@ -47,11 +52,15 @@ def actor_from_token(token: str) -> Actor:
     sub = str(claims["sub"]).strip()
     if not sub:
         raise AuthError("token sub is empty")
-    return Actor(kind=kind, sub=sub, model=model)
+    return Actor(kind=kind, sub=sub, model=model), claims
 
 
 def actor_from_header(authorization: str) -> Actor:
+    return verify_header(authorization)[0]
+
+
+def verify_header(authorization: str) -> tuple[Actor, dict]:
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
         raise AuthError("missing bearer token")
-    return actor_from_token(token.strip())
+    return verify_token(token.strip())

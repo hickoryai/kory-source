@@ -338,7 +338,7 @@ def test_imported_skill_quotes_are_found_by_path_and_by_concept(tmp_path):
     assert registry.search("Grok", access=None) == []
     assert "one skill" in search_approved(registry, "example/widget", {"path": SKILL})
     missed = search_approved(registry, "example/widget", {"query": "Grok"})
-    assert missed == "[no approved registry entries match]"
+    assert missed == "[no registry entries match]"
 
 
 def test_agent_summary_stays_proposed_and_linked_to_the_quote(tmp_path):

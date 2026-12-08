@@ -232,14 +232,14 @@ async def pr_decisions(
 
 @router.post("/objects/{object_id}/approve")
 def approve(object_id: str, request: Request) -> dict:
-    return _call(_reg().approve, object_id, _actor(request, admin=True), _access(request))
+    """A record is labelled at write time. Approving does not change it."""
+    return _call(_reg().get_visible, object_id, _access(request))
 
 
 @router.post("/objects/{object_id}/reject")
 def reject(object_id: str, body: RejectBody, request: Request) -> dict:
-    return _call(
-        _reg().reject, object_id, _actor(request, admin=True), body.reason, _access(request)
-    )
+    """A record is labelled at write time. Rejecting does not change it."""
+    return _call(_reg().get_visible, object_id, _access(request))
 
 
 @router.post("/objects/{object_id}/retire")

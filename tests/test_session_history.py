@@ -312,6 +312,7 @@ def test_structured_answers_keep_full_text_and_actor_in_distinct_files(setup):
     files = json.loads((bundle / "manifest.json").read_text())["files"]
     main, *answers = files
     assert main["meta"]["spawned"] == "true"
+    assert main["meta"]["spawned_by"] == "parent"
     assert len(answers) == 2
     assert all(
         answer["source_id"].startswith(main["source_id"] + "/answers/")
@@ -324,6 +325,10 @@ def test_structured_answers_keep_full_text_and_actor_in_distinct_files(setup):
     assert importer.run(apply=True)["counts"]["stored_evidence"] == 3
     assert importer.run(apply=True)["counts"]["stored_evidence"] == 0
     assert classifier.calls == 1
+    labels = registry.db.execute(
+        "SELECT source_labels FROM registry_source_revisions WHERE source_type = 'transcript'"
+    )
+    assert {json.loads(row[0]).get("spawned_by") for row in labels} == {"parent", None}
     decisions = registry._select("source_system = 'kory_code_session'")
     assert sorted((d["body"], d["author_kind"], d["status"], d["repo"]) for d in decisions) == [
         ("Keep it\nUse the short title", "agent", "proposed", "example/project"),

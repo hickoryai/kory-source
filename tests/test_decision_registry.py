@@ -176,39 +176,66 @@ async def test_claims_need_session_and_branch(reg):
 # ── prompt block and search tool ────────────────────────────────────────
 
 
-async def test_proposed_objects_never_reach_the_prompt(reg):
+async def test_live_objects_reach_the_prompt_labelled_by_who_said_them(reg):
     proposal = (await reg.put_object(claim(title="Proposed rule", body="x"), AGENT))["object"]
     decision = await approved(reg, title="Approved rule", body="y")
+    gone = await approved(reg, title="Retired rule", body="z")
+    reg.retire(gone["id"], HUMAN)
 
     class PR:
         owner, repo = REPO.split("/")
 
     block = registry_rule(PR, ["src/apps/perm.py"])
     assert block is not None
-    assert decision["id"] in block["content"]
+    lines = block["content"].splitlines()
+    assert any(decision["id"] in line and "said by a person" in line for line in lines)
     assert f"(registry: {decision['id']})" in block["content"]
-    assert proposal["id"] not in block["content"]
+    assert any(proposal["id"] in line and "said by an agent" in line for line in lines)
+    assert gone["id"] not in block["content"]
     assert registry_rule(PR, ["unrelated.py"]) is None
 
 
-async def test_org_scope_rules_join_the_block_and_proposals_stay_out():
-    objs = [
-        {
-            "id": "reg_1",
-            "kind": "rule",
-            "status": "proposed",
-            "title": "p",
+async def test_only_live_rows_join_the_block():
+    row = {
+        "id": "reg_1",
+        "kind": "rule",
+        "title": "p",
+        "summary": "",
+        "body": "",
+        "scope": "org",
+        "confidence": 0.4,
+    }
+    for status in ("superseded", "retired", "rejected"):
+        assert render_block([{**row, "status": status}]) is None
+    assert render_block([{**row, "status": "proposed"}]) is not None
+
+
+async def test_every_live_record_reaches_the_block_approved_first():
+    def row(i, status, confidence):
+        return {
+            "id": f"reg_{status}_{i}",
+            "kind": "decision",
+            "title": f"{status} {i}",
             "summary": "",
             "body": "",
-            "scope": "org",
-            "confidence": 0.4,
-        },
-    ]
-    assert render_block(objs) is None
+            "scope": "repo",
+            "confidence": confidence,
+            "status": status,
+        }
+
+    # Proposals outrank every approval by confidence and come first in the input.
+    proposed = [row(i, "proposed", 0.99) for i in range(10)]
+    approved = [row(i, "approved", 0.5) for i in range(40)]
+    block = render_block([*proposed, *approved])
+    assert block is not None
+    lines = [line for line in block["content"].splitlines() if line.startswith("- (registry:")]
+    assert len(lines) == 50
+    ids = [line.split("(registry: ")[1].split(")")[0] for line in lines]
+    assert ids == [r["id"] for r in approved] + [r["id"] for r in proposed]
 
 
-async def test_search_decisions_tool_returns_only_approved(reg):
-    await reg.put_object(claim(title="Proposal on perm"), AGENT)
+async def test_search_decisions_tool_returns_live_records(reg):
+    proposal = (await reg.put_object(claim(title="Proposal on perm"), AGENT))["object"]
     decision = await approved(reg, title="Approved on perm")
 
     class Inner:
@@ -220,8 +247,36 @@ async def test_search_decisions_tool_returns_only_approved(reg):
     executor = RegistryToolExecutor(Inner(), REPO)
     out = await executor.execute("search_decisions", {"path": "src/apps/perm.py"})
     assert decision["id"] in out
-    assert "Proposal on perm" not in out
+    assert proposal["id"] in out
     assert await executor.execute("read_file", {"path": "a"}) == "inner"
+
+
+async def test_search_decisions_returns_every_match(reg):
+    ids = [
+        (await approved(reg, title=f"Approved rule {i} on perm", body=f"Statement {i}."))["id"]
+        for i in range(12)
+    ]
+    out = search_approved(reg, REPO, {"path": "src/apps/perm.py"})
+    assert all(i in out for i in ids)
+    assert len(out.splitlines()) >= 12
+
+
+def test_a_long_record_reaches_the_block_in_full():
+    text = " ".join(f"word{i}" for i in range(120))
+    assert len(text) > 400
+    row = {
+        "id": "reg_long",
+        "kind": "decision",
+        "title": "Long",
+        "summary": "",
+        "body": text,
+        "scope": "repo",
+        "confidence": 0.5,
+        "status": "approved",
+    }
+    block = render_block([row])
+    assert block is not None
+    assert text in block["content"]
 
 
 # ── import idempotency (HAI-11606 seam) ─────────────────────────────────
@@ -547,6 +602,28 @@ async def test_get_context_ranks_merged_approval_above_stated_proposal(reg):
     assert [o["id"] for o in by_symbol] == [merged["id"], stated["id"]]
 
 
+async def test_org_rules_follow_include_proposals(reg):
+    def org_rule(title: str) -> dict:
+        return {
+            "kind": "rule",
+            "scope": "org",
+            "title": title,
+            "body": f"{title}.",
+            "session": "sess-1",
+            "branch": "feat/rules",
+            "repo": REPO,
+        }
+
+    proposed = (await reg.put_object(org_rule("Proposed org rule"), AGENT))["object"]
+    rule = (await reg.put_object(org_rule("Approved org rule"), HUMAN))["object"]
+    rule = reg.approve(rule["id"], OTHER_HUMAN)
+    assert proposed["status"] == "proposed" and rule["status"] == "approved"
+    live = {o["id"] for o in reg.context_for_paths(REPO, ["unrelated.py"])}
+    assert live == {proposed["id"], rule["id"]}
+    approved_only = reg.context_for_paths(REPO, ["unrelated.py"], include_proposals=False)
+    assert [o["id"] for o in approved_only] == [rule["id"]]
+
+
 _OWNER_BODY = (
     "Historical scorecards stay fresh by on-demand reloading. "
     "Viewing a historical scorecard corrects its data, while current "
@@ -599,7 +676,7 @@ async def test_any_word_search_ranks_replay_queries_and_keeps_every_word_mode(re
     assert ids[0] == owner["id"]
     assert ids.index(only_current["id"]) < ids.index(only_scorecard["id"])
 
-    assert search_approved(reg, REPO, {"query": replay}) == "[no approved registry entries match]"
+    assert search_approved(reg, REPO, {"query": replay}) == "[no registry entries match]"
     assert owner["id"] in search_approved(reg, REPO, {"query": "scorecard current"})
 
     seen: list[str] = []
@@ -643,12 +720,7 @@ async def test_agent_search_tool_matches_any_replay_word(mcp_client, reg):
     assert owner["id"] in {row["id"] for row in ask("first view hourly refresher")}
 
 
-@pytest.mark.parametrize(
-    ("limit", "returned_count", "has_more"), [(1, 1, True), (2, 2, False), (3, 2, False)]
-)
-async def test_agent_search_tool_reports_more_matches(
-    mcp_client, reg, limit, returned_count, has_more
-):
+async def test_agent_search_tool_returns_every_match(mcp_client, reg):
     first = await approved(reg, title="Garden irrigation", body="Irrigate the whole garden.")
     second = await approved(
         reg,
@@ -661,42 +733,39 @@ async def test_agent_search_tool_reports_more_matches(
         mcp_client,
         token("agent", "codex-session-9", "gpt-5.5"),
         "tools/call",
-        {
-            "name": "search_decisions",
-            "arguments": {"query": "garden irrigation", "limit": limit},
-        },
+        {"name": "search_decisions", "arguments": {"query": "garden irrigation"}},
     ).json()["result"]
 
     assert result["isError"] is False
     payload = result["structuredContent"]
-    assert payload["has_more"] is has_more
-    assert [row["id"] for row in payload["items"]] == [first["id"], second["id"]][:returned_count]
+    assert payload["has_more"] is False
+    assert [row["id"] for row in payload["items"]] == [first["id"], second["id"]]
     assert json.loads(result["content"][0]["text"]) == payload
 
 
-@pytest.mark.parametrize(("match_count", "has_more"), [(100, False), (101, True)])
-async def test_agent_search_tool_reports_more_matches_at_the_limit_cap(
-    mcp_client, reg, match_count, has_more
-):
-    for index in range(match_count):
-        await reg.put_object(
+async def test_agent_search_tool_returns_more_than_100_matches(mcp_client, reg):
+    ids = set()
+    for index in range(130):
+        out = await reg.put_object(
             claim(title=f"Garden plot {index}", body="Review garden access."), AGENT
         )
+        ids.add(out["object"]["id"])
 
-    result = rpc(
-        mcp_client,
-        token("agent", "codex-session-9", "gpt-5.5"),
-        "tools/call",
-        {
-            "name": "search_decisions",
-            "arguments": {"query": "garden", "limit": 500},
-        },
-    ).json()["result"]
-
-    assert result["isError"] is False
-    payload = result["structuredContent"]
-    assert len(payload["items"]) == 100
-    assert payload["has_more"] is has_more
+    for tool in ("search_decisions", "get_live_decisions"):
+        result = rpc(
+            mcp_client,
+            token("agent", "codex-session-9", "gpt-5.5"),
+            "tools/call",
+            {"name": tool, "arguments": {"query": "garden"}},
+        ).json()["result"]
+        assert result["isError"] is False
+        payload = result["structuredContent"]
+        assert payload["has_more"] is False
+        if tool == "search_decisions":
+            found = {row["id"] for row in payload["items"]}
+        else:
+            found = {member["id"] for group in payload["groups"] for member in group["members"]}
+        assert found == ids
 
 
 async def test_search_by_concept_and_symbol_without_prose(reg):

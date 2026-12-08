@@ -1,12 +1,12 @@
 """The review prompt block and the ``search_decisions`` agentic tool.
 
-Only approved objects reach a review. Proposals stay out.
+Every live record (approved, then proposed) reaches a review in full, and
+``search_decisions`` returns every match. Each line says whether a person or
+an agent said it. Superseded, retired, and rejected rows stay out.
 
 ``REVIEW_ACCESS`` stays empty. An unscoped word search therefore does not
-return an imported corpus row. An approved claim that matches a path, a
-symbol, or a concept does enter the review block and the contradiction
-check, including a claim imported from a session. Tests assert
-``REVIEW_ACCESS`` stays empty.
+return an imported corpus row. A path, symbol, or concept can surface
+an approved claim or a live claim with verified human attribution.
 """
 
 from __future__ import annotations
@@ -17,21 +17,19 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-BLOCK_TITLE = "Kory Source registry (approved decisions and rules)"
+BLOCK_TITLE = "Kory Source registry (decisions and rules)"
 # No corpus membership, ever: see the module docstring.
 REVIEW_ACCESS = None
-_MAX_ENTRIES = 25
-_MAX_TOOL_HITS = 10
 
 SEARCH_DECISIONS_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "search_decisions",
         "description": (
-            "Search the Kory Source registry for approved decisions, rules, constraints, "
-            "and requirements. Filter by concept, file path, or symbol in this repository, "
-            "or by words in the statement. If a finding rests on a result, cite it as "
-            "`(registry: reg_…)`."
+            "Search the Kory Source registry for live decisions, rules, constraints, "
+            "and requirements. Each result says whether a person or an agent said it. "
+            "Filter by concept, file path, or symbol in this repository, or by words in "
+            "the statement. If a finding rests on a result, cite it as `(registry: reg_…)`."
         ),
         "parameters": {
             "type": "object",
@@ -59,10 +57,14 @@ def _line(obj: dict) -> str:
         for a in obj.get("anchors") or []
     )
     text = obj["summary"] or obj["body"]
-    head = f"- (registry: {obj['id']}) [{obj['kind']}, confidence {obj['confidence']:.2f}]"
+    said = "a person" if obj.get("author_kind") == "human" else "an agent"
+    head = (
+        f"- (registry: {obj['id']}) [{obj['kind']}, said by {said}, "
+        f"confidence {obj['confidence']:.2f}]"
+    )
     out = f"{head} **{obj['title']}**"
     if text and text != obj["title"]:
-        out += f" — {text.strip()[:400]}"
+        out += f" — {text.strip()}"
     if where:
         out += f" (on {where})"
     elif obj["scope"] == "org":
@@ -71,20 +73,23 @@ def _line(obj: dict) -> str:
 
 
 def render_block(objects: Iterable[dict]) -> dict[str, str] | None:
-    approved = [o for o in objects if o["status"] == "approved"][:_MAX_ENTRIES]
-    if not approved:
+    rows = list(objects)
+    live = [o for o in rows if o["status"] == "approved"]
+    live += [o for o in rows if o["status"] == "proposed"]
+    if not live:
         return None
     lines = [
-        "Approved by a person, ranked by confidence. Flag code that violates one. "
-        "A finding that rests on an entry must quote its id as `(registry: reg_…)`.",
+        "Live records: approved first, then proposed, each ranked by confidence. Each says whether a person or an agent "
+        "said it. Treat decision conflicts as information. A finding that cites an entry must "
+        "quote its id as `(registry: reg_…)`.",
         "",
-        *(_line(o) for o in approved),
+        *(_line(o) for o in live),
     ]
     return {"title": BLOCK_TITLE, "content": "\n".join(lines)}
 
 
 def registry_rule(pr_info: Any, paths: Iterable[str]) -> dict[str, str] | None:
-    """The ``custom_rules`` entry for one review, or None if there is nothing approved."""
+    """The ``custom_rules`` entry for one review, or None if no live record matches."""
     from mira.registry import get_registry
 
     registry = get_registry(create=False)
@@ -100,7 +105,7 @@ def registry_rule(pr_info: Any, paths: Iterable[str]) -> dict[str, str] | None:
             repo,
             path_list,
             concepts=concepts,
-            include_proposals=False,
+            include_proposals=True,
             access=REVIEW_ACCESS,
         )
     )
@@ -117,13 +122,12 @@ def search_approved(registry: Any, repo: str, args: dict) -> str:
         repo=repo,
         path=args.get("path") or None,
         symbol=args.get("symbol") or None,
-        statuses=("approved",),
-        limit=_MAX_TOOL_HITS,
+        statuses=("approved", "proposed"),
         access=REVIEW_ACCESS,
     )
     hits = [h for h in hits if h["kind"] in ("decision", "rule", "constraint", "requirement")]
     if not hits:
-        return "[no approved registry entries match]"
+        return "[no registry entries match]"
     for h in hits:
         h["anchors"] = registry.anchors(h["id"])
     return "\n".join(_line(h) for h in hits)

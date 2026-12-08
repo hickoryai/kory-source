@@ -1044,7 +1044,7 @@ async def test_the_pass_does_not_call_put_decision(monkeypatch: pytest.MonkeyPat
     assert explained == [("acme/demo", 12, HEAD), ("acme/demo", 12, "sent-by-model")]
     registry.search_page.assert_called_once()
     assert registry.search_page.call_args.kwargs["match"] == "any"
-    assert registry.search_page.call_args.kwargs["limit"] == 20
+    assert "limit" not in registry.search_page.call_args.kwargs
     assert registry.search_page.call_args.kwargs["statuses"] is None
     registry.chain.assert_called_once()
     assert registry.chain.call_args.args[0] == "reg_human"

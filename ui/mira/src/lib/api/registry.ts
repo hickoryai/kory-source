@@ -264,9 +264,6 @@ export const registryApi = {
     fetchJson<RegistryObject[]>(`${base}/objects?concept=${id(concept)}`),
   detail: (objectId: string) => fetchJson<RegistryDetail>(`${base}/objects/${id(objectId)}`),
   chain: (objectId: string) => fetchJson<RegistryObject[]>(`${base}/objects/${id(objectId)}/chain`),
-  approve: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/approve`, {}),
-  reject: (objectId: string, reason = "") =>
-    postJson<RegistryObject>(`${base}/objects/${id(objectId)}/reject`, { reason }),
   restore: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/restore`, {}),
   resolve: (objectId: string, choice: "keep" | "supersede" | "defer") =>
     postJson<RegistryObject>(`${base}/objects/${id(objectId)}/resolve`, { choice }),
