@@ -853,33 +853,25 @@ class AppDatabase:
         with self._pg_cursor() as cur:
             return resolve(cur, "%s")
 
-    def issue_google_nonce(self, lifetime: float, limit: int) -> str | None:
-        """Store a new one-time sign-in nonce and return it.
-
-        Returns None without storing anything when ``limit`` unexpired nonces
-        already exist, so anonymous callers cannot grow the table without bound.
-        """
+    def issue_google_nonce(self, lifetime: float) -> str:
+        """Store a new one-time sign-in nonce and return it."""
         nonce = secrets.token_urlsafe(32)
         now = time.time()
         params = (hashlib.sha256(nonce.encode()).hexdigest(), now + lifetime)
-
-        def issue(cur: Any, mark: str) -> str | None:
-            cur.execute(f"DELETE FROM google_nonces WHERE expires_at <= {mark}", (now,))
-            cur.execute("SELECT COUNT(*) FROM google_nonces")
-            if cur.fetchone()[0] >= limit:
-                return None
-            cur.execute(
-                f"INSERT INTO google_nonces (nonce_hash, expires_at) VALUES ({mark}, {mark})",
-                params,
-            )
-            return nonce
-
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             with self._sqlite_conn:
-                return issue(self._sqlite_conn.cursor(), "?")
-        with self._pg_cursor() as cur:
-            return issue(cur, "%s")
+                self._sqlite_conn.execute("DELETE FROM google_nonces WHERE expires_at <= ?", (now,))
+                self._sqlite_conn.execute(
+                    "INSERT INTO google_nonces (nonce_hash, expires_at) VALUES (?, ?)", params
+                )
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute("DELETE FROM google_nonces WHERE expires_at <= %s", (now,))
+                cur.execute(
+                    "INSERT INTO google_nonces (nonce_hash, expires_at) VALUES (%s, %s)", params
+                )
+        return nonce
 
     def consume_google_nonce(self, nonce: str) -> bool:
         """Spend a nonce. True only for the first use of an unexpired nonce."""

@@ -26,8 +26,6 @@ SESSION_COOKIE = "mira_session"
 # How long a Google sign-in nonce stays redeemable. It covers the round trip
 # through Google's sign-in, including the shared login page.
 GOOGLE_NONCE_SECONDS = 600
-# Most unexpired sign-in nonces kept at once; more requests get HTTP 429.
-GOOGLE_NONCE_LIMIT = 10_000
 
 # Routes that don't require auth
 _PUBLIC_PATHS = {
@@ -125,14 +123,7 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
         if google is None:
             raise HTTPException(503, "Sign-in is unavailable")
         response.headers["Cache-Control"] = "no-store"
-        nonce = db.issue_google_nonce(GOOGLE_NONCE_SECONDS, GOOGLE_NONCE_LIMIT)
-        if nonce is None:
-            raise HTTPException(
-                429,
-                "Too many sign-in attempts; try again later",
-                headers={"Cache-Control": "no-store", "Retry-After": str(GOOGLE_NONCE_SECONDS)},
-            )
-        return {"nonce": nonce}
+        return {"nonce": db.issue_google_nonce(GOOGLE_NONCE_SECONDS)}
 
     @router.post("/google")
     def google_login(body: GoogleLoginRequest, request: Request, response: Response) -> dict:

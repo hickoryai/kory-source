@@ -8,7 +8,6 @@ export async function requestGoogleNonce(): Promise<string> {
     method: "POST",
     credentials: "include",
   })
-  if (res.status === 429) throw new Error("Too many sign-in attempts. Try again in a few minutes.")
   const data: unknown = res.ok ? await res.json() : null
   const nonce = (data as { nonce?: unknown } | null)?.nonce
   if (typeof nonce !== "string" || !nonce) throw new Error("Google sign-in is unavailable")
