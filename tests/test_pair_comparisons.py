@@ -12,7 +12,11 @@ from mira.registry.access import AccessContext
 from mira.registry.db import RegistryDB
 from mira.registry.mcp import handle_message
 from mira.registry.model import Actor
-from mira.registry.pair_comparisons import get_pair_comparisons, save_pair_comparison
+from mira.registry.pair_comparisons import (
+    _access_key,
+    get_pair_comparisons,
+    save_pair_comparison,
+)
 from mira.registry.service import Registry
 from tests.server_db import BACKENDS, fresh_database
 
@@ -73,8 +77,12 @@ def test_concurrent_and_reversed_saves_keep_one_verdict(backend, tmp_path):
         a, b = [
             add_claim(reader, title, corpus_id="private") for title in ("One case", "All cases")
         ]
+        stale = pair(reader, a, b)
+        assert save_pair_comparison(reader, verdict(stale), ACTOR, ACCESS) == {"saved": True}
+        reader.db.execute("UPDATE registry_objects SET body = ? WHERE id = ?", ("edited", a["id"]))
         forward = pair(reader, a, b)
         backward = pair(reader, b, a)
+        assert forward != stale
         barrier = Barrier(2, timeout=10)
 
         def save(reg, args):
@@ -99,6 +107,55 @@ def test_concurrent_and_reversed_saves_keep_one_verdict(backend, tmp_path):
             "saved": True
         }
         assert get_pair_comparisons(reader, [backward], ACCESS) == {"items": [saved]}
+        # The stale revision is gone and the concurrent saves left one current row.
+        assert saved_keys(reader) == [(_access_key(ACCESS), *sorted([a["id"], b["id"]]))]
+
+
+def saved_keys(reg):
+    return sorted(
+        reg.db.execute("SELECT access_key, first_id, second_id FROM registry_pair_comparisons")
+    )
+
+
+def saved_revisions(reg, args):
+    return reg.db.execute(
+        "SELECT first_revision, second_revision FROM registry_pair_comparisons "
+        "WHERE access_key = ? AND first_id = ? AND second_id = ?",
+        (_access_key(ACCESS), *sorted([args["first_id"], args["second_id"]])),
+    )
+
+
+def test_saving_a_newer_revision_deletes_only_that_pairs_older_rows(reg):
+    a, b, c = [add_claim(reg, title, corpus_id="private") for title in ("a", "b", "c")]
+    other_access = AccessContext(
+        principal="registry-jwt:other", purpose="read", corpus_ids=ACCESS.corpus_ids
+    )
+    old = pair(reg, a, b)
+    neighbor = pair(reg, a, c)
+    for args in (old, neighbor):
+        assert save_pair_comparison(reg, verdict(args), ACTOR, ACCESS) == {"saved": True}
+    assert save_pair_comparison(reg, verdict(old), ACTOR, other_access) == {"saved": True}
+
+    reg.db.execute("UPDATE registry_objects SET body = ? WHERE id = ?", ("edited", b["id"]))
+    new = pair(reg, a, b)
+    assert new != old
+    assert save_pair_comparison(reg, verdict(new), ACTOR, ACCESS) == {"saved": True}
+
+    first, second = sorted([a["id"], b["id"]])
+    assert saved_revisions(reg, new) == [
+        (new["first_revision"], new["second_revision"])
+        if new["first_id"] == first
+        else (new["second_revision"], new["first_revision"])
+    ]
+    # The neighbouring pair and the other reader's copy of the old pair are kept.
+    assert len(get_pair_comparisons(reg, [neighbor], ACCESS)["items"]) == 1
+    assert saved_keys(reg) == sorted(
+        [
+            (_access_key(ACCESS), first, second),
+            (_access_key(ACCESS), *sorted([a["id"], c["id"]])),
+            (_access_key(other_access), first, second),
+        ]
+    )
 
 
 def test_timestamp_only_touch_keeps_saved_pair(reg):

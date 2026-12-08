@@ -156,6 +156,14 @@ def save_pair_comparison(reg: Registry, args: dict, actor: Actor, access: Access
             visible = _visible_revisions(reg, {first_id, second_id}, access)
             if visible.get(first_id) != first_revision or visible.get(second_id) != second_revision:
                 return {"saved": False}
+            # A lookup reads only the current revision pair, so older rows for this pair
+            # can never be read again. The equality prefix seeks the primary key.
+            reg.db.execute(
+                "DELETE FROM registry_pair_comparisons "
+                "WHERE access_key = ? AND first_id = ? AND second_id = ? "
+                "AND (first_revision <> ? OR second_revision <> ?)",
+                (access_key, first_id, second_id, first_revision, second_revision),
+            )
             reg.db.execute(
                 "INSERT INTO registry_pair_comparisons "
                 "(access_key, first_id, first_revision, second_id, second_revision, "
