@@ -189,7 +189,8 @@ reversal at confidence 0.8 or more supersedes the owner's own earlier record or
 an agent record (`apply` only). A teammate's record gets a proposed
 `conflicts_with` link for a person to review. Narrowing, widening and
 low-confidence verdicts change nothing. Every judged pair, in either mode, is a
-`registry_owner_corrections` row. `report` prints the outcome counts per mode.
+`registry_owner_corrections` row. `report` prints the outcome counts per mode,
+and the count of each relation (narrows and widens apart) at and below 0.8.
 Superseded and retired records stay stored and stay in chains and history; they
 are no longer read as decisions that hold.
 

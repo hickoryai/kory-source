@@ -48,7 +48,7 @@ from mira.registry.import_work import (
 from mira.registry.imports import ImportRuns
 from mira.registry.model import CLAIM_KINDS, LIVE_STATUSES, Actor, RegistryError
 
-__all__ = ["OwnerCorrections", "OwnerIdentity", "preview_counts"]
+__all__ = ["OwnerCorrections", "OwnerIdentity", "preview_counts", "relation_counts"]
 
 logger = logging.getLogger(__name__)
 
@@ -448,6 +448,29 @@ def preview_counts(registry: Any, corpus_id: str) -> dict:
     return out
 
 
+def relation_counts(registry: Any, corpus_id: str) -> dict:
+    """Judged pairs per mode by relation and by whether the reversal threshold was met.
+
+    Narrows and widens are counted apart so the owner can decide, from the
+    preview, whether they should act before apply mode is turned on.
+    """
+    rows = registry.db.execute(
+        "SELECT mode, relation, CASE WHEN confidence >= ? THEN 1 ELSE 0 END, COUNT(*) "
+        "FROM registry_owner_corrections WHERE corpus_id = ? GROUP BY 1, 2, 3",
+        (MIN_CONFIDENCE, corpus_id),
+    )
+    out: dict[str, dict[str, int]] = {}
+    for mode, relation, confident, n in rows:
+        key = (
+            relation
+            if relation == "none"
+            else f"{relation}_{'at' if confident else 'below'}_{MIN_CONFIDENCE:g}"
+        )
+        bucket = out.setdefault(mode, {})
+        bucket[key] = bucket.get(key, 0) + int(n)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.owner_corrections")
     parser.add_argument("command", choices=("run", "report"))
@@ -465,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
         out: dict = {
             "corpus_id": policy.corpus_id,
             "counts": preview_counts(registry, policy.corpus_id),
+            "relations": relation_counts(registry, policy.corpus_id),
         }
     else:
         out = OwnerCorrections(registry, access=access).run(apply=args.apply)

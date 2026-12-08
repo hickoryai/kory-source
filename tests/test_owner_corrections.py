@@ -370,3 +370,36 @@ def test_a_record_of_unknown_author_gets_a_conflict_link_not_a_retirement(reg, a
     [rel] = reg.relationships(later["id"], direction="out", type="conflicts_with")
     assert (rel["target_id"], rel["status"]) == (unknown["id"], "proposed")
     assert not reg.relationships(later["id"], direction="out", type="supersedes")
+
+
+def test_the_preview_report_counts_narrows_and_widens_apart(reg):
+    from mira.registry.owner_corrections import relation_counts
+
+    rp.install(manifest("preview"))
+    for n, relation in enumerate(("narrows", "widens")):
+        imported(
+            reg,
+            f"Allow {relation}.",
+            source="kory_code_session",
+            who=OWNER_EMAIL,
+            at=1,
+            status="approved",
+            ticket=f"T-{n}",
+        )
+        imported(
+            reg,
+            f"Do not allow {relation}.",
+            source="linear",
+            who=OWNER_LINEAR,
+            at=2,
+            ticket=f"T-{n}",
+        )
+    judge = Judge()
+
+    async def by_text(new, existing):
+        judge.relation = "narrows" if "narrows" in new["body"] else "widens"
+        return await Judge.__call__(judge, new, existing)
+
+    run(reg, by_text)
+    assert relation_counts(reg, rp.CORPUS) == {"preview": {"narrows_at_0.8": 1, "widens_at_0.8": 1}}
+    assert preview_counts(reg, rp.CORPUS) == {"preview": {"below_threshold": 2}}
