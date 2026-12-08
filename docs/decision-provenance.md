@@ -48,8 +48,8 @@ Rules:
 - `Co-Authored-By:`, `Model:`, `Client:`, `Environment:`, `Session:`, `Run:`,
   `Invoked-By:`, `Directed-By:` and "Generated with" lines are self-reported
   statements by the text. They are `stated` (the source says so), not verified.
-- Two more statements name an agent author: text that opens with a robot emoji
-  (a bot note), and a line of the form `<tool> provenance: agent-authored`.
+- Two more opening markers name an agent author: `🤖 Bot note:` and the relay
+  stamp `Kory Code provenance: agent-authored, not human-approved.`
   Text that carries either is agent-authored whichever account posted it, so it
   is a `bot_proposal`. A person quoting such a line inside their own text is
   still the author of that text.

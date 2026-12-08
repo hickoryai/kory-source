@@ -174,7 +174,7 @@ BOT_NOTE = (
     "\U0001f916 Bot note: reopened by the coordinator. We decided the import blocks the proof."
 )
 AGENT_STAMP = (
-    "Example Tool provenance: agent-authored, not human-approved. Authority: the approved plan.\n\n"
+    "Kory Code provenance: agent-authored, not human-approved. Authority: the approved plan.\n\n"
     "We decided to replay every case."
 )
 PERSON_NOTE = "We decided the refresher works from the demand rows."
@@ -201,7 +201,13 @@ def test_a_bot_note_or_an_agent_authored_line_states_an_agent_author(text):
         # A person quoting or discussing a bot note did not write one.
         "Pat wrote: \U0001f916 Bot note: reopened.",
         "> \U0001f916 Bot note: reopened.\n\nI disagree. We decided to keep it closed.",
-        "The stamp reads 'Example Tool provenance: agent-authored' on agent tickets.",
+        "The stamp reads 'Kory Code provenance: agent-authored' on agent tickets.",
+        "Removed old provenance: agent-authored.",
+        "some tool provenance: agent-authored",
+        "Example Tool provenance: agent-authored, not human-approved.",
+        "Kory Code provenance: agent-authored",
+        "> Kory Code provenance: agent-authored, not human-approved.",
+        "I am quoting this stamp.\n\nKory Code provenance: agent-authored, not human-approved.",
         # A sentence that mentions the marker is not a stamp.
         "I saw provenance: agent-authored on the ticket.",
         "Fix provenance: agent-authored handling.",
@@ -232,16 +238,13 @@ def test_an_unknown_or_bot_account_is_never_a_human_author():
 @pytest.mark.parametrize(
     "stamp",
     [
-        "Example Tool provenance: agent-authored, not human-approved. Authority: the plan.",
-        "Example Tool provenance: agent-authored",
-        "some tool provenance: agent-authored",
-        "kory-source provenance: agent-authored.",
-        "claude provenance: agent-authored",
-        "Provenance: agent-authored",
+        "Kory Code provenance: agent-authored, not human-approved. Authority: the plan.",
+        "Kory Code provenance: agent-authored, not human-approved.",
+        "\n  Kory Code provenance: agent-authored, not human-approved.",
     ],
 )
 def test_the_stamp_forms_state_an_agent_author(stamp):
-    assert attr.agent_authored(attr.markers("Intro.\n\n" + stamp + "\n\nBody."))
+    assert attr.agent_authored(attr.markers(stamp + "\n\nBody."))
 
 
 def test_a_client_trailer_states_the_agent_author_once():

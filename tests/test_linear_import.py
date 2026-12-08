@@ -2393,7 +2393,7 @@ def test_fill_runs_only_on_the_operator_flag(reg, client, fake, clock, monkeypat
 
 # ── authorship follows the record's own text and account ────────────────
 
-AGENT_STAMP = "Example Tool provenance: agent-authored, not human-approved. Authority: the plan."
+AGENT_STAMP = "Kory Code provenance: agent-authored, not human-approved. Authority: the plan."
 BOT_NOTE = (
     "\U0001f916 Bot note: reopened by the coordinator. We decided the import blocks the proof."
 )

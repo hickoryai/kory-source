@@ -261,16 +261,10 @@ _GENERATED_WITH = re.compile(
     r"generated with \[?(?P<client>[A-Za-z][\w .-]*?)\]?(?:\(|\s*$)", re.I | re.M
 )
 _AGENT_NAMES = re.compile(r"\b(claude|codex|gpt|copilot|gemini|cursor|devin|kory)\b", re.I)
-# A note that opens with the bot-note prefix, and a line "<tool> provenance: agent-authored".
-# Both say an agent wrote the text, whichever account posted it.
+# These opening markers describe the author independently of the posting account.
 _BOT_NOTE = re.compile(r"\A\s*\U0001F916\ufe0f?[ \t]+Bot note:[^\n]*", re.I)
-# The stamp is a line of its own: an optional tool name, the marker, then the end of
-# the line or a comma or period. A sentence that mentions the marker is not a stamp.
 _AGENT_AUTHORED = re.compile(
-    r"^[ \t]*(?!(?i:see|note|update|read|reads|the|this|that|please|for|a|an|i|we|it)\b)"
-    r"(?:(?P<tool>[\w.-]+(?:[ \t]+[\w.-]+){0,3})[ \t]+)?"
-    r"(?i:provenance[ \t]*:[ \t]*agent-authored)(?=[ \t]*$|[,.])[^\n]*$",
-    re.M,
+    r"\A\s*Kory Code provenance: agent-authored, not human-approved\.[^\n]*"
 )
 # Marker keys that state an agent author. ``co-authored-by`` counts only for an agent name.
 AGENT_AUTHOR_KEYS = (
@@ -301,15 +295,9 @@ def markers(text: str) -> list[Marker]:
     note = _BOT_NOTE.match(text or "")
     if note:
         found.append(Marker("bot-note", "", note.group(0).strip(), note.start()))
-    for m in _AGENT_AUTHORED.finditer(text or ""):
-        tool = m["tool"] or ""
-        if (
-            tool
-            and len(tool.split()) == 1
-            and not (_AGENT_NAMES.fullmatch(tool) or re.fullmatch(r"\w+(?:[._-]\w+)+", tool))
-        ):
-            continue
-        found.append(Marker("agent-authored", "", m.group(0).strip(), m.start()))
+    stamp = _AGENT_AUTHORED.match(text or "")
+    if stamp:
+        found.append(Marker("agent-authored", "", stamp.group(0).strip(), stamp.start()))
     return found
 
 
