@@ -13,7 +13,7 @@ interface AuthContextType {
   user: AuthUser | null
   loading: boolean
   login: (username: string, password: string) => Promise<string | null>
-  loginWithGoogle: (credential: string) => Promise<string | null>
+  loginWithGoogle: (credential: string, nonce: string) => Promise<string | null>
   logout: () => Promise<void>
 }
 
@@ -25,6 +25,16 @@ function applyTheme(theme: string) {
   const root = document.documentElement
   root.classList.remove("light", "dark")
   root.classList.add(theme)
+}
+
+// FastAPI reports validation failures as a `detail` array; show text only.
+function errorMessage(data: unknown): string {
+  if (data && typeof data === "object") {
+    const { error, detail } = data as { error?: unknown; detail?: unknown }
+    if (typeof error === "string" && error) return error
+    if (typeof detail === "string" && detail) return detail
+  }
+  return "Login failed"
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -53,17 +63,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       credentials: "include",
       body: JSON.stringify(body),
     })
-    const data = await res.json()
-    if (res.ok && data.user) {
+    const data = await res.json().catch(() => null)
+    if (res.ok && data?.user) {
       setUser(data.user)
       applyTheme(data.user.theme)
       return null
     }
-    return data.error || data.detail || "Login failed"
+    return errorMessage(data)
   }, [])
 
   const login = (username: string, password: string) => signIn("login", { username, password })
-  const loginWithGoogle = useCallback((credential: string) => signIn("google", { credential }), [signIn])
+  const loginWithGoogle = useCallback(
+    (credential: string, nonce: string) => signIn("google", { credential, nonce }),
+    [signIn],
+  )
 
   const logout = async () => {
     await fetch(`${API_BASE}/api/auth/logout`, {

@@ -10,7 +10,12 @@ import {
 } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { useAuth } from "@/lib/auth"
-import { consumeSharedCredential, loadGoogleIdentity, sharedGoogleLoginUrl } from "@/lib/google-login"
+import {
+  consumeSharedCredential,
+  loadGoogleIdentity,
+  requestGoogleNonce,
+  sharedGoogleLoginUrl,
+} from "@/lib/google-login"
 import { useDocumentTitle } from "@/lib/hooks"
 
 const API_BASE = import.meta.env.VITE_API_URL || ""
@@ -33,11 +38,11 @@ export function LoginPage() {
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
-  const submitGoogle = useCallback(async (credential: string) => {
+  const submitGoogle = useCallback(async (credential: string, nonce: string) => {
     setError(null)
     setSubmitting(true)
     try {
-      setError(await loginWithGoogle(credential))
+      setError(await loginWithGoogle(credential, nonce))
     } catch {
       setError("Google sign-in is unavailable. Try again.")
     } finally {
@@ -55,8 +60,8 @@ export function LoginPage() {
     const incoming = pendingCredential.current
     pendingCredential.current = null
     if (user || config.provider !== "google" || !config.configured) return
-    if (incoming?.credential && config.google_login_url) {
-      void submitGoogle(incoming.credential)
+    if (incoming?.credential && incoming.nonce && config.google_login_url) {
+      void submitGoogle(incoming.credential, incoming.nonce)
     } else if (incoming?.invalid) {
       setError("Start Google sign-in again from this page.")
     }
@@ -91,10 +96,10 @@ export function LoginPage() {
   }
 
   const loginUrl = config.google_login_url
-  const startSharedLogin = () => {
+  const startSharedLogin = async () => {
     if (!loginUrl) return
     try {
-      window.location.assign(sharedGoogleLoginUrl(loginUrl))
+      window.location.assign(await sharedGoogleLoginUrl(loginUrl))
     } catch {
       setError("Google sign-in is unavailable. Try again.")
     }
@@ -132,7 +137,7 @@ export function LoginPage() {
               {submitting ? (
                 <p role="status" className="text-sm text-muted-foreground">Signing in...</p>
               ) : loginUrl ? (
-                <Button className="w-full" onClick={startSharedLogin}>
+                <Button className="w-full" onClick={() => void startSharedLogin()}>
                   Sign in with Google
                 </Button>
               ) : config.google_client_id ? (
@@ -181,22 +186,27 @@ function GoogleSignInButton({
   onCredential,
 }: {
   clientId: string
-  onCredential: (credential: string) => void
+  onCredential: (credential: string, nonce: string) => void
 }) {
   const target = useRef<HTMLDivElement>(null)
   const [unavailable, setUnavailable] = useState(false)
+  // Each nonce signs in once, so every attempt renders with a fresh one.
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     const container = target.current
     if (!container) return
     let active = true
-    loadGoogleIdentity()
-      .then((google) => {
+    Promise.all([loadGoogleIdentity(), requestGoogleNonce()])
+      .then(([google, nonce]) => {
         if (!active) return
         google.initialize({
           client_id: clientId,
+          nonce,
           callback: ({ credential }) => {
-            if (active) onCredential(credential)
+            if (!active) return
+            onCredential(credential, nonce)
+            setAttempt((n) => n + 1)
           },
         })
         google.renderButton(container, { theme: "outline", size: "large" })
@@ -208,7 +218,7 @@ function GoogleSignInButton({
       active = false
       container.replaceChildren()
     }
-  }, [clientId, onCredential])
+  }, [attempt, clientId, onCredential])
 
   return unavailable ? (
     <p role="alert" className="text-sm text-destructive">Google sign-in is unavailable.</p>

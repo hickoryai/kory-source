@@ -14,11 +14,20 @@ owner-only permissions. Sign in, change the password and remove that file.
 ## Google
 
 Use a Google Web application client. You can use an existing login page on an
-origin that the client already authorizes. If you set a login page, it must take a
-`return_to` URL and return the Google ID token in a `credential` fragment. It
-must preserve the return URL query and limit return destinations to your trusted
-origins. If you omit the login page, Google Identity Services runs on the
-dashboard origin, which must be authorized on the client.
+origin that the client already authorizes. If you set a login page, Kory Source
+sends it two query parameters:
+
+- `return_to`: the dashboard URL to return to.
+- `nonce`: a one-time value issued by Kory Source for this sign-in.
+
+The login page must request the Google ID token with that exact `nonce`, so the
+token's `nonce` claim equals it. With Google Identity Services, pass it to
+`google.accounts.id.initialize({ nonce })`; with the OAuth endpoint, pass it as
+the `nonce` parameter. Then redirect to `return_to` with the ID token in a
+`credential` fragment. The page must preserve the return URL query and limit
+return destinations to your trusted origins. If you omit the login page, Google
+Identity Services runs on the dashboard origin, which must be authorized on the
+client.
 
 | Variable | Value |
 | --- | --- |
@@ -33,8 +42,21 @@ Set at least one domain or address. Domain admission requires both the Workspace
 claim and the verified email domain to be allowed. An explicitly allowed email
 can sign in even without a Workspace claim. Email comparisons ignore case.
 
-Kory Source verifies the ID token and issues its own dashboard session. The
-verified email identifies the dashboard user. Admin access is recalculated each
+Kory Source verifies the ID token and issues its own dashboard session. Each
+sign-in uses a nonce that the browser tab requests from
+`POST /api/auth/google/nonce`. The nonce expires after ten minutes and is
+spent by the first sign-in that presents it, so a token cannot be replayed, and
+a token minted for another app on the same client is refused.
+
+The first Google sign-in binds the Google account (`sub`) to the dashboard user
+whose username is the verified email, creating that user if needed. Later
+sign-ins find the user by `sub`. A different Google account that presents the
+same email, such as a reassigned address, is refused and does not take over the
+existing user, including a password account already bound to another `sub`.
+
+Kory Source fetches Google's signing keys in the background and refreshes them
+when Google's `Cache-Control` expiry passes. A token signed by a key outside the
+current set is refused without a network fetch. Admin access is recalculated each
 time a Google user signs in. With an empty admin list, Google users sign in as
 members.
 

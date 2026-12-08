@@ -42,6 +42,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at REAL NOT NULL DEFAULT 0
 );
 
+-- One-time Google sign-in nonces, stored as SHA-256 hashes.
+CREATE TABLE IF NOT EXISTS google_nonces (
+    nonce_hash TEXT PRIMARY KEY,
+    expires_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS repos (
     -- Code-hosting platform ('github' / 'gitlab'). Part of the key so the same
     -- owner/repo can exist on more than one platform.
@@ -219,6 +225,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS google_nonces (
+    nonce_hash TEXT PRIMARY KEY,
+    expires_at DOUBLE PRECISION NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS repos (
@@ -526,6 +537,11 @@ class AppDatabase:
             self._sqlite_conn.execute(
                 "ALTER TABLE users ADD COLUMN last_login_at REAL NOT NULL DEFAULT 0"
             )
+        if "google_sub" not in user_cols:
+            self._sqlite_conn.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+        self._sqlite_conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub)"
+        )
         cols = {r[1] for r in self._sqlite_conn.execute("PRAGMA table_info(repos)").fetchall()}
         if "last_indexed_at" not in cols:
             self._sqlite_conn.execute(
@@ -605,6 +621,10 @@ class AppDatabase:
                 cur.execute(
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
                     "last_login_at DOUBLE PRECISION NOT NULL DEFAULT 0"
+                )
+                cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT")
+                cur.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub)"
                 )
                 cur.execute(
                     "ALTER TABLE repos ADD COLUMN IF NOT EXISTS last_indexed_at TIMESTAMPTZ"
@@ -767,26 +787,103 @@ class AppDatabase:
             row = cur.fetchone()
             return User(id=row[0], username=username, is_admin=is_admin, created_at=now)
 
-    def google_user(self, email: str, is_admin: bool) -> User:
-        """Keep dashboard accounts keyed by the verified Google email."""
+    def google_user(self, subject: str, email: str, is_admin: bool) -> User | None:
+        """Return the account bound to a Google subject, binding it on first sign-in.
+
+        The first Google sign-in records the subject on the account whose
+        username is the verified email (creating it if needed). Later sign-ins
+        resolve by subject alone, so an address reassigned to a different Google
+        account, or a password account already bound to another subject, is not
+        taken over: the result is ``None``.
+        """
+        for _ in range(2):
+            try:
+                return self._google_user(subject, email, is_admin)
+            except Exception as exc:
+                from mira.registry.db import is_unique_violation
+
+                # A concurrent first sign-in won the insert; resolve again.
+                if not is_unique_violation(exc):
+                    raise
+        return None
+
+    def _google_user(self, subject: str, email: str, is_admin: bool) -> User | None:
         now = time.time()
-        insert = (
-            "INSERT INTO users (username, password_hash, is_admin, last_login_at) "
-            "VALUES (?, '!', ?, ?) ON CONFLICT (username) DO UPDATE "
-            "SET is_admin = excluded.is_admin, last_login_at = excluded.last_login_at"
-        )
-        select = "SELECT id, username, theme FROM users WHERE username = ?"
+
+        def resolve(cur: Any, placeholder: str) -> User | None:
+            def execute(sql: str, params: tuple) -> Any:
+                cur.execute(sql.replace("?", placeholder), params)
+                return cur
+
+            def find_subject() -> Any:
+                return execute(
+                    "SELECT id, username, theme FROM users WHERE google_sub = ?", (subject,)
+                ).fetchone()
+
+            row = find_subject()
+            if row is None:
+                existing = execute(
+                    "SELECT google_sub FROM users WHERE username = ?", (email,)
+                ).fetchone()
+                if existing is None:
+                    execute(
+                        "INSERT INTO users (username, password_hash, google_sub, is_admin) "
+                        "VALUES (?, '!', ?, ?)",
+                        (email, subject, is_admin),
+                    )
+                elif existing[0] is None:
+                    # Bind an unbound account only; never replace another subject.
+                    execute(
+                        "UPDATE users SET google_sub = ? WHERE username = ? AND google_sub IS NULL",
+                        (subject, email),
+                    )
+                row = find_subject()
+                if row is None:
+                    return None
+            execute(
+                "UPDATE users SET is_admin = ?, last_login_at = ? WHERE id = ?",
+                (is_admin, now, row[0]),
+            )
+            return User(id=row[0], username=row[1], theme=row[2], is_admin=is_admin)
+
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             with self._sqlite_conn:
-                self._sqlite_conn.execute(insert, (email, is_admin, now))
-                row = self._sqlite_conn.execute(select, (email,)).fetchone()
+                return resolve(self._sqlite_conn.cursor(), "?")
+        with self._pg_cursor() as cur:
+            return resolve(cur, "%s")
+
+    def issue_google_nonce(self, lifetime: float) -> str:
+        """Store a new one-time sign-in nonce and return it."""
+        nonce = secrets.token_urlsafe(32)
+        now = time.time()
+        params = (hashlib.sha256(nonce.encode()).hexdigest(), now + lifetime)
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            with self._sqlite_conn:
+                self._sqlite_conn.execute("DELETE FROM google_nonces WHERE expires_at <= ?", (now,))
+                self._sqlite_conn.execute(
+                    "INSERT INTO google_nonces (nonce_hash, expires_at) VALUES (?, ?)", params
+                )
         else:
             with self._pg_cursor() as cur:
-                cur.execute(insert.replace("?", "%s"), (email, is_admin, now))
-                cur.execute(select.replace("?", "%s"), (email,))
-                row = cur.fetchone()
-        return User(id=row[0], username=row[1], theme=row[2], is_admin=is_admin)
+                cur.execute("DELETE FROM google_nonces WHERE expires_at <= %s", (now,))
+                cur.execute(
+                    "INSERT INTO google_nonces (nonce_hash, expires_at) VALUES (%s, %s)", params
+                )
+        return nonce
+
+    def consume_google_nonce(self, nonce: str) -> bool:
+        """Spend a nonce. True only for the first use of an unexpired nonce."""
+        params = (hashlib.sha256(nonce.encode()).hexdigest(), time.time())
+        sql = "DELETE FROM google_nonces WHERE nonce_hash = ? AND expires_at > ?"
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            with self._sqlite_conn:
+                return self._sqlite_conn.execute(sql, params).rowcount == 1
+        with self._pg_cursor() as cur:
+            cur.execute(sql.replace("?", "%s"), params)
+            return cur.rowcount == 1
 
     def authenticate(self, username: str, password: str) -> User | None:
         if self._backend == "sqlite":

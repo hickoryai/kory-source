@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from mira.dashboard.db import SESSION_DURATION, AppDatabase
-from mira.dashboard.google_auth import GoogleSettings
+from mira.dashboard.google_auth import GoogleSettings, start_key_refresh
 
 logger = logging.getLogger(__name__)
 
@@ -23,12 +23,16 @@ def _provider() -> str:
 
 
 SESSION_COOKIE = "mira_session"
+# How long a Google sign-in nonce stays redeemable. It covers the round trip
+# through Google's sign-in, including the shared login page.
+GOOGLE_NONCE_SECONDS = 600
 
 # Routes that don't require auth
 _PUBLIC_PATHS = {
     "/api/auth/config",
     "/api/auth/login",
     "/api/auth/google",
+    "/api/auth/google/nonce",
     "/docs",
     "/openapi.json",
     "/redoc",
@@ -47,6 +51,7 @@ class LoginRequest(BaseModel):
 
 class GoogleLoginRequest(BaseModel):
     credential: str = Field(min_length=1, max_length=8192)
+    nonce: str = Field(default="", max_length=128)
 
 
 class UserResponse(BaseModel):
@@ -81,6 +86,8 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
 
     provider = _provider()
     google = GoogleSettings.load() if provider == "google" else None
+    if google is not None:
+        start_key_refresh()
 
     def require_password() -> None:
         if provider == "google":
@@ -109,6 +116,15 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
             result.update(google_client_id=google.client_id, google_login_url=google.login_url)
         return result
 
+    @router.post("/google/nonce")
+    def google_nonce(response: Response) -> dict:
+        if provider == "password":
+            raise HTTPException(404)
+        if google is None:
+            raise HTTPException(503, "Sign-in is unavailable")
+        response.headers["Cache-Control"] = "no-store"
+        return {"nonce": db.issue_google_nonce(GOOGLE_NONCE_SECONDS)}
+
     @router.post("/google")
     def google_login(body: GoogleLoginRequest, request: Request, response: Response) -> dict:
         if provider == "password":
@@ -120,12 +136,17 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
         if token.startswith("google.") and db.validate_session(token):
             raise HTTPException(409, "Sign out before starting another session")
         try:
-            email, is_admin = google.identity(body.credential)
+            subject, email, is_admin = google.identity(body.credential, body.nonce)
         except jwt.PyJWKClientConnectionError:
             raise HTTPException(503, "Google sign-in is unavailable") from None
         except (jwt.PyJWTError, ValueError, KeyError, TypeError):
             raise HTTPException(401, "Invalid Google credential") from None
-        user = db.google_user(email, is_admin)
+        # Spend the nonce only after the token verifies; each nonce signs in once.
+        if not db.consume_google_nonce(body.nonce):
+            raise HTTPException(401, "Invalid Google credential")
+        user = db.google_user(subject, email, is_admin)
+        if user is None:
+            raise HTTPException(403, "This email belongs to a different Google account")
         # Require a secure session on public deployments even behind TLS termination.
         issue_session(
             response,
