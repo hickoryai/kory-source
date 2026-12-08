@@ -67,7 +67,7 @@ export function UserFormPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Add user</h1>
         <p className="text-sm text-muted-foreground">
-          Create a new account that can sign in to the Mira dashboard.
+          Create a new account that can sign in to the Kory Source dashboard.
         </p>
       </div>
 

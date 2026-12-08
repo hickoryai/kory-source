@@ -136,7 +136,7 @@ def create_app(
         if not vuln_task.done():
             vuln_task.cancel()
 
-    app = FastAPI(title="Mira", lifespan=lifespan)
+    app = FastAPI(title="Kory Source", lifespan=lifespan)
 
     @app.get("/health")
     async def health() -> dict[str, str]:

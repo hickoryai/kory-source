@@ -113,24 +113,24 @@ export function SetupModal({
 
   const accessHelp = {
     github:
-      "To change which repos Mira can access, update your GitHub App installation permissions.",
+      "To change which repos Kory can access, update your GitHub App installation permissions.",
     forgejo:
-      "To change which repos Mira can access, update your Forgejo access token scopes.",
+      "To change which repos Kory can access, update your Forgejo access token scopes.",
     gitlab:
-      "To change which repos Mira can access, update your GitLab access token scopes.",
+      "To change which repos Kory can access, update your GitLab access token scopes.",
   } as const
   const platform = repos[0]?.platform ?? "github"
   const helpText =
     accessHelp[platform as keyof typeof accessHelp] ??
-    "To change which repos Mira can access, update your platform token or installation permissions."
+    "To change which repos Kory can access, update your platform token or installation permissions."
 
   return (
     <Dialog open={open}>
       <DialogContent className="sm:max-w-md [&>button]:hidden">
         <DialogHeader>
           <div className="flex items-center gap-3">
-            <img src="/logo.png" alt="Mira" className="hidden h-8 w-8 dark:block" />
-            <img src="/logo-light.png" alt="Mira" className="h-8 w-8 dark:hidden" />
+            <img src="/kory-cream.svg" alt="Kory" className="hidden h-8 w-8 dark:block" />
+            <img src="/kory-green.svg" alt="Kory" className="h-8 w-8 dark:hidden" />
             <div>
               <DialogTitle>Set up {orgName}</DialogTitle>
               <DialogDescription>

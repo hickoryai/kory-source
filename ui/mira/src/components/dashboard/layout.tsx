@@ -234,18 +234,18 @@ export function DashboardLayout() {
                 <a href="/">
                   <div className="flex aspect-square size-8 items-center justify-center">
                     <img
-                      src="/logo.png"
-                      alt="Mira"
+                      src="/kory-cream.svg"
+                      alt="Kory"
                       className="hidden size-7 dark:block"
                     />
                     <img
-                      src="/logo-light.png"
-                      alt="Mira"
+                      src="/kory-green.svg"
+                      alt="Kory"
                       className="size-7 dark:hidden"
                     />
                   </div>
                   <div className="flex flex-col leading-tight">
-                    <span className="text-sm font-semibold">Mira</span>
+                    <span className="text-sm font-semibold">Kory Source</span>
                     {version && (
                       <span className="text-[10px] text-muted-foreground tabular-nums">
                         v{version}

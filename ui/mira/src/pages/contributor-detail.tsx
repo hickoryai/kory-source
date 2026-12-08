@@ -201,7 +201,7 @@ export function ContributorDetailPage() {
         <Card>
           <CardHeader>
             <CardTitle>Review quality</CardTitle>
-            <CardDescription>How Mira&apos;s reviews landed on their PRs</CardDescription>
+            <CardDescription>How Kory&apos;s reviews landed on their PRs</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-3 gap-4">

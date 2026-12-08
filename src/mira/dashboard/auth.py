@@ -3,21 +3,38 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 
-from fastapi import APIRouter, Request, Response
-from fastapi.responses import JSONResponse
+import httpx
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from mira.dashboard.db import AppDatabase
+from mira.dashboard.db import SESSION_DURATION, AppDatabase
+from mira.dashboard.google_auth import GoogleFlow, GoogleSettings
 
 logger = logging.getLogger(__name__)
+
+
+def _provider() -> str:
+    return os.environ.get("AUTH_PROVIDER", "password").strip().lower()
+
 
 SESSION_COOKIE = "mira_session"
 
 # Routes that don't require auth
-_PUBLIC_PATHS = {"/api/auth/login", "/docs", "/openapi.json", "/redoc"}
+_PUBLIC_PATHS = {
+    "/api/auth/config",
+    "/api/auth/login",
+    "/api/auth/google/start",
+    "/api/auth/google/callback",
+    "/docs",
+    "/openapi.json",
+    "/redoc",
+}
 # The badge SVG must be public so GitHub can embed it as an image
 _PUBLIC_SVG = re.compile(r"/api/repos/[^/]+/[^/]+/blast-radius\.svg")
 _REVIEW_API = re.compile(r"/api/reviews(?:/[^/]+(?:/report|/work/[^/]+)?)?")
@@ -60,24 +77,103 @@ class ResetPasswordRequest(BaseModel):
 def create_auth_router(db: AppDatabase) -> APIRouter:
     router = APIRouter(prefix="/api/auth", tags=["auth"])
 
-    @router.post("/login")
+    provider = _provider()
+    google = GoogleSettings.load() if provider == "google" else None
+
+    def require_password() -> None:
+        if provider == "google":
+            raise HTTPException(404)
+        if provider != "password":
+            raise HTTPException(503, "Sign-in is unavailable")
+
+    def google_origin(request: Request) -> tuple[GoogleSettings, str]:
+        if provider == "password":
+            raise HTTPException(404)
+        if google is None:
+            raise HTTPException(503, "Sign-in is unavailable")
+        return google, google.origin(request)
+
+    def issue_session(response: Response, user_id: int, *, secure: bool) -> None:
+        response.set_cookie(
+            SESSION_COOKIE,
+            db.create_session(user_id, google=provider == "google"),
+            httponly=True,
+            samesite="lax",
+            secure=secure,
+            max_age=SESSION_DURATION,
+        )
+
+    @router.get("/config")
+    def config(request: Request, response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        configured = provider == "password"
+        if google:
+            try:
+                google.origin(request)
+                google.client_secret()
+                configured = True
+            except HTTPException:
+                pass
+        return {
+            "provider": provider if provider in {"password", "google", "iap"} else "unavailable",
+            "configured": configured,
+        }
+
+    @router.get("/google/start")
+    def google_start(request: Request) -> Response:
+        settings, origin = google_origin(request)
+        settings.client_secret()
+        secure = origin.startswith("https://")
+        flow = GoogleFlow.new()
+        response = RedirectResponse(
+            settings.authorization_url(origin, flow),
+            status_code=303,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+        response.set_cookie(
+            flow.cookie_name(secure),
+            flow.cookie_value(),
+            httponly=True,
+            samesite="lax",
+            secure=secure,
+            max_age=600,
+        )
+        return response
+
+    @router.get("/google/callback")
+    def google_callback(request: Request, code: str = "", state: str = "") -> Response:
+        settings, origin = google_origin(request)
+        secure = origin.startswith("https://")
+        cookie_name = GoogleFlow.cookie_name(secure)
+        flow = GoogleFlow.read(request.cookies.get(cookie_name, ""), state)
+        response = RedirectResponse(
+            "/login?google=failed",
+            status_code=303,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+        response.delete_cookie(cookie_name, secure=secure, httponly=True, samesite="lax")
+        if not flow or not code:
+            return response
+        client_secret = settings.client_secret()
+        try:
+            subject, email, is_admin = settings.identity(origin, code, flow, client_secret)
+        except (httpx.HTTPError, jwt.PyJWTError, ValueError, KeyError, TypeError):
+            return response
+
+        user = db.google_user(subject, email, is_admin)
+        if user is not None:
+            issue_session(response, user.id, secure=secure)
+            response.headers["Location"] = "/"
+        return response
+
+    @router.post("/login", dependencies=[Depends(require_password)])
     def login(body: LoginRequest, request: Request, response: Response) -> dict:
         user = db.authenticate(body.username, body.password)
         if not user:
             return JSONResponse(status_code=401, content={"error": "Invalid credentials"})
         db.record_login(user.id)
-        token = db.create_session(user.id)
-        response.set_cookie(
-            SESSION_COOKIE,
-            token,
-            httponly=True,
-            samesite="lax",
-            # Secure when served over HTTPS. Behind a TLS-terminating proxy this
-            # relies on uvicorn honoring X-Forwarded-Proto (trusted from
-            # 127.0.0.1 by default; see the deployment docs for other setups).
-            secure=request.url.scheme == "https",
-            max_age=86400 * 7,
-        )
+        # Behind TLS termination uvicorn must trust the proxy's forwarded scheme.
+        issue_session(response, user.id, secure=request.url.scheme == "https")
         return {
             "ok": True,
             "user": {
@@ -188,6 +284,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, db: AppDatabase) -> None:  # type: ignore[no-untyped-def]
         super().__init__(app)
         self.db = db
+        self.provider = _provider()
 
     async def dispatch(self, request: Request, call_next):  # type: ignore[no-untyped-def]
         # Skip auth for public paths and OPTIONS (CORS preflight)
@@ -236,6 +333,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
         token = request.cookies.get(SESSION_COOKIE)
         if not token:
             return JSONResponse(status_code=401, content={"error": "Not authenticated"})
+
+        # Password sessions cannot carry access into a Google deployment.
+        session_provider = "google" if token.startswith("google.") else "password"
+        if self.provider != session_provider:
+            return JSONResponse(status_code=401, content={"error": "Sign in again"})
 
         user = self.db.validate_session(token)
         if not user:

@@ -538,7 +538,7 @@ function BlastRadiusList({ owner, repo }: { owner: string; repo: string }) {
   if (!hasInternal && !hasCrossRepo) {
     return (
       <p className="text-sm text-muted-foreground">
-        No dependencies detected yet. Mira detects dependencies via imports,
+        No dependencies detected yet. Kory detects dependencies via imports,
         Docker images, API endpoints, Terraform modules, and package references.
       </p>
     )

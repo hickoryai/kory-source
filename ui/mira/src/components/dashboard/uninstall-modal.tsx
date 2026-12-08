@@ -46,7 +46,7 @@ export function UninstallModal({
               <AlertTriangle className="h-5 w-5 text-destructive" />
             </div>
             <div>
-              <DialogTitle>Mira was uninstalled from {owner}</DialogTitle>
+              <DialogTitle>Kory was uninstalled from {owner}</DialogTitle>
               <DialogDescription>
                 What would you like to do with the existing data?
               </DialogDescription>

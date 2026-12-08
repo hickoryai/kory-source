@@ -526,6 +526,11 @@ class AppDatabase:
             self._sqlite_conn.execute(
                 "ALTER TABLE users ADD COLUMN last_login_at REAL NOT NULL DEFAULT 0"
             )
+        if "google_sub" not in user_cols:
+            self._sqlite_conn.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+        self._sqlite_conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub)"
+        )
         cols = {r[1] for r in self._sqlite_conn.execute("PRAGMA table_info(repos)").fetchall()}
         if "last_indexed_at" not in cols:
             self._sqlite_conn.execute(
@@ -605,6 +610,10 @@ class AppDatabase:
                 cur.execute(
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
                     "last_login_at DOUBLE PRECISION NOT NULL DEFAULT 0"
+                )
+                cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT")
+                cur.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub)"
                 )
                 cur.execute(
                     "ALTER TABLE repos ADD COLUMN IF NOT EXISTS last_indexed_at TIMESTAMPTZ"
@@ -767,6 +776,57 @@ class AppDatabase:
             row = cur.fetchone()
             return User(id=row[0], username=username, is_admin=is_admin, created_at=now)
 
+    def google_user(self, subject: str, email: str, is_admin: bool) -> User | None:
+        """Find a Google identity or link an existing username once."""
+        now = time.time()
+
+        def resolve(cur: Any, placeholder: str) -> User | None:
+            def execute(sql: str, params: tuple) -> Any:
+                return cur.execute(sql.replace("?", placeholder), params)
+
+            def find_subject() -> Any:
+                return execute(
+                    "SELECT id, username, theme FROM users WHERE google_sub = ?", (subject,)
+                ).fetchone()
+
+            row = find_subject()
+            if row is None:
+                execute(
+                    "INSERT INTO users (username, password_hash, google_sub, is_admin) "
+                    "VALUES (?, '!', ?, ?) ON CONFLICT DO NOTHING",
+                    (email, subject, is_admin),
+                )
+                # Only claim an existing username that has never been linked.
+                # The unique subject index prevents a second username from
+                # being linked to the same identity.
+                row = find_subject()
+                if row is None:
+                    try:
+                        execute(
+                            "UPDATE users SET google_sub = ? WHERE username = ? AND google_sub IS NULL",
+                            (subject, email),
+                        )
+                    except Exception as exc:
+                        from mira.registry.db import is_unique_violation
+
+                        if not is_unique_violation(exc):
+                            raise
+                    row = find_subject()
+                if row is None:
+                    return None
+            execute(
+                "UPDATE users SET is_admin = ?, last_login_at = ? WHERE id = ?",
+                (is_admin, now, row[0]),
+            )
+            return User(id=row[0], username=row[1], theme=row[2], is_admin=is_admin)
+
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            with self._sqlite_conn:
+                return resolve(self._sqlite_conn, "?")
+        with self._pg_cursor() as cur:
+            return resolve(cur, "%s")
+
     def authenticate(self, username: str, password: str) -> User | None:
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
@@ -802,8 +862,10 @@ class AppDatabase:
             self.update_password(user.id, password)
         return user
 
-    def create_session(self, user_id: int) -> str:
+    def create_session(self, user_id: int, *, google: bool = False) -> str:
         token = secrets.token_urlsafe(32)
+        if google:
+            token = "google." + token
         now = time.time()
         expires = now + SESSION_DURATION
         if self._backend == "sqlite":
