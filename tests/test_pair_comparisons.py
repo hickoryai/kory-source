@@ -1,0 +1,182 @@
+"""The pair comparison cache is optional, revision-bound, and reader-scoped."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from threading import Barrier
+
+import pytest
+
+from mira import registry
+from mira.registry.access import AccessContext
+from mira.registry.db import RegistryDB
+from mira.registry.mcp import handle_message
+from mira.registry.model import Actor
+from mira.registry.pair_comparisons import (
+    MAX_PAIRS,
+    get_pair_comparisons,
+    save_pair_comparison,
+)
+from mira.registry.service import Registry
+from tests.server_db import BACKENDS, fresh_database
+
+ACTOR = Actor("agent", "reader", "test-model")
+ACCESS = AccessContext(
+    principal="registry-jwt:reader", purpose="read", corpus_ids=frozenset({"private"})
+)
+
+
+def add_claim(reg, title, **fields):
+    record = reg._blank("decision", ACTOR)
+    record.update(title=title, **fields)
+    return reg._write(record, insert=True)
+
+
+def pair(reg, first, second):
+    groups = reg.live_set(ids=[first["id"], second["id"]], access=ACCESS)["groups"]
+    revisions = {
+        member["id"]: member["comparison_revision"]
+        for group in groups
+        for member in group["members"]
+    }
+    return {
+        "first_id": first["id"],
+        "first_revision": revisions[first["id"]],
+        "second_id": second["id"],
+        "second_revision": revisions[second["id"]],
+    }
+
+
+def verdict(pair_args, reason="The first clause limits the policy to one case."):
+    return {
+        **pair_args,
+        "subject_id": pair_args["first_id"],
+        "verdict": "narrows",
+        "reason": reason,
+    }
+
+
+@pytest.fixture
+def reg(tmp_path):
+    with closing(RegistryDB(path=str(tmp_path / "registry.db"))) as db:
+        yield Registry(db)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_concurrent_and_reversed_saves_keep_one_verdict(backend, tmp_path):
+    with ExitStack() as stack:
+        connection = (
+            {"path": str(tmp_path / "pairs.db")}
+            if backend == "sqlite"
+            else {"url": stack.enter_context(fresh_database(backend))}
+        )
+        reader, writer = [
+            Registry(stack.enter_context(closing(RegistryDB(**connection))), clock=lambda: 21.0)
+            for _ in range(2)
+        ]
+        a, b = [
+            add_claim(reader, title, corpus_id="private") for title in ("One case", "All cases")
+        ]
+        forward = pair(reader, a, b)
+        backward = pair(reader, b, a)
+        barrier = Barrier(2, timeout=10)
+
+        def save(reg, args):
+            barrier.wait()
+            return save_pair_comparison(reg, args, ACTOR, ACCESS)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(save, reader, verdict(forward, "First reason"))
+            two = pool.submit(
+                save, writer, {**verdict(backward, "Second reason"), "subject_id": a["id"]}
+            )
+            assert one.result() == two.result() == {"saved": True}
+
+        [saved] = get_pair_comparisons(reader, [forward, backward], ACCESS)["items"]
+        assert (saved["first_id"], saved["second_id"]) == tuple(sorted([a["id"], b["id"]]))
+        assert saved["subject_id"] == a["id"]
+        assert saved["verdict"] == "narrows"
+        assert saved["reason"] in {"First reason", "Second reason"}
+        assert saved["model"] == "test-model"
+        assert saved["compared_at"] == 21.0
+        assert save_pair_comparison(reader, verdict(forward, "Retry"), ACTOR, ACCESS) == {
+            "saved": True
+        }
+        assert get_pair_comparisons(reader, [backward], ACCESS) == {"items": [saved]}
+
+
+def test_edit_invalidates_only_pairs_with_that_record(reg):
+    a, b, c = [add_claim(reg, title) for title in ("a", "b", "c")]
+    before = [pair(reg, a, b), pair(reg, a, c), pair(reg, b, c)]
+    assert get_pair_comparisons(reg, before, ACCESS) == {"items": []}
+    for args in before:
+        assert save_pair_comparison(reg, verdict(args), ACTOR, ACCESS) == {"saved": True}
+
+    # A legacy record's text can change without bumping decision_revision or the clock.
+    reg.db.execute("UPDATE registry_objects SET body = ? WHERE id = ?", ("edited", a["id"]))
+    after = [pair(reg, a, b), pair(reg, a, c), pair(reg, b, c)]
+    assert before[2] == after[2]
+    assert before[:2] != after[:2]
+    [unchanged] = get_pair_comparisons(reg, before + after, ACCESS)["items"]
+    assert {unchanged["first_id"], unchanged["second_id"]} == {b["id"], c["id"]}
+    assert save_pair_comparison(reg, verdict(before[0]), ACTOR, ACCESS) == {"saved": False}
+    for args in after[:2]:
+        assert save_pair_comparison(reg, verdict(args), ACTOR, ACCESS) == {"saved": True}
+    assert len(get_pair_comparisons(reg, after, ACCESS)["items"]) == 3
+
+
+async def test_mcp_access_validation_and_failure(reg, monkeypatch):
+    a = add_claim(reg, "legacy")
+    b = add_claim(reg, "private", corpus_id="private")
+    args = pair(reg, a, b)
+    monkeypatch.setattr(registry, "get_registry", lambda: reg)
+    access = ACCESS
+    monkeypatch.setattr("mira.registry.mcp.context_for_actor", lambda actor: access)
+
+    async def call(name, arguments, actor=ACTOR):
+        reply = await handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+            actor,
+        )
+        return reply["result"]
+
+    save = "save_pair_comparison"
+    lookup = "get_pair_comparisons"
+    assert (await call(save, verdict(args)))["structuredContent"] == {"saved": True}
+    assert (await call(lookup, {"pairs": [args]}))["structuredContent"]["items"]
+    assert (await call(lookup, {"pairs": [args] * (MAX_PAIRS + 1)}))["isError"]
+    assert (await call(save, {**verdict(args), "subject_id": "unrelated"}))["isError"]
+
+    human = Actor("human", ACTOR.sub)
+    assert (await call(save, verdict(args), human))["isError"]
+
+    access = AccessContext(
+        principal="registry-jwt:other", purpose="read", corpus_ids=ACCESS.corpus_ids
+    )
+    assert (await call(lookup, {"pairs": [args]}))["structuredContent"] == {"items": []}
+    access = AccessContext(
+        principal=ACCESS.principal, purpose="read", corpus_ids=frozenset({"other"})
+    )
+    assert (await call(lookup, {"pairs": [args]}))["structuredContent"] == {"items": []}
+    assert (await call(save, verdict(args)))["structuredContent"] == {"saved": False}
+    access = AccessContext()
+    for name, payload in ((lookup, {"pairs": [args]}), (save, verdict(args))):
+        denied = await call(name, payload)
+        assert denied["isError"]
+        assert denied["content"] == [{"type": "text", "text": "not found"}]
+
+    access = ACCESS
+    execute = reg.db.execute
+
+    def fail_insert(sql, params=()):
+        if sql.startswith("INSERT INTO registry_pair_comparisons"):
+            raise RuntimeError("database unavailable")
+        return execute(sql, params)
+
+    monkeypatch.setattr(reg.db, "execute", fail_insert)
+    assert (await call(save, verdict(args)))["structuredContent"] == {"saved": False}
+    assert (await call(lookup, {"pairs": [args]}))["structuredContent"]["items"]
