@@ -180,7 +180,10 @@ def test_what_a_person_asked_for_is_not_flagged(row: dict[str, Any]) -> None:
 
 def test_pasted_rule_text_is_never_the_change() -> None:
     row = addition(behavior="")
-    assert section([row]) == "## Decisions\n\nNo decision changes."
+    text = section([row])
+    assert "New behavior nobody asked for (does not block)" in text
+    assert "What this PR adds: The review did not describe this change in plain words." in text
+    assert "A failed write is the same" not in text
     text = section([conflict(behavior="")])
     assert "What this PR changes: The review did not describe this change in plain words." in text
     assert "does not grant engineers" not in text
@@ -207,8 +210,10 @@ def pr_15016_rows() -> list[dict[str, Any]]:
 
 def test_one_note_per_behavior_change() -> None:
     text = section(pr_15016_rows())
-    assert text.count("New behavior nobody asked for") == 1
+    # One note for the described change, one for the undescribed pasted clauses.
+    assert text.count("New behavior nobody asked for") == 2
     assert "What this PR adds: A decision conflict is noted" in text
+    assert text.count("What this PR adds: The review did not describe this change") == 1
     assert "Closest thing a person asked for: Ada Example" in text
     assert "Do not ask a person" not in text
     assert "asks people to pick" not in text

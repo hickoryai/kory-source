@@ -674,9 +674,7 @@ _NOT_DESCRIBED = "The review did not describe this change in plain words."
 
 def _is_new_behavior(row: dict[str, Any]) -> bool:
     """A person asked for it, or said yes to it: that is not new behavior."""
-    if row.get("requested") is True or row.get("approval") == "human":
-        return False
-    return _behavior(row) != ""
+    return row.get("requested") is not True and row.get("approval") != "human"
 
 
 def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
@@ -702,8 +700,8 @@ def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
 
 def _merge_addition(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
     behavior = _behavior(row)
-    key = _behavior_key(behavior)
     closest = _closest(row)
+    key = _behavior_key(behavior) if behavior else "\1" + _addition_chooser(row) + "\1" + closest
     for note in notes:
         if note["key"] == key:
             if closest and closest not in note["closest"]:
@@ -734,7 +732,7 @@ def _conflict_note(note: dict[str, Any]) -> str:
 def _addition_note(note: dict[str, Any]) -> str:
     lines = [
         "\u2139\ufe0f New behavior nobody asked for (does not block)",
-        f"What this PR adds: {note['behavior']}",
+        f"What this PR adds: {note['behavior'] or _NOT_DESCRIBED}",
         f"Chosen by: {note['chooser'] or 'not recorded'}",
     ]
     lines.extend(f"Closest thing a person asked for: {text}" for text in note["closest"])

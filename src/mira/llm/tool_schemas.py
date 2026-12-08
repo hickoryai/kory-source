@@ -61,7 +61,8 @@ SUBMIT_REVIEW_TOOL = {
                                     "security policy, or ambiguous intent), start with a line "
                                     "'HUMAN ATTENTION:'. Never use it about how the reviewer "
                                     "sorts or prints decisions (decision rows, verdict names, "
-                                    "the Decisions section); file an ordinary finding instead."
+                                    "the Decisions section); file an ordinary finding instead. "
+                                    "Never ask a person to choose a cap or a limit."
                                 ),
                             },
                             "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},

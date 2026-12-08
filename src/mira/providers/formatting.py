@@ -129,7 +129,7 @@ def format_key_issues(key_issues: list[KeyIssue]) -> str:
     rows: list[str] = []
     for ki in key_issues:
         issue = strip_check_status(ki.issue, keep_file_defects=is_ci_config_path(ki.path))
-        if not issue.strip():
+        if not issue.strip() or "HUMAN ATTENTION" in issue.upper():
             continue
         rows.append(f"| :red_circle: | {issue} | `{ki.path}:{ki.line}` |")
     if not rows:
@@ -139,9 +139,7 @@ def format_key_issues(key_issues: list[KeyIssue]) -> str:
         "",
         "### Key Issues",
         "",
-        "Handle each row before the other findings. The location is the file and line to change. "
-        "A fix that starts with `HUMAN ATTENTION:` needs a human decision: tell the human, "
-        "and do not edit that code until the human answers.",
+        "Handle each row before the other findings. The location is the file and line to change.",
         "",
         "| | Fix | Location |",
         "|---|---|---|",
@@ -187,6 +185,7 @@ def _location(comment: ReviewComment) -> str:
     return f"{comment.path}:{comment.line}"
 
 
+ATTENTION_NOTE = "\u2139\ufe0f For information, does not block:"
 _HUMAN_ATTENTION_LINE = re.compile(r"^HUMAN ATTENTION:\s*(.*)$", re.IGNORECASE)
 
 
@@ -221,7 +220,8 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
 
     Category, severity, and title stay on the lines parsers already read.
     ``HUMAN ATTENTION:`` is hoisted to the first line when the finding needs a
-    human decision. The bot login in the reject line is the posting identity.
+    human decision, and is posted as a note that does not block. No line asks a
+    person to reply to the bot.
     """
     label = _CATEGORY_DISPLAY.get(comment.category, ("\U0001f4cc", "Note"))[1]
     badge = _SEVERITY_BADGE.get(comment.severity, "")
@@ -235,6 +235,9 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
     if not any(part.strip() for part in (title, body_in, prompt_in, suggestion_in)):
         return ""
     attention, cleaned = _hoist_human_attention(body_in, prompt_in)
+    if attention:
+        # A human-decision finding is never a Blocker.
+        badge = _SEVERITY_BADGE[Severity.NITPICK]
     body_text = cleaned[0]
     prompt_text = cleaned[1]
 
@@ -243,7 +246,9 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
     # would otherwise run together on one line on GitLab.
     parts: list[str] = []
     if attention:
-        parts.append(attention)
+        # A person cannot answer the reviewer here. The finding is a note.
+        rest = attention[len("HUMAN ATTENTION:") :].strip()
+        parts.append(f"{ATTENTION_NOTE} {rest}".rstrip())
         parts.append("")
     parts.append(f"**{label}**" + ("  " if badge else ""))
     if badge:
@@ -294,10 +299,5 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
             "</details>"
         )
 
-    parts.append("")
-    parts.append(
-        f"Apply the fix at `{_location(comment)}` unless a human has rejected it. "
-        f"To reject it, reply `@{bot_name} reject` on this comment."
-    )
-
+    del bot_name
     return "\n".join(parts)

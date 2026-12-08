@@ -397,11 +397,7 @@ class TestWalkthroughToMarkdown:
         md = result.to_markdown()
         assert "## Kory Source PR Walkthrough" in md
         assert "Added new features." in md
-        lines = md.split("\n")
-        assert "---" in lines, "Expected separator '---' in markdown output"
-        separator_idx = len(lines) - 1 - lines[::-1].index("---")
-        footer_text = "\n".join(lines[separator_idx:])
-        assert "@miracodeai help" in footer_text
+        assert "@miracodeai" not in md
 
     def test_with_sequence_diagram(self):
         result = WalkthroughResult(
@@ -444,21 +440,12 @@ class TestWalkthroughToMarkdown:
         md = result.to_markdown()
         assert "/5" not in md
 
-    def test_help_footer(self):
+    def test_no_footer_tells_a_person_to_reply_to_the_bot(self):
         result = WalkthroughResult(summary="Footer test.")
-        md = result.to_markdown()
-        lines = md.split("\n")
-        assert "---" in lines, "Expected separator '---' in markdown output"
-        separator_idx = len(lines) - 1 - lines[::-1].index("---")
-        footer_text = "\n".join(lines[separator_idx:])
-        assert "`@miracodeai help`" in footer_text
-        assert "available commands and usage tips" in footer_text
-
-    def test_help_footer_custom_bot_name(self):
-        result = WalkthroughResult(summary="Footer test.")
-        md = result.to_markdown(bot_name="mybot")
-        assert "`@mybot help`" in md
-        assert "@miracodeai" not in md
+        for md in (result.to_markdown(), result.to_markdown(bot_name="mybot")):
+            assert "@miracodeai" not in md
+            assert "@mybot" not in md
+            assert "available commands" not in md
 
     def test_contains_walkthrough_marker(self):
         result = WalkthroughResult(summary="Test.")

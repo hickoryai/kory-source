@@ -52,10 +52,11 @@ def test_summary_and_inline_comment_do_not_say_mira() -> None:
         # The posting login stays `miracodeai`. The reviewer name must not.
         scrubbed = re.sub(r"miracodeai", "", text, flags=re.IGNORECASE)
         assert "mira" not in scrubbed.lower()
-    assert inline.startswith("HUMAN ATTENTION:")
+    assert inline.startswith("\u2139\ufe0f For information, does not block: ask which status")
     assert "Fix `src/app.py:12-14`." in inline
     assert "Expected: the handler rejects a null id." in inline
-    assert "reply `@miracodeai reject` on this comment." in inline
+    assert "reject` on this comment" not in inline
+    assert "Blocker" not in inline
     assert is_review_summary_body(summary)
     assert is_review_summary_body("**Mira Review Summary**\n\nOlder review.")
 

@@ -309,7 +309,8 @@ async def test_handle_comment_help_posts_command_list(
     posted = mock_provider.post_comment.call_args[0][1]
     assert posted.startswith("### Kory Source commands")
     assert "@mira-bot review" in posted
-    assert "@mira-bot reject" in posted
+    # No text tells a person to reply to the bot on a finding.
+    assert "reject" not in posted
     # Help must not invoke the LLM (no diff fetch, no question reply).
     mock_llm.complete.assert_not_awaited()
 

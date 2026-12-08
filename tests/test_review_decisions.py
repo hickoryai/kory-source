@@ -835,9 +835,11 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     assert "contradicted-without-approval" not in section
     assert "reg_" not in section
     assert "approval" not in section.lower()
-    # The extrapolation has no plain behavior sentence. Its pasted clause is not shown.
+    # The extrapolation has no plain behavior sentence. It still prints, with the
+    # placeholder, and its pasted clause is not shown.
     assert "adds a second approval store" not in section
-    assert "New behavior" not in section
+    assert "New behavior nobody asked for (does not block)" in section
+    assert "What this PR adds: The review did not describe this change in plain words." in section
     assert result.comments == [existing]
     assert not any(comment.source_pass == "decisions" for comment in result.comments)
     body = _review_body(result, HEAD, "gate")

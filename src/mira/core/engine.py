@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 from mira.analysis.severity import classify_severity
 from mira.auto_review.author_self_review import prepare_author_self_review
 from mira.config import MiraConfig
+from mira.core.attention import attention_as_notes
 from mira.core.chunker import chunk_files
 from mira.core.context import expand_context
 from mira.core.diff_parser import parse_diff
@@ -1704,6 +1705,7 @@ class ReviewEngine:
 
         if self.registry_context:
             final_comments = await finish_registry(self, final_comments)
+        final_comments, all_key_issues = attention_as_notes(final_comments, all_key_issues)
         all_key_issues = _drop_orphan_key_issues(all_key_issues, final_comments)
 
         if self.config.review.include_summary:

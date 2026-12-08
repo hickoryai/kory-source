@@ -120,9 +120,6 @@ def _help_message(bot_name: str) -> str:
         f"| `@{bot_name} resume` | Resume Kory Source on a paused PR and re-review the latest diff. |\n"
         f"| `@{bot_name} help` | Show this message. Aliases: `?`, `commands`. |\n"
         f"| `@{bot_name} <anything else>` | Ask a free-form question about the PR. Kory Source will reply inline using the PR diff as context. |\n\n"
-        f"On an inline review comment Kory Source posted, reply with `@{bot_name} reject` "
-        f"(aliases: `dismiss`, `resolve`, `ignore`) to mark the thread resolved and "
-        f"teach Kory Source not to make similar suggestions in the future.\n\n"
         f"To skip a PR entirely, include `@{bot_name} ignore` in the PR body.\n"
     )
 

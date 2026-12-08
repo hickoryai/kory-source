@@ -356,8 +356,7 @@ class WalkthroughResult:
             parts.append("")
             parts.append(
                 "This PR is large enough that some files were skipped to keep the "
-                "review focused on the highest-priority changes. To review the rest, "
-                f"comment `@{bot_name} review-rest` on this PR."
+                "review focused on the highest-priority changes."
             )
             parts.append("")
             parts.append("**Skipped:**")
@@ -394,12 +393,6 @@ class WalkthroughResult:
             parts.append(failure_notice)
             parts.append("")
             parts.append("</details>")
-
-        parts.append("")
-        parts.append("---")
-        parts.append(
-            f"> Comment `@{bot_name} help` to get the list of available commands and usage tips."
-        )
 
         return "\n".join(parts)
 

@@ -55,8 +55,7 @@ function isReview(input) {
 }
 
 function isNewBehavior(row) {
-  if (row.requested === true || row.approval === "human") return false;
-  return behavior(row) !== "";
+  return row.requested !== true && row.approval !== "human";
 }
 
 function mergeConflict(notes, row) {
@@ -75,8 +74,8 @@ function mergeConflict(notes, row) {
 
 function mergeAddition(notes, row) {
   const change = behavior(row);
-  const key = behaviorKey(change);
   const near = closest(row);
+  const key = change ? behaviorKey(change) : "\u0001" + additionChooser(row) + "\u0001" + near;
   for (const note of notes) {
     if (note.key === key) {
       if (near && !note.closest.includes(near)) note.closest.push(near);
@@ -100,7 +99,7 @@ function conflictNote(note) {
 function additionNote(note) {
   const lines = [
     "ℹ️ New behavior nobody asked for (does not block)",
-    `What this PR adds: ${note.behavior}`,
+    `What this PR adds: ${note.behavior || NOT_DESCRIBED}`,
     `Chosen by: ${note.chooser || "not recorded"}`,
   ];
   for (const text of note.closest) lines.push(`Closest thing a person asked for: ${text}`);
