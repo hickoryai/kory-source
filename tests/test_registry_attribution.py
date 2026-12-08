@@ -205,6 +205,9 @@ def test_a_bot_note_or_an_agent_authored_line_states_an_agent_author(text):
         # A sentence that mentions the marker is not a stamp.
         "I saw provenance: agent-authored on the ticket.",
         "Fix provenance: agent-authored handling.",
+        "Fix provenance: agent-authored.",
+        "Client: Acme Corp",
+        "\U0001f916 I tested the robot integration.",
         "The bot stamp provenance: agent-authored does not apply.",
         "The docs call this provenance: agent-authored.",
         "See provenance: agent-authored below.",
@@ -214,6 +217,7 @@ def test_a_person_s_own_text_stays_human(text):
     account = attr.github_account("ev", {"login": "pat", "id": 1, "type": "User"})
     found = attr.markers(text)
     assert not attr.agent_authored(found)
+    assert not any(a.role == "decision_author" for a in attr.from_markers("ev", found))
     assert attr.author_from_account(account, found).values["actor_kind"] == "human"
     assert attr.stated_author(account, found) == ("human", "pat")
 
@@ -230,6 +234,7 @@ def test_an_unknown_or_bot_account_is_never_a_human_author():
     [
         "Example Tool provenance: agent-authored, not human-approved. Authority: the plan.",
         "Example Tool provenance: agent-authored",
+        "some tool provenance: agent-authored",
         "kory-source provenance: agent-authored.",
         "claude provenance: agent-authored",
         "Provenance: agent-authored",

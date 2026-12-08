@@ -261,22 +261,20 @@ _GENERATED_WITH = re.compile(
     r"generated with \[?(?P<client>[A-Za-z][\w .-]*?)\]?(?:\(|\s*$)", re.I | re.M
 )
 _AGENT_NAMES = re.compile(r"\b(claude|codex|gpt|copilot|gemini|cursor|devin|kory)\b", re.I)
-# A note that opens with a robot emoji, and a line "<tool> provenance: agent-authored".
+# A note that opens with the bot-note prefix, and a line "<tool> provenance: agent-authored".
 # Both say an agent wrote the text, whichever account posted it.
-_BOT_NOTE = re.compile(r"\A\s*\U0001F916[^\n]*")
+_BOT_NOTE = re.compile(r"\A\s*\U0001F916\ufe0f?[ \t]+Bot note:[^\n]*", re.I)
 # The stamp is a line of its own: an optional tool name, the marker, then the end of
 # the line or a comma or period. A sentence that mentions the marker is not a stamp.
-_TOOL_WORD = r"(?:[A-Z][\w.-]*|[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)+)"
 _AGENT_AUTHORED = re.compile(
     r"^[ \t]*(?!(?i:see|note|update|read|reads|the|this|that|please|for|a|an|i|we|it)\b)"
-    rf"(?:[\w.-]+[ \t]+|(?:{_TOOL_WORD}[ \t]+){{2,4}})?"
+    r"(?:(?P<tool>[\w.-]+(?:[ \t]+[\w.-]+){0,3})[ \t]+)?"
     r"(?i:provenance[ \t]*:[ \t]*agent-authored)(?=[ \t]*$|[,.])[^\n]*$",
     re.M,
 )
 # Marker keys that state an agent author. ``co-authored-by`` counts only for an agent name.
 AGENT_AUTHOR_KEYS = (
     "model",
-    "client",
     "generated-with",
     "generated-by",
     "bot-note",
@@ -304,13 +302,30 @@ def markers(text: str) -> list[Marker]:
     if note:
         found.append(Marker("bot-note", "", note.group(0).strip(), note.start()))
     for m in _AGENT_AUTHORED.finditer(text or ""):
+        tool = m["tool"] or ""
+        if (
+            tool
+            and len(tool.split()) == 1
+            and not (_AGENT_NAMES.fullmatch(tool) or re.fullmatch(r"\w+(?:[._-]\w+)+", tool))
+        ):
+            continue
         found.append(Marker("agent-authored", "", m.group(0).strip(), m.start()))
     return found
 
 
 def agent_authored(found: list[Marker]) -> bool:
     """The text states that an agent wrote it."""
-    return bool(agent_coauthors(found)) or any(m.key in AGENT_AUTHOR_KEYS for m in found)
+    return bool(agent_coauthors(found) or client_markers(found)) or any(
+        m.key in AGENT_AUTHOR_KEYS for m in found
+    )
+
+
+def client_markers(found: list[Marker]) -> list[Marker]:
+    return [
+        m
+        for m in found
+        if m.key == "client" and (normalize_client(m.value) or _AGENT_NAMES.search(m.value))
+    ] + [m for m in found if m.key == "generated-with"]
 
 
 def agent_coauthors(found: list[Marker]) -> list[Marker]:
@@ -331,13 +346,13 @@ def from_markers(
         by_key.setdefault(m.key, []).append(m)
     agents = agent_coauthors(found)
     model_markers = by_key.get("model", [])
-    client_markers = by_key.get("client", []) + by_key.get("generated-with", [])
+    clients = client_markers(found)
     stated_agent = (
         by_key.get("generated-by", [])
         + by_key.get("bot-note", [])
         + by_key.get("agent-authored", [])
     )
-    if agents or model_markers or client_markers or stated_agent:
+    if agents or model_markers or clients or stated_agent:
         attr = Attribution(
             "decision_author",
             evidence_id,
@@ -349,7 +364,7 @@ def from_markers(
             "actor_kind",
             "bot",
             "stated",
-            pointer=(agents or model_markers or client_markers or stated_agent)[0].quote,
+            pointer=(agents or model_markers or clients or stated_agent)[0].quote,
         )
         if agents:
             name = _EMAIL.sub("", agents[0].value).strip()
@@ -371,8 +386,8 @@ def from_markers(
                 attr.unknown(name, "no model named in the source")
         for m in by_key.get("provider", [])[:1]:
             attr.set("original_provider", m.value, "stated", pointer=m.quote)
-        if client_markers:
-            m = client_markers[0]
+        if clients:
+            m = clients[0]
             attr.set("original_client", m.value, "stated", pointer=m.quote)
             client = normalize_client(m.value)
             if client:
