@@ -214,8 +214,9 @@ class OwnerCorrections:
         """What a verdict does to the earlier record: ``(outcome, reason)``.
 
         Option A: a later owner correction retires only the owner's own earlier
-        records and agent records. A teammate's human record gets a conflict
-        link a person reviews.
+        records and records known to be an agent's (author_kind agent or a
+        bot_proposal tier). A teammate's record, and one whose author is
+        unknown, gets a conflict link a person reviews.
         """
         if verdict["relation"] == "none":
             return "none", "compatible"
@@ -223,8 +224,11 @@ class OwnerCorrections:
             return "below_threshold", f"{verdict['relation']} at {verdict['confidence']:.2f}"
         if old_is_owner:
             return "superseded", "owner's own earlier record"
-        if old.get("author_kind") != "human":
+        if old.get("author_kind") == "agent" or old.get("authority_tier") == "bot_proposal":
             return "superseded", "agent record"
+        if old.get("author_kind") != "human":
+            # Not known to be an agent: a person reviews it, like a teammate.
+            return "conflict", "unknown author; a person reviews it"
         return "conflict", "another person's record; a person reviews it"
 
     def _record(

@@ -73,6 +73,7 @@ def imported(
     status: str = "proposed",
     ticket: str = "HAI-1",
     verified: bool = True,
+    tier: str | None = None,
 ) -> dict:
     """A claim stored the way an importer stores it: object, statement evidence, account."""
     obj = reg._blank("decision", IMPORTER)
@@ -87,7 +88,9 @@ def imported(
         source_id=f"{source}:{text}",
         ticket=ticket,
         decided_at=at,
-        authority_tier="explicit_human" if author_kind == "human" else "bot_proposal",
+        authority_tier=tier
+        if tier is not None
+        else ("explicit_human" if author_kind == "human" else "bot_proposal"),
     )
     obj = reg._write(obj, insert=True)
     store = ProvenanceStore(reg)
@@ -348,3 +351,22 @@ def test_the_correction_run_uses_the_existing_worker_admission(reg):
     assert not store.admitted(store.get(work_id))
     with pytest.raises(AccessDenied):
         store.enqueue(run_row["run_id"], rp.CORPUS, body, time.time() + 100)
+
+
+@pytest.mark.parametrize("author_kind", ["", "unknown"])
+def test_a_record_of_unknown_author_gets_a_conflict_link_not_a_retirement(reg, author_kind):
+    unknown = imported(
+        reg,
+        "Use region east.",
+        source="linear",
+        who=MATE_LINEAR,
+        at=100,
+        author_kind=author_kind,
+        tier="",
+    )
+    later = imported(reg, "Do not use region east.", source="linear", who=OWNER_LINEAR, at=200)
+    run(reg, Judge())
+    assert reg.get(unknown["id"])["status"] == "proposed"
+    [rel] = reg.relationships(later["id"], direction="out", type="conflicts_with")
+    assert (rel["target_id"], rel["status"]) == (unknown["id"], "proposed")
+    assert not reg.relationships(later["id"], direction="out", type="supersedes")
