@@ -139,16 +139,17 @@ export function RegistryPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Registry</h1>
         <p className="text-sm text-muted-foreground">
-          Work, decisions, rules, constraints, and requirements. Agents propose. Only a person
-          approves; a merge records realization, never approval. Only approved objects reach a
-          review. Imported history is visible only to approved corpus readers.
+          Work, decisions, rules, constraints, and requirements. Each record says whether a person
+          or an agent said it, decided when it is written. A merge records realization. Proposed
+          and approved records reach a review. Imported history is visible only to approved corpus
+          readers.
         </p>
       </div>
       {actionError && <p className="text-sm text-destructive">{actionError}</p>}
 
       <Tabs defaultValue="queue">
         <TabsList>
-          <TabsTrigger value="queue">Approval queue</TabsTrigger>
+          <TabsTrigger value="queue">Proposals</TabsTrigger>
           <TabsTrigger value="work">Work</TabsTrigger>
           <TabsTrigger value="concepts">Concepts</TabsTrigger>
           <TabsTrigger value="anchors">Anchors</TabsTrigger>
@@ -183,15 +184,6 @@ export function RegistryPage() {
                       </Button>
                       <Button size="sm" variant="outline" onClick={() => run(() => registryApi.resolve(obj.id, "defer"))}>
                         Defer
-                      </Button>
-                    </>
-                  ) : isAdmin ? (
-                    <>
-                      <Button size="sm" onClick={() => run(() => registryApi.approve(obj.id))}>
-                        Approve
-                      </Button>
-                      <Button size="sm" variant="outline" onClick={() => run(() => registryApi.reject(obj.id))}>
-                        Reject
                       </Button>
                     </>
                   ) : null}

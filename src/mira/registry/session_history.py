@@ -141,7 +141,7 @@ def _object(data: bytes) -> dict:
 
 
 REPO_NAME = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}\Z)[A-Za-z0-9_.-]+")
-META_KEYS = {"session", "model", "branch", "ticket", "repo", "spawned"}
+META_KEYS = {"session", "model", "branch", "ticket", "repo", "spawned", "spawned_by"}
 
 
 def _label(value: Any) -> str:
@@ -236,6 +236,8 @@ def _sidecar(path: Path) -> dict[str, str]:
         "repo": repo if REPO_NAME.fullmatch(repo) else "",
         # A session another agent spawned opens with that agent's brief.
         "spawned": "true" if _label(meta.get("spawnedBy")) else "",
+        # The parent session, so a child can be walked to the session that spawned it.
+        "spawned_by": _label(meta.get("spawnedBy")),
     }
     return {key: value for key, value in fields.items() if value}
 
@@ -326,7 +328,11 @@ def _write_bundle(
                 _write_file(bundle, system, source_id, data, text, meta, excluded=excluded)
             )
             if answers:
-                answer_meta = {key: value for key, value in meta.items() if key != "spawned"}
+                answer_meta = {
+                    key: value
+                    for key, value in meta.items()
+                    if key not in ("spawned", "spawned_by")
+                }
                 for request, answer in answers.items():
                     answer_id = f"{source_id}/answers/{digest(_json_bytes(request))}"
                     files.append(
@@ -434,6 +440,7 @@ class BundleEntry:
             or not all(_label(value) for value in self.meta.values())
             or ("repo" in self.meta and not REPO_NAME.fullmatch(self.meta["repo"]))
             or self.meta.get("spawned", "true") != "true"
+            or ("spawned_by" in self.meta and "spawned" not in self.meta)
         ):
             raise ValueError("invalid file entry")
 
@@ -495,6 +502,7 @@ class BundleFile:
             source_labels={
                 "branch": meta.get("branch"),
                 "branch_state": "stated" if meta.get("branch") else "unknown",
+                **({"spawned_by": meta["spawned_by"]} if meta.get("spawned_by") else {}),
             },
             source_created_at=next((span.timestamp for span in spans if span.timestamp), 0.0),
         )

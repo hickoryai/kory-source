@@ -20,7 +20,8 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
 from mira.registry.access import AccessDenied, context_for_actor
-from mira.registry.auth import AuthError, actor_from_header
+from mira.registry.auth import AuthError, verify_header
+from mira.registry.decision_evidence import Evidence, trusted_evidence
 from mira.registry.model import Actor, RegistryError
 from mira.registry.pair_comparisons import (
     VERDICTS,
@@ -68,10 +69,14 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
 TOOLS = [
     _tool(
         "put_decision",
-        "Record a proposed decision, rule, constraint, requirement, or concept. Needs the "
-        "session and branch so PR events can realize it. Confidence, status, decided_by, "
-        "pr, and merge_commit are derived; values you send for them are ignored. Returns "
-        "any conflict with an approved object, with the quoted clause on each side.",
+        "Record a decision, rule, constraint, requirement, or concept. Needs the session "
+        "and branch so PR events can realize it. Confidence, status, author, decided_by, "
+        "pr, and merge_commit are derived; values you send for them are ignored. The "
+        "server labels the record as a person's or as yours. Without source, it searches "
+        "every quoted span in the title, summary, body, and rationale against what a "
+        "person typed or picked in this session and the sessions that spawned it. With "
+        "quote and source, it checks only that pair. Returns any conflict with a live "
+        "object, with the quoted clause on each side.",
         {
             "kind": {
                 "type": "string",
@@ -90,6 +95,12 @@ TOOLS = [
             "basis": {"type": "string", "enum": ["statement", "repository_analysis"]},
             "concepts": _STRS,
             "anchors": {"type": "array", "items": _ANCHOR},
+            "quote": {"type": "string", "description": "Optional. The person's exact words."},
+            "source": {
+                "type": "string",
+                "description": "Optional, with quote: session:<id>#<event>, a Linear issue "
+                "or comment URL, or a GitHub comment URL.",
+            },
         },
         ["title", "session", "branch", "repo"],
     ),
@@ -312,7 +323,7 @@ TOOLS = [
 ]
 
 
-async def call_tool(name: str, args: dict, actor: Actor) -> Any:
+async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
     from mira.registry import get_registry
 
     reg = get_registry()
@@ -341,7 +352,7 @@ async def call_tool(name: str, args: dict, actor: Actor) -> Any:
             expected_head_sha=args.get("expected_head_sha") or None,
         )
     if name == "put_decision":
-        return await reg.put_object(args, actor)
+        return await reg.put_object(args, actor, evidence=evidence, access=access)
     if name == "search_decisions":
         items, has_more = reg.search_page(
             str(args.get("query") or ""),
@@ -423,7 +434,7 @@ def _error(msg_id: Any, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
 
 
-async def handle_message(msg: Any, actor: Actor) -> dict | None:
+async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> dict | None:
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "method" not in msg:
         return _error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request")
     method, msg_id = msg["method"], msg.get("id")
@@ -452,7 +463,8 @@ async def handle_message(msg: Any, actor: Actor) -> dict | None:
         if name not in {t["name"] for t in TOOLS}:
             return _error(msg_id, -32602, f"unknown tool {name}")
         try:
-            value = await call_tool(name, params.get("arguments") or {}, actor)
+            evidence = trusted_evidence(params, claims) if name == "put_decision" else None
+            value = await call_tool(name, params.get("arguments") or {}, actor, evidence)
         except (RegistryError, KeyError, ValueError) as exc:
             if isinstance(exc, AccessDenied):
                 text = "not found"  # uniform: says nothing about what exists
@@ -480,7 +492,7 @@ async def handle_message(msg: Any, actor: Actor) -> dict | None:
 @router.post("/mcp")
 async def mcp_post(request: Request) -> Response:
     try:
-        actor = actor_from_header(request.headers.get("authorization", ""))
+        actor, claims = verify_header(request.headers.get("authorization", ""))
     except AuthError as exc:
         return JSONResponse(
             {"error": str(exc)},
@@ -492,9 +504,11 @@ async def mcp_post(request: Request) -> Response:
     except ValueError:
         return JSONResponse(_error(None, -32700, "parse error"), status_code=400)
     if isinstance(body, list):
-        replies = [r for r in [await handle_message(m, actor) for m in body] if r is not None]
+        replies = [
+            r for r in [await handle_message(m, actor, claims) for m in body] if r is not None
+        ]
         return JSONResponse(replies) if replies else Response(status_code=202)
-    reply = await handle_message(body, actor)
+    reply = await handle_message(body, actor, claims)
     return JSONResponse(reply) if reply is not None else Response(status_code=202)
 
 

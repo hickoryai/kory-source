@@ -1,0 +1,229 @@
+"""Who said a recorded decision: a person, or the agent that recorded it.
+
+``put_decision`` labels a record at write time. The model never supplies the
+label. Two inputs can make a record a person's:
+
+- A trusted session chain. The gateway that holds the caller's session forwards
+  the person events of the record session and of each parent session in
+  ``params._meta["<prefix>/decisionEvidence"]``. It is trusted only when the
+  verified registry JWT carries ``decision_evidence_sha256`` equal to the
+  SHA-256 of the value's canonical JSON (``json.dumps(value, sort_keys=True,
+  separators=(",", ":"), ensure_ascii=False)``, UTF-8). Anything else is
+  ignored. The forwarder sends only person events, current session first.
+- A trusted source store. A Linear or GitHub URL names a stored source
+  revision whose own attribution says a person wrote it, with no agent marker.
+
+Matching compares case and whitespace exactly after trimming the quote's
+outer whitespace. Offsets are Unicode code points into the original event
+text, end exclusive.
+
+Missing, malformed or untrusted evidence is no match. Nothing here raises.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from mira.registry.access import session_subject
+
+META_NAME = "decisionEvidence"
+CLAIM = "decision_evidence_sha256"
+_QUOTED = re.compile(r'"([^"\n]+)"|“([^”]+)”|(?<!\w)\x27([^\x27\n]+)\x27(?!\w)|‘([^’]+)’')
+_SESSION_SOURCE = re.compile(r"session:([^#]+)#([^:]+)(?::(\d+)-(\d+))?")
+_AGENT_KINDS = {"bot", "agent", "automation"}
+# Constant statements: the only values are bound parameters.
+_REVISION_BY_URL = (
+    "SELECT evidence_id FROM registry_source_revisions WHERE source_url = ? "  # noqa: S608
+    "AND source_system IN ('linear', 'github') AND availability = 'available' "
+    "ORDER BY source_updated_at DESC, observed_at DESC LIMIT 1"
+)
+_AUTHORS = (
+    "SELECT actor_kind, normalized_identity, original_identity "  # noqa: S608
+    "FROM registry_attributions WHERE evidence_id = ? AND role = 'decision_author'"
+)
+
+
+@dataclass(frozen=True)
+class Event:
+    session: str
+    event: str
+    text: str
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """A verified chain: person events of a session and its parents, current first."""
+
+    session: str
+    subject: str
+    events: tuple[Event, ...]
+
+
+@dataclass(frozen=True)
+class Match:
+    author: str
+    source_url: str
+    quote: str
+
+
+def canonical_sha256(value: Any) -> str:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _meta_value(meta: Any) -> Any:
+    """The one ``<prefix>/decisionEvidence`` value, or None when absent or ambiguous."""
+    if not isinstance(meta, dict):
+        return None
+    keys = [k for k in meta if isinstance(k, str) and k.rpartition("/")[2] == META_NAME]
+    return meta[keys[0]] if len(keys) == 1 else None
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def trusted_evidence(params: Any, claims: dict | None) -> Evidence | None:
+    """The forwarded chain when the verified token binds it, else None."""
+    try:
+        expected = _text((claims or {}).get(CLAIM)).lower()
+        value = _meta_value(params.get("_meta") if isinstance(params, dict) else None)
+        if not expected or value is None:
+            return None
+        if not hmac.compare_digest(canonical_sha256(value), expected):
+            return None
+        if not isinstance(value, dict) or not isinstance(value.get("events"), list):
+            return None
+        session = _text(value.get("session")).strip()
+        subject = session_subject(value.get("subject"))
+        if not (session and subject):
+            return None
+        events = []
+        for e in value["events"]:
+            if not isinstance(e, dict):
+                return None
+            event = Event(_text(e.get("session")), _text(e.get("event")), _text(e.get("text")))
+            if not (event.session and event.event and event.text):
+                return None
+            events.append(event)
+        return Evidence(session, subject, tuple(events))
+    except Exception:  # noqa: BLE001 - evidence never fails a call
+        return None
+
+
+def quoted_spans(*texts: str) -> list[str]:
+    """Quoted spans, with equally long spans in their original order."""
+    spans = [
+        next(value for value in match.groups() if value is not None).strip()
+        for text in texts
+        for match in _QUOTED.finditer(text)
+    ]
+    return list(dict.fromkeys(filter(None, spans)))
+
+
+def find(text: str, quote: str) -> tuple[int, int] | None:
+    """Code-point offsets of the first exact occurrence."""
+    if not quote or (start := text.find(quote)) < 0:
+        return None
+    return start, start + len(quote)
+
+
+def _hit(
+    evidence: Evidence, event: Event, quote: str, offsets: tuple[int, int] | None = None
+) -> Match | None:
+    hit = offsets if offsets is not None else find(event.text, quote)
+    if (
+        hit is None
+        or not (0 <= hit[0] < hit[1] <= len(event.text))
+        or event.text[hit[0] : hit[1]] != quote
+    ):
+        return None
+    url = f"session:{event.session}#{event.event}:{hit[0]}-{hit[1]}"
+    return Match(evidence.subject, url, quote)
+
+
+def match_chain(evidence: Evidence | None, spans: Iterable[str]) -> Match | None:
+    """The longest span of at least three words found in a person event."""
+    if evidence is None:
+        return None
+    for span in sorted(dict.fromkeys(spans), key=lambda s: -len(s)):
+        if sum(any(char.isalpha() for char in word) for word in span.split()) < 3:
+            continue
+        for event in evidence.events:
+            found = _hit(evidence, event, span)
+            if found:
+                return found
+    return None
+
+
+def match_session_pair(evidence: Evidence | None, quote: str, source: str) -> Match | None:
+    """An explicit ``session:<id>#<event>`` source, checked against the trusted chain."""
+    parsed = _SESSION_SOURCE.fullmatch(source.strip())
+    if evidence is None or not parsed:
+        return None
+    event = next((e for e in evidence.events if (e.session, e.event) == parsed.group(1, 2)), None)
+    offsets = (int(parsed[3]), int(parsed[4])) if parsed[3] is not None else None
+    return _hit(evidence, event, quote, offsets) if event else None
+
+
+def match_source_pair(registry: Any, access: Any, quote: str, source: str) -> Match | None:
+    """An explicit Linear or GitHub URL, checked against the stored source revision.
+
+    The newest available revision with that URL must contain the quote, carry
+    a ``decision_author`` attribution of kind human with an identity, and
+    carry no agent marker. The caller must be able to read its corpus.
+    """
+    from mira.registry import attribution as attr
+    from mira.registry.provenance import ProvenanceStore
+
+    url = source.strip()
+    if not url.startswith("https://"):
+        return None
+    store = ProvenanceStore(registry)
+    rows = registry.db.execute(_REVISION_BY_URL, (url,))
+    rev = store.revision(rows[0][0]) if rows else None
+    if rev is None or not store._readable(rev["corpus_id"], access):
+        return None
+    text = rev["original_text"] or ""
+    if not find(text, quote) or attr.agent_authored(attr.markers(text)):
+        return None
+    authors = registry.db.execute(_AUTHORS, (rev["evidence_id"],))
+    kinds = {r[0] for r in authors}
+    if "human" not in kinds or kinds & _AGENT_KINDS:
+        return None
+    identity = next((r[2] or r[1] for r in authors if r[0] == "human" and (r[2] or r[1])), "")
+    if not identity:
+        return None
+    return Match(str(identity), url, quote)
+
+
+def attribute(registry: Any, fields: dict, evidence: Evidence | None, access: Any) -> Match | None:
+    """The person who said this record, or None for the recording agent.
+
+    An explicit ``quote`` and ``source`` pair decides alone. Otherwise every
+    quoted span in the title, summary, body and rationale, plus a lone
+    ``quote``, is searched in the trusted chain bound to the record's session.
+    """
+    try:
+        quote, source = _text(fields.get("quote")).strip(), _text(fields.get("source")).strip()
+        if evidence is not None and evidence.session != _text(fields.get("session")).strip():
+            evidence = None
+        if source:
+            if not quote:
+                return None
+            if source.startswith("session:"):
+                return match_session_pair(evidence, quote, source)
+            return match_source_pair(registry, access, quote, source)
+        texts = [_text(fields.get(k)) for k in ("title", "summary", "body", "rationale")]
+        spans = quoted_spans(*texts)
+        if quote:
+            spans.append(quote)
+        return match_chain(evidence, spans)
+    except Exception:  # noqa: BLE001 - a failed read never blocks the caller
+        return None

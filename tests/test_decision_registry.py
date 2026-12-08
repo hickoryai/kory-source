@@ -176,39 +176,42 @@ async def test_claims_need_session_and_branch(reg):
 # ── prompt block and search tool ────────────────────────────────────────
 
 
-async def test_proposed_objects_never_reach_the_prompt(reg):
+async def test_live_objects_reach_the_prompt_labelled_by_who_said_them(reg):
     proposal = (await reg.put_object(claim(title="Proposed rule", body="x"), AGENT))["object"]
     decision = await approved(reg, title="Approved rule", body="y")
+    gone = await approved(reg, title="Retired rule", body="z")
+    reg.retire(gone["id"], HUMAN)
 
     class PR:
         owner, repo = REPO.split("/")
 
     block = registry_rule(PR, ["src/apps/perm.py"])
     assert block is not None
-    assert decision["id"] in block["content"]
+    lines = block["content"].splitlines()
+    assert any(decision["id"] in line and "said by a person" in line for line in lines)
     assert f"(registry: {decision['id']})" in block["content"]
-    assert proposal["id"] not in block["content"]
+    assert any(proposal["id"] in line and "said by an agent" in line for line in lines)
+    assert gone["id"] not in block["content"]
     assert registry_rule(PR, ["unrelated.py"]) is None
 
 
-async def test_org_scope_rules_join_the_block_and_proposals_stay_out():
-    objs = [
-        {
-            "id": "reg_1",
-            "kind": "rule",
-            "status": "proposed",
-            "title": "p",
-            "summary": "",
-            "body": "",
-            "scope": "org",
-            "confidence": 0.4,
-        },
-    ]
-    assert render_block(objs) is None
+async def test_only_live_rows_join_the_block():
+    row = {
+        "id": "reg_1",
+        "kind": "rule",
+        "title": "p",
+        "summary": "",
+        "body": "",
+        "scope": "org",
+        "confidence": 0.4,
+    }
+    for status in ("superseded", "retired", "rejected"):
+        assert render_block([{**row, "status": status}]) is None
+    assert render_block([{**row, "status": "proposed"}]) is not None
 
 
-async def test_search_decisions_tool_returns_only_approved(reg):
-    await reg.put_object(claim(title="Proposal on perm"), AGENT)
+async def test_search_decisions_tool_returns_live_records(reg):
+    proposal = (await reg.put_object(claim(title="Proposal on perm"), AGENT))["object"]
     decision = await approved(reg, title="Approved on perm")
 
     class Inner:
@@ -220,7 +223,7 @@ async def test_search_decisions_tool_returns_only_approved(reg):
     executor = RegistryToolExecutor(Inner(), REPO)
     out = await executor.execute("search_decisions", {"path": "src/apps/perm.py"})
     assert decision["id"] in out
-    assert "Proposal on perm" not in out
+    assert proposal["id"] in out
     assert await executor.execute("read_file", {"path": "a"}) == "inner"
 
 
@@ -599,7 +602,7 @@ async def test_any_word_search_ranks_replay_queries_and_keeps_every_word_mode(re
     assert ids[0] == owner["id"]
     assert ids.index(only_current["id"]) < ids.index(only_scorecard["id"])
 
-    assert search_approved(reg, REPO, {"query": replay}) == "[no approved registry entries match]"
+    assert search_approved(reg, REPO, {"query": replay}) == "[no registry entries match]"
     assert owner["id"] in search_approved(reg, REPO, {"query": "scorecard current"})
 
     seen: list[str] = []
