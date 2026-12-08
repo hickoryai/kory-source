@@ -1,58 +1,48 @@
 // Format the Decisions section.
-// The investigate review mode classifies. This script only prints the rows.
-// Findings are always empty. A decision row is not a review comment.
+// The investigate review mode classifies. This script prints one short
+// plain-language note per behavior change. Notes never block, never name
+// registry ids or verdicts, and a change a person asked for prints nothing.
+// Findings are always empty. A note is not a review comment.
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const UNCHECKED = "Decisions were not checked.";
+const CONFLICT_VERDICTS = new Set(["contradicted-without-approval"]);
+const NEW_BEHAVIOR_VERDICTS = new Set(["extrapolates", "extrapolated-without-approval"]);
+const VERDICT_WORDS =
+  /\b(?:contradicted-without-approval|extrapolated-without-approval|changed-with-approval|implicitly-superseded)\b/g;
+const REGISTRY_ID = /\breg_[A-Za-z0-9_]+/g;
+const HAS_REGISTRY_ID = /\breg_[A-Za-z0-9_]+/;
+const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/;
+const MONTHS = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+const HARD_BREAK = "  \n";
+const NOT_DESCRIBED = "The review did not describe this change in plain words.";
+const NO_FACTS = "someone (name not recorded)";
 
 export function formatDecisions(input) {
   if (!isReview(input)) return { section: UNCHECKED, findings: "" };
-  const rows = Array.isArray(input.rows) ? input.rows : [];
-  const contradictions = [];
-  const extrapolations = [];
-  const approved = [];
-  const history = [];
-  for (const row of rows) {
-    const verdict = oneLine(row?.verdict);
-    if (verdict === "contradicted-without-approval") {
-      contradictions.push(row);
-    } else if (verdict === "extrapolates" || verdict === "extrapolated-without-approval") {
-      extrapolations.push(row);
-    } else if (input.decision_changes === true && verdict === "changed-with-approval" && keepApproved(row)) {
-      approved.push(row);
-    } else if (input.decision_changes === true && verdict === "implicitly-superseded" && decisionId(row) !== "") {
-      history.push(row);
+  const conflicts = [];
+  let additions = [];
+  for (const item of input.rows) {
+    const row = item && typeof item === "object" && !Array.isArray(item) ? item : {};
+    const verdict = oneLine(row.verdict);
+    if (CONFLICT_VERDICTS.has(verdict)) {
+      mergeConflict(conflicts, row);
+    } else if (NEW_BEHAVIOR_VERDICTS.has(verdict) && isNewBehavior(row)) {
+      mergeAddition(additions, row);
     }
   }
+  const taken = new Set(conflicts.map((note) => note.key));
+  additions = additions.filter((note) => !taken.has(note.key));
+  const notes = [...conflicts.map(conflictNote), ...additions.map(additionNote)];
   const lines = ["## Decisions", ""];
-  if (contradictions.length === 0 && extrapolations.length === 0 && approved.length === 0 && history.length === 0) {
-    lines.push("No decision changes.");
-  } else {
-    if (contradictions.length > 0 || extrapolations.length > 0) {
-      lines.push("These rows are FYI. They do not block a merge.", "");
-    }
-    if (contradictions.length > 0) {
-      lines.push("contradicted-without-approval");
-      for (const row of contradictions) lines.push(...contradictionLines(row), "");
-    }
-    if (extrapolations.length > 0) {
-      lines.push("extrapolates");
-      for (const row of extrapolations) lines.push(...extrapolationLines(row), "");
-    }
-    if (approved.length > 0) {
-      lines.push("changed-with-approval");
-      for (const row of approved) lines.push(...approvedLines(row), "");
-    }
-    if (history.length > 0) {
-      lines.push("implicitly-superseded");
-      for (const row of history) lines.push(historyLine(row));
-      lines.push("");
-    }
-  }
-  const section = lines.join("\n").replace(/\n+$/, "");
-  return { section, findings: "" };
+  if (notes.length === 0) lines.push("No decision changes.");
+  else lines.push(notes.join("\n\n"));
+  return { section: lines.join("\n"), findings: "" };
 }
 
 function isReview(input) {
@@ -65,97 +55,174 @@ function isReview(input) {
   );
 }
 
-const MISSING = "(missing from investigate output)";
-
-function keepApproved(row) {
-  if (oneLine(row?.relation) === "extrapolates") return isApprovedExtrapolation(row);
-  return decisionId(row) !== "" && row.approval === "human" && oneLine(row.approver) !== "" && link(row) !== "";
+function isNewBehavior(row) {
+  return row.requested !== true && row.approval !== "human";
 }
 
-function isApprovedExtrapolation(row) {
-  return (
-    oneLine(row?.relation) === "extrapolates" &&
-    row?.approval === "human" &&
-    decisionId(row) !== "" &&
-    quote(row?.human_clause) !== "" &&
-    quote(row?.pr_clause) !== ""
+function mergeConflict(notes, row) {
+  const change = behavior(row);
+  const source = earlierOf(row);
+  const earlier = sourceText(source, true);
+  const key = change ? behaviorKey(change) : "\0" + earlier;
+  for (const note of notes) {
+    if (note.key === key) {
+      if (hasFacts(source) && !note.earlier.includes(earlier)) {
+        note.earlier = note.earlier.filter((item) => item !== NO_FACTS);
+        note.earlier.push(earlier);
+      }
+      if (note.chooser === "") note.chooser = conflictChooser(row);
+      return;
+    }
+  }
+  notes.push({ key, behavior: change, earlier: [earlier], chooser: conflictChooser(row) });
+}
+
+function mergeAddition(notes, row) {
+  const change = behavior(row);
+  const near = closest(row);
+  const key = change ? behaviorKey(change) : "\u0001" + additionChooser(row) + "\u0001" + near;
+  for (const note of notes) {
+    if (note.key === key) {
+      if (near && !note.closest.includes(near)) note.closest.push(near);
+      if (note.chooser === "") note.chooser = additionChooser(row);
+      return;
+    }
+  }
+  notes.push({ key, behavior: change, chooser: additionChooser(row), closest: near ? [near] : [] });
+}
+
+function conflictNote(note) {
+  const lines = [
+    "ℹ️ Decision note (for information, does not block)",
+    `What this PR changes: ${note.behavior || NOT_DESCRIBED}`,
+  ];
+  for (const text of note.earlier) lines.push(`Earlier decision: ${text}`);
+  lines.push(`Who chose this PR's version: ${note.chooser || "not recorded"}`);
+  return lines.join(HARD_BREAK);
+}
+
+function additionNote(note) {
+  const lines = [
+    "ℹ️ New behavior nobody asked for (does not block)",
+    `What this PR adds: ${note.behavior || NOT_DESCRIBED}`,
+    `Chosen by: ${note.chooser || "not recorded"}`,
+  ];
+  for (const text of note.closest) lines.push(`Closest thing a person asked for: ${text}`);
+  return lines.join(HARD_BREAK);
+}
+
+function behavior(row) {
+  return clean(row.behavior);
+}
+
+function behaviorKey(text) {
+  return text.toLowerCase().split(/\s+/).filter(Boolean).join(" ");
+}
+
+function field(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function earlierOf(row) {
+  const earlier = { ...field(row.earlier) };
+  if (clean(earlier.quote) === "") earlier.quote = row.human_clause;
+  if (url(earlier.url) === "") earlier.url = row.source_url;
+  return earlier;
+}
+
+function closest(row) {
+  const near = field(row.closest_request);
+  if (!hasFacts(near)) return "";
+  return sourceText(near, false);
+}
+
+function hasFacts(source) {
+  return Boolean(
+    clean(source.person) || date(source.date) || clean(source.source) || clean(source.quote) || url(source.url),
   );
 }
 
-function contradictionLines(row) {
-  return [
-    `- ${shownId(row)}`,
-    `- ${relationSentence(oneLine(row?.relation))}`,
-    `- Human: "${shownQuote(row?.human_clause)}"`,
-    `- This PR: "${shownQuote(row?.pr_clause)}"`,
-  ];
+function sourceText(source, withIn) {
+  const parts = [clean(source.person) || NO_FACTS];
+  const when = date(source.date);
+  if (when) parts.push(when);
+  const where = clean(source.source);
+  if (where) parts.push(withIn ? `in ${where}` : where);
+  let text = parts.join(", ");
+  const said = clean(source.quote);
+  if (said) text += `: "${said}"`;
+  const link = url(source.url);
+  if (link) text += ` (${link})`;
+  return text;
 }
 
-function extrapolationLines(row) {
-  const lines = [`- Who: ${whoMade(row)}`];
-  const id = decisionId(row);
-  const human = quote(row?.human_clause);
-  const pairIncomplete = (id === "") !== (human === "");
-  if (id !== "" || pairIncomplete) lines.push(`- ${id === "" ? MISSING : id}`);
-  lines.push(`- Human: "${human === "" ? MISSING : human}"`);
-  lines.push(`- This PR: "${shownQuote(row?.pr_clause)}"`);
-  return lines;
-}
-
-function whoMade(row) {
-  const kind = oneLine(row?.author_kind);
-  if (kind === "human" || kind === "agent") return kind;
-  return "unknown";
-}
-
-function approvedLines(row) {
-  if (!isApprovedExtrapolation(row)) {
-    return [`- ${decisionId(row)} approved by ${oneLine(row.approver)}. ${link(row)}`];
+function chooser(row) {
+  const chosen = field(row.chosen_by);
+  let kind = oneLine(chosen.kind);
+  if (kind !== "person" && kind !== "agent") {
+    const legacy = oneLine(row.author_kind);
+    kind = legacy === "human" ? "person" : legacy === "agent" ? "agent" : "";
   }
-  const who = oneLine(row.approver);
-  const url = link(row);
-  let lead = `- ${decisionId(row)} approved this extrapolation`;
-  if (who !== "") lead += ` by ${who}`;
-  lead += ".";
-  if (url !== "") lead += ` ${url}`;
-  return [lead, `- Human: "${quote(row.human_clause)}"`, `- This PR: "${quote(row.pr_clause)}"`];
+  return { kind, chosen };
 }
 
-function historyLine(row) {
-  return `- ${decisionId(row)}. History.`;
+function agentLabel(chosen) {
+  const model = clean(chosen.model);
+  return model ? `the coding agent (${model})` : "the coding agent";
 }
 
-function relationSentence(relation) {
-  if (relation === "narrows" || relation === "widens" || relation === "reverses") {
-    return `This pull request ${relation} a human decision without a human approval.`;
+function personLabel(chosen) {
+  const person = clean(chosen.person) || "a person (name not recorded)";
+  const when = date(chosen.date);
+  let text = when ? `${person}, ${when}` : person;
+  const link = url(chosen.url);
+  if (link) text += ` (${link})`;
+  return text;
+}
+
+function conflictChooser(row) {
+  const { kind, chosen } = chooser(row);
+  if (kind === "agent") return `${agentLabel(chosen)}, not a person`;
+  if (kind === "person") return personLabel(chosen);
+  return "";
+}
+
+function additionChooser(row) {
+  const { kind, chosen } = chooser(row);
+  if (kind === "agent") return agentLabel(chosen);
+  if (kind === "person") return personLabel(chosen);
+  return "";
+}
+
+function date(value) {
+  if (typeof value === "number") {
+    if (!(value > 0)) return "";
+    const moment = new Date(value * 1000);
+    if (Number.isNaN(moment.getTime())) return "";
+    return `${MONTHS[moment.getUTCMonth()]} ${moment.getUTCDate()}, ${moment.getUTCFullYear()}`;
   }
-  return "This pull request contradicts a human decision without a human approval.";
+  const text = clean(value);
+  const match = ISO_DATE.exec(text);
+  if (!match) return text;
+  const [year, month, day] = match.slice(1).map(Number);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return text;
+  return `${MONTHS[month - 1]} ${day}, ${year}`;
+}
+
+function url(value) {
+  const link = oneLine(value);
+  if (link === "" || link.includes(" ") || HAS_REGISTRY_ID.test(link)) return "";
+  return link;
+}
+
+function clean(value) {
+  const text = oneLine(value);
+  if (text === "") return "";
+  return text.replace(REGISTRY_ID, "").replace(VERDICT_WORDS, "").replace(/[ \t]{2,}/g, " ").trim();
 }
 
 function oneLine(value) {
   return typeof value === "string" ? value.replace(/[\r\n]+/g, " ").trim() : "";
-}
-
-function quote(value) {
-  return oneLine(value);
-}
-
-function shownQuote(value) {
-  const text = quote(value);
-  return text === "" ? MISSING : text;
-}
-
-function shownId(row) {
-  const id = decisionId(row);
-  return id === "" ? MISSING : id;
-}
-
-function link(row) {
-  return oneLine(row?.source_url);
-}
-
-function decisionId(row) {
-  return oneLine(row?.decision_id);
 }
 
 function readStdin() {

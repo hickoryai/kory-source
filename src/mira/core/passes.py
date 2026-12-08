@@ -659,7 +659,9 @@ async def regenerate_summary(
         "bullets. Name each file path and the change to make. No greetings "
         "or courtesy. Refer to the reviewer only as Kory Source. If a listed "
         "issue needs a human decision, say HUMAN ATTENTION and tell the "
-        "agent to ask instead of editing.\n\n"
+        "agent to ask instead of editing. Never say HUMAN ATTENTION about how "
+        "the reviewer sorts or prints decisions (decision rows, verdict names, "
+        "the Decisions section).\n\n"
         f"{title_line}{desc_line}\n"
         "## Filed issues\n\n"
         + "\n".join(filed_lines)

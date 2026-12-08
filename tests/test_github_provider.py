@@ -480,7 +480,7 @@ class TestFormatCommentBody:
         body = _format_comment_body(self._make_comment(suggestion="return json.loads(f.read())"))
         assert "```suggestion" in body
         assert "return json.loads(f.read())" in body
-        assert "Apply the fix at `src/foo.py:10`" in body
+        assert "Apply the fix at" not in body
 
     def test_blocker_badge(self):
         body = _format_comment_body(self._make_comment(severity=Severity.BLOCKER))
@@ -1280,7 +1280,7 @@ class TestGetThreadIdForComment:
 
 
 class TestFormatCommentBodyDismissHint:
-    """Tests for the dismiss hint appended to comment bodies."""
+    """A comment body never tells a person to reply to the bot."""
 
     def _make_comment(self, **overrides) -> ReviewComment:
         defaults = {
@@ -1299,11 +1299,12 @@ class TestFormatCommentBodyDismissHint:
 
     def test_default_bot_name(self):
         body = _format_comment_body(self._make_comment())
-        assert "reply `@miracodeai reject` on this comment." in body
+        assert "reject" not in body
+        assert "@miracodeai" not in body
 
     def test_custom_bot_name(self):
         body = _format_comment_body(self._make_comment(), bot_name="mybot")
-        assert "reply `@mybot reject` on this comment." in body
+        assert "@mybot" not in body
 
 
 class TestAddLabel:

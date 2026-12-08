@@ -1,0 +1,409 @@
+"""Plain-language decision notes in the Decisions section."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from mira.registry.review_decisions import _add_sources, format_decisions, render_stdout, split_cli
+
+ORACLE = Path(__file__).parent / "fixtures" / "decisions-summary" / "decisions-summary.mjs"
+BREAK = "  \n"
+LINK = "https://tracker.example.test/ENG-12#comment-3"
+PR_LINK = "https://git.example.test/acme/app/pull/7"
+VERDICTS = (
+    "contradicted-without-approval",
+    "extrapolated-without-approval",
+    "changed-with-approval",
+    "implicitly-superseded",
+)
+
+
+def review(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "mode": "review",
+        "repo": "acme/app",
+        "base": "a" * 40,
+        "head": "b" * 40,
+        "registry": "ok",
+        "decision_changes": True,
+        "summary": "Decision changes",
+        "rows": rows,
+    }
+
+
+def conflict(**extra: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "decision_id": "reg_5539fa6e27f5",
+        "verdict": "contradicted-without-approval",
+        "relation": "narrows",
+        "behavior": "Editors can no longer change apps that were made from a chat.",
+        "earlier": {
+            "person": "Ada Example",
+            "date": "2026-11-24",
+            "source": "Linear",
+            "quote": "engineers can edit every app",
+            "url": LINK,
+        },
+        "chosen_by": {"kind": "agent", "model": "Grok 4.7"},
+        "human_clause": "engineers can edit every app",
+        "pr_clause": "does not grant engineers edit on chat-made apps",
+        "approval": "none",
+    }
+    row.update(extra)
+    return row
+
+
+def addition(**extra: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "decision_id": "",
+        "verdict": "extrapolates",
+        "relation": "extrapolates",
+        "behavior": "A failed save is reported once and the push goes ahead.",
+        "chosen_by": {"kind": "agent", "model": "Grok 4.7"},
+        "closest_request": {
+            "person": "Ada Example",
+            "date": "2026-12-01",
+            "source": "a coding session",
+            "quote": "never stop a push for this",
+            "url": PR_LINK,
+        },
+        "pr_clause": "A failed write is the same. Say so in one line and continue.",
+        "approval": "none",
+    }
+    row.update(extra)
+    return row
+
+
+def section(rows: list[dict[str, Any]]) -> str:
+    text, findings = format_decisions(review(rows))
+    assert findings == ""
+    return text
+
+
+def test_conflict_note_shape() -> None:
+    assert section([conflict()]) == (
+        "## Decisions\n\n"
+        "ℹ️ Decision note (for information, does not block)" + BREAK + "What this PR "
+        "changes: Editors can no longer change apps that were made from a chat."
+        + BREAK
+        + "Earlier "
+        'decision: Ada Example, November 24, 2026, in Linear: "engineers can edit every app" '
+        f"({LINK})"
+        + BREAK
+        + "Who chose this PR's version: the coding agent (Grok 4.7), not a person"
+    )
+
+
+def test_conflict_note_names_the_person_who_chose_this_version() -> None:
+    chosen = {"kind": "person", "person": "Bo Example", "date": "2026-12-02", "url": PR_LINK}
+    text = section([conflict(chosen_by=chosen)])
+    assert text.endswith(f"Who chose this PR's version: Bo Example, December 2, 2026 ({PR_LINK})")
+
+
+def test_new_behavior_note_shape() -> None:
+    assert section([addition()]) == (
+        "## Decisions\n\n"
+        "ℹ️ New behavior nobody asked for (does not block)" + BREAK + "What this PR adds: "
+        "A failed save is reported once and the push goes ahead." + BREAK + "Chosen by: the coding "
+        "agent (Grok 4.7)" + BREAK + "Closest thing a person asked for: Ada Example, December 1, "
+        f'2026, a coding session: "never stop a push for this" ({PR_LINK})'
+    )
+
+
+def test_new_behavior_note_omits_the_closest_line_when_none() -> None:
+    row = addition()
+    del row["closest_request"]
+    text = section([row])
+    assert "Closest thing" not in text
+    assert text.endswith("Chosen by: the coding agent (Grok 4.7)")
+
+
+def test_closest_line_is_left_out_when_every_field_is_blank() -> None:
+    blank = {"person": "", "date": "", "source": "", "quote": "", "url": ""}
+    text = section([addition(closest_request=blank)])
+    assert "Closest thing" not in text
+    assert "someone (name not recorded)" not in text
+    text = section([addition(closest_request={**blank, "quote": "keep it quiet"})])
+    assert 'Closest thing a person asked for: someone (name not recorded): "keep it quiet"' in text
+
+
+def test_a_conflict_row_with_no_facts_adds_no_extra_earlier_line() -> None:
+    empty = {"earlier": {}, "human_clause": "", "source_url": ""}
+    for rows in ([conflict(), conflict(**empty)], [conflict(**empty), conflict()]):
+        text = section(rows)
+        assert text.count("Earlier decision:") == 1
+        assert "someone (name not recorded)" not in text
+    text = section([conflict(**empty)])
+    assert text.count("Earlier decision: someone (name not recorded)") == 1
+
+
+def test_notes_show_no_ids_verdicts_or_approval_wording() -> None:
+    rows = [
+        conflict(
+            behavior="reg_382fa19a37cb is now implicitly-superseded: apps lock for editors.",
+            earlier={
+                "person": "Ada Example",
+                "date": "2026-11-24",
+                "quote": "keep reg_5539fa6e27f5 open",
+                "url": "https://registry.example.test/objects/reg_5539fa6e27f5",
+            },
+        ),
+        addition(behavior="Pushes go ahead (extrapolated-without-approval)."),
+        addition(verdict="extrapolated-without-approval", behavior="Saves retry once."),
+    ]
+    text = section(rows)
+    assert "reg_" not in text
+    assert not any(verdict in text for verdict in VERDICTS)
+    assert "approv" not in text.lower()
+    assert "registry.example.test" not in text
+    assert "is now : apps lock for editors." in text
+    assert "Pushes go ahead ()." in text
+
+
+def test_notes_never_block_or_ask_anyone_to_act() -> None:
+    text = section([conflict(), addition()]).lower()
+    for phrase in ("block", "must", "reply", "@", "reject", "ask", "kory source"):
+        if phrase == "block":
+            assert text.count("does not block") == text.count("block")
+        else:
+            assert phrase not in text.replace("asked for", "")
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        addition(requested=True),
+        addition(approval="human"),
+        {
+            "decision_id": "reg_5539fa6e27f5",
+            "verdict": "changed-with-approval",
+            "behavior": "Editors lose access to chat-made apps.",
+            "approval": "human",
+            "approver": "Ada Example",
+            "source_url": LINK,
+        },
+        {"decision_id": "reg_old", "verdict": "implicitly-superseded"},
+    ],
+    ids=["asked-for", "a-person-said-yes", "changed-by-a-person", "history"],
+)
+def test_what_a_person_asked_for_is_not_flagged(row: dict[str, Any]) -> None:
+    assert section([row]) == "## Decisions\n\nNo decision changes."
+
+
+def test_pasted_rule_text_is_never_the_change() -> None:
+    row = addition(behavior="")
+    text = section([row])
+    assert "New behavior nobody asked for (does not block)" in text
+    assert "What this PR adds: The review did not describe this change in plain words." in text
+    assert "A failed write is the same" not in text
+    text = section([conflict(behavior="")])
+    assert "What this PR changes: The review did not describe this change in plain words." in text
+    assert "does not grant engineers" not in text
+
+
+def pr_15016_rows() -> list[dict[str, Any]]:
+    """The shape of PR 15016: many pasted skill clauses for one behavior change."""
+    clauses = [
+        "Do not ask a person. Do not offer keep, supersede, or defer.",
+        "A failed write is the same. Say so in one line and continue.",
+        "unresolved: true prints the two clauses and allows the command.",
+        "A conflict is a record. It does not stop the push.",
+    ]
+    behavior = "A decision conflict is noted and the push goes ahead without asking anyone."
+    rows = [
+        addition(behavior=behavior, pr_clause=clause, requested=False, closest_request=None)
+        for clause in clauses
+    ]
+    rows += [addition(behavior=f"  {behavior.upper()} ", pr_clause="again")]
+    rows += [addition(behavior="", pr_clause=clause) for clause in clauses]
+    rows += [addition(behavior="The bot no longer asks people to pick.", requested=True)]
+    return rows
+
+
+def test_one_note_per_behavior_change() -> None:
+    text = section(pr_15016_rows())
+    # One note for the described change, one for the undescribed pasted clauses.
+    assert text.count("New behavior nobody asked for") == 2
+    assert "What this PR adds: A decision conflict is noted" in text
+    assert text.count("What this PR adds: The review did not describe this change") == 1
+    assert "Closest thing a person asked for: Ada Example" in text
+    assert "Do not ask a person" not in text
+    assert "asks people to pick" not in text
+
+
+def test_same_behavior_against_two_earlier_decisions_is_one_note() -> None:
+    second = {"person": "Bo Example", "date": "2026-10-01", "source": "GitHub", "url": PR_LINK}
+    text = section(
+        [conflict(), conflict(earlier=second), addition(behavior=conflict()["behavior"])]
+    )
+    assert text.count("Decision note") == 1
+    assert "New behavior" not in text
+    assert text.count("Earlier decision:") == 2
+    quote = '"engineers can edit every app"'
+    assert f"Earlier decision: Bo Example, October 1, 2026, in GitHub: {quote} ({PR_LINK})" in text
+
+
+def test_missing_names_and_legacy_rows_still_read_plainly() -> None:
+    row = {
+        "decision_id": "reg_human",
+        "verdict": "contradicted-without-approval",
+        "author_kind": "agent",
+        "human_clause": "keep the old rule",
+        "source_url": LINK,
+    }
+    text = section([row])
+    assert f'Earlier decision: someone (name not recorded): "keep the old rule" ({LINK})' in text
+    assert "Who chose this PR's version: the coding agent, not a person" in text
+
+
+def test_no_limit_on_notes_or_text() -> None:
+    long = "Editors " + "really " * 400 + "lose access."
+    rows = [conflict(behavior=f"Change {index}.") for index in range(250)]
+    rows.append(addition(behavior=long))
+    text = section(rows)
+    assert text.count("Decision note") == 250
+    assert long in text
+
+
+class _Registry:
+    def __init__(self, records: dict[str, Any]) -> None:
+        self.records = records
+
+    def get_visible(self, object_id: str, _access: Any) -> Any:
+        if object_id not in self.records:
+            raise LookupError(object_id)
+        return self.records[object_id]
+
+
+def test_registry_fills_the_earlier_decision() -> None:
+    record = {
+        "author_kind": "human",
+        "author": "Ada Example",
+        "source_created_at": 1795996800.0,
+        "created_at": 1796000000.0,
+        "source_system": "linear",
+        "source_url": LINK,
+    }
+    agent = {"author_kind": "agent", "author": "a bot", "created_at": 0, "source_system": "x"}
+    rows = [
+        {"decision_id": "reg_a", "verdict": "contradicted-without-approval", "human_clause": "q"},
+        {
+            "decision_id": "reg_a",
+            "verdict": "contradicted-without-approval",
+            "earlier": {"person": "Guessed Name", "quote": "the seat's quote"},
+        },
+        {"decision_id": "reg_b", "verdict": "contradicted-without-approval"},
+        {"decision_id": "reg_missing", "verdict": "contradicted-without-approval"},
+        "not a row",
+    ]
+    payload = review(rows)
+    _add_sources(payload, _Registry({"reg_a": record, "reg_b": agent, "reg_missing": None}))
+    assert rows[0]["earlier"] == {
+        "person": "Ada Example",
+        "date": 1795996800.0,
+        "source": "Linear",
+        "url": LINK,
+    }
+    assert rows[1]["earlier"]["person"] == "Ada Example"
+    assert rows[1]["earlier"]["quote"] == "the seat's quote"
+    assert rows[2]["earlier"] == {}
+    assert "earlier" not in rows[3]
+    text = format_decisions(payload)[0]
+    assert f'Ada Example, November 30, 2026, in Linear: "q" ({LINK})' in text
+    assert "reg_" not in text
+
+
+def _node_stdout(payload: dict[str, Any]) -> str:
+    node = shutil.which("node")
+    if node is None:
+        pytest.fail("node is required for the decisions summary parity test")
+    proc = subprocess.run(
+        [node, str(ORACLE)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+def parity_payloads() -> list[dict[str, Any]]:
+    numeric = conflict(earlier={"person": "Ada Example", "date": 1795996800.0, "url": LINK})
+    odd_dates = [
+        conflict(behavior="A.", earlier={"date": "2026-13-40"}),
+        conflict(behavior="B.", earlier={"date": "last week"}),
+        conflict(behavior="C.", earlier={"date": -5}),
+        conflict(behavior="D.", earlier={"date": True}),
+        conflict(behavior="E.", earlier={"date": "2026-12-08T10:56:13Z"}),
+    ]
+    return [
+        review([conflict()]),
+        review([addition()]),
+        review([conflict(), addition()]),
+        review(pr_15016_rows()),
+        review([numeric]),
+        review(odd_dates),
+        review([conflict(chosen_by={"kind": "person", "person": "Bo", "date": "2026-12-02"})]),
+        review([conflict(chosen_by={}, author_kind="human"), addition(chosen_by="agent")]),
+        review([addition(chosen_by={"kind": "robot"})]),
+        review([conflict(behavior="Ünïcode\r\nbehavior  with\ttabs reg_1 implicitly-superseded")]),
+        review([conflict(behavior=""), conflict(behavior="", earlier={"quote": "other"})]),
+        review([addition(requested=True), addition(approval="human")]),
+        review([None, 3, "row", [], addition(closest_request={})]),
+        review(
+            [
+                addition(closest_request={"person": "", "date": "", "quote": "", "url": ""}),
+                addition(behavior="Q.", closest_request={"quote": "only a quote"}),
+                conflict(earlier={}, human_clause="", source_url=""),
+                conflict(),
+                conflict(behavior="Z.", earlier={}, human_clause="", source_url=""),
+            ]
+        ),
+        review([]),
+        {"mode": "review", "registry": "unreachable", "rows": []},
+    ]
+
+
+@pytest.mark.parametrize("payload", parity_payloads())
+def test_printer_matches_the_repo_script(payload: dict[str, Any]) -> None:
+    stdout = _node_stdout(payload)
+    assert stdout == render_stdout(payload)
+    assert split_cli(stdout) == format_decisions(payload)
+
+
+def test_dates_are_calendar_dates() -> None:
+    text = section(parity_payloads()[5]["rows"])
+    assert re.search(r"\bDecember 8, 2026\b", text)
+    assert "2026-13-40" in text
+    assert "last week" in text
+
+
+def test_review_prompt_keeps_decision_mechanics_out_of_human_attention() -> None:
+    from mira.config import MiraConfig
+    from mira.llm.prompts.review import build_review_prompt
+    from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
+    from mira.models import FileChangeType, FileDiff, HunkInfo
+
+    files = [
+        FileDiff(
+            path="src/app.py",
+            change_type=FileChangeType.MODIFIED,
+            hunks=[HunkInfo(1, 5, 1, 5, "content")],
+            language="python",
+            added_lines=1,
+            deleted_lines=1,
+        )
+    ]
+    system = build_review_prompt(files, MiraConfig())[0]["content"]
+    assert "Never use `HUMAN ATTENTION:` about how the reviewer itself sorts or prints" in system
+    schema = json.dumps(SUBMIT_REVIEW_TOOL)
+    assert "Never use it about how the reviewer sorts or prints decisions" in schema

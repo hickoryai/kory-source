@@ -30,7 +30,20 @@ _CATEGORY_LABELS = {
     "Configuration",
     "Note",
 }
-_BADGE_PREFIXES = ("⚠️", "🐛", "💡", "🔒", "⚡", "🛑", "🔵", "🟡", "🟠", "🔴", "HUMAN ATTENTION:")
+_BADGE_PREFIXES = (
+    "⚠️",
+    "🐛",
+    "💡",
+    "🔒",
+    "⚡",
+    "🛑",
+    "🔵",
+    "🟡",
+    "🟠",
+    "🔴",
+    "HUMAN ATTENTION:",
+    "ℹ️",
+)
 
 
 def short_thread_description(body: str) -> str:

@@ -2,9 +2,11 @@
 
 The seat reads the investigate skill's review mode and the review-pr
 decisions reference from the pull request's base commit. This module prints
-that answer in the Decisions section. Findings stay empty. A decision row
-is not a review comment. It writes no registry objects. A failure leaves
-the exact unchecked line and does not raise.
+that answer in the Decisions section as short plain-language notes: one note
+per behavior change, with person names, calendar dates and source links.
+Findings stay empty. A note is not a review comment and never blocks. It
+writes no registry objects. A failure leaves the exact unchecked line and
+does not raise.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +38,6 @@ SCRIPT_PATH = ".claude/skills/review-pr/scripts/decisions-summary.mjs"
 
 _BADGE = "🛑 Blocker — must fix before merge"
 _FYI = "FYI — for the author"
-_MISSING = "(missing from investigate output)"
 _NEXT_H2 = re.compile(r"^## [^#]")
 _NEWLINES = re.compile(r"[\r\n]+")
 
@@ -120,6 +122,14 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
     },
 )
 
+_SOURCE_PROPERTIES: dict[str, Any] = {
+    "person": {"type": "string"},
+    "date": {"type": "string", "description": "Calendar date, YYYY-MM-DD."},
+    "source": {"type": "string"},
+    "quote": {"type": "string"},
+    "url": {"type": "string"},
+}
+
 _SUBMIT_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -135,7 +145,70 @@ _SUBMIT_TOOL: dict[str, Any] = {
                 "registry": {"type": "string"},
                 "decision_changes": {"type": "boolean"},
                 "summary": {"type": "string"},
-                "rows": {"type": ["array", "null"]},
+                "rows": {
+                    "type": ["array", "null"],
+                    "description": (
+                        "One row per behavior change, not per line or per pasted clause. "
+                        "A person reads each row as a plain-language note."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "verdict": {"type": "string"},
+                            "decision_id": {"type": "string"},
+                            "behavior": {
+                                "type": "string",
+                                "description": (
+                                    "What the pull request changes, in plain words a person "
+                                    "understands without knowing the review machinery. One or "
+                                    "two sentences about behavior. Never paste rule, skill or "
+                                    "code text. No registry ids and no verdict names."
+                                ),
+                            },
+                            "requested": {
+                                "type": "boolean",
+                                "description": (
+                                    "True when a person asked for this change: in a ticket, a "
+                                    "session, the pull request, or a question pick."
+                                ),
+                            },
+                            "earlier": {
+                                "type": "object",
+                                "description": (
+                                    "The earlier decision this change departs from: the person's "
+                                    "name, the date, where it was said (for example Linear, "
+                                    "GitHub or a coding session), a short quote, and its link."
+                                ),
+                                "properties": _SOURCE_PROPERTIES,
+                            },
+                            "chosen_by": {
+                                "type": "object",
+                                "description": (
+                                    "Who chose this pull request's version. kind is person or "
+                                    "agent. For a person: name, date and link. For an agent: "
+                                    "the model name when the pull request shows it."
+                                ),
+                                "properties": {
+                                    "kind": {"type": "string", "enum": ["person", "agent"]},
+                                    "person": {"type": "string"},
+                                    "date": {"type": "string"},
+                                    "url": {"type": "string"},
+                                    "model": {"type": "string"},
+                                },
+                            },
+                            "closest_request": {
+                                "type": "object",
+                                "description": (
+                                    "For new behavior: the closest thing a person asked for, "
+                                    "if any."
+                                ),
+                                "properties": _SOURCE_PROPERTIES,
+                            },
+                            "human_clause": {"type": "string"},
+                            "source_url": {"type": "string"},
+                        },
+                    },
+                },
             },
             "required": [],
         },
@@ -227,6 +300,7 @@ async def _attach(
     if not isinstance(payload, dict) or payload.get("head") != snapshot.meta.head_sha:
         logger.info("decision pass unchecked reason=no_review_json")
         return
+    _add_sources(payload, registry)
     section, findings = _print(payload, script, node)
     if not section.startswith("## Decisions"):
         result.decisions_section = UNCHECKED
@@ -234,6 +308,67 @@ async def _attach(
     comments = _blocker_comments(findings, diff_text or "")
     result.comments = [*result.comments, *comments]
     result.decisions_section = section
+
+
+_SOURCE_NAMES = {
+    "linear": "Linear",
+    "github": "GitHub",
+    "git": "the repository history",
+    "slack": "Slack",
+    "session_history": "Kory Code",
+}
+
+
+def _add_sources(payload: dict[str, Any], registry: Any) -> None:
+    """Fill each row's earlier decision from its registry record.
+
+    The record knows who said it, when, where, and the link, so it wins over
+    what the seat wrote. The seat's quote is kept. A record that cannot be
+    read leaves the row alone.
+    """
+    rows = payload.get("rows")
+    if not isinstance(rows, list):
+        return
+    access = reviewer_context()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        decision = _one_line(row.get("decision_id"))
+        if decision == "":
+            continue
+        try:
+            record = registry.get_visible(decision, access)
+        except Exception:
+            continue
+        if not isinstance(record, dict):
+            continue
+        given = row.get("earlier")
+        earlier = dict(given) if isinstance(given, dict) else {}
+        found = _record_source(record)
+        for key, value in found.items():
+            if value:
+                earlier[key] = value
+        row["earlier"] = earlier
+
+
+def _record_source(record: dict[str, Any]) -> dict[str, Any]:
+    def text(key: str) -> str:
+        value = record.get(key)
+        return value if isinstance(value, str) else ""
+
+    def moment(key: str) -> float:
+        value = record.get(key)
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return 0
+        return value
+
+    person = text("author") if record.get("author_kind") == "human" else ""
+    return {
+        "person": person,
+        "date": moment("source_created_at") or moment("created_at"),
+        "source": _SOURCE_NAMES.get(text("source_system"), ""),
+        "url": text("source_url"),
+    }
 
 
 async def _skill_texts(reader: Any, base: str) -> tuple[str | None, str | None]:
@@ -474,55 +609,273 @@ def render_stdout(payload: Any) -> str:
 
 
 def format_decisions(payload: Any) -> tuple[str, str]:
-    """Python port of ``formatDecisions``. Returns ``(section, findings)``."""
+    """Python port of ``formatDecisions``. Returns ``(section, findings)``.
+
+    Each behavior change prints as one plain-language note. A conflict with an
+    earlier decision prints the decision note. A change nobody asked for prints
+    the new-behavior note. A change a person asked for prints nothing. Notes
+    never block and never name registry ids or verdicts.
+    """
     if not _is_review(payload):
         return UNCHECKED, ""
-    contradictions: list[dict[str, Any]] = []
-    extrapolations: list[dict[str, Any]] = []
-    approved: list[dict[str, Any]] = []
-    history: list[dict[str, Any]] = []
-    changes = payload.get("decision_changes") is True
+    conflicts: list[dict[str, Any]] = []
+    additions: list[dict[str, Any]] = []
     for item in payload["rows"]:
         row = item if isinstance(item, dict) else {}
         verdict = _one_line(row.get("verdict"))
-        if verdict == "contradicted-without-approval":
-            contradictions.append(row)
-        elif verdict in {"extrapolates", "extrapolated-without-approval"}:
-            extrapolations.append(row)
-        elif changes and verdict == "changed-with-approval" and _keep_approved(row):
-            approved.append(row)
-        elif changes and verdict == "implicitly-superseded" and _decision_id(row) != "":
-            history.append(row)
+        if verdict in _CONFLICT_VERDICTS:
+            _merge_conflict(conflicts, row)
+        elif verdict in _NEW_BEHAVIOR_VERDICTS and _is_new_behavior(row):
+            _merge_addition(additions, row)
+    taken = {note["key"] for note in conflicts}
+    additions = [note for note in additions if note["key"] not in taken]
+    notes = [_conflict_note(note) for note in conflicts]
+    notes.extend(_addition_note(note) for note in additions)
     lines = ["## Decisions", ""]
-    if not contradictions and not extrapolations and not approved and not history:
+    if not notes:
         lines.append("No decision changes.")
     else:
-        if contradictions or extrapolations:
-            lines.append("These rows are FYI. They do not block a merge.")
-            lines.append("")
-        _append_group(lines, "contradicted-without-approval", contradictions, _contradiction_lines)
-        _append_group(lines, "extrapolates", extrapolations, _extrapolation_lines)
-        _append_group(lines, "changed-with-approval", approved, _approved_lines)
-        if history:
-            lines.append("implicitly-superseded")
-            lines.extend(_history_line(row) for row in history)
-            lines.append("")
-    section = re.sub(r"\n+$", "", "\n".join(lines))
-    return section, ""
+        lines.append("\n\n".join(notes))
+    return "\n".join(lines), ""
 
 
-def _append_group(
-    lines: list[str],
-    heading: str,
-    rows: list[dict[str, Any]],
-    render: Any,
-) -> None:
-    if not rows:
-        return
-    lines.append(heading)
-    for row in rows:
-        lines.extend(render(row))
-        lines.append("")
+_CONFLICT_VERDICTS = frozenset({"contradicted-without-approval"})
+_NEW_BEHAVIOR_VERDICTS = frozenset({"extrapolates", "extrapolated-without-approval"})
+_VERDICT_WORDS = re.compile(
+    r"\b(?:contradicted-without-approval|extrapolated-without-approval|"
+    r"changed-with-approval|implicitly-superseded)\b"
+)
+_REGISTRY_ID = re.compile(r"\breg_[A-Za-z0-9_]+")
+_SPACES = re.compile(r"[ \t]{2,}")
+_ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])")
+_MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+_HARD_BREAK = "  \n"
+_NOT_DESCRIBED = "The review did not describe this change in plain words."
+_NO_FACTS = "someone (name not recorded)"
+
+
+def _is_new_behavior(row: dict[str, Any]) -> bool:
+    """A person asked for it, or said yes to it: that is not new behavior."""
+    return row.get("requested") is not True and row.get("approval") != "human"
+
+
+def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
+    behavior = _behavior(row)
+    source = _earlier(row)
+    earlier = _source_text(source, with_in=True)
+    key = _behavior_key(behavior) if behavior else "\0" + earlier
+    for note in notes:
+        if note["key"] == key:
+            # A row with no facts adds nothing to a note that already has a
+            # line; a row with facts replaces the no-facts placeholder.
+            if _has_facts(source) and earlier not in note["earlier"]:
+                note["earlier"] = [item for item in note["earlier"] if item != _NO_FACTS]
+                note["earlier"].append(earlier)
+            if note["chooser"] == "":
+                note["chooser"] = _conflict_chooser(row)
+            return
+    notes.append(
+        {
+            "key": key,
+            "behavior": behavior,
+            "earlier": [earlier],
+            "chooser": _conflict_chooser(row),
+        }
+    )
+
+
+def _merge_addition(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
+    behavior = _behavior(row)
+    closest = _closest(row)
+    key = _behavior_key(behavior) if behavior else "\1" + _addition_chooser(row) + "\1" + closest
+    for note in notes:
+        if note["key"] == key:
+            if closest and closest not in note["closest"]:
+                note["closest"].append(closest)
+            if note["chooser"] == "":
+                note["chooser"] = _addition_chooser(row)
+            return
+    notes.append(
+        {
+            "key": key,
+            "behavior": behavior,
+            "chooser": _addition_chooser(row),
+            "closest": [closest] if closest else [],
+        }
+    )
+
+
+def _conflict_note(note: dict[str, Any]) -> str:
+    lines = [
+        "\u2139\ufe0f Decision note (for information, does not block)",
+        f"What this PR changes: {note['behavior'] or _NOT_DESCRIBED}",
+    ]
+    lines.extend(f"Earlier decision: {text}" for text in note["earlier"])
+    lines.append(f"Who chose this PR's version: {note['chooser'] or 'not recorded'}")
+    return _HARD_BREAK.join(lines)
+
+
+def _addition_note(note: dict[str, Any]) -> str:
+    lines = [
+        "\u2139\ufe0f New behavior nobody asked for (does not block)",
+        f"What this PR adds: {note['behavior'] or _NOT_DESCRIBED}",
+        f"Chosen by: {note['chooser'] or 'not recorded'}",
+    ]
+    lines.extend(f"Closest thing a person asked for: {text}" for text in note["closest"])
+    return _HARD_BREAK.join(lines)
+
+
+def _behavior(row: dict[str, Any]) -> str:
+    return _clean(row.get("behavior"))
+
+
+def _behavior_key(behavior: str) -> str:
+    return " ".join(behavior.lower().split())
+
+
+def _field(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _earlier(row: dict[str, Any]) -> dict[str, Any]:
+    earlier = dict(_field(row.get("earlier")))
+    if _clean(earlier.get("quote")) == "":
+        earlier["quote"] = row.get("human_clause")
+    if _url(earlier.get("url")) == "":
+        earlier["url"] = row.get("source_url")
+    return earlier
+
+
+def _closest(row: dict[str, Any]) -> str:
+    closest = _field(row.get("closest_request"))
+    if not _has_facts(closest):
+        return ""
+    return _source_text(closest, with_in=False)
+
+
+def _has_facts(source: dict[str, Any]) -> bool:
+    """True when a person, date, source, quote or link is recorded."""
+    return bool(
+        _clean(source.get("person"))
+        or _date(source.get("date"))
+        or _clean(source.get("source"))
+        or _clean(source.get("quote"))
+        or _url(source.get("url"))
+    )
+
+
+def _source_text(source: dict[str, Any], *, with_in: bool) -> str:
+    """``Person, date, in Source: "quote" (link)``. Missing parts are left out."""
+    person = _clean(source.get("person")) or _NO_FACTS
+    parts = [person]
+    date = _date(source.get("date"))
+    if date:
+        parts.append(date)
+    where = _clean(source.get("source"))
+    if where:
+        parts.append(f"in {where}" if with_in else where)
+    text = ", ".join(parts)
+    quote = _clean(source.get("quote"))
+    if quote:
+        text += f': "{quote}"'
+    url = _url(source.get("url"))
+    if url:
+        text += f" ({url})"
+    return text
+
+
+def _chooser(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    chosen = _field(row.get("chosen_by"))
+    kind = _one_line(chosen.get("kind"))
+    if kind not in {"person", "agent"}:
+        legacy = _one_line(row.get("author_kind"))
+        kind = {"human": "person", "agent": "agent"}.get(legacy, "")
+    return kind, chosen
+
+
+def _agent_label(chosen: dict[str, Any]) -> str:
+    model = _clean(chosen.get("model"))
+    return f"the coding agent ({model})" if model else "the coding agent"
+
+
+def _person_label(chosen: dict[str, Any]) -> str:
+    person = _clean(chosen.get("person")) or "a person (name not recorded)"
+    date = _date(chosen.get("date"))
+    text = f"{person}, {date}" if date else person
+    url = _url(chosen.get("url"))
+    if url:
+        text += f" ({url})"
+    return text
+
+
+def _conflict_chooser(row: dict[str, Any]) -> str:
+    kind, chosen = _chooser(row)
+    if kind == "agent":
+        return f"{_agent_label(chosen)}, not a person"
+    if kind == "person":
+        return _person_label(chosen)
+    return ""
+
+
+def _addition_chooser(row: dict[str, Any]) -> str:
+    kind, chosen = _chooser(row)
+    if kind == "agent":
+        return _agent_label(chosen)
+    if kind == "person":
+        return _person_label(chosen)
+    return ""
+
+
+def _date(value: Any) -> str:
+    """A calendar date such as ``December 8, 2026``. Other text is kept as written."""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int | float):
+        if value <= 0:
+            return ""
+        try:
+            moment = datetime.fromtimestamp(value, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return ""
+        return f"{_MONTHS[moment.month - 1]} {moment.day}, {moment.year}"
+    text = _clean(value)
+    match = _ISO_DATE.match(text)
+    if match is None:
+        return text
+    year, month, day = (int(group) for group in match.groups())
+    if not 1 <= month <= 12 or not 1 <= day <= 31:
+        return text
+    return f"{_MONTHS[month - 1]} {day}, {year}"
+
+
+def _url(value: Any) -> str:
+    """A source link. A link that carries a registry id is not shown."""
+    url = _one_line(value)
+    if url == "" or " " in url or _REGISTRY_ID.search(url):
+        return ""
+    return url
+
+
+def _clean(value: Any) -> str:
+    """One line with no registry ids and no internal verdict names."""
+    text = _one_line(value)
+    if text == "":
+        return ""
+    text = _VERDICT_WORDS.sub("", _REGISTRY_ID.sub("", text))
+    return _SPACES.sub(" ", text).strip()
 
 
 def _is_review(payload: Any) -> bool:
@@ -534,109 +887,10 @@ def _is_review(payload: Any) -> bool:
     )
 
 
-def _keep_approved(row: dict[str, Any]) -> bool:
-    if _one_line(row.get("relation")) == "extrapolates":
-        return _is_approved_extrapolation(row)
-    return (
-        _decision_id(row) != ""
-        and row.get("approval") == "human"
-        and _one_line(row.get("approver")) != ""
-        and _link(row) != ""
-    )
-
-
-def _is_approved_extrapolation(row: dict[str, Any]) -> bool:
-    return (
-        _one_line(row.get("relation")) == "extrapolates"
-        and row.get("approval") == "human"
-        and _decision_id(row) != ""
-        and _quote(row.get("human_clause")) != ""
-        and _quote(row.get("pr_clause")) != ""
-    )
-
-
-def _contradiction_lines(row: dict[str, Any]) -> list[str]:
-    return [
-        f"- {_shown_id(row)}",
-        f"- {_relation_sentence(_one_line(row.get('relation')))}",
-        f'- Human: "{_shown_quote(row.get("human_clause"))}"',
-        f'- This PR: "{_shown_quote(row.get("pr_clause"))}"',
-    ]
-
-
-def _who_made(row: dict[str, Any]) -> str:
-    kind = _one_line(row.get("author_kind"))
-    if kind in {"human", "agent"}:
-        return kind
-    return "unknown"
-
-
-def _extrapolation_lines(row: dict[str, Any]) -> list[str]:
-    lines = [f"- Who: {_who_made(row)}"]
-    decision = _decision_id(row)
-    human = _quote(row.get("human_clause"))
-    pair_incomplete = (decision == "") != (human == "")
-    if decision != "" or pair_incomplete:
-        lines.append(f"- {_MISSING if decision == '' else decision}")
-    lines.append(f'- Human: "{_MISSING if human == "" else human}"')
-    lines.append(f'- This PR: "{_shown_quote(row.get("pr_clause"))}"')
-    return lines
-
-
-def _approved_lines(row: dict[str, Any]) -> list[str]:
-    if not _is_approved_extrapolation(row):
-        return [f"- {_decision_id(row)} approved by {_one_line(row.get('approver'))}. {_link(row)}"]
-    who = _one_line(row.get("approver"))
-    url = _link(row)
-    lead = f"- {_decision_id(row)} approved this extrapolation"
-    if who != "":
-        lead += f" by {who}"
-    lead += "."
-    if url != "":
-        lead += f" {url}"
-    return [
-        lead,
-        f'- Human: "{_quote(row.get("human_clause"))}"',
-        f'- This PR: "{_quote(row.get("pr_clause"))}"',
-    ]
-
-
-def _history_line(row: dict[str, Any]) -> str:
-    return f"- {_decision_id(row)}. History."
-
-
-def _relation_sentence(relation: str) -> str:
-    if relation in {"narrows", "widens", "reverses"}:
-        return f"This pull request {relation} a human decision without a human approval."
-    return "This pull request contradicts a human decision without a human approval."
-
-
 def _one_line(value: Any) -> str:
     if not isinstance(value, str):
         return ""
     return _NEWLINES.sub(" ", value).strip()
-
-
-def _quote(value: Any) -> str:
-    return _one_line(value)
-
-
-def _shown_quote(value: Any) -> str:
-    text = _quote(value)
-    return _MISSING if text == "" else text
-
-
-def _shown_id(row: dict[str, Any]) -> str:
-    decision = _decision_id(row)
-    return _MISSING if decision == "" else decision
-
-
-def _link(row: dict[str, Any]) -> str:
-    return _one_line(row.get("source_url"))
-
-
-def _decision_id(row: dict[str, Any]) -> str:
-    return _one_line(row.get("decision_id"))
 
 
 def _blocker_comments(findings: str, diff_text: str) -> list[ReviewComment]:

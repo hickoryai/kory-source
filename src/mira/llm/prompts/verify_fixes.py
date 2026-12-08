@@ -51,7 +51,7 @@ def _extract_issue_description(body: str) -> str:
     # Skip the compact badge paragraph when more content follows. A leading
     # HUMAN ATTENTION line is the instruction, so skip the badge after it.
     idx = 0
-    if paragraphs and paragraphs[0].startswith("HUMAN ATTENTION:"):
+    if paragraphs and paragraphs[0].startswith(("HUMAN ATTENTION:", "\u2139\ufe0f")):
         idx = 1
     if len(paragraphs) > idx + 1 and len(paragraphs[idx]) < 80:
         paragraphs = paragraphs[:idx] + paragraphs[idx + 1 :]

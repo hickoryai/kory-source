@@ -831,11 +831,15 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     assert findings == ""
     assert result.decisions_section == section
     assert result.decisions_section.startswith("## Decisions")
-    assert "contradicted-without-approval" in section
-    assert "\nextrapolates\n" in section
-    assert "Who: unknown" in section
-    assert "adds a second approval store" in section
-    assert "These rows are FYI. They do not block a merge." in section
+    assert "Decision note (for information, does not block)" in section
+    assert "contradicted-without-approval" not in section
+    assert "reg_" not in section
+    assert "approval" not in section.lower()
+    # The extrapolation has no plain behavior sentence. It still prints, with the
+    # placeholder, and its pasted clause is not shown.
+    assert "adds a second approval store" not in section
+    assert "New behavior nobody asked for (does not block)" in section
+    assert "What this PR adds: The review did not describe this change in plain words." in section
     assert result.comments == [existing]
     assert not any(comment.source_pass == "decisions" for comment in result.comments)
     body = _review_body(result, HEAD, "gate")
@@ -880,7 +884,7 @@ async def test_anchor_falls_back_to_a_hunk_line(monkeypatch: pytest.MonkeyPatch)
     payload = review([contradiction(file_anchor="nope.py:9")], head=HEAD, base=BASE)
     result, _reader = await _run(_files(script), _Seat([_submit(payload)]))
     assert result.decisions_section.startswith("## Decisions")
-    assert "contradicted-without-approval" in result.decisions_section
+    assert "Decision note (for information, does not block)" in result.decisions_section
     assert result.comments == []
 
 
