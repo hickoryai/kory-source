@@ -59,7 +59,9 @@ SUBMIT_REVIEW_TOOL = {
                                     "verify. No courtesy prose. No triple-backtick fences. If a "
                                     "human must decide (product behavior, a risky migration, "
                                     "security policy, or ambiguous intent), start with a line "
-                                    "'HUMAN ATTENTION:'."
+                                    "'HUMAN ATTENTION:'. Never use it about how the reviewer "
+                                    "sorts or prints decisions (decision rows, verdict names, "
+                                    "the Decisions section); file an ordinary finding instead."
                                 ),
                             },
                             "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
