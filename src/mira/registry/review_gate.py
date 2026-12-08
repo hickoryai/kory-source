@@ -64,37 +64,6 @@ def _not_run_comment(check: dict) -> ReviewComment:
     )
 
 
-def finding_comment(hit: dict) -> ReviewComment:
-    """A blocker that quotes the approved id, the PR clause, and both clauses.
-
-    When a proposal already records the same conflict, the comment names that
-    id too. Otherwise the PR clause stands in for a second registry id.
-    """
-    lines = [
-        f"This pull request {hit['relation']} an approved decision.",
-        f'Approved ({hit["approved_id"]}): "{hit["existing_clause"]}"',
-        f'This PR: "{hit["new_clause"]}"',
-    ]
-    proposal_id = hit.get("proposal_id") or ""
-    if proposal_id:
-        lines.append(f"Proposal ({proposal_id}) is still unresolved.")
-    lines.append(
-        "A person has to keep the approved decision, supersede it, or defer. "
-        "Merging does not resolve this."
-    )
-    return ReviewComment(
-        path=hit.get("path") or "",
-        line=int(hit.get("line") or 1),
-        end_line=None,
-        severity=Severity.BLOCKER,
-        category="registry",
-        title="Contradicts an approved decision",
-        body="\n".join(lines),
-        confidence=0.99,
-        source_pass="registry",
-    )
-
-
 async def attach(
     engine: Any,
     pr_info: Any,
@@ -104,11 +73,10 @@ async def attach(
     pr_title: str,
     pr_body: str,
 ) -> None:
-    """Put the approved-registry block first and stash contradiction findings.
+    """Put the approved-registry block first.
 
-    Findings are attached after critique by the engine, so the noise filter
-    and the critic cannot drop the blocker. Failures here skip the block and
-    leave the review itself running.
+    Contradiction hits stay on the check. They are not review comments.
+    Failures here skip the block and leave the review itself running.
     """
     place = _note_place(diff_text)
     engine._registry_findings = []
@@ -145,14 +113,14 @@ async def attach(
             "hits": checked["hits"],
             **place,
         }
-        engine._registry_findings = [finding_comment(hit) for hit in checked["hits"]]
+        engine._registry_findings = []
     except Exception as exc:
         logger.debug("Registry contradiction check skipped: %s", exc)
         engine._registry_decision_check = {"status": "not_run", "hits": [], **place}
 
 
 async def finish(engine: Any, comments: list[ReviewComment]) -> list[ReviewComment]:
-    """After critique: put contradiction blockers first and post advisories.
+    """After critique: post advisories. Contradiction hits are not comments.
 
     A review that posts to GitHub gets the uncited-decision advisories as one
     general PR comment (an inline comment needs a diff line). A dry run, such

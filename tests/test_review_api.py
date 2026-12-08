@@ -1293,7 +1293,10 @@ def test_advisory_sits_beside_a_contradiction_blocker(env, monkeypatch):
     finally:
         set_registry(None)
     assert done["state"] == "succeeded", done["error"]
-    by_pass = {f["source_pass"]: f for f in done["findings"]}
-    assert by_pass["registry"]["severity"] == "blocker"
-    assert "reg_aaaaaaaaaaaa" in by_pass["registry"]["body"]
-    assert by_pass["registry_uncited_decision"]["severity"] == "suggestion"
+    [advisory] = done["findings"]
+    assert advisory["source_pass"] == "registry_uncited_decision"
+    assert advisory["severity"] == "suggestion"
+    assert advisory["title"] == "Decision lacks a registry citation"
+    assert '"Divide before returning"' in advisory["body"]
+    assert "reg_aaaaaaaaaaaa" not in advisory["body"]
+    assert not any(finding["severity"] == "blocker" for finding in done["findings"])
