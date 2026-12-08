@@ -48,6 +48,15 @@ Rules:
 - `Co-Authored-By:`, `Model:`, `Client:`, `Environment:`, `Session:`, `Run:`,
   `Invoked-By:`, `Directed-By:` and "Generated with" lines are self-reported
   statements by the text. They are `stated` (the source says so), not verified.
+- Two more opening markers name an agent author: `🤖 Bot note:` and the relay
+  stamp `Kory Code provenance: agent-authored, not human-approved.`
+  Text that carries either is agent-authored whichever account posted it, so it
+  is a `bot_proposal`. A person quoting such a line inside their own text is
+  still the author of that text.
+- An imported ticket, document or mirrored comment takes its author the same
+  way: its own markers first, then its posting account. One a person wrote is
+  theirs. One an agent wrote, or one with no person's account behind it, is a
+  proposal (`status_reason` `agent_authored`). The importer is never the author.
 - Git author and committer are source accounts with `actor_kind` unknown.
 - Importer and extractor identities are their own roles and never fill source
   model fields.

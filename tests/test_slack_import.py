@@ -325,3 +325,29 @@ def test_signed_inbox_replays_replies_edits_and_deletes(fixture, monkeypatch):
     assert registry.db.execute("SELECT DISTINCT processed, payload FROM registry_slack_events") == [
         (1, "")
     ]
+
+
+def test_a_bot_note_posted_through_a_person_s_account_is_an_agent_proposal(fixture):
+    registry, fake, importer, _ = fixture
+    fake.add(FIRST, text="\U0001f916 Bot note: " + TEXT)
+    fake.add(SECOND)
+    assert importer.run(apply=True)["status"] == "complete"
+    rows = registry.db.execute(
+        "SELECT r.source_id, a.actor_kind FROM registry_attributions a "
+        "JOIN registry_source_revisions r ON r.evidence_id = a.evidence_id "
+        "WHERE a.role = 'decision_author' AND a.object_id = ''"
+    )
+    kinds = {source_id.rsplit(":", 1)[-1]: kind for source_id, kind in rows}
+    assert kinds == {FIRST: "bot", SECOND: "human"}
+    tiers = dict(
+        registry.db.execute(
+            "SELECT r.source_id, o.authority_tier FROM registry_objects o "
+            "JOIN registry_decision_evidence e ON e.object_id = o.id "
+            "JOIN registry_source_revisions r ON r.evidence_id = e.evidence_id "
+            "WHERE o.source_system = 'slack'"
+        )
+    )
+    assert {sid.rsplit(":", 1)[-1]: tier for sid, tier in tiers.items()} == {
+        FIRST: "bot_proposal",
+        SECOND: "explicit_human",
+    }

@@ -86,7 +86,9 @@ IMPORTER_VERSION = "6"
 # 6 the operator-run work-field fill, fill in what the older version did not store.
 EXTRACTION_SINCE_VERSION = 3
 DEFAULT_ENDPOINT = "https://api.linear.app/graphql"
-IMPORT_ACTOR = Actor("human", "linear-import")
+# The importer's own identity. It is not the author of what it imports: each
+# ticket, document and comment carries its own author (``source_author``).
+IMPORT_ACTOR = Actor("agent", "linear-import")
 PAGE_SIZE = 50
 # A new walk starts this far before the last completed walk began, so an edit
 # saved while that walk was paging is read again (idempotently) next time.
@@ -425,6 +427,13 @@ class LinearClient:
 # ── mapping ─────────────────────────────────────────────────────────────
 
 
+def source_author(node: dict, text: str, *, user_key: str) -> dict:
+    """Who wrote a ticket, document or comment: its text markers, else its posting account."""
+    account = attr.linear_actor("", node, user_key=user_key)[0]
+    kind, identity = attr.stated_author(account, attr.markers(text))
+    return {"kind": kind, "identity": identity}
+
+
 def issue_item(node: dict) -> dict:
     """One registry ``work`` import item for a Linear issue."""
     links: list[dict] = []
@@ -452,6 +461,7 @@ def issue_item(node: dict) -> dict:
         **work_fields(node),
         "title": node.get("title") or "",
         "body": node.get("description") or "",
+        "source_author": source_author(node, node.get("description") or "", user_key="creator"),
         "ticket": node.get("identifier") or "",
         "source_url": node.get("url") or "",
         "owner": assignee.get("email") or assignee.get("displayName") or "",
@@ -523,6 +533,7 @@ def document_item(node: dict) -> dict:
         "kind": "document",
         "title": (node.get("title") or "").strip() or "Untitled document",
         "body": node.get("content") or "",
+        "source_author": source_author(node, node.get("content") or "", user_key="creator"),
         "source_url": node.get("url") or "",
         "status": "retired" if trashed else "approved",
         "status_reason": "source_deleted" if trashed else "",
@@ -579,13 +590,15 @@ def complete_relations(
 
 
 def comment_item(node: dict) -> dict:
-    user = node.get("user") or {}
+    body = node.get("body") or ""
+    author = source_author(node, body, user_key="user")
     return {
         "source_id": node["id"],
         "parent_source_id": (node.get("issue") or {}).get("id") or "",
         "source_version": version(node.get("updatedAt")),
-        "author": user.get("email") or user.get("displayName") or "",
-        "body": node.get("body") or "",
+        "author": author["identity"],
+        "author_kind": author["kind"],
+        "body": body,
         "source_url": node.get("url") or "",
         "source_created_at": to_epoch(node.get("createdAt")),
         "archived": bool(node.get("archivedAt")),

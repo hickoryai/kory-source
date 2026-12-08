@@ -26,6 +26,8 @@ from tests.server_db import SERVERS, server_url
 HUMAN = Actor("human", "zane")
 AGENT = Actor("agent", "claude-session-1", "claude-opus-5-5")
 T0 = 1_800_000_000.0
+# A person's Linear account. Linear marks an integration's account with ``app: true``.
+PERSON = {"id": "user-1", "displayName": "Zane", "email": "zane@example.com", "app": False}
 
 
 def iso(epoch: float) -> str:
@@ -75,6 +77,7 @@ class FakeLinear:
             "project": None,
             "parent": None,
             "relations": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "creator": dict(PERSON),
         }
         node.update(fields)
         self.issues[node["id"]] = node
@@ -94,7 +97,7 @@ class FakeLinear:
             "createdAt": iso(t),
             "updatedAt": iso(t),
             "archivedAt": None,
-            "user": {"displayName": "Zane", "email": "zane@example.com"},
+            "user": dict(PERSON),
             "issue": {"id": issue["id"], "team": issue["team"]},
         }
         node.update(fields)
@@ -120,6 +123,7 @@ class FakeLinear:
             "team": None,
             "parentDocument": None,
             "trashed": False,
+            "creator": dict(PERSON),
         }
         node.update(fields)
         self.documents[did] = node
@@ -2385,3 +2389,137 @@ def test_fill_runs_only_on_the_operator_flag(reg, client, fake, clock, monkeypat
         lin.main(["import", "--fill-work-fields", "--incremental-only"])
     with pytest.raises(SystemExit):
         lin.main(["inventory", "--fill-work-fields"])
+
+
+# ── authorship follows the record's own text and account ────────────────
+
+AGENT_STAMP = "Kory Code provenance: agent-authored, not human-approved. Authority: the plan."
+BOT_NOTE = (
+    "\U0001f916 Bot note: reopened by the coordinator. We decided the import blocks the proof."
+)
+
+
+def _work(reg, key: str) -> dict:
+    return reg.work_by_ticket(key, rp.reader())
+
+
+def _author(work: dict) -> tuple:
+    return (work["status"], work["status_reason"], work["author_kind"], work["authority_tier"])
+
+
+def test_an_agent_stamped_ticket_is_an_agent_proposal_and_a_person_s_ticket_is_theirs(
+    reg, client, fake, clock
+):
+    fake.issue("HAI-1", t=T0 - 50, description=AGENT_STAMP + "\n\nReplay every case.")
+    fake.issue("HAI-2", t=T0 - 40, description="Fix the scorecard header.")
+    fake.issue("HAI-3", t=T0 - 30, description="Synced from an integration.", creator=None)
+    importer(reg, client, clock).run(apply=True)
+    assert _author(_work(reg, "HAI-1")) == ("proposed", "agent_authored", "agent", "bot_proposal")
+    assert _work(reg, "HAI-1")["author"] == ""
+    assert _work(reg, "HAI-1")["decided_by"] == lin.IMPORT_ACTOR.sub
+    assert _author(_work(reg, "HAI-2")) == ("approved", "", "human", "explicit_human")
+    assert _work(reg, "HAI-2")["author"] == "zane@example.com"
+    # No person's account behind it: never a human record.
+    assert _author(_work(reg, "HAI-3")) == ("proposed", "agent_authored", "agent", "bot_proposal")
+    assert _work(reg, "HAI-3")["author"] == ""
+
+
+def test_a_proposed_agent_ticket_is_still_readable_with_its_comments_and_links(
+    reg, client, fake, clock
+):
+    fake.issue("HAI-1", t=T0 - 60, description="Parent.")
+    fake.issue(
+        "HAI-2",
+        t=T0 - 50,
+        description=AGENT_STAMP + "\n\nChild work.",
+        parent={"id": "uuid-HAI-1"},
+    )
+    fake.comment("cm-1", "HAI-2", "Looks right.", t=T0 - 40)
+    importer(reg, client, clock).run(apply=True)
+    work = _work(reg, "HAI-2")
+    assert work["status"] == "proposed" and work["proposal"] is True
+    ctx = reg.work_context(work["id"], rp.reader())
+    assert ctx["work"]["body"].startswith(AGENT_STAMP)
+    assert ctx["dependencies"]["parent"]["ticket"] == "HAI-1"
+    assert [c["body"] for c in reg.comments_for(work)] == ["Looks right."]
+
+
+def test_the_label_follows_the_ticket_when_the_stamp_is_added_or_removed(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="Fix the scorecard header.")
+    importer(reg, client, clock).run(apply=True)
+    assert _author(_work(reg, "HAI-1"))[:3] == ("approved", "", "human")
+
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description=AGENT_STAMP + "\n\nRewritten by an agent.")
+    importer(reg, client, clock).run(apply=True)
+    assert _author(_work(reg, "HAI-1"))[:3] == ("proposed", "agent_authored", "agent")
+
+    clock.now = T0 + 200
+    fake.issue("HAI-1", t=T0 + 190, description="The owner rewrote it by hand.")
+    importer(reg, client, clock).run(apply=True)
+    assert _author(_work(reg, "HAI-1"))[:3] == ("approved", "", "human")
+
+
+def test_a_trashed_agent_ticket_retires_and_comes_back_as_a_proposal(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description=AGENT_STAMP)
+    importer(reg, client, clock).run(apply=True)
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description=AGENT_STAMP, trashed=True)
+    importer(reg, client, clock).run(apply=True)
+    assert _author(_work(reg, "HAI-1"))[:2] == ("retired", "source_deleted")
+    clock.now = T0 + 200
+    fake.issue("HAI-1", t=T0 + 190, description=AGENT_STAMP)
+    importer(reg, client, clock).run(apply=True)
+    assert _author(_work(reg, "HAI-1"))[:3] == ("proposed", "agent_authored", "agent")
+
+
+def test_a_status_a_person_set_on_an_agent_ticket_is_not_undone_by_import(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description=AGENT_STAMP)
+    importer(reg, client, clock).run(apply=True)
+    work = _work(reg, "HAI-1")
+    reg.approve(work["id"], HUMAN, rp.reader())
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description=AGENT_STAMP + "\n\nEdited.")
+    importer(reg, client, clock).run(apply=True)
+    work = _work(reg, "HAI-1")
+    assert (work["status"], work["author_kind"]) == ("approved", "agent")
+
+
+def test_a_bot_note_comment_is_served_as_agent_and_its_decision_is_a_bot_proposal(
+    reg, client, fake, clock
+):
+    fake.issue("HAI-1", t=T0 - 50, description="Ticket.")
+    fake.comment("cm-bot", "HAI-1", BOT_NOTE, t=T0 - 40)
+    fake.comment("cm-own", "HAI-1", "We decided the refresher works from demand rows.", t=T0 - 30)
+    importer(reg, client, clock).run(apply=True)
+    authors = {
+        c["source_id"]: (c["author_kind"], c["author"])
+        for c in reg.comments_for(_work(reg, "HAI-1"))
+    }
+    assert authors == {"cm-bot": ("agent", ""), "cm-own": ("human", "zane@example.com")}
+    decisions = {
+        d["body"]: (d["status"], d["author_kind"], d["authority_tier"])
+        for d in reg._select("kind = 'decision' AND source_system = 'linear'")
+    }
+    assert decisions["We decided the import blocks the proof."] == (
+        "proposed",
+        "agent",
+        "bot_proposal",
+    )
+    assert decisions["We decided the refresher works from demand rows."] == (
+        "proposed",
+        "human",
+        "explicit_human",
+    )
+
+
+def test_an_agent_authored_document_is_a_proposal(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="Ticket.")
+    fake.document("doc-agent", "HAI-1", t=T0 - 40, content=AGENT_STAMP + "\n\nSpec.")
+    fake.document("doc-own", "HAI-1", t=T0 - 30, content="Spec written by a person.")
+    importer(reg, client, clock).run(apply=True)
+    docs = {
+        d["source_id"]: (d["status"], d["author_kind"])
+        for d in reg._select("kind = 'document' AND source_system = 'linear'")
+    }
+    assert docs == {"doc-agent": ("proposed", "agent"), "doc-own": ("approved", "human")}
