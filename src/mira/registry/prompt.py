@@ -1,7 +1,7 @@
 """The review prompt block and the ``search_decisions`` agentic tool.
 
-Live records (proposed or approved) reach a review. Each line says whether a
-person or an agent said it. Superseded, retired, and rejected rows stay out.
+Every live record (approved, then proposed) reaches a review, with no count
+limit. Each line says whether a person or an agent said it. Superseded, retired, and rejected rows stay out.
 
 ``REVIEW_ACCESS`` stays empty. An unscoped word search therefore does not
 return an imported corpus row. A path, symbol, or concept can surface
@@ -19,7 +19,6 @@ logger = logging.getLogger(__name__)
 BLOCK_TITLE = "Kory Source registry (decisions and rules)"
 # No corpus membership, ever: see the module docstring.
 REVIEW_ACCESS = None
-_MAX_ENTRIES = 25
 _MAX_TOOL_HITS = 10
 
 SEARCH_DECISIONS_TOOL: dict[str, Any] = {
@@ -74,11 +73,13 @@ def _line(obj: dict) -> str:
 
 
 def render_block(objects: Iterable[dict]) -> dict[str, str] | None:
-    live = [o for o in objects if o["status"] in ("approved", "proposed")][:_MAX_ENTRIES]
+    rows = list(objects)
+    live = [o for o in rows if o["status"] == "approved"]
+    live += [o for o in rows if o["status"] == "proposed"]
     if not live:
         return None
     lines = [
-        "Live records, ranked by confidence. Each says whether a person or an agent "
+        "Live records: approved first, then proposed, each ranked by confidence. Each says whether a person or an agent "
         "said it. Treat decision conflicts as information. A finding that cites an entry must "
         "quote its id as `(registry: reg_…)`.",
         "",

@@ -210,6 +210,30 @@ async def test_only_live_rows_join_the_block():
     assert render_block([{**row, "status": "proposed"}]) is not None
 
 
+async def test_every_live_record_reaches_the_block_approved_first():
+    def row(i, status, confidence):
+        return {
+            "id": f"reg_{status}_{i}",
+            "kind": "decision",
+            "title": f"{status} {i}",
+            "summary": "",
+            "body": "",
+            "scope": "repo",
+            "confidence": confidence,
+            "status": status,
+        }
+
+    # Proposals outrank every approval by confidence and come first in the input.
+    proposed = [row(i, "proposed", 0.99) for i in range(10)]
+    approved = [row(i, "approved", 0.5) for i in range(40)]
+    block = render_block([*proposed, *approved])
+    assert block is not None
+    lines = [line for line in block["content"].splitlines() if line.startswith("- (registry:")]
+    assert len(lines) == 50
+    ids = [line.split("(registry: ")[1].split(")")[0] for line in lines]
+    assert ids == [r["id"] for r in approved] + [r["id"] for r in proposed]
+
+
 async def test_search_decisions_tool_returns_live_records(reg):
     proposal = (await reg.put_object(claim(title="Proposal on perm"), AGENT))["object"]
     decision = await approved(reg, title="Approved on perm")
