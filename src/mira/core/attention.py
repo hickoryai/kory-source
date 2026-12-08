@@ -39,16 +39,21 @@ _MODAL = _word(r"(?:should|shall|must|ought\s+to|needs?\s+to|let'?s|let\s+us)")
 _REQUEST = _word(r"(?:ask|asks|asking|tell|need|needs|want|wants|decide|decides|whether|please)")
 _SUGGEST = _word(r"(?:consider|considers|suggest|suggests|recommend|recommends|propose|proposes)")
 _FEW = r"(?:\s+[\w'-]+){0,3}?"
+# Words between a verb and its object. A preposition or a relative word
+# starts a new phrase, so in "add tests for the limit" the limit is not
+# what is added.
+_LINK = r"(?:for|of|to|on|in|at|about|around|with|from|by|that|which|who)"
+_FILLER = rf"(?:\s+(?!{_LINK}(?![\w-]))[\w'-]+){{0,3}}?"
 # What the verb acts on: the limit itself ("a hard per-user cap"), or a
 # question about its size ("how many characters to truncate it to").
 _OBJECT = (
-    rf"(?:{_FEW}\s+{_JOINED}|\s+(?:how\s+(?:many|much|long|large|big)|what|which)\b.*{_LIMIT})"
+    rf"(?:{_FILLER}\s+{_JOINED}|\s+(?:how\s+(?:many|much|long|large|big)|what|which)\b.*{_LIMIT})"
 )
 _ASKS_FOR_LIMIT = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
         # "Set the limit on rows." "HUMAN ATTENTION: Add a cap."
-        rf"^\s*(?:HUMAN ATTENTION\s*:\s*)?(?:please\s+)?{_VERB}{_OBJECT}",
+        rf"^[\s>*_`]*(?:HUMAN ATTENTION\s*:[\s*_`]*)?(?:please\s+)?{_VERB}{_OBJECT}",
         # "Ask the human to choose a maximum." "Decide whether to add a cap."
         rf"{_REQUEST}(?:\s+[\w'-]+){{0,4}}?\s+to\s+{_VERB}{_OBJECT}",
         # "Should we introduce an upper bound?"
@@ -58,7 +63,7 @@ _ASKS_FOR_LIMIT = tuple(
         # "Which limit should we choose?"
         rf"{_LIMIT}\s+{_MODAL}{_FEW}\s+{_VERB}",
         # "Should a cap be added?" "A limit must be chosen."
-        rf"{_MODAL}{_FEW}\s+{_JOINED}{_FEW}\s+be\s+{_PASSIVE}",
+        rf"{_MODAL}{_FILLER}\s+{_JOINED}{_FEW}\s+be\s+{_PASSIVE}",
         rf"{_LIMIT}{_FEW}\s+{_MODAL}\s+be\s+{_PASSIVE}",
         # "Should the list be capped?" "Be limited" is left out: it is
         # usually about who may do something, not a cap.

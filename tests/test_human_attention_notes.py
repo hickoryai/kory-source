@@ -140,6 +140,9 @@ def test_more_ways_of_asking_for_a_cap_are_dropped() -> None:
         "HUMAN ATTENTION: Consider adding a maximum to the retry loop.",
         "HUMAN ATTENTION: A ceiling must be chosen for uploads.",
         "HUMAN ATTENTION: Please pick a hard per-user cap.",
+        "Context.\n**HUMAN ATTENTION:** Add a cap on rows.",
+        "HUMAN ATTENTION: Should a cap on retries be added?",
+        "HUMAN ATTENTION: A cap on uploads must be chosen.",
     ):
         assert attention_as_notes([finding(text)], [])[0] == [], text
 
@@ -154,6 +157,10 @@ def test_a_sentence_that_does_not_ask_for_a_cap_stays_a_note() -> None:
         "HUMAN ATTENTION: Should we cherry-pick the cap fix into the release branch?",
         "HUMAN ATTENTION: Should the add-on limit page move to settings?",
         "HUMAN ATTENTION: Add a test for the new max path?",
+        "HUMAN ATTENTION: Add a test for max rows?",
+        "HUMAN ATTENTION: Add tests for the limit handling.",
+        "HUMAN ATTENTION: Should we add tests for the cap?",
+        "HUMAN ATTENTION: Should tests for the cap be added?",
     ):
         comments, _ = attention_as_notes([finding(text)], [])
         assert len(comments) == 1, text
