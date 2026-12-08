@@ -46,6 +46,7 @@ from mira.registry.model import (
     IMPORT_ONLY_KINDS,
     INACTIVE_REL_STATUSES,
     KINDS,
+    LIVE_STATUSES,
     RELATIONSHIP_TYPES,
     STATUSES,
     WORK_LINKS,
@@ -2643,7 +2644,8 @@ class Registry:
     ) -> tuple[list[dict], bool]:
         """Return matching registry items and whether more matches exist.
 
-        Concept and symbol never match prose.
+        Concept and symbol never match prose. Without ``statuses`` only
+        proposed and approved records match; pass statuses to read history.
 
         ``match="all"`` requires every query word. That is the default, and
         the review tool keeps it. ``match="any"`` keeps a row when one word
@@ -2749,10 +2751,10 @@ class Registry:
             params += kind_list
         else:
             where.append("kind NOT IN ('concept', 'verification_evidence')")
-        if statuses:
-            st = list(statuses)
-            where.append(f"status IN ({', '.join('?' for _ in st)})")
-            params += st
+        # Without an explicit status only records that can still hold match.
+        st = list(statuses or LIVE_STATUSES)
+        where.append(f"status IN ({', '.join('?' for _ in st)})")
+        params += st
         if who:
             where.append(WHO_FILTERS[who])
         if repo and not (path or symbol):
