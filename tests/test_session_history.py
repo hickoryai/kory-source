@@ -178,8 +178,8 @@ def test_apply_replay_new_revision_and_cutover(setup):
     assert report["counts"]["stored_evidence"] == 1
     assert report["counts"]["proposed"] == 0
     evidence = ProvenanceStore(registry).evidence_for(decision["id"], rp.reader())
-    assert len(evidence["revisions"]) == 2
-    assert {quote["evidence_role"] for quote in evidence["quotes"]} == {"statement", "support"}
+    assert len(evidence["revisions"]) == 1
+    assert {quote["evidence_role"] for quote in evidence["quotes"]} == {"statement"}
 
     assert _importer(registry, second, classifier, mark_cutover=True).run(apply=True)["cutover"]
     snapshot = {
@@ -202,6 +202,158 @@ def test_apply_replay_new_revision_and_cutover(setup):
     third = _bundle(tmp_path / "third", sources)
     with pytest.raises(RegistryError, match="cutover is complete"):
         _importer(registry, third, classifier).run(apply=True)
+
+
+def test_growing_transcript_classifies_only_the_new_text(setup):
+    tmp_path, _, registry, sources, transcript, _ = setup
+    first = {"type": "user", "origin": "human", "content": QUOTE}
+    second = {"type": "user", "origin": "human", "content": "We decided to keep the old URL."}
+    transcript.write_text(json.dumps(first) + "\n")
+    classified = []
+
+    class RecordingClassifier(Classifier):
+        def classify(self, passages):
+            classified.append([p.text for p in passages])
+            return [Candidate(p.start, p.end, p.text, p.section, "source quote") for p in passages]
+
+    classifier = RecordingClassifier()
+    _importer(registry, _bundle(tmp_path / "first", sources), classifier).run(apply=True)
+    with transcript.open("a") as handle:
+        handle.write(json.dumps(second) + '\n{"type":"user","content":"truncated')
+    grown = _bundle(tmp_path / "grown", sources)
+    assert _importer(registry, grown, classifier).run()["candidate_passages"] == 1
+    result = _importer(registry, grown, classifier).run(apply=True)
+    assert result["counts"]["stored_evidence"] == result["counts"]["excluded_events"] == 1
+    assert classified == [[QUOTE], [second["content"]]]
+    assert _importer(registry, grown, classifier).run(apply=True)["counts"]["stored_evidence"] == 0
+    decisions = registry._select("source_system = 'kory_code_session'")
+    assert sorted(d["body"] for d in decisions) == sorted([QUOTE, second["content"]])
+    new = next(d for d in decisions if d["body"] == second["content"])
+    evidence = ProvenanceStore(registry).evidence_for(new["id"], rp.reader())
+    assert evidence["revisions"][0]["original_text"] == QUOTE + "\n\n" + second["content"]
+    assert evidence["quotes"][0]["quote_start"] == len(QUOTE) + 2
+
+    # A rewrite can still find a known quote and attach it to its existing row.
+    transcript.write_text(json.dumps(second) + "\n" + json.dumps(first) + "\n")
+    rewritten = _bundle(tmp_path / "rewritten", sources)
+    _importer(registry, rewritten, classifier).run(apply=True)
+    assert classified[-1] == [second["content"], QUOTE]
+    assert len(registry._select("source_system = 'kory_code_session'")) == 2
+
+
+@pytest.mark.parametrize("preamble", ["", "An earlier paragraph.\n\n"])
+def test_growing_paragraph_keeps_its_full_quote(setup, preamble):
+    tmp_path, _, registry, sources, transcript, classifier = setup
+    event = {"type": "user", "origin": "human"}
+    transcript.write_text(json.dumps({**event, "content": preamble + "We decided"}) + "\n")
+    _importer(registry, _bundle(tmp_path / "partial", sources), classifier).run(apply=True)
+    assert not registry._select("source_system = 'kory_code_session'")
+    transcript.write_text(json.dumps({**event, "content": preamble + QUOTE}) + "\n")
+    grown = _bundle(tmp_path / "complete", sources)
+    assert _importer(registry, grown, classifier).run()["candidate_passages"] == 1
+    _importer(registry, grown, classifier).run(apply=True)
+    [decision] = registry._select("source_system = 'kory_code_session'")
+    evidence = ProvenanceStore(registry).evidence_for(decision["id"], rp.reader())
+    assert decision["body"] == evidence["quotes"][0]["quote"] == QUOTE
+    assert evidence["quotes"][0]["quote_start"] == len(preamble)
+
+
+def test_structured_answers_keep_full_text_and_actor_in_distinct_files(setup):
+    tmp_path, _, registry, sources, transcript, classifier = setup
+    brief = {"type": "user", "origin": "human", "content": QUOTE}
+    elicitation = {
+        "type": "elicitation_answered",
+        "action": "accept",
+        "content": "Private question",
+    }
+    events = [
+        brief,
+        {
+            **elicitation,
+            "id": "accept/one",
+            "origin": "human",
+            "answers": {"one": "Keep it", "two": "Use the short title", "flag": True},
+        },
+        {
+            **elicitation,
+            "id": "accept/two",
+            "origin": "relay",
+            "answers": {"one": "Keep it", "two": "Use the short title"},
+        },
+        {**elicitation, "id": "decline", "action": "decline", "origin": "human", "answers": None},
+        {**elicitation, "id": "empty", "origin": "human", "answers": {"flag": True}},
+        {
+            **elicitation,
+            "id": "relay-decline",
+            "action": "decline",
+            "origin": "relay",
+            "answers": None,
+        },
+        {
+            **elicitation,
+            "id": "cancel",
+            "action": "cancel",
+            "origin": "human",
+            "answers": {"one": "Skip me"},
+        },
+        {
+            **elicitation,
+            "id": "superseded",
+            "superseded": True,
+            "origin": "human",
+            "answers": {"one": "Skip me too"},
+        },
+    ]
+    transcript.write_text("\n".join(map(json.dumps, events)) + "\n")
+    transcript.with_suffix(".meta.json").write_text(
+        json.dumps({"id": "session-id", "spawnedBy": "parent", "repo": "example/project"})
+    )
+    bundle = _bundle(tmp_path / "answers", sources)
+    files = json.loads((bundle / "manifest.json").read_text())["files"]
+    main, *answers = files
+    assert main["meta"]["spawned"] == "true"
+    assert len(answers) == 2
+    assert all(
+        answer["source_id"].startswith(main["source_id"] + "/answers/")
+        and answer["meta"] == {"session": "session-id", "repo": "example/project"}
+        for answer in answers
+    )
+    assert "Keep it" not in (bundle / f"{main['sha256']}.data").read_text()
+    assert all(b"Private question" not in path.read_bytes() for path in bundle.iterdir())
+    importer = _importer(registry, bundle, classifier)
+    assert importer.run(apply=True)["counts"]["stored_evidence"] == 3
+    assert importer.run(apply=True)["counts"]["stored_evidence"] == 0
+    assert classifier.calls == 1
+    decisions = registry._select("source_system = 'kory_code_session'")
+    assert sorted((d["body"], d["author_kind"], d["status"], d["repo"]) for d in decisions) == [
+        ("Keep it\nUse the short title", "agent", "proposed", "example/project"),
+        ("Keep it\nUse the short title", "human", "approved", "example/project"),
+        (QUOTE, "agent", "proposed", "example/project"),
+    ]
+
+
+def test_export_folds_structured_answers_to_the_last_event_for_each_request(setup):
+    tmp_path, _, _, sources, transcript, _ = setup
+    first = {"type": "elicitation_answered", "id": "request", "origin": "human", "action": "accept"}
+    first["answers"] = {"title": "Original title"}
+    corrected = {**first, "answers": {"title": "Corrected title"}}
+    transcript.write_text(json.dumps(first) + "\n" + json.dumps(corrected) + "\n")
+    bundle = _bundle(tmp_path / "corrected", sources)
+    _, answer = json.loads((bundle / "manifest.json").read_text())["files"]
+    exported = json.loads((bundle / f"{answer['sha256']}.data").read_text())
+    assert exported["content"] == "Corrected title"
+
+    for name, close in [
+        ("canceled", {"action": "cancel"}),
+        ("empty", {"answers": {}}),
+        ("superseded", {"superseded": True}),
+    ]:
+        transcript.write_text(
+            json.dumps(corrected) + "\n" + json.dumps({**corrected, **close}) + "\n"
+        )
+        bundle = _bundle(tmp_path / name, sources)
+        [main] = json.loads((bundle / "manifest.json").read_text())["files"]
+        assert main["source_id"].endswith(".jsonl")
 
 
 def test_policy_missing_subject_denies_before_bundle_read(setup):
