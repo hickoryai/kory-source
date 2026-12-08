@@ -319,6 +319,9 @@ _SOURCE_NAMES = {
 }
 
 
+_AGENT_AUTHOR = "the coding agent, not a person"
+
+
 def _add_sources(payload: dict[str, Any], registry: Any) -> None:
     """Fill each row's earlier decision from its registry record.
 
@@ -362,7 +365,11 @@ def _record_source(record: dict[str, Any]) -> dict[str, Any]:
             return 0
         return value
 
-    person = text("author") if record.get("author_kind") == "human" else ""
+    kind = record.get("author_kind")
+    person = text("author") if kind == "human" else ""
+    if kind == "agent":
+        # An agent made it. A person's name the seat guessed must not print.
+        person = _AGENT_AUTHOR
     return {
         "person": person,
         "date": moment("source_created_at") or moment("created_at"),

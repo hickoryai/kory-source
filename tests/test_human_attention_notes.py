@@ -119,3 +119,57 @@ def test_review_prompt_forbids_caps_and_replies() -> None:
     system = build_review_prompt(files, MiraConfig())[0]["content"]
     assert "Never ask a person to choose a cap, a limit" in system
     assert "never tells anyone to reply to Kory Source" in system
+
+
+def test_ordinary_key_issue_stays_when_a_note_shares_its_line() -> None:
+    plain = finding("Fix the off-by-one.", severity=Severity.WARNING)
+    ordinary = KeyIssue(issue="Fix the off-by-one", path="app/store.py", line=5)
+    comments, issues = attention_as_notes(
+        [finding(ASK), plain],
+        [ordinary, KeyIssue(issue="HUMAN ATTENTION: pick a store", path="app/store.py", line=5)],
+    )
+    assert issues == [ordinary]
+    assert [comment.severity for comment in comments] == [Severity.NITPICK, Severity.WARNING]
+
+
+def test_more_ways_of_asking_for_a_cap_are_dropped() -> None:
+    for text in (
+        "HUMAN ATTENTION: Should a cap be added on the reason length?",
+        "HUMAN ATTENTION: Which limit should we set for rows?",
+        "HUMAN ATTENTION: Decide whether to add a rate-limit to the endpoint.",
+        "HUMAN ATTENTION: Consider adding a maximum to the retry loop.",
+        "HUMAN ATTENTION: A ceiling must be chosen for uploads.",
+        "HUMAN ATTENTION: Please pick a hard per-user cap.",
+    ):
+        assert attention_as_notes([finding(text)], [])[0] == [], text
+
+
+def test_a_sentence_that_does_not_ask_for_a_cap_stays_a_note() -> None:
+    for text in (
+        "HUMAN ATTENTION: The limit set in config.py differs from the docs. Which is right?",
+        "HUMAN ATTENTION: The setting max_rows is read twice. Which read should win?",
+        "HUMAN ATTENTION: The author added a limit last week. Keep the new store?",
+        "HUMAN ATTENTION: The chosen limit matches the old one. Ship both paths?",
+        "HUMAN ATTENTION: Should access to exports be limited to admins?",
+        "HUMAN ATTENTION: Should we cherry-pick the cap fix into the release branch?",
+        "HUMAN ATTENTION: Should the add-on limit page move to settings?",
+        "HUMAN ATTENTION: Add a test for the new max path?",
+    ):
+        comments, _ = attention_as_notes([finding(text)], [])
+        assert len(comments) == 1, text
+        assert comments[0].severity == Severity.NITPICK
+
+
+def test_a_quoted_phrase_does_not_turn_a_blocker_into_a_note() -> None:
+    blocker = finding(
+        'The handler skips auth when the header says "HUMAN ATTENTION" and runs as admin.'
+    )
+    comments, issues = attention_as_notes(
+        [blocker], [KeyIssue(issue="Restore the auth check", path="app/store.py", line=5)]
+    )
+    assert comments == [blocker]
+    assert comments[0].severity == Severity.BLOCKER
+    assert comments[0].suggestion == "new = 1"
+    assert issues == [KeyIssue(issue="Restore the auth check", path="app/store.py", line=5)]
+    labelled = finding("Context first.\n**HUMAN ATTENTION:** Ask which store should win.")
+    assert attention_as_notes([labelled], [])[0][0].severity == Severity.NITPICK

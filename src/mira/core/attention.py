@@ -16,18 +16,54 @@ from dataclasses import replace
 from mira.models import KeyIssue, ReviewComment, Severity
 
 _ATTENTION = re.compile(r"HUMAN ATTENTION", re.IGNORECASE)
-_LIMIT = (
-    r"(?:caps?|capped|capping|limits?|limited|limiting|maximums?|max|ceiling|"
-    r"truncat\w*|upper bound)"
+# The finding's own label: ``HUMAN ATTENTION:`` at the start of a line, the
+# way the review seat writes it and the formatter hoists it. The phrase
+# quoted inside a sentence is not the label.
+_ATTENTION_LABEL = re.compile(r"^[ \t>*_`]*HUMAN ATTENTION\s*:", re.IGNORECASE | re.MULTILINE)
+
+
+def _word(pattern: str) -> str:
+    """A whole word. A hyphen joins words, so "cherry-pick" is not "pick"."""
+    return rf"(?<![\w-]){pattern}(?![\w-])"
+
+
+# "rate-limit" is a limit; "max-age" and "db_max_connections" are not.
+_LIMIT = r"(?<!\w)(?:caps?|limits?|maximums?|max|ceiling|truncat\w*|upper\s+bound)(?![\w-])"
+# A limit word may end a hyphenated word: "a rate-limit", "a per-user cap".
+_JOINED = rf"(?:[\w']+-)*{_LIMIT}"
+# Only the plain form of a verb asks: "set the limit", not "the limit set in".
+_VERB = _word(r"(?:add|choose|set|pick|introduce|impose)")
+_GERUND = _word(r"(?:adding|choosing|setting|picking|introducing|imposing)")
+_PASSIVE = _word(r"(?:added|chosen|set|picked|introduced|imposed)")
+_MODAL = _word(r"(?:should|shall|must|ought\s+to|needs?\s+to|let'?s|let\s+us)")
+_REQUEST = _word(r"(?:ask|asks|asking|tell|need|needs|want|wants|decide|decides|whether|please)")
+_SUGGEST = _word(r"(?:consider|considers|suggest|suggests|recommend|recommends|propose|proposes)")
+_FEW = r"(?:\s+[\w'-]+){0,3}?"
+# What the verb acts on: the limit itself ("a hard per-user cap"), or a
+# question about its size ("how many characters to truncate it to").
+_OBJECT = (
+    rf"(?:{_FEW}\s+{_JOINED}|\s+(?:how\s+(?:many|much|long|large|big)|what|which)\b.*{_LIMIT})"
 )
-_ASK = (
-    r"(?:add|adds|added|adding|choose|chooses|choosing|chose|chosen|set|sets|setting|"
-    r"pick|picks|picked|picking|introduce|introduces|introduced|introducing|"
-    r"impose|imposes|imposed|imposing)"
-)
-_ASKS_FOR_LIMIT = (
-    re.compile(rf"\b{_ASK}\b.*\b{_LIMIT}\b", re.IGNORECASE),
-    re.compile(r"\bbe\s+(?:capped|limited|truncated)\b", re.IGNORECASE),
+_ASKS_FOR_LIMIT = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        # "Set the limit on rows." "HUMAN ATTENTION: Add a cap."
+        rf"^\s*(?:HUMAN ATTENTION\s*:\s*)?(?:please\s+)?{_VERB}{_OBJECT}",
+        # "Ask the human to choose a maximum." "Decide whether to add a cap."
+        rf"{_REQUEST}(?:\s+[\w'-]+){{0,4}}?\s+to\s+{_VERB}{_OBJECT}",
+        # "Should we introduce an upper bound?"
+        rf"{_MODAL}{_FEW}\s+{_VERB}{_OBJECT}",
+        # "Consider adding a cap."
+        rf"{_SUGGEST}\s+{_GERUND}{_OBJECT}",
+        # "Which limit should we choose?"
+        rf"{_LIMIT}\s+{_MODAL}{_FEW}\s+{_VERB}",
+        # "Should a cap be added?" "A limit must be chosen."
+        rf"{_MODAL}{_FEW}\s+{_JOINED}{_FEW}\s+be\s+{_PASSIVE}",
+        rf"{_LIMIT}{_FEW}\s+{_MODAL}\s+be\s+{_PASSIVE}",
+        # "Should the list be capped?" "Be limited" is left out: it is
+        # usually about who may do something, not a cap.
+        rf"{_MODAL}(?:\s+[\w'-]+){{0,4}}?\s+be\s+(?:capped|truncated)(?![\w-])",
+    )
 )
 _SENTENCE_END = re.compile(r"(?<=[.!?;])\s+|\n+")
 
@@ -37,15 +73,21 @@ def _texts(comment: ReviewComment) -> tuple[str, ...]:
 
 
 def needs_attention(comment: ReviewComment) -> bool:
-    """True when the finding asks for a human decision."""
-    return any(_ATTENTION.search(text) for text in _texts(comment))
+    """True when the finding is labelled ``HUMAN ATTENTION:``.
+
+    The label opens a line of the title, body or agent prompt. A finding that
+    only quotes the phrase, such as a security Blocker about a check named
+    HUMAN ATTENTION, keeps its severity.
+    """
+    return any(_ATTENTION_LABEL.search(text) for text in _texts(comment))
 
 
 def asks_for_a_limit(comment: ReviewComment) -> bool:
     """A human-decision finding that asks a person to add or choose a cap or limit.
 
-    The ask and the limit word must sit in the same sentence. Only mentioning
-    a limit is not enough: "remove the unused db_max_connections override" or
+    One sentence must ask someone to add, choose, set, pick, introduce or
+    impose a cap or limit. Only mentioning a limit is not enough: "remove the
+    unused db_max_connections override", "the limit set in config.py" or
     "deliver the event at most once" is a real decision note.
     """
     if not needs_attention(comment):
@@ -64,22 +106,28 @@ def attention_as_notes(
     """Turn HUMAN ATTENTION findings into non-blocking notes.
 
     The finding drops to the lowest severity and loses its suggestion. A
-    finding that asks someone to add or choose a cap or limit is dropped. Key Issues that carry
-    HUMAN ATTENTION, or that point at one of these findings, are dropped.
+    finding that asks someone to add or choose a cap or limit is dropped. Key
+    Issues that carry HUMAN ATTENTION are dropped. A Key Issue at the place of
+    a HUMAN ATTENTION finding is dropped too, unless an ordinary finding sits
+    at the same place: that row may be the ordinary finding's, so it stays.
     """
     kept: list[ReviewComment] = []
-    places: set[tuple[str, int]] = set()
+    attention: set[tuple[str, int]] = set()
+    ordinary: set[tuple[str, int]] = set()
     for comment in comments:
         if not needs_attention(comment):
+            ordinary.add((comment.path, comment.line))
             kept.append(comment)
             continue
-        places.add((comment.path, comment.line))
+        attention.add((comment.path, comment.line))
         if asks_for_a_limit(comment):
             continue
         kept.append(replace(comment, severity=Severity.NITPICK, suggestion=None))
+    only_attention = attention - ordinary
     issues = [
         issue
         for issue in key_issues
-        if not _ATTENTION.search(issue.issue or "") and (issue.path, issue.line) not in places
+        if not _ATTENTION.search(issue.issue or "")
+        and (issue.path, issue.line) not in only_attention
     ]
     return kept, issues
