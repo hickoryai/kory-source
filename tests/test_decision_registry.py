@@ -602,6 +602,28 @@ async def test_get_context_ranks_merged_approval_above_stated_proposal(reg):
     assert [o["id"] for o in by_symbol] == [merged["id"], stated["id"]]
 
 
+async def test_org_rules_follow_include_proposals(reg):
+    def org_rule(title: str) -> dict:
+        return {
+            "kind": "rule",
+            "scope": "org",
+            "title": title,
+            "body": f"{title}.",
+            "session": "sess-1",
+            "branch": "feat/rules",
+            "repo": REPO,
+        }
+
+    proposed = (await reg.put_object(org_rule("Proposed org rule"), AGENT))["object"]
+    rule = (await reg.put_object(org_rule("Approved org rule"), HUMAN))["object"]
+    rule = reg.approve(rule["id"], OTHER_HUMAN)
+    assert proposed["status"] == "proposed" and rule["status"] == "approved"
+    live = {o["id"] for o in reg.context_for_paths(REPO, ["unrelated.py"])}
+    assert live == {proposed["id"], rule["id"]}
+    approved_only = reg.context_for_paths(REPO, ["unrelated.py"], include_proposals=False)
+    assert [o["id"] for o in approved_only] == [rule["id"]]
+
+
 _OWNER_BODY = (
     "Historical scorecards stay fresh by on-demand reloading. "
     "Viewing a historical scorecard corrects its data, while current "

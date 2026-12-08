@@ -2350,7 +2350,10 @@ class Registry:
                 and (_access.visible(obj, access) or touched)
             ):
                 found[oid] = obj
-        for obj in self._select_visible(access, f"scope = 'org' AND kind = 'rule' AND {_LIVE}"):
+        marks = ", ".join("?" for _ in statuses)
+        for obj in self._select_visible(
+            access, f"scope = 'org' AND kind = 'rule' AND status IN ({marks})", statuses
+        ):
             found.setdefault(obj["id"], obj)
         out = sorted(found.values(), key=lambda o: (-o["confidence"], o["created_at"]))
         for obj in out:
