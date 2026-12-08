@@ -69,7 +69,9 @@ def test_no_text_tells_a_person_to_reply_to_the_bot() -> None:
 def test_a_person_is_never_asked_to_choose_a_cap_or_limit() -> None:
     for text in (
         CAP,
-        "HUMAN ATTENTION: Decide the limit on rows before editing.",
+        "HUMAN ATTENTION: Set the limit on rows before editing.",
+        "HUMAN ATTENTION: Add a cap on the reason length.",
+        "HUMAN ATTENTION: Should we introduce an upper bound on retries?",
         "HUMAN ATTENTION: Choose how many characters to truncate the reason to.",
         "HUMAN ATTENTION: Should the list be capped?",
     ):
@@ -80,6 +82,23 @@ def test_a_person_is_never_asked_to_choose_a_cap_or_limit() -> None:
         assert issues == []
     plain = finding("Fix the loop bound so it reaches the last row.")
     assert attention_as_notes([plain], [])[0] == [plain]
+
+
+def test_a_finding_that_only_mentions_a_limit_stays_a_note() -> None:
+    for text in (
+        "HUMAN ATTENTION: Should the unused db_max_connections override be removed?",
+        "HUMAN ATTENTION: Decide whether the webhook is delivered at most once.",
+        "HUMAN ATTENTION: The old limit was removed. Add a test for the new path?",
+    ):
+        comments, issues = attention_as_notes(
+            [finding(text)], [KeyIssue(issue="Remove it", path="app/store.py", line=5)]
+        )
+        assert len(comments) == 1
+        assert comments[0].severity == Severity.NITPICK
+        assert comments[0].body == text
+        assert issues == []
+        body = format_comment_body(comments[0], bot_name="kory-source")
+        assert body.startswith("ℹ️ For information, does not block:")
 
 
 def test_review_prompt_forbids_caps_and_replies() -> None:
