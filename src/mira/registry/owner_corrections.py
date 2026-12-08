@@ -214,9 +214,10 @@ class OwnerCorrections:
         """What a verdict does to the earlier record: ``(outcome, reason)``.
 
         Option A: a later owner correction retires only the owner's own earlier
-        records and records known to be an agent's (author_kind agent or a
-        bot_proposal tier). A teammate's record, and one whose author is
-        unknown, gets a conflict link a person reviews.
+        records and records stored as an agent's (author_kind agent). A
+        teammate's record, and one whose author is empty or unknown, gets a
+        conflict link a person reviews. A bot_proposal tier alone proves
+        nothing: classify() gives it to an unknown author too.
         """
         if verdict["relation"] == "none":
             return "none", "compatible"
@@ -224,7 +225,7 @@ class OwnerCorrections:
             return "below_threshold", f"{verdict['relation']} at {verdict['confidence']:.2f}"
         if old_is_owner:
             return "superseded", "owner's own earlier record"
-        if old.get("author_kind") == "agent" or old.get("authority_tier") == "bot_proposal":
+        if old.get("author_kind") == "agent":
             return "superseded", "agent record"
         if old.get("author_kind") != "human":
             # Not known to be an agent: a person reviews it, like a teammate.
@@ -368,6 +369,13 @@ class OwnerCorrections:
             # Resumable: the next run starts after the last finished page.
             self.runs.finish(run, complete=False, errors=[*errors, str(exc)])
             raise
+        # Every page was read. A run left incomplete by judge failures must
+        # rescan from the start, so the failed pairs (and records whose random
+        # ids sort below the last page) are judged next time. Judged pairs are
+        # skipped by _judged, so a rescan only retries what failed.
+        run["next_checkpoint"] = None
+        with self.runs.page(run, self.access):
+            pass
         final = self.runs.finish(run, complete=True, errors=errors)
         return {
             "apply": True,

@@ -1418,7 +1418,12 @@ class Registry:
         return ranked, remainder
 
     def _live_candidates(self, obj: dict) -> tuple[list[dict], int]:
-        """Proposed or approved claims sharing an anchor, ticket or concept with ``obj``."""
+        """Proposed or approved claims sharing an anchor, ticket or concept with ``obj``.
+
+        Reads a bounded set: at most ``MAX_CANDIDATES * 8`` ids per group, loaded
+        with one query each, never one query per member.
+        """
+        cap = MAX_CANDIDATES * 8
         live = (
             "status IN ('proposed', 'approved') "
             "AND kind IN ('decision', 'rule', 'constraint', 'requirement') AND corpus_id = ?"
@@ -1429,13 +1434,13 @@ class Registry:
                 a["repo"], [a["path"]], [a["qualified_name"]] if a["qualified_name"] else []
             )
         if obj.get("ticket"):
-            # Bounded: a ticket's records, never the corpus.
+            # Bounded: a ticket's live claims, never the corpus.
             anchor_ids += [
                 r[0]
                 for r in self.db.execute(
-                    "SELECT id FROM registry_objects WHERE ticket = ? AND corpus_id = ? "
+                    f"SELECT id FROM registry_objects WHERE ticket = ? AND {live} "
                     "ORDER BY id LIMIT ?",
-                    (obj["ticket"], obj["corpus_id"], MAX_CANDIDATES * 8),
+                    (obj["ticket"], obj["corpus_id"], cap),
                 )
             ]
         concept_ids: list[str] = []
@@ -1444,12 +1449,12 @@ class Registry:
         ranked: list[dict] = []
         seen = {obj["id"]}
         for group in (anchor_ids, concept_ids):
-            batch = []
-            for oid in group:
-                if oid in seen:
-                    continue
-                seen.add(oid)
-                batch += self._select(f"id = ? AND {live}", (oid, obj["corpus_id"]))
+            ids = [oid for oid in dict.fromkeys(group) if oid not in seen][:cap]
+            seen.update(ids)
+            if not ids:
+                continue
+            marks = ", ".join("?" for _ in ids)
+            batch = self._select(f"id IN ({marks}) AND {live}", (*ids, obj["corpus_id"]))
             ranked += sorted(batch, key=_candidate_rank)
         return ranked[:MAX_CANDIDATES], max(0, len(ranked) - MAX_CANDIDATES)
 

@@ -362,7 +362,6 @@ def test_a_record_of_unknown_author_gets_a_conflict_link_not_a_retirement(reg, a
         who=MATE_LINEAR,
         at=100,
         author_kind=author_kind,
-        tier="",
     )
     later = imported(reg, "Do not use region east.", source="linear", who=OWNER_LINEAR, at=200)
     run(reg, Judge())
@@ -403,3 +402,53 @@ def test_the_preview_report_counts_narrows_and_widens_apart(reg):
     run(reg, by_text)
     assert relation_counts(reg, rp.CORPUS) == {"preview": {"narrows_at_0.8": 1, "widens_at_0.8": 1}}
     assert preview_counts(reg, rp.CORPUS) == {"preview": {"below_threshold": 2}}
+
+
+def test_a_teammates_human_record_with_a_bot_tier_is_not_retired(reg):
+    mate = imported(
+        reg, "Use queue B.", source="linear", who=MATE_LINEAR, at=100, tier="bot_proposal"
+    )
+    later = imported(reg, "Do not use queue B.", source="linear", who=OWNER_LINEAR, at=200)
+    run(reg, Judge())
+    assert reg.get(mate["id"])["status"] == "proposed"
+    [rel] = reg.relationships(later["id"], direction="out", type="conflicts_with")
+    assert (rel["target_id"], rel["status"]) == (mate["id"], "proposed")
+    assert not reg.relationships(later["id"], direction="out", type="supersedes")
+
+
+def test_a_failed_judge_call_is_retried_by_the_next_run(reg):
+    earlier = imported(
+        reg,
+        "Keep backups.",
+        source="kory_code_session",
+        who=OWNER_EMAIL,
+        at=100,
+        status="approved",
+    )
+    imported(reg, "Do not keep backups.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+    failed = []
+
+    async def flaky(new, existing):
+        if not failed:
+            failed.append(True)
+            raise RuntimeError("seat timeout")
+        return await judge(new, existing)
+
+    assert run(reg, flaky)["status"] == "incomplete"
+    assert reg.get(earlier["id"])["status"] == "approved"
+    assert run(reg, flaky)["status"] == "complete"
+    assert len(judge.calls) == 1
+    assert reg.get(earlier["id"])["status"] == "superseded"
+
+
+def test_ticket_candidates_are_live_claims_only(reg, monkeypatch):
+    from mira.registry import service
+
+    monkeypatch.setattr(service, "MAX_CANDIDATES", 1)
+    for n in range(10):  # More than the cap of inactive records on the ticket.
+        imported(reg, f"Old rule {n}.", source="linear", who=MATE_LINEAR, at=1, status="rejected")
+    live = imported(reg, "Live rule.", source="linear", who=MATE_LINEAR, at=1)
+    new = imported(reg, "Do not apply the live rule.", source="linear", who=OWNER_LINEAR, at=2)
+    candidates, _ = reg.conflict_candidates(new, live=True)
+    assert [c["id"] for c in candidates] == [live["id"]]
