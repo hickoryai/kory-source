@@ -16,9 +16,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-MAX_PAIRS = 100
-MAX_ID_LENGTH = 128
-MAX_REASON_LENGTH = 500
 VERDICTS = ("none", "narrows", "widens", "reverses")
 
 _PAIR_FIELDS = ("first_id", "first_revision", "second_id", "second_revision")
@@ -59,7 +56,8 @@ def _canonical_pair(pair: Any) -> tuple[str, str, str, str]:
     if (
         not isinstance(first_id, str)
         or not isinstance(second_id, str)
-        or not all(0 < len(record_id) <= MAX_ID_LENGTH for record_id in (first_id, second_id))
+        or not first_id
+        or not second_id
     ):
         raise RegistryError("pair ids must be non-empty registry ids")
     if first_id == second_id:
@@ -89,8 +87,8 @@ def _visible_revisions(reg: Registry, ids: set[str], access: AccessContext) -> d
 
 def get_pair_comparisons(reg: Registry, pairs: Any, access: AccessContext) -> dict:
     access_key = _access_key(access)
-    if not isinstance(pairs, list) or len(pairs) > MAX_PAIRS:
-        raise RegistryError(f"pairs must be a list of at most {MAX_PAIRS} pairs")
+    if not isinstance(pairs, list):
+        raise RegistryError("pairs must be a list")
     requested = sorted({_canonical_pair(pair) for pair in pairs})
     if not requested:
         return {"items": []}
@@ -105,16 +103,17 @@ def get_pair_comparisons(reg: Registry, pairs: Any, access: AccessContext) -> di
         ]
         if not keys:
             return {"items": []}
-        exact_match = " AND ".join(f"{field} = ?" for field in _PAIR_FIELDS)
-        lookup = (
-            f"SELECT {', '.join(_RESULT_FIELDS)} FROM registry_pair_comparisons "
-            f"WHERE access_key = ? AND {exact_match}"
-        )
-        # Each branch probes the entire primary key. A single OR can scan the reader's cache.
+        first_ids = sorted({pair[0] for pair in keys})
+        second_ids = sorted({pair[2] for pair in keys})
+        # One statement for any batch size: seek the reader and first ids, then keep exact keys.
         rows = reg.db.execute(
-            " UNION ALL ".join([lookup] * len(keys)),
-            [value for pair in keys for value in (access_key, *pair)],
+            f"SELECT {', '.join(_RESULT_FIELDS)} FROM registry_pair_comparisons "
+            f"WHERE access_key = ? AND first_id IN ({', '.join('?' for _ in first_ids)}) "
+            f"AND second_id IN ({', '.join('?' for _ in second_ids)})",
+            [access_key, *first_ids, *second_ids],
         )
+    wanted = set(keys)
+    rows = [row for row in rows if tuple(row[: len(_PAIR_FIELDS)]) in wanted]
     return {"items": [dict(zip(_RESULT_FIELDS, row, strict=True)) for row in sorted(rows)]}
 
 
@@ -130,8 +129,8 @@ def save_pair_comparison(reg: Registry, args: dict, actor: Actor, access: Access
         raise RegistryError("subject_id must be one of the compared records")
     if verdict not in VERDICTS:
         raise RegistryError("unknown comparison verdict")
-    if not isinstance(reason, str) or not 0 < len(reason.strip()) <= MAX_REASON_LENGTH:
-        raise RegistryError(f"reason must contain 1 to {MAX_REASON_LENGTH} characters")
+    if not isinstance(reason, str) or not reason.strip():
+        raise RegistryError("reason must be non-empty")
 
     try:
         with reg.db.transaction():

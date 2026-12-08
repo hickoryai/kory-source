@@ -23,9 +23,6 @@ from mira.registry.access import AccessDenied, context_for_actor
 from mira.registry.auth import AuthError, actor_from_header
 from mira.registry.model import Actor, RegistryError
 from mira.registry.pair_comparisons import (
-    MAX_ID_LENGTH,
-    MAX_PAIRS,
-    MAX_REASON_LENGTH,
     VERDICTS,
     get_pair_comparisons,
     save_pair_comparison,
@@ -40,7 +37,7 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
-_PAIR_ID = {"type": "string", "minLength": 1, "maxLength": MAX_ID_LENGTH}
+_PAIR_ID = {"type": "string", "minLength": 1}
 _PAIR_REVISION = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
 _PAIR_PROPERTIES = {
     "first_id": _PAIR_ID,
@@ -140,7 +137,6 @@ TOOLS = [
         {
             "pairs": {
                 "type": "array",
-                "maxItems": MAX_PAIRS,
                 "items": {
                     "type": "object",
                     "properties": _PAIR_PROPERTIES,
@@ -161,7 +157,7 @@ TOOLS = [
             **_PAIR_PROPERTIES,
             "subject_id": _PAIR_ID,
             "verdict": {"type": "string", "enum": list(VERDICTS)},
-            "reason": {"type": "string", "minLength": 1, "maxLength": MAX_REASON_LENGTH},
+            "reason": {"type": "string", "minLength": 1},
         },
         [*_PAIR_PROPERTIES, "subject_id", "verdict", "reason"],
     ),

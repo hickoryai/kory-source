@@ -11,11 +11,7 @@ from mira.registry.access import AccessContext
 from mira.registry.db import RegistryDB
 from mira.registry.mcp import handle_message
 from mira.registry.model import Actor
-from mira.registry.pair_comparisons import (
-    MAX_PAIRS,
-    get_pair_comparisons,
-    save_pair_comparison,
-)
+from mira.registry.pair_comparisons import get_pair_comparisons, save_pair_comparison
 from mira.registry.service import Registry
 from tests.server_db import BACKENDS, fresh_database
 
@@ -120,6 +116,24 @@ def test_timestamp_only_touch_keeps_saved_pair(reg):
     assert get_pair_comparisons(reg, [after], ACCESS) == {"items": [saved]}
 
 
+def test_large_batch_and_long_reason_are_accepted(reg):
+    claims = [add_claim(reg, f"claim {index}") for index in range(16)]
+    pairs = [
+        pair(reg, first, second)
+        for index, first in enumerate(claims)
+        for second in claims[index + 1 :]
+    ]
+    assert len(pairs) == 120
+    reason = "The first clause limits the policy to one case. " * 20
+    assert len(reason.strip()) > 500
+    for args in pairs:
+        assert save_pair_comparison(reg, verdict(args, reason), ACTOR, ACCESS) == {"saved": True}
+
+    items = get_pair_comparisons(reg, pairs, ACCESS)["items"]
+    assert len(items) == 120
+    assert {item["reason"] for item in items} == {reason.strip()}
+
+
 @pytest.mark.parametrize(("column", "value"), [("body", "edited"), ("status", "rejected")])
 def test_edit_invalidates_only_pairs_with_that_record(reg, column, value):
     a, b, c = [add_claim(reg, title) for title in ("a", "b", "c")]
@@ -165,7 +179,8 @@ async def test_mcp_access_validation_and_failure(reg, monkeypatch):
     lookup = "get_pair_comparisons"
     assert (await call(save, verdict(args)))["structuredContent"] == {"saved": True}
     assert (await call(lookup, {"pairs": [args]}))["structuredContent"]["items"]
-    assert (await call(lookup, {"pairs": [args] * (MAX_PAIRS + 1)}))["isError"]
+    repeated = (await call(lookup, {"pairs": [args] * 101}))["structuredContent"]["items"]
+    assert len(repeated) == 1
     assert (await call(save, {**verdict(args), "subject_id": "unrelated"}))["isError"]
 
     human = Actor("human", ACTOR.sub)
