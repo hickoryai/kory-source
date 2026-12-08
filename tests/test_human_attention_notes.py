@@ -182,6 +182,18 @@ def test_a_quoted_phrase_does_not_turn_a_blocker_into_a_note() -> None:
     assert attention_as_notes([labelled], [])[0][0].severity == Severity.NITPICK
 
 
+def test_the_type_of_a_limit_is_a_decision_not_a_cap_request() -> None:
+    for text in (
+        "HUMAN ATTENTION: Choose the type of the limit column.",
+        "HUMAN ATTENTION: Pick the form of the rate-limit response.",
+        "HUMAN ATTENTION: Should we set the type of the cap field?",
+        "HUMAN ATTENTION: Should the type of the limit column be set?",
+    ):
+        comments, _ = attention_as_notes([finding(text)], [])
+        assert len(comments) == 1, text
+        assert comments[0].severity == Severity.NITPICK
+
+
 def test_kind_of_and_sort_of_still_name_the_cap() -> None:
     for text in (
         "HUMAN ATTENTION: Add some kind of cap on the reason length.",

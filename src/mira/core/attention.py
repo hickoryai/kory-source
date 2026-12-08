@@ -48,8 +48,16 @@ _FEW = r"(?:\s+[\w'-]+){0,3}?"
 # what is added.
 _LINK = r"(?:for|of|to|on|in|at|about|around|with|from|by|that|which|who)"
 # "some kind of cap" still names the cap: "kind of", "sort of", "type of" and
-# "form of" are filler, not a new phrase.
-_FILLER = rf"(?:\s+(?:(?:kind|sort|type|form)\s+of|(?!{_LINK}(?![\w-]))[\w'-]+)(?![\w-])){{0,3}}?"
+# "form of" are filler, not a new phrase. After a definite word they name a
+# property of the limit, not the limit: in "choose the type of the limit
+# column" the type is chosen, so "of" starts a new phrase there.
+_DEFINITE = ("the", "this", "these", "those", "its", "their", "our", "your")
+_NOT_DEFINITE = "".join(rf"(?<!\b{word})" for word in _DEFINITE)
+_KIND_OF = r"(?:kind|sort|type|form)\s+of"
+_FILLER = (
+    rf"(?:{_NOT_DEFINITE}\s+{_KIND_OF}(?![\w-])"
+    rf"|\s+(?!{_LINK}(?![\w-]))[\w'-]+(?![\w-])){{0,3}}?"
+)
 # What the verb acts on: the limit itself ("a hard per-user cap"), a choice
 # of limit ("which upper bound", "what kind of cap"), or a question about its
 # size ("how many characters to truncate it to"). The limit word must sit in
