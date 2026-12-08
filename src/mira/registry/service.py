@@ -2078,7 +2078,7 @@ class Registry:
         path: str | None = None,
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
-        limit: int | None = 20,
+        limit: int | None = None,
         access: AccessContext | None = None,
         match: str = "all",
     ) -> list[dict]:
@@ -2107,7 +2107,7 @@ class Registry:
         path: str | None = None,
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
-        limit: int | None = 20,
+        limit: int | None = None,
         access: AccessContext | None = None,
         match: str = "all",
     ) -> tuple[list[dict], bool]:
@@ -2118,8 +2118,8 @@ class Registry:
         ``match="all"`` requires every query word. That is the default, and
         the review tool keeps it. ``match="any"`` keeps a row when one word
         appears and ranks by how many distinct words match, then confidence.
-        The row limit is applied in the query. ``limit=None`` returns every
-        match.
+        Every match is returned unless the caller passes a ``limit``; there is
+        no default or ceiling.
         """
         if match not in ("all", "any"):
             raise RegistryError("match must be all or any")
@@ -2184,7 +2184,7 @@ class Registry:
             params += id_list
         if limit is None:
             return self._select(" AND ".join(where) + f" {order}", [*params, *order_params]), False
-        limit_n = max(1, min(int(limit), 100))
+        limit_n = max(1, int(limit))
         rows = self._select(
             " AND ".join(where) + f" {order} LIMIT ?",
             [*params, *order_params, limit_n + 1],
@@ -2202,10 +2202,10 @@ class Registry:
         path: str | None = None,
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
-        limit: int = 20,
+        limit: int | None = None,
         access: AccessContext | None = None,
     ) -> dict:
-        """Read and group one search page or an explicit set of visible ids."""
+        """Read and group every search match, or an explicit set of visible ids."""
         with self.db.transaction(snapshot=True):
             omitted_count = 0
             if ids is None:

@@ -123,7 +123,6 @@ def search_approved(registry: Any, repo: str, args: dict) -> str:
         path=args.get("path") or None,
         symbol=args.get("symbol") or None,
         statuses=("approved", "proposed"),
-        limit=None,
         access=REVIEW_ACCESS,
     )
     hits = [h for h in hits if h["kind"] in ("decision", "rule", "constraint", "requirement")]

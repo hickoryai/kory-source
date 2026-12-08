@@ -109,8 +109,7 @@ TOOLS = [
         "Search by concept, file path, or symbol (and optionally words). A word "
         "query matches any word and ranks by how many words match, then by "
         "confidence. Proposals are included and flagged unless status is set. "
-        "If has_more is true, more matches exist. Repeat the same search with a larger "
-        "limit, up to 100, to retrieve more matches.",
+        "Every match is returned, so has_more is always false.",
         {
             "query": _STR,
             "concept": _STR,
@@ -119,14 +118,13 @@ TOOLS = [
             "symbol": _STR,
             "kind": _STR,
             "status": {"type": "array", "items": {"type": "string"}},
-            "limit": {"type": "integer"},
         },
         [],
     ),
     _tool(
         "get_live_decisions",
         "Read duplicate decision groups, history, and visible supersedes links. "
-        "Pass ids to ignore search filters. Search defaults to 20 and supports up to 100.",
+        "Pass ids to ignore search filters. A search reads every match.",
         {
             "ids": _STRS,
             "query": _STR,
@@ -136,7 +134,6 @@ TOOLS = [
             "symbol": _STR,
             "kind": _STR,
             "status": _STRS,
-            "limit": {"type": "integer"},
         },
         [],
     ),
@@ -362,7 +359,6 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             path=args.get("path") or None,
             symbol=args.get("symbol") or None,
             statuses=args.get("status") or None,
-            limit=int(args.get("limit") or 20),
             access=access,
             match="any",
         )
@@ -383,7 +379,6 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             path=args.get("path") or None,
             symbol=args.get("symbol") or None,
             statuses=args.get("status") or None,
-            limit=int(args.get("limit") or 20),
             access=access,
         )
     if name == "get_pair_comparisons":

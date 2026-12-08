@@ -87,8 +87,7 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
                 "Search by concept, file path, or symbol (and optionally words). A word "
                 "query matches any word and ranks by how many words match, then by "
                 "confidence. Proposals are included and flagged unless status is set. "
-                "If has_more is true, more matches exist. Repeat the same search with a "
-                "larger limit, up to 100, to retrieve more matches."
+                "Every match is returned, so has_more is always false."
             ),
             "parameters": {
                 "type": "object",
@@ -100,7 +99,6 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
                     "symbol": {"type": "string"},
                     "kind": {"type": "string"},
                     "status": {"type": "array", "items": {"type": "string"}},
-                    "limit": {"type": "integer"},
                 },
                 "required": [],
             },
@@ -326,9 +324,6 @@ class _DecisionReads:
         )
 
     def _search(self, args: dict[str, Any]) -> dict[str, Any]:
-        limit = args.get("limit")
-        if limit is None or limit == "":
-            limit = 20
         items, has_more = self.registry.search_page(
             str(args.get("query") or ""),
             kind=args.get("kind") or None,
@@ -338,7 +333,6 @@ class _DecisionReads:
             symbol=args.get("symbol") or None,
             # A human statement counts whether or not its record is approved.
             statuses=None,
-            limit=int(limit),
             access=self.access,
             match="any",
         )
