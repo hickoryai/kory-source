@@ -7,6 +7,7 @@ import unicodedata
 from collections import defaultdict
 
 from mira.registry.authority import authority_rank
+from mira.registry.pair_comparisons import comparison_revision
 
 _LIVE_STATUS_RANK = {"approved": 0, "proposed": 1, "rejected": 2}
 _MEMBER_FIELDS = (
@@ -47,10 +48,16 @@ def group_records(
     supersedes: dict[str, list[dict]],
     superseded_by: dict[str, list[dict]],
 ) -> tuple[list[dict], list[dict]]:
+    def project(record: dict, fields: tuple[str, ...]) -> dict:
+        return {
+            **{field: record[field] for field in fields},
+            "comparison_revision": comparison_revision(record),
+        }
+
     def with_links(record: dict, fields: tuple[str, ...]) -> dict:
         record_id = record["id"]
         return {
-            **{field: record[field] for field in fields},
+            **project(record, fields),
             "supersedes": supersedes.get(record_id, []),
             "superseded_by": superseded_by.get(record_id, []),
         }
@@ -70,7 +77,7 @@ def group_records(
             {
                 "text_hash": text_hash,
                 "count": len(members),
-                "representative": {field: members[0][field] for field in _REPRESENTATIVE_FIELDS},
+                "representative": project(members[0], _REPRESENTATIVE_FIELDS),
                 "members": [with_links(member, _MEMBER_FIELDS) for member in members],
             }
         )

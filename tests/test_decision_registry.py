@@ -808,6 +808,8 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "put_decision",
         "search_decisions",
         "get_live_decisions",
+        "get_pair_comparisons",
+        "save_pair_comparison",
         "supersede_decision",
         "get_decision_chain",
         "link_anchor",

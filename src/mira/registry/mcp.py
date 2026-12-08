@@ -22,6 +22,11 @@ from fastapi.responses import JSONResponse
 from mira.registry.access import AccessDenied, context_for_actor
 from mira.registry.auth import AuthError, actor_from_header
 from mira.registry.model import Actor, RegistryError
+from mira.registry.pair_comparisons import (
+    VERDICTS,
+    get_pair_comparisons,
+    save_pair_comparison,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +37,14 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
+_PAIR_ID = {"type": "string", "minLength": 1}
+_PAIR_REVISION = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+_PAIR_PROPERTIES = {
+    "first_id": _PAIR_ID,
+    "first_revision": _PAIR_REVISION,
+    "second_id": _PAIR_ID,
+    "second_revision": _PAIR_REVISION,
+}
 _ANCHOR: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -115,6 +128,38 @@ TOOLS = [
             "limit": {"type": "integer"},
         },
         [],
+    ),
+    _tool(
+        "get_pair_comparisons",
+        "Read saved pair comparisons for this reader. Use comparison_revision from "
+        "get_live_decisions for each id. Returns matching current revisions only. "
+        "Any missing pair needs a fresh comparison. Needs approved complete-corpus access.",
+        {
+            "pairs": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": _PAIR_PROPERTIES,
+                    "required": list(_PAIR_PROPERTIES),
+                },
+            },
+        },
+        ["pairs"],
+    ),
+    _tool(
+        "save_pair_comparison",
+        "Save a best-effort text comparison between two current record revisions. "
+        "The subject is the record whose clause narrows, widens or reverses the other. "
+        "For none, use either id. Compare only the two clauses and keep the reason about them. "
+        "This has no effect on registry decisions or approvals. Needs approved "
+        "complete-corpus access.",
+        {
+            **_PAIR_PROPERTIES,
+            "subject_id": _PAIR_ID,
+            "verdict": {"type": "string", "enum": list(VERDICTS)},
+            "reason": {"type": "string", "minLength": 1},
+        },
+        [*_PAIR_PROPERTIES, "subject_id", "verdict", "reason"],
     ),
     _tool(
         "supersede_decision",
@@ -330,6 +375,10 @@ async def call_tool(name: str, args: dict, actor: Actor) -> Any:
             limit=int(args.get("limit") or 20),
             access=access,
         )
+    if name == "get_pair_comparisons":
+        return get_pair_comparisons(reg, args.get("pairs"), access)
+    if name == "save_pair_comparison":
+        return save_pair_comparison(reg, args, actor, access)
     if name == "supersede_decision":
         return reg.supersede(args["new_id"], args["old_id"], actor, access)
     if name == "get_decision_chain":
