@@ -29,7 +29,6 @@ def comparison_revision(record: dict) -> str:
     # Some legacy or imported records can change without a new lifecycle revision.
     fields = (
         "decision_revision",
-        "updated_at",
         "kind",
         "title",
         "summary",

@@ -104,15 +104,32 @@ def test_concurrent_and_reversed_saves_keep_one_verdict(backend, tmp_path):
         assert get_pair_comparisons(reader, [backward], ACCESS) == {"items": [saved]}
 
 
-def test_edit_invalidates_only_pairs_with_that_record(reg):
+def test_timestamp_only_touch_keeps_saved_pair(reg):
+    a, b = [add_claim(reg, title) for title in ("a", "b")]
+    before = pair(reg, a, b)
+    assert save_pair_comparison(reg, verdict(before), ACTOR, ACCESS) == {"saved": True}
+    [saved] = get_pair_comparisons(reg, [before], ACCESS)["items"]
+
+    reg.db.execute(
+        "UPDATE registry_objects SET updated_at = ? WHERE id = ?",
+        (a["updated_at"] + 60, a["id"]),
+    )
+    after = pair(reg, a, b)
+
+    assert after == before
+    assert get_pair_comparisons(reg, [after], ACCESS) == {"items": [saved]}
+
+
+@pytest.mark.parametrize(("column", "value"), [("body", "edited"), ("status", "rejected")])
+def test_edit_invalidates_only_pairs_with_that_record(reg, column, value):
     a, b, c = [add_claim(reg, title) for title in ("a", "b", "c")]
     before = [pair(reg, a, b), pair(reg, a, c), pair(reg, b, c)]
     assert get_pair_comparisons(reg, before, ACCESS) == {"items": []}
     for args in before:
         assert save_pair_comparison(reg, verdict(args), ACTOR, ACCESS) == {"saved": True}
 
-    # A legacy record's text can change without bumping decision_revision or the clock.
-    reg.db.execute("UPDATE registry_objects SET body = ? WHERE id = ?", ("edited", a["id"]))
+    # A legacy record can change without bumping decision_revision or the clock.
+    reg.db.execute(f"UPDATE registry_objects SET {column} = ? WHERE id = ?", (value, a["id"]))
     after = [pair(reg, a, b), pair(reg, a, c), pair(reg, b, c)]
     assert before[2] == after[2]
     assert before[:2] != after[:2]
