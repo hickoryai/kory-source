@@ -84,7 +84,9 @@ class FakeLinear:
         # A comment's issue is read live, so it shows the ticket's current state.
         for comment in self.comments.values():
             if comment["issue"]["id"] == node["id"]:
-                comment["issue"].update(state=node["state"], trashed=node["trashed"])
+                comment["issue"].update(
+                    state=node["state"], trashed=node["trashed"], archivedAt=node["archivedAt"]
+                )
         team = node["team"]["key"]
         self.teams.setdefault(
             team,
@@ -107,6 +109,7 @@ class FakeLinear:
                 "team": issue["team"],
                 "state": issue["state"],
                 "trashed": issue["trashed"],
+                "archivedAt": issue["archivedAt"],
             },
         }
         node.update(fields)
@@ -2591,6 +2594,18 @@ def test_a_passage_that_returns_gets_back_the_status_it_held(reg, client, fake, 
     }
 
 
+def test_a_still_present_passage_survives_without_new_extraction(
+    reg, client, fake, clock, monkeypatch
+):
+    fake.issue("HAI-1", t=T0 - 50, description="We decided to keep the cap.")
+    importer(reg, client, clock).run(apply=True)
+    monkeypatch.setattr(lin, "extract_decisions", lambda text: [])
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description="Updated header.\n\nWe decided to keep the cap.")
+    importer(reg, client, clock).run(apply=True)
+    assert _decision_states(reg) == {"We decided to keep the cap.": ("proposed", "")}
+
+
 def test_a_record_a_person_rejected_keeps_its_state_through_edits(reg, client, fake, clock):
     fake.issue("HAI-1", t=T0 - 50, description="We decided v1.")
     importer(reg, client, clock).run(apply=True)
@@ -2630,7 +2645,7 @@ def test_a_canceled_ticket_withdraws_its_text_and_reopening_restores_it(reg, cli
     assert set(_decision_states(reg).values()) == {("proposed", "")}
 
 
-def test_an_archived_finished_ticket_keeps_its_decisions(reg, client, fake, clock):
+def test_an_archived_ticket_withdraws_its_text_until_unarchived(reg, client, fake, clock):
     fake.issue("HAI-1", t=T0 - 50, description="We decided to build the importer.")
     importer(reg, client, clock).run(apply=True)
     clock.now = T0 + 100
@@ -2642,7 +2657,16 @@ def test_an_archived_finished_ticket_keeps_its_decisions(reg, client, fake, cloc
         archivedAt=iso(T0 + 90),
     )
     importer(reg, client, clock).run(apply=True)
-    assert _decision_states(reg) == {"We decided to build the importer.": ("proposed", "")}
+    clock.now = T0 + 200
+    fake.comment("cm-1", "HAI-1", "We decided to page by cursor.", t=T0 + 190)
+    importer(reg, client, clock).run(apply=True)
+    assert set(_decision_states(reg).values()) == {("retired", "source_retired")}
+    clock.now = T0 + 300
+    fake.issue(
+        "HAI-1", t=T0 + 290, description="We decided to build the importer.", state="completed"
+    )
+    importer(reg, client, clock).run(apply=True)
+    assert set(_decision_states(reg).values()) == {("proposed", "")}
 
 
 def test_a_deleted_comment_gets_a_deletion_record_and_its_decision_is_retired(

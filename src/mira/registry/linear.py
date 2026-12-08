@@ -211,7 +211,7 @@ query RegistryComments($filter: CommentFilter!, $after: String, $first: Int!) {
       id body url createdAt updatedAt editedAt archivedAt
       user { id displayName email app }
       botActor { id name type subType userDisplayName }
-      issue { id trashed state { type } team { id key } }
+      issue { id archivedAt trashed state { type } team { id key } }
     }
   }
 }
@@ -453,13 +453,9 @@ def source_author(node: dict, text: str, *, user_key: str) -> dict:
 
 
 def issue_withdrawn(node: dict) -> bool:
-    """A canceled, duplicate or trashed ticket: what its text proposed was not adopted.
-
-    An archived ticket is not withdrawn. Linear archives finished tickets on
-    its own schedule, so the flag says nothing about the work.
-    """
+    """Whether the ticket's descriptions and comments should be withdrawn."""
     state = (node.get("state") or {}).get("type") or ""
-    return bool(node.get("trashed")) or state in ("canceled", "duplicate")
+    return bool(node.get("archivedAt") or node.get("trashed")) or state in ("canceled", "duplicate")
 
 
 def issue_item(node: dict) -> dict:

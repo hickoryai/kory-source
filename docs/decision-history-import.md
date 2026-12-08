@@ -124,20 +124,20 @@ stays live for want of a person's click:
   listing of its pull request no longer returns. Linear writes it in the
   `comment_reconcile` sweep below. Late Slack events never bring back text
   that an edit replaced or a deletion removed.
-- **Withdrawn text.** A canceled, duplicate or trashed Linear ticket withdraws
+- **Withdrawn text.** An archived, canceled, duplicate or trashed Linear ticket withdraws
   the text of its description and comments. A pull request closed without
   merging withdraws its description, comments and reviews. Reopening restores
-  the records. An archived Linear ticket is not withdrawn, because Linear
-  archives finished tickets on its own schedule.
+  the records. Unarchiving a ticket restores its records too.
 - **Files.** Git history is read so an old passage keeps its evidence.
   `Registry.follow_text` then retires a file's record whose quote is not in
   the file at the imported commit. A removed file retires all of its records.
 - **Agent proposals grow old.** `Registry.expire` rejects an agent proposal
   with reason `expired` after 14 days without a merge. An imported proposal
   ages from the time its source said it, not from its import. A proposal whose
-  pull request was abandoned expires on the same rule. Records extracted from
-  a maintained file (`git`, `agents_md_rule`, `mira_learned_rule`) are exempt:
-  they follow the file's text. A person's statement never expires.
+  pull request was abandoned expires on the same rule. The rule also reaches
+  claims extracted from git history. Rules mirrored directly from their rule
+  files (`agents_md_rule` and `mira_learned_rule`) follow those files. A person's
+  statement never expires.
 
 Evidence is never removed by any of these steps. Only the record's status
 changes, and each change appends a lifecycle event.

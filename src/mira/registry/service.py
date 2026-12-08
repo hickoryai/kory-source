@@ -195,8 +195,8 @@ AnchorLookup = Callable[[str, str], "dict | None"]
 
 # Reasons an import may retire an approved object, and so may later undo.
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
-# Sources that are maintained files. Their records follow the file's text and never expire.
-_FILE_SOURCES = ("git", "agents_md_rule", "mira_learned_rule")
+# Rules mirrored directly into the registry follow the rule file's lifetime.
+_RULE_MIRROR_SOURCES = ("agents_md_rule", "mira_learned_rule")
 # Work fields the Linear importer writes. While Linear is authoritative an edit
 # to them through the registry would be overwritten or drift.
 _MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state", *SOURCE_WORK_FIELDS)
@@ -1150,6 +1150,9 @@ class Registry:
             except Exception as exc:
                 logger.warning("Registry conflict judge failed on %s: %s", cand["id"], exc)
                 return None
+            # Keep put_object's conflict response stable. Confidence is used by
+            # the import-correction preview, not by proposal-time conflict resolution.
+            verdict = {key: verdict[key] for key in ("relation", "new_clause", "existing_clause")}
             return {"existing_id": cand["id"], "existing_title": cand["title"], **verdict}
 
         results = await asyncio.gather(*(_one(c) for c in candidates))
@@ -1884,19 +1887,18 @@ class Registry:
         A proposal made in the registry ages from its creation. An imported one
         ages from the time its source said it, so an old agent note does not
         become fresh by being imported late. A restore starts the 14 days
-        again. A record extracted from a maintained file is exempt: it follows
-        the file's text instead of a clock.
+        again. Rules mirrored directly from their rule files follow those files.
         """
         cutoff = self.clock() - EXPIRY_DAYS * _DAY
-        files = ", ".join("?" for _ in _FILE_SOURCES)
+        rule_mirrors = ", ".join("?" for _ in _RULE_MIRROR_SOURCES)
         stale = self._select(
-            f"status = 'proposed' AND author_kind = 'agent' AND source_system NOT IN ({files}) "
+            f"status = 'proposed' AND author_kind = 'agent' AND source_system NOT IN ({rule_mirrors}) "
             "AND realization IN ('stated', 'in_progress', 'abandoned') "
             "AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
             "AND (CASE WHEN restored_at > created_at THEN restored_at "
-            "WHEN source_system <> '' AND decided_at > 0 AND decided_at < created_at "
+            "WHEN source_system <> '' AND decided_at > 0 "
             "THEN decided_at ELSE created_at END) <= ?",
-            (*_FILE_SOURCES, cutoff),
+            (*_RULE_MIRROR_SOURCES, cutoff),
         )
         expired: list[str] = []
         for listed in stale:
@@ -1915,12 +1917,12 @@ class Registry:
         said_at = obj["created_at"]
         if obj["created_at"] < obj["restored_at"]:
             said_at = obj["restored_at"]
-        elif obj["source_system"] and 0 < obj["decided_at"] < obj["created_at"]:
+        elif obj["source_system"] and obj["decided_at"] > 0:
             said_at = obj["decided_at"]
         return (
             obj["status"] == "proposed"
             and obj["author_kind"] == "agent"
-            and obj["source_system"] not in _FILE_SOURCES
+            and obj["source_system"] not in _RULE_MIRROR_SOURCES
             and obj["realization"] in ("stated", "in_progress", "abandoned")
             and obj["kind"] in CLAIM_KINDS
             and said_at <= cutoff
@@ -2857,13 +2859,15 @@ class Registry:
     ) -> dict[str, int]:
         """Make one source text's extracted records follow its latest stored revision.
 
-        The records that revision cites are the ones the text still states. A
-        deleted source states none, and neither does a ``withdrawn`` one (a
-        canceled ticket, a pull request closed without merging). Every other
-        live record of the text is retired, and one stated again is restored.
+        A passage still present in the latest text remains, even if extraction
+        did not emit it again. A deleted or withdrawn source states nothing.
+        Live records with absent passages are retired. A passage stated again
+        restores its source-retired record.
         The newest revision is found here, so importers may call this in any
         order.
         """
+        from mira.registry.provenance import ProvenanceStore
+
         revisions = self.db.execute(
             "SELECT evidence_id, availability, source_created_at, source_updated_at, "
             "source_deleted_at, observed_at FROM registry_source_revisions "
@@ -2875,9 +2879,13 @@ class Registry:
         cited = self._cited_quotes([r[0] for r in revisions])
         stated: set[str] = set()
         # A deletion record carries only its deletion time.
-        latest = max(revisions, key=lambda r: (max(r[2], r[3], r[4]), r[5]))
+        latest = max(revisions, key=lambda r: (max(r[2], r[3], r[4]), r[5], r[0]))
         if not withdrawn and latest[1] == "available":
-            stated = {oid for oid, eid, _ in cited if eid == latest[0]}
+            revision = ProvenanceStore(self).revision(latest[0])
+            if revision is None:
+                return {"retired": 0, "restored": 0}
+            text = revision["original_text"]
+            stated = {oid for oid, _, quote in cited if quote and quote in text}
         return self._settle_passages(source_system, {oid for oid, _, _ in cited}, stated)
 
     def follow_text(
