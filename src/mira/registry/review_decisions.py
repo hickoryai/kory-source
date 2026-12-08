@@ -2,9 +2,9 @@
 
 The seat reads the investigate skill's review mode and the review-pr
 decisions reference from the pull request's base commit. This module prints
-that answer and files each unapproved contradiction or extrapolation as an
-inline blocker. It writes no registry objects. A failure leaves the exact
-unchecked line and does not raise.
+that answer and files each contradicted or extrapolated row as an FYI
+comment. The comment is not a blocker. It writes no registry objects. A
+failure leaves the exact unchecked line and does not raise.
 """
 
 from __future__ import annotations
@@ -34,8 +34,8 @@ DECISIONS_PATH = ".claude/skills/review-pr/references/decisions.md"
 SCRIPT_PATH = ".claude/skills/review-pr/scripts/decisions-summary.mjs"
 
 _BADGE = "🛑 Blocker — must fix before merge"
+_FYI = "FYI — for the author"
 _MISSING = "(missing from investigate output)"
-_INCOMPLETE = "The investigate row was incomplete; a person must check it."
 _NEXT_H2 = re.compile(r"^## [^#]")
 _ANCHOR = re.compile(r"^(.*):(\d+)$")
 _NEWLINES = re.compile(r"[\r\n]+")
@@ -337,7 +337,8 @@ class _DecisionReads:
             repo=args.get("repo") or None,
             path=args.get("path") or None,
             symbol=args.get("symbol") or None,
-            statuses=args.get("status") or None,
+            # A human statement counts whether or not its record is approved.
+            statuses=None,
             limit=int(limit),
             access=self.access,
             match="any",
@@ -357,6 +358,7 @@ class _DecisionReads:
             symbols=args.get("symbols") or [],
             concepts=args.get("concepts") or [],
             access=self.access,
+            include_proposals=True,
         )
 
 
@@ -453,10 +455,17 @@ def _run_node(script: str, payload: Any) -> str:
 
 
 def split_cli(stdout: str) -> tuple[str, str]:
-    """Split printer stdout into the section and the finding blocks."""
+    """Split printer stdout into the section and the finding blocks.
+
+    The current printer starts a finding with the FYI line. An older base
+    script still starts one with the blocker badge. Either marker splits.
+    """
     text = stdout[:-1] if stdout.endswith("\n") else stdout
-    marker = "\n\n" + _BADGE
-    index = text.find(marker)
+    index = -1
+    for marker in (_FYI, _BADGE):
+        found = text.find("\n\n" + marker)
+        if found != -1 and (index == -1 or found < index):
+            index = found
     if index == -1:
         return text, ""
     return text[:index], text[index + len("\n\n") :]
@@ -602,7 +611,7 @@ def _history_line(row: dict[str, Any]) -> str:
 def _finding_block(row: dict[str, Any]) -> str:
     path, line = _anchor(row)
     lines = [
-        _BADGE,
+        _FYI,
         f"{path}:{line}",
         "Contradicts a human decision",
         "",
@@ -610,12 +619,6 @@ def _finding_block(row: dict[str, Any]) -> str:
         f'Human ({_shown_id(row)}): "{_shown_quote(row.get("human_clause"))}"',
         f'This PR: "{_shown_quote(row.get("pr_clause"))}"',
     ]
-    if _contradiction_incomplete(row):
-        lines.append(_INCOMPLETE)
-    lines.append(
-        "A person has to keep the human decision, supersede it, or defer. "
-        "Merging does not resolve this."
-    )
     return "\n".join(lines)
 
 
@@ -625,7 +628,7 @@ def _extrapolation_block(row: dict[str, Any]) -> str:
     human = _quote(row.get("human_clause"))
     pair_incomplete = (decision == "") != (human == "")
     lines = [
-        _BADGE,
+        _FYI,
         f"{path}:{line}",
         "Extrapolates without a human approval",
         "",
@@ -636,9 +639,6 @@ def _extrapolation_block(row: dict[str, Any]) -> str:
         who = _MISSING if decision == "" else decision
         lines.append(f'Human ({who}): "{clause}"')
     lines.append(f'This PR: "{_shown_quote(row.get("pr_clause"))}"')
-    if _extrapolation_incomplete(row):
-        lines.append(_INCOMPLETE)
-    lines.append("A later human decision has to approve this. Merging does not resolve this.")
     return "\n".join(lines)
 
 
@@ -681,22 +681,6 @@ def _shown_id(row: dict[str, Any]) -> str:
     return _MISSING if decision == "" else decision
 
 
-def _contradiction_incomplete(row: dict[str, Any]) -> bool:
-    return (
-        _decision_id(row) == ""
-        or _quote(row.get("human_clause")) == ""
-        or _quote(row.get("pr_clause")) == ""
-    )
-
-
-def _extrapolation_incomplete(row: dict[str, Any]) -> bool:
-    decision = _decision_id(row)
-    human = _quote(row.get("human_clause"))
-    if _quote(row.get("pr_clause")) == "":
-        return True
-    return (decision == "") != (human == "")
-
-
 def _link(row: dict[str, Any]) -> str:
     return _one_line(row.get("source_url"))
 
@@ -708,12 +692,13 @@ def _decision_id(row: dict[str, Any]) -> str:
 def _blocker_comments(findings: str, diff_text: str) -> list[ReviewComment]:
     from mira.core.engine import _diff_line_map
 
-    if not findings.startswith(_BADGE):
+    if not findings.startswith(_FYI) and not findings.startswith(_BADGE):
         return []
     line_map = _diff_line_map(diff_text)
     comments: list[ReviewComment] = []
     for block in _finding_blocks(findings):
-        located = _locate(block, line_map)
+        body = _as_fyi(block)
+        located = _locate(body, line_map)
         if located is None:
             continue
         path, line, title = located
@@ -722,10 +707,10 @@ def _blocker_comments(findings: str, diff_text: str) -> list[ReviewComment]:
                 path=path,
                 line=line,
                 end_line=None,
-                severity=Severity.BLOCKER,
+                severity=Severity.NITPICK,
                 category="other",
                 title=title,
-                body=block,
+                body=body,
                 confidence=0.99,
                 source_pass="decisions",
             )
@@ -733,9 +718,17 @@ def _blocker_comments(findings: str, diff_text: str) -> list[ReviewComment]:
     return comments
 
 
+def _as_fyi(block: str) -> str:
+    lines = block.split("\n")
+    if lines and lines[0] == _BADGE:
+        lines[0] = _FYI
+    return "\n".join(lines)
+
+
 def _finding_blocks(findings: str) -> list[str]:
-    parts = findings.split("\n\n" + _BADGE)
-    return [parts[0], *(_BADGE + part for part in parts[1:])]
+    marker = _FYI if findings.startswith(_FYI) else _BADGE
+    parts = findings.split("\n\n" + marker)
+    return [parts[0], *(marker + part for part in parts[1:])]
 
 
 def _locate(block: str, line_map: dict[str, set[int]]) -> tuple[str, int, str] | None:

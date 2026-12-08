@@ -1,5 +1,6 @@
-// Format the Decisions section and its blocker findings.
+// Format the Decisions section and its FYI findings.
 // The investigate review mode classifies. This script only prints the rows.
+// A decision row is a comment for the author. It is not a blocker.
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -63,7 +64,7 @@ function isReview(input) {
 }
 
 const MISSING = "(missing from investigate output)";
-const INCOMPLETE = "The investigate row was incomplete; a person must check it.";
+const FYI = "FYI — for the author";
 
 function keepApproved(row) {
   if (oneLine(row?.relation) === "extrapolates") return isApprovedExtrapolation(row);
@@ -115,7 +116,7 @@ function historyLine(row) {
 function findingBlock(row) {
   const { path, line } = anchor(row);
   const lines = [
-    "🛑 Blocker — must fix before merge",
+    FYI,
     `${path}:${line}`,
     "Contradicts a human decision",
     "",
@@ -123,8 +124,6 @@ function findingBlock(row) {
     `Human (${shownId(row)}): "${shownQuote(row?.human_clause)}"`,
     `This PR: "${shownQuote(row?.pr_clause)}"`,
   ];
-  if (contradictionIncomplete(row)) lines.push(INCOMPLETE);
-  lines.push("A person has to keep the human decision, supersede it, or defer. Merging does not resolve this.");
   return lines.join("\n");
 }
 
@@ -134,7 +133,7 @@ function extrapolationBlock(row) {
   const human = quote(row?.human_clause);
   const pairIncomplete = (id === "") !== (human === "");
   const lines = [
-    "🛑 Blocker — must fix before merge",
+    FYI,
     `${path}:${line}`,
     "Extrapolates without a human approval",
     "",
@@ -145,8 +144,6 @@ function extrapolationBlock(row) {
     lines.push(id === "" ? `Human (${MISSING}): "${clause}"` : `Human (${id}): "${clause}"`);
   }
   lines.push(`This PR: "${shownQuote(row?.pr_clause)}"`);
-  if (extrapolationIncomplete(row)) lines.push(INCOMPLETE);
-  lines.push("A later human decision has to approve this. Merging does not resolve this.");
   return lines.join("\n");
 }
 
@@ -183,17 +180,6 @@ function shownQuote(value) {
 function shownId(row) {
   const id = decisionId(row);
   return id === "" ? MISSING : id;
-}
-
-function contradictionIncomplete(row) {
-  return decisionId(row) === "" || quote(row?.human_clause) === "" || quote(row?.pr_clause) === "";
-}
-
-function extrapolationIncomplete(row) {
-  const id = decisionId(row);
-  const human = quote(row?.human_clause);
-  if (quote(row?.pr_clause) === "") return true;
-  return (id === "") !== (human === "");
 }
 
 function link(row) {

@@ -65,12 +65,14 @@ def _not_run_comment(check: dict) -> ReviewComment:
 
 
 def finding_comment(hit: dict) -> ReviewComment:
-    """A blocker that quotes the approved id, the PR clause, and both clauses.
+    """An FYI that quotes the approved id, the PR clause, and both clauses.
 
     When a proposal already records the same conflict, the comment names that
     id too. Otherwise the PR clause stands in for a second registry id.
+    The comment is not a blocker.
     """
     lines = [
+        "FYI — for the author",
         f"This pull request {hit['relation']} an approved decision.",
         f'Approved ({hit["approved_id"]}): "{hit["existing_clause"]}"',
         f'This PR: "{hit["new_clause"]}"',
@@ -78,15 +80,11 @@ def finding_comment(hit: dict) -> ReviewComment:
     proposal_id = hit.get("proposal_id") or ""
     if proposal_id:
         lines.append(f"Proposal ({proposal_id}) is still unresolved.")
-    lines.append(
-        "A person has to keep the approved decision, supersede it, or defer. "
-        "Merging does not resolve this."
-    )
     return ReviewComment(
         path=hit.get("path") or "",
         line=int(hit.get("line") or 1),
         end_line=None,
-        severity=Severity.BLOCKER,
+        severity=Severity.NITPICK,
         category="registry",
         title="Contradicts an approved decision",
         body="\n".join(lines),
@@ -107,7 +105,7 @@ async def attach(
     """Put the approved-registry block first and stash contradiction findings.
 
     Findings are attached after critique by the engine, so the noise filter
-    and the critic cannot drop the blocker. Failures here skip the block and
+    and the critic cannot drop the comment. Failures here skip the block and
     leave the review itself running.
     """
     place = _note_place(diff_text)
@@ -152,7 +150,7 @@ async def attach(
 
 
 async def finish(engine: Any, comments: list[ReviewComment]) -> list[ReviewComment]:
-    """After critique: put contradiction blockers first and post advisories.
+    """After critique: put contradiction comments first and post advisories.
 
     A review that posts to GitHub gets the uncited-decision advisories as one
     general PR comment (an inline comment needs a diff line). A dry run, such

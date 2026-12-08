@@ -264,7 +264,9 @@ async def test_unanswered_merge_stays_proposed_and_review_names_both_ids(gate: R
     blockers = [c for c in result.comments if c.source_pass == "registry"]
     assert len(blockers) == 1
     comment = blockers[0]
-    assert comment.severity == Severity.BLOCKER
+    assert comment.severity == Severity.NITPICK
+    assert comment.body.startswith("FYI — for the author")
+    assert "A person has to" not in comment.body
     assert approved["id"] in comment.body
     assert proposal_id in comment.body
     assert NEW_CLAUSE in comment.body
@@ -278,7 +280,9 @@ async def test_review_without_put_decision_quotes_the_pr_clause(gate: Registry, 
     result = await _quiet_engine().review_snapshot(_pr(), DIFF)
     assert len(gate._select("1=1")) == before
     [comment] = [c for c in result.comments if c.source_pass == "registry"]
-    assert comment.severity == Severity.BLOCKER
+    assert comment.severity == Severity.NITPICK
+    assert comment.body.startswith("FYI — for the author")
+    assert "A person has to" not in comment.body
     assert approved["id"] in comment.body
     assert NEW_CLAUSE in comment.body
     assert OLD_CLAUSE in comment.body
@@ -386,7 +390,9 @@ async def test_posting_review_keeps_the_blocker_and_posts_the_advisory(gate: Reg
     body = NARROW + "\n\nDecisions I made:\n- Artifact Apps get a separate edit check\n"
     result = await engine.review_snapshot(_pr(body), DIFF)
     [blocker] = [c for c in result.comments if c.source_pass == "registry"]
-    assert blocker.severity == Severity.BLOCKER
+    assert blocker.severity == Severity.NITPICK
+    assert blocker.body.startswith("FYI — for the author")
+    assert "A person has to" not in blocker.body
     assert approved["id"] in blocker.body
     assert all(c.path for c in result.comments)
     [posted] = engine.provider.posted  # type: ignore[attr-defined]

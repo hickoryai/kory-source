@@ -25,6 +25,7 @@ from mira.registry.review_decisions import (
     MAX_STEPS,
     SCRIPT_PATH,
     UNCHECKED,
+    _blocker_comments,
     attach_review_decisions,
     format_decisions,
     render_stdout,
@@ -841,13 +842,12 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
         ("app/policy.py", 40),
         ("app/store.py", 10),
     ]
-    assert all(comment.severity is Severity.BLOCKER for comment in blockers)
+    assert all(comment.severity is Severity.NITPICK for comment in blockers)
     assert all(comment.category == "other" for comment in blockers)
     assert all(comment.confidence == 0.99 for comment in blockers)
     assert all(comment.source_pass == "decisions" for comment in blockers)
-    assert all(
-        comment.body.startswith("🛑 Blocker — must fix before merge") for comment in blockers
-    )
+    assert all(comment.body.startswith("FYI — for the author") for comment in blockers)
+    assert all("🛑" not in comment.body for comment in blockers)
     body = _review_body(result, HEAD, "gate")
     assert (
         body.index(review_preamble(HEAD, "gate"))
@@ -857,13 +857,36 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     inline = f"{review_preamble(HEAD, 'gate')}\n\n{format_comment_body(blockers[0])}"
     assert HEAD in inline
     assert "Role: gate" in inline
-    assert any(line.startswith("🛑") for line in inline.splitlines())
+    assert "FYI — for the author" in inline
+    assert not any(line.startswith("🛑") for line in inline.splitlines())
     assert seat.ended == [seat.message_ids[0]]
     assert _tool_names(seat.tools[0]) == {tool["function"]["name"] for tool in DECISION_TOOLS}
     assert _tool_names(seat.tools[0]).isdisjoint(_WRITE_TOOLS)
     assert REVIEW_MODE in seat.prompts[0]
     assert DECISIONS in seat.prompts[0]
     assert "new line that narrows" in seat.prompts[0]
+
+
+def test_an_older_badge_is_posted_as_an_fyi() -> None:
+    findings = "\n".join(
+        [
+            "🛑 Blocker — must fix before merge",
+            "app/policy.py:40",
+            "Contradicts a human decision",
+            "",
+            "This pull request narrows a human decision without a human approval.",
+            'Human (reg_human): "keep the old rule"',
+            'This PR: "new line that narrows"',
+        ]
+    )
+    [comment] = _blocker_comments(findings, DIFF)
+    assert comment.severity is Severity.NITPICK
+    assert comment.title == "Contradicts a human decision"
+    assert comment.body.startswith("FYI — for the author")
+    assert not any(line.startswith("🛑") for line in comment.body.splitlines())
+    assert "🛑 Blocker — must fix before merge" not in comment.body
+    inline = format_comment_body(comment)
+    assert not any(line.startswith("🛑") for line in inline.splitlines())
 
 
 async def test_anchor_falls_back_to_a_hunk_line(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -996,7 +1019,7 @@ async def test_the_pass_does_not_call_put_decision(monkeypatch: pytest.MonkeyPat
                 "type": "function",
                 "function": {
                     "name": "search_decisions",
-                    "arguments": json.dumps({"query": "rights", "limit": 20}),
+                    "arguments": json.dumps({"query": "rights", "limit": 20, "status": "approved"}),
                 },
             },
             {
@@ -1037,6 +1060,7 @@ async def test_the_pass_does_not_call_put_decision(monkeypatch: pytest.MonkeyPat
     registry.search_page.assert_called_once()
     assert registry.search_page.call_args.kwargs["match"] == "any"
     assert registry.search_page.call_args.kwargs["limit"] == 20
+    assert registry.search_page.call_args.kwargs["statuses"] is None
     registry.chain.assert_called_once()
     assert registry.chain.call_args.args[0] == "reg_human"
     registry.context_for_paths.assert_called_once()
@@ -1044,6 +1068,7 @@ async def test_the_pass_does_not_call_put_decision(monkeypatch: pytest.MonkeyPat
     assert list(registry.context_for_paths.call_args.args[1]) == ["app/policy.py"]
     assert "work_id" not in registry.context_for_paths.call_args.kwargs
     assert "ticket" not in registry.context_for_paths.call_args.kwargs
+    assert registry.context_for_paths.call_args.kwargs["include_proposals"] is True
     tool_messages = [message for message in seat.transcript if message["role"] == "tool"]
     assert json.loads(tool_messages[-1]["content"]) == {"error": "UnknownTool"}
     assert seat.ended == [seat.message_ids[0]]
