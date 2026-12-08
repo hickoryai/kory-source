@@ -115,7 +115,7 @@ PENDING_BATCH = 50  # ids per ``id: {in: [...]}`` re-read of pending issues or d
 # the walk never stored, documents deleted for good, and relations changed
 # without bumping the issue. A sweep pass resumes across runs from its saved
 # progress and starts again every SWEEP_INTERVAL_SECONDS after the last pass began.
-SWEEPS = ("document_reconcile", "relation_reconcile")
+SWEEPS = ("document_reconcile", "relation_reconcile", "comment_reconcile")
 # The one-time fill of priority, due date and status name on work imported
 # before importer 6 stored them. It never runs on its own: an operator starts it
 # with ``import --apply --fill-work-fields``, and it resumes from saved progress.
@@ -211,7 +211,7 @@ query RegistryComments($filter: CommentFilter!, $after: String, $first: Int!) {
       id body url createdAt updatedAt editedAt archivedAt
       user { id displayName email app }
       botActor { id name type subType userDisplayName }
-      issue { id team { id key } }
+      issue { id archivedAt trashed state { type } team { id key } }
     }
   }
 }
@@ -271,6 +271,23 @@ query RegistryDocument($id: String!) {
 """
 )
 
+# The comment sweep: the id of every comment on a manifest team's issue. A stored
+# comment the complete list leaves out is read by id before its deletion is recorded.
+COMMENT_IDS_QUERY = """
+query RegistryCommentIds($filter: CommentFilter!, $after: String, $first: Int!) {
+  comments(filter: $filter, after: $after, first: $first, orderBy: createdAt, includeArchived: true) {
+    pageInfo { hasNextPage endCursor }
+    nodes { id }
+  }
+}
+"""
+
+COMMENT_QUERY = """
+query RegistryComment($id: String!) {
+  comment(id: $id) { id }
+}
+"""
+
 # The walks and sweeps, each over a top-level connection.
 WALK_QUERIES = (
     ISSUES_QUERY,
@@ -280,9 +297,10 @@ WALK_QUERIES = (
     ISSUE_LINKS_QUERY,
     DOCUMENT_IDS_QUERY,
     ISSUE_WORK_FIELDS_QUERY,
+    COMMENT_IDS_QUERY,
 )
 # Every GraphQL document this module sends; tests validate each against Linear's schema.
-QUERIES = (*WALK_QUERIES, ISSUE_RELATIONS_QUERY, DOCUMENT_QUERY)
+QUERIES = (*WALK_QUERIES, ISSUE_RELATIONS_QUERY, DOCUMENT_QUERY, COMMENT_QUERY)
 
 
 class LinearError(RuntimeError):
@@ -432,6 +450,12 @@ def source_author(node: dict, text: str, *, user_key: str) -> dict:
     account = attr.linear_actor("", node, user_key=user_key)[0]
     kind, identity = attr.stated_author(account, attr.markers(text))
     return {"kind": kind, "identity": identity}
+
+
+def issue_withdrawn(node: dict) -> bool:
+    """Whether the ticket's descriptions and comments should be withdrawn."""
+    state = (node.get("state") or {}).get("type") or ""
+    return bool(node.get("archivedAt") or node.get("trashed")) or state in ("canceled", "duplicate")
 
 
 def issue_item(node: dict) -> dict:
@@ -971,11 +995,13 @@ class LinearImporter:
         self._deadline = self.clock() + SWEEP_TIME_BUDGET_SECONDS
         for index, sweep in enumerate(SWEEPS):
             st = self.state(sweep)
-            needs = "documents" if sweep == "document_reconcile" else "issues"
+            needs = {"document_reconcile": "documents", "comment_reconcile": "comments"}.get(
+                sweep, "issues"
+            )
             if not self.state(needs)["watermark"]:
                 out[sweep] = {"status": "waiting_for_backfill"}
                 continue
-            if sweep == "relation_reconcile" and self.requested_teams is not None:
+            if sweep != "document_reconcile" and self.requested_teams is not None:
                 # A pass must cover every manifest team before it may count as done.
                 out[sweep] = {"status": "skipped_team_narrowed"}
                 continue
@@ -1031,6 +1057,8 @@ class LinearImporter:
         try:
             if sweep == "document_reconcile":
                 done = self._sweep_documents(st, totals, errors)
+            elif sweep == "comment_reconcile":
+                done = self._sweep_comments(st, totals, errors)
             else:
                 done = self._sweep_relations(st, totals, errors)
         except LinearError as exc:
@@ -1198,6 +1226,124 @@ class LinearImporter:
             self._save_progress(sweep, st, progress)
             if not self._budget_left():
                 return False
+            self._sweep_page_pause()
+        return True
+
+    # the comment sweep
+
+    def _sweep_comments(self, st: dict, totals: Counter[str], errors: list) -> bool:
+        """One pass: the deletion of every stored comment Linear no longer holds is recorded.
+
+        A deleted comment never appears in the comments walk again, so its
+        extracted records would stay live. Enumerate every comment id
+        (resumable). A stored comment the complete list left out is read by
+        id, and only Linear answering that it does not exist records the
+        deletion: a deletion record, the comment hidden, its records retired.
+        """
+        sweep = "comment_reconcile"
+        progress = self._progress(st)
+        if progress.get("phase") == "enumerate":
+            try:
+                done = self._enumerate_comments(st, progress, progress.get("after"), totals)
+            except LinearCursorRejected as exc:
+                logger.warning("Linear comment sweep cursor rejected (%s); restarting", exc)
+                totals["walk_restarted"] += 1
+                # A restarted enumeration never retires: the pass is not one clean walk.
+                progress.update(after=None, restarted=True)
+                self._clear_seen(sweep)
+                self._save_progress(sweep, st, progress)
+                done = self._enumerate_comments(st, progress, None, totals)
+            if not done:
+                return False
+            progress.update(phase="confirm", after=None)
+            self._save_progress(sweep, st, progress)
+        return self._confirm_absent_comments(progress, totals, errors)
+
+    def _enumerate_comments(
+        self, st: dict, progress: dict, after: str | None, totals: Counter[str]
+    ) -> bool:
+        sweep = "comment_reconcile"
+        listing = self.client.pages(COMMENT_IDS_QUERY, "comments", _on_issue(self.teams), after)
+        for nodes, end_cursor in listing:
+            self._renew_lease()
+            totals["read"] += len(nodes)
+            self._mark_seen(sweep, [n["id"] for n in nodes])
+            if end_cursor is None:
+                return True
+            progress["after"] = end_cursor
+            self._save_progress(sweep, st, progress)
+            if not self._budget_left():
+                return False
+            self._sweep_page_pause()
+        return True
+
+    def _absent_comments(self) -> list[str]:
+        """Stored comments the enumeration did not list and no deletion record covers."""
+        rows = self.registry.db.execute(
+            "SELECT c.source_id FROM registry_comments c WHERE c.source_system = ? "
+            "AND c.corpus_id = ? AND NOT EXISTS (SELECT 1 FROM registry_sync_seen s "
+            "WHERE s.source_system = ? AND s.stream = ? AND s.source_id = c.source_id) "
+            "AND NOT EXISTS (SELECT 1 FROM registry_source_revisions r "
+            "WHERE r.source_system = ? AND r.source_type = 'linear_comment' "
+            "AND r.source_id = c.source_id AND r.availability = 'deleted') ORDER BY c.source_id",
+            (SOURCE_SYSTEM, self.corpus[0], SOURCE_SYSTEM, "comment_reconcile", SOURCE_SYSTEM),
+        )
+        return [r[0] for r in rows]
+
+    def _confirm_absent_comments(self, progress: dict, totals: Counter[str], errors: list) -> bool:
+        sweep = "comment_reconcile"
+        absent = self._absent_comments()
+        totals["absent_from_enumeration"] += len(absent)
+        if not absent:
+            return True
+        if progress.get("restarted"):
+            totals["retirement_skipped_restarted"] += len(absent)
+            return True
+        [(stored,)] = self.registry.db.execute(
+            "SELECT COUNT(*) FROM registry_comments WHERE source_system = ? AND corpus_id = ?",
+            (SOURCE_SYSTEM, self.corpus[0]),
+        )
+        limit = max(MASS_ABSENCE_FLOOR, MASS_ABSENCE_FRACTION * int(stored))
+        if limit < len(absent):
+            totals["retirement_blocked_mass_absence"] += len(absent)
+            errors.append(
+                f"comments: {len(absent)} stored comments are missing from Linear's list, more "
+                f"than the {int(limit)} a pass may delete; none deleted. Check the sync "
+                "credential's access, then rerun"
+            )
+            return True
+        for sid in absent:
+            if not self._budget_left():
+                return False
+            self._renew_lease()
+            try:
+                self.client.query(COMMENT_QUERY, {"id": sid})
+            except LinearGraphQLError as exc:
+                gone = _not_found(exc)
+            else:
+                gone = False  # readable by id: it exists, on an issue outside this walk
+            if not gone:
+                # Only the not-found answer proves a deletion.
+                totals["absence_unconfirmed"] += 1
+                self._mark_seen(sweep, [sid])
+                continue
+            with self.registry.db.transaction():
+                self.provenance.tombstone(
+                    SOURCE_SYSTEM,
+                    "linear_comment",
+                    sid,
+                    corpus=self.corpus,
+                    run_id=self._active_run()["run_id"],
+                    authoritative=True,
+                )
+                self.registry.db.execute(
+                    "UPDATE registry_comments SET archived = 1 "
+                    "WHERE source_system = ? AND source_id = ?",
+                    (SOURCE_SYSTEM, sid),
+                )
+                changed = self.registry.follow_source(SOURCE_SYSTEM, "linear_comment", sid)
+            totals["retired_passages"] += changed["retired"]
+            self._spend([{"outcome": "retired"}], totals)
             self._sweep_page_pause()
         return True
 
@@ -1667,7 +1813,9 @@ class LinearImporter:
 
     # immutable evidence
 
-    def _store(self, rev: SourceRevision, attrs: list, counts: Counter[str]) -> None:
+    def _store(
+        self, rev: SourceRevision, attrs: list, counts: Counter[str], *, withdrawn: bool = False
+    ) -> None:
         assert self._run is not None
         eid, created = self.provenance.record_revision(
             rev, corpus=self.corpus, run_id=self._run["run_id"]
@@ -1690,6 +1838,8 @@ class LinearImporter:
         # is idempotent and adds support evidence where applicable; an existing
         # evidence row must not hide provenance fields added by a newer importer.
         candidates = extract_decisions(rev.original_text)
+        # One decision per passage per Linear record, across edits.
+        identity = f"{rev.source_type}:{rev.source_id}"
         if candidates:
             materialize(
                 self.registry,
@@ -1703,9 +1853,14 @@ class LinearImporter:
                 attributions=[*attrs, tool],
                 counts=counts,
                 occurred_at=rev.source_created_at,
-                # One decision per passage per Linear record, across edits.
-                identity=f"{rev.source_type}:{rev.source_id}",
+                identity=identity,
             )
+        # A passage an edit removed is retired, and so is all of a withdrawn ticket's text.
+        changed = self.registry.follow_source(
+            SOURCE_SYSTEM, rev.source_type, rev.source_id, withdrawn=withdrawn
+        )
+        counts["retired_passages"] += changed["retired"]
+        counts["restored_passages"] += changed["restored"]
 
     def _issue_evidence(self, nodes: list[dict], counts: Counter[str]) -> None:
         for node in nodes:
@@ -1735,7 +1890,19 @@ class LinearImporter:
             author = attr.author_from_account(attrs[0], found)
             if author is not None:
                 attrs.append(author)
-            self._store(rev, attrs, counts)
+            withdrawn = issue_withdrawn(node)
+            self._store(rev, attrs, counts, withdrawn=withdrawn)
+            # Its comments are not read again when the ticket changes state.
+            for (comment_id,) in self.registry.db.execute(
+                "SELECT source_id FROM registry_comments "
+                "WHERE source_system = ? AND parent_source_id = ?",
+                (SOURCE_SYSTEM, node["id"]),
+            ):
+                changed = self.registry.follow_source(
+                    SOURCE_SYSTEM, "linear_comment", comment_id, withdrawn=withdrawn
+                )
+                counts["retired_passages"] += changed["retired"]
+                counts["restored_passages"] += changed["restored"]
 
     def _document_evidence(self, nodes: list[dict], counts: Counter[str]) -> None:
         for node in nodes:
@@ -1792,7 +1959,7 @@ class LinearImporter:
             author = attr.author_from_account(attrs[0], found)
             if author is not None:
                 attrs.append(author)
-            self._store(rev, attrs, counts)
+            self._store(rev, attrs, counts, withdrawn=issue_withdrawn(node.get("issue") or {}))
 
 
 def main(argv: list[str] | None = None) -> int:

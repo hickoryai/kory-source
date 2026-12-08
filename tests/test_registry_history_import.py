@@ -563,12 +563,20 @@ def test_incremental_keeps_revisions_of_a_file_removed_inside_the_range(reg, che
     head = _git(repo, "rev-parse", "HEAD")
     out = incremental(reg, checkout).run(apply=True)
     assert out["status"] == "complete"
-    rows = reg.db.execute("SELECT source_type, commit_sha FROM registry_source_revisions")
+    rows = reg.db.execute(
+        "SELECT source_type, commit_sha FROM registry_source_revisions WHERE source_system = 'git'"
+    )
     assert set(rows) == {
         ("git_markdown", shas[1]),
         ("git_source_file", head),
         ("git_commit_message", empty),
     }
+    # The evidence is kept. The removed file's records are no longer live.
+    removed = reg._select(
+        "source_system = 'git' AND source_id LIKE ?", (f"{REPO}:docs/design.md:%",)
+    )
+    assert removed
+    assert {(o["status"], o["status_reason"]) for o in removed} == {("retired", "source_retired")}
 
 
 def test_incremental_cannot_overwrite_a_cursor_advanced_by_another_run(reg, checkout, monkeypatch):
@@ -677,3 +685,108 @@ def test_incremental_refuses_cursor_outside_requested_history(reg, checkout):
 def test_incremental_refuses_limits(reg, checkout, option):
     with pytest.raises(ValueError, match="incremental history does not accept"):
         incremental(reg, checkout, **option)
+
+
+# ── extracted records follow the source (edits, deletions, closed pull requests) ──
+
+
+def _gh_comment(cid: int, body: str, updated: str = "2026-10-31T00:00:00Z") -> dict:
+    return {
+        "id": cid,
+        "body": body,
+        "html_url": f"https://github.com/{REPO}/pull/11#issuecomment-{cid}",
+        "created_at": "2026-10-31T00:00:00Z",
+        "updated_at": updated,
+        "user": {"login": "pat", "id": 2, "node_id": "U_2", "type": "User"},
+    }
+
+
+def _gh_states(reg) -> dict[str, tuple[str, str]]:
+    return {d["body"]: (d["status"], d["status_reason"]) for d in _decisions(reg)}
+
+
+def _gh_import(reg, client) -> None:
+    GitHubHistoryImporter(reg, client, access=rp.operator(), repos=[REPO]).run(apply=True)
+
+
+def test_an_edited_pr_comment_retires_the_passage_it_dropped(reg, client, fake, monkeypatch):
+    monkeypatch.setitem(GH, "comments", {"11": [_gh_comment(601, "We decided to cache it.")]})
+    _gh_import(reg, client)
+    edited = _gh_comment(601, "We decided to drop the cache.", "2026-11-02T00:00:00Z")
+    monkeypatch.setitem(GH, "comments", {"11": [edited]})
+    _gh_import(reg, client)
+    states = _gh_states(reg)
+    assert states["We decided to cache it."] == ("retired", "source_retired")
+    assert states["We decided to drop the cache."] == ("proposed", "")
+
+
+def test_a_deleted_pr_comment_retires_its_records_and_leaves_a_deletion_record(
+    reg, client, fake, monkeypatch
+):
+    both = [_gh_comment(601, "We decided to cache it."), _gh_comment(602, "We decided to retry.")]
+    monkeypatch.setitem(GH, "comments", {"11": both})
+    _gh_import(reg, client)
+    monkeypatch.setitem(GH, "comments", {"11": both[1:]})
+    _gh_import(reg, client)
+    states = _gh_states(reg)
+    assert states["We decided to cache it."] == ("retired", "source_retired")
+    assert states["We decided to retry."] == ("proposed", "")
+    assert reg.db.execute(
+        "SELECT availability FROM registry_source_revisions WHERE source_id = ? "
+        "ORDER BY observed_at DESC LIMIT 1",
+        (f"{REPO}#11/comment/601",),
+    ) == [("deleted",)]
+
+
+def test_a_pr_closed_without_merging_retires_its_text_and_reopening_restores_it(
+    reg, client, fake, monkeypatch
+):
+    monkeypatch.setitem(GH, "comments", {"13": [_gh_comment(701, "We decided to retry twice.")]})
+    _gh_import(reg, client)
+    from_13 = {
+        d["body"] for d in _decisions(reg) if "#13" in d["source_id"] and d["status"] == "proposed"
+    }
+    assert "We decided to retry twice." in from_13
+    assert len(from_13) >= 2  # the description and the comment
+
+    def pulls(state: str) -> list[dict]:
+        return [p | {"state": state} if p["number"] == 13 else p for p in GH["pulls"]]
+
+    monkeypatch.setitem(GH, "pulls", pulls("closed"))
+    _gh_import(reg, client)
+    states = _gh_states(reg)
+    assert {states[body] for body in from_13} == {("retired", "source_retired")}
+    # A merged pull request's text is untouched.
+    assert all(d["status"] == "proposed" for d in _decisions(reg) if "#11" in d["source_id"])
+    monkeypatch.setitem(GH, "pulls", pulls("open"))
+    _gh_import(reg, client)
+    states = _gh_states(reg)
+    assert {states[body] for body in from_13} == {("proposed", "")}
+
+
+def test_a_passage_rewritten_in_a_file_is_retired_and_the_kept_one_stays(reg, checkout):
+    repo, shas = checkout
+    RepositoryHistoryImporter(
+        reg, GitReader(repo), repo=REPO, access=rp.operator(), commit=shas[1]
+    ).run(apply=True)
+
+    def design() -> dict[str, tuple[str, str]]:
+        rows = reg._select(
+            "source_system = 'git' AND source_id LIKE ?", (f"{REPO}:docs/design.md:%",)
+        )
+        return {o["body"]: (o["status"], o["status_reason"]) for o in rows}
+
+    assert design() == {
+        "Registry rows carry a corpus id.": ("proposed", ""),
+        "Merges are realization only.": ("proposed", ""),
+    }
+    text = "# Design\n\n## Decisions\n- Registry rows carry a corpus id.\n- Merges need a review.\n"
+    (repo / "docs/design.md").write_text(text)
+    _git(repo, "commit", "-q", "-am", "Change the merge rule")
+    head = _git(repo, "rev-parse", "HEAD")
+    RepositoryHistoryImporter(
+        reg, GitReader(repo), repo=REPO, access=rp.operator(), commit=head
+    ).run(apply=True)
+    now = design()
+    assert now["Registry rows carry a corpus id."] == ("proposed", "")
+    assert now["Merges are realization only."] == ("retired", "source_retired")

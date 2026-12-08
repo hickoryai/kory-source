@@ -96,7 +96,10 @@ def test_new_sources_history_provenance_skips_and_dry_run(tmp_path):
         result = importer.run(apply=True)
         assert result["status"] == "complete"
         rows = reg._select("kind = 'decision'")
-        assert rows and all(d["status"] == "proposed" for d in rows)
+        # The value the file no longer holds keeps its evidence but is not live.
+        gone = [d for d in rows if "Historical rationale" in d["body"]]
+        assert [(d["status"], d["status_reason"]) for d in gone] == [("retired", "source_retired")]
+        assert all(d["status"] == "proposed" for d in rows if d not in gone)
         bodies = "\n".join(d["body"] for d in rows)
         assert "Historical rationale" in bodies
         assert "replacement labels" in bodies

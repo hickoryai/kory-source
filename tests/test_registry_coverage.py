@@ -69,6 +69,7 @@ def test_linear_report_detects_missing_stale_extra_and_runs(reg, monkeypatch):
         "documents",
         "document_reconcile",
         "relation_reconcile",
+        "comment_reconcile",
     }
     records = out["streams"]["document_records"]
     assert (records["stored"]["ids"], records["missing"]["ids"]) == (["doc-1"], ["doc-2"])

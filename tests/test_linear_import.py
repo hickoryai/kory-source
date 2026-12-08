@@ -81,6 +81,12 @@ class FakeLinear:
         }
         node.update(fields)
         self.issues[node["id"]] = node
+        # A comment's issue is read live, so it shows the ticket's current state.
+        for comment in self.comments.values():
+            if comment["issue"]["id"] == node["id"]:
+                comment["issue"].update(
+                    state=node["state"], trashed=node["trashed"], archivedAt=node["archivedAt"]
+                )
         team = node["team"]["key"]
         self.teams.setdefault(
             team,
@@ -98,7 +104,13 @@ class FakeLinear:
             "updatedAt": iso(t),
             "archivedAt": None,
             "user": dict(PERSON),
-            "issue": {"id": issue["id"], "team": issue["team"]},
+            "issue": {
+                "id": issue["id"],
+                "team": issue["team"],
+                "state": issue["state"],
+                "trashed": issue["trashed"],
+                "archivedAt": issue["archivedAt"],
+            },
         }
         node.update(fields)
         self.comments[cid] = node
@@ -208,6 +220,10 @@ class FakeLinear:
             return httpx.Response(
                 200, json={"data": {"issue": {"id": node["id"], "relations": rels}}}
             )
+        if op == "RegistryComment":
+            if v["id"] not in self.comments:
+                return httpx.Response(200, json=not_found("Comment"))
+            return httpx.Response(200, json={"data": {"comment": {"id": v["id"]}}})
         if op == "RegistryDocument":
             node = self.documents.get(v["id"])
             if node is None:
@@ -221,6 +237,7 @@ class FakeLinear:
             "RegistryTeams": ("teams", "updatedAt"),
             "RegistryDocuments": ("documents", "updatedAt"),
             "RegistryDocumentIds": ("documents", "createdAt"),
+            "RegistryCommentIds": ("comments", "createdAt"),
         }[op]
         store = getattr(self, name)
         nodes = sorted(
@@ -1205,6 +1222,7 @@ def test_sent_filters_are_valid_linear_inputs(linear_schema, reg, client, fake, 
         "RegistryDocuments",
         "RegistryIssueLinks",
         "RegistryDocumentIds",
+        "RegistryCommentIds",
         "RegistryIssueRelations",
         "RegistryDocument",
         "RegistryIssueWorkFields",
@@ -1900,7 +1918,8 @@ def forget_document_records(reg) -> None:
     """The state an importer before version 5 left: document evidence, no records."""
     reg.db.execute("DELETE FROM registry_relationships WHERE origin LIKE 'import:linear#doc-%'")
     reg.db.execute("DELETE FROM registry_objects WHERE kind = 'document'")
-    reg.db.execute("DELETE FROM registry_sync_state WHERE stream IN (?, ?)", lin.SWEEPS)
+    marks = ", ".join("?" for _ in lin.SWEEPS)
+    reg.db.execute(f"DELETE FROM registry_sync_state WHERE stream IN ({marks})", lin.SWEEPS)
 
 
 def test_upgrade_backfills_document_records_without_rewalking(reg, client, fake, clock):
@@ -2523,3 +2542,188 @@ def test_an_agent_authored_document_is_a_proposal(reg, client, fake, clock):
         for d in reg._select("kind = 'document' AND source_system = 'linear'")
     }
     assert docs == {"doc-agent": ("proposed", "agent"), "doc-own": ("approved", "human")}
+
+
+# ── extracted records follow the latest text ────────────────────────────
+
+
+def _decision_states(reg) -> dict[str, tuple[str, str]]:
+    return {
+        o["body"]: (o["status"], o["status_reason"])
+        for o in reg._select()
+        if o["kind"] == "decision"
+    }
+
+
+def test_a_passage_edited_out_is_retired_and_a_kept_passage_is_not(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="We decided v1.\n\nWe decided to keep the cap.")
+    fake.comment("cm-1", "HAI-1", "We decided the refresher reads demand rows.", t=T0 - 40)
+    importer(reg, client, clock).run(apply=True)
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description="We decided v2.\n\nWe decided to keep the cap.")
+    fake.comment("cm-1", "HAI-1", "Withdrawn.", t=T0 + 95)
+    importer(reg, client, clock).run(apply=True)
+    assert _decision_states(reg) == {
+        "We decided v1.": ("retired", "source_retired"),
+        "We decided v2.": ("proposed", ""),
+        "We decided to keep the cap.": ("proposed", ""),
+        "We decided the refresher reads demand rows.": ("retired", "source_retired"),
+    }
+    # The retired text is not served as a live decision.
+    page = reg.live_set("decided", access=rp.reader())
+    live = {g["representative"]["title"] for g in page["groups"]}
+    assert "We decided v2." in live and "We decided v1." not in live
+    assert "We decided v1." in {h["title"] for h in page["history"]}
+
+
+def test_a_passage_that_returns_gets_back_the_status_it_held(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="We decided v1.\n\nWe decided to keep the cap.")
+    importer(reg, client, clock).run(apply=True)
+    ids = {o["body"]: o["id"] for o in reg._select() if o["kind"] == "decision"}
+    reg.approve(ids["We decided v1."], HUMAN, rp.reader())
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description="Rewritten.")
+    importer(reg, client, clock).run(apply=True)
+    assert set(_decision_states(reg).values()) == {("retired", "source_retired")}
+    clock.now = T0 + 200
+    fake.issue("HAI-1", t=T0 + 190, description="We decided v1.\n\nWe decided to keep the cap.")
+    importer(reg, client, clock).run(apply=True)
+    assert _decision_states(reg) == {
+        "We decided v1.": ("approved", ""),
+        "We decided to keep the cap.": ("proposed", ""),
+    }
+
+
+def test_a_still_present_passage_survives_without_new_extraction(
+    reg, client, fake, clock, monkeypatch
+):
+    fake.issue("HAI-1", t=T0 - 50, description="We decided to keep the cap.")
+    importer(reg, client, clock).run(apply=True)
+    monkeypatch.setattr(lin, "extract_decisions", lambda text: [])
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description="Updated header.\n\nWe decided to keep the cap.")
+    importer(reg, client, clock).run(apply=True)
+    assert _decision_states(reg) == {"We decided to keep the cap.": ("proposed", "")}
+
+
+def test_a_record_a_person_rejected_keeps_its_state_through_edits(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="We decided v1.")
+    importer(reg, client, clock).run(apply=True)
+    [decision] = [o for o in reg._select() if o["kind"] == "decision"]
+    reg.reject(decision["id"], HUMAN, "wrong", rp.reader())
+    clock.now = T0 + 100
+    fake.issue("HAI-1", t=T0 + 90, description="Rewritten.")
+    importer(reg, client, clock).run(apply=True)
+    clock.now = T0 + 200
+    fake.issue("HAI-1", t=T0 + 190, description="We decided v1.")
+    importer(reg, client, clock).run(apply=True)
+    assert _decision_states(reg) == {"We decided v1.": ("rejected", "wrong")}
+
+
+def test_a_canceled_ticket_withdraws_its_text_and_reopening_restores_it(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="We decided to build the importer.")
+    fake.comment("cm-1", "HAI-1", "We decided to page by cursor.", t=T0 - 40)
+    importer(reg, client, clock).run(apply=True)
+    assert set(_decision_states(reg).values()) == {("proposed", "")}
+    # Only the ticket changes: Linear does not touch its comments.
+    clock.now = T0 + 100
+    fake.issue(
+        "HAI-1", t=T0 + 90, description="We decided to build the importer.", state="canceled"
+    )
+    importer(reg, client, clock).run(apply=True)
+    assert set(_decision_states(reg).values()) == {("retired", "source_retired")}
+    # A comment written on the canceled ticket is not a live decision either.
+    clock.now = T0 + 200
+    fake.comment("cm-2", "HAI-1", "We decided to drop the importer.", t=T0 + 190)
+    importer(reg, client, clock).run(apply=True)
+    assert set(_decision_states(reg).values()) == {("retired", "source_retired")}
+    clock.now = T0 + 300
+    fake.issue(
+        "HAI-1", t=T0 + 290, description="We decided to build the importer.", state="started"
+    )
+    importer(reg, client, clock).run(apply=True)
+    assert set(_decision_states(reg).values()) == {("proposed", "")}
+
+
+def test_an_archived_ticket_withdraws_its_text_until_unarchived(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="We decided to build the importer.")
+    importer(reg, client, clock).run(apply=True)
+    clock.now = T0 + 100
+    fake.issue(
+        "HAI-1",
+        t=T0 + 90,
+        description="We decided to build the importer.",
+        state="completed",
+        archivedAt=iso(T0 + 90),
+    )
+    importer(reg, client, clock).run(apply=True)
+    clock.now = T0 + 200
+    fake.comment("cm-1", "HAI-1", "We decided to page by cursor.", t=T0 + 190)
+    importer(reg, client, clock).run(apply=True)
+    assert set(_decision_states(reg).values()) == {("retired", "source_retired")}
+    clock.now = T0 + 300
+    fake.issue(
+        "HAI-1", t=T0 + 290, description="We decided to build the importer.", state="completed"
+    )
+    importer(reg, client, clock).run(apply=True)
+    assert set(_decision_states(reg).values()) == {("proposed", "")}
+
+
+def test_a_deleted_comment_gets_a_deletion_record_and_its_decision_is_retired(
+    reg, client, fake, clock
+):
+    fake.issue("HAI-1", t=T0 - 50, description="Build the importer.")
+    fake.comment("cm-1", "HAI-1", "We decided to page by cursor.", t=T0 - 40)
+    fake.comment("cm-2", "HAI-1", "We decided to keep revisions.", t=T0 - 30)
+
+    def sync() -> dict:
+        return LinearImporter(reg, client, access=rp.operator(), clock=clock).run(apply=True)
+
+    sync()
+    work = _work(reg, "HAI-1")
+    assert len(reg.comments_for(work)) == 2
+    del fake.comments["cm-1"]  # deleted in Linear: no walk returns it again
+    clock.now += lin.SWEEP_INTERVAL_SECONDS
+    out = sync()
+    assert out["comment_reconcile"]["status"] == "complete"
+    assert out["comment_reconcile"]["totals"]["retired"] == 1
+    assert _decision_states(reg) == {
+        "We decided to page by cursor.": ("retired", "source_retired"),
+        "We decided to keep revisions.": ("proposed", ""),
+    }
+    assert [c["source_id"] for c in reg.comments_for(work)] == ["cm-2"]
+    assert reg.db.execute(
+        "SELECT availability FROM registry_source_revisions WHERE source_id = 'cm-1' "
+        "ORDER BY observed_at DESC LIMIT 1"
+    ) == [("deleted",)]
+    # The next pass finds nothing more to do.
+    clock.now += lin.SWEEP_INTERVAL_SECONDS
+    assert "retired" not in sync()["comment_reconcile"]["totals"]
+
+
+def test_a_comment_linear_still_returns_by_id_is_never_deleted(reg, client, fake, clock):
+    fake.issue("HAI-1", t=T0 - 50, description="Build the importer.")
+    fake.comment("cm-1", "HAI-1", "We decided to page by cursor.", t=T0 - 40)
+
+    def sync() -> dict:
+        return LinearImporter(reg, client, access=rp.operator(), clock=clock).run(apply=True)
+
+    sync()
+    # The list leaves it out, but Linear still returns it by id.
+    hidden = fake.comments.pop("cm-1")
+    real = fake.handler
+
+    def handler(request):
+        by_id = b"RegistryComment(" in request.content
+        if by_id:
+            fake.comments["cm-1"] = hidden
+        try:
+            return real(request)
+        finally:
+            fake.comments.pop("cm-1", None)
+
+    fake.handler = handler
+    clock.now += lin.SWEEP_INTERVAL_SECONDS
+    out = sync()
+    assert out["comment_reconcile"]["totals"]["absence_unconfirmed"] == 1
+    assert _decision_states(reg) == {"We decided to page by cursor.": ("proposed", "")}

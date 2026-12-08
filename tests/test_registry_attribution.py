@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 
 import pytest
 
@@ -254,3 +255,24 @@ def test_a_client_trailer_states_the_agent_author_once():
     assert attr.author_from_account(account, found) is None
     authors = [a for a in attr.from_markers("ev", found) if a.role == "decision_author"]
     assert [a.values["actor_kind"] for a in authors] == ["bot"]
+
+
+def test_posting_receipt_attributes_only_the_exact_record_and_text():
+    text = "We decided to cache it."
+    receipt = attr.PostingReceipt(
+        "github", "comment-42", sha256(text.encode()).hexdigest(), "ev_42"
+    )
+    account = attr.github_account("ev", {"login": "pat", "id": 1, "type": "User"})
+    found = attr.markers(text, source_system="github", source_id="comment-42", receipt=receipt)
+    assert attr.author_from_account(account, found) is None
+    [author] = attr.from_markers("ev", found)
+    assert author.values["actor_kind"] == "bot"
+    assert author.states["actor_kind"]["pointer"] == "posting-receipt:ev_42"
+    assert "posting receipt" in author.reason
+    for source, record_id, body in (
+        ("linear", "comment-42", text),
+        ("github", "comment-43", text),
+        ("github", "comment-42", "We decided to cache it hourly."),
+    ):
+        found = attr.markers(body, source_system=source, source_id=record_id, receipt=receipt)
+        assert attr.stated_author(account, found) == ("human", "pat")

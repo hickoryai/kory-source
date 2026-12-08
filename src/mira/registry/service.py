@@ -195,6 +195,8 @@ AnchorLookup = Callable[[str, str], "dict | None"]
 
 # Reasons an import may retire an approved object, and so may later undo.
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
+# Rules mirrored directly into the registry follow the rule file's lifetime.
+_RULE_MIRROR_SOURCES = ("agents_md_rule", "mira_learned_rule")
 # Work fields the Linear importer writes. While Linear is authoritative an edit
 # to them through the registry would be overwritten or drift.
 _MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state", *SOURCE_WORK_FIELDS)
@@ -1148,6 +1150,9 @@ class Registry:
             except Exception as exc:
                 logger.warning("Registry conflict judge failed on %s: %s", cand["id"], exc)
                 return None
+            # Keep put_object's conflict response stable. Confidence is used by
+            # the import-correction preview, not by proposal-time conflict resolution.
+            verdict = {key: verdict[key] for key in ("relation", "new_clause", "existing_clause")}
             return {"existing_id": cand["id"], "existing_title": cand["title"], **verdict}
 
         results = await asyncio.gather(*(_one(c) for c in candidates))
@@ -1877,14 +1882,23 @@ class Registry:
             return self.get(object_id)
 
     def expire(self) -> list[str]:
-        """Reject agent proposals that reached no PR within 14 days of creation or restore."""
+        """Reject agent proposals that reached no merge within 14 days.
+
+        A proposal made in the registry ages from its creation. An imported one
+        ages from the time its source said it, so an old agent note does not
+        become fresh by being imported late. A restore starts the 14 days
+        again. Rules mirrored directly from their rule files follow those files.
+        """
         cutoff = self.clock() - EXPIRY_DAYS * _DAY
+        rule_mirrors = ", ".join("?" for _ in _RULE_MIRROR_SOURCES)
         stale = self._select(
-            "status = 'proposed' AND author_kind = 'agent' AND source_system = '' "
-            "AND realization IN ('stated', 'in_progress') "
+            f"status = 'proposed' AND author_kind = 'agent' AND source_system NOT IN ({rule_mirrors}) "
+            "AND realization IN ('stated', 'in_progress', 'abandoned') "
             "AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
-            "AND (CASE WHEN restored_at > created_at THEN restored_at ELSE created_at END) <= ?",
-            (cutoff,),
+            "AND (CASE WHEN restored_at > created_at THEN restored_at "
+            "WHEN source_system <> '' AND decided_at > 0 "
+            "THEN decided_at ELSE created_at END) <= ?",
+            (*_RULE_MIRROR_SOURCES, cutoff),
         )
         expired: list[str] = []
         for listed in stale:
@@ -1900,13 +1914,18 @@ class Registry:
 
     @staticmethod
     def _expirable(obj: dict, cutoff: float) -> bool:
+        said_at = obj["created_at"]
+        if obj["created_at"] < obj["restored_at"]:
+            said_at = obj["restored_at"]
+        elif obj["source_system"] and obj["decided_at"] > 0:
+            said_at = obj["decided_at"]
         return (
             obj["status"] == "proposed"
             and obj["author_kind"] == "agent"
-            and obj["source_system"] == ""
-            and obj["realization"] in ("stated", "in_progress")
+            and obj["source_system"] not in _RULE_MIRROR_SOURCES
+            and obj["realization"] in ("stated", "in_progress", "abandoned")
             and obj["kind"] in CLAIM_KINDS
-            and max(obj["restored_at"], obj["created_at"]) <= cutoff
+            and said_at <= cutoff
         )
 
     def refresh_confidence(self) -> int:
@@ -2829,6 +2848,127 @@ class Registry:
             obj.update(status="retired", status_reason="source_deleted", synced_at=self.clock())
             self._write(obj)
             return True
+
+    def follow_source(
+        self,
+        source_system: str,
+        source_type: str,
+        source_id: str,
+        *,
+        withdrawn: bool = False,
+    ) -> dict[str, int]:
+        """Make one source text's extracted records follow its latest stored revision.
+
+        A passage still present in the latest text remains, even if extraction
+        did not emit it again. A deleted or withdrawn source states nothing.
+        Live records with absent passages are retired. A passage stated again
+        restores its source-retired record.
+        The newest revision is found here, so importers may call this in any
+        order.
+        """
+        from mira.registry.provenance import ProvenanceStore
+
+        revisions = self.db.execute(
+            "SELECT evidence_id, availability, source_created_at, source_updated_at, "
+            "source_deleted_at, observed_at FROM registry_source_revisions "
+            "WHERE source_system = ? AND source_type = ? AND source_id = ?",
+            (source_system, source_type, source_id),
+        )
+        if not revisions:
+            return {"retired": 0, "restored": 0}
+        cited = self._cited_quotes([r[0] for r in revisions])
+        stated: set[str] = set()
+        # A deletion record carries only its deletion time.
+        latest = max(revisions, key=lambda r: (max(r[2], r[3], r[4]), r[5], r[0]))
+        if not withdrawn and latest[1] == "available":
+            revision = ProvenanceStore(self).revision(latest[0])
+            if revision is None:
+                return {"retired": 0, "restored": 0}
+            text = revision["original_text"]
+            stated = {oid for oid, _, quote in cited if quote and quote in text}
+        return self._settle_passages(source_system, {oid for oid, _, _ in cited}, stated)
+
+    def follow_text(
+        self, source_system: str, source_type: str, source_id: str, text: str
+    ) -> dict[str, int]:
+        """Make one file's extracted records follow the text it holds now.
+
+        For a source whose revisions are not whole texts (a file read along its
+        history, passage by passage). A record is still stated when one of its
+        quotes is in ``text``; an absent file is the empty text.
+        """
+        revisions = self.db.execute(
+            "SELECT evidence_id FROM registry_source_revisions "
+            "WHERE source_system = ? AND source_type = ? AND source_id = ?",
+            (source_system, source_type, source_id),
+        )
+        cited = self._cited_quotes([r[0] for r in revisions])
+        stated = {oid for oid, _, quote in cited if quote and quote in text}
+        return self._settle_passages(source_system, {oid for oid, _, _ in cited}, stated)
+
+    def _cited_quotes(self, evidence_ids: list[str]) -> list[tuple[str, str, str]]:
+        """``(object_id, evidence_id, quote)`` for every record that cites these revisions."""
+        out: list[tuple[str, str, str]] = []
+        for start in range(0, len(evidence_ids), _IN_BATCH):
+            chunk = evidence_ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in chunk)
+            out += [
+                (row[0], row[1], row[2])
+                for row in self.db.execute(
+                    "SELECT object_id, evidence_id, quote FROM registry_decision_evidence "
+                    f"WHERE evidence_id IN ({marks})",
+                    chunk,
+                )
+            ]
+        return out
+
+    def _settle_passages(
+        self, source_system: str, records: set[str], stated: set[str]
+    ) -> dict[str, int]:
+        """Retire the live ``records`` not in ``stated``; restore the stated ones a source retired.
+
+        A record a person rejected, retired or superseded keeps its state. An
+        agent summary of a quote follows that quote.
+        """
+        counts = {"retired": 0, "restored": 0}
+        for object_id in sorted(records):
+            try:
+                quoted = self.get(object_id)
+            except NotFound:
+                continue
+            if quoted["source_system"] != source_system or quoted["kind"] not in CLAIM_KINDS:
+                continue
+            summary = self.by_source(source_system, f"{quoted['source_id']}:agent-summary")
+            for listed in (quoted, summary):
+                if listed is None:
+                    continue
+                with self._object_lock(listed["id"]):
+                    obj = self.get(listed["id"])
+                    live = obj["status"] in ("proposed", "approved")
+                    source_retired = (
+                        obj["status"] == "retired" and obj["status_reason"] == "source_retired"
+                    )
+                    if object_id not in stated and live:
+                        obj.update(status="retired", status_reason="source_retired")
+                        self._write(obj)
+                        self._lifecycle(obj, "retired", None)
+                        counts["retired"] += 1
+                    elif object_id in stated and source_retired:
+                        obj.update(status=self._status_before_source_retire(obj), status_reason="")
+                        self._write(obj)
+                        self._lifecycle(obj, "restored", None)
+                        counts["restored"] += 1
+        return counts
+
+    def _status_before_source_retire(self, obj: dict) -> str:
+        """Approved if a person approved it or the import stored it approved; else proposed."""
+        approved = self.db.execute(
+            "SELECT 1 FROM registry_source_revisions WHERE source_system = 'registry' "
+            "AND source_type = 'registry_lifecycle_event' AND source_id = ? LIMIT 1",
+            (f"{obj['id']}:approved",),
+        )
+        statement = obj["author_kind"] == "human" and obj["basis"] == "statement"
+        return "approved" if approved or statement else "proposed"
 
     def _by_sources(self, system: str, items: list[dict]) -> list[dict]:
         wanted = sorted({str(i.get("source_id") or "") for i in items} - {""})

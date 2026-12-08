@@ -66,6 +66,15 @@ class ScriptedJudge:
         return parse_judgment('{"relation": "none", "new_clause": "", "existing_clause": ""}')
 
 
+def test_conflict_judge_validates_confidence_and_defaults_missing_confidence_to_zero():
+    relation = {"relation": "narrows", "new_clause": "only admins", "existing_clause": "engineers"}
+    assert parse_judgment(relation)["confidence"] == 0.0
+    assert parse_judgment({**relation, "confidence": 0.95})["confidence"] == 0.95
+    for invalid in (True, "0.95", None, -1, 2, float("nan")):
+        with pytest.raises(ValueError, match="confidence"):
+            parse_judgment({**relation, "confidence": invalid})
+
+
 @pytest.fixture
 def clock() -> Clock:
     return Clock()
@@ -266,24 +275,39 @@ async def test_import_replay_is_idempotent_and_versioned(reg):
     assert reg.sync_status("linear") == {}
 
 
-async def test_imported_claims_are_proposed_and_never_expire(reg, clock):
-    reg.import_items(
-        "linear",
-        [
-            {
-                "source_id": "HAI-9#d1",
-                "source_version": 1,
-                "kind": "decision",
-                "title": "Imported",
-                "status": "approved",
-            }
-        ],
-        AGENT,
-    )
-    obj = reg.by_source("linear", "HAI-9#d1")
-    assert obj["status"] == "proposed"
+async def test_imported_agent_proposals_expire_by_the_time_their_source_said_them(reg, clock):
+    def item(sid: str) -> dict:
+        return {"source_id": sid, "source_version": 1, "kind": "decision", "title": sid}
+
+    reg.import_items("linear", [item("HAI-9#d1") | {"status": "approved"}], AGENT)
+    old = reg.by_source("linear", "HAI-9#d1")
+    assert old["status"] == "proposed"  # an import never approves
+    # Imported today, said a month ago: its 14 days are already over.
+    old["decided_at"] = clock.now - 30 * DAY
+    reg._write(old)
+    reg.import_items("linear", [item("HAI-9#d2")], AGENT)
+    young = reg.by_source("linear", "HAI-9#d2")
+    # A person's statement is not on this clock. A proposal extracted from git is.
+    reg.import_items("linear", [item("HAI-9#d3")], AGENT)
+    human = reg.by_source("linear", "HAI-9#d3")
+    human.update(author_kind="human", decided_at=clock.now - 30 * DAY)
+    reg._write(human)
+    git_source = "repo:docs/a.md:0123456789abcdef"
+    reg.import_items("git", [item(git_source)], AGENT)
+    git = reg.by_source("git", git_source)
+    git["decided_at"] = old["decided_at"]
+    reg._write(git)
+    assert set(reg.expire()) == {old["id"], git["id"]}
+    expired = reg.get(old["id"])
+    assert (expired["status"], expired["status_reason"]) == ("rejected", "expired")
+    clock.now += 13 * DAY
+    assert reg.expire() == []
+    clock.now += 2 * DAY
+    assert reg.expire() == [young["id"]]
     clock.now += 30 * DAY
     assert reg.expire() == []
+    assert reg.get(human["id"])["status"] == "proposed"
+    assert reg.by_source("git", git_source)["status_reason"] == "expired"
 
 
 # ── realization and merge ───────────────────────────────────────────────

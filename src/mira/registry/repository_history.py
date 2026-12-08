@@ -1136,6 +1136,8 @@ class RepositoryHistoryImporter:
                                     identity=identity,
                                     candidates=candidates,
                                 )
+                        if kind != "log":
+                            self._retire_gone(frozen, kind, path, counts)
                     self._mark_stats_flushed()
                     units_read[kind] += 1
                     if self.max_units and sum(units_read.values()) >= self.max_units:
@@ -1592,6 +1594,22 @@ class RepositoryHistoryImporter:
                 occurred_at=origin["author_date"],
                 identity=f"{identity}:{cand.section}" if kind == "data" else identity,
             )
+
+    def _retire_gone(self, frozen, kind, path, counts):
+        """Retire the file's records whose passage is not in the file at ``frozen``.
+
+        History is read so an old passage keeps its evidence. Its record must
+        not stay live once the file no longer says it, or no longer exists.
+        """
+        text = self.reader.show(frozen, path) or ""
+        changed = self.registry.follow_text(
+            SOURCE_SYSTEM,
+            "git_markdown" if kind == "md" else "git_source_file",
+            f"{self.repo}:{path}",
+            text,
+        )
+        counts["retired_passages"] += changed["retired"]
+        counts["restored_passages"] += changed["restored"]
 
     def _log_record(self, run, commit, candidates, counts):
         self._record_timeout_skips(run, commit["sha"], "", commit["message"], counts)

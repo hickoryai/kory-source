@@ -665,3 +665,100 @@ async def test_mcp_resolve_cannot_reach_a_protected_target(reg, world, monkeypat
     ok = resolve(rp.READER_SUB)
     assert ok["isError"] is False
     assert reg.get(world["D"])["status"] == "superseded"
+
+
+# ── a young agent proposal is never presented as a decision that holds ──
+
+
+@pytest.fixture
+def proposal(reg, world):
+    """P: an agent's note, a day old, anchored on the same file as the approved D."""
+    store = ProvenanceStore(reg)
+    rev = SourceRevision(
+        "session_history",
+        "session_event",
+        "session-1:event-9",
+        "We decided sessions never end.",
+        repository=REPO,
+    )
+    eid, _ = store.record_revision(rev, corpus=rp.CORPUS_TAG)
+    [res] = reg.import_items(
+        "session_history",
+        [
+            {
+                "source_id": "session-1:event-9:0123456789abcdef",
+                "source_version": 1,
+                "kind": "decision",
+                "title": rev.original_text,
+                "body": rev.original_text,
+                "repo": REPO,
+            }
+        ],
+        Actor("agent", "importer"),
+        corpus=rp.CORPUS_TAG,
+    )
+    oid = res["object_id"]
+    store.add_decision_evidence(
+        oid,
+        eid,
+        role="statement",
+        quote=rev.original_text,
+        start=0,
+        end=len(rev.original_text),
+        corpus_id=rp.CORPUS,
+    )
+    store.add_anchor_evidence(
+        oid,
+        corpus_id=rp.CORPUS,
+        repository=REPO,
+        observed_commit="old1",
+        path="src/app/auth.py",
+        qualified_name="login",
+        resolution_status="exact",
+        evidence_id=eid,
+    )
+    obj = reg.get(oid)
+    assert (obj["status"], obj["author_kind"]) == ("proposed", "agent")
+    return oid
+
+
+def test_search_flags_the_proposal_and_an_approved_only_search_leaves_it_out(reg, world, proposal):
+    items, _ = reg.search_page("sessions", access=rp.reader(), match="any")
+    found = {o["id"]: o for o in items}
+    assert found[proposal]["proposal"] is True and found[proposal]["status"] == "proposed"
+    assert found[world["D"]]["proposal"] is False
+    held, _ = reg.search_page("sessions", statuses=["approved"], access=rp.reader(), match="any")
+    assert proposal not in {o["id"] for o in held}
+
+
+def test_the_live_set_shows_the_proposal_as_proposed(reg, world, proposal):
+    page = reg.live_set("sessions", access=rp.reader())
+    status = {m["id"]: m["status"] for g in page["groups"] for m in g["members"]}
+    assert status[proposal] == "proposed" and status[world["D"]] == "approved"
+    held = reg.live_set("sessions", statuses=["approved"], access=rp.reader())
+    assert proposal not in {m["id"] for g in held["groups"] for m in g["members"]}
+
+
+def test_path_context_flags_the_proposal_and_can_leave_it_out(reg, world, proposal):
+    reg.link_anchor(proposal, {"repo": REPO, "path": "src/app/auth.py"}, HUMAN, rp.reader())
+    reg.link_anchor(world["D"], {"repo": REPO, "path": "src/app/auth.py"}, HUMAN, rp.reader())
+    claims = {
+        o["id"]: o for o in reg.context_for_paths(REPO, ["src/app/auth.py"], access=rp.reader())
+    }
+    assert claims[proposal]["proposal"] is True
+    assert claims[world["D"]]["proposal"] is False
+    held = reg.context_for_paths(
+        REPO, ["src/app/auth.py"], include_proposals=False, access=rp.reader()
+    )
+    assert proposal not in {o["id"] for o in held}
+
+
+async def test_a_source_question_reports_the_proposal_as_proposed_not_as_a_decision_that_holds(
+    reg, world, proposal
+):
+    out = await _explain(reg)
+    finding = _finding(out, proposal)
+    assert finding["decision"]["status"] == "proposed"
+    assert _finding(out, world["D"])["decision"]["status"] == "approved"
+    # It overrides nothing: only a decision a person approved can.
+    assert out["verdict"] == "no_supported_override_found"

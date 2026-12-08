@@ -105,6 +105,43 @@ Linear and GitHub source extraction retains the existing deterministic
 source plugins. All extracted interpretations remain `proposed` with exact
 cited evidence; source wording never grants registry approval.
 
+## Extracted records follow their source
+
+A record is keyed by its passage, so the same passage in a later revision
+adds evidence to the same record. That also means an edit that changes or
+removes a passage creates no update for the old record. Each importer
+therefore ends a stored revision with one shared step, and no outdated record
+stays live for want of a person's click:
+
+- **Edited text.** `Registry.follow_source` finds the latest stored revision
+  of the text. A live record that revision does not cite is retired with
+  reason `source_retired`. A record the text states again is restored to the
+  status it held. A record a person rejected, retired or superseded keeps its
+  state. Linear, GitHub and Slack use this step.
+- **Deleted text.** A deletion record is the latest revision, so every record
+  of that text is retired. A Slack `message_deleted` event writes it. GitHub
+  writes it for a stored comment, review or review comment that the complete
+  listing of its pull request no longer returns. Linear writes it in the
+  `comment_reconcile` sweep below. Late Slack events never bring back text
+  that an edit replaced or a deletion removed.
+- **Withdrawn text.** An archived, canceled, duplicate or trashed Linear ticket withdraws
+  the text of its description and comments. A pull request closed without
+  merging withdraws its description, comments and reviews. Reopening restores
+  the records. Unarchiving a ticket restores its records too.
+- **Files.** Git history is read so an old passage keeps its evidence.
+  `Registry.follow_text` then retires a file's record whose quote is not in
+  the file at the imported commit. A removed file retires all of its records.
+- **Agent proposals grow old.** `Registry.expire` rejects an agent proposal
+  with reason `expired` after 14 days without a merge. An imported proposal
+  ages from the time its source said it, not from its import. A proposal whose
+  pull request was abandoned expires on the same rule. The rule also reaches
+  claims extracted from git history. Rules mirrored directly from their rule
+  files (`agents_md_rule` and `mira_learned_rule`) follow those files. A person's
+  statement never expires.
+
+Evidence is never removed by any of these steps. Only the record's status
+changes, and each change appends a lifecycle event.
+
 ## Anchors
 
 - Inline review comments anchor to their path, line and commit.
@@ -183,7 +220,7 @@ An issue holding more than 50 relations is paged to the end before its page is
 written. A failed relation page stops the walk on that page, so no truncated
 relation set is stored and the watermark does not move.
 
-Two sweeps catch what an `updatedAt` walk misses. They run inside the same
+Three sweeps catch what an `updatedAt` walk misses. They run inside the same
 `import` command (no new job), every 6 hours, resumable across runs, within 500
 record writes and 5 minutes per run:
 
@@ -199,6 +236,14 @@ record writes and 5 minutes per run:
 - `relation_reconcile` reads each manifest team's issues with their parent and
   every relation, and rewrites an issue's owned links only when they differ.
   It runs only when the import covers every manifest team.
+- `comment_reconcile` lists the id of every comment on a manifest team's
+  issue. A deleted comment never returns in the comments walk, so a stored
+  comment the complete list left out is read by id. Only Linear's
+  `Entity not found` error records the deletion: a tombstone, the comment
+  hidden from work context, and its extracted records retired. A comment
+  Linear still returns by id is left alone. The pass deletes nothing after a
+  rejected cursor, or when more than 25 comments or 10% of those stored are
+  missing. It runs only when the import covers every manifest team.
 
 Upgrading from version 4 does not re-walk the streams: the first sweep pass is
 the backfill for document records and relations past the first 50.
@@ -527,8 +572,8 @@ failed and the next trigger retries.
 
 Apply writes rows under the policy's corpus with source system
 `agents_md_rule`, status `proposed`, repository scope, the bullet as the body
-and the `AGENTS.md` blob URL at the head commit as the source URL. Imported
-proposals do not expire. `registry_agent_rule_identities` keeps one identity
+and the `AGENTS.md` blob URL at the head commit as the source URL. These
+proposals do not expire: they follow the file. `registry_agent_rule_identities` keeps one identity
 per rule, `registry_agent_rule_versions` every text version, and
 `registry_agent_rule_runs` every run and its report. A run pairs bullets with
 identities in this order:

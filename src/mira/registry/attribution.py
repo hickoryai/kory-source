@@ -285,7 +285,32 @@ class Marker:
     start: int
 
 
-def markers(text: str) -> list[Marker]:
+@dataclass(frozen=True)
+class PostingReceipt:
+    """An acknowledged agent write from the session exporter, never from source text."""
+
+    source_system: str
+    source_id: str
+    text_sha256: str
+    evidence_id: str
+
+    def matches(self, source_system: str, source_id: str, text: str) -> bool:
+        return (
+            self.source_system in ("linear", "github")
+            and self.source_system == source_system
+            and bool(self.source_id and self.evidence_id)
+            and self.source_id == source_id
+            and self.text_sha256 == hashlib.sha256(text.encode()).hexdigest()
+        )
+
+
+def markers(
+    text: str,
+    *,
+    source_system: str = "",
+    source_id: str = "",
+    receipt: PostingReceipt | None = None,
+) -> list[Marker]:
     """Explicit attribution statements in ``text`` (trailers and tool footers)."""
     found: list[Marker] = []
     for m in _TRAILER.finditer(text or ""):
@@ -298,6 +323,8 @@ def markers(text: str) -> list[Marker]:
     stamp = _AGENT_AUTHORED.match(text or "")
     if stamp:
         found.append(Marker("agent-authored", "", stamp.group(0).strip(), stamp.start()))
+    if receipt is not None and receipt.matches(source_system, source_id, text or ""):
+        found.append(Marker("agent-authored", "", f"posting-receipt:{receipt.evidence_id}", 0))
     return found
 
 
@@ -346,7 +373,11 @@ def from_markers(
             evidence_id,
             object_id,
             revision,
-            reason="self-reported by markers in the source text; not independently verified",
+            reason=(
+                "matched an acknowledged agent posting receipt"
+                if any(m.quote.startswith("posting-receipt:") for m in stated_agent)
+                else "self-reported by markers in the source text; not independently verified"
+            ),
         )
         attr.set(
             "actor_kind",
