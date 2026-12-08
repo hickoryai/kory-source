@@ -11,6 +11,7 @@ from __future__ import annotations
 import html
 import re
 
+from mira.core.attention import has_attention_label
 from mira.models import KeyIssue, ReviewComment, Severity
 from mira.review_text import is_ci_config_path, strip_check_status
 
@@ -129,7 +130,7 @@ def format_key_issues(key_issues: list[KeyIssue]) -> str:
     rows: list[str] = []
     for ki in key_issues:
         issue = strip_check_status(ki.issue, keep_file_defects=is_ci_config_path(ki.path))
-        if not issue.strip() or "HUMAN ATTENTION" in issue.upper():
+        if not issue.strip() or has_attention_label(issue):
             continue
         rows.append(f"| :red_circle: | {issue} | `{ki.path}:{ki.line}` |")
     if not rows:
