@@ -2415,10 +2415,13 @@ def test_an_agent_stamped_ticket_is_an_agent_proposal_and_a_person_s_ticket_is_t
     fake.issue("HAI-3", t=T0 - 30, description="Synced from an integration.", creator=None)
     importer(reg, client, clock).run(apply=True)
     assert _author(_work(reg, "HAI-1")) == ("proposed", "agent_authored", "agent", "bot_proposal")
+    assert _work(reg, "HAI-1")["author"] == ""
+    assert _work(reg, "HAI-1")["decided_by"] == lin.IMPORT_ACTOR.sub
     assert _author(_work(reg, "HAI-2")) == ("approved", "", "human", "explicit_human")
     assert _work(reg, "HAI-2")["author"] == "zane@example.com"
     # No person's account behind it: never a human record.
     assert _author(_work(reg, "HAI-3")) == ("proposed", "agent_authored", "agent", "bot_proposal")
+    assert _work(reg, "HAI-3")["author"] == ""
 
 
 def test_a_proposed_agent_ticket_is_still_readable_with_its_comments_and_links(
@@ -2489,8 +2492,11 @@ def test_a_bot_note_comment_is_served_as_agent_and_its_decision_is_a_bot_proposa
     fake.comment("cm-bot", "HAI-1", BOT_NOTE, t=T0 - 40)
     fake.comment("cm-own", "HAI-1", "We decided the refresher works from demand rows.", t=T0 - 30)
     importer(reg, client, clock).run(apply=True)
-    kinds = {c["source_id"]: c["author_kind"] for c in reg.comments_for(_work(reg, "HAI-1"))}
-    assert kinds == {"cm-bot": "agent", "cm-own": "human"}
+    authors = {
+        c["source_id"]: (c["author_kind"], c["author"])
+        for c in reg.comments_for(_work(reg, "HAI-1"))
+    }
+    assert authors == {"cm-bot": ("agent", ""), "cm-own": ("human", "zane@example.com")}
     decisions = {
         d["body"]: (d["status"], d["author_kind"], d["authority_tier"])
         for d in reg._select("kind = 'decision' AND source_system = 'linear'")

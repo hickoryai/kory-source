@@ -225,7 +225,7 @@ def test_a_person_s_own_text_stays_human(text):
 def test_an_unknown_or_bot_account_is_never_a_human_author():
     bot = attr.github_account("ev", {"login": "ci[bot]", "id": 9, "type": "Bot"})
     unknown = attr.github_account("ev", None)
-    assert attr.stated_author(bot, []) == ("agent", "")
+    assert attr.stated_author(bot, []) == ("agent", "ci[bot]")
     assert attr.stated_author(unknown, []) == ("agent", "")
 
 

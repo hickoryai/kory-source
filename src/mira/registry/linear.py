@@ -590,14 +590,15 @@ def complete_relations(
 
 
 def comment_item(node: dict) -> dict:
-    user = node.get("user") or {}
+    body = node.get("body") or ""
+    author = source_author(node, body, user_key="user")
     return {
         "source_id": node["id"],
         "parent_source_id": (node.get("issue") or {}).get("id") or "",
         "source_version": version(node.get("updatedAt")),
-        "author": user.get("email") or user.get("displayName") or "",
-        "author_kind": source_author(node, node.get("body") or "", user_key="user")["kind"],
-        "body": node.get("body") or "",
+        "author": author["identity"],
+        "author_kind": author["kind"],
+        "body": body,
         "source_url": node.get("url") or "",
         "source_created_at": to_epoch(node.get("createdAt")),
         "archived": bool(node.get("archivedAt")),

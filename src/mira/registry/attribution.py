@@ -474,8 +474,13 @@ def stated_author(account: Attribution, found: list[Marker]) -> tuple[str, str]:
     posting account is a person's. Anything else, an unknown account included,
     is ``agent``: it is a proposal until a person approves it.
     """
-    if not agent_authored(found) and account.values.get("actor_kind") == "human":
-        return "human", str(account.values.get("original_identity") or "")
+    if not agent_authored(found):
+        kind = account.values.get("actor_kind")
+        if kind in ("human", "bot"):
+            identity = str(
+                account.values.get("original_identity") or account.values.get("original_bot") or ""
+            )
+            return ("human" if kind == "human" else "agent"), identity
     return "agent", ""
 
 

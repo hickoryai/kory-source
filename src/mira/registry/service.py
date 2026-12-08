@@ -2631,7 +2631,7 @@ class Registry:
         human = stated.get("kind") == "human"
         obj.update(
             author_kind="human" if human else "agent",
-            author=(stated.get("identity") or actor.sub) if human else actor.sub,
+            author=stated.get("identity") or "",
             authority_tier="explicit_human" if human else "bot_proposal",
         )
         if obj["decided_by"] != actor.sub:
