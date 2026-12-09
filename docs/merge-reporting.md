@@ -20,8 +20,10 @@ Pass `session_ids` whenever CI knows them, for example from commit trailers.
 A report that matches nothing changes nothing and answers
 `"matched_by": ["none"]`.
 
-A session that recorded claims on more than one branch of the same repository
-has all of them marked merged by a report naming that session.
+The report has no source branch, so a session that worked on more than one
+branch of the same repository is matched as a whole: a report naming it marks
+every claim from that session merged and gives every work object from it this
+merge commit, whichever branch they were recorded on.
 
 Each matching claim moves exactly as a webhook merge moves it:
 
@@ -29,8 +31,12 @@ Each matching claim moves exactly as a webhook merge moves it:
 - `merged_with_conflict` when it is a proposal with an unresolved conflict.
   A merge never resolves a conflict and never approves a proposal.
 
-A claim already `merged` or `merged_with_conflict` is skipped, so a report can
-be replayed safely.
+A work object in the reported `repo` whose session matched gets
+`merge_commit` set to `merge_sha`. Its `delivery_state` does not change: no
+delivery state means merged, and `shipped` is left for a person to set.
+
+A claim already `merged` or `merged_with_conflict`, and a work object that
+already has a `merge_commit`, are skipped, so a report can be replayed safely.
 
 ## Credentials
 

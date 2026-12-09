@@ -2041,7 +2041,8 @@ class Registry:
         matches when its session is in ``session_ids``, or when verification
         evidence in ``repo`` names that session and was recorded at ``head_sha``
         or one of ``commit_shas``. The transition is the webhook's merge:
-        ``merged``, or ``merged_with_conflict`` on an unresolved conflict.
+        ``merged``, or ``merged_with_conflict`` on an unresolved conflict. Work
+        objects in the matched sessions get ``merge_commit`` only.
         """
         sessions = {s.strip() for s in session_ids if s and s.strip()}
         matched_by: list[str] = ["session_ids"] if sessions else []
@@ -2077,7 +2078,37 @@ class Registry:
                 if not self._merge_candidate(obj, repo, sessions):
                     continue
                 changed += self._pull_request_event(obj, "closed", True, "", merge_sha)
+        changed += self._record_work_merge(repo, sessions, merge_sha)
         return {"changed": changed, "matched_by": matched_by or ["none"]}
+
+    def _record_work_merge(self, repo: str, sessions: set[str], merge_sha: str) -> list[str]:
+        """Set ``merge_commit`` on the matched sessions' work objects, once.
+
+        ``delivery_state`` is left alone: no delivery state means merged, and
+        ``shipped`` is a person's call, not a merge's.
+        """
+        changed: list[str] = []
+        for chunk in _chunks(sorted(sessions)):
+            marks = ", ".join("?" for _ in chunk)
+            listed_rows = self._select(
+                f"kind = 'work' AND LOWER(repo) = ? AND session IN ({marks}) "  # noqa: S608
+                "AND merge_commit = ''",
+                (repo.lower(), *chunk),
+            )
+            for listed in listed_rows:
+                with self._object_lock(listed["id"]):
+                    obj = self.get(listed["id"])  # re-read and recheck under the lock
+                    if (
+                        obj["kind"] != "work"
+                        or obj["merge_commit"]
+                        or obj["repo"].lower() != repo.lower()
+                        or obj["session"] not in sessions
+                    ):
+                        continue
+                    obj["merge_commit"] = merge_sha
+                    self._write(obj)
+                    changed.append(obj["id"])
+        return changed
 
     @staticmethod
     def _merge_candidate(obj: dict, repo: str, sessions: set[str]) -> bool:

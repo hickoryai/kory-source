@@ -108,6 +108,28 @@ async def test_replay_is_idempotent(server, reg, keys_file):  # noqa: F811
     assert reg.get(obj["id"]) == before
 
 
+async def test_work_in_a_matched_session_records_the_merge_once(server, reg, keys_file):  # noqa: F811
+    decision = await stated_on_wip(reg)
+    work = await reg.put_work(
+        {"title": "Apps editing", "repo": REPO, "scope": "repo", "session": "sess-wip"}, AGENT
+    )
+    elsewhere = await reg.put_work(
+        {"title": "Other", "repo": REPO, "scope": "repo", "session": "sess-other"}, AGENT
+    )
+    token = scoped_token(server)
+    r = report(server, token, session_ids=["sess-wip"])
+    assert r.status_code == 200, r.text
+    assert sorted(r.json()["changed"]) == sorted([decision["id"], work["id"]])
+    done = reg.get(work["id"])
+    assert done["merge_commit"] == MERGE
+    assert done["delivery_state"] == work["delivery_state"]  # no state means merged
+    assert reg.get(elsewhere["id"])["merge_commit"] == ""
+    before = reg.get(work["id"])
+    again = report(server, token, session_ids=["sess-wip"], merge_sha="e" * 40)
+    assert again.json()["changed"] == []
+    assert reg.get(work["id"]) == before
+
+
 async def test_head_sha_matches_through_evidence_at_that_revision(server, reg, keys_file):  # noqa: F811
     obj = await stated_on_wip(reg, kind="requirement", title="Edits are logged")
     reg.put_evidence(
