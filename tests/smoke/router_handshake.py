@@ -12,6 +12,7 @@ and no model is called.
 from __future__ import annotations
 
 import json
+import os
 import selectors
 import subprocess
 import sys
@@ -48,26 +49,40 @@ def main() -> int:
         try:
             process.stdin.write((json.dumps(request) + "\n").encode())
             process.stdin.flush()
-            reader = selectors.DefaultSelector()
-            reader.register(process.stdout, selectors.EVENT_READ)
+            # Read the raw descriptor, not the buffered pipe: a buffered
+            # readline can pull the reply into user space where select no
+            # longer sees it. Every complete line is parsed before waiting.
+            raw_out = process.stdout.fileno()
+            os.set_blocking(raw_out, False)
+            pending = b""
             deadline = time.monotonic() + TIMEOUT_SECONDS
-            while time.monotonic() < deadline:
-                if not reader.select(timeout=max(0.0, deadline - time.monotonic())):
-                    break
-                line = process.stdout.readline()
-                if not line:
-                    print("router exited before answering initialize", file=sys.stderr)
-                    return 1
-                try:
-                    message = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(message, dict) and message.get("id") == 1:
-                    if "result" in message:
-                        print("router answered initialize")
-                        return 0
-                    print(f"router refused initialize: {message}", file=sys.stderr)
-                    return 1
+            with selectors.DefaultSelector() as reader:
+                reader.register(raw_out, selectors.EVENT_READ)
+                while time.monotonic() < deadline:
+                    newline = pending.find(b"\n")
+                    if newline < 0:
+                        if not reader.select(timeout=max(0.0, deadline - time.monotonic())):
+                            break
+                        try:
+                            chunk = os.read(raw_out, 65536)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            print("router exited before answering initialize", file=sys.stderr)
+                            return 1
+                        pending += chunk
+                        continue
+                    line, pending = pending[:newline], pending[newline + 1 :]
+                    try:
+                        message = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(message, dict) and message.get("id") == 1:
+                        if "result" in message:
+                            print("router answered initialize")
+                            return 0
+                        print(f"router refused initialize: {message}", file=sys.stderr)
+                        return 1
             print("router did not answer initialize in time", file=sys.stderr)
             return 1
         finally:
