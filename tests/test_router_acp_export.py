@@ -434,3 +434,11 @@ def test_export_round_trips_through_import_apply(state, backend):
         assert report["counts"]["stored_evidence"] == 1
         assert classifier.seen == ["We decided to add a second endpoint."]
         assert "We decided to add a second endpoint." in _decisions(registry)
+
+
+def test_export_creates_missing_parent_folders(state):
+    root, org_a, tmp_path = state
+    out = tmp_path / "missing" / "export"
+    report = _export(root, org_a, out)
+    assert report["bundle"] == str(out / "bundles" / "0001")
+    assert (out / "cursor.json").is_file()

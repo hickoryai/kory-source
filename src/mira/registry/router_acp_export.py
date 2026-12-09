@@ -409,7 +409,7 @@ def export_router_acp(
         return _result(report)
 
     transcripts = out / "sessions"
-    out.mkdir(mode=0o700, exist_ok=True)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
     transcripts.mkdir(mode=0o700, exist_ok=True)
     written: set[Path] = set()
     for session, _, files in rendered:
