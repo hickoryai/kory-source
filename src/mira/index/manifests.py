@@ -544,9 +544,11 @@ def _nuget_version_key(version: str) -> tuple:
     case-insensitively, with numeric identifiers first.
     """
     release, _, prerelease = version.split("+", 1)[0].partition("-")
-    numbers = tuple(int(part) if part.isdigit() else 0 for part in release.split("."))
+    numbers = tuple(
+        int(part) if part.isascii() and part.isdigit() else 0 for part in release.split(".")
+    )
     labels = tuple(
-        (0, int(label), "") if label.isdigit() else (1, 0, label.lower())
+        (0, int(label), "") if label.isascii() and label.isdigit() else (1, 0, label.lower())
         for label in prerelease.split(".")
         if prerelease
     )

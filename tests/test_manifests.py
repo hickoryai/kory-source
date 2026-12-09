@@ -488,6 +488,8 @@ class TestNuGet:
         ]
         shuffled = [ordered[i] for i in (4, 7, 0, 5, 2, 6, 3, 1)]
         assert sorted(shuffled, key=_nuget_version_key) == ordered
+        # Unicode digits are labels, never int() input.
+        assert _nuget_version_key("1.\u00b2.0-rc.\u00b2")
 
     def test_packages_lock_json_with_bom_and_invalid_input(self):
         content = "\ufeff" + json.dumps(PACKAGES_LOCK)
