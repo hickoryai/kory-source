@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""A stand-in for ``router-acp`` that speaks just enough ACP for tests.
+"""A stand-in for ``kory router`` that speaks just enough ACP for tests.
 
-``serve --config <path>`` reads newline-delimited JSON-RPC on stdin. Each
+``router serve --config <path>`` reads newline-delimited JSON-RPC on stdin.
+Any other command exits 2. Each
 prompt is answered with a routing notice and ``turn N: <prompt>``, where N
 counts the prompts this process has seen. A prompt containing HANG is never
 answered, EMPTY returns only the notice, DIE exits, and QUOTA fails with a
-usage-cap error. ``--version`` prints a version line.
+usage-cap error. ``--version`` prints a version line. The notice starts
+with ``kory · ``, or ``STUB_ROUTER_NOTICE`` (such as ``router-acp``) to
+stand in for an older router.
 """
 
 import json
@@ -13,6 +16,7 @@ import os
 import sys
 
 MODEL = os.environ.get("STUB_ROUTER_MODEL", "grok@" + "ab" * 16 + "/grok-4.7")
+NOTICE = os.environ.get("STUB_ROUTER_NOTICE", "kory")
 
 
 def send(message):
@@ -38,13 +42,20 @@ def update(session_id, text):
 
 def main():
     if "--version" in sys.argv:
-        print("router-acp 0.0.0-stub")
+        print("kory 0.0.0-stub")
         return 0
+    if sys.argv[1:3] != ["router", "serve"]:
+        sys.stderr.write(f"stub router: unexpected arguments {sys.argv[1:]}\n")
+        return 2
     config = sys.argv[sys.argv.index("--config") + 1]
     log = os.environ.get("STUB_ROUTER_LOG")
     if log:
         with open(log, "a", encoding="utf-8") as handle:
-            started = {"config": open(config, encoding="utf-8").read(), "env": dict(os.environ)}
+            started = {
+                "argv": sys.argv[1:],
+                "config": open(config, encoding="utf-8").read(),
+                "env": dict(os.environ),
+            }
             handle.write(json.dumps(started) + "\n")
     turns = 0
     pinned = ""
@@ -80,7 +91,7 @@ def main():
                 )
                 continue
             if turns == 1:
-                update("s-1", f"router-acp · auto → {MODEL}\n> why: first match\n")
+                update("s-1", f"{NOTICE} · auto → {MODEL}\n> why: first match\n")
             if "EMPTY" not in prompt:
                 update("s-1", f"turn {turns}: {prompt}")
             send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})

@@ -12,13 +12,12 @@ FROM scratch AS build-context
 COPY . /
 
 # ── Reviewer sources ──────────────────────────────────────────────
-# Source trees of the two reviewer programs: the ACP session router and the
-# agent CLI. Both are empty here, so a plain `docker build .` produces an
-# image without them. scripts/build_reviewer_image.sh checks each out at its
-# newest main commit and passes the trees as the named build contexts
-# `router-acp-src` and `agent-cli-src`. No repository address is recorded in
-# this file, a build argument, or the image history.
-FROM scratch AS router-acp-src
+# Source tree of the agent CLI, which also carries the ACP session router
+# (`kory router serve`). It is empty here, so a plain `docker build .`
+# produces an image without it. scripts/build_reviewer_image.sh checks it out
+# at its newest main commit and passes the tree as the named build context
+# `agent-cli-src`. No repository address is recorded in this file, a build
+# argument, or the image history.
 FROM scratch AS agent-cli-src
 
 # ── Stage 1: build the React UI ───────────────────────────────────
@@ -37,9 +36,11 @@ COPY src/mira/ src/mira/
 RUN pip wheel --no-cache-dir --wheel-dir /wheels ".[serve,bedrock,mysql]"
 
 # ── Reviewer programs, built from source ──────────────────────────
-# Each build reads its source from the named context and leaves its binaries
-# in /out. An empty context leaves /out empty. The toolchain a source tree
-# pins (rust-toolchain.toml) is installed by rustup on first use.
+# The build reads its source from the named context and leaves its binaries
+# in /out: `kory` (the agent CLI and its router) and `router-resource-run`
+# (the router's resource guard). An empty context leaves /out empty. The
+# toolchain a source tree pins (rust-toolchain.toml) is installed by rustup on
+# first use.
 FROM ${RUST_IMAGE} AS reviewer-rust
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -48,18 +49,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
 
-FROM reviewer-rust AS router-acp-build
-RUN --mount=type=bind,from=router-acp-src,target=/src,rw \
-    --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/target,id=router-acp-target,sharing=locked \
-    mkdir -p /out \
-    && if [ -f /src/Cargo.toml ]; then \
-         cd /src \
-         && CARGO_TARGET_DIR=/target cargo build --locked --release \
-              --bin router-acp --bin router-resource-run \
-         && install -m 0755 /target/release/router-acp /target/release/router-resource-run /out/; \
-       fi
-
 FROM reviewer-rust AS agent-cli-build
 RUN --mount=type=bind,from=agent-cli-src,target=/src,rw \
     --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
@@ -67,8 +56,9 @@ RUN --mount=type=bind,from=agent-cli-src,target=/src,rw \
     mkdir -p /out \
     && if [ -f /src/Cargo.toml ]; then \
          cd /src \
-         && CARGO_TARGET_DIR=/target cargo build --locked --release -p goose-cli --bin kory \
-         && install -m 0755 /target/release/kory /out/; \
+         && CARGO_TARGET_DIR=/target cargo build --locked --release \
+              -p goose-cli --bin kory -p kory-router --bin router-resource-run \
+         && install -m 0755 /target/release/kory /target/release/router-resource-run /out/; \
        fi
 
 # ── ACP agents ────────────────────────────────────────────────────
@@ -137,19 +127,16 @@ COPY --from=agents /usr/local/lib/node_modules /usr/local/lib/node_modules
 COPY --from=agents /agents/bin/ /usr/local/bin/
 COPY --from=agents /agents/versions/ /etc/kory-source/agent-versions/
 
-# The reviewer programs. Both copies are empty in a plain build.
-COPY --from=router-acp-build /out/ /usr/local/bin/
+# The reviewer programs. The copy is empty in a plain build.
 COPY --from=agent-cli-build /out/ /usr/local/bin/
 
 # What this image was built from. A release passes every value; a plain
 # build records `unset` for the reviewer programs. The file is what
 # `python -m mira.auto_review.reviewer_info` prints.
 ARG REVIEWER_AGENTS=0
-ARG ROUTER_ACP_REVISION=unset
 ARG AGENT_CLI_REVISION=unset
 ARG NODE_IMAGE
 ARG PYTHON_IMAGE
-LABEL io.kory-source.dep.router-acp="${ROUTER_ACP_REVISION}"
 LABEL io.kory-source.dep.agent-cli="${AGENT_CLI_REVISION}"
 LABEL io.kory-source.dep.node-image="${NODE_IMAGE}"
 LABEL io.kory-source.dep.python-image="${PYTHON_IMAGE}"
@@ -157,8 +144,8 @@ LABEL io.kory-source.dep.python-image="${PYTHON_IMAGE}"
 # own settings name the router as its one provider, with no telemetry.
 # With REVIEWER_AGENTS=1 every reviewer command must be present and answer.
 RUN set -eu; \
-    printf '{"router_acp": "%s", "agent_cli": "%s", "node_image": "%s", "python_image": "%s"}\n' \
-      "${ROUTER_ACP_REVISION}" "${AGENT_CLI_REVISION}" "${NODE_IMAGE}" "${PYTHON_IMAGE}" \
+    printf '{"agent_cli": "%s", "node_image": "%s", "python_image": "%s"}\n' \
+      "${AGENT_CLI_REVISION}" "${NODE_IMAGE}" "${PYTHON_IMAGE}" \
       > /etc/kory-source/reviewer-build.json; \
     if [ -e /usr/local/bin/grok ]; then \
       mkdir -p /root/.grok/bin && ln -s /usr/local/bin/grok /root/.grok/bin/grok; \
@@ -172,8 +159,8 @@ RUN set -eu; \
     codex --version; \
     if [ "${REVIEWER_AGENTS}" = "1" ]; then \
       test -x /usr/local/bin/router-resource-run; \
-      router-acp --version; \
       kory --version; \
+      kory router --help > /dev/null; \
       claude-agent-acp --version; \
       codex-acp --version; \
       /root/.grok/bin/grok --version; \
@@ -183,7 +170,7 @@ RUN set -eu; \
 # is told this is a sandbox. The router configuration and its logins are
 # mounted from another host, so this one never rotates them.
 ENV IS_SANDBOX=1 \
-    ROUTER_ACP_CREDENTIAL_REFRESH=off
+    KORY_CREDENTIAL_REFRESH=off
 
 # Pull the built UI in from stage 1. webhooks.create_app() picks this up
 # automatically and serves it at / with SPA fallback.

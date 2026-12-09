@@ -327,17 +327,22 @@ worker; run at most one of those.
 
 ### Reviewing inside the service
 
-The image built by `scripts/build_reviewer_image.sh` bundles the ACP session
-router, the agent CLI, and the agents the router launches (the Claude and
+The image built by `scripts/build_reviewer_image.sh` bundles the agent CLI
+(`kory`), whose built-in ACP session router runs as `kory router serve`, the
+router's resource guard (`router-resource-run`), and the agents the router
+launches (the Claude and
 Codex ACP adapters, the Codex CLI, and the Grok CLI). When the service finds a
 router configuration with at least one account, it answers seat calls itself,
 beside any outside worker:
 
-- Mount the router configuration read-only at `/root/.config/router-acp`. It
-  must hold `router.yaml` and at least one `accounts/<agent>@<id>` entry.
+- Mount the router configuration read-only at `/root/.config/kory`. It must
+  hold `router.yaml` and at least one `accounts/<agent>@<id>` entry. The older
+  path `/root/.config/router-acp` is still read when `/root/.config/kory` does
+  not exist, as the router itself does. `KORY_SOURCE_ROUTER_CONFIG_DIR` names
+  another directory.
 - Set `KORY_SOURCE_AUTO_REVIEW=1`, as for any automatic review.
 
-With no mount, no account, or no `router-acp` binary, nothing starts and the
+With no mount, no account, or no `kory` binary, nothing starts and the
 service behaves as it did before. The local reviewer is one more seat worker:
 it polls the same work routes in process and claims calls under the rules
 above, so an outside worker that claims a call first keeps it. It also claims
@@ -345,15 +350,17 @@ one history-import batch at a time. The standalone import settings are in
 `docs/decision-history-import.md`. After three outage answers in a
 row it stops claiming for 60 seconds, so another worker takes the calls.
 
-Each call starts `router-acp serve` with a small overlay on top of the mounted
+Each call starts `kory router serve` with a small overlay on top of the mounted
 configuration: automatic routing, no pre-classifier, no ticket context, and
 the `review-opinion`, `review-gate` and `review-grok` routes. The prompt, the
 requested model, the result fields and the failure states are the ones a
 relay returns, so reviews do not depend on which worker ran them.
 `KORY_SOURCE_ROUTER_OVERLAY` names a replacement overlay file. The image sets
-`ROUTER_ACP_CREDENTIAL_REFRESH=off`, so the service never rotates the mounted
-logins, and `IS_SANDBOX=1` for the Claude agent. The agent CLI (`kory`) is
-installed but is not in the path of a review call. The router and the agents
+`KORY_CREDENTIAL_REFRESH=off`, so the service never rotates the mounted
+logins, and `IS_SANDBOX=1` for the Claude agent. `KORY_BIN` names another
+path to the `kory` binary; `ROUTER_ACP_BIN` is read as an older name for it.
+Only the router runs during a review call, not the agent CLI's own chat
+session. The router and the agents
 it starts get an allowlisted environment only: `PATH`, `HOME`, user, locale,
 temporary-directory, XDG and CA-bundle variables, `IS_SANDBOX` and the
 router's own settings, each by exact name. `LC_*` is the only prefix, and a
@@ -361,7 +368,7 @@ secret-looking name is dropped even there. The service's GitHub App key, webhook
 and provider keys never reach them.
 
 `docker run --rm --entrypoint python <image> -m mira.auto_review.reviewer_info`
-prints the router and agent CLI commits, the agent package versions and base
+prints the agent CLI commit (which carries the router), the agent package versions and base
 images the image was built from, and what each command answers to
 `--version`. The same values are image labels under `io.kory-source.dep.`.
 

@@ -1,7 +1,7 @@
-"""Seat completions through a ``router-acp`` process on this host.
+"""Seat completions through a kory router process on this host.
 
 The seat worker normally forwards each call to a relay over HTTP. This module
-answers the same call without a relay: it starts ``router-acp serve``, speaks
+answers the same call without a relay: it starts ``kory router serve``, speaks
 ACP to it over stdio, and returns the relay's status code and JSON payload.
 The request body, the result fields, the failure states and their status
 codes are the relay's, so the worker and the review engine cannot tell the
@@ -22,15 +22,18 @@ two apart.
 * A named model is pinned with ``router.candidate``. A pin that does not run
   is ``model_mismatch``.
 
-The router reads its accounts from the user's configuration directory. This
-module adds one overlay on top: automatic routing, no pre-classifier, no
+The router reads its accounts from the user's configuration directory:
+``KORY_SOURCE_ROUTER_CONFIG_DIR`` when set, else ``~/.config/kory``, else the
+older ``~/.config/router-acp`` when only that one exists (the router's own
+rule). This module adds one overlay on top: automatic routing, no pre-classifier, no
 ticket context, and the three review routes. ``KORY_SOURCE_ROUTER_OVERLAY``
 names a replacement overlay file. The session store lives in a temporary
 directory that is removed with the process.
 
-``reviewer_available`` is the activation test. It is true only when a
-``router-acp`` binary is found and the configuration directory holds a
-``router.yaml`` and at least one account. This module never writes to that
+``reviewer_available`` is the activation test. It is true only when the
+``kory`` binary is found and the configuration directory holds a
+``router.yaml`` and at least one account. ``KORY_BIN`` names another path to
+that binary; ``ROUTER_ACP_BIN`` is read as an older name for the same thing. This module never writes to that
 directory and starts the router with credential refresh off unless the
 environment already sets it. The router gets an allowlisted environment
 (``child_environment``), never the service's secrets.
@@ -54,13 +57,16 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-ENV_ROUTER_BIN = "ROUTER_ACP_BIN"
+ENV_ROUTER_BIN = "KORY_BIN"
+ENV_LEGACY_ROUTER_BIN = "ROUTER_ACP_BIN"
+DEFAULT_ROUTER_BIN = "kory"
 ENV_OVERLAY = "KORY_SOURCE_ROUTER_OVERLAY"
 ENV_CONFIG_DIR = "KORY_SOURCE_ROUTER_CONFIG_DIR"
 ENV_TIMEOUT_CAP = "KORY_COMPLETION_TIMEOUT_CAP_SECONDS"
 ENV_CONVERSATION_IDLE = "KORY_COMPLETION_CONVERSATION_IDLE_SECONDS"
 ENV_CONVERSATION_CAP = "KORY_COMPLETION_CONVERSATION_CAP"
-ENV_CREDENTIAL_REFRESH = "ROUTER_ACP_CREDENTIAL_REFRESH"
+ENV_CREDENTIAL_REFRESH = "KORY_CREDENTIAL_REFRESH"
+ENV_LEGACY_CREDENTIAL_REFRESH = "ROUTER_ACP_CREDENTIAL_REFRESH"
 
 UNPINNED = frozenset({"", "auto", "default", "router-default", "router-acp-default"})
 TIMEOUT_CAP_SECONDS = 900
@@ -78,10 +84,11 @@ _CONVERSATION_ID = re.compile(r"[\x21-\x7e]{1,200}")
 
 # A router notice can follow a provider limit message on the same line. The
 # marker is the start of the notice. Text before it is not model output.
-_NOTICE_MARK = "router-acp · "
+# The kory router writes ``kory · ``. Older routers wrote ``router-acp · ``.
+_NOTICE_MARK = re.compile(r"(?:kory|router-acp) · ")
 _ROUTE_DETAIL = re.compile(r"^\s*>\s*(?:why: |effort: |note: |skipped |[\w@./:+-]+ is cordoned:)")
-_SWITCHED = re.compile(r"router-acp · switched \S+ → (\S+)")
-_PINNED_ROUTE = re.compile(r"router-acp · (?:failover: )?(?!delegate_task\b)\S+ → (\S+)")
+_SWITCHED = re.compile(r"(?:kory|router-acp) · switched \S+ → (\S+)")
+_PINNED_ROUTE = re.compile(r"(?:kory|router-acp) · (?:failover: )?(?!delegate_task\b)\S+ → (\S+)")
 
 STATUS_FOR_STATE = {
     "seat_exhausted": 429,
@@ -128,11 +135,24 @@ class RouterError(Exception):
 
 def config_dir() -> Path:
     raw = os.environ.get(ENV_CONFIG_DIR, "").strip()
-    return Path(raw) if raw else Path.home() / ".config" / "router-acp"
+    if raw:
+        return Path(raw)
+    home = Path.home() / ".config"
+    kory, legacy = home / "kory", home / "router-acp"
+    try:
+        if kory.exists() or not legacy.exists():
+            return kory
+    except OSError:
+        return kory
+    return legacy
 
 
 def router_bin() -> str:
-    return os.environ.get(ENV_ROUTER_BIN, "").strip() or "router-acp"
+    return (
+        os.environ.get(ENV_ROUTER_BIN, "").strip()
+        or os.environ.get(ENV_LEGACY_ROUTER_BIN, "").strip()
+        or DEFAULT_ROUTER_BIN
+    )
 
 
 def configured_accounts(directory: Path | None = None) -> list[str]:
@@ -187,6 +207,9 @@ _CHILD_ENV_NAMES = frozenset(
         "SSL_CERT_DIR",
         "NODE_EXTRA_CA_CERTS",
         # The router's own settings, by exact name. None of them is a secret.
+        "KORY_BIN",
+        "KORY_ROUTER_CONFIG",
+        "KORY_CREDENTIAL_REFRESH",
         "ROUTER_ACP_BIN",
         "ROUTER_ACP_CONFIG",
         "ROUTER_ACP_CREDENTIAL_REFRESH",
@@ -203,7 +226,7 @@ _SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSW|AUTH|CREDENTIAL|BEARER|COOKIE
 
 
 def child_environment(source: dict[str, str] | os._Environ[str]) -> dict[str, str]:
-    """The allowlisted subset of ``source`` passed to ``router-acp``."""
+    """The allowlisted subset of ``source`` passed to the router."""
     kept: dict[str, str] = {}
     for name, value in source.items():
         if name in _CHILD_ENV_NAMES or (
@@ -253,8 +276,8 @@ def overlay_text(store_path: str) -> str:
 
 
 def _notice(line: str) -> str:
-    at = line.find(_NOTICE_MARK)
-    return "" if at < 0 else line[at:]
+    found = _NOTICE_MARK.search(line)
+    return "" if found is None else line[found.start() :]
 
 
 def visible_text(raw: str) -> str:
@@ -285,7 +308,9 @@ def classify_error(err: BaseException) -> dict[str, Any]:
     message = str(err) or "router completion failed"
     code = getattr(err, "code", "")
     detail = message[:500]
-    if code == "ENOENT" or re.search(r"ENOENT|not installed|spawn .*router-acp", message, re.I):
+    if code == "ENOENT" or re.search(
+        r"ENOENT|not installed|spawn .*(?:kory|router-acp)", message, re.I
+    ):
         return _failure("workstation_outage", "workstation outage", detail, True)
     if code == "CHILD_EXIT" or re.search(
         r"ECONNREFUSED|ECONNRESET|socket hang up|agent process exited", message, re.I
@@ -498,7 +523,7 @@ class _Session:
 
 
 class LocalSeat:
-    """Answer seat calls with ``router-acp`` on this host.
+    """Answer seat calls with ``kory router serve`` on this host.
 
     ``complete(body, timeout)`` returns the relay's ``(status, payload)``.
     """
@@ -515,8 +540,13 @@ class LocalSeat:
         self._bin = bin_path or router_bin()
         settings = dict(os.environ if env is None else env)
         self._env = child_environment(settings)
-        # The mounted logins belong to another host. This one never rotates them.
-        self._env.setdefault(ENV_CREDENTIAL_REFRESH, "off")
+        # The mounted logins belong to another host. This one never rotates
+        # them unless the environment already chose, under either name.
+        if (
+            ENV_CREDENTIAL_REFRESH not in self._env
+            and ENV_LEGACY_CREDENTIAL_REFRESH not in self._env
+        ):
+            self._env[ENV_CREDENTIAL_REFRESH] = "off"
         self._idle_seconds = (
             idle_seconds
             if idle_seconds is not None
@@ -629,7 +659,7 @@ class LocalSeat:
     async def _spawn(self) -> tuple[AcpConnection, str]:
         workdir = tempfile.mkdtemp(prefix="kory-llm-")
         try:
-            overlay_dir = Path(workdir) / ".router-acp"
+            overlay_dir = Path(workdir) / ".kory"
             overlay_dir.mkdir()
             config_path = overlay_dir / "router.yaml"
             config_path.write_text(
@@ -638,6 +668,7 @@ class LocalSeat:
             try:
                 process = await asyncio.create_subprocess_exec(
                     self._bin,
+                    "router",
                     "serve",
                     "--config",
                     str(config_path),

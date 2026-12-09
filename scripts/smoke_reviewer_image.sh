@@ -3,13 +3,16 @@
 #
 #   scripts/smoke_reviewer_image.sh <image>
 #
-# 1. Every reviewer command answers --version.
-# 2. With no router configuration mounted, the local reviewer does not start
+# 1. Every reviewer command answers --version, the bundled kory CLI has its
+#    router, and the router's resource guard is installed.
+# 2. The bundled `kory router serve` answers an ACP initialize handshake.
+# 3. With no router configuration mounted, the local reviewer does not start
 #    and a waiting call stays unclaimed.
-# 3. With a router configuration that has no account, the same.
-# 4. With a router configuration that has an account, the local reviewer
-#    claims one waiting call and answers it. A stand-in router answers the
-#    prompt, so no account or model is used.
+# 4. With a router configuration that has no account, the same.
+# 5. With a router configuration that has an account, the local reviewer
+#    claims one waiting call and answers it, from ~/.config/kory and from the
+#    older ~/.config/router-acp. A stand-in router answers the prompt, so no
+#    account or model is used.
 #
 # All configuration here is synthetic. No real login is mounted or read.
 set -euo pipefail
@@ -21,13 +24,15 @@ trap 'rm -rf "$work"' EXIT
 
 echo "== reviewer commands answer --version"
 docker run --rm --entrypoint python "$image" -m mira.auto_review.reviewer_info --check
-docker run --rm --entrypoint router-acp "$image" --version
 docker run --rm --entrypoint kory "$image" --version
+docker run --rm --entrypoint kory "$image" router --help > /dev/null
+docker run --rm --entrypoint test "$image" -x /usr/local/bin/router-resource-run
 
 mkdir -p "$work/smoke" "$work/empty/accounts" "$work/full/accounts/grok@00000000000000000000000000000000"
-cp "$root/tests/smoke/local_reviewer_smoke.py" "$root/tests/fixtures/local_reviewer/stub_router.py" "$work/smoke/"
-printf '#!/bin/sh\nexec python /smoke/stub_router.py "$@"\n' > "$work/smoke/router-acp"
-chmod 0755 "$work/smoke/router-acp"
+cp "$root/tests/smoke/local_reviewer_smoke.py" "$root/tests/smoke/router_handshake.py" \
+  "$root/tests/fixtures/local_reviewer/stub_router.py" "$work/smoke/"
+printf '#!/bin/sh\nexec python /smoke/stub_router.py "$@"\n' > "$work/smoke/kory"
+chmod 0755 "$work/smoke/kory"
 printf 'router: auto\n' > "$work/empty/router.yaml"
 printf 'router: auto\n' > "$work/full/router.yaml"
 chmod -R a+rX "$work"
@@ -39,10 +44,16 @@ smoke() {
     -v "$work/smoke:/smoke:ro" "$@" "$image" /smoke/local_reviewer_smoke.py --expect "$expect"
 }
 
+echo "== the bundled router answers an ACP handshake"
+docker run --rm --entrypoint python -v "$work/smoke:/smoke:ro" -v "$work/empty:/handshake:ro" \
+  "$image" /smoke/router_handshake.py /handshake/router.yaml
+
 echo "== no router configuration: the local reviewer stays off"
 smoke absent
 echo "== router configuration without an account: the local reviewer stays off"
-smoke absent -v "$work/empty:/root/.config/router-acp:ro"
+smoke absent -v "$work/empty:/root/.config/kory:ro"
 echo "== router configuration with an account: the local reviewer claims one call"
-smoke claimed -v "$work/full:/root/.config/router-acp:ro" -e ROUTER_ACP_BIN=/smoke/router-acp
+smoke claimed -v "$work/full:/root/.config/kory:ro" -e KORY_BIN=/smoke/kory
+echo "== the older configuration path still works"
+smoke claimed -v "$work/full:/root/.config/router-acp:ro" -e KORY_BIN=/smoke/kory
 echo "reviewer image smoke: ok"

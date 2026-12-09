@@ -119,8 +119,10 @@ def test_no_bundled_version_is_written_in_the_dockerfile():
     text = (root / "Dockerfile").read_text()
     for arg in PACKAGES.values():
         assert re.findall(rf"^ARG {arg}=(.*)$", text, re.M) == ["latest"], arg
-    for arg in ("ROUTER_ACP_REVISION", "AGENT_CLI_REVISION"):
-        assert re.findall(rf"^ARG {arg}=(.*)$", text, re.M) == ["unset"], arg
+    assert re.findall(r"^ARG AGENT_CLI_REVISION=(.*)$", text, re.M) == ["unset"]
+    # The session router is built from the agent CLI tree, never a separate one.
+    assert "ROUTER_ACP" not in text
+    assert "router-acp-src" not in text
     # Base images name a major line only; the digest comes from the resolver.
     images = dockerfile_images(root / "Dockerfile")
     assert set(images) == set(IMAGE_ARGS)
@@ -128,7 +130,6 @@ def test_no_bundled_version_is_written_in_the_dockerfile():
         "@" not in tag and re.fullmatch(r"[a-z]+:[0-9a-z.-]+", tag) for tag in images.values()
     )
     manifest = {
-        "router_acp": "a" * 40,
         "agent_cli": "b" * 40,
         "packages": dict.fromkeys(PACKAGES, "1.2.3"),
         "images": {key: f"{tag}@sha256:{'c' * 64}" for key, tag in images.items()},
@@ -136,7 +137,8 @@ def test_no_bundled_version_is_written_in_the_dockerfile():
     }
     args = build_args(manifest)
     assert "REVIEWER_AGENTS=1" in args
-    assert f"ROUTER_ACP_REVISION={'a' * 40}" in args
+    assert f"AGENT_CLI_REVISION={'b' * 40}" in args
+    assert not [arg for arg in args if arg.startswith("ROUTER_ACP")]
     # Every argument the resolver passes is one the Dockerfile declares.
     for arg in args:
         assert re.search(rf"^ARG {arg.split('=')[0]}(=|$)", text, re.M), arg
@@ -146,18 +148,24 @@ def test_resolver_rejects_unusable_overrides(tmp_path):
     from scripts import resolve_reviewer_deps as deps
 
     root = Path(__file__).resolve().parents[1]
-    for bad in ("router_acp=main", "@openai/codex=latest", "image.node=node:22-slim", "other=1"):
+    bad_overrides = (
+        "agent_cli=main",
+        f"router_acp={'a' * 40}",
+        "@openai/codex=latest",
+        "image.node=node:22-slim",
+        "other=1",
+    )
+    for bad in bad_overrides:
         assert deps.main(["--dockerfile", str(root / "Dockerfile"), "--override", bad]) == 1
     manifest = {
-        "router_acp": "a" * 40,
         "agent_cli": "b" * 40,
         "packages": dict.fromkeys(deps.PACKAGES, "1.2.3"),
         "images": dict.fromkeys(deps.IMAGE_ARGS, "node:22-slim@sha256:" + "c" * 64),
         "overrides": ["agent_cli"],
     }
     table = deps.markdown(manifest)
-    assert f"| Agent CLI (main) | `{'b' * 40}` | yes |" in table
-    assert f"| ACP session router (main) | `{'a' * 40}` | no |" in table
+    assert f"| Agent CLI and session router (main) | `{'b' * 40}` | yes |" in table
+    assert "router_acp" not in table
 
 
 def test_resolver_resolves_only_docker_hub_references(monkeypatch):
@@ -333,11 +341,8 @@ def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):
         b"https://api.github.com/repos/hickoryai/kory-cli/attestations/sha256:{digest}\x00"
         b"https://github.com/hickoryai/kory-cli\x00"
     )
-    # Synthetic stand-ins for the two rebuilt programs.
-    clean = _image(
-        tmp_path,
-        {"layer.tar": {"usr/local/bin/kory": reviewed, "usr/local/bin/router-acp": b"hickory-dns"}},
-    )
+    # A synthetic stand-in for the rebuilt program.
+    clean = _image(tmp_path, {"layer.tar": {"usr/local/bin/kory": reviewed}})
     assert audit_image(clean) == []
     codex = "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/"
     homes = (
@@ -346,7 +351,6 @@ def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):
     )
     assert set(UPSTREAM_STRINGS) == {
         "usr/local/bin/kory",
-        "usr/local/bin/router-acp",
         "usr/local/bin/node",
         "usr/local/lib/node_modules/@xai-official/grok/bin/grok-native",
         *(home + codex + name for home in homes for name in ("codex", "codex-code-mode-host")),
@@ -360,9 +364,10 @@ def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):
     for extra in (b"hickory.example", b"github.com/hickoryai/other", b"Hickory AI", b"hickory-dn"):
         path = _image(tmp_path, {"layer.tar": {"usr/local/bin/kory": reviewed + extra}})
         assert ("usr/local/bin/kory", "organization-reference") in audit_image(path), extra
-    # The router's list is shorter: it may not carry the updater address.
-    router = _image(tmp_path, {"layer.tar": {"usr/local/bin/router-acp": reviewed}})
-    assert ("usr/local/bin/router-acp", "organization-reference") in audit_image(router)
+    # The archived router binary is no longer bundled and has no allowance.
+    for name in ("router-acp", "router-resource-run"):
+        router = _image(tmp_path, {"layer.tar": {f"usr/local/bin/{name}": b"hickory-dns"}})
+        assert (f"usr/local/bin/{name}", "organization-reference") in audit_image(router)
 
     # Every other pattern is unaffected by the allowance.
     ticket = _image(tmp_path, {"layer.tar": {"usr/local/bin/kory": reviewed + b" HAI-999999"}})
@@ -430,7 +435,7 @@ def test_reviewer_info_reports_recorded_build_and_missing_commands(tmp_path, mon
 
     (tmp_path / "agent-versions").mkdir()
     (tmp_path / "agent-versions" / "codex").write_text("1.2.3\n")
-    (tmp_path / "reviewer-build.json").write_text('{"router_acp": "abc", "agent_cli": "def"}')
+    (tmp_path / "reviewer-build.json").write_text('{"agent_cli": "def"}')
     present = tmp_path / "present"
     present.write_text("#!/bin/sh\necho 'present 9.9.9'\n")
     present.chmod(0o755)
@@ -439,7 +444,7 @@ def test_reviewer_info_reports_recorded_build_and_missing_commands(tmp_path, mon
     assert reviewer_info.main(["--check"]) == 0
     info = json.loads(capsys.readouterr().out)
     assert info == {
-        "build": {"router_acp": "abc", "agent_cli": "def"},
+        "build": {"agent_cli": "def"},
         "agent_packages": {"codex": "1.2.3"},
         "commands": {"present": "present 9.9.9"},
     }

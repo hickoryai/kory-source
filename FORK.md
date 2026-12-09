@@ -565,7 +565,7 @@ passes, prompts, and requested model are unchanged.
 
 Fork-owned files:
 
-- `src/mira/auto_review/local_seat.py` (new: speaks ACP to `router-acp serve`
+- `src/mira/auto_review/local_seat.py` (new: speaks ACP to `kory router serve`
   and returns the relay's status and payload; kept conversations; the
   activation test);
 - `src/mira/auto_review/reviewer_info.py` (new: what the image was built

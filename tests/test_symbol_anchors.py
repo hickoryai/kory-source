@@ -397,10 +397,10 @@ class TestCrossRepo:
     ) -> None:
         monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
         repos = [
-            "hickoryai/hickory-ai",
-            "hickoryai/goose",
-            "zaneclaes/router-acp",
-            "hickoryai/kory-source",
+            "acme/web",
+            "acme/agent",
+            "acme/router",
+            "acme/reviewer",
         ]
         for full in repos:
             owner, repo = full.split("/", 1)
@@ -420,10 +420,10 @@ class TestCrossRepo:
             pairs = {(edge.source_repo, edge.target_repo) for edge in relationships.resolve_edges()}
         finally:
             relationships.close()
-        assert ("hickoryai/hickory-ai", "hickoryai/goose") in pairs
-        assert ("hickoryai/goose", "zaneclaes/router-acp") in pairs
-        assert ("zaneclaes/router-acp", "hickoryai/kory-source") in pairs
-        assert ("hickoryai/kory-source", "hickoryai/hickory-ai") in pairs
+        assert ("acme/web", "acme/agent") in pairs
+        assert ("acme/agent", "acme/router") in pairs
+        assert ("acme/router", "acme/reviewer") in pairs
+        assert ("acme/reviewer", "acme/web") in pairs
 
 
 class TestSymbolsOnlyIndex:
