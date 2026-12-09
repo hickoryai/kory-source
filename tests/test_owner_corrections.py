@@ -16,7 +16,7 @@ from mira.registry.import_work import (
     correction_stream,
 )
 from mira.registry.imports import ImportRuns
-from mira.registry.model import Actor
+from mira.registry.model import Actor, RegistryError
 from mira.registry.owner_corrections import OwnerCorrections, OwnerIdentity, preview_counts
 from mira.registry.provenance import ProvenanceStore, SourceRevision
 from mira.registry.service import Registry
@@ -442,27 +442,29 @@ def test_a_failed_judge_call_is_retried_by_the_next_run(reg):
     assert reg.get(earlier["id"])["status"] == "superseded"
 
 
-def test_ticket_candidates_are_live_claims_only(reg, monkeypatch):
+def _flat(reg, new):
+    return [c["id"] for chunk in reg.live_candidate_chunks(new) for c in chunk]
+
+
+def test_ticket_candidates_are_every_live_claim_only(reg, monkeypatch):
     from mira.registry import service
 
-    monkeypatch.setattr(service, "MAX_CANDIDATES", 1)
-    live = imported(reg, "Live rule.", source="linear", who=MATE_LINEAR, at=1)
-    below, n = 0, 0
-    while below < 8:  # More inactive ids sort before the live one than one read holds.
-        old = imported(
-            reg, f"Old rule {n}.", source="linear", who=MATE_LINEAR, at=1, status="rejected"
-        )
-        below += old["id"] < live["id"]
-        n += 1
-    new = imported(reg, "Do not apply the live rule.", source="linear", who=OWNER_LINEAR, at=2)
-    candidates, _ = reg.conflict_candidates(new, live=True)
-    assert [c["id"] for c in candidates] == [live["id"]]
+    monkeypatch.setattr(service, "CANDIDATE_CHUNK", 2)
+    live = [
+        imported(reg, f"Live rule {n}.", source="linear", who=MATE_LINEAR, at=1) for n in range(5)
+    ]
+    for n in range(7):
+        imported(reg, f"Old rule {n}.", source="linear", who=MATE_LINEAR, at=1, status="rejected")
+    new = imported(reg, "Do not apply the live rules.", source="linear", who=OWNER_LINEAR, at=2)
+    found = _flat(reg, new)
+    # Every live claim, each once, in chunks; no rejected record and no cap.
+    assert sorted(found) == sorted(c["id"] for c in live)
 
 
 def test_inactive_path_records_never_hide_a_ticket_claim(reg, monkeypatch):
     from mira.registry import service
 
-    monkeypatch.setattr(service, "MAX_CANDIDATES", 1)
+    monkeypatch.setattr(service, "CANDIDATE_CHUNK", 2)
     rejected = [
         imported(
             reg,
@@ -473,57 +475,181 @@ def test_inactive_path_records_never_hide_a_ticket_claim(reg, monkeypatch):
             status="rejected",
             ticket="HAI-9",
         )["id"]
-        for n in range(9)  # More than the eight ids one read holds.
+        for n in range(9)
     ]
     live = imported(reg, "Ticket rule.", source="linear", who=MATE_LINEAR, at=1)
     new = imported(reg, "Do not apply the ticket rule.", source="linear", who=OWNER_LINEAR, at=2)
     anchor = {"repo": "acme/app", "path": "app.py", "qualified_name": ""}
     monkeypatch.setattr(reg, "anchors", lambda oid: [anchor] if oid == new["id"] else [])
-    monkeypatch.setattr(reg, "objects_on_paths", lambda *a, **k: list(rejected))
-    candidates, _ = reg.conflict_candidates(new, live=True)
-    assert [c["id"] for c in candidates] == [live["id"]]
+    monkeypatch.setattr(reg, "objects_on_paths", lambda *a, **k: [*rejected, live["id"]])
+    assert _flat(reg, new) == [live["id"]]
 
 
-class PickyJudge(Judge):
-    """Finds no contradiction with the listed records."""
-
-    def __init__(self, agrees_with: set[str]):
-        super().__init__()
-        self.agrees_with = agrees_with
-
-    async def __call__(self, new: dict, existing: dict) -> dict:
-        if existing["id"] in self.agrees_with:
-            self.calls.append((new["id"], existing["id"]))
-            return {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
-        return await super().__call__(new, existing)
-
-
-def test_later_and_judged_records_never_take_the_capped_slots(reg, monkeypatch):
+def test_every_earlier_candidate_is_judged_with_no_cap(reg, monkeypatch):
     from mira.registry import service
 
-    monkeypatch.setattr(service, "MAX_CANDIDATES", 1)
-    # Both teammate records outrank the agent proposal, so either would take the slot.
-    imported(
-        reg, "Rotate keys weekly.", source="linear", who=MATE_LINEAR, at=300, status="approved"
+    monkeypatch.setattr(service, "CANDIDATE_CHUNK", 3)
+    earlier = {
+        imported(
+            reg, f"Agent rule {n}.", source="linear", who=OWNER_LINEAR, at=100, author_kind="agent"
+        )["id"]
+        for n in range(20)
+    }
+    imported(reg, "Rotate keys weekly.", source="linear", who=MATE_LINEAR, at=300)
+    new = imported(reg, "Do not apply agent rules.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+    run(reg, judge)
+    # All twenty earlier records are judged and retired; the later one is never judged.
+    assert {old for nid, old in judge.calls if nid == new["id"]} == earlier
+    assert {reg.get(oid)["status"] for oid in earlier} == {"retired"}
+
+
+def test_judged_pairs_and_source_times_are_one_lookup_per_chunk(reg, monkeypatch):
+    from mira.registry import service
+
+    monkeypatch.setattr(service, "CANDIDATE_CHUNK", 5)
+    for n in range(20):
+        imported(reg, f"Rule {n}.", source="linear", who=MATE_LINEAR, at=100)
+    new = imported(reg, "Do not apply the rules.", source="linear", who=OWNER_LINEAR, at=200)
+    chunks = len(list(reg.live_candidate_chunks(new)))
+    assert 4 <= chunks < 20
+    execute = reg.db.execute
+    sql: list[str] = []
+
+    def counting(statement, params=()):
+        sql.append(statement)
+        return execute(statement, params)
+
+    monkeypatch.setattr(reg.db, "execute", counting)
+    oc = OwnerCorrections(reg, access=rp.operator(), judge=Judge(), model="m-1")
+    batches = list(oc.pair_batches(new, "apply"))
+    assert sum(len(b) for b in batches) == 20
+    judged = [s for s in sql if "FROM registry_owner_corrections" in s]
+    said = [s for s in sql if "MIN(s.source_created_at)" in s]
+    assert len(judged) == chunks  # One per chunk, never one per candidate.
+    assert len(said) == chunks + 1  # The new record once, then one per chunk.
+
+
+def test_a_judge_failure_is_rejudged_after_a_later_page_raises(reg, monkeypatch):
+    first = imported(
+        reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200, ticket="HAI-1"
     )
-    judged = imported(
-        reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=50, status="approved"
+    second = imported(
+        reg, "Do not shard logs.", source="linear", who=OWNER_LINEAR, at=200, ticket="HAI-2"
     )
-    agent = imported(
+    first, second = sorted((first, second), key=lambda r: r["id"])  # page order
+    old_first = imported(
         reg,
-        "Cache tokens for a day.",
-        source="linear",
-        who=OWNER_LINEAR,
+        "Cache tokens.",
+        source="github",
+        who=OWNER_GITHUB,
         at=100,
         author_kind="agent",
+        ticket=first["ticket"],
     )
-    new = imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
-    judge = PickyJudge({judged["id"]})
+    judge = Judge()
+    calls = []
+
+    async def flaky(new, existing):
+        calls.append(new["id"])
+        if new["id"] == first["id"] and len(calls) == 1:
+            raise RuntimeError("seat timeout")
+        return await judge(new, existing)
+
+    batches = OwnerCorrections.pair_batches
+
+    def explode(self, new, mode):
+        if new["id"] == second["id"]:
+            raise RegistryError("page 2 failed")
+        return batches(self, new, mode)
+
+    monkeypatch.setattr(OwnerCorrections, "pair_batches", explode)
+    with pytest.raises(RegistryError):
+        run(reg, flaky, page_size=1)
+    assert reg.get(old_first["id"])["status"] == "proposed"
+    monkeypatch.setattr(OwnerCorrections, "pair_batches", batches)
+    run(reg, flaky, page_size=1)
+    # The page-1 pair whose judge call failed is judged again, not skipped.
+    assert (first["id"], old_first["id"]) in judge.calls
+    assert reg.get(old_first["id"])["status"] == "retired"
+
+
+def test_one_statement_from_another_account_is_not_the_owners(reg):
+    earlier = imported(
+        reg, "Cache tokens.", source="linear", who=OWNER_LINEAR, at=100, author_kind="agent"
+    )
+    later = imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+    store = ProvenanceStore(reg)
+    eid, _ = store.record_revision(
+        SourceRevision("linear", "comment", "linear:other", "Do not cache.", source_created_at=150),
+        corpus=rp.CORPUS_TAG,
+    )
+    store.add_decision_evidence(
+        later["id"], eid, role="statement", quote="Do not", start=0, end=6, corpus_id=rp.CORPUS
+    )
+    policy = rp.operator()
+    from mira.registry.access import require_import
+
+    assert not OwnerIdentity(reg, require_import(policy)).is_owner(reg.get(later["id"]))
+    judge = Judge()
     run(reg, judge)
-    # The later record never takes the slot: the earlier teammate record is judged.
-    assert judge.calls == [(new["id"], judged["id"])]
+    assert judge.calls == []
+    assert reg.get(earlier["id"])["status"] == "proposed"
+
+
+def test_approving_an_older_session_record_never_makes_it_later(reg):
+    session = imported(reg, "Shard the index.", source="kory_code_session", who=OWNER_EMAIL, at=100)
+    reg.approve(session["id"], Actor("human", "reviewer"), rp.reader())
+    assert reg.get(session["id"])["decided_at"] > 200
+    linear = imported(reg, "Do not shard the index.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
     run(reg, judge)
-    # The judged pair is skipped, so the next run reaches the agent proposal.
-    assert judge.calls[1:] == [(new["id"], agent["id"])]
+    assert judge.calls == [(linear["id"], session["id"])]
+    assert reg.get(session["id"])["status"] == "superseded"
+    assert reg.get(linear["id"])["status"] == "proposed"
+
+
+def test_a_record_that_changes_author_while_judged_is_not_retired(reg):
+    agent = imported(
+        reg, "Cache tokens.", source="linear", who=MATE_LINEAR, at=100, author_kind="agent"
+    )
+    later = imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+
+    async def becomes_human(new, existing):
+        # A re-import while the judge runs says a person wrote it after all.
+        reg.db.execute(
+            "UPDATE registry_objects SET author_kind = 'human' WHERE id = ?", (existing["id"],)
+        )
+        return await judge(new, existing)
+
+    run(reg, becomes_human)
+    assert reg.get(agent["id"])["status"] == "proposed"
+    assert not reg.relationships(later["id"], direction="out", type="supersedes")
+    assert preview_counts(reg, rp.CORPUS) == {}  # Not recorded: the next run judges it again.
+    run(reg, judge)
+    [rel] = reg.relationships(later["id"], direction="out", type="conflicts_with")
+    assert (rel["target_id"], rel["status"]) == (agent["id"], "proposed")
+
+
+def test_a_refused_conflict_link_is_recorded_and_the_pass_goes_on(reg, monkeypatch):
+    mate = imported(
+        reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=100, status="approved"
+    )
+    agent = imported(
+        reg, "Use queue B.", source="linear", who=OWNER_LINEAR, at=100, author_kind="agent"
+    )
+    later = imported(reg, "Do not use queues A or B.", source="linear", who=OWNER_LINEAR, at=200)
+    add_rel = reg._add_rel
+
+    def refuse(source, target, type, *args, **kwargs):
+        if type == "conflicts_with":
+            raise RegistryError("cycle")
+        return add_rel(source, target, type, *args, **kwargs)
+
+    monkeypatch.setattr(reg, "_add_rel", refuse)
+    assert run(reg, Judge())["status"] == "complete"
+    assert reg.get(mate["id"])["status"] == "approved"
+    assert not reg.relationships(later["id"], direction="out", type="conflicts_with")
     assert reg.get(agent["id"])["status"] == "retired"
-    assert reg.get(judged["id"])["status"] == "approved"
+    assert preview_counts(reg, rp.CORPUS) == {"apply": {"refused": 1, "superseded": 1}}

@@ -200,6 +200,8 @@ _LEGACY_ONLY = "corpus_id = '' AND source_system IN ({})".format(
 )
 # A live record: proposed or approved. Superseded, retired, and rejected rows
 # are not live. Who said it, not approval, is what readers weigh.
+# Owner corrections read every candidate, this many ids per query.
+CANDIDATE_CHUNK = 200
 _LIVE = "status IN ('proposed', 'approved')"
 # Keep the existing scoped path and concept exception for approved claims.
 # Verified human attribution also qualifies a proposal for that exception.
@@ -1359,28 +1361,13 @@ class Registry:
 
     # ── conflict check ────────────────────────────────────────────────
 
-    def conflict_candidates(
-        self,
-        obj: dict,
-        *,
-        live: bool = False,
-        keep: Callable[[dict], bool] | None = None,
-    ) -> tuple[list[dict], int]:
+    def conflict_candidates(self, obj: dict) -> tuple[list[dict], int]:
         """Live claims to judge against ``obj`` and how many were left out.
 
         Shared-anchor and shared-concept candidates come first and count toward
         the cap. Org-scope candidates only fill the remaining slots, ranked by
         word overlap, so a large org rulebook does not cap every check.
-
-        ``live=True`` is the owner-correction pass over imported records: every
-        proposed or approved claim of the same corpus is a candidate, agent
-        records included, and earlier records of the same ticket join the
-        shared-anchor group. Who may be superseded is decided by the caller.
-        ``keep`` drops candidates before the cap, so the cap counts only the
-        records the caller can use.
         """
-        if live:
-            return self._live_candidates(obj, keep)
         # Org-wide word overlap stays on legacy rows. A shared anchor or concept
         # can surface a live human decision, including an imported one.
         legacy_live = (
@@ -1425,72 +1412,91 @@ class Registry:
             ranked += org[: MAX_CANDIDATES - len(ranked)]
         return ranked, remainder
 
-    def _live_candidates(
-        self, obj: dict, keep: Callable[[dict], bool] | None = None
-    ) -> tuple[list[dict], int]:
-        """Proposed or approved claims sharing an anchor, ticket or concept with ``obj``.
+    def live_candidate_chunks(self, obj: dict) -> Iterator[list[dict]]:
+        """Every proposed or approved claim sharing an anchor, ticket or concept with ``obj``.
 
-        Every id of each group is read, in chunks of ``MAX_CANDIDATES * 8`` so an
-        ``IN`` list stays small, never one query per member. Rows are filtered to
-        live claims and by ``keep`` before ranking, and only the best
-        ``MAX_CANDIDATES`` of a group are held, so the cap never hides a usable
-        record behind ones that are not live, not kept or ranked first.
+        The owner-correction pass judges all of them, agent records included,
+        and earlier records of the same ticket join the shared-anchor group.
+        Nothing is capped or ranked away: rows arrive in chunks of
+        ``CANDIDATE_CHUNK`` ids, one query per chunk, so neither memory nor an
+        ``IN`` list grows with the group. Each claim is yielded once.
         """
-        cap = MAX_CANDIDATES * 8
         live = (
             "status IN ('proposed', 'approved') "
             "AND kind IN ('decision', 'rule', 'constraint', 'requirement') AND corpus_id = ?"
         )
-        anchor_ids: list[str] = []
+        seen = {obj["id"]}
+
+        def rows(ids: Iterable[str]) -> Iterator[list[dict]]:
+            fresh = [oid for oid in dict.fromkeys(ids) if oid not in seen]
+            seen.update(fresh)
+            for at in range(0, len(fresh), CANDIDATE_CHUNK):
+                chunk = fresh[at : at + CANDIDATE_CHUNK]
+                marks = ", ".join("?" for _ in chunk)
+                found = self._select(f"id IN ({marks}) AND {live}", (*chunk, obj["corpus_id"]))
+                if found:
+                    yield found
+
         for a in self.anchors(obj["id"]):
-            anchor_ids += self.objects_on_paths(
-                a["repo"], [a["path"]], [a["qualified_name"]] if a["qualified_name"] else []
+            yield from rows(
+                self.objects_on_paths(
+                    a["repo"], [a["path"]], [a["qualified_name"]] if a["qualified_name"] else []
+                )
             )
         if obj.get("ticket"):
-            # A ticket's live claims, never the corpus.
-            anchor_ids += [
-                r[0]
-                for r in self.db.execute(
-                    f"SELECT id FROM registry_objects WHERE ticket = ? AND {live} ORDER BY id",
-                    (obj["ticket"], obj["corpus_id"]),
-                )
-            ]
-        concept_ids: list[str] = []
+            # A ticket's live claims, never the corpus, read one page at a time.
+            last = ""
+            while True:
+                page = [
+                    r[0]
+                    for r in self.db.execute(
+                        f"SELECT id FROM registry_objects WHERE ticket = ? AND {live} "
+                        "AND id > ? ORDER BY id LIMIT ?",
+                        (obj["ticket"], obj["corpus_id"], last, CANDIDATE_CHUNK),
+                    )
+                ]
+                if not page:
+                    break
+                last = page[-1]
+                yield from rows(page)
         for c in self._linked(obj["id"], "belongs_to"):
-            concept_ids += self.concept_members(c["id"])
-        ranked: list[dict] = []
-        found = 0
-        seen = {obj["id"]}
-        for group in (anchor_ids, concept_ids):
-            ids = [oid for oid in dict.fromkeys(group) if oid not in seen]
-            seen.update(ids)
-            best: list[dict] = []
-            for at in range(0, len(ids), cap):
-                chunk = ids[at : at + cap]
-                marks = ", ".join("?" for _ in chunk)
-                rows = self._select(f"id IN ({marks}) AND {live}", (*chunk, obj["corpus_id"]))
-                rows = [r for r in rows if keep is None or keep(r)]
-                found += len(rows)
-                best = sorted(best + rows, key=_candidate_rank)[:MAX_CANDIDATES]
-            ranked += best
-        return ranked[:MAX_CANDIDATES], max(0, found - MAX_CANDIDATES)
+            yield from rows(self.concept_members(c["id"]))
 
-    def owner_supersede(self, new_id: str, old_id: str, actor: Actor, *, reason: str) -> bool:
+    def owner_supersede(
+        self,
+        new_id: str,
+        old_id: str,
+        actor: Actor,
+        *,
+        reason: str,
+        new_revision: int,
+        old_revision: int,
+        still: Callable[[dict, dict], bool],
+    ) -> str:
         """An owner correction replaces ``old_id`` now, with no click.
 
         Writes an active ``supersedes`` link with its evidence and changes only
-        the old record's status. Nothing is deleted. Returns False when either
-        record no longer holds, so a concurrent change stands.
+        the old record's status. Nothing is deleted. Both records are locked and
+        re-read. Returns ``stale`` when either no longer holds, ``changed`` when
+        either is no longer at the judged revision or ``still(new, old)`` fails
+        (the verdict was about other text or another author), else ``superseded``.
         """
-        with self._object_lock(new_id):
+        first, second = sorted((new_id, old_id))
+        with self._object_lock(first), self._object_lock(second):
             new, old = self.get(new_id), self.get(old_id)
             if new["status"] not in LIVE_STATUSES or old["status"] not in LIVE_STATUSES:
-                return False
+                return "stale"
+            if (
+                new["decision_revision"] != new_revision
+                or old["decision_revision"] != old_revision
+                or not still(new, old)
+            ):
+                return "changed"
             with self._ancestry_guard():
                 self._add_rel(new_id, old_id, "supersedes", actor, status="active")
                 self._rel_receipt(new_id, old_id, "supersedes", actor, reason)
                 self._replace(old, actor)
-        return True
+        return "superseded"
 
     async def check_conflicts(self, object_id: str, actor: Actor) -> list[dict]:
         obj = self.get(object_id)

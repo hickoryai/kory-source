@@ -182,14 +182,21 @@ the owner. Text an agent wrote, through any account, is never the owner's.
 
 `python -m mira.registry.owner_corrections run --apply` runs in the import job,
 not the serving process. It pages the corpus's imported Linear, GitHub and
-session records by id. Each live owner record is judged against earlier live
-claims that share an anchor, ticket or concept, by the proposal-time judge, on
-a worker-answered seat of an admitted `owner_corrections:<corpus>` run. A
+session records by id. A record is the owner's only when every one of its
+statements comes from an owner identity. Each live owner record is judged
+against every earlier live claim that shares an anchor, ticket or concept, with
+no cap: candidates are read in chunks of 200 ids, one query each. "Earlier" is
+the time the source said the text, never when a person approved it. The judge
+is the proposal-time judge, on a worker-answered seat of an admitted
+`owner_corrections:<corpus>` run. A
 reversal at confidence 0.8 or more supersedes the owner's own earlier record or
 an agent record (`apply` only). A teammate's record gets a proposed
 `conflicts_with` link for a person to review. Narrowing, widening and
-low-confidence verdicts change nothing. Every judged pair, in either mode, is a
-`registry_owner_corrections` row. `report` prints the outcome counts per mode,
+low-confidence verdicts change nothing. A supersede rechecks both records under
+lock: if either changed revision or author while the judge ran, nothing is
+written and the next run judges the pair again. Every judged pair, in either
+mode, is a `registry_owner_corrections` row. A judge failure keeps the run's
+checkpoint before that page, so the failed pair is judged again next run. `report` prints the outcome counts per mode,
 and the count of each relation (narrows and widens apart) at and below 0.8.
 Superseded and retired records stay stored and stay in chains and history; they
 are no longer read as decisions that hold.

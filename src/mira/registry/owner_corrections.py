@@ -2,7 +2,8 @@
 
 The pass runs in the import job, never in the serving process. It pages the
 corpus's imported Linear, GitHub and session records by id, so memory holds one
-page and one record's candidates at a time. Each record whose verified source
+page and one chunk of one record's candidates at a time. Every candidate is
+judged; nothing is capped. Each record whose verified source
 identity is one of the owner's configured identities is judged against earlier
 records by the existing contradiction judge (:mod:`mira.registry.conflicts`),
 through the classifier worker transport of an admitted import run.
@@ -100,34 +101,41 @@ class OwnerIdentity:
         if not evidence:
             return False
         marks = ", ".join("?" for _ in evidence)
+        # Every statement must come from an owner identity: one quote with no
+        # owner stream or account, or any other one, fails the whole record.
+        covered: set[str] = set()
         if obj.get("source_system") in SESSION_SOURCES:
             if not self.sessions:
                 return False
             streams = tuple(f"session:{s}" for s in self.sessions)
             rows = self.db.execute(
-                "SELECT r.stream FROM registry_source_revisions s "
+                "SELECT s.evidence_id, r.stream FROM registry_source_revisions s "
                 "JOIN registry_import_runs r ON r.run_id = s.import_run_id "
                 f"WHERE s.evidence_id IN ({marks}) AND r.source_system = 'session_history'",
                 tuple(evidence),
             )
-            return bool(rows) and all(row[0] in streams for row in rows)
+            for evidence_id, stream in rows:
+                if stream not in streams:
+                    return False
+                covered.add(evidence_id)
+            return covered == set(evidence)
         if not self.accounts:
             return False
         rows = self.db.execute(
-            "SELECT normalized_identity, actor_kind, field_states FROM registry_attributions "
+            "SELECT evidence_id, normalized_identity, actor_kind, field_states "
+            "FROM registry_attributions "
             f"WHERE evidence_id IN ({marks}) AND role = 'source_account'",
             tuple(evidence),
         )
-        if not rows:
-            return False
-        for identity, kind, states in rows:
+        for evidence_id, identity, kind, states in rows:
             try:
                 state = json.loads(states or "{}").get("normalized_identity", {}).get("state")
             except (ValueError, AttributeError):
                 return False
             if identity not in self.accounts or kind != "human" or state != "stated":
                 return False
-        return True
+            covered.add(evidence_id)
+        return covered == set(evidence)
 
 
 class OwnerCorrections:
@@ -170,43 +178,61 @@ class OwnerCorrections:
                 if len(ids) < self.page_size:
                     break
 
-    def _judged(self, new: dict, old: dict, mode: str) -> bool:
-        return bool(
-            self.db.execute(
-                "SELECT 1 FROM registry_owner_corrections WHERE new_id = ? AND old_id = ? "
-                "AND new_revision = ? AND old_revision = ? AND mode = ?",
-                (new["id"], old["id"], new["decision_revision"], old["decision_revision"], mode),
+    def _judged(self, new: dict, olds: list[dict], mode: str) -> set[tuple[str, int]]:
+        """``(old_id, old_revision)`` already judged against ``new``: one query per batch."""
+        marks = ", ".join("?" for _ in olds)
+        return {
+            (old_id, int(revision))
+            for old_id, revision in self.db.execute(
+                "SELECT old_id, old_revision FROM registry_owner_corrections "
+                f"WHERE new_id = ? AND new_revision = ? AND mode = ? AND old_id IN ({marks})",
+                (new["id"], new["decision_revision"], mode, *(o["id"] for o in olds)),
             )
-        )
+        }
 
-    def pairs(self, new: dict, identity: OwnerIdentity, mode: str) -> list[dict]:
-        """Earlier live records to judge ``new`` against, not yet judged at these revisions."""
+    def pair_batches(self, new: dict, mode: str) -> Iterator[list[dict]]:
+        """Every earlier live record to judge ``new`` against, not yet judged at these revisions.
+
+        Nothing is capped: each candidate chunk is filtered with one said-at
+        query and one judged-pair query, whatever its size.
+        """
         said = self.said_at(new)
-        # Filter before the cap, so later or judged records never take a slot.
-        candidates, _ = self.registry.conflict_candidates(
-            new,
-            live=True,
-            keep=lambda old: self.said_at(old) < said and not self._judged(new, old, mode),
-        )
-        return candidates
+        for chunk in self.registry.live_candidate_chunks(new):
+            times = self._said_at_many(chunk)
+            judged = self._judged(new, chunk, mode)
+            batch = [
+                old
+                for old in chunk
+                if times[old["id"]] < said
+                and (old["id"], int(old["decision_revision"])) not in judged
+            ]
+            if batch:
+                yield batch
 
     def said_at(self, obj: dict) -> float:
-        """When the source said it, never when a person later approved it.
+        """When the source said it, never when a person later approved it."""
+        return self._said_at_many([obj])[obj["id"]]
 
-        A session record takes its event time, which the importer stores in
-        ``decided_at`` for a person's statement, which is approved at import.
-        Linear and GitHub take the creation time of the text their statement
-        cites. Anything else takes the time it was stored.
+    def _said_at_many(self, objs: list[dict]) -> dict[str, float]:
+        """Source time of each record's statements, in one query.
+
+        Every source, sessions included, stores the time the text was said on
+        its source revision. ``decided_at`` is never read: approving a record
+        later moves it. A record with no source time takes the time it was stored.
         """
-        if obj.get("source_system") in SESSION_SOURCES and obj.get("author_kind") == "human":
-            return float(obj.get("decided_at") or 0) or _stored_time(obj)
-        rows = self.db.execute(
-            "SELECT MIN(s.source_created_at) FROM registry_decision_evidence e "
-            "JOIN registry_source_revisions s ON s.evidence_id = e.evidence_id "
-            "WHERE e.object_id = ? AND e.evidence_role = 'statement' AND s.source_created_at > 0",
-            (obj["id"],),
-        )
-        return float(rows[0][0] or 0) if rows and rows[0][0] else _stored_time(obj)
+        marks = ", ".join("?" for _ in objs)
+        said = {
+            object_id: float(at)
+            for object_id, at in self.db.execute(
+                "SELECT e.object_id, MIN(s.source_created_at) FROM registry_decision_evidence e "
+                "JOIN registry_source_revisions s ON s.evidence_id = e.evidence_id "
+                f"WHERE e.object_id IN ({marks}) AND e.evidence_role = 'statement' "
+                "AND s.source_created_at > 0 GROUP BY e.object_id",
+                tuple(o["id"] for o in objs),
+            )
+            if at
+        }
+        return {o["id"]: said.get(o["id"]) or _stored_time(o) for o in objs}
 
     # ── deciding ──────────────────────────────────────────────────────
 
@@ -261,17 +287,36 @@ class OwnerCorrections:
             ),
         )
 
-    def _act(self, new: dict, old: dict, verdict: dict, outcome: str) -> str:
-        """Apply mode only. Returns the outcome that actually happened."""
+    def _act(
+        self, new: dict, old: dict, verdict: dict, outcome: str, identity: OwnerIdentity
+    ) -> str:
+        """Apply mode only. Returns the outcome that actually happened.
+
+        ``changed`` means a record moved to another revision or author while the
+        judge ran: nothing is written or recorded, so the next run judges it again.
+        """
         if outcome == "superseded":
+
+            def still(fresh_new: dict, fresh_old: dict) -> bool:
+                # Re-decide on the locked rows: the author may have changed meanwhile.
+                return identity.is_owner(fresh_new) and (
+                    self.outcome(verdict, identity.is_owner(fresh_old), fresh_old)[0]
+                    == "superseded"
+                )
+
             try:
-                done = self.registry.owner_supersede(
-                    new["id"], old["id"], ACTOR, reason="owner correction"
+                return self.registry.owner_supersede(
+                    new["id"],
+                    old["id"],
+                    ACTOR,
+                    reason="owner correction",
+                    new_revision=new["decision_revision"],
+                    old_revision=old["decision_revision"],
+                    still=still,
                 )
             except RegistryError as exc:  # a cycle, or a corpus mismatch
                 logger.warning("owner correction %s -> %s refused: %s", new["id"], old["id"], exc)
                 return "refused"
-            return "superseded" if done else "stale"
         if outcome == "conflict":
             answered = [
                 r
@@ -282,16 +327,20 @@ class OwnerCorrections:
             ]
             if answered:  # A person already answered this link; never reopen it.
                 return "answered"
-            self.registry._add_rel(
-                new["id"],
-                old["id"],
-                "conflicts_with",
-                ACTOR,
-                status="proposed",
-                relation=verdict["relation"],
-                new_clause=verdict["new_clause"],
-                existing_clause=verdict["existing_clause"],
-            )
+            try:
+                self.registry._add_rel(
+                    new["id"],
+                    old["id"],
+                    "conflicts_with",
+                    ACTOR,
+                    status="proposed",
+                    relation=verdict["relation"],
+                    new_clause=verdict["new_clause"],
+                    existing_clause=verdict["existing_clause"],
+                )
+            except RegistryError as exc:  # a cycle, or a corpus mismatch
+                logger.warning("owner conflict %s -> %s refused: %s", new["id"], old["id"], exc)
+                return "refused"
         return outcome
 
     # ── running ───────────────────────────────────────────────────────
@@ -334,7 +383,9 @@ class OwnerCorrections:
                 if new["status"] not in LIVE_STATUSES or not identity.is_owner(new):
                     continue
                 counts["owner_records"] += 1
-                counts["pairs_to_judge"] += len(self.pairs(new, identity, _mode(policy)))
+                counts["pairs_to_judge"] += sum(
+                    len(batch) for batch in self.pair_batches(new, _mode(policy))
+                )
         return {"apply": False, "mode": policy.owner_corrections, **counts}
 
     def run(self, *, apply: bool = False) -> dict:
@@ -362,8 +413,12 @@ class OwnerCorrections:
         try:
             for source, ids in self._pages(policy.corpus_id, after):
                 owners = sum(self._one(run, mode, oid, identity, judge, errors) for oid in ids)
-                after[source] = ids[-1]
-                run["next_checkpoint"] = {"after": dict(after)}
+                if not errors:
+                    # A page with a failed pair, and every page after it, keeps the
+                    # checkpoint where it was, so a later exception cannot skip the
+                    # failed pair: the next run resumes before it.
+                    after[source] = ids[-1]
+                    run["next_checkpoint"] = {"after": dict(after)}
                 with self.runs.page(run, self.access) as counts:
                     counts["owner_records"] += owners
         except Exception as exc:
@@ -399,22 +454,21 @@ class OwnerCorrections:
         new = self.registry.get(oid)
         if new["status"] not in LIVE_STATUSES or not identity.is_owner(new):
             return False
-        pairs = self.pairs(new, identity, mode)
-        if not pairs:
-            return True
-        # Judge outside any transaction: the worker writes its answer meanwhile.
-        verdicts = _run(_judge_all(judge, new, pairs))
-        with self.runs.page(run, self.access) as counts:
-            for old, verdict in zip(pairs, verdicts, strict=True):
-                if isinstance(verdict, Exception):
-                    counts["judge_failures"] += 1
-                    errors.append(f"judge failed on {new['id']} vs {old['id']}: {verdict}")
-                    continue
-                outcome, reason = self.outcome(verdict, identity.is_owner(old), old)
-                if mode == "apply":
-                    outcome = self._act(new, old, verdict, outcome)
-                self._record(run["run_id"], mode, new, old, verdict, outcome, reason)
-                counts[f"pairs_{outcome}"] += 1
+        for pairs in self.pair_batches(new, mode):
+            # Judge outside any transaction: the worker writes its answer meanwhile.
+            verdicts = _run(_judge_all(judge, new, pairs))
+            with self.runs.page(run, self.access) as counts:
+                for old, verdict in zip(pairs, verdicts, strict=True):
+                    if isinstance(verdict, Exception):
+                        counts["judge_failures"] += 1
+                        errors.append(f"judge failed on {new['id']} vs {old['id']}: {verdict}")
+                        continue
+                    outcome, reason = self.outcome(verdict, identity.is_owner(old), old)
+                    if mode == "apply":
+                        outcome = self._act(new, old, verdict, outcome, identity)
+                    if outcome != "changed":
+                        self._record(run["run_id"], mode, new, old, verdict, outcome, reason)
+                    counts[f"pairs_{outcome}"] += 1
         return True
 
 
