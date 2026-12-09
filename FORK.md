@@ -614,6 +614,28 @@ Configuration is runtime only (`REGISTRY_AGENT_RULES_REPOS`,
 `REGISTRY_AGENT_RULES_HOOK_DIR`, `REGISTRY_AGENT_RULES_MODE`); with the first
 two unset the mirror is off.
 
+## Registry tokens without a gateway (HAI-15192)
+
+A deployment with no gateway can reach `/mcp` with an agent API key or a
+token an operator mints. The contract is in `docs/mcp-standalone.md`. These
+files are the intentional delta:
+
+- `src/mira/registry/auth.py` (`mint_token`, under the same claim rules as
+  verification);
+- `src/mira/registry/agent_keys.py` (new: SHA-256 digests of agent API keys,
+  read from `REGISTRY_AGENT_API_KEYS_FILE` on each request; agent entries only);
+- `src/mira/registry/token_api.py` (new: `POST /api/registry/token`, which
+  mints a 15-minute HS256 agent token with `REGISTRY_JWT_SECRET`; 404 unless
+  the keys file is set) and `src/mira/registry/__init__.py` (mounts it);
+- `src/mira/dashboard/auth.py` (lets `POST /api/registry/token` through to the
+  route, which authenticates the key itself; no other route accepts the key);
+- `src/mira/cli.py` (`mira registry mint-token`);
+- `docs/mcp-standalone.md`, `.env.example`;
+- `tests/test_registry_token.py`.
+
+`repos` on a key is validated and kept but is not a token claim, and `/mcp`
+does not enforce it.
+
 ## Dashboard sign-in and branding
 
 The dashboard's deployment-configured sign-in uses
