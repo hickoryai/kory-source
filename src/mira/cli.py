@@ -717,6 +717,135 @@ def mint_token_cmd(
     click.echo(token)
 
 
+AGENT_KEY_ENV = "KORY_SOURCE_AGENT_KEY"
+
+
+@registry.command("observe-merge")
+@click.option(
+    "--server", required=True, help="Kory Source base URL, like https://registry.example.com"
+)
+@click.option("--repo", required=True, help="owner/name of the repository merged into")
+@click.option("--target-branch", required=True, help="The branch the merge landed on")
+@click.option("--base-sha", required=True, help="The target branch commit before the merge")
+@click.option("--head-sha", required=True, help="The last commit of the merged work")
+@click.option("--merge-sha", required=True, help="The commit the merge produced")
+@click.option("--pr-number", type=click.IntRange(min=1), default=None, help="The PR, if any")
+@click.option("--commit-sha", "commit_shas", multiple=True, help="A merged commit; repeatable")
+@click.option("--session-id", "session_ids", multiple=True, help="An agent session; repeatable")
+@click.option("--model", default="ci", show_default=True, help="Model named in the token")
+@click.option("--timeout", default=30.0, show_default=True, help="Seconds per request")
+def observe_merge_cmd(
+    server: str,
+    repo: str,
+    target_branch: str,
+    base_sha: str,
+    head_sha: str,
+    merge_sha: str,
+    pr_number: int | None,
+    commit_shas: tuple[str, ...],
+    session_ids: tuple[str, ...],
+    model: str,
+    timeout: float,
+) -> None:
+    """Report a merge so its decisions are marked merged, without a webhook.
+
+    Reads the agent API key from KORY_SOURCE_AGENT_KEY, exchanges it for a
+    registry token, and posts the merge. Prints the ids that changed.
+    """
+    import os
+
+    import httpx
+
+    key = os.environ.get(AGENT_KEY_ENV, "").strip()
+    if not key:
+        raise click.UsageError(f"{AGENT_KEY_ENV} is not set")
+    base = server.rstrip("/")
+    if not _secure_server(base):
+        raise click.UsageError(
+            "--server must use https:// (plain http is allowed only to localhost), "
+            "so the agent key never crosses the network in cleartext"
+        )
+    payload: dict = {
+        "repo": repo,
+        "target_branch": target_branch,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "merge_sha": merge_sha,
+        "commit_shas": list(commit_shas),
+        "session_ids": list(session_ids),
+    }
+    if pr_number is not None:
+        payload["pr_number"] = pr_number
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            minted = client.post(
+                f"{base}/api/registry/token",
+                headers={"Authorization": f"Bearer {key}"},
+                json={"model": model},
+            )
+            if minted.status_code != 200:
+                raise click.ClickException(
+                    f"token exchange failed ({minted.status_code}): {_error_text(minted)}"
+                )
+            token = _json_field(minted, "token", "token exchange")
+            if not isinstance(token, str) or not token:
+                raise click.ClickException("token exchange answered without a token")
+            reply = client.post(
+                f"{base}/api/registry/observe-merge",
+                headers={"Authorization": f"Bearer {token}"},
+                json=payload,
+            )
+    except httpx.HTTPError as exc:
+        raise click.ClickException(f"could not reach {base}: {type(exc).__name__}") from None
+    if reply.status_code != 200:
+        raise click.ClickException(
+            f"observe-merge failed ({reply.status_code}): {_error_text(reply)}"
+        )
+    changed = _json_field(reply, "changed", "observe-merge")
+    matched_by = _json_field(reply, "matched_by", "observe-merge")
+    if not isinstance(changed, list) or not isinstance(matched_by, list):
+        raise click.ClickException("observe-merge answered with an unexpected body")
+    click.echo(f"{len(changed)} changed (matched by {', '.join(map(str, matched_by))})")
+    for object_id in changed:
+        click.echo(object_id)
+
+
+def _secure_server(base: str) -> bool:
+    """HTTPS, or plain HTTP to a loopback host, the rule the server enforces."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(base)
+    if parts.scheme == "https" and parts.hostname:
+        return True
+    if parts.scheme != "http" or not parts.hostname:
+        return False
+    if parts.hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(parts.hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _json_field(response: object, field: str, call: str) -> object:
+    """One field of a JSON object reply, or a ClickException instead of a traceback."""
+    try:
+        body = response.json()  # type: ignore[attr-defined]
+    except ValueError:
+        raise click.ClickException(f"{call} answered with a body that is not JSON") from None
+    if not isinstance(body, dict) or field not in body:
+        raise click.ClickException(f"{call} answered without {field}")
+    return body[field]
+
+
+def _error_text(response: object) -> str:
+    try:
+        return str(response.json().get("error") or "")  # type: ignore[attr-defined]
+    except Exception:
+        return ""
+
+
 @main.command("review-gate")
 @click.option("--server", envvar="KORY_SOURCE_URL", required=True, help="Kory Source base URL")
 @click.option("--repo", required=True, help="owner/name")

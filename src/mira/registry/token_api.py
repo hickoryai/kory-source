@@ -3,7 +3,7 @@
 For deployments with no gateway in front of ``/mcp``. The caller sends its raw
 API key as ``Authorization: Bearer <key>`` and names its model in the
 ``X-Kory-Agent-Model`` header or a JSON body ``{"model": ...}``. The answer is
-a 15-minute HS256 token ``{kind: "agent", sub, model, exp}`` signed with
+a 15-minute HS256 token ``{kind: "agent", sub, model, repos, exp}`` signed with
 ``REGISTRY_JWT_SECRET``.
 
 The route exists only when ``REGISTRY_AGENT_API_KEYS_FILE`` is set. It always
@@ -79,7 +79,13 @@ async def issue_token(request: Request) -> JSONResponse:
     now = time.time()
     try:
         token = mint_token(
-            "agent", agent.sub, model=model, ttl=TOKEN_TTL_SECONDS, key=secret, now=now
+            "agent",
+            agent.sub,
+            model=model,
+            ttl=TOKEN_TTL_SECONDS,
+            key=secret,
+            now=now,
+            repos=agent.repos,
         )
     except AuthError as exc:
         logger.warning("registry token for %r not minted: %s", agent.sub, exc)

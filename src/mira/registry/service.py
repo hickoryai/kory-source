@@ -334,6 +334,12 @@ def _with_review_sources(statement: str, ticket: str, brief: str, plan: str) -> 
     return "\n\n".join(extras)
 
 
+def _chunks(values: list[str], size: int = 500) -> Iterator[list[str]]:
+    """Split a long ``IN (...)`` list so it stays under the driver's bind limit."""
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
+
+
 class Registry:
     def __init__(
         self,
@@ -2049,6 +2055,100 @@ class Registry:
                     continue
                 changed += self._pull_request_event(obj, action, merged, pr_url, merge_commit)
         return changed
+
+    def observe_merge(
+        self,
+        repo: str,
+        *,
+        merge_sha: str,
+        head_sha: str = "",
+        commit_shas: Iterable[str] = (),
+        session_ids: Iterable[str] = (),
+    ) -> dict:
+        """Apply one merge a CI job reported, with no source branch to go on.
+
+        Claims record their repo, branch and session but no commit, so a claim
+        matches when its session is in ``session_ids``, or when verification
+        evidence in ``repo`` names that session and was recorded at ``head_sha``
+        or one of ``commit_shas``. The transition is the webhook's merge:
+        ``merged``, or ``merged_with_conflict`` on an unresolved conflict. Work
+        objects in the matched sessions get ``merge_commit`` only.
+        """
+        sessions = {s.strip() for s in session_ids if s and s.strip()}
+        matched_by: list[str] = ["session_ids"] if sessions else []
+        # Git SHAs are hex: compare them case-insensitively.
+        revisions = sorted({s.strip().lower() for s in (head_sha, *commit_shas) if s and s.strip()})
+        if revisions:
+            found: set[str] = set()
+            for chunk in _chunks(revisions):
+                marks = ", ".join("?" for _ in chunk)
+                rows = self.db.execute(
+                    "SELECT DISTINCT session FROM registry_objects "  # noqa: S608
+                    "WHERE kind = 'verification_evidence' AND LOWER(repo) = ? "
+                    f"AND session != '' AND LOWER(tested_revision) IN ({marks})",
+                    (repo.lower(), *chunk),
+                )
+                found |= {str(r[0]) for r in rows if r[0]}
+            if found - sessions:
+                matched_by.append("evidence_revision")
+            sessions |= found
+        changed: list[str] = []
+        listed_rows: list[dict] = []
+        for chunk in _chunks(sorted(sessions)):
+            marks = ", ".join("?" for _ in chunk)
+            listed_rows += self._select(
+                f"LOWER(repo) = ? AND session IN ({marks}) "  # noqa: S608
+                "AND status IN ('proposed', 'approved') "
+                "AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
+                "AND realization NOT IN ('merged', 'merged_with_conflict')",
+                (repo.lower(), *chunk),
+            )
+        for listed in listed_rows:
+            with self._object_lock(listed["id"]):
+                obj = self.get(listed["id"])  # re-read and recheck under the lock
+                if not self._merge_candidate(obj, repo, sessions):
+                    continue
+                changed += self._pull_request_event(obj, "closed", True, "", merge_sha)
+        changed += self._record_work_merge(repo, sessions, merge_sha)
+        return {"changed": changed, "matched_by": matched_by or ["none"]}
+
+    def _record_work_merge(self, repo: str, sessions: set[str], merge_sha: str) -> list[str]:
+        """Set ``merge_commit`` on the matched sessions' work objects, once.
+
+        ``delivery_state`` is left alone: no delivery state means merged, and
+        ``shipped`` is a person's call, not a merge's.
+        """
+        changed: list[str] = []
+        for chunk in _chunks(sorted(sessions)):
+            marks = ", ".join("?" for _ in chunk)
+            listed_rows = self._select(
+                f"kind = 'work' AND LOWER(repo) = ? AND session IN ({marks}) "  # noqa: S608
+                "AND merge_commit = ''",
+                (repo.lower(), *chunk),
+            )
+            for listed in listed_rows:
+                with self._object_lock(listed["id"]):
+                    obj = self.get(listed["id"])  # re-read and recheck under the lock
+                    if (
+                        obj["kind"] != "work"
+                        or obj["merge_commit"]
+                        or obj["repo"].lower() != repo.lower()
+                        or obj["session"] not in sessions
+                    ):
+                        continue
+                    obj["merge_commit"] = merge_sha
+                    self._write(obj)
+                    changed.append(obj["id"])
+        return changed
+
+    @staticmethod
+    def _merge_candidate(obj: dict, repo: str, sessions: set[str]) -> bool:
+        return (
+            obj["repo"].lower() == repo.lower()
+            and obj["session"] in sessions
+            and obj["status"] in ("proposed", "approved")
+            and obj["kind"] in CLAIM_KINDS
+        )
 
     def _pull_request_event(
         self, obj: dict, action: str, merged: bool, pr_url: str, merge_commit: str

@@ -161,14 +161,17 @@ def _known_repos() -> list[tuple[str, str, str]]:
 
 
 def install(app: Any) -> None:
-    """Mount ``/api/registry`` (dashboard session), ``/mcp`` (registry JWT), and
-    ``POST /api/registry/token`` (agent API key, when a keys file is configured)."""
+    """Mount ``/api/registry`` (dashboard session), ``/mcp`` (registry JWT),
+    ``POST /api/registry/token`` (agent API key, when a keys file is configured),
+    and ``POST /api/registry/observe-merge`` (repo-scoped registry JWT)."""
     from mira.registry.api import router
     from mira.registry.mcp import router as mcp_router
+    from mira.registry.merge_api import router as merge_router
     from mira.registry.slack_events import router as slack_events_router
     from mira.registry.token_api import router as token_router
 
     app.include_router(token_router)
+    app.include_router(merge_router)
     app.include_router(router)
     app.include_router(mcp_router)
     app.include_router(slack_events_router)

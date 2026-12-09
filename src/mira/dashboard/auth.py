@@ -45,6 +45,8 @@ _AUTO_REVIEW_WORK = re.compile(r"/api/auto-review/work(?:/[^/]+)?")
 # Agent API key exchange. The route authenticates the key itself and never
 # accepts a session; no other route accepts an agent API key.
 _REGISTRY_TOKEN = "/api/registry/token"
+# CI merge reports. The route verifies its repo-scoped registry JWT itself.
+_REGISTRY_OBSERVE_MERGE = "/api/registry/observe-merge"
 
 
 class LoginRequest(BaseModel):
@@ -299,7 +301,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # Non-API paths (frontend assets) don't need auth
         if not request.url.path.startswith("/api/"):
             return await call_next(request)
-        if request.url.path == _REGISTRY_TOKEN and request.method == "POST":
+        if (
+            request.url.path in (_REGISTRY_TOKEN, _REGISTRY_OBSERVE_MERGE)
+            and request.method == "POST"
+        ):
             return await call_next(request)
 
         # Review-API bearer tokens reach /api/reviews only. The seat worker
