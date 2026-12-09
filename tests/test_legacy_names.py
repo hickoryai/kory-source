@@ -113,3 +113,20 @@ def test_kory_cli_env_names_reach_the_router():
         "KORY_OPERATOR_TOOL_WAIT_MS": "1000",
     }
     assert child_environment(names) == names
+
+
+def test_legacy_config_attributes_and_copy_updates_reach_the_kory_fields(caplog):
+    from mira.config import LLMConfig
+
+    config = LLMConfig(provider="kory")
+    with caplog.at_level("WARNING", logger="mira.deprecation"):
+        config.router_acp_priority = "interactive"
+    assert config.kory_priority == "interactive"
+    assert "LLMConfig.router_acp_priority is deprecated" in caplog.text
+
+    copied = config.model_copy(update={"router_acp_max_retries": 0})
+    assert copied.kory_max_retries == 0
+    assert "router_acp_max_retries" not in copied.__dict__
+    # The new name wins when an update carries both.
+    both = config.model_copy(update={"router_acp_timeout_seconds": 1, "kory_timeout_seconds": 2})
+    assert both.kory_timeout_seconds == 2

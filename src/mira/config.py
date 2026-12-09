@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -122,6 +123,18 @@ class LLMConfig(BaseModel):
             out["provider"] = canonical_provider(provider)
         return out
 
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Any:
+        """Copy, accepting the deprecated ``router_acp_*`` keys in ``update``."""
+        if update:
+            translated = dict(update)
+            for old, new in CONFIG_KEY_ALIASES.items():
+                if old in translated:
+                    value = translated.pop(old)
+                    warn_deprecated(f"llm.{old}", f"llm.{new}")
+                    translated.setdefault(new, value)
+            update = translated
+        return super().model_copy(update=update, deep=deep)
+
     @field_validator("base_url")
     @classmethod
     def _validate_base_url(cls, v: str) -> str:
@@ -157,10 +170,15 @@ def _legacy_kory_attribute(old: str, new: str) -> property:
         warn_deprecated(f"LLMConfig.{old}", f"LLMConfig.{new}")
         return getattr(self, new)
 
-    return property(read)
+    def write(self: LLMConfig, value: Any) -> None:
+        warn_deprecated(f"LLMConfig.{old}", f"LLMConfig.{new}")
+        setattr(self, new, value)
+
+    return property(read, write)
 
 
-# Code written against the old names (``config.router_acp_url``) still reads.
+# Code written against the old names (``config.router_acp_url``) still reads
+# and writes the kory fields.
 for _old, _new in CONFIG_KEY_ALIASES.items():
     setattr(LLMConfig, _old, _legacy_kory_attribute(_old, _new))
 del _old, _new
