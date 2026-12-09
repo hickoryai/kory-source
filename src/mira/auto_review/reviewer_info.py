@@ -24,7 +24,6 @@ ENV_BUILD_DIR = "KORY_SOURCE_BUILD_INFO_DIR"
 DEFAULT_BUILD_DIR = "/etc/kory-source"
 # Command name, then how the router's presets reach it.
 COMMANDS: tuple[tuple[str, str], ...] = (
-    ("router-acp", "router-acp"),
     ("kory", "kory"),
     ("claude-agent-acp", "claude-agent-acp"),
     ("codex-acp", "codex-acp"),

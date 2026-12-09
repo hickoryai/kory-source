@@ -6,8 +6,8 @@
 
 No version of these is written in the repository. Each release resolves:
 
-* the newest commit on the main branch of the ACP session router and of the
-  agent CLI (``git ls-remote``);
+* the newest commit on the main branch of the agent CLI, which also carries
+  the ACP session router (``git ls-remote``);
 * the newest published version of each agent package (the npm registry's
   ``latest`` tag);
 * the current digest of each base image tag (the registry's manifest digest).
@@ -20,10 +20,10 @@ changelog table are printed from it with ``--markdown``.
 
 ``--override name=value`` pins one entry instead of resolving it, for a
 release that must hold back a broken upstream. The manifest lists every
-override, so a pinned build is visible. Names: ``router_acp``, ``agent_cli``,
+override, so a pinned build is visible. Names: ``agent_cli``,
 a package name, or ``image.<key>``.
 
-Repository locations come from ``ROUTER_ACP_REPO`` and ``AGENT_CLI_REPO``.
+The repository location comes from ``AGENT_CLI_REPO``.
 Only public, read-only requests are made. Standard library only.
 """
 
@@ -39,7 +39,6 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-ROUTER_ACP_REPO = os.environ.get("ROUTER_ACP_REPO", "https://github.com/zaneclaes/router-acp")
 AGENT_CLI_REPO = os.environ.get("AGENT_CLI_REPO", "https://github.com/hickoryai/kory-cli")
 BRANCH = "main"
 # Package, then the Dockerfile build argument that takes its version.
@@ -151,7 +150,7 @@ def image_digest(reference: str) -> str:
 
 
 def _check_override(name: str, value: str) -> None:
-    if name in {"router_acp", "agent_cli"}:
+    if name == "agent_cli":
         ok = _SHA.fullmatch(value)
     elif name in PACKAGES:
         ok = _VERSION.fullmatch(value)
@@ -168,7 +167,6 @@ def resolve(dockerfile: Path, overrides: dict[str, str]) -> dict:
         _check_override(name, value)
     images = dockerfile_images(dockerfile)
     return {
-        "router_acp": overrides.get("router_acp") or main_revision(ROUTER_ACP_REPO),
         "agent_cli": overrides.get("agent_cli") or main_revision(AGENT_CLI_REPO),
         "packages": {name: overrides.get(name) or newest_package(name) for name in PACKAGES},
         "images": {
@@ -182,7 +180,6 @@ def build_args(manifest: dict) -> list[str]:
     """``NAME=value`` lines for ``docker build --build-arg``."""
     args = [
         "REVIEWER_AGENTS=1",
-        f"ROUTER_ACP_REVISION={manifest['router_acp']}",
         f"AGENT_CLI_REVISION={manifest['agent_cli']}",
     ]
     args += [f"{arg}={manifest['packages'][name]}" for name, arg in PACKAGES.items()]
@@ -192,10 +189,7 @@ def build_args(manifest: dict) -> list[str]:
 
 def markdown(manifest: dict) -> str:
     pinned = set(manifest.get("overrides") or ())
-    rows = [
-        ("ACP session router (main)", manifest["router_acp"], "router_acp"),
-        ("Agent CLI (main)", manifest["agent_cli"], "agent_cli"),
-    ]
+    rows = [("Agent CLI and session router (main)", manifest["agent_cli"], "agent_cli")]
     rows += [(name, manifest["packages"][name], name) for name in PACKAGES]
     rows += [(f"Base image `{key}`", manifest["images"][key], f"image.{key}") for key in IMAGE_ARGS]
     lines = ["| Bundled dependency | Resolved | Pinned by override |", "| --- | --- | --- |"]

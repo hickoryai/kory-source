@@ -1,10 +1,11 @@
 name: Reviewer image
 
 # Builds the image with the bundled reviewer exactly as a release does:
-# newest router and agent CLI commits, newest agent packages, current base
-# image digests. Then audits every layer and smoke-tests the reviewer. The
-# image is never pushed. Runs on changes to the image or the reviewer, and on
-# demand to check that the newest upstream versions still build.
+# newest agent CLI commit (which carries the router), newest agent packages,
+# current base image digests. Then audits every layer and smoke-tests the
+# reviewer. The image is never pushed. Runs on changes to the image or the
+# reviewer, and on demand to check that the newest upstream versions still
+# build.
 on:
   pull_request:
     branches: [main]

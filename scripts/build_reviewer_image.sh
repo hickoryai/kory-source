@@ -3,11 +3,12 @@
 #
 #   scripts/build_reviewer_image.sh <tag> [<tag> ...]
 #
-# Resolves the newest router and agent CLI commits, agent package versions and
-# base image digests (scripts/resolve_reviewer_deps.py), checks both source
-# trees out at those commits, and builds the image from them. The image is
-# loaded into the local daemon and never pushed. Nothing here is cached
-# between releases except Docker's own build cache.
+# Resolves the newest agent CLI commit (which carries the session router),
+# agent package versions and base image digests
+# (scripts/resolve_reviewer_deps.py), checks the source tree out at that
+# commit, and builds the image from it. The image is loaded into the local
+# daemon and never pushed. Nothing here is cached between releases except
+# Docker's own build cache.
 #
 # Environment:
 #   REVIEWER_MANIFEST   write the resolved manifest here (default: reviewer-manifest.json)
@@ -45,11 +46,9 @@ checkout() {
   rm -rf "$dest/.git"
 }
 read_manifest() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$manifest" "$1"; }
-checkout "${ROUTER_ACP_REPO:-https://github.com/zaneclaes/router-acp}" "$(read_manifest router_acp)" "$work/router-acp"
 checkout "${AGENT_CLI_REPO:-https://github.com/hickoryai/kory-cli}" "$(read_manifest agent_cli)" "$work/agent-cli"
 
 args=(--load --provenance=false --sbom=false
-  --build-context "router-acp-src=$work/router-acp"
   --build-context "agent-cli-src=$work/agent-cli")
 while IFS= read -r build_arg; do
   args+=(--build-arg "$build_arg")

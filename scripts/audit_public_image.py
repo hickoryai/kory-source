@@ -97,7 +97,6 @@ UPSTREAM_STRINGS = {
         b"api.github.com/repos/hickoryai/kory-cli",
         b"github.com/hickoryai/kory-cli",
     ),
-    "usr/local/bin/router-acp": _DNS_LIBRARY,
     "usr/local/bin/node": (
         b"AKIA1JDQACQCATIAFGDQ",
         b"AKIASACKAKUARCSDCAAI",

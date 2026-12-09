@@ -98,7 +98,7 @@ jobs:
       - name: Expose the Actions cache to buildx
         uses: crazy-max/ghaction-github-runtime@v4
 
-      # Every release bundles the newest router and agent CLI commits, the
+      # Every release bundles the newest agent CLI commit and its router, the
       # newest agent packages, and the current base image digests. Nothing is
       # pinned in the repository. A manual run may pin entries with
       # `overrides`; the release notes mark each pinned entry.

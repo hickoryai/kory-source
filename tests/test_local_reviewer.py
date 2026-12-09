@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import threading
 import time
@@ -56,17 +57,20 @@ def db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AppDatabase:
 
 @pytest.fixture
 def stub_router(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Put the stand-in router on PATH as ``router-acp`` and return its log."""
+    """Name the stand-in router as the ``kory`` binary and return its log."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    launcher = bin_dir / "router-acp"
+    launcher = bin_dir / "kory"
     log = tmp_path / "router.log"
     # The router gets an allowlisted environment, so the launcher names the log.
     launcher.write_text(
         f'#!/bin/sh\nSTUB_ROUTER_LOG="{log}" exec "{sys.executable}" "{STUB}" "$@"\n'
     )
     launcher.chmod(0o755)
-    monkeypatch.setenv("ROUTER_ACP_BIN", str(launcher))
+    monkeypatch.setenv("KORY_BIN", str(launcher))
+    monkeypatch.delenv("ROUTER_ACP_BIN", raising=False)
+    monkeypatch.delenv("KORY_CREDENTIAL_REFRESH", raising=False)
+    monkeypatch.delenv("ROUTER_ACP_CREDENTIAL_REFRESH", raising=False)
     monkeypatch.delenv("KORY_SOURCE_ROUTER_OVERLAY", raising=False)
     return log
 
@@ -423,9 +427,32 @@ async def test_one_shot_call_returns_the_relay_payload(stub_router: Path) -> Non
     assert payload["requested_model"] == "auto"
     assert payload["seat"] == {"candidate": STUB_MODEL, "pinned": False}
     assert "conversation" not in payload
-    config = _log(stub_router)[0]["config"]
-    assert config.startswith(local_seat.COMPLETION_OVERLAY + "\nstate_file: ")
+    started = _log(stub_router)[0]
+    assert started["argv"][:3] == ["router", "serve", "--config"]
+    assert Path(started["argv"][3]).parent.name == ".kory"
+    assert started["config"].startswith(local_seat.COMPLETION_OVERLAY + "\nstate_file: ")
     assert seat.open_conversations == 0
+
+
+async def test_an_older_router_notice_is_also_removed(stub_router: Path) -> None:
+    # The router sees only allowlisted variables, so the launcher sets it.
+    launcher = Path(os.environ["KORY_BIN"])
+    launcher.write_text(
+        launcher.read_text().replace("exec ", "STUB_ROUTER_NOTICE=router-acp exec ", 1)
+    )
+    status, payload = await LocalSeat().complete({"prompt": "hello"}, 30)
+    assert status == 200
+    assert payload["text"] == "turn 1: hello"
+    assert payload["actual_model"] == STUB_MODEL
+
+
+def test_kory_notices_are_not_model_output() -> None:
+    raw = f"kory · switched codex/sol → {STUB_MODEL} — outage\n> why: limit\nanswer"
+    assert local_seat.visible_text(raw) == "answer"
+    assert local_seat.candidate_from_text(raw) == STUB_MODEL
+    assert local_seat.candidate_from_text(f"kory · failover: cordon → {STUB_MODEL}") == STUB_MODEL
+    assert local_seat.candidate_from_text(f"router-acp · auto → {STUB_MODEL}") == STUB_MODEL
+    assert local_seat.candidate_from_text(f"kory · delegate_task → {STUB_MODEL}") == ""
 
 
 def test_default_overlay_resolves_review_routes(
@@ -504,7 +531,8 @@ async def test_the_router_never_sees_the_service_secrets(
         assert value not in json.dumps(env)
     assert env["IS_SANDBOX"] == "1"
     assert env["LC_ALL"] == "C.UTF-8"
-    assert env["ROUTER_ACP_CREDENTIAL_REFRESH"] == "off"
+    assert env["KORY_CREDENTIAL_REFRESH"] == "off"
+    assert "ROUTER_ACP_CREDENTIAL_REFRESH" not in env
     assert env["PATH"] and env["HOME"]
     assert set(env) <= set(local_seat.child_environment(dict(env))) | {"STUB_ROUTER_LOG", "PWD"}
 
@@ -537,7 +565,7 @@ async def test_failures_carry_the_relay_states(
         assert (status, payload["state"]) == (400, "bad_request")
     status, payload = await seat.complete({"prompt": "x", "conversation_id": "has space"}, 30)
     assert status == 400
-    monkeypatch.setenv("ROUTER_ACP_BIN", "/nonexistent/router-acp")
+    monkeypatch.setenv("KORY_BIN", "/nonexistent/kory")
     status, payload = await LocalSeat().complete({"prompt": "hello"}, 30)
     assert (status, payload["state"]) == (503, "workstation_outage")
 
@@ -621,8 +649,19 @@ def test_reviewer_needs_a_router_a_config_and_an_account(
     (root / "router.yaml").unlink()
     assert not local_seat.reviewer_available()
     _router_config(root, accounts=0)
-    monkeypatch.setenv("ROUTER_ACP_BIN", "/nonexistent/router-acp")
+    monkeypatch.setenv("KORY_BIN", "/nonexistent/kory")
     assert not local_seat.reviewer_available()
+
+
+def test_the_router_binary_is_kory_unless_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KORY_BIN", raising=False)
+    monkeypatch.delenv("ROUTER_ACP_BIN", raising=False)
+    assert local_seat.router_bin() == "kory"
+    # The older name still names the kory binary, as the router itself reads it.
+    monkeypatch.setenv("ROUTER_ACP_BIN", "/opt/older/kory")
+    assert local_seat.router_bin() == "/opt/older/kory"
+    monkeypatch.setenv("KORY_BIN", "/opt/kory")
+    assert local_seat.router_bin() == "/opt/kory"
 
 
 def test_the_default_config_directory_is_under_home(
@@ -630,7 +669,26 @@ def test_the_default_config_directory_is_under_home(
 ) -> None:
     monkeypatch.delenv("KORY_SOURCE_ROUTER_CONFIG_DIR", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert local_seat.config_dir() == tmp_path / ".config" / "router-acp"
+    kory = tmp_path / ".config" / "kory"
+    legacy = tmp_path / ".config" / "router-acp"
+    assert local_seat.config_dir() == kory
+    # Only the older directory exists: the router reads that one.
+    legacy.mkdir(parents=True)
+    assert local_seat.config_dir() == legacy
+    # Once the kory directory exists it wins.
+    kory.mkdir()
+    assert local_seat.config_dir() == kory
+
+
+async def test_a_credential_refresh_setting_under_either_name_is_kept(
+    stub_router: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ROUTER_ACP_CREDENTIAL_REFRESH", "on")
+    status, _payload = await LocalSeat().complete({"prompt": "hello"}, 30)
+    assert status == 200
+    env = _log(stub_router)[0]["env"]
+    assert env["ROUTER_ACP_CREDENTIAL_REFRESH"] == "on"
+    assert "KORY_CREDENTIAL_REFRESH" not in env
 
 
 async def test_without_a_router_config_nothing_starts(
