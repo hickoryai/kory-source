@@ -11,11 +11,14 @@ from mira.index.manifests import (
     is_manifest,
     parse_composer_json,
     parse_composer_lock,
+    parse_csproj,
+    parse_directory_packages_props,
     parse_dockerfile,
     parse_go_mod,
     parse_manifest,
     parse_package_json,
     parse_package_lock_json,
+    parse_packages_lock_json,
     parse_pyproject_toml,
     parse_requirements_txt,
     parse_uv_lock,
@@ -270,6 +273,10 @@ class TestDispatcher:
             ("package-lock.json", True),
             ("composer.json", True),
             ("backend/composer.lock", True),
+            ("src/App/App.csproj", True),
+            ("Directory.Packages.props", True),
+            ("src/App/packages.lock.json", True),
+            ("Directory.Build.props", False),
             ("README.md", False),
             ("src/main.py", False),
         ],
@@ -366,6 +373,113 @@ class TestPackageLockJson:
         assert parse_package_lock_json("nope", "package-lock.json") == []
 
 
+CSPROJ = """\
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>13</LangVersion>
+    <SerilogVersion>4.1.0</SerilogVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include='Serilog' Version='$(SerilogVersion)'/>
+    <PackageReference Include="Polly">
+      <Version>[8.4.0, 9.0)</Version>
+    </PackageReference>
+    <PackageReference Include="Microsoft.Extensions.Http" />
+    <PackageReference Include="Dapper" VersionOverride="2.1.35" />
+    <PackageReference Include="Unresolved.Package" Version="$(MissingVersion)" />
+    <!-- <PackageReference Include="Commented.Out" Version="1.0.0" /> -->
+    <ProjectReference Include="../Domain/Domain.csproj" />
+  </ItemGroup>
+</Project>
+"""
+
+DIRECTORY_PACKAGES = """\
+<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageVersion Include="Microsoft.Extensions.Http" Version="10.0.0" />
+    <PackageVersion Include="xunit" Version="2.9.2" />
+    <GlobalPackageReference Include="StyleCop.Analyzers" Version="1.1.118" />
+  </ItemGroup>
+</Project>
+"""
+
+PACKAGES_LOCK = {
+    "version": 1,
+    "dependencies": {
+        "net10.0": {
+            "Newtonsoft.Json": {
+                "type": "Direct",
+                "requested": "[13.0.3, )",
+                "resolved": "13.0.3",
+                "contentHash": "abc",
+            },
+            "System.Text.Json": {"type": "Transitive", "resolved": "10.0.0"},
+            "Domain": {"type": "Project"},
+        },
+        "net8.0": {
+            "Newtonsoft.Json": {"type": "Direct", "resolved": "13.0.3"},
+            "System.Text.Json": {"type": "Transitive", "resolved": "8.0.5"},
+        },
+    },
+}
+
+
+class TestNuGet:
+    def test_csproj_package_references(self):
+        pkgs = parse_csproj(CSPROJ, "src/App/App.csproj")
+        assert {p.name: p.version for p in pkgs} == {
+            "Newtonsoft.Json": "13.0.3",
+            "Serilog": "4.1.0",
+            "Polly": "[8.4.0, 9.0)",
+            "Microsoft.Extensions.Http": "",
+            "Dapper": "2.1.35",
+            "Unresolved.Package": "",
+        }
+        assert all(p.kind == "nuget" and p.file_path == "src/App/App.csproj" for p in pkgs)
+
+    def test_directory_packages_props_central_versions(self):
+        pkgs = parse_directory_packages_props(DIRECTORY_PACKAGES, "Directory.Packages.props")
+        assert {p.name: p.version for p in pkgs} == {
+            "Microsoft.Extensions.Http": "10.0.0",
+            "xunit": "2.9.2",
+            "StyleCop.Analyzers": "1.1.118",
+        }
+        assert {p.kind for p in pkgs} == {"nuget"}
+
+    def test_packages_lock_json_resolved_versions(self):
+        pkgs = parse_packages_lock_json(json.dumps(PACKAGES_LOCK), "src/App/packages.lock.json")
+        assert sorted((p.name, p.version) for p in pkgs) == [
+            ("Newtonsoft.Json", "13.0.3"),
+            ("System.Text.Json", "10.0.0"),
+            ("System.Text.Json", "8.0.5"),
+        ]
+        assert {p.kind for p in pkgs} == {"nuget"}
+
+    def test_packages_lock_json_with_bom_and_invalid_input(self):
+        content = "\ufeff" + json.dumps(PACKAGES_LOCK)
+        assert parse_packages_lock_json(content, "packages.lock.json")
+        assert parse_packages_lock_json("nope", "packages.lock.json") == []
+        assert parse_packages_lock_json("[]", "packages.lock.json") == []
+
+    def test_dispatch_and_osv_ecosystem(self):
+        from mira.security.osv import normalize_version, osv_ecosystem
+
+        pkgs = parse_manifest("src/App/App.csproj", CSPROJ)
+        assert pkgs and {p.kind for p in pkgs} == {"nuget"}
+        assert parse_manifest("Directory.Packages.props", DIRECTORY_PACKAGES)
+        assert parse_manifest("packages.lock.json", json.dumps(PACKAGES_LOCK))
+        assert osv_ecosystem("nuget") == "NuGet"
+        assert normalize_version("[8.4.0, 9.0)") == "8.4.0"
+        assert normalize_version("[13.0.3]") == "13.0.3"
+        assert normalize_version("13.0.3") == "13.0.3"
+        assert normalize_version("^4.18.0") == "4.18.0"
+
+
 class TestLockfileHeuristic:
     @pytest.mark.parametrize(
         "path, expected",
@@ -376,6 +490,9 @@ class TestLockfileHeuristic:
             ("backend/composer.lock", True),
             ("package-lock.json", True),
             ("frontend/package-lock.json", True),
+            ("src/App/packages.lock.json", True),
+            ("src/App/App.csproj", False),
+            ("Directory.Packages.props", False),
             ("pyproject.toml", False),
             ("package.json", False),
             ("requirements.txt", False),
@@ -559,3 +676,25 @@ class TestPreferResolved:
         ]
         result = _prefer_resolved(rows)
         assert len(result) == 2
+
+
+def test_org_wide_package_listing_includes_nuget(tmp_path, monkeypatch):
+    """NuGet rows reach the OSV poller's query set."""
+    from mira.index.store import IndexStore, list_packages_org_wide_sqlite
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    (tmp_path / "acme").mkdir()
+    store = IndexStore(str(tmp_path / "acme" / "shop.db"))
+    try:
+        rows = [
+            {"name": p.name, "kind": p.kind, "version": p.version, "file_path": p.file_path}
+            for p in parse_packages_lock_json(json.dumps(PACKAGES_LOCK), "packages.lock.json")
+        ]
+        store.replace_manifest_packages("packages.lock.json", rows)
+    finally:
+        store.close()
+    listed = list_packages_org_wide_sqlite()
+    assert ("nuget", "Newtonsoft.Json", "13.0.3") in {
+        (r["kind"], r["name"], r["version"]) for r in listed
+    }
