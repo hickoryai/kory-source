@@ -7,7 +7,7 @@ import logging
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 from urllib.parse import urlparse
 
 import yaml
@@ -123,7 +123,7 @@ class LLMConfig(BaseModel):
             out["provider"] = canonical_provider(provider)
         return out
 
-    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Any:
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
         """Copy, accepting the deprecated ``router_acp_*`` keys in ``update``."""
         if update:
             translated = dict(update)
