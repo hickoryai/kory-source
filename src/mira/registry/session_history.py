@@ -270,8 +270,13 @@ def export_bundle(
     user: str,
     sources: list[tuple[str, Path]],
     unavailable: list[dict[str, str]],
+    only: set[Path] | None = None,
 ) -> dict:
-    """Copy only selected file types from explicit roots; never copy native state."""
+    """Copy only selected file types from explicit roots; never copy native state.
+
+    ``only`` limits the bundle to those files. Source ids still come from each
+    root, so a file keeps its id across bundles cut from the same root.
+    """
     user = session_subject(user)
     if not user:
         raise RegistryError("a valid session subject is required")
@@ -284,7 +289,7 @@ def export_bundle(
             raise RegistryError("the bundle must be outside the source directories")
     bundle.mkdir(mode=0o700)
     try:
-        return _write_bundle(bundle, user=user, sources=sources, unavailable=unavailable)
+        return _write_bundle(bundle, user=user, sources=sources, unavailable=unavailable, only=only)
     except BaseException:
         shutil.rmtree(bundle)
         raise
@@ -296,6 +301,7 @@ def _write_bundle(
     user: str,
     sources: list[tuple[str, Path]],
     unavailable: list[dict[str, str]],
+    only: set[Path] | None = None,
 ) -> dict:
     files = []
     for system, root in sources:
@@ -307,6 +313,7 @@ def _write_bundle(
                 not path.is_file()
                 or path.is_symlink()
                 or not path.resolve().is_relative_to(root.resolve())
+                or (only is not None and path not in only)
             ):
                 continue
             raw = path.read_bytes()
@@ -941,10 +948,33 @@ def main(argv: list[str] | None = None) -> int:
     exporter.add_argument("--unavailable", action="append", default=[], metavar="TYPE:NAME=REASON")
     importer.add_argument("--apply", action="store_true")
     importer.add_argument("--mark-cutover", action="store_true")
+    router = commands.add_parser(
+        "export-router-acp",
+        help="export kory CLI sessions under the given working folders",
+    )
+    router.add_argument("--state-dir", type=Path, default=Path("~/.local/state/router-acp"))
+    router.add_argument("--cwd-prefix", action="append", required=True, metavar="DIR")
+    router.add_argument("--repo", default="", metavar="OWNER/NAME")
+    router.add_argument("--user", required=True)
+    router.add_argument("--since", default="", metavar="ISO-8601")
+    router.add_argument("--out", required=True, type=Path)
+    router.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     importer = None
     try:
-        if args.command == "export":
+        if args.command == "export-router-acp":
+            from mira.registry.router_acp_export import export_router_acp
+
+            out = export_router_acp(
+                state_dir=args.state_dir,
+                cwd_prefixes=args.cwd_prefix,
+                user=args.user,
+                out=args.out,
+                repo=args.repo,
+                since=args.since,
+                dry_run=args.dry_run,
+            )
+        elif args.command == "export":
             sources = []
             for value in args.source:
                 kind, separator, path = value.partition("=")
