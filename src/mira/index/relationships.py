@@ -14,6 +14,7 @@ import sqlite3
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mira.db.url import is_server
@@ -247,7 +248,7 @@ def _import_local_overrides(app_db: AppDatabase, path: str) -> None:
         _imported.add(key)
         return
     try:
-        local = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        local = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
         try:
             overrides = local.execute(
                 "SELECT source_repo, target_repo, status, created_at FROM relationship_overrides "
@@ -258,7 +259,12 @@ def _import_local_overrides(app_db: AppDatabase, path: str) -> None:
             ).fetchall()
         finally:
             local.close()
+    except sqlite3.OperationalError as exc:
+        # Locked, unreadable or briefly unavailable: the next store tries again.
+        logger.warning("Could not read relationship overrides from %s: %s", path, exc)
+        return
     except sqlite3.Error as exc:
+        # Not a database, or corrupt: reading it again would not help.
         logger.warning("Could not read relationship overrides from %s: %s", path, exc)
         _imported.add(key)
         return

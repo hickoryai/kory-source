@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
@@ -746,15 +746,6 @@ class AppDatabase:
             conn = self._pg_conn
         with ReconnectingCursor(conn.cursor(), on_reconnect=refresh) as cur:
             yield cur
-
-    @property
-    def server_url(self) -> str:
-        """The server URL in use, or "" when this database runs on SQLite."""
-        return "" if self._backend == "sqlite" else self._url
-
-    def server_cursor(self) -> AbstractContextManager[Any]:
-        """A cursor on the open server connection that reconnects once if it was lost."""
-        return self._pg_cursor()
 
     def _pg_commit(self) -> None:
         with self._pg_lock:

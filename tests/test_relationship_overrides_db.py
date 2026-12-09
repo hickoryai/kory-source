@@ -166,3 +166,44 @@ def test_rows_deleted_after_the_copy_do_not_come_back(
         assert again.list_overrides() == []
         assert again.list_custom_edges() == []
         again.close()
+
+
+def test_copy_reads_a_file_under_a_path_with_reserved_characters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index_dir = tmp_path / "my indexes #1?"
+    _legacy_file(index_dir, monkeypatch)
+    with app_database("sqlite", str(tmp_path / "app.db")) as db:
+        rs = RelationshipStore(str(index_dir), app_db=db)
+        assert len(rs.list_overrides()) == 2
+        assert len(rs.list_custom_edges()) == 2
+        rs.close()
+
+
+def test_a_transient_read_error_is_retried_by_the_next_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    index_dir = tmp_path / "indexes"
+    _legacy_file(index_dir, monkeypatch)
+    real_connect = sqlite3.connect
+    calls: list[str] = []
+
+    def flaky(database: str, *args: object, **kwargs: object):  # noqa: ANN202
+        if "mode=ro" in str(database) and not calls:
+            calls.append(str(database))
+            raise sqlite3.OperationalError("database is locked")
+        return real_connect(database, *args, **kwargs)
+
+    with (
+        app_database("sqlite", str(tmp_path / "app.db")) as db,
+        patch("mira.index.relationships.sqlite3.connect", side_effect=flaky),
+    ):
+        first = RelationshipStore(str(index_dir), app_db=db)
+        assert first.list_overrides() == []
+        first.close()
+        second = RelationshipStore(str(index_dir), app_db=db)
+        assert len(second.list_overrides()) == 2
+        second.close()
+    assert calls

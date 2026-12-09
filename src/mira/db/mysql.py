@@ -273,6 +273,15 @@ def is_duplicate_key(exc: BaseException) -> bool:
     return isinstance(exc, pymysql.err.IntegrityError) and _errno(exc) == DUPLICATE_KEY
 
 
+def refuses_reconnect(exc: BaseException) -> bool:
+    """True when the connection lost a transaction or a session lock with ``exc``.
+
+    A new session would silently drop that state, so no layer may reconnect
+    and retry the statement.
+    """
+    return bool(getattr(exc, "no_reconnect", False))
+
+
 def is_lost_connection(exc: BaseException) -> bool:
     """True for a dropped connection. Deadlocks and lock waits are not retried."""
     try:
@@ -321,9 +330,19 @@ class MySQLConnection:
         return not (self._closed or self._in_transaction or self._session_locks)
 
     def reconnect(self) -> None:
-        """Open a new session on the same handle and apply the settings again."""
+        """Open a new session on the same handle and apply the settings again.
+
+        If the settings fail, the new socket is closed so no statement runs on
+        an unconfigured session; the next statement reconnects again.
+        """
         self.raw.ping(reconnect=True)
-        _configure_session(self.raw, read_only=self._read_only)
+        self._session_locks = 0
+        try:
+            _configure_session(self.raw, read_only=self._read_only)
+        except BaseException:
+            with suppress(Exception):
+                self.raw.close()
+            raise
 
     @property
     def closed(self) -> bool:
@@ -420,7 +439,16 @@ class MySQLCursor:
             try:
                 self._execute_steps(steps, bound)
             except Exception as exc:
-                if not (is_lost_connection(exc) and conn.can_reconnect()):
+                if not is_lost_connection(exc):
+                    raise
+                if not conn.can_reconnect():
+                    if not conn.in_transaction:
+                        # The server released any session lock with the
+                        # session. This statement still fails, so the holder
+                        # learns it lost the lock; a later one may reconnect.
+                        conn._session_locks = 0
+                    # No outer layer may reconnect and retry either.
+                    exc.no_reconnect = True  # type: ignore[attr-defined]
                     raise
                 conn.reconnect()
                 self._execute_steps(steps, bound)
@@ -1245,6 +1273,7 @@ __all__ = [
     "errors",
     "is_duplicate_key",
     "is_lost_connection",
+    "refuses_reconnect",
     "split_statements",
     "translate",
 ]

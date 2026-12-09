@@ -28,11 +28,14 @@ class _FakeCursor:
     def execute(self, sql: str, args: object = None) -> None:
         raw = self._raw
         raw.executed.append(sql)
+        if raw.fail_setup and sql == mysql.SESSION_SETUP[1]:
+            raw.fail_setup = False
+            raise pymysql.err.OperationalError(1231, "Variable can't be set")
         if raw.fail_next:
             raw.fail_next.pop(0)
-            raise_exc = raw.failure
             raw.open = False
-            raise raise_exc
+            # A new error object each time, as PyMySQL raises.
+            raise type(raw.failure)(*raw.failure.args)
         if sql.startswith("SELECT CONCAT("):
             self.description, self._rows = (("name",),), [("mira:k:lock",)]
         elif sql.startswith("SELECT GET_LOCK"):
@@ -64,6 +67,7 @@ class _FakeRaw:
         self.pings: list[bool] = []
         self.fail_next: list[bool] = []
         self.failure: BaseException = GONE
+        self.fail_setup = False
 
     def cursor(self) -> _FakeCursor:
         return _FakeCursor(self)
@@ -197,3 +201,72 @@ def test_severed_session_on_a_live_server() -> None:
     finally:
         conn.close()
         killer.close()
+
+
+def test_a_lost_session_lock_fails_once_then_reconnects() -> None:
+    conn, raw = _conn()
+    conn.execute("SELECT pg_try_advisory_lock(%s)", (7,))
+    raw.fail_next = [True]
+    with pytest.raises(pymysql.err.OperationalError) as lost:
+        conn.execute("SELECT 1")
+    assert mysql.refuses_reconnect(lost.value)
+    assert raw.pings == []
+    # The server released the lock with the session; later statements recover.
+    raw.fail_next = [True]
+    assert conn.execute("SELECT 1").fetchone() == (1,)
+    assert raw.pings == [True]
+
+
+def _wrapped(conn: mysql.MySQLConnection) -> tuple[object, list[int]]:
+    from mira.db.postgres import ReconnectingCursor
+
+    reopened: list[int] = []
+
+    def reopen() -> mysql.MySQLConnection:
+        reopened.append(1)
+        return mysql.MySQLConnection(_FakeRaw())
+
+    return ReconnectingCursor(conn.cursor(), on_reconnect=reopen), reopened
+
+
+def test_outer_retry_does_not_reconnect_inside_a_transaction() -> None:
+    conn, raw = _conn()
+    cur, reopened = _wrapped(conn)
+    with pytest.raises(pymysql.err.OperationalError), conn.transaction():
+        raw.fail_next = [True]
+        cur.execute("SELECT 1")
+    assert reopened == []
+    assert raw.pings == []
+
+
+def test_outer_retry_does_not_reconnect_after_losing_a_session_lock() -> None:
+    conn, raw = _conn()
+    conn.execute("SELECT pg_try_advisory_lock(%s)", (7,))
+    cur, reopened = _wrapped(conn)
+    raw.fail_next = [True]
+    with pytest.raises(pymysql.err.OperationalError):
+        cur.execute("SELECT 1")
+    assert reopened == []
+
+
+def test_outer_retry_still_recovers_a_plain_idle_drop() -> None:
+    conn, raw = _conn()
+    cur, reopened = _wrapped(conn)
+    raw.fail_next = [True, True]  # the adapter's own retry fails too
+    cur.execute("SELECT 1")
+    assert raw.pings == [True]
+    assert reopened == [1]
+
+
+def test_failed_session_replay_closes_the_new_socket() -> None:
+    conn, raw = _conn()
+    raw.fail_next = [True]
+    raw.fail_setup = True
+    with pytest.raises(pymysql.err.OperationalError):
+        conn.execute("SELECT 1")
+    assert raw.open is False
+    # The next statement reconnects and replays every setting first.
+    raw.executed.clear()
+    raw.fail_next = [True]
+    assert conn.execute("SELECT 1").fetchone() == (1,)
+    assert raw.executed[1 : 1 + len(mysql.SESSION_SETUP)] == list(mysql.SESSION_SETUP)

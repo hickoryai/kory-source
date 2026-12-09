@@ -656,13 +656,15 @@ Configuration and database code only:
   lost outside a transaction reconnects once, applies the session settings
   again and is retried. It raises inside a transaction or while a
   `pg_try_advisory_lock` lock is held.
-- `src/mira/db/health.py` (new): the `/health` probe uses the application
-  database's connection when it is on the configured server.
+- `src/mira/db/postgres.py`: a store-level retry does not reconnect after
+  the MySQL connection refused to (transaction or session lock).
+- `src/mira/db/health.py` (new): the `/health` probe keeps one connection of
+  its own and reuses it.
 - `src/mira/platforms/server.py` (one line): the health check imports its
   connection from `mira.db.health`. The registry test's `server.py` cap moves
   by exactly those 2 lines, to 31.
 - `src/mira/dashboard/db.py`: the `relationship_overrides` and `custom_edges`
-  tables and their methods, and `server_url`/`server_cursor` for the probe.
+  tables and their methods, and the one-time copy of a local file.
 - `src/mira/index/relationships.py`: with a server `DATABASE_URL`,
   overrides and custom edges go to the application database and
   `_relationships.db` is not created. An existing file is copied in once,
