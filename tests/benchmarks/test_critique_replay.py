@@ -208,19 +208,17 @@ class Scripted:
 
 
 def _llms(monkeypatch, script: Scripted, meter: cr.ReplayMeter, state: cr.LiveState):
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
 
     async def no_sleep(_):
         return None
 
     def cfg(model):
-        return LLMConfig(
-            provider="router-acp", model=model, router_acp_url="http://x", router_acp_max_retries=2
-        )
+        return LLMConfig(provider="kory", model=model, kory_url="http://x", kory_max_retries=2)
 
-    critic = RouterAcpProvider(cfg(cr.REVIEWER_MODEL), transport=script.critic, sleep=no_sleep)
+    critic = KoryProvider(cfg(cr.REVIEWER_MODEL), transport=script.critic, sleep=no_sleep)
     judge = parity_runner.make_judge_llm(cfg(cr.JUDGE_MODEL))
     judge._transport = script.judge
     return (
@@ -513,11 +511,11 @@ def test_plan_is_offline_and_fits_the_reserve(tmp_path):
 class LeakyCritic(Scripted):
     async def critic(self, request):
         reply = await super().critic(request)
-        return {**reply, "text": reply["text"] + " " + cr.LEAK_MARKER + "notice"}
+        return {**reply, "text": reply["text"] + " " + cr.LEAK_MARKERS[0] + "notice"}
 
 
 def _wrong_priority(critic):
-    critic.config.router_acp_priority = "interactive"  # the body no longer equals the captured one
+    critic.config.kory_priority = "interactive"  # the body no longer equals the captured one
 
 
 @pytest.mark.parametrize(

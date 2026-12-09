@@ -19,8 +19,8 @@ from mira.core.review_status import tracker as review_tracker
 from mira.dashboard.models_config import llm_config_for
 from mira.index.store import IndexStore
 from mira.llm import create_llm
+from mira.llm.kory import refuse_unrequested_seat
 from mira.llm.prompts.review import build_conversation_prompt
-from mira.llm.router_acp import refuse_unrequested_seat
 from mira.llm.tool_schemas import SUBMIT_THREAD_REPLY_TOOL
 from mira.llm.utils import strip_code_fences, strip_think_blocks
 from mira.platforms.command_policy import is_command_allowed
@@ -152,7 +152,7 @@ async def run_pr_review(
     config = load_config()
     from mira.dashboard.models_config import llm_config_for
 
-    # Router-acp seats belong to the client that asked; a webhook
+    # Kory seats belong to the client that asked; a webhook
     # has none. Fail before review_pr can post a placeholder comment.
     try:
         refuse_unrequested_seat(config.llm, "webhook review")

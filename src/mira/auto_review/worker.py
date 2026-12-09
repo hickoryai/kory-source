@@ -36,6 +36,7 @@ from mira.auto_review.config import (
     flag_on,
     worker_host,
 )
+from mira.legacy_names import env as kory_env
 
 logger = logging.getLogger(__name__)
 
@@ -70,16 +71,16 @@ def _source_url() -> str:
 
 
 def _relay_url() -> str:
-    from mira.llm.router_acp import _checked_relay_url
+    from mira.llm.kory import _checked_relay_url
 
-    raw = os.environ.get("MIRA_ROUTER_ACP_URL") or "http://127.0.0.1:8790"
+    raw = kory_env("MIRA_KORY_URL") or "http://127.0.0.1:8790"
     return _checked_relay_url(raw)
 
 
 def _relay_headers() -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
-    token = os.environ.get("MIRA_ROUTER_ACP_TOKEN") or ""
-    session = os.environ.get("MIRA_ROUTER_ACP_SESSION") or ""
+    token = kory_env("MIRA_KORY_TOKEN") or ""
+    session = kory_env("MIRA_KORY_SESSION") or ""
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if session:

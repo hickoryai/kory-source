@@ -279,7 +279,7 @@ class ImportWorkStore:
 
     def transport(self, run_id: str, corpus_id: str, deadline):
         async def complete(request: dict) -> dict:
-            from mira.llm.router_acp import RouterTransportError
+            from mira.llm.kory import RouterTransportError
 
             remaining = (
                 deadline() - time.monotonic()

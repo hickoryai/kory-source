@@ -34,6 +34,14 @@ def _no_host_router_config(tmp_path_factory: pytest.TempPathFactory, monkeypatch
     )
 
 
+@pytest.fixture(autouse=True)
+def _fresh_deprecation_warnings() -> None:
+    """Let each test see the one-time warning for a deprecated name."""
+    from mira import legacy_names
+
+    legacy_names._warned.clear()
+
+
 @pytest.fixture
 def sample_diff_text() -> str:
     return (FIXTURES_DIR / "sample.diff").read_text()

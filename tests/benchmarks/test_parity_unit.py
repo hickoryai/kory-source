@@ -692,10 +692,8 @@ async def _artifact(monkeypatch, fail_on=frozenset(), engine=None):
     ]
     units = load_units(fx)
     cfg = parity_runner.ParityConfig(
-        reviewer_llm=LLMConfig(
-            provider="router-acp", model="claude@x/opus", router_acp_token="secret"
-        ),
-        judge_llm=LLMConfig(provider="router-acp", model="grok/grok-4.6"),
+        reviewer_llm=LLMConfig(provider="kory", model="claude@x/opus", kory_token="secret"),
+        judge_llm=LLMConfig(provider="kory", model="grok/grok-4.6"),
         runs=2,
     )
     art = await parity_runner.run_parity(
@@ -711,7 +709,7 @@ async def _artifact(monkeypatch, fail_on=frozenset(), engine=None):
 
 async def test_run_parity_end_to_end(monkeypatch):
     art, judge = await _artifact(monkeypatch)
-    assert art["config"]["reviewer_llm"]["router_acp_token"] == ""
+    assert art["config"]["reviewer_llm"]["kory_token"] == ""
     # Only the Greptile-reviewed unit is reviewed: 2 arms x 2 runs.
     assert len(art["records"]) == 4 and {r["unit_id"] for r in art["records"]} == {
         f"1@{SHA_A[:12]}"
@@ -944,15 +942,15 @@ def test_exhausted_budget_is_inconclusive():
     )
 
 
-def test_router_acp_llm_is_built_directly():
-    from mira.llm.router_acp import RouterAcpProvider, UnconfiguredSeatProvider
+def test_kory_llm_is_built_directly():
+    from mira.llm.kory import KoryProvider, UnconfiguredSeatProvider
 
-    llm = parity_runner.make_llm(LLMConfig(provider="router-acp", model="grok-4"))
-    assert type(llm) is RouterAcpProvider and not isinstance(llm, UnconfiguredSeatProvider)
+    llm = parity_runner.make_llm(LLMConfig(provider="kory", model="grok-4"))
+    assert type(llm) is KoryProvider and not isinstance(llm, UnconfiguredSeatProvider)
 
 
 async def test_judge_llm_has_no_reviewer_framing(monkeypatch):
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     sent: list[dict] = []
 
     async def transport(request):
@@ -960,7 +958,7 @@ async def test_judge_llm_has_no_reviewer_framing(monkeypatch):
         return {"text": '{"issues": []}', "actual_model": "grok@x/grok-4.7"}
 
     llm = parity_runner.make_judge_llm(
-        LLMConfig(provider="router-acp", model="grok@x/grok-4.7", router_acp_url="http://x")
+        LLMConfig(provider="kory", model="grok@x/grok-4.7", kory_url="http://x")
     )
     llm._transport = transport
     out = await llm.complete_with_tools(
@@ -982,7 +980,7 @@ async def test_kory_crash_counts_as_misses(monkeypatch):
 
 
 def _scripted_reviewer(models: list[str], **cfg):
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
     sent: list[dict] = []
 
@@ -993,8 +991,8 @@ def _scripted_reviewer(models: list[str], **cfg):
     async def no_sleep(_):
         return None
 
-    llm = RouterAcpProvider(
-        LLMConfig(provider="router-acp", model="auto", router_acp_url="http://x", **cfg),
+    llm = KoryProvider(
+        LLMConfig(provider="kory", model="auto", kory_url="http://x", **cfg),
         transport=transport,
         sleep=no_sleep,
     )
@@ -1003,10 +1001,10 @@ def _scripted_reviewer(models: list[str], **cfg):
 
 @pytest.mark.parametrize("refused", ["grok@x/grok-4.7", "unknown", ""])
 async def test_excluded_reviewer_reply_is_a_failed_call_and_retried(monkeypatch, refused):
-    from mira.llm.router_acp import RouterAcpProvider, attribution_key
+    from mira.llm.kory import KoryProvider, attribution_key
 
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
-    monkeypatch.setattr(RouterAcpProvider, "call_log", type(RouterAcpProvider.call_log)())
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.setattr(KoryProvider, "call_log", type(KoryProvider.call_log)())
     llm, sent = _scripted_reviewer([refused, "claude@x/opus"])
     meter = parity_runner.SeatMeter(10)
     llm = meter.guard(parity_runner.exclude_reviewer_families(llm, {"xai"}))
@@ -1018,7 +1016,7 @@ async def test_excluded_reviewer_reply_is_a_failed_call_and_retried(monkeypatch,
         )
     finally:
         attribution_key.reset(token)
-    log = [(e["state"], e["actual_model"], e["attempts"]) for e in RouterAcpProvider.call_log]
+    log = [(e["state"], e["actual_model"], e["attempts"]) for e in KoryProvider.call_log]
     assert log == [
         (parity_runner.EXCLUDED_STATE, refused or "unknown", 1),
         ("ok", "claude@x/opus", 1),
@@ -1028,23 +1026,23 @@ async def test_excluded_reviewer_reply_is_a_failed_call_and_retried(monkeypatch,
 
 async def test_excluded_reviewer_retries_stop_at_the_retry_budget(monkeypatch):
     from mira.exceptions import NonRetriableLLMError
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
-    monkeypatch.setattr(RouterAcpProvider, "call_log", type(RouterAcpProvider.call_log)())
-    llm, sent = _scripted_reviewer(["grok@x/grok-4.7"] * 5, router_acp_max_retries=2)
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.setattr(KoryProvider, "call_log", type(KoryProvider.call_log)())
+    llm, sent = _scripted_reviewer(["grok@x/grok-4.7"] * 5, kory_max_retries=2)
     llm = parity_runner.exclude_reviewer_families(llm, {"xai"})
     with pytest.raises(NonRetriableLLMError):
         await llm.review([{"role": "user", "content": "diff"}])
-    assert len(sent) == 3  # 1 call + router_acp_max_retries
-    assert [e["state"] for e in RouterAcpProvider.call_log] == [parity_runner.EXCLUDED_STATE] * 3
+    assert len(sent) == 3  # 1 call + kory_max_retries
+    assert [e["state"] for e in KoryProvider.call_log] == [parity_runner.EXCLUDED_STATE] * 3
 
 
 async def test_run_parity_never_scores_a_judge_family_reviewer_reply(monkeypatch):
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
-    monkeypatch.setattr(RouterAcpProvider, "call_log", type(RouterAcpProvider.call_log)())
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.setattr(KoryProvider, "call_log", type(KoryProvider.call_log)())
 
     class CallingEngine(FakeEngine):
         def __init__(self, config, llm, provider, dry_run):
@@ -1068,7 +1066,7 @@ async def test_run_parity_never_scores_a_judge_family_reviewer_reply(monkeypatch
         async def transport(request):
             return {"text": '{"comments": [], "summary": ""}', "actual_model": next(replies)}
 
-        return RouterAcpProvider(cfg, transport=transport)
+        return KoryProvider(cfg, transport=transport)
 
     async def no_reverts(*a):
         return []
@@ -1081,8 +1079,8 @@ async def test_run_parity_never_scores_a_judge_family_reviewer_reply(monkeypatch
         ]
     )
     cfg = parity_runner.ParityConfig(
-        reviewer_llm=LLMConfig(provider="router-acp", model="auto", router_acp_url="http://x"),
-        judge_llm=LLMConfig(provider="router-acp", model="grok/grok-4.6"),
+        reviewer_llm=LLMConfig(provider="kory", model="auto", kory_url="http://x"),
+        judge_llm=LLMConfig(provider="kory", model="grok/grok-4.6"),
         runs=2,
         seat_budget=100,
     )
@@ -1104,8 +1102,8 @@ async def test_run_parity_never_scores_a_judge_family_reviewer_reply(monkeypatch
 
 async def test_same_family_judge_is_refused():
     cfg = parity_runner.ParityConfig(
-        reviewer_llm=LLMConfig(provider="router-acp", model="claude@x/opus"),
-        judge_llm=LLMConfig(provider="router-acp", model="claude@y/sonnet"),
+        reviewer_llm=LLMConfig(provider="kory", model="claude@x/opus"),
+        judge_llm=LLMConfig(provider="kory", model="claude@y/sonnet"),
     )
     with pytest.raises(SystemExit, match="anthropic"):
         await parity_runner.run_parity([], cfg, "tok")
@@ -1293,14 +1291,14 @@ async def test_capture_keeps_the_artifact_and_scores(monkeypatch, tmp_path):
 
 
 async def test_capture_transport_records_bodies_not_headers(monkeypatch, tmp_path):
-    from mira.llm.router_acp import RouterAcpProvider, attribution_key
+    from mira.llm.kory import KoryProvider, attribution_key
 
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
-    monkeypatch.setattr(RouterAcpProvider, "call_log", type(RouterAcpProvider.call_log)())
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.setattr(KoryProvider, "call_log", type(KoryProvider.call_log)())
 
     async def drive(sink):
         llm, sent = _scripted_reviewer(
-            ["grok@x/grok-4.7", "claude@x/opus"], router_acp_token="relay-secret"
+            ["grok@x/grok-4.7", "claude@x/opus"], kory_token="relay-secret"
         )
         meter = parity_runner.SeatMeter(10)
         llm = parity_runner.capture_transport(llm, sink)
@@ -1331,9 +1329,9 @@ async def test_capture_records_full_drafts_critique_and_tools(monkeypatch, tmp_p
     import mira.core.engine as engine_module
     from mira.core import passes
     from mira.llm.agentic_tools import AgenticToolExecutor
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     verdicts = json.dumps(
         {
             "verdicts": [
@@ -1366,8 +1364,8 @@ async def test_capture_records_full_drafts_critique_and_tools(monkeypatch, tmp_p
             sent.append(request)
             return {"text": verdicts, "actual_model": "claude@x/opus"}
 
-        llm = RouterAcpProvider(
-            LLMConfig(provider="router-acp", model="claude@x/opus", router_acp_url="http://x"),
+        llm = KoryProvider(
+            LLMConfig(provider="kory", model="claude@x/opus", kory_url="http://x"),
             transport=transport,
         )
         return llm, sent
@@ -1476,7 +1474,7 @@ async def test_capture_hooks_are_the_ones_the_real_engine_calls(
 
 async def test_relay_refused_pin_mismatch_stops_the_whole_run():
     # The Grok trial: every judge call came back 409 model_mismatch and the run kept paying.
-    from mira.llm.router_acp import RouterTransportError
+    from mira.llm.kory import RouterTransportError
 
     sent = []
 
@@ -1500,7 +1498,7 @@ async def test_relay_refused_pin_mismatch_stops_the_whole_run():
 
 
 async def test_relay_errors_other_than_a_mismatch_do_not_stop_the_run():
-    from mira.llm.router_acp import RouterTransportError
+    from mira.llm.kory import RouterTransportError
 
     async def transport(request):
         raise RouterTransportError("timed out", kind="timeout")
@@ -1514,7 +1512,7 @@ async def test_relay_errors_other_than_a_mismatch_do_not_stop_the_run():
 
 async def test_judge_keeps_its_lenient_single_attempt(monkeypatch):
     # Reviewer repair turns must not change how the judge is called or parsed.
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     sent: list[dict] = []
 
     async def transport(request):
@@ -1522,7 +1520,7 @@ async def test_judge_keeps_its_lenient_single_attempt(monkeypatch):
         return {"text": 'Verdicts follow.\n{"issues": []}', "actual_model": "claude@x/opus"}
 
     llm = parity_runner.make_judge_llm(
-        LLMConfig(provider="router-acp", model="claude@x/opus", router_acp_url="http://x")
+        LLMConfig(provider="kory", model="claude@x/opus", kory_url="http://x")
     )
     llm._transport = transport
     out = await llm.complete_with_tools(
@@ -1555,9 +1553,9 @@ def _run_parity_module():
 
 
 def _preflight_provider(cfg: LLMConfig, reply: str, actual: str, judge: bool = False):
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
-    llm = parity_runner.make_judge_llm(cfg) if judge else RouterAcpProvider(cfg)
+    llm = parity_runner.make_judge_llm(cfg) if judge else KoryProvider(cfg)
 
     async def transport(request):
         return {"text": reply, "actual_model": actual}
@@ -1570,11 +1568,11 @@ def _preflight_provider(cfg: LLMConfig, reply: str, actual: str, judge: bool = F
     ("reply", "actual", "state", "reported"),
     [
         ('{"preflight": "ok"}', "grok@x/grok-4.7", "ok", "grok@x/grok-4.7"),
-        ('{"preflight": "ok"}', "claude@y/fable", "router_acp_model_mismatch", "claude@y/fable"),
+        ('{"preflight": "ok"}', "claude@y/fable", "kory_model_mismatch", "claude@y/fable"),
         (
             "I'll check the workspace first.",
             "grok@x/grok-4.7",
-            "router_acp_bad_response",
+            "kory_bad_response",
             "grok@x/grok-4.7",
         ),
         ('{"preflight": "later"}', "grok@x/grok-4.7", "wrong_reply", "grok@x/grok-4.7"),
@@ -1583,13 +1581,13 @@ def _preflight_provider(cfg: LLMConfig, reply: str, actual: str, judge: bool = F
 async def test_preflight_reports_requested_and_reported_models(
     monkeypatch, reply, actual, state, reported
 ):
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     rp = _run_parity_module()
     cfg = LLMConfig(
-        provider="router-acp",
+        provider="kory",
         model="grok@x/grok-4.7",
-        router_acp_url="http://x",
-        router_acp_max_retries=0,
+        kory_url="http://x",
+        kory_max_retries=0,
     )
     check = await rp._preflight_one("reviewer", cfg, _preflight_provider(cfg, reply, actual))
     assert check["requested_model"] == "grok@x/grok-4.7"
@@ -1599,9 +1597,9 @@ async def test_preflight_reports_requested_and_reported_models(
 
 
 async def test_preflight_judge_goes_through_the_judge_provider(monkeypatch):
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     rp = _run_parity_module()
-    cfg = LLMConfig(provider="router-acp", model="claude@x/opus", router_acp_url="http://x")
+    cfg = LLMConfig(provider="kory", model="claude@x/opus", kory_url="http://x")
     llm = _preflight_provider(cfg, '{"preflight": "ok"}', "claude@x/opus", judge=True)
     check = await rp._preflight_one("judge", cfg, llm)
     assert check["state"] == "ok" and check["reported_model"] == "claude@x/opus"
@@ -1644,10 +1642,10 @@ def test_review_timeout_above_the_relay_cap_is_refused(monkeypatch):
 
 def test_review_timeout_reaches_reviewer_requests_only():
     rp = _run_parity_module()
-    reviewer = rp._llm("router-acp", "grok@x/grok-4.7", "http://127.0.0.1:1", "t", "review", 1800)
-    judge = rp._llm("router-acp", "claude@x/opus", "http://127.0.0.1:1", "t", "review")
-    assert reviewer.router_acp_timeout_seconds == 1800
-    assert judge.router_acp_timeout_seconds == 900
+    reviewer = rp._llm("kory", "grok@x/grok-4.7", "http://127.0.0.1:1", "t", "review", 1800)
+    judge = rp._llm("kory", "claude@x/opus", "http://127.0.0.1:1", "t", "review")
+    assert reviewer.kory_timeout_seconds == 1800
+    assert judge.kory_timeout_seconds == 900
 
 
 def test_cli_run_refuses_a_review_timeout_the_relay_would_cut():
@@ -1707,7 +1705,7 @@ def test_seat_usage_reports_call_and_review_latency():
     records = [
         review([10.0, 20.0], 100.0),
         review([30.0, 40.0, 50.0], 300.0),
-        review([1000.0], 5000.0, error="router_acp_timeout"),
+        review([1000.0], 5000.0, error="kory_timeout"),
     ]
     latency = parity_runner._seat_usage(records)["latency"]
     # Every transport call counts; a failed review's duration does not.
@@ -1743,7 +1741,7 @@ async def test_review_unit_closes_kept_sessions_even_when_the_review_fails():
         unit,
         "registry_off",
         1,
-        LLMConfig(provider="router-acp", model="grok@x/grok-4.7"),
+        LLMConfig(provider="kory", model="grok@x/grok-4.7"),
         "token",
         provider_factory=broken_provider,
         llm_factory=lambda _cfg: _Seat(),
@@ -1759,18 +1757,18 @@ async def test_review_unit_closes_kept_sessions_even_when_the_review_fails():
         (False, [], "conversations_unsupported"),
         (RuntimeError("400 prompt is required"), [], "conversations_unsupported"),
         # The relay reopened the session on the second turn: context would be lost.
-        (True, [("grok@x/g", True), ("grok@x/g", True)], "router_acp_lost_context"),
+        (True, [("grok@x/g", True), ("grok@x/g", True)], "kory_lost_context"),
         # The relay predates the conversation field.
-        (True, [("grok@x/g", None)], "router_acp_lost_context"),
-        (True, [("grok@x/g", True), ("claude@y/fable", False)], "router_acp_model_mismatch"),
+        (True, [("grok@x/g", None)], "kory_lost_context"),
+        (True, [("grok@x/g", True), ("claude@y/fable", False)], "kory_model_mismatch"),
     ],
 )
 async def test_preflight_requires_kept_sessions_that_report_opened(
     monkeypatch, probe, turns, expect
 ):
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     rp = _run_parity_module()
     script = list(turns)
 
@@ -1789,13 +1787,13 @@ async def test_preflight_requires_kept_sessions_that_report_opened(
         return payload
 
     cfg = LLMConfig(
-        provider="router-acp",
+        provider="kory",
         model="grok@x/g",
-        router_acp_conversations=True,
-        router_acp_max_retries=0,
+        kory_conversations=True,
+        kory_max_retries=0,
     )
     check = await rp._conversations_check(
-        RouterAcpProvider(cfg, transport=relay, relay=False), "grok@x/g"
+        KoryProvider(cfg, transport=relay, relay=False), "grok@x/g"
     )
     assert check["state"] == expect, check
     assert rp._preflight_ok([check]) is (expect == "ok")
@@ -1806,15 +1804,10 @@ async def test_preflight_requires_kept_sessions_that_report_opened(
 def test_reviewer_conversations_are_opt_in_and_the_judge_stays_one_shot():
     rp = _run_parity_module()
     assert (
-        rp._llm(
-            "router-acp", "grok@x/g", "http://127.0.0.1:1", "t", "review"
-        ).router_acp_conversations
-        is False
+        rp._llm("kory", "grok@x/g", "http://127.0.0.1:1", "t", "review").kory_conversations is False
     )
-    reviewer = rp._llm(
-        "router-acp", "grok@x/g", "http://127.0.0.1:1", "t", "review", conversations=True
-    )
-    assert reviewer.router_acp_conversations is True
+    reviewer = rp._llm("kory", "grok@x/g", "http://127.0.0.1:1", "t", "review", conversations=True)
+    assert reviewer.kory_conversations is True
 
 
 def test_seat_usage_counts_agentic_steps_on_kept_sessions():
@@ -1839,7 +1832,7 @@ def test_seat_usage_counts_agentic_steps_on_kept_sessions():
 def test_private_loopback_log_is_exclusive_and_owner_only(monkeypatch, tmp_path):
     rp = _run_parity_module()
     log_path = tmp_path / "relay.log"
-    monkeypatch.setenv("MIRA_ROUTER_ACP_RELAY_ENTRY", "/synthetic/relay.mjs")
+    monkeypatch.setenv("MIRA_KORY_RELAY_ENTRY", "/synthetic/relay.mjs")
     monkeypatch.setenv("KORY_PARITY_RELAY_LOG", str(log_path))
     process = object()
     monkeypatch.setattr(rp.subprocess, "Popen", lambda *a, **kw: process)

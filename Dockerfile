@@ -152,8 +152,8 @@ RUN set -eu; \
     fi; \
     if [ -x /usr/local/bin/kory ]; then \
       mkdir -p /root/.config/goose; \
-      printf '%s\n' 'GOOSE_TELEMETRY_ENABLED: false' 'GOOSE_MODE: auto' 'active_provider: router-acp' \
-        'providers:' '  router-acp:' '    enabled: true' '    model: default' '    configured: true' \
+      printf '%s\n' 'GOOSE_TELEMETRY_ENABLED: false' 'GOOSE_MODE: auto' 'active_provider: kory' \
+        'providers:' '  kory:' '    enabled: true' '    model: default' '    configured: true' \
         > /root/.config/goose/config.yaml; \
     fi; \
     codex --version; \

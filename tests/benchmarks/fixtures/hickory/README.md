@@ -31,14 +31,14 @@ The command creates three raw run artifacts and `baseline-codex-cli.json` in
 this directory. The summary records population σ for F1, precision, recall,
 all per-PR latency observations, and each PR across the three runs.
 
-## Router-acp harness
+## Kory harness
 
-`run_router_acp.py` must run on the box that owns the relay, with
-`MIRA_ROUTER_ACP_URL` (or its loopback relay entry) pointing at that box's
-loopback relay. It constructs `RouterAcpProvider` directly with that URL.
+`run_kory.py` must run on the box that owns the relay, with
+`MIRA_KORY_URL` (or its loopback relay entry) pointing at that box's
+loopback relay. It constructs `KoryProvider` directly with that URL.
 Kory Source itself stores no relay URL for reviews: the review API hands
 each model call to the client that submitted the job (HAI-12330), and
-`create_llm("router-acp")` fails with `seat_provider_unconfigured`.
+`create_llm("kory")` fails with `seat_provider_unconfigured`.
 
 ## Kory Source vs Greptile parity (HAI-11607)
 
@@ -79,7 +79,7 @@ were live, so artifacts without `"harness": "hai-12817-pinned-reads"` came
 from different reviewer inputs. Compare a baseline and a candidate only when
 both ran on the same harness.
 
-Since HAI-12817 the router-acp provider answers the engine's agentic loop
+Since HAI-12817 the kory provider answers the engine's agentic loop
 with JSON tool calls, so the reviewer can call `read_file`, `grep_repo`, and
 `search_decisions`. The harness answers `search_decisions` with
 `[registry unavailable]` in both arms: the live search has no as-of filter,
@@ -98,8 +98,8 @@ assigns a severity (critical 4, major 2, minor 1, nit 0) and rates the
 evidence in each comment from 0 to 3. Python maps each comment back to its
 reviewer and does all of the counting.
 
-The judge's router-acp provider drops the reviewer framing that
-`RouterAcpProvider` puts on every prompt ("Follow the Mira review
+The judge's kory provider drops the reviewer framing that
+`KoryProvider` puts on every prompt ("Follow the Mira review
 instructions"). The judge prompt has no such instructions. In the first live
 run, Grok went looking for them and answered in prose on 30% of units.
 
@@ -109,7 +109,7 @@ passed. An unpinned reviewer (`auto`) can still be routed to the judge's
 family, so the harness checks every reviewer reply. A reply whose actual model
 is in the judge's family, or is `unknown`, is never scored: it is logged as a
 failed `excluded_family` seat call and re-requested, at most
-`router_acp_max_retries` times per call. After the run, the report compares
+`kory_max_retries` times per call. After the run, the report compares
 the judge's actual model family with the families of every scored reviewer
 seat call. Any overlap makes the parity verdict `inconclusive`.
 
@@ -174,12 +174,12 @@ The parity verdict comes from the arm the A/B keeps.
 # Offline: units, call count, estimated seat sessions.
 uv run python tests/benchmarks/fixtures/hickory/run_parity.py plan --split held-out --runs 3
 
-# Live (needs the approved parameters; uses router-acp seats).
-GITHUB_TOKEN="$(gh auth token)" MIRA_ROUTER_ACP_RELAY_ENTRY=<loopback entry> \
+# Live (needs the approved parameters; uses kory seats).
+GITHUB_TOKEN="$(gh auth token)" MIRA_KORY_RELAY_ENTRY=<loopback entry> \
   uv run python tests/benchmarks/fixtures/hickory/run_parity.py run \
     --manifest tests/benchmarks/fixtures/hickory/manifest.json --split held-out \
     --runs 3 --arms registry_on,registry_off \
-    --reviewer-model auto --judge-provider router-acp --judge-model <pinned candidate> \
+    --reviewer-model auto --judge-provider kory --judge-model <pinned candidate> \
     --seed 11607 --seat-budget <approved budget> \
     --registry-db <registry.db snapshot> \
     --out tests/benchmarks/fixtures/hickory/parity/held-out
@@ -285,7 +285,7 @@ decision the rule cannot reproduce stops the command before any model call.
 GITHUB_TOKEN="$(gh auth token)" uv run python tests/benchmarks/critique_replay.py plan \
   --step1 /opt/dev/artifacts/HAI-12817/step1 --out /opt/dev/artifacts/HAI-12817/step2
 # Live, only with parent approval: re-checks every input against plan.json first.
-MIRA_ROUTER_ACP_RELAY_ENTRY=<loopback entry> uv run python tests/benchmarks/critique_replay.py run \
+MIRA_KORY_RELAY_ENTRY=<loopback entry> uv run python tests/benchmarks/critique_replay.py run \
   --step1 /opt/dev/artifacts/HAI-12817/step1 --out /opt/dev/artifacts/HAI-12817/step2 --approved-live
 # Offline: recompute the decision from the stored results.
 uv run python tests/benchmarks/critique_replay.py decide --step1 ... --out ...
@@ -351,8 +351,8 @@ thresholds, or the ordinary parity defaults.
 
 ```bash
 uv run python tests/benchmarks/study_capture.py plan --head <sha> --out <dir>           # offline manifest
-GITHUB_TOKEN=... MIRA_ROUTER_ACP_RELAY_ENTRY=<entry> uv run python tests/benchmarks/study_capture.py capture --out <dir> --approved-live
-GITHUB_TOKEN=... MIRA_ROUTER_ACP_RELAY_ENTRY=<entry> uv run python tests/benchmarks/study_capture.py label   --out <dir> --approved-live
+GITHUB_TOKEN=... MIRA_KORY_RELAY_ENTRY=<entry> uv run python tests/benchmarks/study_capture.py capture --out <dir> --approved-live
+GITHUB_TOKEN=... MIRA_KORY_RELAY_ENTRY=<entry> uv run python tests/benchmarks/study_capture.py label   --out <dir> --approved-live
 uv run python tests/benchmarks/study_capture.py report --out <dir>                       # offline
 ```
 

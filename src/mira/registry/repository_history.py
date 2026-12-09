@@ -99,11 +99,24 @@ def _error_preview(errors: list[str]) -> dict[str, Any]:
 # A group that failed for one of these reasons failed in transport, or the
 # completion served a different model than the pin. A later batch retries it,
 # so it never enters checkpoint.failed. The pin sentence is the catalog text.
-# The exception code is not in that text, so the router_acp_ marker misses it.
+# The exception code is not in that text, so the kory_* markers miss it.
+# ``router_acp_`` matches failures recorded before the rename.
+_KORY_CODE_STATES = (
+    "seat_exhausted",
+    "workstation_outage",
+    "model_mismatch",
+    "empty_response",
+    "timeout",
+    "bad_response",
+    "lost_context",
+    "failed",
+    "tracing_unavailable",
+)
 _RETRYABLE_MARKERS = (
     "workstation_outage",
     "Router workstation outage",
     "Router completion failed",
+    *(f"kory_{state}" for state in _KORY_CODE_STATES),
     "router_acp_",
     "import worker:",
     "no_worker_before_deadline",

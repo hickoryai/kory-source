@@ -31,7 +31,8 @@ from typing import Any
 
 from mira.config import FilterConfig, LLMConfig, MiraConfig, ReviewConfig
 from mira.core.engine import ReviewEngine
-from mira.llm.router_acp import UNPINNED_MODELS, RouterTransportError
+from mira.legacy_names import is_kory_provider
+from mira.llm.kory import UNPINNED_MODELS, RouterTransportError
 
 from .parity_judge import GREPTILE, KORY, judge_unit, rescore_unit
 from .parity_snapshot import (
@@ -205,7 +206,7 @@ def _comment_record(comment: Any) -> dict:
 
 def _current_attribution() -> str:
     try:
-        from mira.llm.router_acp import attribution_key
+        from mira.llm.kory import attribution_key
     except Exception:
         return ""
     return attribution_key.get()
@@ -391,7 +392,7 @@ def exclude_reviewer_families(llm: Any, families: set[str]) -> Any:
     The relay has no way to keep ``auto`` routing out of a family, so the harness
     checks every reply. A reply whose actual model is in ``families`` or is
     ``unknown`` is logged as a failed ``excluded_family`` call (its seat session
-    counts) and re-requested, at most ``router_acp_max_retries`` times per call.
+    counts) and re-requested, at most ``kory_max_retries`` times per call.
     After that the call fails like any other failed seat call.
     """
     inner = getattr(llm, "_transport", None)
@@ -399,7 +400,7 @@ def exclude_reviewer_families(llm: Any, families: set[str]) -> Any:
     if inner is None or complete_raw is None:
         return llm
     from mira.exceptions import NonRetriableLLMError
-    from mira.llm.router_acp import RouterTransportError
+    from mira.llm.kory import RouterTransportError
 
     async def _checked(request: dict[str, Any]) -> dict[str, Any]:
         payload = await inner(request)
@@ -420,7 +421,7 @@ def exclude_reviewer_families(llm: Any, families: set[str]) -> Any:
             except NonRetriableLLMError as exc:
                 cause = exc.__cause__
                 excluded = isinstance(cause, RouterTransportError) and cause.kind == EXCLUDED_STATE
-                if not excluded or retries >= llm.config.router_acp_max_retries:
+                if not excluded or retries >= llm.config.kory_max_retries:
                     raise
                 retries += 1
 
@@ -496,7 +497,7 @@ class _NoRegistrySearch:
     The A/B measures the prompt block. The live search has no as-of filter, so
     in ``registry_on`` it could return decisions approved after Greptile's
     review, and in ``registry_off`` it would leak the registry into the off arm.
-    Since HAI-12817 a router-acp seat can call tools, so the harness answers
+    Since HAI-12817 a kory seat can call tools, so the harness answers
     the call itself. ``read_file`` and ``grep_repo`` go to the real executor.
     """
 
@@ -542,15 +543,15 @@ def install_arm(arm: str) -> None:
 
 def _seat_calls(attribution: str) -> list[dict]:
     try:
-        from mira.llm.router_acp import RouterAcpProvider
+        from mira.llm.kory import KoryProvider
     except Exception:
         return []
-    return [dict(e) for e in RouterAcpProvider.call_log if e.get("attribution") == attribution]
+    return [dict(e) for e in KoryProvider.call_log if e.get("attribution") == attribution]
 
 
 def _set_attribution(value: str) -> Any:
     try:
-        from mira.llm.router_acp import attribution_key
+        from mira.llm.kory import attribution_key
     except Exception:
         return None
     return attribution_key.set(value)
@@ -559,24 +560,24 @@ def _set_attribution(value: str) -> Any:
 def _reset_attribution(token: Any) -> None:
     if token is None:
         return
-    from mira.llm.router_acp import attribution_key
+    from mira.llm.kory import attribution_key
 
     attribution_key.reset(token)
 
 
 def make_llm(config: LLMConfig) -> Any:
-    """``create_llm`` refuses router-acp (HAI-12330), so build the relay provider here."""
-    if config.provider in {"router-acp", "router_acp"}:
-        from mira.llm.router_acp import RouterAcpProvider
+    """``create_llm`` refuses kory (HAI-12330), so build the relay provider here."""
+    if is_kory_provider(config.provider):
+        from mira.llm.kory import KoryProvider
 
-        return RouterAcpProvider(config)
+        return KoryProvider(config)
     from mira.llm import create_llm
 
     return create_llm(config)
 
 
 _JUDGE_FRAME = (
-    "You are a model backend running through a router-acp seat.",
+    "You are a model backend running through a kory seat.",
     "The request below is self-contained. Answer it from its own text; do not look for "
     "other instructions, files, or tools.",
     "Return only the requested final answer.",
@@ -587,15 +588,15 @@ _JUDGE_FRAME = (
 def make_judge_llm(config: LLMConfig) -> Any:
     """The judge's relay provider, without the reviewer framing.
 
-    ``RouterAcpProvider`` tells every seat to follow "the Mira review instructions". The
+    ``KoryProvider`` tells every seat to follow "the Mira review instructions". The
     judge prompt has none, and in the first live run Grok went looking for them and
     answered in prose instead of JSON on 30% of units.
     """
-    if config.provider not in {"router-acp", "router_acp"}:
+    if not is_kory_provider(config.provider):
         return make_llm(config)
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
-    class JudgeRouterProvider(RouterAcpProvider):
+    class JudgeRouterProvider(KoryProvider):
         # The judge keeps the extraction and single attempt every earlier run used,
         # so verdicts stay comparable. A judge parse failure stays a judge error.
         strict_final_answer = False
@@ -926,7 +927,7 @@ async def _run_arms(
 
 def _redacted(cfg: LLMConfig) -> dict:
     data = cfg.model_dump()
-    for key in ("api_key", "router_acp_token"):
+    for key in ("api_key", "kory_token"):
         if data.get(key):
             data[key] = ""
     return data

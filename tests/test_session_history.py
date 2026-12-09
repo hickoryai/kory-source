@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mira.llm.router_acp import RouterTransportError
+from mira.llm.kory import RouterTransportError
 from mira.registry.access import AccessDenied
 from mira.registry.db import RegistryDB
 from mira.registry.decision_llm import ClassificationTimeout, DecisionClassifier

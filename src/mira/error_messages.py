@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from mira.legacy_names import canonical_code
+
 
 @dataclass(frozen=True)
 class ErrorMessage:
@@ -123,39 +125,39 @@ LLM_ERROR_MESSAGES: dict[str, ErrorMessage] = {
         full="Codex CLI response did not contain a JSON object: {excerpt}",
         safe="Codex CLI response did not contain a JSON object",
     ),
-    "router_acp_seat_exhausted": ErrorMessage(
+    "kory_seat_exhausted": ErrorMessage(
         full="Router seat exhausted: {detail}",
         safe="Router seat exhausted",
     ),
-    "router_acp_workstation_outage": ErrorMessage(
+    "kory_workstation_outage": ErrorMessage(
         full="Router workstation outage: {detail}",
         safe="Router workstation outage",
     ),
-    "router_acp_model_mismatch": ErrorMessage(
+    "kory_model_mismatch": ErrorMessage(
         full="Pinned model was not used: requested {requested}, actual {actual}",
         safe="Pinned model was not used",
     ),
-    "router_acp_empty_response": ErrorMessage(
+    "kory_empty_response": ErrorMessage(
         full="Router returned no text: {detail}",
         safe="Router returned no text",
     ),
-    "router_acp_failed": ErrorMessage(
+    "kory_failed": ErrorMessage(
         full="Router completion failed: {detail}",
         safe="Router completion failed",
     ),
-    "router_acp_timeout": ErrorMessage(
+    "kory_timeout": ErrorMessage(
         full="Router completion timed out after {seconds}s",
         safe="Router completion timed out",
     ),
-    "router_acp_tracing_unavailable": ErrorMessage(
+    "kory_tracing_unavailable": ErrorMessage(
         full="LLM tracing is required but unavailable: {detail}",
         safe="LLM tracing is required but unavailable",
     ),
-    "router_acp_bad_response": ErrorMessage(
+    "kory_bad_response": ErrorMessage(
         full="Router completion response was not usable: {detail}",
         safe="Router completion response was not usable",
     ),
-    "router_acp_lost_context": ErrorMessage(
+    "kory_lost_context": ErrorMessage(
         full="Router reply ran without the conversation's earlier turns: {detail}",
         safe="Router reply ran without the conversation's earlier turns",
     ),
@@ -172,5 +174,6 @@ def get_error_message(code: str, **kwargs: object) -> tuple[str, str]:
     Raises:
         KeyError: If the error code is not in the catalog.
     """
-    entry = LLM_ERROR_MESSAGES[code]
+    # Persisted rows and older callers may still carry a router_acp_* code.
+    entry = LLM_ERROR_MESSAGES[canonical_code(code)]
     return entry.full.format(**kwargs), entry.safe.format(**kwargs)

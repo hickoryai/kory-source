@@ -106,7 +106,7 @@ async def test_sync_result_and_error_are_preserved(tracing):
 
 def test_exporter_setup_failure_keeps_router_closed(monkeypatch):
     from mira.exceptions import LLMError
-    from mira.llm import router_acp as router
+    from mira.llm import kory as router
 
     def fail(**kwargs):
         raise RuntimeError("synthetic setup failure")
@@ -120,17 +120,17 @@ def test_exporter_setup_failure_keeps_router_closed(monkeypatch):
     monkeypatch.setenv("LLM_OTLP_ENDPOINT", "https://collector.example/v1/traces")
     with pytest.raises(LLMError) as raised:
         router._shared_tracer()
-    assert raised.value.code == "router_acp_tracing_unavailable"
+    assert raised.value.code == "kory_tracing_unavailable"
     assert router._tracing_ready is False
     assert otlp._provider is None
 
 
 async def test_concurrent_router_calls_each_export_an_isolated_span(tracing, monkeypatch):
     from mira.config import LLMConfig
-    from mira.llm import router_acp as router
+    from mira.llm import kory as router
 
     exporter, _ = tracing
-    monkeypatch.delenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", raising=False)
+    monkeypatch.delenv("MIRA_KORY_ALLOW_UNTRACED", raising=False)
     monkeypatch.setenv("MIRA_TRACING_MODULE", "mira.tracing.otlp")
     monkeypatch.setenv("LLM_OTLP_ENDPOINT", "https://collector.example/v1/traces")
     # The fixture already initialized the adapter with its in-memory exporter.
@@ -148,8 +148,8 @@ async def test_concurrent_router_calls_each_export_an_isolated_span(tracing, mon
         return {"text": prompt, "actual_model": "example/model"}
 
     async def complete(text):
-        provider = router.RouterAcpProvider(
-            LLMConfig(provider="router-acp", model="auto"), transport=transport, relay=False
+        provider = router.KoryProvider(
+            LLMConfig(provider="kory", model="auto"), transport=transport, relay=False
         )
         return await provider.complete([{"role": "user", "content": text}], json_mode=False)
 

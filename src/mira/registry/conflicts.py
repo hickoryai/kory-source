@@ -12,6 +12,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from mira.legacy_names import is_kory_provider
 from mira.registry.model import CONFLICT_RELATIONS
 
 logger = logging.getLogger(__name__)
@@ -95,14 +96,14 @@ def seat_judge(llm: Any) -> Judge:
 def requester_judge() -> Judge:
     """Judge on the running review job's requester seats.
 
-    Router-acp calls have no stored relay, so outside a review-API job there
+    Kory calls have no stored relay, so outside a review-API job there
     is no seat and the judge raises ``seat_provider_unconfigured``. The
     registry already records that as ``conflict_check = failed``.
     """
 
     async def _judge(new: dict, existing: dict) -> dict:
         from mira.exceptions import LLMError
-        from mira.llm.router_acp import job_llm
+        from mira.llm.kory import job_llm
 
         llm = job_llm.get()
         if llm is None:
@@ -120,7 +121,7 @@ def default_judge() -> Judge | None:
         from mira.llm import create_llm
 
         llm_config = llm_config_for("review", load_config().llm)
-        if llm_config.provider in {"router-acp", "router_acp"}:
+        if is_kory_provider(llm_config.provider):
             return requester_judge()
         return seat_judge(create_llm(llm_config))
     except Exception as exc:

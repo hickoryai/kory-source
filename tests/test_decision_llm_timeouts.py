@@ -10,7 +10,7 @@ from collections import Counter
 import pytest
 
 from mira.config import LLMConfig
-from mira.llm.router_acp import RouterAcpProvider, RouterTransportError
+from mira.llm.kory import KoryProvider, RouterTransportError
 from mira.registry.db import RegistryDB
 from mira.registry.decision_llm import DecisionClassifier, passage_hash
 from mira.registry.decision_passages import Passage
@@ -18,7 +18,7 @@ from mira.registry.service import Registry
 
 
 class Router:
-    """Router-acp transport whose failures are selected from prompt passages."""
+    """Kory transport whose failures are selected from prompt passages."""
 
     def __init__(
         self,
@@ -55,7 +55,7 @@ class Router:
             await asyncio.sleep(0.01)
             if self.fail_worker_timeout:
                 # The seat worker reports a prompt timeout as a failed completion,
-                # not as router_acp_timeout. Kind stays router_failed.
+                # not as kory_timeout. Kind stays router_failed.
                 raise RouterTransportError(
                     "import worker: timeout: http 504: session/prompt: session/prompt timed out",
                     kind="router_failed",
@@ -64,8 +64,8 @@ class Router:
                 self.timeout_at_or_below is not None
                 and request["body"]["timeout_seconds"] <= self.timeout_at_or_below
             ):
-                # This is transformed by RouterAcpProvider into the real
-                # ``router_acp_timeout`` error the classifier must recognize.
+                # This is transformed by KoryProvider into the real
+                # ``kory_timeout`` error the classifier must recognize.
                 raise RouterTransportError("synthetic timeout", kind="timeout")
             if self.fail_text and any(self.fail_text in item["text"] for item in passages):
                 raise RuntimeError("synthetic non-timeout router failure")
@@ -92,7 +92,7 @@ class Router:
 
 
 def classifier(tmp_path, router: Router, **kwargs) -> DecisionClassifier:
-    provider = RouterAcpProvider(
+    provider = KoryProvider(
         LLMConfig(model="test/pinned"), transport=router.transport, tracer=router.trace, relay=False
     )
     return DecisionClassifier(
@@ -352,10 +352,10 @@ def test_shortened_worker_timeout_uses_loaded_seat_timeout_without_a_supplied_pr
     monkeypatch.setattr(subject, "_provider", lambda **kwargs: built)
 
     class _LLM:
-        router_acp_timeout_seconds = 900
-        router_acp_url = "https://router.example"
-        router_acp_token = "token"
-        router_acp_session = None
+        kory_timeout_seconds = 900
+        kory_url = "https://router.example"
+        kory_token = "token"
+        kory_session = None
 
     class _Cfg:
         llm = _LLM()

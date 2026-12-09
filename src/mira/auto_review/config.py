@@ -114,14 +114,14 @@ def trial_mira_config() -> MiraConfig:
     ``auto`` so the router can fall through the skill route.
     """
     llm = LLMConfig(
-        provider="router-acp",
+        provider="kory",
         model="auto",
         review_model="auto",
         indexing_model="auto",
         security_model="auto",
-        router_acp_conversations=True,
-        router_acp_timeout_seconds=CALL_TIMEOUT_SECONDS,
-        router_acp_priority="review",
+        kory_conversations=True,
+        kory_timeout_seconds=CALL_TIMEOUT_SECONDS,
+        kory_priority="review",
     )
     review = ReviewConfig(
         auto_resolve_conversations=False,

@@ -12,8 +12,8 @@ import pytest
 
 from mira.registry.db import RegistryDB
 from mira.registry.imports import Candidate
+from mira.registry.kory_export import export_kory
 from mira.registry.model import RegistryError
-from mira.registry.router_acp_export import export_router_acp
 from mira.registry.service import Registry
 from mira.registry.session_history import SessionHistoryImporter, main
 from tests import registry_policy as rp
@@ -183,7 +183,7 @@ def state(tmp_path):
 
 
 def _export(root, org_a, out, **kwargs):
-    return export_router_acp(
+    return export_kory(
         state_dir=root,
         cwd_prefixes=[str(org_a)],
         user=USER,
@@ -316,7 +316,7 @@ def test_reusing_an_export_folder_with_other_filters_is_refused(state):
     out = tmp_path / "export"
     _export(root, org_a, out)
     with pytest.raises(RegistryError, match="use a new --out"):
-        export_router_acp(
+        export_kory(
             state_dir=root, cwd_prefixes=[str(tmp_path / "work")], user=USER, out=out, repo=REPO
         )
 
@@ -325,7 +325,7 @@ def test_reusing_an_export_folder_with_other_filters_is_refused(state):
 def test_prefix_must_name_a_folder(state, prefix):
     root, _, tmp_path = state
     with pytest.raises(RegistryError, match="cwd-prefix"):
-        export_router_acp(
+        export_kory(
             state_dir=root, cwd_prefixes=[prefix] if prefix else [], user=USER, out=tmp_path / "o"
         )
 
@@ -352,7 +352,7 @@ def test_reads_while_a_writer_holds_the_database(state):
 def test_cli_exports_and_requires_a_prefix(state, capsys):
     root, org_a, tmp_path = state
     out = tmp_path / "export"
-    args = ["export-router-acp", "--state-dir", str(root), "--user", USER, "--out", str(out)]
+    args = ["export-kory", "--state-dir", str(root), "--user", USER, "--out", str(out)]
     with pytest.raises(SystemExit):
         main(args)
     capsys.readouterr()
@@ -442,3 +442,38 @@ def test_export_creates_missing_parent_folders(state):
     report = _export(root, org_a, out)
     assert report["bundle"] == str(out / "bundles" / "0001")
     assert (out / "cursor.json").is_file()
+
+
+def test_deprecated_export_router_acp_subcommand_still_works(state, capsys, caplog):
+    root, org_a, tmp_path = state
+    out = tmp_path / "export"
+    args = ["--state-dir", str(root), "--user", USER, "--out", str(out), "--cwd-prefix", str(org_a)]
+    with caplog.at_level("WARNING", logger="mira.deprecation"):
+        assert main(["export-router-acp", *args, "--repo", REPO]) == 0
+    assert json.loads(capsys.readouterr().out)["sessions_exported"] == 3
+    assert "export-router-acp is deprecated; use export-kory" in caplog.text
+
+
+def test_default_state_dir_mirrors_the_kory_cli(tmp_path):
+    from mira.registry.kory_export import default_state_dir
+
+    state = tmp_path / ".local" / "state"
+    # A fresh machine uses the kory folder.
+    assert default_state_dir(tmp_path) == state / "kory"
+    # Sessions are never migrated: an existing legacy folder stays the store,
+    # even once the kory folder exists for other files.
+    (state / "kory").mkdir(parents=True)
+    assert default_state_dir(tmp_path) == state / "kory"
+    (state / "router-acp").mkdir()
+    assert default_state_dir(tmp_path) == state / "router-acp"
+
+
+def test_cli_state_dir_defaults_to_the_kory_cli_folder(state, monkeypatch, capsys):
+    root, org_a, tmp_path = state
+    from mira.registry import kory_export
+
+    monkeypatch.setattr(kory_export, "default_state_dir", lambda: root)
+    out = tmp_path / "export"
+    args = ["export-kory", "--user", USER, "--out", str(out), "--cwd-prefix", str(org_a)]
+    assert main([*args, "--repo", REPO]) == 0
+    assert json.loads(capsys.readouterr().out)["sessions_exported"] == 3

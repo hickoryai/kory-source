@@ -9,7 +9,7 @@ import time
 import pytest
 
 from mira.config import LLMConfig
-from mira.llm.router_acp import RouterAcpProvider
+from mira.llm.kory import KoryProvider
 from mira.registry import decision_llm
 from mira.registry.db import RegistryDB
 from mira.registry.decision_llm import DecisionClassifier
@@ -72,7 +72,7 @@ class Router:
 
 
 def classifier(tmp_path, router: Router, **kwargs):
-    supplied = RouterAcpProvider(
+    supplied = KoryProvider(
         LLMConfig(model="test/pinned"), transport=router.transport, tracer=router.trace, relay=False
     )
     return DecisionClassifier(

@@ -34,6 +34,8 @@ from math import sqrt
 from pathlib import Path
 from typing import Any, cast
 
+from mira.legacy_names import env as kory_env
+
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -47,7 +49,7 @@ JUDGE_MODEL = "grok@59aa6fc18f3f4b929dd9d59a6f3bfc11/grok-4.7"
 SEED = 11607
 ARM = "registry_off"
 RELAY = "3ed531ed098f"
-LABEL_ATTEMPTS = 3  # 1 call + router_acp_max_retries (2)
+LABEL_ATTEMPTS = 3  # 1 call + kory_max_retries (2)
 
 # Ticket ledger (STEP2_RESULT / SPEND_RECEIPT): 300 total, 94 used, 119 reserve, 87 unallocated.
 LEDGER = {"global_cap": 300, "used": 94, "reserve": 119, "unallocated": 87}
@@ -238,11 +240,7 @@ def verify_runtime(
         raise StudyError(f"checkout is at {head}, manifest is frozen at {manifest['head']}")
     if git("status", "--porcelain", "--untracked-files=no"):
         raise StudyError("tracked files are modified; the code under test is not the manifest head")
-    entry = (
-        relay_entry
-        if relay_entry is not None
-        else os.environ.get("MIRA_ROUTER_ACP_RELAY_ENTRY", "")
-    )
+    entry = relay_entry if relay_entry is not None else (kory_env("MIRA_KORY_RELAY_ENTRY") or "")
     release = f"/releases/{manifest['config']['relay']}/"
     if not entry or release not in entry or not Path(entry).is_file():
         raise StudyError(
@@ -377,7 +375,7 @@ class CaptureMeter:
         raise SeatBudgetExhausted(f"study_stop: {reason}: {detail}")
 
     def guard(self, llm: Any) -> Any:
-        from .critique_replay import LEAK_MARKER
+        from .critique_replay import has_leak
         from .parity_runner import EXCLUDED_STATE, SeatBudgetExhausted
 
         inner = getattr(llm, "_transport", None)
@@ -385,7 +383,7 @@ class CaptureMeter:
             raise StudyError("unmetered transport: the capture provider has no _transport to meter")
 
         async def _metered(request: dict[str, Any]) -> dict[str, Any]:
-            from mira.llm.router_acp import RouterTransportError
+            from mira.llm.kory import RouterTransportError
 
             if self.state.stop:
                 raise SeatBudgetExhausted(f"study_stop: {self.state.stop}")
@@ -413,7 +411,7 @@ class CaptureMeter:
             actual = str(payload.get("actual_model") or "unknown")
             if actual != self.model:
                 self._stop("model_pin_failure", f"{self.model} answered by {actual}")
-            if LEAK_MARKER in str(payload.get("text") or ""):
+            if has_leak(str(payload.get("text") or "")):
                 self._stop("leak_detected", "capture reply")
             return payload
 
@@ -1156,13 +1154,13 @@ def cmd_capture(args: argparse.Namespace) -> int:  # pragma: no cover - live onl
 
     cli = _hickory_cli()
     cli._isolate_index("")
-    os.environ.setdefault("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    os.environ.setdefault("MIRA_KORY_ALLOW_UNTRACED", "1")
     from .parity_runner import ParityConfig, run_parity
     from .parity_snapshot import load_units
 
-    url = os.environ.get("MIRA_ROUTER_ACP_URL", f"http://127.0.0.1:{cli.LOOPBACK_PORT}")
-    token = os.environ.get("MIRA_ROUTER_ACP_TOKEN") or os.urandom(16).hex()
-    os.environ["MIRA_ROUTER_ACP_TOKEN"] = token
+    url = kory_env("MIRA_KORY_URL") or f"http://127.0.0.1:{cli.LOOPBACK_PORT}"
+    token = kory_env("MIRA_KORY_TOKEN") or os.urandom(16).hex()
+    os.environ["MIRA_KORY_TOKEN"] = token
     dev = {
         u.unit_id: u for u in load_units(json.loads(Path(args.manifest).read_text()), "development")
     }
@@ -1173,8 +1171,8 @@ def cmd_capture(args: argparse.Namespace) -> int:  # pragma: no cover - live onl
         manifest["budget"]["label_reservations"],
     )
     cfg = ParityConfig(
-        reviewer_llm=cli._llm("router-acp", REVIEWER_MODEL, url, token, "review"),
-        judge_llm=cli._llm("router-acp", JUDGE_MODEL, url, token, "review"),
+        reviewer_llm=cli._llm("kory", REVIEWER_MODEL, url, token, "review"),
+        judge_llm=cli._llm("kory", JUDGE_MODEL, url, token, "review"),
         runs=manifest["config"]["runs"],
         arms=(ARM,),
         seed=SEED,
@@ -1201,10 +1199,10 @@ def cmd_capture(args: argparse.Namespace) -> int:  # pragma: no cover - live onl
         if log is not None:
             log.close()
     _write_once(out / "capture-run.json", art)
-    from .critique_replay import LEAK_MARKER
+    from .critique_replay import has_leak
 
     cap = out / "private" / "capture.jsonl"
-    if cap.exists() and LEAK_MARKER in cap.read_text():
+    if cap.exists() and has_leak(cap.read_text()):
         _write_once(out / "STOP.json", {"reason": "leak_detected", "detail": "capture"})
     print(json.dumps(ledger.as_dict(), indent=2))
     return 0
@@ -1252,10 +1250,10 @@ def cmd_label(args: argparse.Namespace) -> int:  # pragma: no cover - live only
     diffs = _refetch_diffs(manifest, run_artifact, dev, out)
     cli = _hickory_cli()
     cli._isolate_index("")
-    os.environ.setdefault("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
-    url = os.environ.get("MIRA_ROUTER_ACP_URL", f"http://127.0.0.1:{cli.LOOPBACK_PORT}")
-    token = os.environ.get("MIRA_ROUTER_ACP_TOKEN") or os.urandom(16).hex()
-    os.environ["MIRA_ROUTER_ACP_TOKEN"] = token
+    os.environ.setdefault("MIRA_KORY_ALLOW_UNTRACED", "1")
+    url = kory_env("MIRA_KORY_URL") or f"http://127.0.0.1:{cli.LOOPBACK_PORT}"
+    token = kory_env("MIRA_KORY_TOKEN") or os.urandom(16).hex()
+    os.environ["MIRA_KORY_TOKEN"] = token
     ledger = StudyLedger(
         out / "ledger.jsonl",
         manifest["budget"]["capture_pool"],
@@ -1263,7 +1261,7 @@ def cmd_label(args: argparse.Namespace) -> int:  # pragma: no cover - live only
     )
     state = LiveState()
     judge = guard(
-        make_judge_llm(cli._llm("router-acp", JUDGE_MODEL, url, token, "review")),
+        make_judge_llm(cli._llm("kory", JUDGE_MODEL, url, token, "review")),
         cast(Any, ledger.label_meter()),  # duck-typed spend(label), like ReplayMeter
         state,
         JUDGE_MODEL,

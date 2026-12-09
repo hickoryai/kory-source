@@ -6,6 +6,7 @@ from __future__ import annotations
 # circular import: mira.llm.__init__ imports mira.config which imports
 # mira.exceptions.
 from mira.error_messages import get_error_message
+from mira.legacy_names import canonical_code
 
 
 class MiraError(Exception):
@@ -40,7 +41,7 @@ class LLMError(MiraError):
     """
 
     def __init__(self, code: str, **kwargs: object) -> None:
-        self._code = code
+        self._code = canonical_code(code)
         self._full, self._safe = get_error_message(code, **kwargs)
         super().__init__(self._full)
 

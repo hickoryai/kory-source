@@ -70,7 +70,7 @@ def seat_transport(
     store: AutoReviewStore, request_id: str
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
     """Park one relay body, including conversation id and close, until answered."""
-    from mira.llm.router_acp import RouterTransportError
+    from mira.llm.kory import RouterTransportError
 
     async def transport(request: dict[str, Any]) -> dict[str, Any]:
         body = request.get("body") or {}
@@ -139,10 +139,10 @@ def _answered_payload(work: AutoReviewWork) -> dict[str, Any]:
 def build_trial_engine(provider: ReadOnlySnapshotProvider, transport: Callable[..., Any]) -> Any:
     """Agentic tools on, conversations on, registry off. Does not call ``load_config``."""
     from mira.core.engine import ReviewEngine
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
     config = trial_mira_config()
-    llm = RouterAcpProvider(config.llm, transport=transport, relay=False)
+    llm = KoryProvider(config.llm, transport=transport, relay=False)
     return ReviewEngine(
         config=config,
         llm=llm,
@@ -217,7 +217,7 @@ async def execute_request(
         req.id,
         max(0, time.time() - req.created_at),
     )
-    from mira.llm.router_acp import review_skill_line
+    from mira.llm.kory import review_skill_line
 
     role = req.role if req.role in ROLE_SKILL else DEFAULT_ROLE
     skill_token = review_skill_line.set(None)

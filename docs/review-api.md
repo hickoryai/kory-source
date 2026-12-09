@@ -15,7 +15,7 @@ API.
 
 Kory Source runs no model inference for these reviews. Each model call the
 review needs is handed back to the client that submitted the job as a
-pending work item. The client runs the prompt on its own router-acp seats
+pending work item. The client runs the prompt on its own kory seats
 and posts the completion back (see [Requester work](#requester-work)). A
 client that never answers gets `model_timeout`, never findings.
 
@@ -340,12 +340,12 @@ Failure codes (`error.code`):
 | `pr_not_found`, `repo_not_installed`, `github_unavailable` | GitHub lookup failed during capture. |
 | `diff_unavailable` | GitHub could not compare the base and head commits. |
 | `diff_incomplete` | GitHub returned fewer files than the PR changes (over the 300-file compare limit). The service will not report partial coverage as a full review. |
-| `seat_exhausted` | The client posted `seat_exhausted` on every attempt (first try plus `llm.router_acp_max_retries`). Retry later. |
+| `seat_exhausted` | The client posted `seat_exhausted` on every attempt (first try plus `llm.kory_max_retries`). Retry later. |
 | `workstation_outage` | The client posted `workstation_outage` on every attempt. Retry after it recovers. |
 | `model_timeout` | A work item got no answer within its `timeout_seconds`, or the client posted `timeout`. |
 | `model_mismatch` | A pinned model was not the model that ran: the client posted `model_mismatch`, or its `actual_model` differs from the pin. |
 | `model_call_failed` | Any other failed or unparseable model reply, including empty text. |
-| `seat_provider_unconfigured` | The deployment is not configured for router-acp. There is no fallback. |
+| `seat_provider_unconfigured` | The deployment is not configured for the `kory` provider. There is no fallback. |
 | `deadline_exceeded` | The job ran past its `deadline_at`. Pending work is expired. |
 | `write_blocked` | The engine tried to write to GitHub and was refused. This is a bug; report it. |
 | `review_failed` | The engine failed for another reason, such as an unparseable diff. |
@@ -367,8 +367,8 @@ several minutes. Stop after the job's `deadline_at`.
 ## Requester work
 
 Kory Source does not call a relay for API reviews. It does not call
-`POST /api/agent/llm-complete` and does not read `MIRA_ROUTER_ACP_URL`,
-`MIRA_ROUTER_ACP_TOKEN`, or `MIRA_ROUTER_ACP_SESSION`, even when they are set.
+`POST /api/agent/llm-complete` and does not read `MIRA_KORY_URL`,
+`MIRA_KORY_TOKEN`, or `MIRA_KORY_SESSION`, even when they are set.
 Each attempt of each logical model call is one work item:
 
 ```json
@@ -383,8 +383,8 @@ Each attempt of each logical model call is one work item:
   model answers.
 - `model` is the requested router model: `auto`, or a pin such as
   `grok/grok-4.6`. `auto`, `default`, `router-default`, and
-  `router-acp-default` are unpinned.
-- `timeout_seconds` is `llm.router_acp_timeout_seconds` (default 900),
+  `kory-default` (or the deprecated `router-acp-default`) are unpinned.
+- `timeout_seconds` is `llm.kory_timeout_seconds` (default 900),
   counted from when the item was created.
 - Run the prompt with `priority: review`. Priority is not a field on the item.
 - Several items may be pending at once (walkthrough, review chunks, security
@@ -428,7 +428,7 @@ What the server does with an answer:
   `actual_model` differs, the call fails `model_mismatch`. The server never
   substitutes a model.
 - `seat_exhausted` or `workstation_outage`: counts as one attempt. While
-  `llm.router_acp_max_retries` allows, a new item with a new `work_id`
+  `llm.kory_max_retries` allows, a new item with a new `work_id`
   appears after a short backoff. When attempts run out the job fails with
   that code.
 - `timeout` or `model_mismatch`: the call fails at once. `timeout` becomes
@@ -453,16 +453,16 @@ Open it with the same bearer token, or in a browser with a dashboard login.
 
 ## Models
 
-Every model role (review, indexing, security) uses the router-acp seat
+Every model role (review, indexing, security) uses the kory seat
 provider, run by the requester through [Requester work](#requester-work).
 The job fails with `seat_provider_unconfigured` if `llm.provider` is not
-`router-acp`; there is no cloud-key or local fallback. Ensemble sampling,
+`kory`; there is no cloud-key or local fallback. Ensemble sampling,
 tool calling, and cross-PR overlap detection are off for API reviews. Seat
-retries follow `llm.router_acp_max_retries`. Registry contradiction checks
+retries follow `llm.kory_max_retries`. Registry contradiction checks
 during a job are work items on the same job.
 
 GitHub webhook reviews, push indexing, and PR commands have no requester.
-When `llm.provider` is `router-acp` they fail with
+When `llm.provider` is `kory` they fail with
 `seat_provider_unconfigured` before any GitHub write.
 
 ## Server execution
@@ -472,9 +472,9 @@ Kory Source, so a CI job or a push guard needs no seat and no relay of its
 own. It is off unless `MIRA_REVIEW_API_SERVER_EXECUTION=1`; until then a
 server-mode submission returns `503 server_execution_unavailable`.
 
-- When `llm.provider` is `router-acp`, each call is still recorded as a work
+- When `llm.provider` is `kory`, each call is still recorded as a work
   row and is answered by the router seat the service owns on its host (the
-  bundled `router-acp` with a mounted configuration holding at least one
+  bundled `kory` router with a mounted configuration holding at least one
   account; see the README's "Reviewing inside the service"). With no usable
   seat the job fails with `seat_provider_unconfigured`. The seat failure
   states map to the same job error codes as requester work.

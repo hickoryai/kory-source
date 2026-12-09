@@ -1,18 +1,18 @@
 #!/usr/bin/env python
-"""Run the held-out Hickory fixtures through one router-acp seat.
+"""Run the held-out Hickory fixtures through one kory seat.
 
-The serving relay is not used. Set MIRA_ROUTER_ACP_RELAY_ENTRY to the
+The serving relay is not used. Set MIRA_KORY_RELAY_ENTRY to the
 loopback module that imports the same completion code and listens on
 127.0.0.1. Golden Greptile comments stay in the manifest and are not passed
 to ReviewEngine.
 
-MIRA_ROUTER_ACP_BENCH_LIMIT=1 reviews the first held-out PR only and writes
+MIRA_KORY_BENCH_LIMIT=1 reviews the first held-out PR only and writes
 the summary under /tmp.
 
 Run this on the box that owns the relay. The harness constructs
-RouterAcpProvider directly with that box's loopback URL. Kory Source stores
+KoryProvider directly with that box's loopback URL. Kory Source stores
 no relay URL for reviews (HAI-12330): the review API hands each call to the
-client that submitted the job, and create_llm("router-acp") refuses calls.
+client that submitted the job, and create_llm("kory") refuses calls.
 """
 
 from __future__ import annotations
@@ -36,16 +36,17 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 os.environ.setdefault("MIRA_INDEX_DIR", "/tmp/kory-source-benchmark-indexes")
 # This run has no trace collector. A production call without the endpoint fails closed.
-os.environ["MIRA_ROUTER_ACP_ALLOW_UNTRACED"] = "1"
+os.environ["MIRA_KORY_ALLOW_UNTRACED"] = "1"
 
 from benchmarks import runner  # noqa: E402
 from benchmarks.judge import prf1  # noqa: E402
 from mira.config import FilterConfig, LLMConfig, MiraConfig, ReviewConfig  # noqa: E402
-from mira.llm.router_acp import RouterAcpProvider, attribution_key  # noqa: E402
+from mira.legacy_names import env as kory_env  # noqa: E402
+from mira.llm.kory import KoryProvider, attribution_key  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "manifest.json"
-LOOPBACK_PORT = int(os.environ.get("MIRA_ROUTER_ACP_PORT", "8799"))
+LOOPBACK_PORT = int(kory_env("MIRA_KORY_PORT") or "8799")
 
 
 def _mean(values: list[float]) -> float | None:
@@ -97,20 +98,22 @@ def _wait_for_port(port: int) -> None:
 
 
 def _start_loopback(token: str) -> tuple[subprocess.Popen | None, object | None]:
-    entry = os.environ.get("MIRA_ROUTER_ACP_RELAY_ENTRY", "").strip()
+    entry = (kory_env("MIRA_KORY_RELAY_ENTRY") or "").strip()
     if not entry:
         return None, None
     env = os.environ.copy()
     env["PORT"] = str(LOOPBACK_PORT)
+    env["MIRA_KORY_TOKEN"] = token
+    # The loopback relay reads the token under its older name.
     env["MIRA_ROUTER_ACP_TOKEN"] = token
-    log = open("/tmp/router-acp-loopback.log", "w", encoding="utf-8")  # noqa: SIM115
+    log = open("/tmp/kory-loopback.log", "w", encoding="utf-8")  # noqa: SIM115
     return subprocess.Popen(["node", entry], env=env, stdout=log, stderr=subprocess.STDOUT), log
 
 
 def _call_stats(urls: list[str]) -> dict:
     rows = []
     for url in urls:
-        entries = [item for item in RouterAcpProvider.call_log if item.get("attribution") == url]
+        entries = [item for item in KoryProvider.call_log if item.get("attribution") == url]
         rows.append(
             {
                 "pr_url": url,
@@ -119,9 +122,7 @@ def _call_stats(urls: list[str]) -> dict:
                 "label": "LLM calls per PR (review + judge)",
             }
         )
-    models = Counter(
-        str(item.get("actual_model") or "unknown") for item in RouterAcpProvider.call_log
-    )
+    models = Counter(str(item.get("actual_model") or "unknown") for item in KoryProvider.call_log)
     return {
         "per_pr": rows,
         "llm_calls_mean": _mean([float(row["llm_calls"]) for row in rows]),
@@ -146,12 +147,12 @@ async def _run(limit: int, url: str) -> dict:
     ]
     config = MiraConfig(
         llm=LLMConfig(
-            provider="router-acp",
+            provider="kory",
             model="auto",
-            router_acp_url=url,
-            router_acp_token=os.environ["MIRA_ROUTER_ACP_TOKEN"],
-            router_acp_priority="review",
-            router_acp_max_retries=2,
+            kory_url=url,
+            kory_token=os.environ["MIRA_KORY_TOKEN"],
+            kory_priority="review",
+            kory_max_retries=2,
             temperature=0.0,
         ),
         filter=FilterConfig(),
@@ -166,9 +167,9 @@ async def _run(limit: int, url: str) -> dict:
         finally:
             attribution_key.reset(token)
 
-    runner.LLMProvider = RouterAcpProvider
+    runner.LLMProvider = KoryProvider
     runner._run_one = _with_attribution
-    RouterAcpProvider.call_log.clear()
+    KoryProvider.call_log.clear()
 
     with tempfile.TemporaryDirectory(prefix="hickory-router-benchmark-") as temp_dir:
         fixture_path = Path(temp_dir) / "ground_truth.json"
@@ -179,7 +180,7 @@ async def _run(limit: int, url: str) -> dict:
             config=config,
             judge_model="auto",
             concurrency=1,
-            label="hickory-router-acp-held-out",
+            label="hickory-kory-held-out",
         )
     urls = [item["pr_url"] for item in held_out]
     durations = [float(row["duration_s"]) for row in report["prs"]]
@@ -189,7 +190,7 @@ async def _run(limit: int, url: str) -> dict:
     lost = baseline["f1_mean"] is not None and seat_f1 < float(baseline["f1_mean"])
     return {
         "schema_version": 1,
-        "provider": "router-acp",
+        "provider": "kory",
         "judge_model": "auto",
         "judge_note": "The judge also ran on a seat. The Codex baseline judged with codex-default.",
         "runs": 1,
@@ -235,19 +236,19 @@ def _place(src: Path, dest: Path) -> None:
 def _redact_relay_token(path: Path) -> None:
     payload = json.loads(path.read_text())
     llm = payload.get("config", {}).get("llm")
-    if isinstance(llm, dict) and llm.get("router_acp_token"):
-        llm["router_acp_token"] = ""
+    if isinstance(llm, dict) and llm.get("kory_token"):
+        llm["kory_token"] = ""
         path.write_text(json.dumps(payload, indent=2) + "\n")
 
 
 def main() -> int:
-    limit = int(os.environ.get("MIRA_ROUTER_ACP_BENCH_LIMIT", "0"))
-    url = os.environ.get("MIRA_ROUTER_ACP_URL", f"http://127.0.0.1:{LOOPBACK_PORT}")
+    limit = int(kory_env("MIRA_KORY_BENCH_LIMIT") or "0")
+    url = kory_env("MIRA_KORY_URL") or f"http://127.0.0.1:{LOOPBACK_PORT}"
     if ":8790" in url:
         raise SystemExit("refusing the serving relay port; use the loopback entry")
-    token = os.environ.get("MIRA_ROUTER_ACP_TOKEN") or os.urandom(16).hex()
-    os.environ["MIRA_ROUTER_ACP_TOKEN"] = token
-    os.environ["MIRA_ROUTER_ACP_URL"] = url
+    token = kory_env("MIRA_KORY_TOKEN") or os.urandom(16).hex()
+    os.environ["MIRA_KORY_TOKEN"] = token
+    os.environ["MIRA_KORY_URL"] = url
     proc, log = _start_loopback(token)
     try:
         if proc is not None:
@@ -264,11 +265,11 @@ def main() -> int:
             log.close()
     report = summary.pop("report")
     if limit:
-        destination = Path("/tmp/router-acp-smoke.json")
-        raw_destination = Path("/tmp/router-acp-smoke-run.json")
+        destination = Path("/tmp/kory-smoke.json")
+        raw_destination = Path("/tmp/kory-smoke-run.json")
     else:
-        destination = HERE / "router-acp-held-out.json"
-        raw_destination = HERE / "router-acp-held-out-run.json"
+        destination = HERE / "kory-held-out.json"
+        raw_destination = HERE / "kory-held-out-run.json"
     artifact = Path(report["artifact"])
     if artifact.is_file():
         _place(artifact, raw_destination)

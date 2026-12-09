@@ -9,7 +9,7 @@ from mira.config import load_config
 from mira.index.indexer import index_diff, index_repo
 from mira.index.store import IndexStore
 from mira.llm import create_llm
-from mira.llm.router_acp import refuse_unrequested_seat
+from mira.llm.kory import refuse_unrequested_seat
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ async def run_incremental_index(
     config = load_config()
     from mira.dashboard.models_config import llm_config_for
 
-    # No requester owns a router-acp seat for push indexing.
+    # No requester owns a kory seat for push indexing.
     try:
         refuse_unrequested_seat(config.llm, "push indexing")
     except Exception as exc:

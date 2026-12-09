@@ -1,0 +1,1234 @@
+"""LLM provider that sends one prompt to a kory seat through the relay.
+
+Public interface for later callers (indexing relink, reviews, the benchmark):
+
+* ``KoryProvider`` implements ``LLMProviderProtocol``.
+* ``complete``, ``complete_with_tools``, ``review``, and ``walkthrough``
+  return a string.
+* ``complete_agentic`` is a JSON tool-call adapter. Each step is
+  one ordinary completion: the prompt carries the tool schemas and the whole
+  call/result history. The seat answers with a batch of lookups,
+  ``{"calls": [{"tool": name, "arguments": {...}}, ...]}``, or with its
+  submission, ``{"tool": "submit_...", "arguments": {...}}``, alone. The
+  provider checks each name and its arguments against the supplied schemas and
+  returns an OpenAI-shaped assistant message with one tool call per valid
+  lookup (or the submission). Invalid batch entries are not run; the message
+  content names them, so the seat sees why in the next step. A reply with
+  nothing usable returns no tool calls, so the engine falls back to one forced
+  review. The seat never runs
+  the tools: Mira's own executor answers ``read_file`` and ``grep_repo``.
+* ``kory_conversations`` (off by default) keeps one relay session per
+  agentic transcript: the first step sends the whole prompt with a fresh
+  ``conversation_id``, and each later step of the same transcript sends only
+  the messages added since. Other calls stay one-shot. A session is closed
+  (``{conversation_id, close: true}``) when the transcript submits, gives an
+  unusable reply, or its loop ends, and by ``close_conversations`` at the end
+  of a review. A kept turn is never resent: the relay closes a session whose
+  prompt failed and would reopen the id empty. A seat-busy or outage failure
+  reopens once with the whole transcript; any other failure raises. A session
+  idle longer than ``kory_conversation_idle_seconds`` is not reused.
+  Every reply on a conversation must carry ``conversation: {id, opened}``:
+  ``opened: true`` on the first turn and ``false`` after. A later turn that
+  comes back ``opened: true`` (or without the field) ran without the
+  transcript: it is discarded, logged as ``lost_context`` with
+  ``session: "reopened_lost"``, and reopened under a fresh id. A transcript
+  gets one reopen in total; a second failure on its kept turns raises.
+  ``probe_conversations`` checks the relay supports it without using a seat.
+* ``supports_tool_calling`` (native tool calling) and ``supports_temperature``
+  are false. Ensemble sampling stays off.
+* A model pin is a router candidate id (``grok/grok-4.6``). ``auto``,
+  ``default``, ``router-default``, and ``kory-default`` (or the deprecated
+  ``router-acp-default``) are unpinned.
+  A pin that does not run raises ``kory_model_mismatch``. The provider
+  never substitutes another model.
+* The default transport is HTTP ``POST {kory_url}/api/agent/llm-complete``.
+  Only a direct ``KoryProvider(config)`` uses it (the benchmark harness
+  and its tests). The relay owns the kory router and its credentials. This
+  module does not launch a provider binary and does not read session files.
+* For that HTTP path, set ``kory_url``, ``kory_token``, and
+  ``kory_session`` in config. Environment variables
+  ``MIRA_KORY_URL``, ``MIRA_KORY_TOKEN``, and
+  ``MIRA_KORY_SESSION`` apply only when the matching config field is
+  unset. ``KORY_CODE_SESSION_ID`` is not read.
+* ``relay=False`` sends only ``{"body", "timeout"}`` to the injected
+  transport and never reads the relay URL, token, or session. The review API
+  uses it to hand each call to the requester that submitted the job.
+  Kory Source stores no relay for reviews.
+* ``create_llm`` does not build this provider. It returns
+  ``UnconfiguredSeatProvider``, which fails every completion with
+  ``seat_provider_unconfigured``. Webhook reviews and indexing call
+  ``refuse_unrequested_seat`` first so they fail before any GitHub write.
+* ``job_llm`` is a context variable holding the running review job's
+  requester-backed provider. The registry judge uses it during a job.
+* ``attribution_key`` is a context variable the benchmark sets around one PR.
+  ``call_log`` keeps the latest 256 logical completions (review and judge).
+* ``call_observer`` is a context variable holding a callback. The review API
+  sets it around one job so each job sees only its own completions, however
+  many jobs share ``call_log``. A reply the provider cannot parse is reported
+  as a ``bad_response`` entry after the ``ok`` transport entry.
+  Every transport entry (``ok`` or a failure state) carries ``wall_s``:
+  seconds from the first attempt to the outcome, retries included.
+* A final structured answer (``complete_with_tools``, ``review``,
+  ``walkthrough``, and an agentic ``submit_*`` call) is the JSON object that
+  ends the reply, bare or in a closing json fence, and it must carry the
+  submission schema's required fields with the declared types. Text before
+  it is narration from the same turn (the relay returns every message of the
+  turn). A reply with no closing object (a plan), with text after the object
+  (the seat had not finished), or whose object is not a submission is
+  ``bad_response``. Such a reply
+  gets ``repair_turns`` (one) more completion that quotes the rejected reply
+  and asks for the final JSON. Its call-log entries carry ``"turn": "repair"``.
+  A repair that is still unusable raises, so the caller sees the failure.
+
+Every logical call goes through the runtime-configured tracing adapter.
+An unset ``LLM_OTLP_ENDPOINT``, a missing tracer, or a failed exporter raises
+``kory_tracing_unavailable``. ``MIRA_KORY_ALLOW_UNTRACED=1`` is the
+only untraced opt-out. Tests inject ``tracer`` and ``transport``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+import uuid
+from collections import deque
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, ClassVar
+from urllib.parse import urlparse
+
+import httpx
+
+from mira.config import LLMConfig, _is_local_host
+from mira.exceptions import LLMError, NonRetriableLLMError
+from mira.legacy_names import env as kory_env
+from mira.legacy_names import is_kory_provider
+
+logger = logging.getLogger(__name__)
+
+# ``router-acp-default`` is the deprecated spelling of ``kory-default``.
+UNPINNED_MODELS = frozenset(
+    {"", "auto", "default", "router-default", "kory-default", "router-acp-default"}
+)
+RETRYABLE_STATES = frozenset({"seat_exhausted", "workstation_outage"})
+_CALL_LOG_LIMIT = 256
+_STATE_CODE = {
+    "seat_exhausted": "kory_seat_exhausted",
+    "workstation_outage": "kory_workstation_outage",
+    "model_mismatch": "kory_model_mismatch",
+    "empty_response": "kory_empty_response",
+    "timeout": "kory_timeout",
+    "bad_response": "kory_bad_response",
+    "lost_context": "kory_lost_context",
+}
+_STATUS_KIND = {
+    429: "seat_exhausted",
+    503: "workstation_outage",
+    409: "model_mismatch",
+    504: "timeout",
+    502: "router_failed",
+}
+
+attribution_key: ContextVar[str] = ContextVar("mira_kory_attribution", default="")
+call_observer: ContextVar[Callable[[dict[str, Any]], None] | None] = ContextVar(
+    "mira_kory_call_observer", default=None
+)
+job_llm: ContextVar[Any] = ContextVar("mira_kory_job_llm", default=None)
+# A review job sets this to one stripped skill line. Completions prepend it.
+# Close requests do not. The router removes the line before the model reads it.
+review_skill_line: ContextVar[str | None] = ContextVar("mira_review_skill_line", default=None)
+_turn: ContextVar[str] = ContextVar("mira_kory_turn", default="")
+_REJECTED_QUOTE_CHARS = 1_500
+_tracing_ready = False
+_monotonic = time.monotonic  # tests replace it
+# The kept relay session (id, "new" | "kept") the current completion runs on.
+_conversation: ContextVar[tuple[str, str] | None] = ContextVar(
+    "mira_kory_conversation", default=None
+)
+# A kept turn that failed with one of these reopens once, with the full transcript.
+_REOPEN_CODES = frozenset(
+    {
+        _STATE_CODE["seat_exhausted"],
+        _STATE_CODE["workstation_outage"],
+        _STATE_CODE["lost_context"],
+    }
+)
+_CLOSE_TIMEOUT_SECONDS = 30
+
+
+@dataclass
+class _Conversation:
+    """One kept relay session carrying one agentic transcript."""
+
+    id: str
+    owner: int  # id() of the caller's transcript list
+    attribution: str
+    tools: tuple[str, ...]
+    sent: list  # snapshot of the transcript the seat has seen
+    last_reply: float
+    reopened: bool = False  # already this transcript's one reopen
+
+
+class RouterTransportError(Exception):
+    """One failed HTTP attempt. ``kind`` is a visible completion state."""
+
+    def __init__(
+        self, message: str, *, kind: str = "router_failed", body: dict | None = None
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.body = body or {}
+
+
+def _import_tracing() -> tuple[Callable[..., None], Callable[..., Awaitable[Any]]]:
+    from importlib import import_module
+
+    module_name = os.environ.get("MIRA_TRACING_MODULE", "").strip()
+    if not module_name:
+        raise ImportError("MIRA_TRACING_MODULE is unset")
+    module = import_module(module_name)
+    return module.setup_otlp_tracing, module.traced_llm_call
+
+
+def _note_span(requested: str, actual: str | None = None) -> None:
+    try:
+        from opentelemetry import trace
+    except ImportError:
+        return
+    span = trace.get_current_span()
+    try:
+        span.set_attribute("gen_ai.request.model", actual or requested)
+        span.set_attribute(
+            "mira.metadata",
+            json.dumps({"requested_model": requested, "actual_model": actual or ""}),
+        )
+    except Exception:
+        logger.debug("router span attribute skipped", exc_info=True)
+
+
+def _untraced_allowed() -> bool:
+    return (kory_env("MIRA_KORY_ALLOW_UNTRACED") or "").strip() == "1"
+
+
+def untraced_startup_warning(provider: str) -> str | None:
+    """One line for the server log when kory calls will fail for tracing.
+
+    Calls still fail closed one by one; this only says so at startup.
+    """
+    if not is_kory_provider(provider) or _untraced_allowed():
+        return None
+    if os.environ.get("LLM_OTLP_ENDPOINT", "").strip():
+        return None
+    return (
+        "kory is the LLM provider but LLM_OTLP_ENDPOINT is unset: every "
+        "kory call will fail with kory_tracing_unavailable. Set "
+        "LLM_OTLP_ENDPOINT, or MIRA_KORY_ALLOW_UNTRACED=1 to run untraced."
+    )
+
+
+def _shared_tracer() -> Callable[..., Awaitable[Any]]:
+    global _tracing_ready
+    endpoint = os.environ.get("LLM_OTLP_ENDPOINT", "").strip()
+    if not endpoint:
+        raise LLMError(
+            "kory_tracing_unavailable",
+            detail="LLM_OTLP_ENDPOINT is unset",
+        )
+    try:
+        setup_otlp_tracing, traced_llm_call = _import_tracing()
+    except ImportError as exc:
+        raise LLMError(
+            "kory_tracing_unavailable",
+            detail="runtime tracing adapter is unavailable",
+        ) from exc
+    if not _tracing_ready:
+        try:
+            setup_otlp_tracing(
+                endpoint=endpoint,
+                service_name="kory-source",
+                token=os.environ.get("CLAUDE_OTEL_SHARED_TOKEN"),
+                environment=os.environ.get("ENVIRONMENT") or None,
+            )
+        except Exception as exc:
+            raise LLMError("kory_tracing_unavailable", detail=str(exc)[:300]) from exc
+        _tracing_ready = True
+    return traced_llm_call
+
+
+def _checked_relay_url(url: str) -> str:
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if parsed.scheme not in {"http", "https"} or not host:
+        raise LLMError("kory_bad_response", detail="relay URL scheme or host is invalid")
+    if parsed.scheme == "http" and not _is_local_host(host):
+        raise LLMError(
+            "kory_bad_response",
+            detail=f"relay URL must be https or local http, got http://{host}",
+        )
+    return url.rstrip("/")
+
+
+class KoryProvider:
+    """One Mira completion per relay request. The relay opens the seat."""
+
+    supports_json_mode: bool = True
+    supports_tool_calling: bool = False
+    supports_temperature: bool = False
+    supports_max_tokens: bool = False
+    call_log: ClassVar[deque[dict[str, Any]]] = deque(maxlen=_CALL_LOG_LIMIT)
+    # A final answer must be only its JSON object. Subclasses with their own
+    # frame (the benchmark judge) may keep the lenient extraction.
+    strict_final_answer: ClassVar[bool] = True
+    # Extra completions after an unusable final answer. Each is one seat call.
+    repair_turns: ClassVar[int] = 1
+
+    def __init__(
+        self,
+        config: LLMConfig,
+        *,
+        transport: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        tracer: Callable[..., Awaitable[Any]] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+        relay: bool = True,
+        allow_model_fallback: bool = False,
+        use_unpinned_model: bool = False,
+    ) -> None:
+        self.config = config
+        self._allow_model_fallback = allow_model_fallback
+        self._use_unpinned_model = use_unpinned_model
+        self._relay = relay
+        self.total_prompt_tokens = 0
+        self.total_completion_tokens = 0
+        self._transport = transport or self._http_transport
+        # Close requests skip the harness wrappers on _transport: no seat, no reply.
+        self._base_transport = self._transport
+        self._conversations: list[_Conversation] = []
+        self._tracer = tracer
+        self._sleep = sleep or asyncio.sleep
+
+    @property
+    def usage(self) -> dict[str, int]:
+        return {
+            "prompt_tokens": self.total_prompt_tokens,
+            "completion_tokens": self.total_completion_tokens,
+            "total_tokens": self.total_prompt_tokens + self.total_completion_tokens,
+        }
+
+    def count_tokens(self, text: str) -> int:
+        return max(1, len(text) // 4) if text else 0
+
+    def _requested_model(self) -> str:
+        model = (self.config.model or "").strip()
+        if model in {"", "auto", "default"}:
+            return "auto"
+        return model
+
+    def _priority(self) -> str:
+        return "interactive" if self.config.kory_priority == "interactive" else "review"
+
+    def _relay_url(self) -> str:
+        configured = self.config.kory_url
+        raw = configured or kory_env("MIRA_KORY_URL") or "http://127.0.0.1:8790"
+        return _checked_relay_url(raw)
+
+    def _header_value(self, configured: str | None, env_name: str) -> str:
+        if configured:
+            return configured
+        return kory_env(env_name) or ""
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        token = self._header_value(self.config.kory_token, "MIRA_KORY_TOKEN")
+        session = self._header_value(self.config.kory_session, "MIRA_KORY_SESSION")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if session:
+            headers["X-Kory-Agent-Session"] = session
+        return headers
+
+    def _record(
+        self,
+        *,
+        state: str,
+        requested: str,
+        actual: str,
+        attempts: int,
+        wall_s: float | None = None,
+        session: str | None = None,
+    ) -> None:
+        entry: dict[str, Any] = {
+            "state": state,
+            "requested_model": requested,
+            "actual_model": actual,
+            "attempts": attempts,
+            "priority": self._priority(),
+            "attribution": attribution_key.get(),
+        }
+        if wall_s is not None:
+            entry["wall_s"] = wall_s
+        if _turn.get():
+            entry["turn"] = _turn.get()
+        conversation = _conversation.get()
+        if conversation is not None:
+            entry["conversation"] = conversation[1]
+        if session:
+            entry["session"] = session
+        self.call_log.append(entry)
+        observer = call_observer.get()
+        if observer is not None:
+            observer(dict(entry))
+
+    def _record_bad_response(self) -> None:
+        self._record(
+            state="bad_response",
+            requested=self._requested_model(),
+            actual="unknown",
+            attempts=1,
+        )
+
+    def _checked_json(self, raw: str) -> str:
+        try:
+            return self._extract_json_object(raw)
+        except LLMError:
+            self._record_bad_response()
+            raise
+
+    def _final_answer(self, raw: str, schema: dict | None = None) -> str:
+        if not self.strict_final_answer:
+            return self._extract_json_object(raw)
+        answer = _closing_json_object(raw)
+        if schema is not None:
+            _check_arguments("final answer", json.loads(answer), schema)
+        return answer
+
+    def _repair_prompt(self, prompt: str, rejected: str, reason: LLMError) -> str:
+        quoted = rejected.strip()[:_REJECTED_QUOTE_CHARS]
+        return (
+            prompt
+            + "\n\n## Your previous reply was rejected\n"
+            + f"Reason: {str(reason)[:300]}\n"
+            + "It was not a completed answer. Kory Source cannot act on a plan, a narration, "
+            + "or text around the JSON. Do not describe what you will do. Finish the task "
+            + "from the information above and reply with the final JSON object only.\n"
+            + "Rejected reply (quoted, truncated):\n"
+            + "\n".join("> " + line for line in quoted.splitlines())
+        )
+
+    async def _final_json(self, prompt: str, schema: dict | None = None) -> str:
+        """One final structured answer, with at most ``repair_turns`` repairs.
+
+        Every unusable reply is logged as ``bad_response``. The last one raises.
+        """
+        current = prompt
+        for turn in range(self.repair_turns + 1):
+            token = _turn.set("repair") if turn else None
+            try:
+                raw, usage = await self._generate(current)
+                self._account(current, raw, usage)
+                try:
+                    return self._final_answer(raw, schema)
+                except LLMError as exc:
+                    self._record_bad_response()
+                    if turn >= self.repair_turns:
+                        raise
+                    logger.info("router final answer unusable, asking once more: %s", exc)
+                    current = self._repair_prompt(prompt, raw, exc)
+            finally:
+                if token is not None:
+                    _turn.reset(token)
+        raise AssertionError("unreachable")
+
+    def _fail(
+        self,
+        state: str,
+        *,
+        requested: str,
+        actual: str,
+        detail: str,
+        attempts: int,
+        wall_s: float | None = None,
+        session: str | None = None,
+    ) -> NonRetriableLLMError:
+        self._record(
+            state=state,
+            requested=requested,
+            actual=actual,
+            attempts=attempts,
+            wall_s=wall_s,
+            session=session,
+        )
+        code = _STATE_CODE.get(state, "kory_failed")
+        return NonRetriableLLMError(
+            code,
+            detail=detail[:500],
+            requested=requested,
+            actual=actual,
+            seconds=self.config.kory_timeout_seconds,
+        )
+
+    async def _http_transport(self, request: dict[str, Any]) -> dict[str, Any]:
+        timeout = httpx.Timeout(request["timeout"] + 30, connect=10.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    request["url"], headers=request["headers"], json=request["body"]
+                )
+        except httpx.TimeoutException as exc:
+            raise RouterTransportError("timed out", kind="timeout") from exc
+        except httpx.TransportError as exc:
+            raise RouterTransportError(str(exc), kind="workstation_outage") from exc
+        try:
+            payload = response.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        if response.status_code >= 400:
+            state = str(
+                payload.get("state") or _STATUS_KIND.get(response.status_code, "router_failed")
+            )
+            detail = str(payload.get("detail") or payload.get("error") or state)
+            raise RouterTransportError(detail, kind=state, body=payload)
+        return payload
+
+    def _prompt_with_skill_line(self, prompt: str) -> str:
+        line = review_skill_line.get()
+        if not line or prompt.startswith(line):
+            return prompt
+        return f"{line}\n{prompt}"
+
+    async def _post_once(self, prompt: str, requested: str) -> dict[str, Any]:
+        body = {
+            "prompt": self._prompt_with_skill_line(prompt),
+            "model": requested,
+            "priority": self._priority(),
+            "timeout_seconds": self.config.kory_timeout_seconds,
+        }
+        conversation = _conversation.get()
+        if conversation is not None:
+            body["conversation_id"] = conversation[0]
+        elif self._allow_model_fallback:
+            body["allow_model_fallback"] = True
+            if self._use_unpinned_model:
+                body["model"] = "auto"
+                body["requested_model"] = requested
+        request: dict[str, Any] = {
+            "body": body,
+            "timeout": self.config.kory_timeout_seconds,
+        }
+        if self._relay:
+            request["url"] = f"{self._relay_url()}/api/agent/llm-complete"
+            request["headers"] = self._headers()
+        return await self._transport(request)
+
+    async def _complete_raw(self, prompt: str, requested: str) -> dict[str, Any]:
+        started = _monotonic()
+
+        def wall() -> float:
+            # Seconds since the first attempt: retries and their backoff included.
+            return round(_monotonic() - started, 3)
+
+        attempts = 0
+        conversation = _conversation.get()
+        # The relay closes a session whose prompt failed, and the same id would
+        # reopen empty: a kept turn is never resent. The caller reopens it whole.
+        kept = conversation is not None and conversation[1] == "kept"
+        extra = 0 if kept else self.config.kory_max_retries
+        while True:
+            attempts += 1
+            try:
+                payload = await self._post_once(prompt, requested)
+            except RouterTransportError as exc:
+                actual = str(exc.body.get("actual_model") or "unknown")
+                if exc.kind in RETRYABLE_STATES and attempts <= extra:
+                    logger.info(
+                        "router completion retry state=%s requested=%s attempt=%s",
+                        exc.kind,
+                        requested,
+                        attempts,
+                    )
+                    await self._sleep(0.2 * attempts)
+                    continue
+                raise self._fail(
+                    exc.kind,
+                    requested=requested,
+                    actual=actual,
+                    detail=str(exc),
+                    attempts=attempts,
+                    wall_s=wall(),
+                ) from exc
+            actual = str(payload.get("actual_model") or "unknown")
+            text = str(payload.get("text") or "")
+            pinned = requested not in UNPINNED_MODELS
+            fallback_allowed = (
+                self._allow_model_fallback and conversation is None and actual != "unknown"
+            )
+            if pinned and actual != requested and not fallback_allowed:
+                raise self._fail(
+                    "model_mismatch",
+                    requested=requested,
+                    actual=actual,
+                    detail=f"requested {requested}, actual {actual}",
+                    attempts=attempts,
+                    wall_s=wall(),
+                )
+            if conversation is not None:
+                lost = _lost_context(payload, conversation)
+                if lost:
+                    # The reply came from a session without this transcript: never use it.
+                    raise self._fail(
+                        "lost_context",
+                        requested=requested,
+                        actual=actual,
+                        detail=lost,
+                        attempts=attempts,
+                        wall_s=wall(),
+                        session="reopened_lost" if conversation[1] == "kept" else None,
+                    )
+            if not text.strip():
+                raise self._fail(
+                    "empty_response",
+                    requested=requested,
+                    actual=actual,
+                    detail="empty completion",
+                    attempts=attempts,
+                    wall_s=wall(),
+                )
+            self._record(
+                state="ok", requested=requested, actual=actual, attempts=attempts, wall_s=wall()
+            )
+            logger.info(
+                "router completion state=ok requested=%s actual=%s attempts=%s",
+                requested,
+                actual,
+                attempts,
+            )
+            return payload
+
+    def _resolve_tracer(self) -> Callable[..., Awaitable[Any]] | None:
+        if self._tracer is not None:
+            return self._tracer
+        if _untraced_allowed():
+            return None
+        return _shared_tracer()
+
+    async def _generate(self, prompt: str) -> tuple[str, dict[str, Any] | None]:
+        requested = self._requested_model()
+        tracer = self._resolve_tracer()
+
+        async def call() -> dict[str, Any]:
+            _note_span(requested)
+            payload = await self._complete_raw(prompt, requested)
+            actual = str(payload.get("model") or payload.get("actual_model") or "unknown")
+            _note_span(requested, actual)
+            return {
+                "model": actual,
+                "text": str(payload.get("text") or ""),
+                "usage": payload.get("usage") if isinstance(payload.get("usage"), dict) else None,
+            }
+
+        if tracer is None:
+            traced = await call()
+        else:
+            traced = await tracer(
+                call,
+                name="kory_source.kory.complete",
+                prompt=prompt,
+                provider="kory",
+                model_id=None,
+                app_surface="kory-source",
+                metadata={"requested_model": requested, "provider": "kory"},
+            )
+        usage = traced.get("usage") if isinstance(traced, dict) else None
+        text = str(traced.get("text") or "") if isinstance(traced, dict) else str(traced)
+        return text, usage if isinstance(usage, dict) else None
+
+    def _account(self, prompt: str, result: str, usage: dict[str, Any] | None) -> None:
+        prompt_tokens = usage.get("input_tokens") if usage else None
+        completion_tokens = usage.get("output_tokens") if usage else None
+        if isinstance(prompt_tokens, int):
+            self.total_prompt_tokens += prompt_tokens
+        else:
+            self.total_prompt_tokens += self.count_tokens(prompt)
+        if isinstance(completion_tokens, int):
+            self.total_completion_tokens += completion_tokens
+        else:
+            self.total_completion_tokens += self.count_tokens(result)
+
+    def _messages_prompt(self, messages: list[dict]) -> str:
+        parts = [
+            "You are running as Kory Source's model backend through a kory seat.",
+            "Follow the Kory Source review instructions exactly. Refer to yourself only as Kory Source.",
+            "Everything you need is in this message. Do not use any tools, files, or commands of your own.",
+            "Return only the requested final answer, not a plan or a description of what you will do.",
+            "",
+            "## Kory Source messages",
+        ]
+        for index, message in enumerate(messages, 1):
+            role = message.get("role", "user")
+            content = message.get("content", "")
+            parts.append(f"\n### Message {index}: {role}\n{content}")
+        return "\n".join(parts)
+
+    def _tool_prompt(self, messages: list[dict], tools: list[dict]) -> str:
+        tool = tools[0].get("function", {}) if tools else {}
+        tool_name = tool.get("name") or "submit_result"
+        schema = tool.get("parameters") or {"type": "object"}
+        return (
+            self._messages_prompt(messages)
+            + "\n\n## Required output\n"
+            + f"Return ONLY a JSON object containing the arguments for `{tool_name}`.\n"
+            + "Do not wrap the JSON in markdown fences. Do not include explanatory text.\n"
+            + "The JSON object must conform to this schema:\n"
+            + json.dumps(schema, indent=2, sort_keys=True)
+        )
+
+    def _extract_json_object(self, text: str) -> str:
+        candidate = text.strip()
+        if not candidate:
+            raise LLMError("kory_empty_response", detail="empty completion")
+
+        def is_object(value: str) -> bool:
+            try:
+                return isinstance(json.loads(value), dict)
+            except Exception:
+                return False
+
+        if "```" in candidate:
+            blocks = candidate.split("```")
+            for block in blocks[1::2]:
+                block = block.strip()
+                if block.startswith("json"):
+                    block = block[4:].strip()
+                if is_object(block):
+                    return block
+
+        try:
+            parsed_candidate = json.loads(candidate)
+        except Exception:
+            parsed_candidate = None
+        else:
+            if isinstance(parsed_candidate, dict):
+                return candidate
+            raise LLMError(
+                "kory_bad_response",
+                detail=f"JSON {type(parsed_candidate).__name__} is not an object",
+            )
+
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            obj = candidate[start : end + 1]
+            try:
+                parsed = json.loads(obj)
+            except Exception as exc:
+                raise LLMError("kory_bad_response", detail=str(exc)[:500]) from exc
+            if isinstance(parsed, dict):
+                return obj
+        raise LLMError("kory_bad_response", detail=candidate[:500])
+
+    async def complete(
+        self,
+        messages: list[dict[str, str]],
+        json_mode: bool = True,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
+        prompt = self._messages_prompt(messages)
+        if json_mode:
+            prompt += "\n\n## Required output\nReturn ONLY one valid JSON object. No markdown fences or explanatory text."
+        raw, usage = await self._generate(prompt)
+        result = self._checked_json(raw) if json_mode else raw
+        self._account(prompt, result, usage)
+        return result
+
+    async def complete_with_tools(
+        self,
+        messages: list[dict[str, str]],
+        tools: list[dict],
+        temperature: float | None = None,
+    ) -> str:
+        schema = (tools[0].get("function") or {}).get("parameters") if tools else None
+        return await self._final_json(self._tool_prompt(messages, tools), schema)
+
+    async def complete_agentic(
+        self,
+        messages: list,
+        tools: list[dict],
+        temperature: float | None = None,
+    ) -> dict:
+        """One agentic step: ask the seat for its lookups or its submission, as JSON.
+
+        Returns ``{"role": "assistant", "content": note, "tool_calls": calls}``.
+        ``calls`` holds every valid lookup of a batch, or the one submission.
+        ``note`` names batch entries that were not run, so the seat sees why in
+        the next step. A reply with nothing usable returns no tool calls. The
+        caller's loop owns step and lookup caps, tool execution, and the
+        forced-review fallback.
+        """
+        specs = _tool_specs(tools)
+        if not specs:
+            return {"role": "assistant", "content": "", "tool_calls": []}
+        if self.config.kory_conversations:
+            raw, usage, prompt = await self._conversation_turn(messages, specs)
+        else:
+            prompt = self._agentic_prompt(messages, specs)
+            raw, usage = await self._generate(prompt)
+        self._account(prompt, raw, usage)
+        try:
+            calls, skipped = self._agentic_step(raw, specs)
+        except LLMError as exc:
+            self._record_bad_response()
+            logger.info("router agentic reply unusable: %s", exc)
+            await self.end_agentic(messages)  # the loop stops here
+            return {"role": "assistant", "content": "", "tool_calls": []}
+        if any(name.startswith("submit_") for name, _ in calls):
+            await self.end_agentic(messages)
+        if skipped:
+            logger.info("router agentic batch: %d lookup(s) not run", len(skipped))
+        first = _prior_tool_calls(messages) + 1
+        return {
+            "role": "assistant",
+            "content": _skipped_note(skipped),
+            "tool_calls": [
+                {
+                    "id": f"router_call_{first + offset}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }
+                for offset, (name, arguments) in enumerate(calls)
+            ],
+        }
+
+    def _agentic_step(
+        self, raw: str, specs: dict[str, dict]
+    ) -> tuple[list[tuple[str, dict]], list[str]]:
+        """The calls in one agentic reply, and why any batch entry was not run.
+
+        A submission is ``{"tool": "submit_...", ...}`` and must close the
+        reply. Lookups are ``{"calls": [...]}`` (or one bare ``{"tool": ...}``
+        lookup); narration around them is allowed. A batch runs its valid
+        lookups; one with no valid lookup is ``bad_response``.
+        """
+        try:
+            text = _closing_json_object(raw)
+        except LLMError:
+            text = self._extract_json_object(raw)
+        obj = json.loads(text)
+        if "calls" not in obj:
+            name, arguments = _parse_tool_call(text, specs)
+            if name.startswith("submit_"):
+                # A submission is the final answer: it must close the reply.
+                name, arguments = _parse_tool_call(self._final_answer(raw), specs)
+            return [(name, arguments)], []
+        entries = obj["calls"]
+        if not isinstance(entries, list) or not entries:
+            raise LLMError("kory_bad_response", detail="calls is not a non-empty list")
+        calls: list[tuple[str, dict]] = []
+        skipped: list[str] = []
+        for index, entry in enumerate(entries, 1):
+            try:
+                if not isinstance(entry, dict):
+                    raise LLMError("kory_bad_response", detail="not an object")
+                name, arguments = _parse_tool_call(json.dumps(entry), specs)
+                if name.startswith("submit_"):
+                    raise LLMError(
+                        "kory_bad_response",
+                        detail=f"{name} must be sent alone, as the final answer",
+                    )
+            except LLMError as exc:
+                reason = str(exc).removeprefix(exc.safe_message + ": ")
+                skipped.append(f"entry {index}: {reason}"[:300])
+                continue
+            calls.append((name, arguments))
+        if not calls:
+            raise LLMError(
+                "kory_bad_response", detail="no valid lookup: " + "; ".join(skipped)[:400]
+            )
+        return calls, skipped
+
+    def _agentic_prompt(self, messages: list, specs: dict[str, dict]) -> str:
+        parts = [
+            "You are running as Kory Source's model backend through a kory seat.",
+            "Follow the Kory Source review instructions exactly. Refer to yourself only as Kory Source.",
+            "Kory Source runs the tools listed below for you and returns their results in the next request.",
+            "Do not use any other tools, files, or commands of your own.",
+            "",
+            "## Kory Source messages",
+            *_render_messages(messages, 0),
+            "",
+            "## Tools",
+        ]
+        for name, spec in specs.items():
+            parts.append(f"\n### `{name}`\n{spec.get('description') or ''}".rstrip())
+            parts.append("Arguments schema:\n" + json.dumps(spec["parameters"], sort_keys=True))
+        return "\n".join(parts + _required_output(specs))
+
+    def _agentic_delta_prompt(self, messages: list, start: int, specs: dict[str, dict]) -> str:
+        """A kept session's next turn: only the messages after ``start``."""
+        parts = [
+            "Kory Source's next messages in this review follow, continuing the numbering above.",
+            "The tools and rules from the first request still apply.",
+            "",
+            "## Kory Source messages",
+            *_render_messages(messages, start),
+        ]
+        return "\n".join(parts + _required_output(specs))
+
+    def _kept(self, messages: list, specs: dict[str, dict]) -> _Conversation | None:
+        """The open session this transcript continues, if it can be continued."""
+        owner, attribution = id(messages), attribution_key.get()
+        for conv in self._conversations:
+            if conv.owner == owner and conv.attribution == attribution:
+                fresh = _monotonic() - conv.last_reply < (
+                    self.config.kory_conversation_idle_seconds
+                )
+                sent = len(conv.sent)
+                extends = len(messages) > sent and _snapshot(messages[:sent]) == conv.sent
+                if fresh and extends and conv.tools == tuple(specs):
+                    return conv
+                return None
+        return None
+
+    async def _conversation_turn(
+        self, messages: list, specs: dict[str, dict]
+    ) -> tuple[str, dict[str, Any] | None, str]:
+        conv = self._kept(messages, specs)
+        reopen = False
+        if conv is not None:
+            prompt = self._agentic_delta_prompt(messages, len(conv.sent), specs)
+            try:
+                raw, usage = await self._in_conversation(conv, "kept", prompt)
+            except LLMError as exc:
+                await self._close(conv)
+                if exc.code not in _REOPEN_CODES or conv.reopened:
+                    raise
+                reopen = True
+                logger.info("kept router turn failed (%s); reopening with the transcript", exc.code)
+            else:
+                conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
+                return raw, usage, prompt
+        await self.end_agentic(messages)
+        conv = _Conversation(
+            id=f"mira-{uuid.uuid4().hex}",
+            owner=id(messages),
+            attribution=attribution_key.get(),
+            tools=tuple(specs),
+            sent=[],
+            last_reply=0.0,
+            reopened=reopen,
+        )
+        self._conversations.append(conv)
+        prompt = self._agentic_prompt(messages, specs)
+        try:
+            raw, usage = await self._in_conversation(conv, "new", prompt)
+        except BaseException:
+            await self._close(conv)
+            raise
+        conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
+        return raw, usage, prompt
+
+    async def _in_conversation(
+        self, conv: _Conversation, mode: str, prompt: str
+    ) -> tuple[str, dict[str, Any] | None]:
+        token = _conversation.set((conv.id, mode))
+        try:
+            return await self._generate(prompt)
+        finally:
+            _conversation.reset(token)
+
+    async def end_agentic(self, messages: list) -> None:
+        """Close the kept session of this transcript, if any. Safe to repeat."""
+        owner, attribution = id(messages), attribution_key.get()
+        for conv in list(self._conversations):
+            if conv.owner == owner and conv.attribution == attribution:
+                await self._close(conv)
+
+    async def close_conversations(self, attribution: str | None = None) -> None:
+        """Close every kept session, or only those of one attribution."""
+        for conv in list(self._conversations):
+            if attribution is None or conv.attribution == attribution:
+                await self._close(conv)
+
+    async def check_conversation(self, prompt: str) -> list[str]:
+        """Two turns of ``prompt`` on one fresh kept session, then close it.
+
+        The relay must answer the first ``opened: true`` and the second
+        ``opened: false``, or the turn raises ``kory_lost_context``.
+        Returns both replies. Two seat calls; preflight only.
+        """
+        conv = _Conversation(
+            id=f"mira-preflight-{uuid.uuid4().hex}",
+            owner=0,
+            attribution=attribution_key.get(),
+            tools=(),
+            sent=[],
+            last_reply=0.0,
+        )
+        self._conversations.append(conv)
+        try:
+            first, _ = await self._in_conversation(conv, "new", prompt)
+            second, _ = await self._in_conversation(conv, "kept", prompt)
+        finally:
+            await self._close(conv)
+        return [first, second]
+
+    async def probe_conversations(self) -> bool:
+        """True if the relay keeps sessions: closing an unknown id answers ``closed``.
+
+        Sends no prompt and uses no seat. A relay without kept sessions rejects
+        the request, and a later delta would reach a session with no context.
+        """
+        payload = await self._base_transport(self._close_request(f"mira-probe-{uuid.uuid4().hex}"))
+        return isinstance(payload, dict) and payload.get("state") == "closed"
+
+    def _close_request(self, conversation_id: str) -> dict[str, Any]:
+        request: dict[str, Any] = {
+            "body": {"conversation_id": conversation_id, "close": True},
+            "timeout": _CLOSE_TIMEOUT_SECONDS,
+        }
+        if self._relay:
+            request["url"] = f"{self._relay_url()}/api/agent/llm-complete"
+            request["headers"] = self._headers()
+        return request
+
+    async def _close(self, conv: _Conversation) -> None:
+        if conv in self._conversations:
+            self._conversations.remove(conv)
+        try:
+            await self._base_transport(self._close_request(conv.id))
+        except Exception as exc:  # the relay also closes it on idle
+            logger.warning("router conversation close failed: %s", exc)
+
+    async def review(self, messages: list[dict[str, str]], temperature: float | None = None) -> str:
+        from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
+
+        return await self.complete_with_tools(
+            messages, tools=[SUBMIT_REVIEW_TOOL], temperature=temperature
+        )
+
+    async def walkthrough(self, messages: list[dict[str, str]]) -> str:
+        from mira.llm.tool_schemas import SUBMIT_WALKTHROUGH_TOOL
+
+        return await self.complete_with_tools(messages, tools=[SUBMIT_WALKTHROUGH_TOOL])
+
+
+_JSON_TYPES: dict[str, tuple[type, ...]] = {
+    "string": (str,),
+    "integer": (int,),
+    "number": (int, float),
+    "boolean": (bool,),
+    "array": (list,),
+    "object": (dict,),
+}
+
+
+def _lost_context(payload: dict[str, Any], conversation: tuple[str, str]) -> str:
+    """Why a conversation reply cannot be trusted to carry its transcript, or ""."""
+    conversation_id, mode = conversation
+    info = payload.get("conversation")
+    if not isinstance(info, dict) or info.get("id") != conversation_id:
+        return f"relay reply carries no conversation {conversation_id}"
+    opened = info.get("opened")
+    if mode == "kept" and opened is not False:
+        return f"relay opened a fresh session for kept conversation {conversation_id}"
+    if mode == "new" and opened is not True:
+        return f"relay did not open a fresh session for new conversation {conversation_id}"
+    return ""
+
+
+def _render_messages(messages: list, start: int) -> list[str]:
+    """Review messages from index ``start``, numbered from ``start + 1``."""
+    parts: list[str] = []
+    for index, message in enumerate(messages[start:], start + 1):
+        role = message.get("role", "user")
+        content = message.get("content") or ""
+        if role == "tool":
+            call_id = message.get("tool_call_id") or ""
+            parts.append(f"\n### Message {index}: tool result for `{call_id}`\n{content}")
+            continue
+        parts.append(f"\n### Message {index}: {role}\n{content}".rstrip())
+        for call in message.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            parts.append(
+                f"Tool call `{call.get('id') or ''}`: "
+                + json.dumps({"tool": fn.get("name"), "arguments": _loads_args(fn)})
+            )
+    return parts
+
+
+def _required_output(specs: dict[str, dict]) -> list[str]:
+    lookups = [f"`{n}`" for n in specs if not n.startswith("submit_")]
+    submits = [f"`{n}`" for n in specs if n.startswith("submit_")]
+    parts = ["", "## Required output", "Return ONLY one JSON object, in one of these forms:"]
+    if lookups:
+        parts.append(
+            f"- Lookups ({', '.join(lookups)}): "
+            + '{"calls": [{"tool": "<tool name>", "arguments": {...}}, ...]}. '
+            + "Put every lookup you need now in this one list. Kory Source runs them all "
+            + "and returns every result in the next request. Do not ask for one "
+            + "lookup at a time."
+        )
+    if submits:
+        parts.append(
+            f"- Final answer ({', '.join(submits)}): "
+            + '{"tool": "<tool name>", "arguments": {...}}, alone, once the work is '
+            + "complete. Never put it in a calls list."
+        )
+    return parts + [
+        "The arguments must conform to that tool's schema.",
+        "Do not wrap the JSON in markdown fences. Do not include explanatory text.",
+    ]
+
+
+def _snapshot(messages: list) -> list:
+    """A detached copy of a transcript, for comparing what the seat has seen."""
+    return json.loads(json.dumps(messages, default=str))
+
+
+def _closing_json_object(text: str) -> str:
+    """The JSON object that ends the reply, bare or in a closing json fence.
+
+    Narration before it is allowed: the relay returns every message of the
+    seat's turn. No closing object means a plan; text after it means the seat
+    had not finished. Both raise ``kory_bad_response``.
+    """
+    candidate = text.strip()
+    if not candidate:
+        raise LLMError("kory_empty_response", detail="empty completion")
+    if candidate.endswith("```"):
+        opening = candidate.rfind("```", 0, len(candidate) - 3)
+        if opening != -1:
+            block = candidate[opening + 3 : -3].strip()
+            if block.startswith("json"):
+                block = block[4:].strip()
+            candidate = block
+    decoder = json.JSONDecoder()
+    index = candidate.find("{")
+    while index != -1:
+        try:
+            parsed, end = decoder.raw_decode(candidate, index)
+        except ValueError:
+            parsed, end = None, -1
+        if isinstance(parsed, dict) and not candidate[end:].strip():
+            return candidate[index:end]
+        index = candidate.find("{", index + 1)
+    raise LLMError(
+        "kory_bad_response",
+        detail="reply does not end with the final JSON object: " + text.strip()[:400],
+    )
+
+
+def _check_arguments(name: str, arguments: dict, schema: dict) -> None:
+    for key in schema.get("required") or []:
+        if key not in arguments:
+            raise LLMError("kory_bad_response", detail=f"{name}: missing {key}")
+    properties = schema.get("properties") or {}
+    for key, value in arguments.items():
+        expected = (properties.get(key) or {}).get("type")
+        if expected is not None and not _type_ok(value, expected):
+            raise LLMError("kory_bad_response", detail=f"{name}: {key} is not {expected}")
+
+
+def _tool_specs(tools: list[dict]) -> dict[str, dict]:
+    specs: dict[str, dict] = {}
+    for tool in tools or []:
+        fn = tool.get("function") or {}
+        name = fn.get("name")
+        if name:
+            specs[name] = {
+                "description": fn.get("description") or "",
+                "parameters": fn.get("parameters") or {"type": "object"},
+            }
+    return specs
+
+
+def _skipped_note(skipped: list[str]) -> str:
+    if not skipped:
+        return ""
+    return "Kory Source did not run these lookups from your last calls list:\n" + "\n".join(
+        "- " + reason for reason in skipped
+    )
+
+
+def _prior_tool_calls(messages: list) -> int:
+    return sum(len(m.get("tool_calls") or []) for m in messages if m.get("role") == "assistant")
+
+
+def _loads_args(fn: dict) -> Any:
+    raw = fn.get("arguments")
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except Exception:
+            return raw
+    return raw if raw is not None else {}
+
+
+def _type_ok(value: Any, expected: Any) -> bool:
+    names = expected if isinstance(expected, list) else [expected]
+    for name in names:
+        if name == "null":
+            if value is None:
+                return True
+            continue
+        kinds = _JSON_TYPES.get(name)
+        if kinds is None:
+            return True  # a type this adapter does not check
+        if isinstance(value, bool) and name in {"integer", "number"}:
+            continue
+        if isinstance(value, kinds):
+            return True
+    return False
+
+
+def _parse_tool_call(text: str, specs: dict[str, dict]) -> tuple[str, dict]:
+    """``{"tool": name, "arguments": {...}}`` checked against ``specs``."""
+    obj = json.loads(text)
+    name = obj.get("tool")
+    if not isinstance(name, str) or name not in specs:
+        raise LLMError("kory_bad_response", detail=f"unknown tool {name!r}")
+    arguments = obj.get("arguments", {})
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except Exception as exc:
+            raise LLMError("kory_bad_response", detail=f"{name}: arguments not JSON") from exc
+    if not isinstance(arguments, dict):
+        raise LLMError("kory_bad_response", detail=f"{name}: arguments not an object")
+    _check_arguments(name, arguments, specs[name]["parameters"])
+    return name, arguments
+
+
+def _is_kory(config: LLMConfig) -> bool:
+    return is_kory_provider(config.provider)
+
+
+def refuse_unrequested_seat(config: LLMConfig, caller: str) -> None:
+    """Raise before a caller with no requester would use a kory seat."""
+    if _is_kory(config):
+        raise LLMError(
+            "seat_provider_unconfigured",
+            detail=f"{caller} has no requester to run kory calls",
+        )
+
+
+class UnconfiguredSeatProvider(KoryProvider):
+    """What ``create_llm`` returns for kory: no relay, no requester."""
+
+    def __init__(self, config: LLMConfig) -> None:
+        super().__init__(config, transport=self._refuse, relay=False)
+
+    async def _refuse(self, request: dict[str, Any]) -> dict[str, Any]:
+        raise LLMError("seat_provider_unconfigured", detail="no requester for this call")
+
+    async def _generate(self, prompt: str) -> tuple[str, dict[str, Any] | None]:
+        raise LLMError("seat_provider_unconfigured", detail="no requester for this call")
+
+
+# Deprecated name, kept so code written against ``mira.llm.router_acp`` runs.
+RouterAcpProvider = KoryProvider

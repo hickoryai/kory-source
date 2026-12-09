@@ -13,7 +13,7 @@ Subcommands (the rerun interface HAI-11608 depends on; keep it stable):
 Typical live run (needs approval first, see README.md):
 
     GITHUB_TOKEN="$(gh auth token)" \\
-    MIRA_ROUTER_ACP_RELAY_ENTRY=/path/to/loopback-relay.mjs \\
+    MIRA_KORY_RELAY_ENTRY=/path/to/loopback-relay.mjs \\
       uv run python tests/benchmarks/fixtures/hickory/run_parity.py run \\
         --split held-out --runs 3 --judge-model <router candidate id> \\
         --seat-budget 400 --out tests/benchmarks/fixtures/hickory/parity/held-out
@@ -37,15 +37,18 @@ import tempfile
 import time
 from pathlib import Path
 
+from mira.legacy_names import env as kory_env
+from mira.legacy_names import is_kory_provider
+
 ROOT = Path(__file__).resolve().parents[4]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "tests"))
 
 MANIFEST = HERE / "manifest.json"
-PRIOR_SEAT_RUN = HERE / "router-acp-held-out.json"
-LOOPBACK_PORT = int(os.environ.get("MIRA_ROUTER_ACP_PORT", "8799"))
+PRIOR_SEAT_RUN = HERE / "kory-held-out.json"
+LOOPBACK_PORT = int(kory_env("MIRA_KORY_PORT") or "8799")
 RERUN = (
-    'GITHUB_TOKEN="$(gh auth token)" MIRA_ROUTER_ACP_RELAY_ENTRY=<loopback entry> '
+    'GITHUB_TOKEN="$(gh auth token)" MIRA_KORY_RELAY_ENTRY=<loopback entry> '
     "uv run python tests/benchmarks/fixtures/hickory/run_parity.py run "
     "--manifest {manifest} --split {split} --runs {runs} --arms {arms} "
     "--reviewer-model {reviewer} --judge-provider {judge_provider} --judge-model {judge} "
@@ -145,18 +148,20 @@ def _wait_for_port(port: int) -> None:
 
 
 def _start_loopback(token: str) -> tuple[subprocess.Popen | None, object | None]:
-    entry = os.environ.get("MIRA_ROUTER_ACP_RELAY_ENTRY", "").strip()
+    entry = (kory_env("MIRA_KORY_RELAY_ENTRY") or "").strip()
     if not entry:
         return None, None
     env = os.environ.copy()
     env["PORT"] = str(LOOPBACK_PORT)
+    env["MIRA_KORY_TOKEN"] = token
+    # The loopback relay reads the token under its older name.
     env["MIRA_ROUTER_ACP_TOKEN"] = token
     private_log = os.environ.get("KORY_PARITY_RELAY_LOG", "")
     if private_log:
         descriptor = os.open(private_log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         log = os.fdopen(descriptor, "w", encoding="utf-8")
     else:
-        log = open("/tmp/router-acp-parity-loopback.log", "w", encoding="utf-8")  # noqa: SIM115
+        log = open("/tmp/kory-parity-loopback.log", "w", encoding="utf-8")  # noqa: SIM115
     proc = subprocess.Popen(["node", entry], env=env, stdout=log, stderr=subprocess.STDOUT)
     _wait_for_port(LOOPBACK_PORT)
     return proc, log
@@ -205,14 +210,14 @@ def _llm(
             temperature=0.0,
         )
     return LLMConfig(
-        provider="router-acp",
+        provider="kory",
         model=model,
-        router_acp_url=url,
-        router_acp_token=token,
-        router_acp_priority=priority,
-        router_acp_max_retries=2,
-        router_acp_timeout_seconds=timeout_seconds,
-        router_acp_conversations=conversations,
+        kory_url=url,
+        kory_token=token,
+        kory_priority=priority,
+        kory_max_retries=2,
+        kory_timeout_seconds=timeout_seconds,
+        kory_conversations=conversations,
         temperature=0.0,
     )
 
@@ -220,7 +225,7 @@ def _llm(
 async def _preflight_one(role: str, cfg, provider: object) -> dict:
     """One tiny pinned completion; the requested and reported model must match."""
     from mira.exceptions import LLMError
-    from mira.llm.router_acp import call_observer
+    from mira.llm.kory import call_observer
 
     requested = cfg.model
     seen: list[dict] = []
@@ -256,15 +261,15 @@ def _preflight(reviewer_cfg, judge_cfg) -> list[dict]:
     requested model fails the preflight.
     """
     from benchmarks.parity_runner import make_judge_llm
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
     async def _all() -> list[dict]:
-        checks = [await _preflight_one("reviewer", reviewer_cfg, RouterAcpProvider(reviewer_cfg))]
-        if reviewer_cfg.router_acp_conversations:
+        checks = [await _preflight_one("reviewer", reviewer_cfg, KoryProvider(reviewer_cfg))]
+        if reviewer_cfg.kory_conversations:
             checks.append(
-                await _conversations_check(RouterAcpProvider(reviewer_cfg), reviewer_cfg.model)
+                await _conversations_check(KoryProvider(reviewer_cfg), reviewer_cfg.model)
             )
-        if judge_cfg.provider in {"router-acp", "router_acp"}:
+        if is_kory_provider(judge_cfg.provider):
             checks.append(await _preflight_one("judge", judge_cfg, make_judge_llm(judge_cfg)))
         else:
             checks.append(
@@ -272,7 +277,7 @@ def _preflight(reviewer_cfg, judge_cfg) -> list[dict]:
                     "role": "judge",
                     "requested_model": judge_cfg.model,
                     "reported_model": "not checked",
-                    "state": f"not_router_acp:{judge_cfg.provider}",
+                    "state": f"not_kory:{judge_cfg.provider}",
                     "detail": "",
                     "calls": 0,
                 }
@@ -289,7 +294,7 @@ async def _conversations_check(provider, requested: str) -> dict:
     relay must report ``conversation.opened`` true, then false, each from the
     pinned model. Two seat calls.
     """
-    from mira.llm.router_acp import call_observer
+    from mira.llm.kory import call_observer
 
     seen: list[dict] = []
     token = call_observer.set(seen.append)
@@ -323,7 +328,7 @@ async def _conversations_check(provider, requested: str) -> dict:
 
 
 def _preflight_ok(checks: list[dict]) -> bool:
-    return all(c["state"] == "ok" or c["state"].startswith("not_router_acp") for c in checks)
+    return all(c["state"] == "ok" or c["state"].startswith("not_kory") for c in checks)
 
 
 def _print_preflight(checks: list[dict]) -> None:
@@ -366,17 +371,17 @@ def cmd_run(args: argparse.Namespace) -> int:
             f"estimated {plan['estimated_seat_sessions']} seat sessions exceeds --seat-budget {args.seat_budget}"
         )
     if not os.environ.get("LLM_OTLP_ENDPOINT"):
-        os.environ["MIRA_ROUTER_ACP_ALLOW_UNTRACED"] = "1"
+        os.environ["MIRA_KORY_ALLOW_UNTRACED"] = "1"
 
     from benchmarks.parity_runner import ParityConfig, run_parity
     from benchmarks.parity_snapshot import load_units
     from benchmarks.parity_stats import DEFAULT_RULE
 
-    url = os.environ.get("MIRA_ROUTER_ACP_URL", f"http://127.0.0.1:{LOOPBACK_PORT}")
+    url = kory_env("MIRA_KORY_URL") or f"http://127.0.0.1:{LOOPBACK_PORT}"
     if ":8790" in url:
         raise SystemExit("refusing the serving relay port; use the loopback entry")
-    token = os.environ.get("MIRA_ROUTER_ACP_TOKEN") or os.urandom(16).hex()
-    os.environ["MIRA_ROUTER_ACP_TOKEN"] = token
+    token = kory_env("MIRA_KORY_TOKEN") or os.urandom(16).hex()
+    os.environ["MIRA_KORY_TOKEN"] = token
 
     units = [
         u
@@ -385,7 +390,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     ]
     # Only reviewer calls get the longer timeout; the judge keeps the relay default.
     reviewer_llm = _llm(
-        "router-acp",
+        "kory",
         args.reviewer_model,
         url,
         token,
@@ -416,7 +421,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "traced": bool(os.environ.get("LLM_OTLP_ENDPOINT")),
         "review_timeout_seconds": args.review_timeout_seconds,
         "reviewer_conversations": args.conversations,
-        "judge_timeout_seconds": judge_llm.router_acp_timeout_seconds,
+        "judge_timeout_seconds": judge_llm.kory_timeout_seconds,
         "relay_cap_seconds": _relay_cap_seconds(),
         "rerun_command": RERUN.format(
             manifest=args.manifest,
@@ -473,17 +478,15 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     _check_review_timeout(args.review_timeout_seconds)
     _isolate_index("")
     if not os.environ.get("LLM_OTLP_ENDPOINT"):
-        os.environ["MIRA_ROUTER_ACP_ALLOW_UNTRACED"] = "1"
-    url = os.environ.get("MIRA_ROUTER_ACP_URL", f"http://127.0.0.1:{LOOPBACK_PORT}")
+        os.environ["MIRA_KORY_ALLOW_UNTRACED"] = "1"
+    url = kory_env("MIRA_KORY_URL") or f"http://127.0.0.1:{LOOPBACK_PORT}"
     if ":8790" in url:
         raise SystemExit("refusing the serving relay port; use the loopback entry")
-    token = os.environ.get("MIRA_ROUTER_ACP_TOKEN") or os.urandom(16).hex()
+    token = kory_env("MIRA_KORY_TOKEN") or os.urandom(16).hex()
     proc, log = _start_loopback(token)
     try:
         checks = _preflight(
-            _llm(
-                "router-acp", args.reviewer_model, url, token, "review", args.review_timeout_seconds
-            ),
+            _llm("kory", args.reviewer_model, url, token, "review", args.review_timeout_seconds),
             _llm(args.judge_provider, args.judge_model, url, token, "review"),
         )
     finally:
@@ -576,7 +579,9 @@ def main(argv: list[str] | None = None) -> int:
 
     pre = sub.add_parser("preflight")
     pre.add_argument("--reviewer-model", default="auto")
-    pre.add_argument("--judge-provider", default="router-acp", choices=["router-acp", "codex-cli"])
+    pre.add_argument(
+        "--judge-provider", default="kory", choices=["kory", "codex-cli", "router-acp"]
+    )
     pre.add_argument("--judge-model", default="")
     pre.add_argument("--out", default="", help="also write the checks as JSON here")
     _review_timeout(pre)
@@ -585,7 +590,9 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run")
     _selection(run)
     run.add_argument("--reviewer-model", default="auto")
-    run.add_argument("--judge-provider", default="router-acp", choices=["router-acp", "codex-cli"])
+    run.add_argument(
+        "--judge-provider", default="kory", choices=["kory", "codex-cli", "router-acp"]
+    )
     run.add_argument("--judge-model", default="")
     _review_timeout(run)
     run.add_argument(

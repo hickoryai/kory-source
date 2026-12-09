@@ -229,7 +229,7 @@ class _Engine:
         self.llm = SimpleNamespace(close_conversations=AsyncMock())
 
     async def review_snapshot(self, pr_info: PRInfo, diff_text: str, **kwargs) -> ReviewResult:
-        from mira.llm.router_acp import review_skill_line
+        from mira.llm.kory import review_skill_line
 
         self.skill_line = review_skill_line.get()
         self.last_diff = diff_text
@@ -1180,8 +1180,8 @@ def test_trial_filter_is_fixed_and_ignores_dashboard_overrides(
     assert trial.filter.max_comments == 5
     assert trial.filter.min_severity == "suggestion"
     assert trial.llm.model == "auto"
-    assert trial.llm.router_acp_conversations is True
-    assert trial.llm.router_acp_timeout_seconds == 1800
+    assert trial.llm.kory_conversations is True
+    assert trial.llm.kory_timeout_seconds == 1800
     assert trial.review.agentic_tools is True
     assert trial.review.auto_resolve_conversations is False
     assert trial.review.pr_summary == "disable"
@@ -1231,10 +1231,10 @@ def test_build_trial_engine_does_not_load_dashboard_config(
     assert engine.registry_context is False
     assert engine.bot_name == "kory-source"
     assert engine.config.review.agentic_tools is True
-    assert engine.config.llm.router_acp_conversations is True
-    assert engine.config.llm.router_acp_timeout_seconds == 1800
+    assert engine.config.llm.kory_conversations is True
+    assert engine.config.llm.kory_timeout_seconds == 1800
     assert engine.config.llm.model == "auto"
-    assert engine.llm.config.router_acp_conversations is True
+    assert engine.llm.config.kory_conversations is True
     assert engine.llm is engine.indexing_llm
     assert engine.llm is engine.security_llm
 
@@ -1365,7 +1365,7 @@ async def test_execute_posts_frozen_sha_once(
     assert SECONDARY_LABEL in poster.review_body
     assert poster.comment_prefix.startswith(f"**{SECONDARY_LABEL}**")
     assert engine.skill_line == "[router: skill=review-pr, prefer=grok|opus|sol]"
-    from mira.llm.router_acp import review_skill_line
+    from mira.llm.kory import review_skill_line
 
     assert review_skill_line.get() is None
     posted = store.get(job.id)

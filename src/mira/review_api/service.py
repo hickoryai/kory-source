@@ -77,13 +77,13 @@ def github_reader_factory(app_auth: Any, transport: Any = None) -> ReaderFactory
 
 
 def warn_untraced_router() -> None:
-    """Say once at startup that router-acp calls cannot be traced.
+    """Say once at startup that kory calls cannot be traced.
 
     The server lifespan reaches this through ``start``.
     """
     try:
         from mira.config import load_config
-        from mira.llm.router_acp import untraced_startup_warning
+        from mira.llm.kory import untraced_startup_warning
 
         message = untraced_startup_warning(load_config().llm.provider)
     except Exception:

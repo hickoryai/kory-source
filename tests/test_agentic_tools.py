@@ -226,7 +226,7 @@ class TestExecutorBudget:
         assert "budget exhausted" in out
 
 
-# --------------------------------------- router-acp seat retrieval (HAI-12817)
+# --------------------------------------- kory seat retrieval (HAI-12817)
 
 _PRODUCER_DIFF = "-    return {'amount': cents}\n+    return {'amount_cents': cents}\n"
 _DEFECT_CONSUMER = "def charge(payload):\n    return bill(payload['amount'])\n"
@@ -276,13 +276,13 @@ async def test_router_seat_retrieves_the_consumer_before_submitting(monkeypatch,
 
     from mira.config import LLMConfig
     from mira.core.passes import agentic_review_loop
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
     transport, prompts = _seat_that_follows_results()
-    provider = RouterAcpProvider(
-        LLMConfig(provider="router-acp", model="claude@x/opus"), transport=transport, relay=False
+    provider = KoryProvider(
+        LLMConfig(provider="kory", model="claude@x/opus"), transport=transport, relay=False
     )
     sources = {"billing/producer.py": "def build(cents):\n    return {'amount_cents': cents}\n"}
     sources["billing/consumer.py"] = consumer

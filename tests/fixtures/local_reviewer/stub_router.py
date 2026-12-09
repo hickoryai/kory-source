@@ -7,7 +7,7 @@ prompt is answered with a routing notice and ``turn N: <prompt>``, where N
 counts the prompts this process has seen. A prompt containing HANG is never
 answered, EMPTY returns only the notice, DIE exits, and QUOTA fails with a
 usage-cap error. ``--version`` prints a version line. The notice starts
-with ``kory · ``, or ``STUB_ROUTER_NOTICE`` (such as ``router-acp``) to
+with ``kory · ``, or ``STUB_ROUTER_NOTICE`` (an older router's name) to
 stand in for an older router.
 """
 
