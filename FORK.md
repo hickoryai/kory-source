@@ -613,3 +613,15 @@ Fork-owned, inside the `registry` package, with no upstream file edits:
 Configuration is runtime only (`REGISTRY_AGENT_RULES_REPOS`,
 `REGISTRY_AGENT_RULES_HOOK_DIR`, `REGISTRY_AGENT_RULES_MODE`); with the first
 two unset the mirror is off.
+
+## Dashboard sign-in and branding
+
+The dashboard's deployment-configured sign-in uses
+`src/mira/dashboard/google_auth.py`, with routing, session checks and identity
+storage in `src/mira/dashboard/auth.py` and `src/mira/dashboard/db.py`.
+`docs/sign-in.md` documents the provider settings and
+`tests/test_google_dashboard_auth.py` covers sign-in. The browser branding
+uses the Kory assets in `ui/mira/public/`, visible text and sign-in under
+`ui/mira/src/`, and metadata in `ui/mira/index.html`. The OpenAPI titles live
+in `src/mira/dashboard/api.py` and `src/mira/platforms/server.py`.
+`scripts/audit_public_image.py` lists the Kory assets as build inputs.

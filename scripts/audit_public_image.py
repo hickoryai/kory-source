@@ -255,6 +255,14 @@ def audit_context(root: Path) -> list[tuple[str, str]]:
         "tsconfig.app.json",
         "tsconfig.node.json",
     }
+    ui_images = {
+        "ui/mira/public/logo.png",
+        "ui/mira/public/logo-light.png",
+        "ui/mira/public/kory-cream.png",
+        "ui/mira/public/kory-cream.svg",
+        "ui/mira/public/kory-green.png",
+        "ui/mira/public/kory-green.svg",
+    }
     for name in required:
         if not (root / name).is_file():
             findings.append((name, "missing-context-input"))
@@ -273,7 +281,7 @@ def audit_context(root: Path) -> list[tuple[str, str]]:
                     name.startswith("ui/mira/src/")
                     and path.suffix in {".ts", ".tsx", ".css", ".svg"}
                 )
-                or name in {"ui/mira/public/logo.png", "ui/mira/public/logo-light.png"}
+                or name in ui_images
                 or name in {"ui/mira/" + item for item in ui_files}
             )
             if not allowed:

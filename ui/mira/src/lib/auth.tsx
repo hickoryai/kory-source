@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react"
 
 const API_BASE = import.meta.env.VITE_API_URL || ""
 
@@ -13,6 +13,7 @@ interface AuthContextType {
   user: AuthUser | null
   loading: boolean
   login: (username: string, password: string) => Promise<string | null>
+  loginWithGoogle: (credential: string, nonce: string) => Promise<string | null>
   logout: () => Promise<void>
 }
 
@@ -24,6 +25,16 @@ function applyTheme(theme: string) {
   const root = document.documentElement
   root.classList.remove("light", "dark")
   root.classList.add(theme)
+}
+
+// FastAPI reports validation failures as a `detail` array; show text only.
+function errorMessage(data: unknown): string {
+  if (data && typeof data === "object") {
+    const { error, detail } = data as { error?: unknown; detail?: unknown }
+    if (typeof error === "string" && error) return error
+    if (typeof detail === "string" && detail) return detail
+  }
+  return "Login failed"
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -45,21 +56,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .finally(() => setLoading(false))
   }, [])
 
-  const login = async (username: string, password: string): Promise<string | null> => {
-    const res = await fetch(`${API_BASE}/api/auth/login`, {
+  const signIn = useCallback(async (route: string, body: object): Promise<string | null> => {
+    const res = await fetch(`${API_BASE}/api/auth/${route}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "include",
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify(body),
     })
-    const data = await res.json()
-    if (res.ok && data.user) {
+    const data = await res.json().catch(() => null)
+    if (res.ok && data?.user) {
       setUser(data.user)
       applyTheme(data.user.theme)
       return null
     }
-    return data.error || "Login failed"
-  }
+    return errorMessage(data)
+  }, [])
+
+  const login = (username: string, password: string) => signIn("login", { username, password })
+  const loginWithGoogle = useCallback(
+    (credential: string, nonce: string) => signIn("google", { credential, nonce }),
+    [signIn],
+  )
 
   const logout = async () => {
     await fetch(`${API_BASE}/api/auth/logout`, {
@@ -70,7 +87,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout }}>
+    <AuthContext.Provider value={{ user, loading, login, loginWithGoogle, logout }}>
       {children}
     </AuthContext.Provider>
   )

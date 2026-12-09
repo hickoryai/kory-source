@@ -153,7 +153,7 @@ export function WebhookFormPage() {
           {isEdit ? "Edit webhook" : "Add webhook"}
         </h1>
         <p className="text-sm text-muted-foreground">
-          Send events to any HTTPS endpoint when Mira reviews or indexes.
+          Send events to any HTTPS endpoint when Kory reviews or indexes.
         </p>
       </div>
 

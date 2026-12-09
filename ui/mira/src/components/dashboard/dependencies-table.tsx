@@ -109,7 +109,7 @@ export function DependenciesTable({
       <div className="rounded-lg border border-dashed p-6 text-center">
         <p className="text-sm font-medium">No packages detected</p>
         <p className="mt-1 text-sm text-muted-foreground">
-          Mira parses package.json, requirements.txt, pyproject.toml, go.mod,
+          Kory parses package.json, requirements.txt, pyproject.toml, go.mod,
           composer.json, and Dockerfile. Re-index this repo to populate.
         </p>
       </div>

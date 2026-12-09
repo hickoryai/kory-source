@@ -28,7 +28,7 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
   return { data, loading, error }
 }
 
-const APP_NAME = "Mira"
+const APP_NAME = "Kory Source"
 
 /**
  * Sets the browser tab title to `${title} · Mira`. Pass `null` (e.g. while data

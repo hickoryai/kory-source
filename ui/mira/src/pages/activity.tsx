@@ -279,14 +279,14 @@ function AuthorAvatar({
 function MiraMark({ className }: { className?: string }) {
   return (
     <span
-      title="Mira"
+      title="Kory"
       className={cn(
         "inline-flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded-full bg-primary/10 ring-1 ring-primary/20",
         className,
       )}
     >
-      <img src="/logo.png" alt="Mira" className="hidden h-3.5 w-3.5 dark:block" />
-      <img src="/logo-light.png" alt="Mira" className="h-3.5 w-3.5 dark:hidden" />
+      <img src="/kory-cream.svg" alt="Kory" className="hidden h-3.5 w-3.5 dark:block" />
+      <img src="/kory-green.svg" alt="Kory" className="h-3.5 w-3.5 dark:hidden" />
     </span>
   )
 }
@@ -459,7 +459,7 @@ export function ActivityPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Activity</h1>
           <p className="text-sm text-muted-foreground">
-            Every PR Mira has reviewed, across all repositories.
+            Every PR Kory has reviewed, across all repositories.
           </p>
         </div>
         <div className="flex gap-1">
@@ -623,7 +623,7 @@ export function ActivityPage() {
             <p className="text-sm text-muted-foreground">
               {debouncedSearch || repo !== ALL_REPOS || windowSel !== "any"
                 ? "No PRs match your filters."
-                : "Mira hasn't reviewed any PRs yet."}
+                : "Kory hasn't reviewed any PRs yet."}
             </p>
           </div>
         ) : (
@@ -999,7 +999,7 @@ function ReviewEntry({
         <div className="flex min-w-0 items-center gap-2">
           <MiraMark />
           <span className="truncate text-sm font-medium">
-            Mira reviewed {plural(review.files_reviewed, "file")}
+            Kory reviewed {plural(review.files_reviewed, "file")}
           </span>
         </div>
         <span

@@ -3,21 +3,40 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 
-from fastapi import APIRouter, Request, Response
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from mira.dashboard.db import AppDatabase
+from mira.dashboard.db import SESSION_DURATION, AppDatabase
+from mira.dashboard.google_auth import GoogleSettings, start_key_refresh
 
 logger = logging.getLogger(__name__)
 
+
+def _provider() -> str:
+    return os.environ.get("AUTH_PROVIDER", "password").strip().lower()
+
+
 SESSION_COOKIE = "mira_session"
+# How long a Google sign-in nonce stays redeemable. It covers the round trip
+# through Google's sign-in, including the shared login page.
+GOOGLE_NONCE_SECONDS = 600
 
 # Routes that don't require auth
-_PUBLIC_PATHS = {"/api/auth/login", "/docs", "/openapi.json", "/redoc"}
+_PUBLIC_PATHS = {
+    "/api/auth/config",
+    "/api/auth/login",
+    "/api/auth/google",
+    "/api/auth/google/nonce",
+    "/docs",
+    "/openapi.json",
+    "/redoc",
+}
 # The badge SVG must be public so GitHub can embed it as an image
 _PUBLIC_SVG = re.compile(r"/api/repos/[^/]+/[^/]+/blast-radius\.svg")
 _REVIEW_API = re.compile(r"/api/reviews(?:/[^/]+(?:/report|/work/[^/]+)?)?")
@@ -28,6 +47,11 @@ _AUTO_REVIEW_WORK = re.compile(r"/api/auto-review/work(?:/[^/]+)?")
 class LoginRequest(BaseModel):
     username: str
     password: str
+
+
+class GoogleLoginRequest(BaseModel):
+    credential: str = Field(min_length=1, max_length=8192)
+    nonce: str = Field(default="", max_length=128)
 
 
 class UserResponse(BaseModel):
@@ -60,24 +84,94 @@ class ResetPasswordRequest(BaseModel):
 def create_auth_router(db: AppDatabase) -> APIRouter:
     router = APIRouter(prefix="/api/auth", tags=["auth"])
 
-    @router.post("/login")
+    provider = _provider()
+    google = GoogleSettings.load() if provider == "google" else None
+    if google is not None:
+        start_key_refresh()
+
+    def require_password() -> None:
+        if provider == "google":
+            raise HTTPException(404)
+        if provider != "password":
+            raise HTTPException(503, "Sign-in is unavailable")
+
+    def issue_session(response: Response, user_id: int, *, secure: bool) -> None:
+        response.set_cookie(
+            SESSION_COOKIE,
+            db.create_session(user_id, google=provider == "google"),
+            httponly=True,
+            samesite="lax",
+            secure=secure,
+            max_age=SESSION_DURATION,
+        )
+
+    @router.get("/config")
+    def config(response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        result = {
+            "provider": provider if provider in {"password", "google", "iap"} else "unavailable",
+            "configured": provider == "password" or google is not None,
+        }
+        if google:
+            result.update(google_client_id=google.client_id, google_login_url=google.login_url)
+        return result
+
+    @router.post("/google/nonce")
+    def google_nonce(response: Response) -> dict:
+        if provider == "password":
+            raise HTTPException(404)
+        if google is None:
+            raise HTTPException(503, "Sign-in is unavailable")
+        response.headers["Cache-Control"] = "no-store"
+        return {"nonce": db.issue_google_nonce(GOOGLE_NONCE_SECONDS)}
+
+    @router.post("/google")
+    def google_login(body: GoogleLoginRequest, request: Request, response: Response) -> dict:
+        if provider == "password":
+            raise HTTPException(404)
+        if google is None:
+            raise HTTPException(503, "Sign-in is unavailable")
+        response.headers["Cache-Control"] = "no-store"
+        token = request.cookies.get(SESSION_COOKIE, "")
+        if token.startswith("google.") and db.validate_session(token):
+            raise HTTPException(409, "Sign out before starting another session")
+        try:
+            subject, email, is_admin = google.identity(body.credential, body.nonce)
+        except jwt.PyJWKClientConnectionError:
+            raise HTTPException(503, "Google sign-in is unavailable") from None
+        except (jwt.PyJWTError, ValueError, KeyError, TypeError):
+            raise HTTPException(401, "Invalid Google credential") from None
+        # Spend the nonce only after the token verifies; each nonce signs in once.
+        if not db.consume_google_nonce(body.nonce):
+            raise HTTPException(401, "Invalid Google credential")
+        user = db.google_user(subject, email, is_admin)
+        if user is None:
+            raise HTTPException(403, "This email belongs to a different Google account")
+        # Require a secure session on public deployments even behind TLS termination.
+        issue_session(
+            response,
+            user.id,
+            secure=request.url.scheme == "https"
+            or request.url.hostname not in {"localhost", "127.0.0.1", "::1"},
+        )
+        return {
+            "ok": True,
+            "user": {
+                "id": user.id,
+                "username": user.username,
+                "is_admin": user.is_admin,
+                "theme": user.theme,
+            },
+        }
+
+    @router.post("/login", dependencies=[Depends(require_password)])
     def login(body: LoginRequest, request: Request, response: Response) -> dict:
         user = db.authenticate(body.username, body.password)
         if not user:
             return JSONResponse(status_code=401, content={"error": "Invalid credentials"})
         db.record_login(user.id)
-        token = db.create_session(user.id)
-        response.set_cookie(
-            SESSION_COOKIE,
-            token,
-            httponly=True,
-            samesite="lax",
-            # Secure when served over HTTPS. Behind a TLS-terminating proxy this
-            # relies on uvicorn honoring X-Forwarded-Proto (trusted from
-            # 127.0.0.1 by default; see the deployment docs for other setups).
-            secure=request.url.scheme == "https",
-            max_age=86400 * 7,
-        )
+        # Behind TLS termination uvicorn must trust the proxy's forwarded scheme.
+        issue_session(response, user.id, secure=request.url.scheme == "https")
         return {
             "ok": True,
             "user": {
@@ -188,6 +282,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, db: AppDatabase) -> None:  # type: ignore[no-untyped-def]
         super().__init__(app)
         self.db = db
+        self.provider = _provider()
 
     async def dispatch(self, request: Request, call_next):  # type: ignore[no-untyped-def]
         # Skip auth for public paths and OPTIONS (CORS preflight)
@@ -236,6 +331,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
         token = request.cookies.get(SESSION_COOKIE)
         if not token:
             return JSONResponse(status_code=401, content={"error": "Not authenticated"})
+
+        # Password sessions cannot carry access into a Google deployment.
+        session_provider = "google" if token.startswith("google.") else "password"
+        if self.provider != session_provider:
+            return JSONResponse(status_code=401, content={"error": "Sign in again"})
 
         user = self.db.validate_session(token)
         if not user:

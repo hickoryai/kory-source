@@ -73,7 +73,7 @@ export function UsersPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Users</h1>
           <p className="text-sm text-muted-foreground">
-            Manage who can access the Mira dashboard.
+            Manage who can access the Kory Source dashboard.
           </p>
         </div>
         {users && users.length > 0 && (

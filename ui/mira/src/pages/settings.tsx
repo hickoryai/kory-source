@@ -325,7 +325,7 @@ export function SettingsPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
         <p className="text-sm text-muted-foreground">
-          Configure Mira models and behavior
+          Configure Kory models and behavior
         </p>
       </div>
 
@@ -452,7 +452,7 @@ export function SettingsPage() {
               Tune the noise filter and review knobs without restarting the
               server. These overrides deep-merge over{" "}
               <code className="text-xs">mira.yaml</code> and apply to every repo
-              this Mira instance reviews. Per-repo{" "}
+              this Kory instance reviews. Per-repo{" "}
               <code className="text-xs">.mira.yml</code> files still take
               precedence for individual repos.
             </CardDescription>
@@ -532,7 +532,7 @@ export function SettingsPage() {
                   "review",
                   "review_on_synchronize",
                   "Review on every push",
-                  "When enabled, Mira reviews every new commit pushed to a PR. Disable to only review on PR open or manual @bot_name review."
+                  "When enabled, Kory reviews every new commit pushed to a PR. Disable to only review on PR open or manual @bot_name review."
                 )}
                 {numField(
                   "review",
