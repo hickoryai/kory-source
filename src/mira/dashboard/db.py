@@ -15,7 +15,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC
@@ -399,6 +399,9 @@ CREATE TABLE IF NOT EXISTS custom_edges (
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
 """
+
+# Settings key recording that a local _relationships.db was copied in.
+_RELATIONSHIPS_IMPORTED = "relationships_imported"
 
 SESSION_DURATION = 86400 * 7  # 7 days
 
@@ -2615,6 +2618,78 @@ class AppDatabase:
                 cur.execute(sql)
                 rows = cur.fetchall()
         return [(int(r[0]), r[1], r[2], r[3], float(r[4])) for r in rows]
+
+    def import_relationships(
+        self,
+        overrides: list[tuple[str, str, str, float]],
+        edges: list[tuple[str, str, str, float]],
+    ) -> bool:
+        """Copy overrides and custom edges in once; return True when copied.
+
+        Rows are written only while both tables are empty and no earlier copy
+        is recorded, in one transaction under a lock, so replicas starting
+        together copy them once and rows deleted later never come back.
+        Overrides are ``(source_repo, target_repo, status, created_at)``;
+        edges are ``(source_repo, target_repo, reason, created_at)`` and get
+        new ids.
+        """
+        if not overrides and not edges:
+            return False
+        p = "?" if self._backend == "sqlite" else "%s"
+        statements = {
+            "done": f"SELECT value FROM settings WHERE key = {p}",
+            "count": (
+                "SELECT (SELECT COUNT(*) FROM relationship_overrides) "
+                "+ (SELECT COUNT(*) FROM custom_edges)"
+            ),
+            "mark": (
+                f"INSERT INTO settings (key, value) VALUES ({p}, {p}) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value"
+            ),
+            "override": (
+                "INSERT INTO relationship_overrides (source_repo, target_repo, status, created_at) "
+                f"VALUES ({p}, {p}, {p}, {p})"
+            ),
+            "edge": (
+                "INSERT INTO custom_edges (source_repo, target_repo, reason, created_at) "
+                f"VALUES ({p}, {p}, {p}, {p})"
+            ),
+        }
+
+        def copy(run: Callable[..., Any]) -> bool:
+            already = run(statements["done"], (_RELATIONSHIPS_IMPORTED,)).fetchone()
+            count = run(statements["count"]).fetchone()
+            if not already and not (count and count[0]):
+                for values in overrides:
+                    run(statements["override"], values)
+                for values in edges:
+                    run(statements["edge"], values)
+                copied = True
+            else:
+                copied = False
+            run(statements["mark"], (_RELATIONSHIPS_IMPORTED, "1"))
+            return copied
+
+        if self._backend == "sqlite":
+            conn = self._sqlite_conn
+            assert conn is not None
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return copy(conn.execute)
+        from mira.db.postgres import connect
+
+        with self._pg_lock:
+            if self._pg_conn is None:
+                self._pg_conn = connect(self._url)
+            conn = self._pg_conn
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext('relationship_import'))")
+
+                def run(sql: str, params: tuple = ()) -> Any:
+                    cur.execute(sql, params)
+                    return cur
+
+                return copy(run)
 
     def close(self) -> None:
         if self._sqlite_conn:

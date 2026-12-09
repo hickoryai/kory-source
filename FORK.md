@@ -643,6 +643,7 @@ Configuration and database code only:
   tables and their methods, and `server_url`/`server_cursor` for the probe.
 - `src/mira/index/relationships.py`: with a server `DATABASE_URL`,
   overrides and custom edges go to the application database and
-  `_relationships.db` is not created.
+  `_relationships.db` is not created. An existing file is copied in once,
+  while both tables are empty, and is left in place.
 - `tests/test_mysql_reconnect.py`, `tests/test_relationship_overrides_db.py`
   and health tests in `tests/test_webhooks.py`.

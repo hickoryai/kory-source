@@ -229,13 +229,64 @@ class CustomEdge:
     created_at: float = 0.0
 
 
+_imported: set[tuple[int, str]] = set()
+
+
+def _import_local_overrides(app_db: AppDatabase, path: str) -> None:
+    """Copy a local ``_relationships.db`` into the database once.
+
+    Runs on first use with a server database. Rows are copied only while the
+    database's override and custom-edge tables are both empty, so a deployment
+    moving to a server keeps what it had and a later start copies nothing.
+    The file is read only and never changed or deleted.
+    """
+    key = (id(app_db), os.path.abspath(path))
+    if key in _imported:
+        return
+    if not os.path.isfile(path):
+        _imported.add(key)
+        return
+    try:
+        local = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            overrides = local.execute(
+                "SELECT source_repo, target_repo, status, created_at FROM relationship_overrides "
+                "ORDER BY source_repo, target_repo"
+            ).fetchall()
+            edges = local.execute(
+                "SELECT source_repo, target_repo, reason, created_at FROM custom_edges ORDER BY id"
+            ).fetchall()
+        finally:
+            local.close()
+    except sqlite3.Error as exc:
+        logger.warning("Could not read relationship overrides from %s: %s", path, exc)
+        _imported.add(key)
+        return
+    try:
+        copied = app_db.import_relationships(overrides, edges)
+    except Exception as exc:
+        # Left unmarked, so the next store tries again.
+        logger.warning("Could not copy relationship overrides from %s: %s", path, exc)
+        return
+    if copied:
+        logger.info(
+            "Copied %d relationship overrides and %d custom edges from %s into the database",
+            len(overrides),
+            len(edges),
+            path,
+        )
+    _imported.add(key)
+
+
 class RelationshipStore:
     """Manages cross-repo relationships across an org's indexed repos.
 
     Overrides and custom edges live in the application database when
     ``DATABASE_URL`` names a server (or ``app_db`` is given), so every replica
-    sees the same ones and nothing is written beside the indexes. Without a
-    server they stay in ``<index dir>/_relationships.db``.
+    sees the same ones and nothing is written beside the indexes. An existing
+    ``<index dir>/_relationships.db`` is copied in once, while the database
+    tables are empty, and left in place. Without a server they stay in that
+    file.
     """
 
     def __init__(self, index_dir: str | None = None, *, app_db: AppDatabase | None = None) -> None:
@@ -248,6 +299,8 @@ class RelationshipStore:
             app_db = _app_db
         self._app_db = app_db
         self._overrides_db: sqlite3.Connection | None = None
+        if app_db is not None:
+            _import_local_overrides(app_db, os.path.join(self._index_dir, "_relationships.db"))
         if app_db is None:
             self._overrides_db = sqlite3.connect(os.path.join(self._index_dir, "_relationships.db"))
             self._overrides_db.execute("PRAGMA journal_mode=WAL")

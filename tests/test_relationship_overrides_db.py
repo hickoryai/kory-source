@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from mira.dashboard.db import AppDatabase
-from mira.index.relationships import RelationshipStore
+from mira.index.relationships import RelationshipStore, _imported
 from tests.server_db import BACKENDS, app_database
 
 
@@ -86,3 +86,83 @@ def test_without_database_url_the_local_file_is_used(
     assert [o.status for o in rs.list_overrides()] == ["confirmed"]
     assert [e.reason for e in rs.list_custom_edges()] == ["manual"]
     rs.close()
+
+
+def _legacy_file(index_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write a ``_relationships.db`` the way a deployment without a server did."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    rs = RelationshipStore(str(index_dir))
+    rs.set_override("acme/api", "acme/lib", "denied")
+    rs.set_override("acme/web", "acme/api", "confirmed")
+    rs.add_custom_edge("acme/web", "acme/lib", "shared schema")
+    rs.add_custom_edge("acme/api", "acme/web", "")
+    rs.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_existing_local_overrides_are_copied_once(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index_dir = tmp_path / "indexes"
+    _legacy_file(index_dir, monkeypatch)
+    before = (index_dir / "_relationships.db").read_bytes()
+    with app_database(kind, str(tmp_path / "app.db")) as db:
+        rs = RelationshipStore(str(index_dir), app_db=db)
+        assert {(o.source_repo, o.target_repo, o.status) for o in rs.list_overrides()} == {
+            ("acme/api", "acme/lib", "denied"),
+            ("acme/web", "acme/api", "confirmed"),
+        }
+        assert [(e.source_repo, e.target_repo, e.reason) for e in rs.list_custom_edges()] == [
+            ("acme/web", "acme/lib", "shared schema"),
+            ("acme/api", "acme/web", ""),
+        ]
+        # From now on only the database is used.
+        rs.delete_override("acme/api", "acme/lib")
+        rs.close()
+        again = RelationshipStore(str(index_dir), app_db=db)
+        assert [(o.source_repo, o.target_repo) for o in again.list_overrides()] == [
+            ("acme/web", "acme/api")
+        ]
+        assert len(again.list_custom_edges()) == 2
+        again.close()
+    # The file is kept, unchanged.
+    assert (index_dir / "_relationships.db").read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_no_copy_when_the_database_already_has_rows(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index_dir = tmp_path / "indexes"
+    _legacy_file(index_dir, monkeypatch)
+    with app_database(kind, str(tmp_path / "app.db")) as db:
+        db.add_custom_edge("acme/ops", "acme/api", "already here", 1.0)
+        rs = RelationshipStore(str(index_dir), app_db=db)
+        assert rs.list_overrides() == []
+        assert [e.reason for e in rs.list_custom_edges()] == ["already here"]
+        rs.close()
+        assert db.import_relationships([("a/b", "c/d", "denied", 1.0)], []) is False
+        assert db.list_relationship_overrides() == []
+    assert (index_dir / "_relationships.db").exists()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_rows_deleted_after_the_copy_do_not_come_back(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index_dir = tmp_path / "indexes"
+    _legacy_file(index_dir, monkeypatch)
+    with app_database(kind, str(tmp_path / "app.db")) as db:
+        rs = RelationshipStore(str(index_dir), app_db=db)
+        for o in rs.list_overrides():
+            rs.delete_override(o.source_repo, o.target_repo)
+        for e in rs.list_custom_edges():
+            rs.delete_custom_edge(e.id)
+        rs.close()
+        # A new process with the same database and file: the tables are empty
+        # again, but the copy is recorded, so nothing is copied.
+        _imported.clear()
+        again = RelationshipStore(str(index_dir), app_db=db)
+        assert again.list_overrides() == []
+        assert again.list_custom_edges() == []
+        again.close()
