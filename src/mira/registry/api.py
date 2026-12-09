@@ -31,6 +31,12 @@ class RejectBody(BaseModel):
     reason: str = ""
 
 
+class BatchDecisionBody(BaseModel):
+    ids: list[str]
+    action: str
+    reason: str = ""
+
+
 class ResolveBody(BaseModel):
     choice: str
 
@@ -240,6 +246,24 @@ def approve(object_id: str, request: Request) -> dict:
 def reject(object_id: str, body: RejectBody, request: Request) -> dict:
     """A record is labelled at write time. Rejecting does not change it."""
     return _call(_reg().get_visible, object_id, _access(request))
+
+
+@router.post("/objects/batch-decision")
+def batch_decision(body: BatchDecisionBody, request: Request) -> dict:
+    """Approve or reject many proposals in one call. Admins only.
+
+    Each record is decided on its own and gets its own audit entry; the
+    response lists every id with its outcome.
+    """
+    actor = _actor(request, admin=True)
+    results = _call(
+        _reg().batch_decision, body.ids, body.action, actor, body.reason, _access(request)
+    )
+    return {
+        "results": results,
+        "succeeded": sum(1 for r in results if r["ok"]),
+        "failed": sum(1 for r in results if not r["ok"]),
+    }
 
 
 @router.post("/objects/{object_id}/retire")

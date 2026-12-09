@@ -132,13 +132,16 @@ stays live for want of a person's click:
 - **Files.** Git history is read so an old passage keeps its evidence.
   `Registry.follow_text` then retires a file's record whose quote is not in
   the file at the imported commit. A removed file retires all of its records.
-- **Agent proposals grow old.** `Registry.expire` rejects an agent proposal
-  with reason `expired` after 14 days without a merge. An imported proposal
-  ages from the time its source said it, not from its import. A proposal whose
-  pull request was abandoned expires on the same rule. The rule also reaches
-  claims extracted from git history. Rules mirrored directly from their rule
-  files (`agents_md_rule` and `mira_learned_rule`) follow those files. A person's
-  statement never expires.
+- **Imported proposals wait for a person.** An imported proposal never
+  expires, whatever its source date, and neither does a claim extracted from
+  git history or a rule mirrored from its rule file. It stays proposed until
+  an admin approves or rejects it, one at a time or in bulk from the
+  dashboard's Proposals tab or `POST /api/registry/objects/batch-decision`.
+  Each record in a bulk action gets its own lifecycle version and approver or
+  reviewer attribution. Only an agent proposal made in the registry itself
+  (`put_decision`) is rejected with reason `expired` after 14 days without a
+  merge, counted from its creation or its latest restore. A person's statement
+  never expires.
 
 Evidence is never removed by any of these steps. Only the record's status
 changes, and each change appends a lifecycle event.
