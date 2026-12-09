@@ -760,6 +760,11 @@ def observe_merge_cmd(
     if not key:
         raise click.UsageError(f"{AGENT_KEY_ENV} is not set")
     base = server.rstrip("/")
+    if not _secure_server(base):
+        raise click.UsageError(
+            "--server must use https:// (plain http is allowed only to localhost), "
+            "so the agent key never crosses the network in cleartext"
+        )
     payload: dict = {
         "repo": repo,
         "target_branch": target_branch,
@@ -782,7 +787,9 @@ def observe_merge_cmd(
                 raise click.ClickException(
                     f"token exchange failed ({minted.status_code}): {_error_text(minted)}"
                 )
-            token = minted.json()["token"]
+            token = _json_field(minted, "token", "token exchange")
+            if not isinstance(token, str) or not token:
+                raise click.ClickException("token exchange answered without a token")
             reply = client.post(
                 f"{base}/api/registry/observe-merge",
                 headers={"Authorization": f"Bearer {token}"},
@@ -794,11 +801,42 @@ def observe_merge_cmd(
         raise click.ClickException(
             f"observe-merge failed ({reply.status_code}): {_error_text(reply)}"
         )
-    body = reply.json()
-    changed = body.get("changed") or []
-    click.echo(f"{len(changed)} changed (matched by {', '.join(body.get('matched_by') or [])})")
+    changed = _json_field(reply, "changed", "observe-merge")
+    matched_by = _json_field(reply, "matched_by", "observe-merge")
+    if not isinstance(changed, list) or not isinstance(matched_by, list):
+        raise click.ClickException("observe-merge answered with an unexpected body")
+    click.echo(f"{len(changed)} changed (matched by {', '.join(map(str, matched_by))})")
     for object_id in changed:
         click.echo(object_id)
+
+
+def _secure_server(base: str) -> bool:
+    """HTTPS, or plain HTTP to a loopback host, the rule the server enforces."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(base)
+    if parts.scheme == "https" and parts.hostname:
+        return True
+    if parts.scheme != "http" or not parts.hostname:
+        return False
+    if parts.hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(parts.hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _json_field(response: object, field: str, call: str) -> object:
+    """One field of a JSON object reply, or a ClickException instead of a traceback."""
+    try:
+        body = response.json()  # type: ignore[attr-defined]
+    except ValueError:
+        raise click.ClickException(f"{call} answered with a body that is not JSON") from None
+    if not isinstance(body, dict) or field not in body:
+        raise click.ClickException(f"{call} answered without {field}")
+    return body[field]
 
 
 def _error_text(response: object) -> str:

@@ -256,9 +256,12 @@ class _Transport:
         self.requests: list[httpx.Request] = []
         self.token_status = token_status
         self.merge_status = merge_status
+        self.overrides: dict[str, httpx.Response] = {}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.url.path in self.overrides:
+            return self.overrides[request.url.path]
         if request.url.path == "/api/registry/token":
             if self.token_status != 200:
                 return httpx.Response(self.token_status, json={"error": "Invalid agent API key"})
@@ -306,6 +309,41 @@ def test_cli_fails_on_refusal_and_missing_key(transport, monkeypatch):
     monkeypatch.delenv("KORY_SOURCE_AGENT_KEY")
     out = CliRunner().invoke(cli, cli_args())
     assert out.exit_code != 0 and "KORY_SOURCE_AGENT_KEY" in out.output
+
+
+def test_cli_never_sends_the_key_over_plain_http(transport):
+    args = cli_args()
+    for url in ("http://registry.example.com", "ftp://registry.example.com", "registry"):
+        args[args.index("--server") + 1] = url
+        out = CliRunner().invoke(cli, args)
+        assert out.exit_code != 0 and "https://" in out.output, url
+    assert transport.requests == []
+    for url in ("http://127.0.0.1:8000", "http://localhost:8000"):
+        args[args.index("--server") + 1] = url
+        assert CliRunner().invoke(cli, args).exit_code == 0, url
+
+
+@pytest.mark.parametrize(
+    ("path", "response", "message"),
+    [
+        ("/api/registry/token", httpx.Response(200, text="<html>portal</html>"), "not JSON"),
+        ("/api/registry/token", httpx.Response(200, json={"nope": 1}), "without token"),
+        ("/api/registry/token", httpx.Response(200, json={"token": ""}), "without a token"),
+        ("/api/registry/observe-merge", httpx.Response(200, text="ok"), "not JSON"),
+        ("/api/registry/observe-merge", httpx.Response(200, json=[]), "without changed"),
+        (
+            "/api/registry/observe-merge",
+            httpx.Response(200, json={"changed": "x", "matched_by": []}),
+            "unexpected body",
+        ),
+    ],
+)
+def test_cli_reports_a_malformed_reply_without_a_traceback(transport, path, response, message):
+    transport.overrides[path] = response
+    out = CliRunner().invoke(cli, cli_args())
+    assert out.exit_code == 1, out.output
+    assert message in out.output
+    assert not isinstance(out.exception, ValueError | KeyError | TypeError)
 
 
 async def test_cli_reaches_the_real_route(server, reg, keys_file, monkeypatch):  # noqa: F811

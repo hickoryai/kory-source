@@ -68,7 +68,9 @@ mira registry observe-merge \
 
 It exchanges the key at `POST /api/registry/token`, posts the merge, and prints
 the ids that changed. It exits non-zero when the key, the token or the report
-is refused. `--pr-number`, `--commit-sha` (repeatable) and `--session-id`
+is refused, or when a reply is not the JSON it expects. `--server` must use
+`https://`; plain `http://` is accepted only for `localhost` or a loopback
+address, so the key never crosses the network in cleartext. `--pr-number`, `--commit-sha` (repeatable) and `--session-id`
 (repeatable) are optional.
 
 ### GitHub Actions example
