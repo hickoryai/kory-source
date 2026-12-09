@@ -1,8 +1,8 @@
 """Bounded in-process executor for review-API jobs.
 
 One executor runs per server process, started and stopped by the app
-lifespan. It claims queued jobs from the database within the global running
-cap, renews each job's lease while it runs, enforces the job deadline, and
+lifespan. It claims queued requester jobs from the database within the
+running cap, claims queued server jobs with no limit, renews each job's lease while it runs, enforces the job deadline, and
 writes the result before reporting success. On shutdown it cancels its jobs
 and marks them ``interrupted``. On startup, and on every poll, running jobs
 with a lapsed lease are marked ``interrupted``; they are never re-run.
@@ -30,7 +30,7 @@ class ReviewExecutor:
         self,
         store: ReviewJobStore,
         settings: ReviewApiSettings,
-        reader_factory: ReaderFactory,
+        reader_factory: ReaderFactory | None,
         *,
         runner: Any = run_job,
     ) -> None:
@@ -40,6 +40,8 @@ class ReviewExecutor:
         self.worker_id = "w_" + uuid.uuid4().hex[:12]
         self._runner = runner
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        # Requester jobs among ``_tasks``; only they count against max_running.
+        self._requester: set[str] = set()
         self._wake = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
         self._stopping = False
@@ -74,21 +76,38 @@ class ReviewExecutor:
             await asyncio.gather(*self._tasks.values(), return_exceptions=True)
 
     def _claim_available(self) -> None:
-        while len(self._tasks) < self.settings.max_running and not self._stopping:
-            job = self.store.claim_next(
-                self.worker_id,
-                lease_seconds=self.settings.lease_seconds,
-                deadline_seconds=self.settings.deadline_seconds,
-                max_running=self.settings.max_running,
-            )
+        # Server jobs first: they have no limit, so a full requester cap
+        # never holds them back. An instance with server execution off never
+        # claims them, even ones queued before the flag was turned off.
+        while self.settings.server_execution and not self._stopping:
+            job = self._claim("server")
+            if job is None:
+                break
+            self._spawn(job)
+        while len(self._requester) < self.settings.max_running and not self._stopping:
+            job = self._claim("requester")
             if job is None:
                 return
-            task = asyncio.create_task(self._run(job))
-            self._tasks[job.id] = task
-            task.add_done_callback(partial(self._forget, job.id))
+            self._requester.add(job.id)
+            self._spawn(job)
+
+    def _claim(self, execution_mode: str) -> ReviewJob | None:
+        return self.store.claim_next(
+            self.worker_id,
+            lease_seconds=self.settings.lease_seconds,
+            deadline_seconds=self.settings.deadline_seconds,
+            max_running=self.settings.max_running,
+            execution_mode=execution_mode,
+        )
+
+    def _spawn(self, job: ReviewJob) -> None:
+        task = asyncio.create_task(self._run(job))
+        self._tasks[job.id] = task
+        task.add_done_callback(partial(self._forget, job.id))
 
     def _forget(self, job_id: str, _task: asyncio.Task[None]) -> None:
         self._tasks.pop(job_id, None)
+        self._requester.discard(job_id)
 
     async def _loop(self) -> None:
         while True:

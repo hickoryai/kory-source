@@ -4,6 +4,11 @@ The prefilter only nominates inert source passages. This classifier caches
 positive and negative structured results, validates verbatim supporting quotes,
 and never approves a decision. Dry-run planning neither constructs a provider
 nor calls a seat nor writes the cache.
+
+``REGISTRY_EXTRACTION_TRANSPORT`` picks where calls run: ``router`` (the
+default) uses the router relay, ``worker`` parks each call for a seat worker,
+and ``llm`` uses the configured standard ``llm.provider`` (OpenRouter, an
+OpenAI-compatible endpoint, Bedrock) through ``create_llm``.
 """
 
 from __future__ import annotations
@@ -172,9 +177,9 @@ class DecisionClassifier:
         self.deadline: float | None = None
         self._import_run_id: str | None = None
         self._account_probe_only = False
-        self.worker_transport = (
-            os.environ.get("REGISTRY_EXTRACTION_TRANSPORT", "router") == "worker"
-        )
+        transport = os.environ.get("REGISTRY_EXTRACTION_TRANSPORT", "router").strip()
+        self.worker_transport = transport == "worker"
+        self.llm_transport = transport == "llm"
         self.classification_outcomes: dict[str, dict] = {}
 
     @property
@@ -200,6 +205,13 @@ class DecisionClassifier:
         from mira.config import load_config
 
         config = load_config().llm
+        if self.llm_transport:
+            if config.provider in {"router-acp", "router_acp"}:
+                raise RuntimeError(
+                    "REGISTRY_EXTRACTION_TRANSPORT=llm needs a standard llm.provider "
+                    "(OpenRouter, OpenAI-compatible, or Bedrock); llm.provider is router-acp"
+                )
+            return
         if not (config.router_acp_url or os.environ.get("MIRA_ROUTER_ACP_URL")):
             raise RuntimeError(
                 "Decision classification router is not configured: an explicit "
@@ -272,6 +284,15 @@ class DecisionClassifier:
         """
         from mira.config import load_config
         from mira.llm.router_acp import RouterAcpProvider
+
+        if self.llm_transport and self._supplied_provider is None:
+            from mira.llm import create_llm
+
+            standard = create_llm(load_config().llm.model_copy(update={"model": self.model}))
+            # A standard provider serves the model it is asked for.
+            standard.served_model = self.model  # type: ignore[attr-defined]
+            self.provider = standard
+            return standard
 
         class RequiredTracingProvider(RouterAcpProvider):
             """Records the served model. Tracing matches other router calls.

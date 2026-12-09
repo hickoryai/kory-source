@@ -490,7 +490,8 @@ function RepoDetailPageContent({
               <CardTitle>Dependencies</CardTitle>
               <CardDescription>
                 Packages declared in package.json, requirements.txt,
-                pyproject.toml, go.mod, composer.json, and Dockerfile.
+                pyproject.toml, go.mod, composer.json, NuGet project files,
+                and Dockerfile.
               </CardDescription>
             </CardHeader>
             <CardContent>

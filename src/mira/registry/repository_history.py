@@ -173,6 +173,7 @@ _EXT = {
     ".cc": "cpp",
     ".cpp": "cpp",
     ".cs": "csharp",
+    ".razor": "razor",
     ".swift": "swift",
     ".sql": "sql",
     ".css": "css",
@@ -184,6 +185,8 @@ _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _TOML_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$")
 _BLOCK = re.compile(r"/\*.*?\*/", re.S)
+# A Razor ``@code { ... }`` or ``@functions { ... }`` block; group ends at "{".
+_RAZOR_CODE = re.compile(r"(?<![\w@])@(?:code|functions)\s*\{")
 _DOCSTRING = re.compile(r"(?P<q>\"\"\"|''')(?P<body>.*?)(?P=q)", re.S)
 _SEP = "\x1e"
 
@@ -219,6 +222,7 @@ _LOCKFILES = {
     "cargo.lock",
     "composer.lock",
     "pipfile.lock",
+    "packages.lock.json",
 }
 
 
@@ -744,6 +748,8 @@ def comment_spans(text: str, language: str) -> list[tuple[int, int, int]]:
     """``(start, end, line)`` of each comment or docstring body in ``text``."""
     spans: list[tuple[int, int, int]] = []
     newlines = [m.start() for m in re.finditer("\n", text)]
+    if language == "razor":
+        return _razor_comment_spans(text, newlines)
     if language in {"sql", "css", "html", "jinja"}:
         delimiters = {
             "sql": [("--", "\n"), ("/*", "*/")],
@@ -815,6 +821,44 @@ def comment_spans(text: str, language: str) -> list[tuple[int, int, int]]:
             spans.append(
                 (m.start("body"), m.end("body"), bisect_right(newlines, m.start() - 1) + 1)
             )
+    return spans
+
+
+def _razor_comment_spans(text: str, newlines: list[int]) -> list[tuple[int, int, int]]:
+    """Razor ``@* *@`` and HTML ``<!-- -->`` comments in markup, and C#
+    comments inside ``@code`` / ``@functions`` blocks."""
+    from mira.index.extract import mask_csharp
+
+    spans: list[tuple[int, int, int]] = []
+    i = 0
+    while i < len(text):
+        for opening, closing in (("@*", "*@"), ("<!--", "-->")):
+            if text.startswith(opening, i):
+                end = text.find(closing, i + len(opening))
+                end = len(text) if end < 0 else end
+                spans.append((i + len(opening), end, bisect_right(newlines, i - 1) + 1))
+                i = end + len(closing)
+                break
+        else:
+            block = _RAZOR_CODE.match(text, i)
+            if block is None:
+                i += 1
+                continue
+            body = block.end()
+            depth, close = 1, len(text)
+            # String and comment contents are masked, so their braces don't count.
+            for k, ch in enumerate(mask_csharp(text[body:]), start=body):
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        close = k
+                        break
+            lines_before = bisect_right(newlines, body - 1)
+            for start, end, line in comment_spans(text[body:close], "csharp"):
+                spans.append((body + start, body + end, lines_before + line))
+            i = close + 1
     return spans
 
 
