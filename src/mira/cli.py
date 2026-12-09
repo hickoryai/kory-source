@@ -715,3 +715,64 @@ def mint_token_cmd(
     except AuthError as exc:
         raise click.UsageError(str(exc)) from None
     click.echo(token)
+
+
+@main.command("review-gate")
+@click.option("--server", envvar="KORY_SOURCE_URL", required=True, help="Kory Source base URL")
+@click.option("--repo", required=True, help="owner/name")
+@click.option("--base-sha", required=True, help="Base commit of the diff (40 hex)")
+@click.option("--head-sha", required=True, help="Head commit of the diff (40 hex)")
+@click.option("--diff-stdin", is_flag=True, help="Read the unified diff from stdin")
+@click.option("--role", type=click.Choice(["gate", "opinion"]), default="gate")
+@click.option("--token", envvar="KORY_SOURCE_REVIEW_TOKEN", default="", help="Review API token")
+@click.option("--timeout", type=float, default=1800.0, help="Seconds to wait for the verdict")
+@click.option("--json", "as_json", is_flag=True, help="Print the verdict and job as JSON")
+def review_gate(
+    server: str,
+    repo: str,
+    base_sha: str,
+    head_sha: str,
+    diff_stdin: bool,
+    role: str,
+    token: str,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Review a diff on the server and exit 0 (pass), 1 (Blocker) or 2 (no verdict).
+
+    Contradicted approved decisions are printed as notes and never block.
+    """
+    from mira.review_api import gate_client
+
+    job = None
+    error = ""
+    if not diff_stdin:
+        code, error = gate_client.ERROR, "pass the diff on stdin with --diff-stdin"
+    else:
+        request = gate_client.GateRequest(
+            server=server,
+            token=token,
+            repo=repo,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            diff=sys.stdin.read(),
+            role=role,
+            timeout=timeout,
+        )
+        try:
+            job = gate_client.run_gate(request)
+            code = gate_client.verdict(job)
+            if code == gate_client.ERROR:
+                error = gate_client.job_error(job)
+        except gate_client.GateError as exc:
+            job, code, error = exc.job, gate_client.ERROR, str(exc)
+        except Exception as exc:
+            # Exit 1 means a Blocker finding; any other failure is no verdict.
+            code, error = gate_client.ERROR, f"unexpected error: {type(exc).__name__}: {exc}"
+    if as_json:
+        label = {gate_client.PASS: "pass", gate_client.BLOCK: "block"}.get(code, "error")
+        out = {"verdict": label, "exit_code": code, "error": error or None, "job": job}
+        click.echo(json.dumps(out, indent=2))
+    else:
+        click.echo(gate_client.format_text(job, code, error))
+    sys.exit(code)

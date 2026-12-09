@@ -6,13 +6,16 @@ no existing table or migration is touched. The column types work on both
 SQLite and PostgreSQL.
 
 Lifecycle: ``queued`` → ``running`` → ``succeeded`` | ``failed`` |
-``interrupted``. A claim is one conditional ``UPDATE`` that also enforces
-the global running cap. A running job holds a lease that its worker renews;
+``interrupted``. A claim is one conditional ``UPDATE``. A requester job's
+claim also enforces the running cap, counted over requester jobs only. A
+server job (``execution_mode = 'server'``) runs its model calls inside this
+service and has no queue or running limit. A running job holds a lease that its worker renews;
 a job whose lease lapses becomes ``interrupted`` and is never re-run,
 because its model calls may already have been paid for.
 
-Each model call a running job makes is a ``review_api_work`` row that the
-submitting client answers. Work is ``pending`` until it is
+Each model call a running job makes is a ``review_api_work`` row. The
+submitting client answers a requester job's rows; a server job's rows are
+answered by the service itself and only record the call. Work is ``pending`` until it is
 ``answered``, ``failed``, or ``expired``. Every transition out of
 ``pending`` is one conditional ``UPDATE``, so an answer, a timeout, and an
 expiry cannot both win. The row is the source of truth: any instance that
@@ -58,7 +61,8 @@ CREATE TABLE IF NOT EXISTS review_api_jobs (
     updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     finished_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     role TEXT NOT NULL DEFAULT 'opinion',
-    snapshot_diff TEXT NOT NULL DEFAULT ''
+    snapshot_diff TEXT NOT NULL DEFAULT '',
+    execution_mode TEXT NOT NULL DEFAULT 'requester'
 );
 CREATE INDEX IF NOT EXISTS review_api_jobs_state_idx ON review_api_jobs (state, created_at);
 CREATE TABLE IF NOT EXISTS review_api_work (
@@ -78,6 +82,7 @@ CREATE INDEX IF NOT EXISTS review_api_work_job_idx ON review_api_work (job_id, s
 """
 
 ACTIVE_STATES = ("queued", "running")
+EXECUTION_MODES = ("requester", "server")
 TERMINAL_STATES = ("succeeded", "failed", "interrupted")
 WORK_ERRORS = ("seat_exhausted", "workstation_outage", "model_mismatch", "timeout")
 
@@ -90,7 +95,7 @@ _COLUMNS = (
     "id, principal, platform, owner, repo, pr_number, requested_head_sha, reviewed_head_sha, "
     "base_sha, merge_base_sha, state, stage, error_code, error_message, result_json, "
     "model_calls_json, lease_owner, lease_expires_at, deadline_at, created_at, started_at, "
-    "updated_at, finished_at, role, snapshot_diff"
+    "updated_at, finished_at, role, snapshot_diff, execution_mode"
 )
 
 
@@ -121,6 +126,7 @@ class ReviewJob:
     finished_at: float
     role: str
     snapshot_diff: str
+    execution_mode: str = "requester"
 
     @property
     def result(self) -> dict[str, Any] | None:
@@ -157,14 +163,16 @@ class ReviewJobStore:
             self._ensure_job_columns(cur)
 
     def _ensure_job_columns(self, cur: Any) -> None:
-        """Add role and the local snapshot on a database created before them.
+        """Add columns introduced after the table was first created.
 
-        Both columns append. ``role`` defaults to opinion. ``snapshot_diff``
-        stays empty for a pull-request job. The active-job lookup is unchanged.
+        Every column appends. ``role`` defaults to opinion. ``snapshot_diff``
+        stays empty for a pull-request job. ``execution_mode`` defaults to
+        requester, so every older job keeps its meaning.
         """
         columns = (
             "role TEXT NOT NULL DEFAULT 'opinion'",
             "snapshot_diff TEXT NOT NULL DEFAULT ''",
+            "execution_mode TEXT NOT NULL DEFAULT 'requester'",
         )
         for column in columns:
             name = column.split(" ", 1)[0]
@@ -226,13 +234,20 @@ class ReviewJobStore:
         return self._one(f"SELECT {_COLUMNS} FROM review_api_jobs WHERE id = ?", (job_id,))
 
     def find_active(
-        self, principal: str, owner: str, repo: str, pr_number: int, head_sha: str
+        self,
+        principal: str,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        execution_mode: str = "requester",
     ) -> ReviewJob | None:
         return self._one(
             f"SELECT {_COLUMNS} FROM review_api_jobs WHERE principal = ? AND owner = ? "
             "AND repo = ? AND pr_number = ? AND requested_head_sha = ? "
+            "AND execution_mode = ? "
             "AND state IN ('queued', 'running') ORDER BY created_at LIMIT 1",
-            (principal, owner, repo, pr_number, head_sha),
+            (principal, owner, repo, pr_number, head_sha, execution_mode),
         )
 
     def create(
@@ -247,70 +262,98 @@ class ReviewJobStore:
         max_queued: int,
         role: str = "opinion",
         snapshot_diff: str = "",
+        execution_mode: str = "requester",
     ) -> ReviewJob | None:
-        """Insert a queued job, or return ``None`` when the queue is full."""
+        """Insert a queued job, or return ``None`` when the queue is full.
+
+        Only requester jobs count against ``max_queued``, and only a requester
+        job can be refused for it. A server job is always accepted.
+        """
+        assert execution_mode in EXECUTION_MODES
         job_id = "rev_" + uuid.uuid4().hex
         now = time.time()
+        params: tuple[Any, ...] = (
+            job_id,
+            principal,
+            owner,
+            repo,
+            pr_number,
+            head_sha,
+            base_sha,
+            now,
+            now,
+            role,
+            snapshot_diff,
+            execution_mode,
+        )
+        insert = (
+            "INSERT INTO review_api_jobs (id, principal, platform, owner, repo, pr_number, "
+            "requested_head_sha, base_sha, state, stage, created_at, updated_at, role, "
+            "snapshot_diff, execution_mode) "
+            "SELECT ?, ?, 'github', ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?, ? "
+        )
         with self._cursor() as cur:
-            cur.execute(
-                "INSERT INTO review_api_jobs (id, principal, platform, owner, repo, pr_number, "  # noqa: S608
-                "requested_head_sha, base_sha, state, stage, created_at, updated_at, role, "
-                "snapshot_diff) "
-                "SELECT ?, ?, 'github', ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ? "  # noqa: S608
-                "WHERE (SELECT COUNT(*) FROM review_api_jobs WHERE state = 'queued') < ?",
-                (
-                    job_id,
-                    principal,
-                    owner,
-                    repo,
-                    pr_number,
-                    head_sha,
-                    base_sha,
-                    now,
-                    now,
-                    role,
-                    snapshot_diff,
-                    max_queued,
-                ),
-            )
+            if execution_mode == "server":
+                cur.execute(insert, params)
+            else:
+                cur.execute(
+                    insert + "WHERE (SELECT COUNT(*) FROM review_api_jobs "  # noqa: S608
+                    "WHERE state = 'queued' AND execution_mode = 'requester') < ?",
+                    (*params, max_queued),
+                )
             inserted = cur.rowcount == 1
         return self.get(job_id) if inserted else None
 
     def claim_next(
-        self, worker: str, *, lease_seconds: float, deadline_seconds: float, max_running: int
+        self,
+        worker: str,
+        *,
+        lease_seconds: float,
+        deadline_seconds: float,
+        max_running: int,
+        execution_mode: str = "requester",
     ) -> ReviewJob | None:
-        """Atomically move the oldest queued job to running, within the cap."""
+        """Atomically move the oldest queued job of one mode to running.
+
+        A requester job is claimed only while fewer than ``max_running``
+        requester jobs run. A server job has no running limit.
+        """
+        assert execution_mode in EXECUTION_MODES
         candidate = self._one(
             f"SELECT {_COLUMNS} FROM review_api_jobs WHERE state = 'queued' "
-            "ORDER BY created_at LIMIT 1"
+            "AND execution_mode = ? ORDER BY created_at LIMIT 1",
+            (execution_mode,),
         )
         if candidate is None:
             return None
         now = time.time()
-        # MySQL refuses a subquery on the table being updated (error 1093);
-        # it reads the count through a derived table instead.
-        running = (
-            "(SELECT n FROM (SELECT COUNT(*) AS n FROM review_api_jobs "
-            "WHERE state = 'running') AS running_jobs)"
-            if self._db._backend == "mysql"
-            else "(SELECT COUNT(*) FROM review_api_jobs WHERE state = 'running')"
+        update = (
+            "UPDATE review_api_jobs SET state = 'running', stage = 'capturing', "
+            "lease_owner = ?, lease_expires_at = ?, deadline_at = ?, started_at = ?, "
+            "updated_at = ? WHERE id = ? AND state = 'queued' "
         )
-        with self._cursor() as cur:
-            cur.execute(
-                "UPDATE review_api_jobs SET state = 'running', stage = 'capturing', "  # noqa: S608
-                "lease_owner = ?, lease_expires_at = ?, deadline_at = ?, started_at = ?, "
-                "updated_at = ? WHERE id = ? AND state = 'queued' "
-                f"AND {running} < ?",
-                (
-                    worker,
-                    now + lease_seconds,
-                    now + deadline_seconds,
-                    now,
-                    now,
-                    candidate.id,
-                    max_running,
-                ),
+        params: tuple[Any, ...] = (
+            worker,
+            now + lease_seconds,
+            now + deadline_seconds,
+            now,
+            now,
+            candidate.id,
+        )
+        if execution_mode == "requester":
+            # MySQL refuses a subquery on the table being updated (error 1093);
+            # it reads the count through a derived table instead.
+            running = (
+                "(SELECT n FROM (SELECT COUNT(*) AS n FROM review_api_jobs "
+                "WHERE state = 'running' AND execution_mode = 'requester') AS running_jobs)"
+                if self._db._backend == "mysql"
+                else "(SELECT COUNT(*) FROM review_api_jobs "
+                "WHERE state = 'running' AND execution_mode = 'requester')"
             )
+            update += f"AND {running} < ?"
+            params = (*params, max_running)
+        with self._cursor() as cur:
+            cur.execute(update, params)  # noqa: S608
             claimed = cur.rowcount == 1
         return self.get(candidate.id) if claimed else None
 
@@ -396,9 +439,16 @@ class ReviewJobStore:
         self.expire_work()
         return interrupted
 
-    def running_count(self) -> int:
+    def running_count(self, execution_mode: str | None = None) -> int:
         with self._cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM review_api_jobs WHERE state = 'running'")
+            if execution_mode is None:
+                cur.execute("SELECT COUNT(*) FROM review_api_jobs WHERE state = 'running'")
+            else:
+                cur.execute(
+                    "SELECT COUNT(*) FROM review_api_jobs WHERE state = 'running' "
+                    "AND execution_mode = ?",
+                    (execution_mode,),
+                )
             row = cur.fetchone()
         return int(row[0]) if row else 0
 
@@ -453,6 +503,23 @@ class ReviewJobStore:
                 "AND deadline_at >= ? AND EXISTS (SELECT 1 FROM review_api_jobs j "
                 "WHERE j.id = review_api_work.job_id AND j.state = 'running')",
                 (state, text, actual_model, error_code, work_id, job_id, time.time()),
+            )
+            return cur.rowcount == 1
+
+    def settle_work(
+        self, work_id: str, *, text: str = "", actual_model: str = "", error_code: str = ""
+    ) -> bool:
+        """Record the service's own answer to a server job's call.
+
+        Any failure state is kept as reported; ``False`` if the item already
+        left pending.
+        """
+        state = "failed" if error_code else "answered"
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE review_api_work SET state = ?, text = ?, actual_model = ?, "
+                "error_code = ? WHERE id = ? AND state = 'pending'",
+                (state, text, actual_model, error_code[:100], work_id),
             )
             return cur.rowcount == 1
 

@@ -18,6 +18,7 @@ separate approval; nothing here runs automatically.
 | `python -m mira.registry.linear import [--team KEY] [--apply]` | Issues and issue comments of manifest teams, plus every workspace document (including initiative, cycle, release and mixed-team project documents); immutable revisions and proposed decisions with exact cited quotes. `--team` narrows issues and issue comments only. |
 | `python -m mira.registry.github_history import [--repo owner/name] [--max-pulls N] [--apply]` | PR descriptions, conversation comments, reviews, inline review comments. REST GET only (`GITHUB_HISTORY_TOKEN`, read scope). |
 | `python -m mira.registry.repository_history import --repo owner/name --checkout PATH [--commit SHA] [--max-commits N] [--apply]` | Markdown, SQL, data and template revisions along history; code comments/docstrings at the frozen commit; commit messages. Allowlisted read-only git commands. |
+| `python -m mira.registry.session_history import --user EMAIL --bundle DIR [--apply]` | One session-history bundle: prompts and replies from agent sessions. See [Kory CLI session history](#kory-cli-session-history) for building a bundle from the kory CLI's session state. |
 
 Without `--apply` each command is a dry run that writes nothing.
 
@@ -131,13 +132,16 @@ stays live for want of a person's click:
 - **Files.** Git history is read so an old passage keeps its evidence.
   `Registry.follow_text` then retires a file's record whose quote is not in
   the file at the imported commit. A removed file retires all of its records.
-- **Agent proposals grow old.** `Registry.expire` rejects an agent proposal
-  with reason `expired` after 14 days without a merge. An imported proposal
-  ages from the time its source said it, not from its import. A proposal whose
-  pull request was abandoned expires on the same rule. The rule also reaches
-  claims extracted from git history. Rules mirrored directly from their rule
-  files (`agents_md_rule` and `mira_learned_rule`) follow those files. A person's
-  statement never expires.
+- **Imported proposals wait for a person.** An imported proposal never
+  expires, whatever its source date, and neither does a claim extracted from
+  git history or a rule mirrored from its rule file. It stays proposed until
+  an admin approves or rejects it, one at a time or in bulk from the
+  dashboard's Proposals tab or `POST /api/registry/objects/batch-decision`.
+  Each record in a bulk action gets its own lifecycle version and approver or
+  reviewer attribution. Only an agent proposal made in the registry itself
+  (`put_decision`) is rejected with reason `expired` after 14 days without a
+  merge, counted from its creation or its latest restore. A person's statement
+  never expires.
 
 Evidence is never removed by any of these steps. Only the record's status
 changes, and each change appends a lifecycle event.
@@ -442,6 +446,15 @@ relay URL, a new secret, or a new IAM grant on the job. Classification still
 honors the tracing opt-out above. Without the opt-out, the tracer must be
 available.
 
+### Classification on a standard provider
+
+Set `REGISTRY_EXTRACTION_TRANSPORT=llm` to classify through the configured
+`llm.provider` (OpenRouter, an OpenAI-compatible endpoint, Bedrock) instead of
+a router. The model is `REGISTRY_EXTRACTION_MODEL`, else the indexing model,
+else the main model, and it must be named. Classification refuses to start
+when `llm.provider` is `router-acp`. This mode needs no relay and no seat
+worker. `router` stays the default and `worker` is unchanged.
+
 ### Standalone import, no outside worker
 
 When the service has the bundled router, a mounted router configuration with
@@ -526,6 +539,90 @@ lookup stores the message with an unknown author in the attribution.
 The same classifier used for repository history proposes decisions with an
 exact quote, a permalink, the message timestamp, and the Slack author fields.
 Apply keeps decisions proposed and sets their basis to migration.
+
+## Kory CLI session history
+
+The kory CLI keeps its session state in `~/.local/state/router-acp/`: an
+older `sessions.db` and one shard per working folder,
+`shards/sessions-<32 hex>.db`. `export-router-acp` turns the sessions under
+the working folders you name into a session-history bundle. One workstation
+often holds several organizations' sessions, so `--cwd-prefix` is required:
+only sessions whose working folder lies under a prefix are read into the
+export.
+
+```sh
+# 1. See what would be exported. Writes nothing.
+python -m mira.registry.session_history export-router-acp \
+  --cwd-prefix ~/src/example-org \
+  --repo example-org/widget \
+  --user owner@example.com \
+  --out ~/exports/example-org \
+  --dry-run
+
+# 2. Export. Prints the new bundle's path, for example
+#    ~/exports/example-org/bundles/0001.
+python -m mira.registry.session_history export-router-acp \
+  --cwd-prefix ~/src/example-org \
+  --repo example-org/widget \
+  --user owner@example.com \
+  --out ~/exports/example-org
+
+# 3. Dry-run the import: counts new revisions and candidate passages,
+#    writes nothing and classifies nothing.
+python -m mira.registry.session_history import \
+  --user owner@example.com --bundle ~/exports/example-org/bundles/0001
+
+# 4. Apply.
+python -m mira.registry.session_history import \
+  --user owner@example.com --bundle ~/exports/example-org/bundles/0001 --apply
+```
+
+The import needs the corpus policy and `REGISTRY_IMPORT_OPERATOR` described
+above, and `--user` must be one of the policy's `session_subjects`.
+
+Options:
+
+- `--cwd-prefix DIR` (required, repeatable). A session is exported only when
+  its working folder, and every extra folder it was given, lies under one of
+  the prefixes. The match is by whole path segment, on both the folder as
+  written and the folder with symlinks resolved: `~/src/org-a` does not match
+  `~/src/org-a-other`, and a link under the prefix that resolves elsewhere does
+  not match. The filesystem root is refused.
+- `--repo OWNER/NAME` sets the repository on every exported session. Without
+  it the decisions are organization-wide.
+- `--user EMAIL` is the bundle's session subject.
+- `--since ISO-8601` keeps only sessions active at or after that time. The
+  time needs a zone, for example `2026-01-01T00:00:00Z`.
+- `--state-dir DIR` defaults to `~/.local/state/router-acp`.
+- `--out DIR` is the export folder. Keep the same folder for later runs.
+- `--dry-run` reports the matching sessions and writes nothing.
+
+What the export writes under `--out`:
+
+- `sessions/<session>.jsonl` and `<session>.meta.json`: one canonical
+  `kory_code_session` transcript per session. The sidecar holds `id`,
+  `model`, `branch`, `repo`, `cwd`, `started_at` and, for a spawned session,
+  `spawnedBy`.
+- `bundles/0001`, `bundles/0002`, ...: one bundle per run that found new or
+  changed text. A bundle holds only those sessions.
+- `cursor.json`: the filters, the last log row and text digest exported for
+  each session, and the newest activity exported (`watermark`).
+
+The databases are opened read-only (`mode=ro`), each in one read transaction.
+The export never writes the state folder and never blocks the running kory
+CLI. Only user prompts, steering messages and final replies are kept.
+Streaming chunks, tool calls and their output, terminal events, context
+injections and router notes are skipped. Prompts in a spawned session are
+marked as coming from the spawning agent. The log does not record whether a
+person typed a prompt, so no exported prompt is marked as a person's. Each
+decision from an export stays proposed until someone approves it.
+
+Re-running with the same `--out` skips every session whose log has not
+changed since the last run. A session that grew is written again in full under
+the same source id, and the import classifies only the text after the part it
+already stored. Running again with a different `--user`, `--cwd-prefix` or
+`--repo` against the same `--out` is refused; use a new folder. A bundle that
+was never imported stays in `bundles/` and can still be imported.
 
 ## AGENTS.md hard rules (HAI-14726)
 

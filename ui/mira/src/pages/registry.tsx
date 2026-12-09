@@ -9,6 +9,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
@@ -117,6 +118,8 @@ export function RegistryPage() {
   const [openId, setOpenId] = useState<string | null>(null)
   const [workId, setWorkId] = useState<string | null>(null)
   const [concept, setConcept] = useState<string | null>(null)
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [batchErrors, setBatchErrors] = useState<{ id: string; error?: string }[]>([])
 
   const queue = useAsync(() => registryApi.queue(), [refreshKey])
   const expired = useAsync(() => registryApi.expired(), [refreshKey])
@@ -133,6 +136,26 @@ export function RegistryPage() {
       setActionError(err instanceof Error ? err.message : "Request failed")
     }
   }
+
+  const queueIds = queue.data?.map((obj) => obj.id) ?? []
+  const picked = queueIds.filter((objectId) => selected.has(objectId))
+  const allPicked = queueIds.length > 0 && picked.length === queueIds.length
+
+  const toggle = (objectId: string, on: boolean) =>
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (on) next.add(objectId)
+      else next.delete(objectId)
+      return next
+    })
+
+  const decideSelected = (action: "approve" | "reject") =>
+    run(async () => {
+      setBatchErrors([])
+      const outcome = await registryApi.batchDecision(picked, action)
+      setBatchErrors(outcome.results.filter((r) => !r.ok))
+      setSelected(new Set(outcome.results.filter((r) => !r.ok).map((r) => r.id)))
+    })
 
   return (
     <div className="space-y-6 p-6">
@@ -172,22 +195,70 @@ export function RegistryPage() {
             <CardContent className="space-y-3">
               {queue.loading && <p className="text-sm text-muted-foreground">Loading...</p>}
               {queue.data?.length === 0 && <p className="text-sm text-muted-foreground">Nothing waiting.</p>}
+              {isAdmin && queueIds.length > 0 && (
+                <div className="flex flex-wrap items-center gap-3 border-b pb-3">
+                  <label className="flex items-center gap-2 text-sm">
+                    <Checkbox
+                      checked={allPicked}
+                      onCheckedChange={(on) => setSelected(on === true ? new Set(queueIds) : new Set())}
+                      aria-label="Select all proposals"
+                    />
+                    Select all
+                  </label>
+                  <span className="text-sm text-muted-foreground">{picked.length} selected</span>
+                  <Button size="sm" disabled={picked.length === 0} onClick={() => decideSelected("approve")}>
+                    Approve selected
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={picked.length === 0}
+                    onClick={() => decideSelected("reject")}
+                  >
+                    Reject selected
+                  </Button>
+                </div>
+              )}
+              {batchErrors.length > 0 && (
+                <div className="space-y-1 text-xs text-destructive">
+                  <p>{batchErrors.length} not changed:</p>
+                  <ul className="list-disc pl-5">
+                    {batchErrors.map((r) => (
+                      <li key={r.id}>
+                        <span className="font-mono">{r.id}</span>: {r.error}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {queue.data?.map((obj) => (
-                <ObjectRow key={obj.id} obj={obj} onOpen={setOpenId}>
-                  {isAdmin && (obj.conflicts?.length ?? 0) > 0 ? (
-                    <>
-                      <Button size="sm" variant="outline" onClick={() => run(() => registryApi.resolve(obj.id, "keep"))}>
-                        Keep existing
-                      </Button>
-                      <Button size="sm" onClick={() => run(() => registryApi.resolve(obj.id, "supersede"))}>
-                        Supersede
-                      </Button>
-                      <Button size="sm" variant="outline" onClick={() => run(() => registryApi.resolve(obj.id, "defer"))}>
-                        Defer
-                      </Button>
-                    </>
-                  ) : null}
-                </ObjectRow>
+                <div key={obj.id} className="flex items-start gap-3">
+                  {isAdmin && (
+                    <Checkbox
+                      className="mt-1"
+                      checked={selected.has(obj.id)}
+                      onCheckedChange={(on) => toggle(obj.id, on === true)}
+                      aria-label={`Select ${obj.title}`}
+                    />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <ObjectRow obj={obj} onOpen={setOpenId}>
+                      {isAdmin && (obj.conflicts?.length ?? 0) > 0 ? (
+                        <>
+                          <Button size="sm" variant="outline" onClick={() => run(() => registryApi.resolve(obj.id, "keep"))}>
+                            Keep existing
+                          </Button>
+                          <Button size="sm" onClick={() => run(() => registryApi.resolve(obj.id, "supersede"))}>
+                            Supersede
+                          </Button>
+                          <Button size="sm" variant="outline" onClick={() => run(() => registryApi.resolve(obj.id, "defer"))}>
+                            Defer
+                          </Button>
+                        </>
+                      ) : null}
+                    </ObjectRow>
+                  </div>
+                </div>
               ))}
             </CardContent>
           </Card>
@@ -270,7 +341,8 @@ export function RegistryPage() {
             <CardHeader>
               <CardTitle>Expired proposals</CardTitle>
               <CardDescription>
-                Agent proposals with no PR 14 days after they were recorded or last restored.
+                Agent proposals made here with no PR 14 days after they were recorded or last
+                restored. Imported history never expires; approve or reject it under Proposals.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">

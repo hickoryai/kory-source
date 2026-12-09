@@ -625,7 +625,7 @@ class BlastRadiusResponse(BaseModel):
 
 class PackageModel(BaseModel):
     name: str
-    kind: str  # "npm" | "pip" | "docker" | "go" | "rust" | "composer"
+    kind: str  # "npm" | "pip" | "docker" | "go" | "rust" | "composer" | "nuget"
     version: str
     file_path: str
     is_dev: bool = False

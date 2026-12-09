@@ -677,3 +677,107 @@ def test_small_files_pack_together_and_shared_passages_are_classified_once(tmp_p
     assert result["coverage"]["candidate_passages"] == 10
     assert result["coverage"]["uncached_passages"] == 5
     assert len(reg._select("kind = 'decision'")) == 10  # provenance remains per source file
+
+
+class FakeStandardProvider:
+    """A configured non-router provider, built by ``create_llm``."""
+
+    def __init__(self, config: LLMConfig) -> None:
+        self.config = config
+        self.calls: list[list[dict]] = []
+
+    async def complete(self, messages, json_mode=True, temperature=None, max_tokens=None):
+        passages = json.loads(messages[1]["content"])["passages"]
+        self.calls.append(passages)
+        results = [
+            {
+                "id": p["id"],
+                "is_decision": True,
+                "statement": "Use the compatible layout.",
+                "quote": p["text"],
+                "rationale": "The passage records an adopted trade-off.",
+                "confidence": 0.9,
+            }
+            for p in passages
+        ]
+        return json.dumps({"results": results})
+
+
+def _standard_config(monkeypatch, tmp_path, provider: str):
+    import mira.config
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        mira.config,
+        "_global_defaults",
+        {"llm": {"provider": provider, "model": "vendor/model", "api_key": "test-key"}},
+    )
+
+
+def test_llm_transport_classifies_on_the_configured_standard_provider(tmp_path, monkeypatch):
+    import mira.llm
+
+    _standard_config(monkeypatch, tmp_path, "openai")
+    monkeypatch.setenv("REGISTRY_EXTRACTION_TRANSPORT", "llm")
+    monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
+    monkeypatch.delenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", raising=False)
+    built: list[FakeStandardProvider] = []
+
+    def create(config: LLMConfig) -> FakeStandardProvider:
+        built.append(FakeStandardProvider(config))
+        return built[-1]
+
+    monkeypatch.setattr(mira.llm, "create_llm", create)
+    classifier = DecisionClassifier(registry(tmp_path), corpus_id="sample", model="vendor/pinned")
+    assert classifier.llm_transport and not classifier.worker_transport
+    classifier.validate_configuration()
+    [candidate] = classifier.classify([Passage(0, 19, "We use a fixed key.")])
+    assert candidate.extractor_model == "vendor/pinned"
+    assert built and built[0].config.model == "vendor/pinned"
+    assert built[0].config.provider == "openai"
+    [(result,)] = classifier.registry.db.execute(
+        "SELECT result_json FROM registry_decision_classifications"
+    )
+    assert json.loads(result)["actual_model"] == "vendor/pinned"
+
+
+def test_llm_transport_refuses_a_router_provider(tmp_path, monkeypatch):
+    _standard_config(monkeypatch, tmp_path, "router-acp")
+    monkeypatch.setenv("REGISTRY_EXTRACTION_TRANSPORT", "llm")
+    classifier = DecisionClassifier(registry(tmp_path), corpus_id="sample", model="vendor/pinned")
+    with pytest.raises(RuntimeError, match="REGISTRY_EXTRACTION_TRANSPORT=llm"):
+        classifier.validate_configuration()
+
+
+def test_default_transport_is_router(tmp_path, monkeypatch):
+    monkeypatch.delenv("REGISTRY_EXTRACTION_TRANSPORT", raising=False)
+    classifier = DecisionClassifier(registry(tmp_path), corpus_id="sample", model="test/pinned")
+    assert not classifier.llm_transport and not classifier.worker_transport
+
+
+def test_untraced_router_startup_warning(monkeypatch, caplog):
+    import logging
+
+    from mira.llm.router_acp import untraced_startup_warning
+    from mira.review_api import service
+
+    monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
+    monkeypatch.delenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", raising=False)
+    assert "LLM_OTLP_ENDPOINT is unset" in (untraced_startup_warning("router-acp") or "")
+    assert untraced_startup_warning("openai") is None
+    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    assert untraced_startup_warning("router-acp") is None
+    monkeypatch.delenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED")
+    monkeypatch.setenv("LLM_OTLP_ENDPOINT", "https://otel.example.com")
+    assert untraced_startup_warning("router-acp") is None
+
+    monkeypatch.delenv("LLM_OTLP_ENDPOINT")
+
+    class Config:
+        class llm:  # noqa: N801
+            provider = "router-acp"
+
+    monkeypatch.setattr("mira.config.load_config", lambda: Config)
+    with caplog.at_level(logging.WARNING, logger="mira.review_api.service"):
+        service.warn_untraced_router()
+    assert [r.message for r in caplog.records if "LLM_OTLP_ENDPOINT" in r.getMessage()]
