@@ -2076,7 +2076,8 @@ class Registry:
         """
         sessions = {s.strip() for s in session_ids if s and s.strip()}
         matched_by: list[str] = ["session_ids"] if sessions else []
-        revisions = sorted({s.strip() for s in (head_sha, *commit_shas) if s and s.strip()})
+        # Git SHAs are hex: compare them case-insensitively.
+        revisions = sorted({s.strip().lower() for s in (head_sha, *commit_shas) if s and s.strip()})
         if revisions:
             found: set[str] = set()
             for chunk in _chunks(revisions):
@@ -2084,7 +2085,7 @@ class Registry:
                 rows = self.db.execute(
                     "SELECT DISTINCT session FROM registry_objects "  # noqa: S608
                     "WHERE kind = 'verification_evidence' AND LOWER(repo) = ? "
-                    f"AND session != '' AND tested_revision IN ({marks})",
+                    f"AND session != '' AND LOWER(tested_revision) IN ({marks})",
                     (repo.lower(), *chunk),
                 )
                 found |= {str(r[0]) for r in rows if r[0]}

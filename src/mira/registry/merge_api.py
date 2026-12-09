@@ -76,11 +76,11 @@ def _payload(body: Any) -> dict[str, Any] | str:
     return {
         "repo": repo,
         "target_branch": target.strip(),
-        "base_sha": body["base_sha"],
-        "head_sha": body["head_sha"],
-        "merge_sha": body["merge_sha"],
+        "base_sha": body["base_sha"].lower(),
+        "head_sha": body["head_sha"].lower(),
+        "merge_sha": body["merge_sha"].lower(),
         "pr_number": pr_number,
-        "commit_shas": commit_shas,
+        "commit_shas": [s.lower() for s in commit_shas],
         "session_ids": [s.strip() for s in session_ids],
     }
 

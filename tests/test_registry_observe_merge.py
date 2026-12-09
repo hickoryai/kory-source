@@ -135,7 +135,7 @@ async def test_head_sha_matches_through_evidence_at_that_revision(server, reg, k
     reg.put_evidence(
         {
             "requirement_ids": [obj["id"]],
-            "tested_revision": HEAD,
+            "tested_revision": HEAD.upper(),
             "method": "pytest",
             "result": "pass",
             "repo": REPO,
@@ -143,9 +143,10 @@ async def test_head_sha_matches_through_evidence_at_that_revision(server, reg, k
         },
         AGENT,
     )
-    r = report(server, scoped_token(server))
+    r = report(server, scoped_token(server), head_sha=HEAD.upper(), merge_sha=MERGE.upper())
     assert r.json() == {"changed": [obj["id"]], "matched_by": ["evidence_revision"]}
-    assert reg.get(obj["id"])["realization"] == "merged"
+    done = reg.get(obj["id"])
+    assert (done["realization"], done["merge_commit"]) == ("merged", MERGE)
 
 
 async def test_unmatched_merge_changes_nothing(server, reg, keys_file):  # noqa: F811
