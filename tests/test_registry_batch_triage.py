@@ -12,7 +12,7 @@ import pytest
 from mira.registry import Actor, Forbidden, RegistryError, set_registry
 from mira.registry.access import AccessContext
 from mira.registry.db import RegistryDB
-from mira.registry.service import BATCH_DECISION_LIMIT, Registry
+from mira.registry.service import Registry
 
 REPO = "example/widget"
 AGENT = Actor("agent", "agent-session-1", "model-x")
@@ -116,10 +116,19 @@ def test_bad_requests_change_nothing(reg):
         reg.batch_decision([obj["id"]], "retire", HUMAN)
     with pytest.raises(RegistryError, match="no records"):
         reg.batch_decision([], "approve", HUMAN)
-    too_many = [obj["id"]] + [f"id-{n}" for n in range(BATCH_DECISION_LIMIT)]
-    with pytest.raises(RegistryError, match="at most"):
-        reg.batch_decision(too_many, "approve", HUMAN)
     assert reg.get(obj["id"])["status"] == "proposed"
+
+
+def test_one_call_decides_more_than_five_hundred_records(reg):
+    ids = [propose(reg, f"Proposal {n}")["id"] for n in range(520)]
+    results = reg.batch_decision(ids, "reject", HUMAN, "bulk triage")
+    assert len(results) == 520
+    assert all(r["ok"] for r in results)
+    rejected = reg.db.execute(
+        "SELECT COUNT(*) FROM registry_objects WHERE status = 'rejected' "
+        "AND status_reason = 'bulk triage'"
+    )
+    assert rejected[0][0] == 520
 
 
 def test_hidden_imports_read_as_missing_and_readers_can_triage_them(reg):

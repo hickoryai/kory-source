@@ -57,10 +57,8 @@ from mira.registry.model import (
 
 logger = logging.getLogger(__name__)
 
-# Bulk triage: the actions a person may apply to many proposals, and the most
-# records one call may name.
+# Bulk triage: the actions a person may apply to many proposals.
 BATCH_ACTIONS = ("approve", "reject")
-BATCH_DECISION_LIMIT = 500
 
 COLUMNS = (
     "id",
@@ -1706,6 +1704,7 @@ class Registry:
         so each gets its own lifecycle version and attribution. One record's
         failure does not stop the rest; each id reports its own outcome. A
         record the caller cannot see reports the same words as a missing one.
+        Any number of ids is accepted; each is read and written on its own.
         """
         if action not in BATCH_ACTIONS:
             raise RegistryError(f"action must be one of {', '.join(BATCH_ACTIONS)}")
@@ -1713,8 +1712,6 @@ class Registry:
         ids = list(dict.fromkeys(i for i in object_ids if i))
         if not ids:
             raise RegistryError("no records selected")
-        if len(ids) > BATCH_DECISION_LIMIT:
-            raise RegistryError(f"select at most {BATCH_DECISION_LIMIT} records at a time")
         results: list[dict] = []
         for object_id in ids:
             try:
