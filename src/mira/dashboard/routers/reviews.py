@@ -2,6 +2,8 @@
 
 Bearer-token callers (the goose CLI, the Kory Code relay) submit and poll
 their own jobs, and answer the job's ``pending_work`` on their own seats.
+A job submitted with ``execution_mode: "server"`` runs its model calls inside
+this service instead and never has pending work.
 Logged-in dashboard users can read any job and open its report. Nothing here
 writes to GitHub. Contract: ``docs/review-api.md``.
 """
@@ -36,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 _REPO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+ExecutionMode = Literal["requester", "server"]
 
 
 class SubmitReview(BaseModel):
@@ -45,6 +48,7 @@ class SubmitReview(BaseModel):
     pr_number: Annotated[StrictInt, Field(gt=0)]
     head_sha: Annotated[StrictStr, Field(pattern=_SHA.pattern)]
     role: Literal["opinion", "gate"] = "opinion"
+    execution_mode: ExecutionMode = "requester"
 
 
 class SubmitLocal(BaseModel):
@@ -57,6 +61,7 @@ class SubmitLocal(BaseModel):
     head_sha: Annotated[StrictStr, Field(pattern=_SHA.pattern)]
     diff: Annotated[StrictStr, Field(min_length=1, max_length=2_000_000)]
     role: Literal["opinion", "gate"] = "opinion"
+    execution_mode: ExecutionMode = "requester"
 
     @field_validator("diff")
     @classmethod
@@ -69,7 +74,7 @@ class SubmitLocal(BaseModel):
 _SUBMIT_MESSAGE = (
     "Body must be a pull request {repo, pr_number, head_sha} or a local snapshot "
     "{repo, base_sha, head_sha, diff}. SHAs are 40 lowercase hex characters. "
-    "role, when set, is opinion or gate."
+    "role, when set, is opinion or gate. execution_mode, when set, is requester or server."
 )
 
 
@@ -108,7 +113,8 @@ def _models(calls: list[dict[str, Any]]) -> dict[str, list[str]]:
 
 
 def _pending_work(job: ReviewJob, store: ReviewJobStore | None) -> list[dict[str, Any]]:
-    if store is None or job.state != "running":
+    # A server job answers its own calls; nothing waits for the client.
+    if store is None or job.state != "running" or job.execution_mode == "server":
         return []
     return [
         {
@@ -135,6 +141,7 @@ def _job_view(job: ReviewJob, base: str, store: ReviewJobStore | None = None) ->
         "base_sha": job.base_sha or None,
         "merge_base_sha": job.merge_base_sha or None,
         "role": job.role,
+        "execution_mode": job.execution_mode,
         "local": bool(job.snapshot_diff),
         "principal": job.principal,
         "created_at": job.created_at,
@@ -148,6 +155,8 @@ def _job_view(job: ReviewJob, base: str, store: ReviewJobStore | None = None) ->
         "summary": result["summary"] if result else None,
         "walkthrough": result.get("walkthrough") if result else None,
         "coverage": result["coverage"] if result else None,
+        # Approved decisions this change contradicts. Notes, never findings.
+        "decision_check": result.get("decision_check") if result else None,
         "models": _models(calls),
         "model_calls": calls,
         "error": {"code": job.error_code, "message": job.error_message} if job.error_code else None,
@@ -205,7 +214,16 @@ async def submit_review(request: Request) -> JSONResponse:
         return _error(403, "repo_not_allowed", f"This token cannot review {body.repo}.")
 
     svc = service.current()
-    if svc is None or svc.executor is None or svc.reader_factory is None:
+    server = body.execution_mode == "server"
+    if server and (svc is None or not svc.settings.server_execution):
+        return _error(
+            503,
+            "server_execution_unavailable",
+            "Server execution is not enabled on this deployment.",
+        )
+    # Only a server-mode local snapshot runs without the GitHub App.
+    needs_reader = not (server and isinstance(body, SubmitLocal))
+    if svc is None or svc.executor is None or (needs_reader and svc.reader_factory is None):
         return _error(
             503,
             "review_execution_unavailable",
@@ -213,7 +231,9 @@ async def submit_review(request: Request) -> JSONResponse:
         )
 
     pr_number = body.pr_number if isinstance(body, SubmitReview) else 0
-    existing = svc.store.find_active(principal.name, owner, repo, pr_number, body.head_sha)
+    existing = svc.store.find_active(
+        principal.name, owner, repo, pr_number, body.head_sha, body.execution_mode
+    )
     if existing is not None:
         view = _job_view(existing, _base_url(request, svc), svc.store)
         return JSONResponse(status_code=202, content={**view, "deduplicated": True})
@@ -229,23 +249,26 @@ async def submit_review(request: Request) -> JSONResponse:
             max_queued=svc.settings.max_queued,
             role=body.role,
             snapshot_diff=body.diff,
+            execution_mode=body.execution_mode,
         )
         if job is None:
             return _error(429, "review_queue_full", "Too many reviews are queued. Retry later.")
         svc.executor.wake()
         logger.info(
-            "review API: %s queued local %s/%s@%s role=%s as %s",
+            "review API: %s queued local %s/%s@%s role=%s mode=%s as %s",
             principal.name,
             owner,
             repo,
             body.head_sha[:12],
             body.role,
+            body.execution_mode,
             job.id,
         )
         return JSONResponse(
             status_code=202, content=_job_view(job, _base_url(request, svc), svc.store)
         )
 
+    assert svc.reader_factory is not None
     try:
         reader = await svc.reader_factory(owner, repo)
         meta = await reader.get_pull(body.pr_number)
@@ -274,6 +297,7 @@ async def submit_review(request: Request) -> JSONResponse:
         base_sha=meta.base_sha,
         max_queued=svc.settings.max_queued,
         role=body.role,
+        execution_mode=body.execution_mode,
     )
     if job is None:
         return _error(429, "review_queue_full", "Too many reviews are queued. Retry later.")
@@ -322,6 +346,10 @@ async def answer_work(job_id: str, work_id: str, request: Request) -> JSONRespon
     work = svc.store.get_work(work_id)
     if work is None or work.job_id != job.id:
         return _error(404, "work_not_found", "This review has no such work item.")
+    if job.execution_mode == "server":
+        return _error(
+            409, "work_not_pending", "This review runs on the server; it takes no answers."
+        )
     try:
         raw = await request.json()
         answer: WorkAnswer | WorkFailure = (
@@ -354,6 +382,29 @@ async def answer_work(job_id: str, work_id: str, request: Request) -> JSONRespon
     if not accepted:
         return _error(409, "work_not_pending", "This work item is no longer waiting for an answer.")
     return JSONResponse(content=content)
+
+
+def _decision_html(check: dict[str, Any] | None) -> str:
+    if not check:
+        return ""
+    e = html.escape
+    if check.get("status") != "ran":
+        return "<h2>Decision check</h2><p>The decision check did not run. This is not a pass.</p>"
+    hits = check.get("hits") or []
+    if not hits:
+        return "<h2>Decision check</h2><p>No approved decision is contradicted.</p>"
+    items = []
+    for hit in hits:
+
+        def text(key: str, hit: dict[str, Any] = hit) -> str:
+            return e(str(hit.get(key) or ""))
+
+        where = f" at <code>{text('path')}:{text('line')}</code>" if hit.get("path") else ""
+        items.append(
+            f"<li><b>{text('relation')}</b> {text('approved_id')}: {text('new_clause')} "
+            f"<i>vs</i> {text('existing_clause')}{where}</li>"
+        )
+    return f"<h2>Decision check</h2><p>Notes, not findings:</p><ul>{''.join(items)}</ul>"
 
 
 _SEVERITY_ORDER = {"blocker": 0, "warning": 1, "suggestion": 2, "nitpick": 3}
@@ -390,7 +441,7 @@ def review_report(job_id: str, request: Request) -> HTMLResponse:
 <title>Review {e(job.id)}</title></head><body>
 <h1>{e(heading)}</h1>
 <p>State: <b>{e(job.state)}</b> (stage {e(job.stage)})</p>
-<p>Role: {e(view["role"])}</p>
+<p>Role: {e(view["role"])}; execution: {e(view["execution_mode"])}</p>
 <p>Requested head <code>{e(job.requested_head_sha)}</code>;
 reviewed head <code>{e(job.reviewed_head_sha or "-")}</code>;
 base <code>{e(job.base_sha or "-")}</code></p>
@@ -399,6 +450,7 @@ actual: {e(", ".join(view["models"]["actual"]) or "-")}</p>
 {f"<p>Error <code>{e(error['code'])}</code>: {e(error['message'])}</p>" if error else ""}
 <h2>Summary</h2><p>{e(view["summary"] or "")}</p>
 <h2>Findings</h2>{findings_html}
+{_decision_html(view["decision_check"])}
 <h2>Coverage</h2><pre>{e(json.dumps(view["coverage"], indent=2))}</pre>
 <p>Nothing was posted to GitHub.</p>
 </body></html>"""

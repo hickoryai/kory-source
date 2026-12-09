@@ -148,10 +148,15 @@ A local snapshot. The service stores the diff and does not read GitHub:
   that job start with `[router: skill=review-opinion]` or
   `[router: skill=review-gate]`. The router removes that line before the
   model reads the prompt. The request model stays `auto`.
+- `execution_mode`: optional. `requester` (the default) or `server`. A
+  requester job hands each model call to the submitting client as
+  `pending_work`. A server job runs every call inside Kory Source and never
+  has pending work. See [Server execution](#server-execution).
 
 `202 Accepted` returns the job view (below) in state `queued`. Submitting the
-same principal, repository, PR number, and SHA while that job is still queued
-or running returns the existing job with `"deduplicated": true`. A local
+same principal, repository, PR number, SHA and execution mode while that job
+is still queued or running returns the existing job with
+`"deduplicated": true`. A local
 snapshot uses PR number 0, so a second snapshot of the same head returns the
 first job even when the diff differs.
 
@@ -168,7 +173,8 @@ Errors use one shape:
 | 403 | `token_required` | A dashboard session tried to submit. |
 | 403 | `repo_not_allowed` | The token's allowlist does not include the repository. No GitHub read happened. |
 | 422 | `invalid_request` | The body is neither a pull request nor a local snapshot. `fields` lists the problems. |
-| 503 | `review_execution_unavailable` | The executor is off on this deployment. No GitHub read happened. |
+| 503 | `server_execution_unavailable` | `execution_mode` is `server` and server execution is off on this deployment. No GitHub read happened. |
+| 503 | `review_execution_unavailable` | The executor is off on this deployment, or the job needs the GitHub App and none is configured. No GitHub read happened. |
 | 404 | `repo_not_installed` | The GitHub App is not installed on the repository. |
 | 404 | `pr_not_found` | The PR does not exist. |
 | 409 | `pr_not_open` | The PR is closed or merged. |
@@ -186,6 +192,7 @@ Errors use one shape:
   "repo": "hickoryai/kory-source",
   "pr_number": 42,
   "role": "opinion",
+  "execution_mode": "requester",
   "local": false,
   "requested_head_sha": "0123...",
   "reviewed_head_sha": "0123...",
@@ -231,6 +238,7 @@ Errors use one shape:
     {"state": "ok", "requested_model": "auto", "actual_model": "grok/grok-4.6",
      "attempts": 1, "priority": "review", "attribution": ""}
   ],
+  "decision_check": {"status": "ran", "hits": []},
   "error": null,
   "pending_work": [],
   "status_url": "https://.../api/reviews/rev_5f0c...",
@@ -250,8 +258,13 @@ Errors use one shape:
 - `coverage.skipped[].reason` is one of `patch_unavailable` (GitHub returned
   no patch: binary or too large), `excluded_by_filter` (matched the review
   file filter), or `size_or_priority_cap` (cut by the diff size budget).
-- `pending_work` lists model calls waiting for the submitting client. It is
-  always an array, oldest first, and empty when nothing is waiting, on
+- `execution_mode` is `requester` or `server`.
+- `decision_check` is `null` until the job succeeds. `status` is `ran` or
+  `not_run`; `not_run` is not a pass. `hits` lists approved decisions this
+  change contradicts, each as `{relation, approved_id, existing_clause,
+  new_clause, path, line}`. Hits are notes, never findings, and never block.
+- `pending_work` lists model calls waiting for the submitting client. A
+  server job's list is always empty. It is always an array, oldest first, and empty when nothing is waiting, on
   submit, and once the job is terminal. See [Requester work](#requester-work).
 - `models.requested` and `models.actual` are the distinct router model IDs
   this job asked for and got. `model_calls` lists each logical completion
@@ -452,17 +465,68 @@ GitHub webhook reviews, push indexing, and PR commands have no requester.
 When `llm.provider` is `router-acp` they fail with
 `seat_provider_unconfigured` before any GitHub write.
 
+## Server execution
+
+A job submitted with `"execution_mode": "server"` runs its model calls inside
+Kory Source, so a CI job or a push guard needs no seat and no relay of its
+own. It is off unless `MIRA_REVIEW_API_SERVER_EXECUTION=1`; until then a
+server-mode submission returns `503 server_execution_unavailable`.
+
+- When `llm.provider` is `router-acp`, each call is still recorded as a work
+  row and is answered by the router seat the service owns on its host (the
+  bundled `router-acp` with a mounted configuration holding at least one
+  account; see the README's "Reviewing inside the service"). With no usable
+  seat the job fails with `seat_provider_unconfigured`. The seat failure
+  states map to the same job error codes as requester work.
+- With any other configured provider (OpenRouter, an OpenAI-compatible
+  endpoint, Bedrock), each model role is built from the deployment's model
+  settings and called directly.
+- A server job is still a dry run on the read-only provider. It never writes
+  to GitHub. The work routes refuse outside answers with `409
+  work_not_pending`.
+- A server-mode local snapshot needs no GitHub App. It reviews the supplied
+  diff only, with no surrounding file contents, as every local snapshot does.
+  A pull-request submission, and a requester-mode local snapshot, still need
+  the GitHub App.
+- Server jobs have no queue or running limit, and their model calls are not
+  capped. `MIRA_REVIEW_API_MAX_QUEUED` and `MIRA_REVIEW_API_MAX_RUNNING`
+  count requester jobs only, and a server job never takes a requester slot.
+
+### `mira review-gate`
+
+```sh
+git diff "$BASE_SHA" "$HEAD_SHA" | mira review-gate \
+  --server https://kory-source.example.com --repo acme/widgets \
+  --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --diff-stdin
+```
+
+The command submits a server-mode local snapshot (role `gate` unless
+`--role opinion`), polls it to a terminal state, and prints the findings, the
+decision notes and the report URL. The token comes from `--token` or
+`KORY_SOURCE_REVIEW_TOKEN`; `--server` can come from `KORY_SOURCE_URL`.
+`--timeout` (default 1800 seconds) bounds the wait, and `--json` prints
+`{verdict, exit_code, error, job}`.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | The review succeeded with no Blocker finding. Contradicted decisions are printed as notes. |
+| `1` | The review succeeded with at least one Blocker finding. |
+| `2` | No verdict: bad input, an HTTP error, a failed or interrupted job, a timeout, or a deduplicated job whose `base_sha` differs from the one sent. |
+
 ## Execution
 
 The executor runs inside the web server process and is **off by default**.
+It starts without a GitHub App too; then only server-mode local snapshots
+can run.
 Until it is on, `POST /api/reviews` returns `503
 review_execution_unavailable`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MIRA_REVIEW_API_ENABLED` | unset | `1` starts the executor. |
-| `MIRA_REVIEW_API_MAX_RUNNING` | `2` | Jobs running at once, across all instances sharing the database. |
-| `MIRA_REVIEW_API_MAX_QUEUED` | `20` | Queued jobs before `429 review_queue_full`. |
+| `MIRA_REVIEW_API_MAX_RUNNING` | `2` | Requester jobs running at once, across all instances sharing the database. Server jobs are not counted. |
+| `MIRA_REVIEW_API_MAX_QUEUED` | `20` | Queued requester jobs before `429 review_queue_full`. Server jobs are not counted. |
+| `MIRA_REVIEW_API_SERVER_EXECUTION` | unset | `1` accepts `execution_mode: "server"`. |
 | `MIRA_REVIEW_API_DEADLINE_SECONDS` | `3600` | Per-job deadline (minimum 60). |
 | `MIRA_REVIEW_API_LEASE_SECONDS` | `120` | Lease length; the worker renews it every third of that. |
 | `MIRA_REVIEW_API_POLL_SECONDS` | `2` | How often a worker looks for queued jobs. |

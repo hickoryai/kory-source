@@ -25,6 +25,9 @@ class ReviewApiSettings:
     lease_seconds: int
     poll_seconds: float
     public_url: str
+    # Jobs submitted with ``execution_mode: "server"`` run their model calls
+    # inside this service. Off unless ``MIRA_REVIEW_API_SERVER_EXECUTION=1``.
+    server_execution: bool = False
 
 
 def load_settings() -> ReviewApiSettings:
@@ -42,4 +45,5 @@ def load_settings() -> ReviewApiSettings:
         lease_seconds=_int("MIRA_REVIEW_API_LEASE_SECONDS", 120, 10),
         poll_seconds=float(_int("MIRA_REVIEW_API_POLL_SECONDS", 2, 1)),
         public_url=os.environ.get("MIRA_REVIEW_API_PUBLIC_URL", "").strip().rstrip("/"),
+        server_execution=os.environ.get("MIRA_REVIEW_API_SERVER_EXECUTION", "").strip() == "1",
     )

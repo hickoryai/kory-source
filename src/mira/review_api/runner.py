@@ -1,9 +1,18 @@
 """Run one review-API job: capture the snapshot, review it, classify the outcome.
 
-Every model role uses the router-acp seat provider. Kory Source runs no
-inference for a job: each logical model call becomes a ``review_api_work``
-row that the client who submitted the job runs on its own seats and posts
-back. The relay URL, token, and session are never read here.
+A requester job (the default) uses the router-acp seat provider for every
+model role. Kory Source runs no inference for it: each logical model call
+becomes a ``review_api_work`` row that the client who submitted the job runs
+on its own seats and posts back. The relay URL, token, and session are never
+read here.
+
+A server job (``execution_mode = 'server'``) runs its calls inside this
+service. A router-acp role still records each call as a work row, then answers
+it on the in-process ``LocalSeat`` the review service owns. Any other
+configured provider (OpenRouter, an OpenAI-compatible endpoint, Bedrock) is
+built with ``create_llm`` for that role. Either way the job stays a dry run on
+the read-only provider and writes nothing to GitHub.
+
 There is no cloud-key or local fallback, ensemble sampling and tool calling
 stay off, and cross-PR overlap detection is skipped because it reads other
 PRs. Each job observes
@@ -135,14 +144,76 @@ def requester_transport(
     return transport
 
 
-def _build_engine(provider: ReadOnlySnapshotProvider, job_id: str):  # type: ignore[no-untyped-def]
+def server_transport(
+    store: ReviewJobStore, job_id: str, seat: Any
+) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
+    """A ``RouterAcpProvider`` transport that answers each call on this host.
+
+    Each attempt is still a ``review_api_work`` row, settled by the service
+    with the seat's answer or failure state, so a server job's calls are on
+    record the same way a requester job's are. ``seat`` is a ``LocalSeat``:
+    ``complete(body, timeout) -> (status, payload)`` with the relay's shapes.
+    """
+    from mira.llm.router_acp import _STATUS_KIND, RouterTransportError
+
+    async def transport(request: dict[str, Any]) -> dict[str, Any]:
+        body = request["body"]
+        timeout = float(request.get("timeout") or body.get("timeout_seconds") or 900)
+        if body.get("close") is True:
+            status, payload = await seat.complete(body, timeout)
+            if status >= 400:
+                raise RouterTransportError(
+                    str(payload.get("error") or "close failed"),
+                    kind=str(payload.get("state") or "router_failed"),
+                    body=payload,
+                )
+            return payload
+        work_id = store.create_work(
+            job_id, body["prompt"], body["model"], int(body["timeout_seconds"])
+        )
+        try:
+            status, payload = await seat.complete(body, timeout)
+        except asyncio.CancelledError:
+            store.expire_work(work_id=work_id)
+            raise
+        except Exception as exc:
+            store.settle_work(work_id, actual_model="unknown", error_code="workstation_outage")
+            raise RouterTransportError(str(exc), kind="workstation_outage") from exc
+        if not isinstance(payload, dict):
+            payload = {}
+        actual = str(payload.get("actual_model") or "unknown")
+        if status >= 400:
+            state = str(payload.get("state") or _STATUS_KIND.get(status, "router_failed"))
+            store.settle_work(work_id, actual_model=actual, error_code=state)
+            detail = str(payload.get("detail") or payload.get("error") or state)
+            raise RouterTransportError(detail, kind=state, body=payload)
+        store.settle_work(work_id, text=str(payload.get("text") or ""), actual_model=actual)
+        return payload
+
+    return transport
+
+
+def _server_seat() -> Any:
+    from mira.review_api import service
+
+    svc = service.current()
+    return svc.server_seat() if svc is not None else None
+
+
+def _is_router(provider: str) -> bool:
+    return provider in {"router-acp", "router_acp"}
+
+
+def _build_engine(provider: ReadOnlySnapshotProvider, job: ReviewJob):  # type: ignore[no-untyped-def]
     from mira.config import load_config
     from mira.core.engine import ReviewEngine
     from mira.dashboard.models_config import llm_config_for
+    from mira.llm import create_llm
     from mira.llm.router_acp import RouterAcpProvider
 
     config = load_config()
-    if config.llm.provider not in {"router-acp", "router_acp"}:
+    server = job.execution_mode == "server"
+    if not server and not _is_router(config.llm.provider):
         raise JobFailure(
             "seat_provider_unconfigured",
             "The review API runs only on router-acp seats; llm.provider is not router-acp.",
@@ -156,15 +227,32 @@ def _build_engine(provider: ReadOnlySnapshotProvider, job_id: str):  # type: ign
         }
     )
     config = config.model_copy(update={"review": review})
-    transport = requester_transport(_work_store(), job_id)
+    transport: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
     llms = {}
     for role in ("review", "indexing", "security"):
-        role_config = llm_config_for(role, config.llm).model_copy(update={"model": "auto"})
-        if role_config.provider not in {"router-acp", "router_acp"}:
+        role_config = llm_config_for(role, config.llm)
+        if server and not _is_router(role_config.provider):
+            llms[role] = create_llm(role_config)
+            continue
+        if not _is_router(role_config.provider):
             raise JobFailure(
                 "seat_provider_unconfigured", f"The {role} model is not a router-acp seat."
             )
-        llms[role] = RouterAcpProvider(role_config, transport=transport, relay=False)
+        if transport is None:
+            if server:
+                seat = _server_seat()
+                if seat is None:
+                    raise JobFailure(
+                        "seat_provider_unconfigured",
+                        "Server execution needs a router-acp binary and a router "
+                        "configuration with at least one account on this host.",
+                    )
+                transport = server_transport(_work_store(), job.id, seat)
+            else:
+                transport = requester_transport(_work_store(), job.id)
+        llms[role] = RouterAcpProvider(
+            role_config.model_copy(update={"model": "auto"}), transport=transport, relay=False
+        )
     return ReviewEngine(
         config=config,
         llm=llms["review"],
@@ -229,6 +317,21 @@ def _coverage(snapshot: FrozenSnapshot, result: Any) -> dict[str, Any]:
     }
 
 
+_HIT_KEYS = ("relation", "approved_id", "existing_clause", "new_clause", "path", "line")
+
+
+def _decision_check(checks: list[dict[str, Any]]) -> dict[str, Any]:
+    """The job's contradiction check as notes. No check seen means it did not run."""
+    check = checks[-1] if checks else {}
+    status = "ran" if check.get("status") == "ran" else "not_run"
+    hits = [
+        {key: hit.get(key) for key in _HIT_KEYS}
+        for hit in check.get("hits") or []
+        if isinstance(hit, dict)
+    ]
+    return {"status": status, "hits": hits}
+
+
 def _failed_call(calls: list[dict[str, Any]]) -> JobFailure | None:
     for call in calls:
         state = call.get("state")
@@ -243,12 +346,14 @@ def _failed_call(calls: list[dict[str, Any]]) -> JobFailure | None:
 
 
 async def run_job(
-    job: ReviewJob, reader_factory: ReaderFactory, set_stage: StageCallback
+    job: ReviewJob, reader_factory: ReaderFactory | None, set_stage: StageCallback
 ) -> JobOutcome:
     from mira.auto_review.config import DEFAULT_ROLE, ROLE_SKILL, skill_line
     from mira.llm.router_acp import call_observer, job_llm, review_skill_line
+    from mira.registry.review_gate import decision_check_sink
 
     calls: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
     role = job.role if job.role in ROLE_SKILL else DEFAULT_ROLE
     skill_token = review_skill_line.set(skill_line(role))
     try:
@@ -264,6 +369,10 @@ async def run_job(
             )
             provider = ReadOnlySnapshotProvider(None, snapshot)
         else:
+            if reader_factory is None:
+                raise JobFailure(
+                    "review_execution_unavailable", "No GitHub App is configured to read the PR."
+                )
             reader = await reader_factory(job.owner, job.repo)
             meta = await reader.get_pull(job.pr_number)
             if meta.head_sha != job.requested_head_sha:
@@ -280,7 +389,7 @@ async def run_job(
                 merge_base_sha=snapshot.merge_base_sha,
             )
             provider = ReadOnlySnapshotProvider(reader, snapshot)
-        engine = _build_engine(provider, job.id)
+        engine = _build_engine(provider, job)
         extra_rules: list[dict[str, str]] = []
         for rules_provider in custom_rules_providers:
             extra_rules.extend(await rules_provider(snapshot))
@@ -288,6 +397,7 @@ async def run_job(
         token = call_observer.set(calls.append)
         # The registry judge reads this, so its calls are this job's work too.
         judge_token = job_llm.set(engine.llm)
+        sink_token = decision_check_sink.set(checks.append)
         try:
             result = await engine.review_snapshot(
                 snapshot.pr_info(),
@@ -296,6 +406,7 @@ async def run_job(
                 extra_custom_rules=extra_rules or None,
             )
         finally:
+            decision_check_sink.reset(sink_token)
             job_llm.reset(judge_token)
             call_observer.reset(token)
 
@@ -339,6 +450,7 @@ async def run_job(
                 "findings": findings,
                 "key_issues": key_issues,
                 "coverage": _coverage(snapshot, result),
+                "decision_check": _decision_check(checks),
             },
             model_calls=calls,
         )

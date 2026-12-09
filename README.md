@@ -327,6 +327,16 @@ worker; run at most one of those.
 
 ### Reviewing inside the service
 
+A review-API job submitted with `"execution_mode": "server"` runs its model
+calls in the service, on the bundled router seat described below when
+`llm.provider` is `router-acp`, or on
+the configured standard provider otherwise, when
+`MIRA_REVIEW_API_SERVER_EXECUTION=1`. `mira review-gate` submits such a job
+for a diff and exits 0, 1 (a Blocker finding) or 2 (no verdict). See
+`docs/review-api.md`. When `router-acp` is the provider and `LLM_OTLP_ENDPOINT`
+is unset without `MIRA_ROUTER_ACP_ALLOW_UNTRACED=1`, the server logs one
+warning at startup; each call still fails closed.
+
 The image built by `scripts/build_reviewer_image.sh` bundles the ACP session
 router, the agent CLI, and the agents the router launches (the Claude and
 Codex ACP adapters, the Codex CLI, and the Grok CLI). When the service finds a

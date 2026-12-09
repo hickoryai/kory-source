@@ -208,6 +208,22 @@ def _untraced_allowed() -> bool:
     return os.environ.get("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "").strip() == "1"
 
 
+def untraced_startup_warning(provider: str) -> str | None:
+    """One line for the server log when router-acp calls will fail for tracing.
+
+    Calls still fail closed one by one; this only says so at startup.
+    """
+    if provider not in {"router-acp", "router_acp"} or _untraced_allowed():
+        return None
+    if os.environ.get("LLM_OTLP_ENDPOINT", "").strip():
+        return None
+    return (
+        "router-acp is the LLM provider but LLM_OTLP_ENDPOINT is unset: every "
+        "router-acp call will fail with router_acp_tracing_unavailable. Set "
+        "LLM_OTLP_ENDPOINT, or MIRA_ROUTER_ACP_ALLOW_UNTRACED=1 to run untraced."
+    )
+
+
 def _shared_tracer() -> Callable[..., Awaitable[Any]]:
     global _tracing_ready
     endpoint = os.environ.get("LLM_OTLP_ENDPOINT", "").strip()
