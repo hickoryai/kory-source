@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **.NET repositories get symbols, history comments and dependency scans.** Before this change, C# files returned no symbols. They now yield namespaces (block or file-scoped), classes, records, structs, interfaces, enums, and their methods, constructors and properties. Each member has a qualified name such as `Acme.Billing.Invoice.TotalAsync`. As a result, C# code gets symbol anchors, blast-radius indexing and symbol-scoped context. Repository history import reads `.razor` files: Razor `@* *@` comments, HTML comments, and C# comments inside `@code` and `@functions` blocks. The dependency indexer parses `*.csproj` `PackageReference` entries, `Directory.Packages.props` central versions and `packages.lock.json` resolved versions. It stores them as `nuget` packages, which OSV.dev scans in the `NuGet` ecosystem. A package that `packages.lock.json` resolves to different versions for several target frameworks is stored once, at its lowest version. NuGet version ranges such as `[1.2.3, 2.0)` are queried at their lower bound.
+
 ### Changed
 
 - **A finding that wants a human decision never blocks.** A `HUMAN ATTENTION` finding is posted as an information note that starts `ℹ️ For information, does not block:`. It is never a Blocker and never a Key Issue, and it carries no suggested change. A finding that asks a person to add, choose, set or introduce a cap or a limit is not posted; a finding that only mentions one, such as a `db_max_connections` setting, stays a note. No review text tells a person to reply to the bot: the reject line under each comment, the reject paragraph in the help reply, the help footer and the `review-rest` hint are removed. The `reject` command itself still works. The review instructions say never to ask a person for a cap or a limit.

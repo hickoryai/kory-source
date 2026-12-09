@@ -30,12 +30,14 @@ _ECOSYSTEM_MAP: dict[str, str] = {
     "go": "Go",
     "rust": "crates.io",
     "composer": "Packagist",
+    "nuget": "NuGet",
 }
 
 # Stripping common version constraint operators. OSV.dev wants a concrete
 # version string; for constraints like "^4.18.0" or ">=2.31.0" we use the
-# bare version number and let OSV's range matching do the work.
-_VERSION_PREFIX = re.compile(r"^[\^~=<>!]+\s*")
+# bare version number and let OSV's range matching do the work. NuGet ranges
+# ("[1.2.3]", "[1.0, 2.0)") use their lower bound.
+_VERSION_PREFIX = re.compile(r"^[\^~=<>!\[(]+\s*")
 
 
 def normalize_version(raw: str) -> str:
@@ -45,7 +47,7 @@ def normalize_version(raw: str) -> str:
     cleaned = _VERSION_PREFIX.sub("", raw.strip()).strip()
     # Take the first whitespace-separated token to handle "==2.31.0,<3.0".
     cleaned = cleaned.split(",", 1)[0].split(" ", 1)[0].strip()
-    return cleaned
+    return cleaned.rstrip("])")
 
 
 def osv_ecosystem(mira_kind: str) -> str | None:

@@ -1,6 +1,6 @@
 """Language-agnostic symbol extractor using heuristic patterns.
 
-Finds functions/classes by name in Python, JS/TS, Go, Rust, Java.
+Finds functions/classes by name in Python, JS/TS, Go, Rust, Java, C#.
 Handles decorators, indentation-based and brace-based scoping.
 """
 
@@ -27,6 +27,7 @@ _BRACE_LANGUAGES = {
     "c",
     "cpp",
     "cs",
+    "csharp",
     "swift",
     "kotlin",
     "kt",
@@ -74,6 +75,51 @@ _JAVA_CLASS = re.compile(
     r"(?:class|interface|enum|record)\s+(\w+)"
 )
 _JAVA_CTOR = re.compile(r"^(\s*)(?:public|private|protected)\s+(\w+)\s*\(")
+
+# C# patterns. They run on masked lines (comments and string contents
+# blanked), so commented-out code and braces in strings are inert.
+_CS_ATTRS = r"(?:\[[^\]]*\]\s*)*"
+_CS_MODS = (
+    r"(?:(?:public|private|protected|internal|static|virtual|override|abstract|sealed|async"
+    r"|extern|unsafe|new|partial|readonly|required|volatile|const|file|ref)\s+)*"
+)
+# A type name: dotted, optionally generic, array or nullable; or a tuple.
+_CS_TYPE = r"(?:[\w.]+(?:<[^;{}()=]*>)?(?:\[[,\s]*\])*\??|\([^()]*\))"
+_CS_NAMESPACE = re.compile(r"^\s*namespace\s+([\w.]+)\s*(;)?")
+_CS_TYPE_DECL = re.compile(
+    rf"^\s*{_CS_ATTRS}{_CS_MODS}"
+    r"(class|record(?:\s+(?:class|struct))?|struct|interface|enum)\s+(\w+)"
+)
+_CS_METHOD = re.compile(rf"^\s*{_CS_ATTRS}{_CS_MODS}(?:{_CS_TYPE}\s+)?(\w+)\s*(?:<[^()]*>)?\s*\(")
+_CS_PROPERTY = re.compile(rf"^\s*{_CS_ATTRS}{_CS_MODS}{_CS_TYPE}\s+(\w+)\s*(\{{|=>|$)")
+_CS_NOT_MEMBER = {
+    "if",
+    "for",
+    "foreach",
+    "while",
+    "switch",
+    "catch",
+    "using",
+    "lock",
+    "fixed",
+    "return",
+    "throw",
+    "await",
+    "yield",
+    "new",
+    "nameof",
+    "typeof",
+    "sizeof",
+    "default",
+    "base",
+    "this",
+    "when",
+    "get",
+    "set",
+    "init",
+    "add",
+    "remove",
+}
 
 
 @dataclass
@@ -219,6 +265,8 @@ def _extract_brace_based(source: str, language: str) -> list[SymbolSpan]:
         return _extract_rust(lines)
     if lang in ("java",):
         return _extract_java(lines)
+    if lang in ("cs", "csharp"):
+        return _extract_csharp(lines)
     # Default: JS/TS/C-like
     return _extract_js_ts(lines)
 
@@ -546,6 +594,222 @@ def _extract_java(lines: list[str]) -> list[SymbolSpan]:
         i += 1
 
     return symbols
+
+
+def _extract_csharp(lines: list[str]) -> list[SymbolSpan]:
+    """Extract symbols from C#.
+
+    Namespaces (block or file-scoped), types (class, record, struct,
+    interface, enum) and their methods, constructors and properties.
+    Members are qualified with their enclosing types and namespace, e.g.
+    ``Acme.Billing.Invoice.TotalAsync``. Matching runs on masked lines so
+    comments and string literals cannot open or close a scope.
+    """
+    masked = mask_csharp("\n".join(lines)).split("\n")
+    symbols: list[SymbolSpan] = []
+    # (qualified prefix, last line index of the scope, scope is a type)
+    scopes: list[tuple[str, int, bool]] = []
+
+    def add(name: str, kind: str, start: int, end: int, qualified: str) -> None:
+        symbols.append(
+            SymbolSpan(
+                name=name,
+                kind=kind,
+                start_line=start + 1,
+                end_line=end + 1,
+                source="\n".join(lines[start : end + 1]),
+                qualified_name=qualified,
+            )
+        )
+
+    i = 0
+    while i < len(masked):
+        while scopes and scopes[-1][1] < i:
+            scopes.pop()
+        line = masked[i]
+        prefix = scopes[-1][0] if scopes else ""
+        in_type = bool(scopes) and scopes[-1][2]
+
+        ns = None if in_type else _CS_NAMESPACE.match(line)
+        if ns:
+            name = ns.group(1)
+            end = len(masked) - 1 if ns.group(2) else _cs_statement_end(masked, i)
+            qualified = f"{prefix}.{name}" if prefix else name
+            add(name, "namespace", i, end, qualified if prefix else "")
+            scopes.append((qualified, end, False))
+            i = i + 1 if ns.group(2) else _cs_body_start(masked, i, end)
+            continue
+
+        decl = _CS_TYPE_DECL.match(line)
+        if decl:
+            keyword, name = decl.group(1), decl.group(2)
+            kind = "record" if keyword.startswith("record") else keyword
+            end = _cs_statement_end(masked, i)
+            add(name, kind, i, end, f"{prefix}.{name}" if prefix else "")
+            if kind == "enum":
+                i = end + 1
+            else:
+                scopes.append((f"{prefix}.{name}" if prefix else name, end, True))
+                i = _cs_body_start(masked, i, end)
+            continue
+
+        if not in_type:
+            i += 1
+            continue
+
+        stripped = line.strip()
+        if not stripped or stripped[0] in "{}#":
+            i += 1
+            continue
+
+        member = _CS_METHOD.match(line)
+        kind = "method"
+        if member is None or member.group(1) in _CS_NOT_MEMBER:
+            member = _CS_PROPERTY.match(line)
+            kind = "property"
+            if member and member.group(2) == "" and not _next_code_opens_brace(masked, i):
+                member = None
+        if member is None and stripped[0] == "[":
+            # An attribute on its own line belongs to the next declaration.
+            i += 1
+            continue
+        end = _cs_statement_end(masked, i)
+        if member and member.group(1) not in _CS_NOT_MEMBER:
+            name = member.group(1)
+            add(name, kind, i, end, f"{prefix}.{name}")
+        # Fields, events, operators and indexers are skipped whole, so their
+        # initializers and accessor bodies are never read as members.
+        i = end + 1
+
+    return symbols
+
+
+def mask_csharp(source: str) -> str:
+    """Blank C# comments and string/char literals, keeping offsets and newlines."""
+    out = list(source)
+    n = len(source)
+
+    def blank(a: int, b: int) -> None:
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    def regular_string_end(k: int, interpolated: bool) -> int:
+        """``k`` is just past the opening quote. Returns the index past the close."""
+        holes = 0
+        while k < n:
+            ch = source[k]
+            if ch == "\\":
+                k += 2
+                continue
+            if ch == "\n" and holes == 0:
+                return k
+            if interpolated and ch == "{":
+                if holes == 0 and source.startswith("{{", k):
+                    k += 2
+                    continue
+                holes += 1
+            elif interpolated and ch == "}" and holes:
+                holes -= 1
+            elif ch == '"':
+                if holes == 0:
+                    return k + 1
+                k = regular_string_end(k + 1, False)
+                continue
+            k += 1
+        return n
+
+    i = 0
+    while i < n:
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            end = n if end < 0 else end
+        elif source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+        elif source[i] == "'":
+            k = i + 1
+            if k < n and source[k] == "\\":
+                k += 2
+            while k < n and source[k] not in "'\n":
+                k += 1
+            end = k + 1
+        else:
+            j = i
+            while j < n and source[j] in "$@":
+                j += 1
+            if j >= n or source[j] != '"':
+                i += 1
+                continue
+            prefix = source[i:j]
+            k = j
+            while k < n and source[k] == '"':
+                k += 1
+            quotes = k - j
+            if quotes >= 3:
+                close = source.find('"' * quotes, k)
+                end = n if close < 0 else close + quotes
+            elif quotes == 2:
+                end = k
+            elif "@" in prefix:
+                while k < n:
+                    if source[k] == '"':
+                        if source.startswith('""', k):
+                            k += 2
+                            continue
+                        break
+                    k += 1
+                end = k + 1
+            else:
+                end = regular_string_end(k, "$" in prefix)
+        blank(i, end)
+        i = end
+    return "".join(out)
+
+
+def _cs_statement_end(lines: list[str], start: int) -> int:
+    """Last line of the declaration starting at ``start`` (masked lines).
+
+    A brace body ends at its closing brace; an expression body (``=>``) or a
+    bodiless declaration ends at its ``;``.
+    """
+    parens = depth = 0
+    arrow = False
+    for li in range(start, len(lines)):
+        line = lines[li]
+        for ci, ch in enumerate(line):
+            if ch in "([":
+                parens += 1
+            elif ch in ")]":
+                parens -= 1
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth <= 0 and not arrow:
+                    return li
+            elif depth == 0 and parens <= 0:
+                if ch == ";":
+                    return li
+                if ch == "=" and line[ci + 1 : ci + 2] == ">":
+                    arrow = True
+    return len(lines) - 1
+
+
+def _cs_body_start(lines: list[str], start: int, end: int) -> int:
+    """Line after the scope's opening brace, or after ``end`` if it has none."""
+    for li in range(start, end + 1):
+        if "{" in lines[li]:
+            return li + 1
+    return end + 1
+
+
+def _next_code_opens_brace(lines: list[str], i: int) -> bool:
+    for li in range(i + 1, len(lines)):
+        stripped = lines[li].strip()
+        if stripped:
+            return stripped.startswith("{")
+    return False
 
 
 def _find_brace_end(lines: list[str], start: int) -> int:
