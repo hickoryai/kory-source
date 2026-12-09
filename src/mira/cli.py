@@ -649,6 +649,74 @@ def index_repos(repo_specs: tuple[str, ...], symbols_only: bool) -> None:
             store.close()
 
 
+@main.group()
+def registry() -> None:
+    """Decision registry tools."""
+
+
+_TTL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _parse_ttl(value: str) -> int:
+    text = value.strip().lower()
+    unit = text[-1:] if text[-1:] in _TTL_UNITS else "s"
+    number = text[:-1] if text[-1:] in _TTL_UNITS else text
+    if not number.isdigit() or int(number) <= 0:
+        raise click.BadParameter("use a positive whole number with s, m, h or d, like 24h")
+    return int(number) * _TTL_UNITS[unit]
+
+
+@registry.command("mint-token")
+@click.option(
+    "--kind", type=click.Choice(["agent", "human"]), required=True, help="Who the token names"
+)
+@click.option("--sub", required=True, help="The caller's stable id (the token's sub claim)")
+@click.option("--model", default="", help="The agent's model; required for --kind agent")
+@click.option("--ttl", default="24h", show_default=True, help="Lifetime: 900s, 15m, 24h, 7d")
+@click.option(
+    "--secret-env",
+    default=None,
+    metavar="NAME",
+    help="Sign HS256 with the secret in this environment variable "
+    "(default REGISTRY_JWT_SECRET). The secret is never read from the command line.",
+)
+@click.option(
+    "--private-key-file",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Sign RS256 with this PEM private key file",
+)
+def mint_token_cmd(
+    kind: str,
+    sub: str,
+    model: str,
+    ttl: str,
+    secret_env: str | None,
+    private_key_file: str | None,
+) -> None:
+    """Print a registry JWT for /mcp. Only the token goes to stdout."""
+    import os
+
+    from mira.registry.auth import AuthError, mint_token
+
+    if secret_env and private_key_file:
+        raise click.UsageError("--secret-env and --private-key-file are mutually exclusive")
+    lifetime = _parse_ttl(ttl)
+    if private_key_file:
+        with open(private_key_file, encoding="utf-8") as f:
+            key, alg = f.read(), "RS256"
+    else:
+        name = secret_env or "REGISTRY_JWT_SECRET"
+        key, alg = os.environ.get(name, ""), "HS256"
+        if not key:
+            raise click.UsageError(f"{name} is not set")
+    try:
+        token = mint_token(kind, sub, model=model, ttl=lifetime, key=key, alg=alg)
+    except AuthError as exc:
+        raise click.UsageError(str(exc)) from None
+    click.echo(token)
+
+
 @main.command("review-gate")
 @click.option("--server", envvar="KORY_SOURCE_URL", required=True, help="Kory Source base URL")
 @click.option("--repo", required=True, help="owner/name")

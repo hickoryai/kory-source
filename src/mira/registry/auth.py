@@ -2,11 +2,15 @@
 
 HS256 verifies with ``REGISTRY_JWT_SECRET``; RS256 with ``REGISTRY_JWT_PUBLIC_KEY``
 (PEM). The token header picks the algorithm, and only a configured key is used.
+
+``mint_token`` signs a token that ``verify_token`` accepts, for deployments
+without a gateway that issues them (see ``docs/mcp-standalone.md``).
 """
 
 from __future__ import annotations
 
 import os
+import time
 
 from mira.registry.model import Actor
 
@@ -64,3 +68,43 @@ def verify_header(authorization: str) -> tuple[Actor, dict]:
     if scheme.lower() != "bearer" or not token.strip():
         raise AuthError("missing bearer token")
     return verify_token(token.strip())
+
+
+def mint_token(
+    kind: str,
+    sub: str,
+    *,
+    model: str = "",
+    ttl: float,
+    key: str,
+    alg: str = "HS256",
+    now: float | None = None,
+) -> str:
+    """Sign a registry JWT under the same rules ``verify_token`` enforces.
+
+    ``key`` is the shared secret for HS256 or a PEM private key for RS256.
+    """
+    import jwt
+
+    if kind not in ("human", "agent"):
+        raise AuthError("token kind must be human or agent")
+    sub = sub.strip()
+    if not sub:
+        raise AuthError("token sub is empty")
+    model = model.strip()
+    if kind == "agent" and not model:
+        raise AuthError("an agent token must name its model")
+    if ttl <= 0:
+        raise AuthError("token lifetime must be positive")
+    if alg not in ("HS256", "RS256"):
+        raise AuthError(f"token algorithm {alg!r} is not supported")
+    if not key.strip():
+        raise AuthError("the signing key is empty")
+    issued = int(time.time() if now is None else now)
+    claims: dict = {"kind": kind, "sub": sub, "iat": issued, "exp": issued + int(ttl)}
+    if model:
+        claims["model"] = model
+    try:
+        return jwt.encode(claims, key, algorithm=alg)
+    except (jwt.PyJWTError, ValueError, TypeError) as exc:
+        raise AuthError(f"could not sign the token: {type(exc).__name__}") from None
