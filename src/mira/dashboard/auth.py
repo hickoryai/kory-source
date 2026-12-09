@@ -42,6 +42,9 @@ _PUBLIC_SVG = re.compile(r"/api/repos/[^/]+/[^/]+/blast-radius\.svg")
 _REVIEW_API = re.compile(r"/api/reviews(?:/[^/]+(?:/report|/work/[^/]+)?)?")
 # Seat-worker bearer. It does not authenticate any other dashboard route.
 _AUTO_REVIEW_WORK = re.compile(r"/api/auto-review/work(?:/[^/]+)?")
+# Agent API key exchange. The route authenticates the key itself and never
+# accepts a session; no other route accepts an agent API key.
+_REGISTRY_TOKEN = "/api/registry/token"
 
 
 class LoginRequest(BaseModel):
@@ -295,6 +298,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         # Non-API paths (frontend assets) don't need auth
         if not request.url.path.startswith("/api/"):
+            return await call_next(request)
+        if request.url.path == _REGISTRY_TOKEN and request.method == "POST":
             return await call_next(request)
 
         # Review-API bearer tokens reach /api/reviews only. The seat worker
