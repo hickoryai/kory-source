@@ -14,11 +14,19 @@ a blocker.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 
 from mira.models import ReviewComment, Severity
 
 logger = logging.getLogger(__name__)
+
+# A review-API job sets this to receive the finished decision check, so its
+# result can list the contradiction hits as notes. Nothing else reads it.
+decision_check_sink: ContextVar[Callable[[dict[str, Any]], None] | None] = ContextVar(
+    "mira_registry_decision_check_sink", default=None
+)
 
 
 def _hunks(diff_text: str) -> dict[str, dict]:
@@ -127,6 +135,9 @@ async def finish(engine: Any, comments: list[ReviewComment]) -> list[ReviewComme
     as the review API, posts nothing; its runner returns them as findings.
     """
     check = engine.__dict__.pop("_registry_decision_check", None)
+    sink = decision_check_sink.get()
+    if sink is not None and isinstance(check, dict):
+        sink(check)
     blockers = engine.__dict__.pop("_registry_findings", [])
     pr_info = getattr(engine, "_pr_info", None)
     provider = getattr(engine, "provider", None)

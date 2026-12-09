@@ -446,6 +446,15 @@ relay URL, a new secret, or a new IAM grant on the job. Classification still
 honors the tracing opt-out above. Without the opt-out, the tracer must be
 available.
 
+### Classification on a standard provider
+
+Set `REGISTRY_EXTRACTION_TRANSPORT=llm` to classify through the configured
+`llm.provider` (OpenRouter, an OpenAI-compatible endpoint, Bedrock) instead of
+a router. The model is `REGISTRY_EXTRACTION_MODEL`, else the indexing model,
+else the main model, and it must be named. Classification refuses to start
+when `llm.provider` is `router-acp`. This mode needs no relay and no seat
+worker. `router` stays the default and `worker` is unchanged.
+
 ### Standalone import, no outside worker
 
 When the service has the bundled router, a mounted router configuration with
