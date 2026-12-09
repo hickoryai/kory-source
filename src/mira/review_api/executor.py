@@ -77,8 +77,9 @@ class ReviewExecutor:
 
     def _claim_available(self) -> None:
         # Server jobs first: they have no limit, so a full requester cap
-        # never holds them back.
-        while not self._stopping:
+        # never holds them back. An instance with server execution off never
+        # claims them, even ones queued before the flag was turned off.
+        while self.settings.server_execution and not self._stopping:
             job = self._claim("server")
             if job is None:
                 break

@@ -72,6 +72,17 @@ def _error_text(response: httpx.Response) -> str:
     return f"HTTP {response.status_code} {code}: {message}"
 
 
+def _job_body(response: httpx.Response, last: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The job view in a response, or ``GateError`` when it is not one."""
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise GateError(f"HTTP {response.status_code}: the response is not JSON", last) from exc
+    if not isinstance(body, dict) or not isinstance(body.get("id"), str) or not body["id"]:
+        raise GateError(f"HTTP {response.status_code}: the response is not a review job", last)
+    return body
+
+
 def run_gate(
     request: GateRequest,
     *,
@@ -99,11 +110,17 @@ def run_gate(
                     "execution_mode": "server",
                 },
             )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise GateError(f"could not reach {server}: {exc}") from exc
         if response.status_code != 202:
             raise GateError("submit failed: " + _error_text(response))
-        job = response.json()
+        job = _job_body(response)
+        if job.get("deduplicated") and job.get("role") not in (None, request.role):
+            raise GateError(
+                f"an active review of this head runs role {job.get('role')}, "
+                f"not {request.role}; wait for it to finish and run the gate again",
+                job,
+            )
         if job.get("deduplicated") and job.get("base_sha") not in (None, request.base_sha):
             raise GateError(
                 f"an active review of this head uses base {job.get('base_sha')}, "
@@ -120,11 +137,11 @@ def run_gate(
             sleep(request.poll_seconds)
             try:
                 response = http.get(f"{server}/api/reviews/{job['id']}", headers=headers)
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 raise GateError(f"could not reach {server}: {exc}", job) from exc
             if response.status_code != 200:
                 raise GateError("status check failed: " + _error_text(response), job)
-            job = response.json()
+            job = _job_body(response, job)
         return job
     finally:
         if owned:

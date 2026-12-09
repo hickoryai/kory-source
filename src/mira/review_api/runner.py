@@ -193,6 +193,60 @@ def server_transport(
     return transport
 
 
+class ObservedProvider:
+    """A standard provider whose calls report to ``call_observer``.
+
+    Only ``RouterAcpProvider`` reports calls on its own. Without this, a
+    failed standard-provider call that the engine absorbs would leave the job
+    ``succeeded`` with no findings, and a gate would pass. Each public call is
+    recorded as ``ok`` or ``provider_error``, so ``_failed_call`` fails the job.
+    """
+
+    _OBSERVED = ("complete", "complete_with_tools", "complete_agentic", "review", "walkthrough")
+
+    def __init__(self, inner: Any, role: str) -> None:
+        self._inner = inner
+        self._role = role
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self._inner, name)
+        if name not in self._OBSERVED or not callable(value):
+            return value
+
+        async def observed(*args: Any, **kwargs: Any) -> Any:
+            started = time.monotonic()
+            try:
+                result = await value(*args, **kwargs)
+            except BaseException as exc:
+                if not isinstance(exc, asyncio.CancelledError):
+                    self._record("provider_error", started, type(exc).__name__)
+                raise
+            self._record("ok", started)
+            return result
+
+        return observed
+
+    def _record(self, state: str, started: float, error: str = "") -> None:
+        from mira.llm.router_acp import call_observer
+
+        observer = call_observer.get()
+        if observer is None:
+            return
+        model = str(getattr(getattr(self._inner, "config", None), "model", "") or "unknown")
+        entry: dict[str, Any] = {
+            "state": state,
+            "requested_model": model,
+            "actual_model": model if state == "ok" else "unknown",
+            "attempts": 1,
+            "priority": self._role,
+            "attribution": "",
+            "wall_s": round(time.monotonic() - started, 3),
+        }
+        if error:
+            entry["error"] = error
+        observer(entry)
+
+
 def _server_seat() -> Any:
     from mira.review_api import service
 
@@ -232,7 +286,7 @@ def _build_engine(provider: ReadOnlySnapshotProvider, job: ReviewJob):  # type: 
     for role in ("review", "indexing", "security"):
         role_config = llm_config_for(role, config.llm)
         if server and not _is_router(role_config.provider):
-            llms[role] = create_llm(role_config)
+            llms[role] = ObservedProvider(create_llm(role_config), role)
             continue
         if not _is_router(role_config.provider):
             raise JobFailure(

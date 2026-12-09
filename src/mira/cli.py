@@ -766,6 +766,9 @@ def review_gate(
                 error = gate_client.job_error(job)
         except gate_client.GateError as exc:
             job, code, error = exc.job, gate_client.ERROR, str(exc)
+        except Exception as exc:
+            # Exit 1 means a Blocker finding; any other failure is no verdict.
+            code, error = gate_client.ERROR, f"unexpected error: {type(exc).__name__}: {exc}"
     if as_json:
         label = {gate_client.PASS: "pass", gate_client.BLOCK: "block"}.get(code, "error")
         out = {"verdict": label, "exit_code": code, "error": error or None, "job": job}

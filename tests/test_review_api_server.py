@@ -278,6 +278,48 @@ def test_server_job_uses_the_configured_standard_provider(server, monkeypatch):
     assert server["relay_calls"] == []
 
 
+def _standard(server: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    monkeypatch.setattr(
+        mira.config,
+        "_global_defaults",
+        {
+            "llm": {
+                "provider": "openai",
+                "model": "vendor/review-model",
+                "base_url": "https://llm.example.com/v1",
+                "api_key": "test-key",
+            },
+            "review": {"self_critique": False},
+        },
+    )
+    built: list[str] = []
+    monkeypatch.setattr(
+        mira.llm, "create_llm", lambda config: StubStandardProvider(config, server["seat"], built)
+    )
+    return built
+
+
+def test_standard_provider_calls_are_recorded(server, monkeypatch):
+    _standard(server, monkeypatch)
+    with _client() as client:
+        done = _poll(client, _local(client).json()["id"])
+    assert done["state"] == "succeeded", done["error"]
+    assert done["model_calls"] and all(c["state"] == "ok" for c in done["model_calls"])
+    assert done["models"]["actual"] == ["vendor/review-model"]
+
+
+def test_a_failed_standard_provider_call_fails_the_job(server, monkeypatch):
+    # The security pass is optional: the engine absorbs its error. The job
+    # must still fail, so a gate never passes on a review that did not run.
+    _standard(server, monkeypatch)
+    server["seat"].fail_security = "router_failed"
+    with _client() as client:
+        done = _poll(client, _local(client).json()["id"])
+    assert done["state"] == "failed"
+    assert done["error"]["code"] == "model_call_failed"
+    assert any(c["state"] == "provider_error" for c in done["model_calls"])
+
+
 def test_requester_job_still_refuses_a_standard_provider(env, monkeypatch):  # noqa: F811
     monkeypatch.setattr(
         mira.config, "_global_defaults", {"llm": {"provider": "openai", "model": "m"}}
@@ -413,7 +455,9 @@ async def test_executor_starts_server_jobs_while_requester_slots_are_full(env): 
         _row(store, "requester", n)
     for n in (3, 4, 5):
         _row(store, "server", n)
-    executor = ReviewExecutor(store, _settings(max_running=1), None, runner=runner)
+    executor = ReviewExecutor(
+        store, _settings(max_running=1, server_execution=True), None, runner=runner
+    )
     await executor.start()
     try:
         deadline = time.time() + 5
@@ -432,6 +476,28 @@ async def test_executor_starts_server_jobs_while_requester_slots_are_full(env): 
         release.set()
         await executor.drain()
         await executor.stop()
+
+
+async def test_executor_with_server_execution_off_leaves_server_jobs_queued(env):  # noqa: F811
+    store = ReviewJobStore(env["db"])
+    ran: list[str] = []
+
+    async def runner(job, reader_factory, set_stage):  # type: ignore[no-untyped-def]
+        ran.append(job.execution_mode)
+        return JobOutcome("succeeded", result={})
+
+    server_job = _row(store, "server", 1)
+    requester_job = _row(store, "requester", 2)
+    assert server_job is not None and requester_job is not None
+    executor = ReviewExecutor(store, _settings(), None, runner=runner)
+    await executor.start()
+    try:
+        await asyncio.sleep(0.2)
+        await executor.drain()
+    finally:
+        await executor.stop()
+    assert ran == ["requester"]
+    assert store.get(server_job.id).state == "queued"  # type: ignore[union-attr]
 
 
 def test_server_job_is_accepted_while_the_requester_queue_is_full(server, monkeypatch):

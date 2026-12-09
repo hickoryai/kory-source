@@ -179,6 +179,45 @@ def test_deduplicated_job_on_the_same_base_is_followed(serve):
     assert _run().exit_code == 1
 
 
+def test_deduplicated_job_with_another_role_exits_2(serve):
+    other = _job("running", role="opinion", deduplicated=True)
+    serve(FakeServer(httpx.Response(202, json=other)))
+    result = _run()
+    assert result.exit_code == 2
+    assert "role opinion" in result.output
+
+
+@pytest.mark.parametrize(
+    "submit",
+    [
+        httpx.Response(202, text="<html>proxy</html>"),
+        httpx.Response(202, json=["not", "a", "job"]),
+        httpx.Response(202, json={"state": "queued"}),
+    ],
+)
+def test_a_response_that_is_not_a_job_exits_2(serve, submit):
+    serve(FakeServer(submit))
+    assert _run().exit_code == 2
+
+
+def test_a_poll_that_is_not_a_job_exits_2(serve, monkeypatch):
+    fake = serve(FakeServer(httpx.Response(202, json=_job("queued"))))
+    fake.handler = lambda request: (  # type: ignore[method-assign]
+        fake.submit if request.method == "POST" else httpx.Response(200, text="<html>")
+    )
+    assert _run().exit_code == 2
+
+
+def test_an_unexpected_error_exits_2_not_1(monkeypatch):
+    def boom(_request: Any) -> dict[str, Any]:
+        raise KeyError("id")
+
+    monkeypatch.setattr(gate_client, "run_gate", boom)
+    result = _run()
+    assert result.exit_code == 2
+    assert "unexpected error" in result.output
+
+
 def test_timeout_exits_2():
     fake = FakeServer(httpx.Response(202, json=_job("queued")), [_job("running")] * 10)
     ticks = iter(range(0, 1000, 10))

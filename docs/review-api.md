@@ -480,7 +480,9 @@ server-mode submission returns `503 server_execution_unavailable`.
   states map to the same job error codes as requester work.
 - With any other configured provider (OpenRouter, an OpenAI-compatible
   endpoint, Bedrock), each model role is built from the deployment's model
-  settings and called directly.
+  settings and called directly. Each call is recorded in `model_calls`, and
+  a failed call fails the job even when the review pass that made it is
+  optional, so a gate never passes on a review that did not run.
 - A server job is still a dry run on the read-only provider. It never writes
   to GitHub. The work routes refuse outside answers with `409
   work_not_pending`.
@@ -488,6 +490,8 @@ server-mode submission returns `503 server_execution_unavailable`.
   diff only, with no surrounding file contents, as every local snapshot does.
   A pull-request submission, and a requester-mode local snapshot, still need
   the GitHub App.
+- An instance with the flag off never claims server jobs, including jobs
+  queued before the flag was turned off.
 - Server jobs have no queue or running limit, and their model calls are not
   capped. `MIRA_REVIEW_API_MAX_QUEUED` and `MIRA_REVIEW_API_MAX_RUNNING`
   count requester jobs only, and a server job never takes a requester slot.
@@ -511,7 +515,7 @@ decision notes and the report URL. The token comes from `--token` or
 | --- | --- |
 | `0` | The review succeeded with no Blocker finding. Contradicted decisions are printed as notes. |
 | `1` | The review succeeded with at least one Blocker finding. |
-| `2` | No verdict: bad input, an HTTP error, a failed or interrupted job, a timeout, or a deduplicated job whose `base_sha` differs from the one sent. |
+| `2` | No verdict: bad input, an HTTP error, a response that is not a review job, a failed or interrupted job, a timeout, a deduplicated job whose `base_sha` or `role` differs from the one sent, or any unexpected client error. |
 
 ## Execution
 
