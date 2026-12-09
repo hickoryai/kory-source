@@ -232,11 +232,15 @@ class ObservedProvider:
         observer = call_observer.get()
         if observer is None:
             return
-        model = str(getattr(getattr(self._inner, "config", None), "model", "") or "unknown")
+        config = getattr(self._inner, "config", None)
+        model = str(getattr(config, "model", "") or "unknown")
+        # A configured fallback may have answered, and the provider does not
+        # say which model did; never claim the primary model then.
+        served = model if state == "ok" and not getattr(config, "fallback_model", None) else ""
         entry: dict[str, Any] = {
             "state": state,
             "requested_model": model,
-            "actual_model": model if state == "ok" else "unknown",
+            "actual_model": served or "unknown",
             "attempts": 1,
             "priority": self._role,
             "attribution": "",

@@ -308,6 +308,17 @@ def test_standard_provider_calls_are_recorded(server, monkeypatch):
     assert done["models"]["actual"] == ["vendor/review-model"]
 
 
+def test_a_configured_fallback_is_never_reported_as_the_primary(server, monkeypatch):
+    _standard(server, monkeypatch)
+    llm = mira.config._global_defaults["llm"]
+    monkeypatch.setitem(llm, "fallback_model", "vendor/fallback-model")
+    with _client() as client:
+        done = _poll(client, _local(client).json()["id"])
+    assert done["state"] == "succeeded", done["error"]
+    assert done["model_calls"] and all(c["actual_model"] == "unknown" for c in done["model_calls"])
+    assert done["models"] == {"requested": ["vendor/review-model"], "actual": []}
+
+
 def test_a_failed_standard_provider_call_fails_the_job(server, monkeypatch):
     # The security pass is optional: the engine absorbs its error. The job
     # must still fail, so a gate never passes on a review that did not run.
