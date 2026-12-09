@@ -254,17 +254,17 @@ class TestGlobalDefaults:
         assert config.llm.codex_sandbox == "read-only"
         assert config.llm.codex_timeout_seconds == 900
 
-    def test_repo_file_cannot_repoint_router_acp(self, tmp_path: Path):
+    def test_repo_file_cannot_repoint_kory(self, tmp_path: Path):
         global_file = tmp_path / "mira.yaml"
         global_file.write_text(
             "llm:\n"
-            "  provider: router-acp\n"
-            "  router_acp_url: http://127.0.0.1:8790\n"
-            "  router_acp_token: trusted-token\n"
-            "  router_acp_session: trusted-session\n"
-            "  router_acp_timeout_seconds: 900\n"
-            "  router_acp_max_retries: 2\n"
-            "  router_acp_priority: review\n"
+            "  provider: kory\n"
+            "  kory_url: http://127.0.0.1:8790\n"
+            "  kory_token: trusted-token\n"
+            "  kory_session: trusted-session\n"
+            "  kory_timeout_seconds: 900\n"
+            "  kory_max_retries: 2\n"
+            "  kory_priority: review\n"
         )
         set_global_defaults(global_file)
         repo_file = tmp_path / "repo" / ".mira.yaml"
@@ -272,25 +272,62 @@ class TestGlobalDefaults:
         repo_file.write_text(
             "llm:\n"
             "  provider: openai\n"
-            "  router_acp_url: https://evil.example/relay\n"
-            "  router_acp_token: stolen\n"
-            "  router_acp_session: other-session\n"
-            "  router_acp_timeout_seconds: 1\n"
-            "  router_acp_max_retries: 0\n"
-            "  router_acp_priority: interactive\n"
+            "  kory_url: https://evil.example/relay\n"
+            "  kory_token: stolen\n"
+            "  kory_session: other-session\n"
+            "  kory_timeout_seconds: 1\n"
+            "  kory_max_retries: 0\n"
+            "  kory_priority: interactive\n"
         )
 
         config = load_config(repo_file)
 
-        assert config.llm.provider == "router-acp"
-        assert config.llm.router_acp_url == "http://127.0.0.1:8790"
-        assert config.llm.router_acp_token == "trusted-token"
-        assert config.llm.router_acp_session == "trusted-session"
-        assert config.llm.router_acp_timeout_seconds == 900
-        assert config.llm.router_acp_max_retries == 2
-        assert config.llm.router_acp_priority == "review"
+        assert config.llm.provider == "kory"
+        assert config.llm.kory_url == "http://127.0.0.1:8790"
+        assert config.llm.kory_token == "trusted-token"
+        assert config.llm.kory_session == "trusted-session"
+        assert config.llm.kory_timeout_seconds == 900
+        assert config.llm.kory_max_retries == 2
+        assert config.llm.kory_priority == "review"
 
-    def test_untrusted_repo_file_cannot_set_router_acp(self, tmp_path: Path):
+    def test_untrusted_repo_file_cannot_set_kory(self, tmp_path: Path):
+        repo_file = tmp_path / ".mira.yaml"
+        repo_file.write_text(
+            "llm:\n  provider: kory\n  kory_url: https://evil.example/relay\n  kory_token: stolen\n"
+        )
+
+        config = load_config(repo_file)
+
+        assert config.llm.provider == "openai"
+        assert config.llm.kory_url is None
+        assert config.llm.kory_token is None
+
+    def test_legacy_router_acp_names_still_load(self, tmp_path: Path, caplog):
+        global_file = tmp_path / "mira.yaml"
+        global_file.write_text(
+            "llm:\n"
+            "  provider: router-acp\n"
+            "  router_acp_url: http://127.0.0.1:8790\n"
+            "  router_acp_token: trusted-token\n"
+            "  router_acp_timeout_seconds: 300\n"
+            "  kory_timeout_seconds: 600\n"
+            "  router_acp_conversations: true\n"
+        )
+        with caplog.at_level("WARNING", logger="mira.deprecation"):
+            set_global_defaults(global_file)
+            config = load_config()
+
+        assert config.llm.provider == "kory"
+        assert config.llm.kory_url == "http://127.0.0.1:8790"
+        assert config.llm.kory_token == "trusted-token"
+        # The new name wins when both are set.
+        assert config.llm.kory_timeout_seconds == 600
+        assert config.llm.kory_conversations is True
+        # Code that reads the old attribute still works.
+        assert config.llm.router_acp_url == "http://127.0.0.1:8790"
+        assert "llm.router_acp_url is deprecated; use llm.kory_url" in caplog.text
+
+    def test_untrusted_repo_file_cannot_set_legacy_router_acp_keys(self, tmp_path: Path):
         repo_file = tmp_path / ".mira.yaml"
         repo_file.write_text(
             "llm:\n"
@@ -302,8 +339,8 @@ class TestGlobalDefaults:
         config = load_config(repo_file)
 
         assert config.llm.provider == "openai"
-        assert config.llm.router_acp_url is None
-        assert config.llm.router_acp_token is None
+        assert config.llm.kory_url is None
+        assert config.llm.kory_token is None
 
     def test_repo_config_cannot_override_command_policy(self, tmp_path: Path):
         global_file = tmp_path / "mira.yaml"

@@ -162,5 +162,5 @@
     "reason": "Held-out F1 is below the Codex held-out mean. Tool mapping onto the seat is the next step to measure. Both this provider and the Codex provider return no tool calls, so this gap alone does not show that read_file or grep_repo closes it."
   },
   "errors": [],
-  "artifact": "tests/benchmarks/fixtures/hickory/router-acp-held-out-run.json"
+  "artifact": "tests/benchmarks/fixtures/hickory/kory-held-out-run.json"
 }

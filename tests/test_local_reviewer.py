@@ -841,7 +841,7 @@ def _import_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Impo
     pin the router did not run.
     """
     monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
-    monkeypatch.delenv("MIRA_ROUTER_ACP_URL", raising=False)
+    monkeypatch.delenv("MIRA_KORY_URL", raising=False)
     registry = Registry(RegistryDB(path=str(tmp_path / "registry.db")))
     set_registry(registry)
     run = ImportRuns(registry).start(

@@ -7,7 +7,7 @@ import json
 import pytest
 
 from mira.config import LLMConfig
-from mira.llm.router_acp import RouterAcpProvider, RouterTransportError, attribution_key
+from mira.llm.kory import KoryProvider, RouterTransportError, attribution_key
 
 _REVIEW = {"comments": [], "summary": "ok"}
 _SYSTEM = [{"role": "system", "content": "SYSTEM-RULES"}, {"role": "user", "content": "THE-DIFF"}]
@@ -16,8 +16,8 @@ _SYSTEM = [{"role": "system", "content": "SYSTEM-RULES"}, {"role": "user", "cont
 @pytest.fixture(autouse=True)
 def _untraced(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
-    RouterAcpProvider.call_log.clear()
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    KoryProvider.call_log.clear()
 
 
 async def _no_sleep(_seconds: float) -> None:
@@ -63,15 +63,15 @@ class _Relay:
         return payload
 
 
-def _provider(relay: _Relay, conversations: bool = True, **kwargs) -> RouterAcpProvider:
+def _provider(relay: _Relay, conversations: bool = True, **kwargs) -> KoryProvider:
     config = LLMConfig(
-        provider="router-acp",
+        provider="kory",
         model="grok@x/grok-4.7",
-        router_acp_conversations=conversations,
-        router_acp_max_retries=2,
+        kory_conversations=conversations,
+        kory_max_retries=2,
         **kwargs,
     )
-    return RouterAcpProvider(config, transport=relay, sleep=_no_sleep, relay=False)
+    return KoryProvider(config, transport=relay, sleep=_no_sleep, relay=False)
 
 
 class _Executor:
@@ -156,10 +156,10 @@ async def test_a_kept_turn_that_times_out_fails_visibly_and_closes():
 
 
 async def test_an_idle_session_is_not_reused(monkeypatch):
-    import mira.llm.router_acp as router_acp
+    import mira.llm.kory as kory_module
 
     clock = {"now": 1000.0}
-    monkeypatch.setattr(router_acp, "_monotonic", lambda: clock["now"])
+    monkeypatch.setattr(kory_module, "_monotonic", lambda: clock["now"])
     executor = _Executor()
 
     async def slow_execute(name: str, args: dict) -> str:
@@ -271,8 +271,8 @@ async def test_probe_answers_whether_the_relay_keeps_sessions():
     async def old_relay(request):
         raise RouterTransportError("prompt is required", kind="router_failed")
 
-    old = RouterAcpProvider(
-        LLMConfig(provider="router-acp", model="grok@x/grok-4.7"), transport=old_relay, relay=False
+    old = KoryProvider(
+        LLMConfig(provider="kory", model="grok@x/grok-4.7"), transport=old_relay, relay=False
     )
     with pytest.raises(RouterTransportError):
         await old.probe_conversations()
@@ -280,8 +280,8 @@ async def test_probe_answers_whether_the_relay_keeps_sessions():
     async def ignores_close(request):
         return {"text": "hello", "actual_model": "grok@x/grok-4.7"}
 
-    lenient = RouterAcpProvider(
-        LLMConfig(provider="router-acp", model="grok@x/grok-4.7"),
+    lenient = KoryProvider(
+        LLMConfig(provider="kory", model="grok@x/grok-4.7"),
         transport=ignores_close,
         relay=False,
     )
@@ -393,7 +393,7 @@ async def test_check_conversation_needs_opened_then_kept():
     provider = _provider(forgetful)
     with pytest.raises(Exception) as raised:
         await provider.check_conversation("ping")
-    assert getattr(raised.value, "code", "") == "router_acp_lost_context"
+    assert getattr(raised.value, "code", "") == "kory_lost_context"
     assert forgetful.closes == [forgetful.prompts[0]["conversation_id"]]
 
 

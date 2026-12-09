@@ -10,9 +10,9 @@
 #    and a waiting call stays unclaimed.
 # 4. With a router configuration that has no account, the same.
 # 5. With a router configuration that has an account, the local reviewer
-#    claims one waiting call and answers it, from ~/.config/kory and from the
-#    older ~/.config/router-acp. A stand-in router answers the prompt, so no
-#    account or model is used.
+#    claims one waiting call and answers it from ~/.config/kory. A stand-in
+#    router answers the prompt, so no account or model is used. (The fallback
+#    to the router's older configuration folder is covered by unit tests.)
 #
 # All configuration here is synthetic. No real login is mounted or read.
 set -euo pipefail
@@ -54,6 +54,4 @@ echo "== router configuration without an account: the local reviewer stays off"
 smoke absent -v "$work/empty:/root/.config/kory:ro"
 echo "== router configuration with an account: the local reviewer claims one call"
 smoke claimed -v "$work/full:/root/.config/kory:ro" -e KORY_BIN=/smoke/kory
-echo "== the older configuration path still works"
-smoke claimed -v "$work/full:/root/.config/router-acp:ro" -e KORY_BIN=/smoke/kory
 echo "reviewer image smoke: ok"

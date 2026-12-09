@@ -121,8 +121,7 @@ def test_no_bundled_version_is_written_in_the_dockerfile():
         assert re.findall(rf"^ARG {arg}=(.*)$", text, re.M) == ["latest"], arg
     assert re.findall(r"^ARG AGENT_CLI_REVISION=(.*)$", text, re.M) == ["unset"]
     # The session router is built from the agent CLI tree, never a separate one.
-    assert "ROUTER_ACP" not in text
-    assert "router-acp-src" not in text
+    assert not re.search(r"router[-_]acp", text, re.I)
     # Base images name a major line only; the digest comes from the resolver.
     images = dockerfile_images(root / "Dockerfile")
     assert set(images) == set(IMAGE_ARGS)
@@ -223,7 +222,7 @@ def test_index_repo_variable_splits_on_whitespace(monkeypatch):
 def test_tracing_adapter_is_runtime_configuration(monkeypatch):
     import pytest
 
-    from mira.llm.router_acp import _import_tracing
+    from mira.llm.kory import _import_tracing
     from mira.tracing.otlp import setup_otlp_tracing, traced_llm_call
 
     monkeypatch.delenv("MIRA_TRACING_MODULE", raising=False)
@@ -250,7 +249,7 @@ def test_router_tracing_calls_adapter_with_the_documented_keywords(monkeypatch):
     import sys
     from types import SimpleNamespace
 
-    import mira.llm.router_acp as router
+    import mira.llm.kory as router
 
     calls = {}
 

@@ -1,7 +1,7 @@
 """Server execution for the review API (HAI-15191).
 
 A job submitted with ``execution_mode: "server"`` runs its model calls inside
-Kory Source: router-acp roles on the service's in-process seat (stubbed here),
+Kory Source: kory roles on the service's in-process seat (stubbed here),
 any other configured provider through ``create_llm`` (stubbed here). Server
 jobs have no queue or running limit; requester jobs keep theirs. The
 fixtures come from ``tests/test_review_api.py``.
@@ -21,8 +21,8 @@ from fastapi.testclient import TestClient
 import mira.config
 import mira.llm
 from mira.dashboard.db import AppDatabase
+from mira.llm.kory import RouterTransportError
 from mira.llm.provider import LLMProvider
-from mira.llm.router_acp import RouterTransportError
 from mira.review_api import service as review_service
 from mira.review_api.executor import ReviewExecutor
 from mira.review_api.runner import JobOutcome

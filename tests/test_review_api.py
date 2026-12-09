@@ -28,7 +28,7 @@ import mira.config
 import mira.dashboard.api as dashboard_api
 from mira.core.repository_checks import RULE_PACK_PATH
 from mira.dashboard.db import AppDatabase
-from mira.llm.router_acp import RouterAcpProvider, RouterTransportError
+from mira.llm.kory import KoryProvider, RouterTransportError
 from mira.models import PRInfo, ReviewResult
 from mira.review_api import runner as review_runner
 from mira.review_api import service as review_service
@@ -201,11 +201,11 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
     # Set to values that would fail if read: the review API has no relay.
-    monkeypatch.setenv("MIRA_ROUTER_ACP_URL", "http://relay.example.com")
-    monkeypatch.setenv("MIRA_ROUTER_ACP_TOKEN", "must-not-be-sent")
-    monkeypatch.setenv("MIRA_ROUTER_ACP_SESSION", "must-not-be-sent")
+    monkeypatch.setenv("MIRA_KORY_URL", "http://relay.example.com")
+    monkeypatch.setenv("MIRA_KORY_TOKEN", "must-not-be-sent")
+    monkeypatch.setenv("MIRA_KORY_SESSION", "must-not-be-sent")
     monkeypatch.setattr(review_runner, "WORK_POLL_SECONDS", 0.01)
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     monkeypatch.setenv("MIRA_REVIEW_API_ENABLED", "1")
     monkeypatch.setenv(
         "MIRA_REVIEW_API_TOKENS",
@@ -239,7 +239,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         mira.config,
         "_global_defaults",
         {
-            "llm": {"provider": "router-acp", "model": "auto", "router_acp_max_retries": 1},
+            "llm": {"provider": "kory", "model": "auto", "kory_max_retries": 1},
             "review": {"self_critique": False},
         },
     )
@@ -253,9 +253,9 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         relay_calls.append(request)
         raise AssertionError("the review API dialed the relay")
 
-    monkeypatch.setattr(RouterAcpProvider, "_http_transport", relay_spy)
+    monkeypatch.setattr(KoryProvider, "_http_transport", relay_spy)
     monkeypatch.setattr(sys.modules[__name__], "_SEAT", seat)
-    RouterAcpProvider.call_log.clear()
+    KoryProvider.call_log.clear()
 
     original_factory = review_service.github_reader_factory
     monkeypatch.setattr(
@@ -872,7 +872,7 @@ def test_unanswered_work_times_out_without_findings(env, monkeypatch):
         mira.config,
         "_global_defaults",
         {
-            "llm": {"provider": "router-acp", "model": "auto", "router_acp_timeout_seconds": 1},
+            "llm": {"provider": "kory", "model": "auto", "kory_timeout_seconds": 1},
             "review": {"self_critique": False},
         },
     )
@@ -901,7 +901,7 @@ def test_configured_model_is_requested_as_auto(env, monkeypatch):
         mira.config,
         "_global_defaults",
         {
-            "llm": {"provider": "router-acp", "model": "grok/grok-4.6"},
+            "llm": {"provider": "kory", "model": "grok/grok-4.6"},
             "review": {"self_critique": False},
         },
     )
@@ -961,7 +961,7 @@ async def test_cancelled_waiter_expires_its_item_without_a_failure(env):
 
 async def test_registry_judge_uses_the_job_requester(env):
     from mira.exceptions import LLMError
-    from mira.llm.router_acp import job_llm
+    from mira.llm.kory import job_llm
     from mira.registry.conflicts import default_judge
 
     judge = default_judge()

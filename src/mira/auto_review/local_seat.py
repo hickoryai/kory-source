@@ -68,7 +68,10 @@ ENV_CONVERSATION_CAP = "KORY_COMPLETION_CONVERSATION_CAP"
 ENV_CREDENTIAL_REFRESH = "KORY_CREDENTIAL_REFRESH"
 ENV_LEGACY_CREDENTIAL_REFRESH = "ROUTER_ACP_CREDENTIAL_REFRESH"
 
-UNPINNED = frozenset({"", "auto", "default", "router-default", "router-acp-default"})
+# ``router-acp-default`` is the deprecated spelling of ``kory-default``.
+UNPINNED = frozenset(
+    {"", "auto", "default", "router-default", "kory-default", "router-acp-default"}
+)
 TIMEOUT_CAP_SECONDS = 900
 _TIMEOUT_CAP_LIMIT_SECONDS = 3600
 CONVERSATION_IDLE_SECONDS = 600
@@ -210,6 +213,11 @@ _CHILD_ENV_NAMES = frozenset(
         "KORY_BIN",
         "KORY_ROUTER_CONFIG",
         "KORY_CREDENTIAL_REFRESH",
+        "KORY_HELPER_EXE",
+        "KORY_MCP_CATALOGS",
+        "KORY_MCP_DIR",
+        "KORY_OPERATOR_TOOL_WAIT_MS",
+        # The kory CLI still reads these older names when the new one is unset.
         "ROUTER_ACP_BIN",
         "ROUTER_ACP_CONFIG",
         "ROUTER_ACP_CREDENTIAL_REFRESH",
@@ -379,7 +387,10 @@ class _Turn:
             self.actual = from_text
             return
         meta = params.get("_meta")
-        routed = meta.get("router_acp") if isinstance(meta, dict) else None
+        # The kory CLI still names its ``_meta`` key ``router_acp`` on the wire.
+        routed = None
+        if isinstance(meta, dict):
+            routed = meta.get("kory") or meta.get("router_acp")
         candidate = routed.get("candidate") if isinstance(routed, dict) else None
         if isinstance(candidate, str) and candidate and candidate not in UNPINNED:
             self.actual = candidate

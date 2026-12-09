@@ -35,7 +35,7 @@ def _restore_hooks(monkeypatch):
     monkeypatch.setattr(registry_prompt, "registry_rule", registry_prompt.registry_rule)
     monkeypatch.setattr(registry_prompt, "with_registry_tool", registry_prompt.with_registry_tool)
     monkeypatch.delenv(parity_runner.CAPTURE_ENV, raising=False)
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
 
 
 # ------------------------------------------------------------------ synthetic study world
@@ -250,8 +250,8 @@ async def test_capture_pool_cap_stops_units_and_never_touches_label_reservations
         tmp_path / "l.jsonl", capture_pool=4, reservations=dict.fromkeys(keys, 3)
     )
     cfg = parity_runner.ParityConfig(
-        reviewer_llm=LLMConfig(provider="router-acp", model=sc.REVIEWER_MODEL),
-        judge_llm=LLMConfig(provider="router-acp", model=sc.JUDGE_MODEL),
+        reviewer_llm=LLMConfig(provider="kory", model=sc.REVIEWER_MODEL),
+        judge_llm=LLMConfig(provider="kory", model=sc.JUDGE_MODEL),
         runs=1,
         arms=("registry_off",),
         skip_posted_judge=True,
@@ -453,7 +453,7 @@ class Judge:
         self.model = model
 
     async def __call__(self, request):
-        from mira.llm.router_acp import RouterTransportError
+        from mira.llm.kory import RouterTransportError
 
         self.sent.append(request)
         if len(self.sent) <= self.fail_times:
@@ -485,10 +485,10 @@ async def _label_phase(tmp_path, judge_t, manifest=None, captured=None, ledger=N
 
     judge = parity_runner.make_judge_llm(
         LLMConfig(
-            provider="router-acp",
+            provider="kory",
             model=sc.JUDGE_MODEL,
-            router_acp_url="http://x",
-            router_acp_max_retries=2,
+            kory_url="http://x",
+            kory_max_retries=2,
         )
     )
     judge._transport = judge_t
@@ -564,8 +564,8 @@ def _capture_world(monkeypatch, tmp_path, transport, pool=20):
     state = cr.LiveState()
     state.restore(out)
     cfg = parity_runner.ParityConfig(
-        reviewer_llm=LLMConfig(provider="router-acp", model=sc.REVIEWER_MODEL),
-        judge_llm=LLMConfig(provider="router-acp", model=sc.JUDGE_MODEL),
+        reviewer_llm=LLMConfig(provider="kory", model=sc.REVIEWER_MODEL),
+        judge_llm=LLMConfig(provider="kory", model=sc.JUDGE_MODEL),
         runs=1,
         arms=("registry_off",),
         skip_posted_judge=True,
@@ -593,6 +593,8 @@ def _capture_world(monkeypatch, tmp_path, transport, pool=20):
     "reply,reason",
     [
         ({"text": "{}", "actual_model": "claude@WRONG/opus"}, "model_pin_failure"),
+        ({"text": "kory · notice", "actual_model": sc.REVIEWER_MODEL}, "leak_detected"),
+        # Older routers wrote this notice; recorded captures may hold it.
         ({"text": "router-acp · notice", "actual_model": sc.REVIEWER_MODEL}, "leak_detected"),
     ],
 )
@@ -644,7 +646,7 @@ async def test_an_unexpected_request_body_is_refused_before_it_is_counted(tmp_pa
 
 
 async def test_an_excluded_family_reply_is_a_pin_failure(tmp_path):
-    from mira.llm.router_acp import RouterTransportError
+    from mira.llm.kory import RouterTransportError
 
     async def transport(request):
         raise RouterTransportError(

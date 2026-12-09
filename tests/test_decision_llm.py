@@ -7,7 +7,7 @@ import json
 import pytest
 
 from mira.config import LLMConfig
-from mira.llm.router_acp import RouterAcpProvider, RouterTransportError
+from mira.llm.kory import KoryProvider, RouterTransportError
 from mira.registry import decision_llm
 from mira.registry.db import RegistryDB
 from mira.registry.decision_llm import DecisionClassifier
@@ -21,7 +21,7 @@ from tests import registry_policy as rp
 from tests.test_extra_repository_decisions import git
 
 
-class FakeProvider(RouterAcpProvider):
+class FakeProvider(KoryProvider):
     def __init__(self, *, invalid_quote=False, malformed=False, served_model=None):
         self.calls = []
         self.served_model = served_model
@@ -261,7 +261,7 @@ def test_session_classifier_keeps_working_after_account_retries(tmp_path, monkey
     assert classifier.pending(passages) == [passages[0]]
     problem = classifier.unresolved[decision_llm.passage_hash(texts[0])]
     assert isinstance(problem, decision_llm.ClassificationProviderError)
-    assert problem.code == "router_acp_seat_exhausted"
+    assert problem.code == "kory_seat_exhausted"
 
 
 def test_sync_classify_reports_worker_failure_without_a_missing_event_loop(tmp_path):
@@ -362,11 +362,11 @@ def test_batch_bounds_and_content_deduplication(tmp_path):
 
 def test_classification_honors_the_untraced_opt_out(tmp_path, monkeypatch):
     monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
-    monkeypatch.delenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", raising=False)
+    monkeypatch.delenv("MIRA_KORY_ALLOW_UNTRACED", raising=False)
     passage = Passage(0, 20, "We use a fixed key.")
 
-    def carrier(fake: FakeProvider) -> RouterAcpProvider:
-        return RouterAcpProvider(
+    def carrier(fake: FakeProvider) -> KoryProvider:
+        return KoryProvider(
             LLMConfig(model="test/pinned"),
             transport=fake.respond,
             tracer=None,
@@ -383,9 +383,9 @@ def test_classification_honors_the_untraced_opt_out(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="LLM tracing is required but unavailable") as raised:
         closed.classify([passage])
     assert closed_transport.calls == []
-    assert getattr(raised.value.__cause__, "code", None) == "router_acp_tracing_unavailable"
+    assert getattr(raised.value.__cause__, "code", None) == "kory_tracing_unavailable"
 
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     opened_transport = FakeProvider()
     opened = DecisionClassifier(
         registry(tmp_path / "open"),
@@ -487,7 +487,7 @@ def test_adjacent_comment_lines_preserve_choice_and_rationale_context():
 
 
 def test_non_router_injection_and_malformed_negative_are_refused(tmp_path):
-    with pytest.raises(TypeError, match="RouterAcpProvider"):
+    with pytest.raises(TypeError, match="KoryProvider"):
         DecisionClassifier(
             registry(tmp_path), corpus_id="sample", model="test/pinned", provider=object()
         )
@@ -720,7 +720,7 @@ def test_llm_transport_classifies_on_the_configured_standard_provider(tmp_path, 
     _standard_config(monkeypatch, tmp_path, "openai")
     monkeypatch.setenv("REGISTRY_EXTRACTION_TRANSPORT", "llm")
     monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
-    monkeypatch.delenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", raising=False)
+    monkeypatch.delenv("MIRA_KORY_ALLOW_UNTRACED", raising=False)
     built: list[FakeStandardProvider] = []
 
     def create(config: LLMConfig) -> FakeStandardProvider:
@@ -742,7 +742,7 @@ def test_llm_transport_classifies_on_the_configured_standard_provider(tmp_path, 
 
 
 def test_llm_transport_refuses_a_router_provider(tmp_path, monkeypatch):
-    _standard_config(monkeypatch, tmp_path, "router-acp")
+    _standard_config(monkeypatch, tmp_path, "kory")
     monkeypatch.setenv("REGISTRY_EXTRACTION_TRANSPORT", "llm")
     classifier = DecisionClassifier(registry(tmp_path), corpus_id="sample", model="vendor/pinned")
     with pytest.raises(RuntimeError, match="REGISTRY_EXTRACTION_TRANSPORT=llm"):
@@ -758,24 +758,24 @@ def test_default_transport_is_router(tmp_path, monkeypatch):
 def test_untraced_router_startup_warning(monkeypatch, caplog):
     import logging
 
-    from mira.llm.router_acp import untraced_startup_warning
+    from mira.llm.kory import untraced_startup_warning
     from mira.review_api import service
 
     monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
-    monkeypatch.delenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", raising=False)
-    assert "LLM_OTLP_ENDPOINT is unset" in (untraced_startup_warning("router-acp") or "")
+    monkeypatch.delenv("MIRA_KORY_ALLOW_UNTRACED", raising=False)
+    assert "LLM_OTLP_ENDPOINT is unset" in (untraced_startup_warning("kory") or "")
     assert untraced_startup_warning("openai") is None
-    monkeypatch.setenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED", "1")
-    assert untraced_startup_warning("router-acp") is None
-    monkeypatch.delenv("MIRA_ROUTER_ACP_ALLOW_UNTRACED")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    assert untraced_startup_warning("kory") is None
+    monkeypatch.delenv("MIRA_KORY_ALLOW_UNTRACED")
     monkeypatch.setenv("LLM_OTLP_ENDPOINT", "https://otel.example.com")
-    assert untraced_startup_warning("router-acp") is None
+    assert untraced_startup_warning("kory") is None
 
     monkeypatch.delenv("LLM_OTLP_ENDPOINT")
 
     class Config:
         class llm:  # noqa: N801
-            provider = "router-acp"
+            provider = "kory"
 
     monkeypatch.setattr("mira.config.load_config", lambda: Config)
     with caplog.at_level(logging.WARNING, logger="mira.review_api.service"):

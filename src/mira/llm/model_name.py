@@ -83,7 +83,7 @@ def watch_actual_models(collected: list[str]) -> Any:
     calls still sees them. Entries that are not a successful completion, and
     reports of ``unknown``, are ignored. ``requested_model`` is never stored.
     """
-    from mira.llm.router_acp import call_observer
+    from mira.llm.kory import call_observer
 
     previous = call_observer.get()
 
@@ -102,6 +102,6 @@ def watch_actual_models(collected: list[str]) -> Any:
 
 
 def stop_model_watch(token: Any) -> None:
-    from mira.llm.router_acp import call_observer
+    from mira.llm.kory import call_observer
 
     call_observer.reset(token)

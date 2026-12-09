@@ -45,20 +45,20 @@ fixture directory, or `ui/` at the baseline snapshot above. The seven fixture
 files account for 8,730 insertions under the drift command's path scope;
 `FORK.md` is outside that scope.
 
-The router-acp seat provider adds these fork-owned files and edits. They are
+The kory seat provider adds these fork-owned files and edits. They are
 the intentional delta after the baseline snapshot:
 
-- `src/mira/llm/router_acp.py` (new provider; prompt in, string out);
-- `src/mira/llm/__init__.py` (factory alias `router-acp` / `router_acp`);
+- `src/mira/llm/kory.py` (new provider; prompt in, string out);
+- `src/mira/llm/__init__.py` (factory alias `kory`; `router-acp` / `router_acp` are deprecated spellings);
 - `src/mira/config.py` (deployment-only relay URL, token, session, timeout,
   retries, and priority);
 - `src/mira/error_messages.py` (visible seat, outage, mismatch, empty,
   timeout, tracing, and bad-response codes);
 - `src/mira/dashboard/model_catalog.py` and `src/mira/llm/models.json`
   (`router-default`, no provider-key fetch);
-- `tests/test_router_acp_provider.py`;
+- `tests/test_kory_provider.py`;
 - `tests/test_config.py` (a repository file cannot retarget the relay);
-- `tests/benchmarks/fixtures/hickory/run_router_acp.py`.
+- `tests/benchmarks/fixtures/hickory/run_kory.py`.
 
 `src/mira/core/engine.py` is unchanged. Ensemble stays off because the
 provider reports `supports_temperature = false`. Native tool calling stays
@@ -69,7 +69,7 @@ the tool schemas and the call/result history, and whose reply is one
 existing loop (`passes.agentic_review_loop`, six hops) and executor run the
 tools; a reply that is not one valid call falls back to the forced review.
 Rollback is returning no tool calls from `complete_agentic`. Tests:
-`tests/test_router_acp_provider.py`, `tests/test_agentic_tools.py`.
+`tests/test_kory_provider.py`, `tests/test_agentic_tools.py`.
 
 Measure source drift with:
 
@@ -138,7 +138,7 @@ returns findings without writing to GitHub. The contract is in
   HTTPS unless loopback);
 - `src/mira/platforms/server.py` (lifespan starts and stops the review
   service);
-- `src/mira/llm/router_acp.py` (`call_observer` context variable for per-job
+- `src/mira/llm/kory.py` (`call_observer` context variable for per-job
   model attribution; unparseable replies are recorded as `bad_response`);
 - `src/mira/core/engine.py` (see below);
 - `docs/review-api.md`;
@@ -164,7 +164,7 @@ before the executor is enabled there.
 
 ## Requester-run review seats (HAI-12330)
 
-Review-API model calls run on the submitting client's router-acp seats, not
+Review-API model calls run on the submitting client's kory seats, not
 on a relay Kory Source dials. Each attempt is a `review_api_work` row that
 the client reads from `pending_work` and answers through
 `POST /api/reviews/{id}/work/{work_id}`. The worker polls the row every
@@ -179,7 +179,7 @@ the client reads from `pending_work` and answers through
 - `src/mira/dashboard/routers/reviews.py` (`pending_work` on the job view
   and the work route) and `src/mira/dashboard/auth.py` (bearer regex admits
   `/work/{work_id}`);
-- `src/mira/llm/router_acp.py` (`relay=False`, `job_llm`,
+- `src/mira/llm/kory.py` (`relay=False`, `job_llm`,
   `UnconfiguredSeatProvider`, `refuse_unrequested_seat`; the HTTP transport
   stays for the benchmark harness), `src/mira/llm/__init__.py` (factory
   returns `UnconfiguredSeatProvider`), `src/mira/error_messages.py`
@@ -188,11 +188,11 @@ the client reads from `pending_work` and answers through
   process-wide `Registry.judge` is never swapped);
 - `src/mira/platforms/handlers.py` and `src/mira/platforms/index_handlers.py`
   (fail closed with `seat_provider_unconfigured` before any GitHub write or
-  index call when `llm.provider` is router-acp);
+  index call when `llm.provider` is `kory`);
 - `docs/review-api.md`, `tests/benchmarks/fixtures/hickory/README.md`, and
-  the `run_router_acp.py` docstring;
+  the `run_kory.py` docstring;
 - `tests/test_review_api.py`, `tests/test_api_routes.py`,
-  `tests/test_router_acp_provider.py`.
+  `tests/test_kory_provider.py`.
 
 `src/mira/core/engine.py` and `src/mira/platforms/server.py` are unchanged.
 Webhook reviews, push indexing, PR commands, and the CLI review command have
@@ -492,7 +492,7 @@ The design, the rules, and the commands are in
 ## Bundled router tracing
 
 `src/mira/tracing/` provides a generic OTLP/HTTP adapter for the router provider.
-The `serve` extra includes the SDK and exporter. `src/mira/llm/router_acp.py`
+The `serve` extra includes the SDK and exporter. `src/mira/llm/kory.py`
 keeps its shared default unset. Individual boxes explicitly opt in with
 `MIRA_TRACING_MODULE=mira.tracing.otlp` in their runtime environment; existing
 adapters, the required runtime endpoint, and the explicit untraced opt-out remain

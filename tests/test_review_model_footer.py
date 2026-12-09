@@ -13,13 +13,13 @@ from mira.auto_review.store import AutoReviewStore
 from mira.config import MiraConfig
 from mira.core.engine import ReviewEngine
 from mira.dashboard.db import AppDatabase
+from mira.llm.kory import call_observer
 from mira.llm.model_name import (
     append_model_footer,
     distinct_model_names,
     human_model_name,
     review_model_footer,
 )
-from mira.llm.router_acp import call_observer
 from mira.models import PRInfo, ReviewComment, ReviewResult, Severity
 from mira.providers.github import GitHubProvider
 

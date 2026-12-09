@@ -47,6 +47,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from mira.legacy_names import env as kory_env
+
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -93,7 +95,7 @@ FROZEN: dict[str, Any] = {
 GLOBAL_CAP = 300
 UNALLOCATED = 87
 REPLAY_BUDGET = 126
-ATTEMPTS_PER_CALL = 3  # 1 + router_acp_max_retries (2): the worst case per logical call
+ATTEMPTS_PER_CALL = 3  # 1 + kory_max_retries (2): the worst case per logical call
 
 # Decision rule (predeclared).
 MIN_D = 3
@@ -103,7 +105,15 @@ NEGATIVE_CONTROL_MAX = Fraction(1, 10)
 REPRODUCIBILITY_MIN = Fraction(9, 10)
 JUDGE_ERROR_MAX = Fraction(1, 20)
 
-LEAK_MARKER = "router-acp · "
+# A router notice in a reply. ``router-acp · `` is what older routers wrote,
+# and what captures recorded before the rename contain.
+LEAK_MARKERS = ("kory · ", "router-acp · ")
+
+
+def has_leak(text: str) -> bool:
+    return any(marker in text for marker in LEAK_MARKERS)
+
+
 REQUIRED_OUTPUT = "\n## Required output"
 DRAFTS_HEADING = "## Draft comments"
 C1_HEADING = "## Retrieved context (same review)"
@@ -290,10 +300,10 @@ def parse_reply(text: str) -> dict:
     global _parser
     from mira.config import LLMConfig
     from mira.core.passes import loads_lenient
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
     if _parser is None:
-        _parser = RouterAcpProvider(LLMConfig(provider="router-acp", model=REVIEWER_MODEL))
+        _parser = KoryProvider(LLMConfig(provider="kory", model=REVIEWER_MODEL))
     raw = _parser._extract_json_object(text)
     data = loads_lenient(raw) if raw else {}
     return data if isinstance(data, dict) else {}
@@ -719,7 +729,7 @@ def guard(llm: Any, meter: ReplayMeter, state: LiveState, model: str) -> Any:
         if actual != model:
             state.set_stop("model_pin_failure", f"{model} answered by {actual}")
             raise ReplayStop(state.stop, state.detail)
-        if LEAK_MARKER in str(payload.get("text") or ""):
+        if has_leak(str(payload.get("text") or "")):
             state.set_stop("leak_detected", expected[0])
             raise ReplayStop(state.stop, state.detail)
         return payload
@@ -1154,24 +1164,24 @@ def cmd_run(args: argparse.Namespace) -> int:
     cli = _hickory_cli()
     cli._isolate_index("")
     if not os.environ.get("LLM_OTLP_ENDPOINT"):
-        os.environ["MIRA_ROUTER_ACP_ALLOW_UNTRACED"] = "1"
-    url = os.environ.get("MIRA_ROUTER_ACP_URL", f"http://127.0.0.1:{cli.LOOPBACK_PORT}")
+        os.environ["MIRA_KORY_ALLOW_UNTRACED"] = "1"
+    url = kory_env("MIRA_KORY_URL") or f"http://127.0.0.1:{cli.LOOPBACK_PORT}"
     if ":8790" in url:
         raise SystemExit("refusing the serving relay port; use the loopback entry")
-    relay_token = os.environ.get("MIRA_ROUTER_ACP_TOKEN") or os.urandom(16).hex()
-    os.environ["MIRA_ROUTER_ACP_TOKEN"] = relay_token
+    relay_token = kory_env("MIRA_KORY_TOKEN") or os.urandom(16).hex()
+    os.environ["MIRA_KORY_TOKEN"] = relay_token
     from .parity_runner import make_judge_llm, make_llm
 
     meter = ReplayMeter(out / "meter.jsonl")
     state = LiveState()
     critic = guard(
-        make_llm(cli._llm("router-acp", REVIEWER_MODEL, url, relay_token, "review")),
+        make_llm(cli._llm("kory", REVIEWER_MODEL, url, relay_token, "review")),
         meter,
         state,
         REVIEWER_MODEL,
     )
     judge = guard(
-        make_judge_llm(cli._llm("router-acp", JUDGE_MODEL, url, relay_token, "review")),
+        make_judge_llm(cli._llm("kory", JUDGE_MODEL, url, relay_token, "review")),
         meter,
         state,
         JUDGE_MODEL,

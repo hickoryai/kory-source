@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from mira.config import LLMConfig
+from mira.legacy_names import is_kory_provider
 from mira.llm.base import LLMProviderProtocol
 
 
@@ -21,10 +22,10 @@ def create_llm(config: LLMConfig) -> LLMProviderProtocol:
 
         return CodexCLIProvider(config)
 
-    if config.provider in {"router-acp", "router_acp"}:
-        # Router-acp calls run on the requester's seats. Only the
+    if is_kory_provider(config.provider):
+        # Kory calls run on the requester's seats. Only the
         # review API has a requester; everything else fails closed.
-        from mira.llm.router_acp import UnconfiguredSeatProvider
+        from mira.llm.kory import UnconfiguredSeatProvider
 
         return UnconfiguredSeatProvider(config)
 

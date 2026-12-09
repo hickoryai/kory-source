@@ -66,10 +66,10 @@ recorded in coverage/checkpoint details; it is never counted as a negative
 classification or a completed decision. Budget expiry instead leaves work
 resumable. Extractor version 3
 uses short local response IDs while retaining SHA-256 cache keys.
-It uses `mira.llm.router_acp.RouterAcpProvider`. Tracing follows that provider.
-`MIRA_ROUTER_ACP_ALLOW_UNTRACED=1` runs classification with no collector.
+It uses `mira.llm.kory.KoryProvider`. Tracing follows that provider.
+`MIRA_KORY_ALLOW_UNTRACED=1` runs classification with no collector.
 Without that opt-out, a missing `LLM_OTLP_ENDPOINT` fails closed with
-`router_acp_tracing_unavailable`. With the endpoint set and the opt-out unset,
+`kory_tracing_unavailable`. With the endpoint set and the opt-out unset,
 the call stays traced. No provider API keys are used.
 `REGISTRY_EXTRACTION_MODEL` selects a pinned router candidate; otherwise the
 runtime indexing model, then runtime model is used. Unpinned/auto models are
@@ -428,7 +428,7 @@ Nomination uses indexed newline positions, position-based SQL/TOML scanning and
 the safe C YAML loader when available, with a portable safe-loader fallback.
 
 The runtime job must set `MIRA_TRACING_MODULE=mira.tracing.otlp` together with its
-OTLP endpoint when classification is traced. `MIRA_ROUTER_ACP_ALLOW_UNTRACED=1`
+OTLP endpoint when classification is traced. `MIRA_KORY_ALLOW_UNTRACED=1`
 skips that requirement. A direct router transport also needs the relay settings.
 Live runtime estimates must distinguish
 cold-cache seat work from source/Git processing time: the initial backfill can
@@ -452,7 +452,7 @@ Set `REGISTRY_EXTRACTION_TRANSPORT=llm` to classify through the configured
 `llm.provider` (OpenRouter, an OpenAI-compatible endpoint, Bedrock) instead of
 a router. The model is `REGISTRY_EXTRACTION_MODEL`, else the indexing model,
 else the main model, and it must be named. Classification refuses to start
-when `llm.provider` is `router-acp`. This mode needs no relay and no seat
+when `llm.provider` is `kory`. This mode needs no relay and no seat
 worker. `router` stays the default and `worker` is unchanged.
 
 ### Standalone import, no outside worker
@@ -461,17 +461,17 @@ When the service has the bundled router, a mounted router configuration with
 at least one account, and `KORY_SOURCE_AUTO_REVIEW=1`, the in-container worker
 claims history-import batches as well as review calls. It answers them through
 the local seat. A standalone deploy then needs no outside relay and no
-`MIRA_ROUTER_ACP_URL`. Run the import with `REGISTRY_EXTRACTION_TRANSPORT=worker`.
+`MIRA_KORY_URL`. Run the import with `REGISTRY_EXTRACTION_TRANSPORT=worker`.
 
 Set `LLM_OTLP_ENDPOINT` and `MIRA_TRACING_MODULE=mira.tracing.otlp` to trace
-those calls. Or set `MIRA_ROUTER_ACP_ALLOW_UNTRACED=1` to classify with no
+those calls. Or set `MIRA_KORY_ALLOW_UNTRACED=1` to classify with no
 collector. Leave the opt-out unset and omit the endpoint, and classification
-fails closed with `router_acp_tracing_unavailable`. Hickory deploys keep the
+fails closed with `kory_tracing_unavailable`. Hickory deploys keep the
 endpoint set and the opt-out unset, so Hickory imports stay traced.
 
 An outside worker and the in-container worker share the queue. The first claim
 owns the batch. A second answer for that attempt is refused. A timeout requeues
-the batch once. `router_acp_model_mismatch` stays retryable when model fallback
+the batch once. `kory_model_mismatch` stays retryable when model fallback
 is on. After repeated outages the in-container worker stops claiming for a
 minute.
 
@@ -542,9 +542,9 @@ Apply keeps decisions proposed and sets their basis to migration.
 
 ## Kory CLI session history
 
-The kory CLI keeps its session state in `~/.local/state/router-acp/`: an
-older `sessions.db` and one shard per working folder,
-`shards/sessions-<32 hex>.db`. `export-router-acp` turns the sessions under
+The kory CLI keeps its session state in its state folder: an older
+`sessions.db` and one shard per working folder,
+`shards/sessions-<32 hex>.db`. `export-kory` turns the sessions under
 the working folders you name into a session-history bundle. One workstation
 often holds several organizations' sessions, so `--cwd-prefix` is required:
 only sessions whose working folder lies under a prefix are read into the
@@ -552,7 +552,7 @@ export.
 
 ```sh
 # 1. See what would be exported. Writes nothing.
-python -m mira.registry.session_history export-router-acp \
+python -m mira.registry.session_history export-kory \
   --cwd-prefix ~/src/example-org \
   --repo example-org/widget \
   --user owner@example.com \
@@ -561,7 +561,7 @@ python -m mira.registry.session_history export-router-acp \
 
 # 2. Export. Prints the new bundle's path, for example
 #    ~/exports/example-org/bundles/0001.
-python -m mira.registry.session_history export-router-acp \
+python -m mira.registry.session_history export-kory \
   --cwd-prefix ~/src/example-org \
   --repo example-org/widget \
   --user owner@example.com \
@@ -593,7 +593,12 @@ Options:
 - `--user EMAIL` is the bundle's session subject.
 - `--since ISO-8601` keeps only sessions active at or after that time. The
   time needs a zone, for example `2026-01-01T00:00:00Z`.
-- `--state-dir DIR` defaults to `~/.local/state/router-acp`.
+- `--state-dir DIR` defaults to the folder the kory CLI keeps `sessions.db`
+  in: `~/.local/state/router-acp` when that folder exists (the CLI does not
+  move existing sessions), otherwise `~/.local/state/kory`.
+
+`export-router-acp` is a deprecated name for `export-kory`. It still works and
+logs a deprecation warning.
 - `--out DIR` is the export folder. Keep the same folder for later runs.
 - `--dry-run` reports the matching sessions and writes nothing.
 

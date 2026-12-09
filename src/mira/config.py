@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -13,6 +14,7 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from mira.exceptions import ConfigError
+from mira.legacy_names import CONFIG_KEY_ALIASES, canonical_provider, warn_deprecated
 
 logger = logging.getLogger(__name__)
 
@@ -84,23 +86,54 @@ class LLMConfig(BaseModel):
     codex_home: str | None = None
     codex_sandbox: Literal["read-only"] = "read-only"
     codex_timeout_seconds: int = Field(default=900, gt=0)
-    # Router-acp seat provider. None means unset: the provider may read
-    # MIRA_ROUTER_ACP_URL / _TOKEN / _SESSION. A repository file cannot set
-    # these; see _DEPLOYMENT_ONLY_LLM_KEYS.
-    router_acp_url: str | None = None
-    router_acp_token: str | None = None
-    router_acp_session: str | None = None
-    router_acp_timeout_seconds: int = Field(default=900, gt=0)
-    router_acp_max_retries: int = Field(default=2, ge=0)
-    router_acp_priority: Literal["review", "interactive"] = "review"
+    # Kory seat provider. None means unset: the provider may read
+    # MIRA_KORY_URL / _TOKEN / _SESSION. A repository file cannot set
+    # these; see _DEPLOYMENT_ONLY_LLM_KEYS. The deprecated router_acp_* keys
+    # still load (see _accept_legacy_kory_keys).
+    kory_url: str | None = None
+    kory_token: str | None = None
+    kory_session: str | None = None
+    kory_timeout_seconds: int = Field(default=900, gt=0)
+    kory_max_retries: int = Field(default=2, ge=0)
+    kory_priority: Literal["review", "interactive"] = "review"
     # Keep one relay session per agentic transcript (relay `conversation_id`):
     # later steps send only their new messages. Off by default; a relay
     # without kept sessions would answer a delta with no context.
-    router_acp_conversations: bool = False
+    kory_conversations: bool = False
     # Reuse a kept session only if its last reply is this recent. Keep it below
     # the relay's KORY_COMPLETION_CONVERSATION_IDLE_SECONDS (default 600): the
     # relay silently opens a fresh session for an id it closed on idle.
-    router_acp_conversation_idle_seconds: int = Field(default=540, gt=0)
+    kory_conversation_idle_seconds: int = Field(default=540, gt=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_legacy_kory_keys(cls, data: Any) -> Any:
+        """Load deprecated ``router_acp_*`` keys and provider names, with a warning."""
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for old, new in CONFIG_KEY_ALIASES.items():
+            if old not in out:
+                continue
+            value = out.pop(old)
+            warn_deprecated(f"llm.{old}", f"llm.{new}")
+            out.setdefault(new, value)
+        provider = out.get("provider")
+        if isinstance(provider, str):
+            out["provider"] = canonical_provider(provider)
+        return out
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Any:
+        """Copy, accepting the deprecated ``router_acp_*`` keys in ``update``."""
+        if update:
+            translated = dict(update)
+            for old, new in CONFIG_KEY_ALIASES.items():
+                if old in translated:
+                    value = translated.pop(old)
+                    warn_deprecated(f"llm.{old}", f"llm.{new}")
+                    translated.setdefault(new, value)
+            update = translated
+        return super().model_copy(update=update, deep=deep)
 
     @field_validator("base_url")
     @classmethod
@@ -116,20 +149,39 @@ class LLMConfig(BaseModel):
             )
         return v
 
-    @field_validator("router_acp_url")
+    @field_validator("kory_url")
     @classmethod
-    def _validate_router_acp_url(cls, v: str | None) -> str | None:
+    def _validate_kory_url(cls, v: str | None) -> str | None:
         if v is None or v == "":
             return None
         parsed = urlparse(v)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"llm.router_acp_url must be an http(s) URL, got {v!r}")
+            raise ValueError(f"llm.kory_url must be an http(s) URL, got {v!r}")
         if parsed.scheme == "http" and not _is_local_host(parsed.hostname):
             raise ValueError(
-                f"llm.router_acp_url {v!r} uses plain http to a public host — use https "
+                f"llm.kory_url {v!r} uses plain http to a public host — use https "
                 "(http is allowed only for localhost, private IPs, and dotless hostnames)"
             )
         return v
+
+
+def _legacy_kory_attribute(old: str, new: str) -> property:
+    def read(self: LLMConfig) -> Any:
+        warn_deprecated(f"LLMConfig.{old}", f"LLMConfig.{new}")
+        return getattr(self, new)
+
+    def write(self: LLMConfig, value: Any) -> None:
+        warn_deprecated(f"LLMConfig.{old}", f"LLMConfig.{new}")
+        setattr(self, new, value)
+
+    return property(read, write)
+
+
+# Code written against the old names (``config.router_acp_url``) still reads
+# and writes the kory fields.
+for _old, _new in CONFIG_KEY_ALIASES.items():
+    setattr(LLMConfig, _old, _legacy_kory_attribute(_old, _new))
+del _old, _new
 
 
 class FilterConfig(BaseModel):
@@ -444,14 +496,15 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
         "codex_home",
         "codex_sandbox",
         "codex_timeout_seconds",
-        "router_acp_url",
-        "router_acp_token",
-        "router_acp_session",
-        "router_acp_timeout_seconds",
-        "router_acp_max_retries",
-        "router_acp_priority",
-        "router_acp_conversations",
-        "router_acp_conversation_idle_seconds",
+        "kory_url",
+        "kory_token",
+        "kory_session",
+        "kory_timeout_seconds",
+        "kory_max_retries",
+        "kory_priority",
+        "kory_conversations",
+        "kory_conversation_idle_seconds",
+        *CONFIG_KEY_ALIASES,
     }
 )
 

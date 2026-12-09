@@ -17,6 +17,7 @@ from collections import defaultdict
 import httpx
 
 from mira.config import LLMConfig
+from mira.legacy_names import is_kory_provider
 from mira.llm import provider_profiles as profiles
 from mira.llm import registry
 from mira.llm.base import _get_api_key
@@ -35,8 +36,8 @@ def active_backend(config: LLMConfig) -> str:
         return "bedrock"
     if config.provider in {"codex-cli", "codex_cli", "codex"}:
         return "codex-cli"
-    if config.provider in {"router-acp", "router_acp"}:
-        return "router-acp"
+    if is_kory_provider(config.provider):
+        return "kory"
     profile = profiles.resolve(config.base_url)
     return "openrouter" if profile.get("name") == "openrouter" else "openai-compatible"
 
@@ -103,7 +104,7 @@ async def fetch_catalog(config: LLMConfig) -> list[dict] | None:
     backend = active_backend(config)
     if backend == "bedrock":
         cache_key = f"bedrock:{config.region}:{config.aws_profile or ''}"
-    elif backend in {"codex-cli", "router-acp"}:
+    elif backend in {"codex-cli", "kory"}:
         return None
     else:
         cache_key = config.base_url
@@ -154,12 +155,14 @@ def build_options(backend: str, dynamic: list[dict] | None, purpose: str) -> lis
             continue
         if backend == "codex-cli" and provider != "codex-cli":
             continue
-        if backend == "router-acp" and provider != "router-acp":
+        if is_kory_provider(provider):
+            provider = "kory"
+        if backend == "kory" and provider != "kory":
             continue
-        if backend not in {"bedrock", "codex-cli", "router-acp"} and provider in {
+        if backend not in {"bedrock", "codex-cli", "kory"} and provider in {
             "bedrock",
             "codex-cli",
-            "router-acp",
+            "kory",
         }:
             continue
         if purpose not in (info.get("purposes") or []):

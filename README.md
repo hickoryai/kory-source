@@ -226,7 +226,7 @@ A selected adapter must export
 an async `traced_llm_call`. Set `LLM_OTLP_ENDPOINT` at runtime; `token` comes from
 `CLAUDE_OTEL_SHARED_TOKEN` and `environment` from `ENVIRONMENT` when set. An unset
 endpoint, an unset or unimportable module, or a failing setup stops router calls
-(fails closed). `MIRA_ROUTER_ACP_ALLOW_UNTRACED=1` remains
+(fails closed). `MIRA_KORY_ALLOW_UNTRACED=1` remains
 an explicit opt-out for environments that do not require tracing. Setup validates
 exporter construction, not collector reachability; batch delivery is best effort.
 Spans include prompts, responses, model and token usage; configure the collector
@@ -325,16 +325,32 @@ failed call releases its head, so the retry can go to any worker. A worker
 that sends no header shares one identity, `legacy`, with every other such
 worker; run at most one of those.
 
+### Kory names (formerly router-acp)
+
+The seat provider and its settings use kory names. The older router-acp
+names still work and log one deprecation warning per process. When both the
+new and the old name are set, the new name wins.
+
+| Kind | Name | Deprecated name |
+|---|---|---|
+| `llm.provider` | `kory` | `router-acp`, `router_acp` |
+| `llm` settings | `kory_url`, `kory_token`, `kory_session`, `kory_timeout_seconds`, `kory_max_retries`, `kory_priority`, `kory_conversations`, `kory_conversation_idle_seconds` | `router_acp_*` |
+| Environment | `MIRA_KORY_URL`, `MIRA_KORY_TOKEN`, `MIRA_KORY_SESSION`, `MIRA_KORY_ALLOW_UNTRACED` | `MIRA_ROUTER_ACP_*` |
+| Unpinned model | `kory-default` | `router-acp-default` |
+| Session export | `session_history export-kory` | `export-router-acp` |
+| Error codes | `kory_*` | `router_acp_*` (stored values still read) |
+| Python modules | `mira.llm.kory` (`KoryProvider`), `mira.registry.kory_export` | `mira.llm.router_acp` (`RouterAcpProvider`), `mira.registry.router_acp_export` |
+
 ### Reviewing inside the service
 
 A review-API job submitted with `"execution_mode": "server"` runs its model
 calls in the service, on the bundled router seat described below when
-`llm.provider` is `router-acp`, or on
+`llm.provider` is `kory`, or on
 the configured standard provider otherwise, when
 `MIRA_REVIEW_API_SERVER_EXECUTION=1`. `mira review-gate` submits such a job
 for a diff and exits 0, 1 (a Blocker finding) or 2 (no verdict). See
-`docs/review-api.md`. When `router-acp` is the provider and `LLM_OTLP_ENDPOINT`
-is unset without `MIRA_ROUTER_ACP_ALLOW_UNTRACED=1`, the server logs one
+`docs/review-api.md`. When `kory` is the provider and `LLM_OTLP_ENDPOINT`
+is unset without `MIRA_KORY_ALLOW_UNTRACED=1`, the server logs one
 warning at startup; each call still fails closed.
 
 The image built by `scripts/build_reviewer_image.sh` bundles the agent CLI

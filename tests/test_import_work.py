@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 
 from mira.auto_review import routes
-from mira.llm.router_acp import RouterTransportError
+from mira.llm.kory import RouterTransportError
 from mira.registry.db import RegistryDB
 from mira.registry.decision_llm import EXTRACTOR, DecisionClassifier
 from mira.registry.import_work import ImportWorkStore
@@ -466,7 +466,7 @@ async def test_classifier_worker_transport_keeps_required_tracing(
             (f"session:{subject}", run["run_id"]),
         )
     monkeypatch.setenv("REGISTRY_EXTRACTION_TRANSPORT", "worker")
-    monkeypatch.delenv("MIRA_ROUTER_ACP_URL", raising=False)
+    monkeypatch.delenv("MIRA_KORY_URL", raising=False)
     monkeypatch.setattr("mira.registry.import_work.POLL_SECONDS", 0.01)
     traced_models = []
 
@@ -476,15 +476,15 @@ async def test_classifier_worker_transport_keeps_required_tracing(
         traced_models.append(result["model"])
         return result
 
-    monkeypatch.setattr("mira.llm.router_acp._shared_tracer", lambda: trace)
+    monkeypatch.setattr("mira.llm.kory._shared_tracer", lambda: trace)
     from mira.config import LLMConfig
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
     async def refuse(_request):
         pytest.fail("supplied transport bypassed import admission")
 
     provider = (
-        RouterAcpProvider(LLMConfig(model="grok-4.7"), transport=refuse, tracer=trace, relay=False)
+        KoryProvider(LLMConfig(model="grok-4.7"), transport=refuse, tracer=trace, relay=False)
         if supplied
         else None
     )

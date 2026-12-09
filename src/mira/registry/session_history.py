@@ -80,8 +80,8 @@ _PRIVATE_DETAIL = re.compile(
 
 def _error_message(exc: BaseException) -> str:
     # The router's invalid JSON error can include the entire model reply.
-    if getattr(exc, "code", "") == "router_acp_bad_response":
-        return "router_acp_bad_response: invalid JSON response [response redacted]"
+    if getattr(exc, "code", "") == "kory_bad_response":
+        return "kory_bad_response: invalid JSON response [response redacted]"
     message = str(exc)
     for name, value in os.environ.items():
         if len(value) >= 4 and re.search(_CREDENTIAL_NAME, name, re.I):
@@ -949,10 +949,16 @@ def main(argv: list[str] | None = None) -> int:
     importer.add_argument("--apply", action="store_true")
     importer.add_argument("--mark-cutover", action="store_true")
     router = commands.add_parser(
-        "export-router-acp",
+        "export-kory",
+        aliases=["export-router-acp"],
         help="export kory CLI sessions under the given working folders",
     )
-    router.add_argument("--state-dir", type=Path, default=Path("~/.local/state/router-acp"))
+    router.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="the kory CLI's state folder (default: the folder the kory CLI uses)",
+    )
     router.add_argument("--cwd-prefix", action="append", required=True, metavar="DIR")
     router.add_argument("--repo", default="", metavar="OWNER/NAME")
     router.add_argument("--user", required=True)
@@ -962,11 +968,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     importer = None
     try:
-        if args.command == "export-router-acp":
-            from mira.registry.router_acp_export import export_router_acp
+        if args.command in {"export-kory", "export-router-acp"}:
+            from mira.legacy_names import warn_deprecated
+            from mira.registry.kory_export import default_state_dir, export_kory
 
-            out = export_router_acp(
-                state_dir=args.state_dir,
+            if args.command == "export-router-acp":
+                warn_deprecated("session_history export-router-acp", "export-kory")
+            out = export_kory(
+                state_dir=args.state_dir or default_state_dir(),
                 cwd_prefixes=args.cwd_prefix,
                 user=args.user,
                 out=args.out,

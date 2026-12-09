@@ -376,7 +376,7 @@ def _fail_for(provider, names):
         "classification group: traced decision classification failed: NonRetriableLLMError: "
         "Router completion failed: import worker: workstation_outage",
         "classification group: import worker: no_worker_before_deadline",
-        "classification group: NonRetriableLLMError: router_acp_failed",
+        "classification group: NonRetriableLLMError: kory_failed",
         "classification group: OperationalError: the connection is lost",
         "classification group: traced decision classification failed: NonRetriableLLMError: "
         "Pinned model was not used: requested pinned-model, actual other-model",
@@ -613,10 +613,10 @@ def test_invalid_json_is_still_an_error():
 def test_apply_fails_before_inventory_or_run_creation_without_router_configuration(
     tmp_path, monkeypatch, router_url
 ):
-    for name in ("MIRA_ROUTER_ACP_URL", "MIRA_ROUTER_ACP_TOKEN", "MIRA_ROUTER_ACP_SESSION"):
+    for name in ("MIRA_KORY_URL", "MIRA_KORY_TOKEN", "MIRA_KORY_SESSION"):
         monkeypatch.delenv(name, raising=False)
     if router_url:
-        monkeypatch.setenv("MIRA_ROUTER_ACP_URL", router_url)
+        monkeypatch.setenv("MIRA_KORY_URL", router_url)
     with rp.policy(rp.manifest(repositories=[{"id": "sample", "full_name": REPO}])):
         reg = registry(tmp_path)
         classifier = DecisionClassifier(reg, corpus_id=rp.CORPUS, model="test/pinned")

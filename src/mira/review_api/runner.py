@@ -1,13 +1,13 @@
 """Run one review-API job: capture the snapshot, review it, classify the outcome.
 
-A requester job (the default) uses the router-acp seat provider for every
+A requester job (the default) uses the kory seat provider for every
 model role. Kory Source runs no inference for it: each logical model call
 becomes a ``review_api_work`` row that the client who submitted the job runs
 on its own seats and posts back. The relay URL, token, and session are never
 read here.
 
 A server job (``execution_mode = 'server'``) runs its calls inside this
-service. A router-acp role still records each call as a work row, then answers
+service. A kory role still records each call as a work row, then answers
 it on the in-process ``LocalSeat`` the review service owns. Any other
 configured provider (OpenRouter, an OpenAI-compatible endpoint, Bedrock) is
 built with ``create_llm`` for that role. Either way the job stays a dry run on
@@ -16,7 +16,7 @@ the read-only provider and writes nothing to GitHub.
 There is no cloud-key or local fallback, ensemble sampling and tool calling
 stay off, and cross-PR overlap detection is skipped because it reads other
 PRs. Each job observes
-its own model calls through ``router_acp.call_observer``. A failed call in
+its own model calls through ``kory.call_observer``. A failed call in
 any pass, including the optional passes the engine tolerates, fails the job
 with a code that names the cause, so a seat failure never reads as a clean
 review.
@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from mira.exceptions import LLMError, MiraError
+from mira.legacy_names import is_kory_provider
 from mira.registry.uncited import advisory_findings
 from mira.review_api.snapshot import (
     FrozenSnapshot,
@@ -56,10 +57,10 @@ _STATE_ERRORS = {
     "model_mismatch": "model_mismatch",
 }
 _CODE_ERRORS = {
-    "router_acp_seat_exhausted": "seat_exhausted",
-    "router_acp_workstation_outage": "workstation_outage",
-    "router_acp_timeout": "model_timeout",
-    "router_acp_model_mismatch": "model_mismatch",
+    "kory_seat_exhausted": "seat_exhausted",
+    "kory_workstation_outage": "workstation_outage",
+    "kory_timeout": "model_timeout",
+    "kory_model_mismatch": "model_mismatch",
 }
 
 # Hook for registry-supplied review rules. Each provider takes
@@ -107,13 +108,13 @@ def _work_store() -> ReviewJobStore:
 def requester_transport(
     store: ReviewJobStore, job_id: str
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
-    """A ``RouterAcpProvider`` transport that parks each attempt as a work row.
+    """A ``KoryProvider`` transport that parks each attempt as a work row.
 
     It returns ``{text, actual_model}`` once the requester answers, or raises
     ``RouterTransportError`` with the same ``kind`` values the HTTP transport
     uses, so retries and the pin check stay in the provider.
     """
-    from mira.llm.router_acp import RouterTransportError
+    from mira.llm.kory import RouterTransportError
 
     async def transport(request: dict[str, Any]) -> dict[str, Any]:
         body = request["body"]
@@ -147,14 +148,14 @@ def requester_transport(
 def server_transport(
     store: ReviewJobStore, job_id: str, seat: Any
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
-    """A ``RouterAcpProvider`` transport that answers each call on this host.
+    """A ``KoryProvider`` transport that answers each call on this host.
 
     Each attempt is still a ``review_api_work`` row, settled by the service
     with the seat's answer or failure state, so a server job's calls are on
     record the same way a requester job's are. ``seat`` is a ``LocalSeat``:
     ``complete(body, timeout) -> (status, payload)`` with the relay's shapes.
     """
-    from mira.llm.router_acp import _STATUS_KIND, RouterTransportError
+    from mira.llm.kory import _STATUS_KIND, RouterTransportError
 
     async def transport(request: dict[str, Any]) -> dict[str, Any]:
         body = request["body"]
@@ -196,7 +197,7 @@ def server_transport(
 class ObservedProvider:
     """A standard provider whose calls report to ``call_observer``.
 
-    Only ``RouterAcpProvider`` reports calls on its own. Without this, a
+    Only ``KoryProvider`` reports calls on its own. Without this, a
     failed standard-provider call that the engine absorbs would leave the job
     ``succeeded`` with no findings, and a gate would pass. Each public call is
     recorded as ``ok`` or ``provider_error``, so ``_failed_call`` fails the job.
@@ -227,7 +228,7 @@ class ObservedProvider:
         return observed
 
     def _record(self, state: str, started: float, error: str = "") -> None:
-        from mira.llm.router_acp import call_observer
+        from mira.llm.kory import call_observer
 
         observer = call_observer.get()
         if observer is None:
@@ -259,7 +260,7 @@ def _server_seat() -> Any:
 
 
 def _is_router(provider: str) -> bool:
-    return provider in {"router-acp", "router_acp"}
+    return is_kory_provider(provider)
 
 
 def _build_engine(provider: ReadOnlySnapshotProvider, job: ReviewJob):  # type: ignore[no-untyped-def]
@@ -267,14 +268,14 @@ def _build_engine(provider: ReadOnlySnapshotProvider, job: ReviewJob):  # type: 
     from mira.core.engine import ReviewEngine
     from mira.dashboard.models_config import llm_config_for
     from mira.llm import create_llm
-    from mira.llm.router_acp import RouterAcpProvider
+    from mira.llm.kory import KoryProvider
 
     config = load_config()
     server = job.execution_mode == "server"
     if not server and not _is_router(config.llm.provider):
         raise JobFailure(
             "seat_provider_unconfigured",
-            "The review API runs only on router-acp seats; llm.provider is not router-acp.",
+            "The review API runs only on kory seats; llm.provider is not kory.",
         )
     review = config.review.model_copy(
         update={
@@ -293,22 +294,20 @@ def _build_engine(provider: ReadOnlySnapshotProvider, job: ReviewJob):  # type: 
             llms[role] = ObservedProvider(create_llm(role_config), role)
             continue
         if not _is_router(role_config.provider):
-            raise JobFailure(
-                "seat_provider_unconfigured", f"The {role} model is not a router-acp seat."
-            )
+            raise JobFailure("seat_provider_unconfigured", f"The {role} model is not a kory seat.")
         if transport is None:
             if server:
                 seat = _server_seat()
                 if seat is None:
                     raise JobFailure(
                         "seat_provider_unconfigured",
-                        "Server execution needs a router-acp binary and a router "
+                        "Server execution needs a kory binary and a router "
                         "configuration with at least one account on this host.",
                     )
                 transport = server_transport(_work_store(), job.id, seat)
             else:
                 transport = requester_transport(_work_store(), job.id)
-        llms[role] = RouterAcpProvider(
+        llms[role] = KoryProvider(
             role_config.model_copy(update={"model": "auto"}), transport=transport, relay=False
         )
     return ReviewEngine(
@@ -407,7 +406,7 @@ async def run_job(
     job: ReviewJob, reader_factory: ReaderFactory | None, set_stage: StageCallback
 ) -> JobOutcome:
     from mira.auto_review.config import DEFAULT_ROLE, ROLE_SKILL, skill_line
-    from mira.llm.router_acp import call_observer, job_llm, review_skill_line
+    from mira.llm.kory import call_observer, job_llm, review_skill_line
     from mira.registry.review_gate import decision_check_sink
 
     calls: list[dict[str, Any]] = []
