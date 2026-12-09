@@ -28,6 +28,7 @@ const KIND_LABELS: Record<string, string> = {
   go: "Go",
   rust: "Cargo",
   composer: "Composer",
+  nuget: "NuGet",
 }
 
 function kindBadgeVariant(kind: string) {
@@ -40,6 +41,7 @@ function kindBadgeVariant(kind: string) {
     go: "text-cyan-400 border-cyan-500/40",
     rust: "text-orange-400 border-orange-500/40",
     composer: "text-purple-400 border-purple-500/40",
+    nuget: "text-sky-400 border-sky-500/40",
   }
   return colors[kind] ?? "text-muted-foreground border-border"
 }
@@ -110,7 +112,8 @@ export function DependenciesTable({
         <p className="text-sm font-medium">No packages detected</p>
         <p className="mt-1 text-sm text-muted-foreground">
           Kory parses package.json, requirements.txt, pyproject.toml, go.mod,
-          composer.json, and Dockerfile. Re-index this repo to populate.
+          composer.json, .csproj, Directory.Packages.props, packages.lock.json,
+          and Dockerfile. Re-index this repo to populate.
         </p>
       </div>
     )
