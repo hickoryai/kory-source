@@ -15,7 +15,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC
@@ -208,6 +208,24 @@ CREATE TABLE IF NOT EXISTS pr_reviewers (
     bare_approval INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (owner, repo, pr_number, reviewer)
 );
+
+-- Cross-repo relationship overrides (confirm or deny an inferred edge) and
+-- edges added by hand.
+CREATE TABLE IF NOT EXISTS relationship_overrides (
+    source_repo TEXT NOT NULL,
+    target_repo TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'confirmed',
+    created_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_repo, target_repo)
+);
+
+CREATE TABLE IF NOT EXISTS custom_edges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_repo TEXT NOT NULL,
+    target_repo TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0
+);
 """
 
 _PG_SCHEMA = """
@@ -364,7 +382,26 @@ CREATE TABLE IF NOT EXISTS pr_reviewers (
     state TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (owner, repo, pr_number, reviewer)
 );
+
+CREATE TABLE IF NOT EXISTS relationship_overrides (
+    source_repo TEXT NOT NULL,
+    target_repo TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'confirmed',
+    created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_repo, target_repo)
+);
+
+CREATE TABLE IF NOT EXISTS custom_edges (
+    id SERIAL PRIMARY KEY,
+    source_repo TEXT NOT NULL,
+    target_repo TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at DOUBLE PRECISION NOT NULL DEFAULT 0
+);
 """
+
+# Settings key recording that a local _relationships.db was copied in.
+_RELATIONSHIPS_IMPORTED = "relationships_imported"
 
 SESSION_DURATION = 86400 * 7  # 7 days
 
@@ -2482,6 +2519,168 @@ class AppDatabase:
             }
             for r in rows
         ]
+
+    # ── Relationship overrides and custom edges ──
+
+    def set_relationship_override(
+        self, source_repo: str, target_repo: str, status: str, created_at: float
+    ) -> None:
+        sql = (
+            "INSERT INTO relationship_overrides (source_repo, target_repo, status, created_at) "
+            "VALUES ({p}, {p}, {p}, {p}) ON CONFLICT (source_repo, target_repo) "
+            "DO UPDATE SET status = excluded.status, created_at = excluded.created_at"
+        )
+        params = (source_repo, target_repo, status, created_at)
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            self._sqlite_conn.execute(sql.format(p="?"), params)
+            self._sqlite_conn.commit()
+            return
+        with self._pg_cursor() as cur:
+            cur.execute(sql.format(p="%s"), params)
+
+    def delete_relationship_override(self, source_repo: str, target_repo: str) -> None:
+        sql = "DELETE FROM relationship_overrides WHERE source_repo = {p} AND target_repo = {p}"
+        params = (source_repo, target_repo)
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            self._sqlite_conn.execute(sql.format(p="?"), params)
+            self._sqlite_conn.commit()
+            return
+        with self._pg_cursor() as cur:
+            cur.execute(sql.format(p="%s"), params)
+
+    def list_relationship_overrides(self) -> list[tuple[str, str, str, float]]:
+        """``(source_repo, target_repo, status, created_at)`` rows."""
+        sql = (
+            "SELECT source_repo, target_repo, status, created_at FROM relationship_overrides "
+            "ORDER BY source_repo, target_repo"
+        )
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            rows = self._sqlite_conn.execute(sql).fetchall()
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute(sql)
+                rows = cur.fetchall()
+        return [(r[0], r[1], r[2], float(r[3])) for r in rows]
+
+    def add_custom_edge(
+        self, source_repo: str, target_repo: str, reason: str, created_at: float
+    ) -> int:
+        """Store a hand-added edge and return its id."""
+        params = (source_repo, target_repo, reason, created_at)
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            cur = self._sqlite_conn.execute(
+                "INSERT INTO custom_edges (source_repo, target_repo, reason, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                params,
+            )
+            self._sqlite_conn.commit()
+            return int(cur.lastrowid or 0)
+        with self._pg_cursor() as cur:
+            cur.execute(
+                "INSERT INTO custom_edges (source_repo, target_repo, reason, created_at) "
+                "VALUES (%s, %s, %s, %s) RETURNING id",
+                params,
+            )
+            return int(cur.fetchone()[0])
+
+    def delete_custom_edge(self, edge_id: int) -> None:
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            self._sqlite_conn.execute("DELETE FROM custom_edges WHERE id = ?", (edge_id,))
+            self._sqlite_conn.commit()
+            return
+        with self._pg_cursor() as cur:
+            cur.execute("DELETE FROM custom_edges WHERE id = %s", (edge_id,))
+
+    def list_custom_edges(self) -> list[tuple[int, str, str, str, float]]:
+        """``(id, source_repo, target_repo, reason, created_at)`` rows, oldest first."""
+        sql = (
+            "SELECT id, source_repo, target_repo, reason, created_at FROM custom_edges ORDER BY id"
+        )
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            rows = self._sqlite_conn.execute(sql).fetchall()
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute(sql)
+                rows = cur.fetchall()
+        return [(int(r[0]), r[1], r[2], r[3], float(r[4])) for r in rows]
+
+    def import_relationships(
+        self,
+        overrides: list[tuple[str, str, str, float]],
+        edges: list[tuple[str, str, str, float]],
+    ) -> bool:
+        """Copy overrides and custom edges in once; return True when copied.
+
+        Rows are written only while both tables are empty and no earlier copy
+        is recorded, in one transaction under a lock, so replicas starting
+        together copy them once and rows deleted later never come back.
+        Overrides are ``(source_repo, target_repo, status, created_at)``;
+        edges are ``(source_repo, target_repo, reason, created_at)`` and get
+        new ids.
+        """
+        if not overrides and not edges:
+            return False
+        p = "?" if self._backend == "sqlite" else "%s"
+        statements = {
+            "done": f"SELECT value FROM settings WHERE key = {p}",
+            "count": (
+                "SELECT (SELECT COUNT(*) FROM relationship_overrides) "
+                "+ (SELECT COUNT(*) FROM custom_edges)"
+            ),
+            "mark": (
+                f"INSERT INTO settings (key, value) VALUES ({p}, {p}) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value"
+            ),
+            "override": (
+                "INSERT INTO relationship_overrides (source_repo, target_repo, status, created_at) "
+                f"VALUES ({p}, {p}, {p}, {p})"
+            ),
+            "edge": (
+                "INSERT INTO custom_edges (source_repo, target_repo, reason, created_at) "
+                f"VALUES ({p}, {p}, {p}, {p})"
+            ),
+        }
+
+        def copy(run: Callable[..., Any]) -> bool:
+            already = run(statements["done"], (_RELATIONSHIPS_IMPORTED,)).fetchone()
+            count = run(statements["count"]).fetchone()
+            if not already and not (count and count[0]):
+                for values in overrides:
+                    run(statements["override"], values)
+                for values in edges:
+                    run(statements["edge"], values)
+                copied = True
+            else:
+                copied = False
+            run(statements["mark"], (_RELATIONSHIPS_IMPORTED, "1"))
+            return copied
+
+        if self._backend == "sqlite":
+            conn = self._sqlite_conn
+            assert conn is not None
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return copy(conn.execute)
+        from mira.db.postgres import connect
+
+        with self._pg_lock:
+            if self._pg_conn is None:
+                self._pg_conn = connect(self._url)
+            conn = self._pg_conn
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext('relationship_import'))")
+
+                def run(sql: str, params: tuple = ()) -> Any:
+                    cur.execute(sql, params)
+                    return cur
+
+                return copy(run)
 
     def close(self) -> None:
         if self._sqlite_conn:

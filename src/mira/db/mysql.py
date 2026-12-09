@@ -74,6 +74,7 @@ DUPLICATE_KEY = 1062
 LOST_CONNECTION = frozenset({0, 2006, 2013, 2055})
 
 _LOCK_PREFIX = "mira:"
+_SESSION_READ_ONLY = "SET SESSION TRANSACTION READ ONLY"
 _TEXT_TYPES = frozenset({"TEXT", "LONGTEXT"})
 
 
@@ -196,14 +197,24 @@ def connect(url: str) -> MySQLConnection:
     raw = pymysql.connect(**connect_kwargs(url))
     try:
         check_server(raw.get_server_info())
-        with raw.cursor() as cur:
-            for statement in SESSION_SETUP:
-                cur.execute(statement)
+        _configure_session(raw)
     except BaseException:
         with suppress(Exception):
             raw.close()
         raise
     return MySQLConnection(raw)
+
+
+def _configure_session(raw: Any, *, read_only: bool = False) -> None:
+    """Apply the session settings every statement here relies on.
+
+    MySQL drops them with the session, so a reconnect must run this again.
+    """
+    with raw.cursor() as cur:
+        for statement in SESSION_SETUP:
+            cur.execute(statement)
+        if read_only:
+            cur.execute(_SESSION_READ_ONLY)
 
 
 def check_server(version: str) -> None:
@@ -262,6 +273,15 @@ def is_duplicate_key(exc: BaseException) -> bool:
     return isinstance(exc, pymysql.err.IntegrityError) and _errno(exc) == DUPLICATE_KEY
 
 
+def refuses_reconnect(exc: BaseException) -> bool:
+    """True when the connection lost a transaction or a session lock with ``exc``.
+
+    A new session would silently drop that state, so no layer may reconnect
+    and retry the statement.
+    """
+    return bool(getattr(exc, "no_reconnect", False))
+
+
 def is_lost_connection(exc: BaseException) -> bool:
     """True for a dropped connection. Deadlocks and lock waits are not retried."""
     try:
@@ -288,6 +308,13 @@ class MySQLConnection:
     PyMySQL connections are not thread-safe. Every statement runs under one
     lock and buffers its rows, so threads may share the connection the way
     they share a psycopg connection.
+
+    The server closes idle sessions (``wait_timeout``). A statement that finds
+    the connection lost outside a transaction reconnects once, applies the
+    session settings again (including a read-only session) and is retried.
+    Inside a transaction, or while a session lock from ``pg_try_advisory_lock``
+    is held, the error is raised: a new session would silently drop the
+    statements already run or the lock.
     """
 
     def __init__(self, raw: Any) -> None:
@@ -295,6 +322,27 @@ class MySQLConnection:
         self.lock = threading.RLock()
         self._xact_locks: list[str] = []
         self._in_transaction = False
+        self._read_only = False
+        self._session_locks = 0
+        self._closed = False
+
+    def can_reconnect(self) -> bool:
+        return not (self._closed or self._in_transaction or self._session_locks)
+
+    def reconnect(self) -> None:
+        """Open a new session on the same handle and apply the settings again.
+
+        If the settings fail, the new socket is closed so no statement runs on
+        an unconfigured session; the next statement reconnects again.
+        """
+        self.raw.ping(reconnect=True)
+        self._session_locks = 0
+        try:
+            _configure_session(self.raw, read_only=self._read_only)
+        except BaseException:
+            with suppress(Exception):
+                self.raw.close()
+            raise
 
     @property
     def closed(self) -> bool:
@@ -361,6 +409,7 @@ class MySQLConnection:
             self.raw.rollback()
 
     def close(self) -> None:
+        self._closed = True
         with suppress(Exception):
             self.raw.close()
 
@@ -386,11 +435,30 @@ class MySQLCursor:
         steps = translate(sql)
         bound = _params(params)
         conn = self.connection
-        with conn.lock, conn.raw.cursor() as cur:
+        with conn.lock:
+            try:
+                self._execute_steps(steps, bound)
+            except Exception as exc:
+                if not is_lost_connection(exc):
+                    raise
+                if not conn.can_reconnect():
+                    if not conn.in_transaction:
+                        # The server released any session lock with the
+                        # session. This statement still fails, so the holder
+                        # learns it lost the lock; a later one may reconnect.
+                        conn._session_locks = 0
+                    # No outer layer may reconnect and retry either.
+                    exc.no_reconnect = True  # type: ignore[attr-defined]
+                    raise
+                conn.reconnect()
+                self._execute_steps(steps, bound)
+        return self
+
+    def _execute_steps(self, steps: Sequence[Step], bound: tuple[Any, ...] | None) -> None:
+        with self.connection.raw.cursor() as cur:
             self._reset()
             for step in steps:
                 self._run(cur, step, bound)
-        return self
 
     def executemany(self, sql: str, seq: Sequence[Sequence[Any]]) -> None:
         total = 0
@@ -428,6 +496,8 @@ class MySQLCursor:
                 self.rowcount = 0
                 return
             raise
+        if sql == _SESSION_READ_ONLY:
+            self.connection._read_only = True
         self.rowcount = cur.rowcount
         self.lastrowid = cur.lastrowid
         if step.returning is not None:
@@ -459,6 +529,9 @@ class MySQLCursor:
         if step.action == "try_lock":
             cur.execute("SELECT GET_LOCK(%s, 0)", (name,))
             (got,) = cur.fetchone()
+            if got == 1:
+                # Held until the session ends; a reconnect would lose it.
+                self.connection._session_locks += 1
             self.description = (("pg_try_advisory_lock", None, None, None, None, None, None),)
             self._rows = [(got == 1,)]
             self.rowcount = 1
@@ -611,7 +684,7 @@ def _translate_one(sql: str, single: bool) -> list[Step]:
     if head.startswith("ALTER TABLE"):
         return [_add_column(sql)]
     if re.fullmatch(r"SET DEFAULT_TRANSACTION_READ_ONLY\s*(=|TO)\s*ON", head.strip()):
-        return [Step(sql="SET SESSION TRANSACTION READ ONLY")]
+        return [Step(sql=_SESSION_READ_ONLY)]
     lock = re.fullmatch(
         r"SELECT\s+(pg_advisory_xact_lock|pg_try_advisory_lock)\((.*)\)",
         sql.strip(),
@@ -1200,6 +1273,7 @@ __all__ = [
     "errors",
     "is_duplicate_key",
     "is_lost_connection",
+    "refuses_reconnect",
     "split_statements",
     "translate",
 ]

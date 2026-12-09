@@ -40,7 +40,9 @@ def is_lost_connection(exc: BaseException) -> bool:
     """True when ``exc`` means the server connection is gone and a reconnect may help.
 
     Postgres keeps its existing rule (any ``OperationalError``). MySQL retries
-    only lost-connection errors, never a deadlock or lock-wait timeout.
+    only lost-connection errors, never a deadlock or lock-wait timeout, and
+    never one the connection refused to recover from (inside a transaction or
+    while it held a session lock).
     """
     try:
         import psycopg
@@ -50,7 +52,7 @@ def is_lost_connection(exc: BaseException) -> bool:
         return True
     from mira.db import mysql
 
-    return mysql.is_lost_connection(exc)
+    return mysql.is_lost_connection(exc) and not mysql.refuses_reconnect(exc)
 
 
 class ReconnectingCursor:

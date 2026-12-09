@@ -412,3 +412,20 @@ active count, and relay duration, correlated by request/work ID. Use these with
 the model-call traces to distinguish queue delay, GitHub fetching, and model time;
 prompts and completions are not copied into the timing logs. Validate real queue
 and posting latency after rollout before increasing the limits further.
+
+### Building the image for another registry
+
+The build script takes the image tags as arguments, so the registry is part of
+the tag. It builds into the local Docker daemon and never pushes:
+
+```sh
+scripts/build_reviewer_image.sh registry.example.com/kory-source:1.2.3
+docker push registry.example.com/kory-source:1.2.3
+```
+
+Pass several tags to name the same build more than once, for example a version
+and `latest`. `AGENT_CLI_REPO` fetches the agent CLI from another Git URL, such
+as a mirror; `REVIEWER_OVERRIDES` pins a component for one build (see the
+header of `scripts/build_reviewer_image.sh`). Nothing in the image names a
+registry: the database, the router configuration and every credential are
+supplied when the container starts.

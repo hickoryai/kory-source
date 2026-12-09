@@ -14,9 +14,14 @@ import sqlite3
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mira.db.url import is_server
 from mira.index.store import ExternalRef, IndexStore
+
+if TYPE_CHECKING:
+    from mira.dashboard.db import AppDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -225,17 +230,88 @@ class CustomEdge:
     created_at: float = 0.0
 
 
-class RelationshipStore:
-    """Manages cross-repo relationships across an org's indexed repos."""
+_imported: set[tuple[int, str]] = set()
 
-    def __init__(self, index_dir: str | None = None) -> None:
+
+def _import_local_overrides(app_db: AppDatabase, path: str) -> None:
+    """Copy a local ``_relationships.db`` into the database once.
+
+    Runs on first use with a server database. Rows are copied only while the
+    database's override and custom-edge tables are both empty, so a deployment
+    moving to a server keeps what it had and a later start copies nothing.
+    The file is read only and never changed or deleted.
+    """
+    key = (id(app_db), os.path.abspath(path))
+    if key in _imported:
+        return
+    if not os.path.isfile(path):
+        _imported.add(key)
+        return
+    try:
+        local = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            overrides = local.execute(
+                "SELECT source_repo, target_repo, status, created_at FROM relationship_overrides "
+                "ORDER BY source_repo, target_repo"
+            ).fetchall()
+            edges = local.execute(
+                "SELECT source_repo, target_repo, reason, created_at FROM custom_edges ORDER BY id"
+            ).fetchall()
+        finally:
+            local.close()
+    except sqlite3.OperationalError as exc:
+        # Locked, unreadable or briefly unavailable: the next store tries again.
+        logger.warning("Could not read relationship overrides from %s: %s", path, exc)
+        return
+    except sqlite3.Error as exc:
+        # Not a database, or corrupt: reading it again would not help.
+        logger.warning("Could not read relationship overrides from %s: %s", path, exc)
+        _imported.add(key)
+        return
+    try:
+        copied = app_db.import_relationships(overrides, edges)
+    except Exception as exc:
+        # Left unmarked, so the next store tries again.
+        logger.warning("Could not copy relationship overrides from %s: %s", path, exc)
+        return
+    if copied:
+        logger.info(
+            "Copied %d relationship overrides and %d custom edges from %s into the database",
+            len(overrides),
+            len(edges),
+            path,
+        )
+    _imported.add(key)
+
+
+class RelationshipStore:
+    """Manages cross-repo relationships across an org's indexed repos.
+
+    Overrides and custom edges live in the application database when
+    ``DATABASE_URL`` names a server (or ``app_db`` is given), so every replica
+    sees the same ones and nothing is written beside the indexes. An existing
+    ``<index dir>/_relationships.db`` is copied in once, while the database
+    tables are empty, and left in place. Without a server they stay in that
+    file.
+    """
+
+    def __init__(self, index_dir: str | None = None, *, app_db: AppDatabase | None = None) -> None:
         self._index_dir = index_dir or os.environ.get("MIRA_INDEX_DIR", "/data/indexes")
         self._stores: dict[str, IndexStore] = {}
         os.makedirs(self._index_dir, exist_ok=True)
-        self._overrides_db = sqlite3.connect(os.path.join(self._index_dir, "_relationships.db"))
-        self._overrides_db.execute("PRAGMA journal_mode=WAL")
-        self._overrides_db.executescript(_OVERRIDES_SCHEMA)
-        self._overrides_db.commit()
+        if app_db is None and is_server(os.environ.get("DATABASE_URL", "")):
+            from mira.dashboard.api import _app_db
+
+            app_db = _app_db
+        self._app_db = app_db
+        self._overrides_db: sqlite3.Connection | None = None
+        if app_db is not None:
+            _import_local_overrides(app_db, os.path.join(self._index_dir, "_relationships.db"))
+        if app_db is None:
+            self._overrides_db = sqlite3.connect(os.path.join(self._index_dir, "_relationships.db"))
+            self._overrides_db.execute("PRAGMA journal_mode=WAL")
+            self._overrides_db.executescript(_OVERRIDES_SCHEMA)
+            self._overrides_db.commit()
         self._scan_repos()
 
     def _scan_repos(self) -> None:
@@ -711,17 +787,25 @@ class RelationshipStore:
     def set_override(self, source_repo: str, target_repo: str, status: str) -> RelationshipOverride:
         """Confirm or deny an edge. Status must be 'confirmed' or 'denied'."""
         now = time.time()
-        self._overrides_db.execute(
-            "INSERT INTO relationship_overrides (source_repo, target_repo, status, created_at) "
-            "VALUES (?, ?, ?, ?) ON CONFLICT(source_repo, target_repo) DO UPDATE SET status=?, created_at=?",
-            (source_repo, target_repo, status, now, status, now),
-        )
-        self._overrides_db.commit()
+        if self._app_db is not None:
+            self._app_db.set_relationship_override(source_repo, target_repo, status, now)
+        else:
+            assert self._overrides_db is not None
+            self._overrides_db.execute(
+                "INSERT INTO relationship_overrides (source_repo, target_repo, status, created_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(source_repo, target_repo) DO UPDATE SET status=?, created_at=?",
+                (source_repo, target_repo, status, now, status, now),
+            )
+            self._overrides_db.commit()
         return RelationshipOverride(
             source_repo=source_repo, target_repo=target_repo, status=status, created_at=now
         )
 
     def delete_override(self, source_repo: str, target_repo: str) -> None:
+        if self._app_db is not None:
+            self._app_db.delete_relationship_override(source_repo, target_repo)
+            return
+        assert self._overrides_db is not None
         self._overrides_db.execute(
             "DELETE FROM relationship_overrides WHERE source_repo = ? AND target_repo = ?",
             (source_repo, target_repo),
@@ -729,9 +813,13 @@ class RelationshipStore:
         self._overrides_db.commit()
 
     def list_overrides(self) -> list[RelationshipOverride]:
-        rows = self._overrides_db.execute(
-            "SELECT source_repo, target_repo, status, created_at FROM relationship_overrides"
-        ).fetchall()
+        if self._app_db is not None:
+            rows = self._app_db.list_relationship_overrides()
+        else:
+            assert self._overrides_db is not None
+            rows = self._overrides_db.execute(
+                "SELECT source_repo, target_repo, status, created_at FROM relationship_overrides"
+            ).fetchall()
         return [
             RelationshipOverride(source_repo=r[0], target_repo=r[1], status=r[2], created_at=r[3])
             for r in rows
@@ -739,12 +827,16 @@ class RelationshipStore:
 
     def add_custom_edge(self, source_repo: str, target_repo: str, reason: str) -> CustomEdge:
         now = time.time()
-        self._overrides_db.execute(
-            "INSERT INTO custom_edges (source_repo, target_repo, reason, created_at) VALUES (?, ?, ?, ?)",
-            (source_repo, target_repo, reason, now),
-        )
-        self._overrides_db.commit()
-        row_id = self._overrides_db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        if self._app_db is not None:
+            row_id = self._app_db.add_custom_edge(source_repo, target_repo, reason, now)
+        else:
+            assert self._overrides_db is not None
+            cur = self._overrides_db.execute(
+                "INSERT INTO custom_edges (source_repo, target_repo, reason, created_at) VALUES (?, ?, ?, ?)",
+                (source_repo, target_repo, reason, now),
+            )
+            self._overrides_db.commit()
+            row_id = int(cur.lastrowid or 0)
         return CustomEdge(
             id=row_id,
             source_repo=source_repo,
@@ -754,13 +846,21 @@ class RelationshipStore:
         )
 
     def delete_custom_edge(self, edge_id: int) -> None:
+        if self._app_db is not None:
+            self._app_db.delete_custom_edge(edge_id)
+            return
+        assert self._overrides_db is not None
         self._overrides_db.execute("DELETE FROM custom_edges WHERE id = ?", (edge_id,))
         self._overrides_db.commit()
 
     def list_custom_edges(self) -> list[CustomEdge]:
-        rows = self._overrides_db.execute(
-            "SELECT id, source_repo, target_repo, reason, created_at FROM custom_edges"
-        ).fetchall()
+        if self._app_db is not None:
+            rows = self._app_db.list_custom_edges()
+        else:
+            assert self._overrides_db is not None
+            rows = self._overrides_db.execute(
+                "SELECT id, source_repo, target_repo, reason, created_at FROM custom_edges"
+            ).fetchall()
         return [
             CustomEdge(id=r[0], source_repo=r[1], target_repo=r[2], reason=r[3], created_at=r[4])
             for r in rows
@@ -771,7 +871,8 @@ class RelationshipStore:
         for store in self._stores.values():
             store.close()
         self._stores.clear()
-        self._overrides_db.close()
+        if self._overrides_db is not None:
+            self._overrides_db.close()
 
 
 def _longest_common_prefix(strings: list[str]) -> str:

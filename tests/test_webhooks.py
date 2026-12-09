@@ -114,34 +114,125 @@ async def test_health_returns_503_when_postgres_unreachable(
     assert resp.json()["detail"] == "database unavailable"
 
 
-async def test_health_closes_postgres_probe_connection(
+@pytest.fixture(autouse=True)
+def _fresh_probe_connections():  # noqa: ANN202
+    from mira.db import health
+
+    health.reset()
+    yield
+    health.reset()
+
+
+class _CountingCursor:
+    def __init__(self, conn: _CountingConnection) -> None:
+        self._conn = conn
+
+    def __enter__(self):  # noqa: ANN204
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def execute(self, sql: str, params: tuple = ()) -> None:
+        if not self._conn.alive:
+            raise psycopg.OperationalError("server closed the connection")
+        self._conn.queries.append(sql)
+
+    def fetchone(self) -> tuple:
+        return (1,)
+
+    def close(self) -> None:
+        return None
+
+
+class _CountingConnection:
+    def __init__(self) -> None:
+        self.alive = True
+        self.closed = False
+        self.queries: list[str] = []
+
+    def cursor(self) -> _CountingCursor:
+        return _CountingCursor(self)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+async def test_health_reuses_one_probe_connection(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
-    closed: list[int] = []
+    opened: list[_CountingConnection] = []
 
-    class _ProbeCursor:
-        def __enter__(self):
-            return self
+    def connect(_url: str) -> _CountingConnection:
+        opened.append(_CountingConnection())
+        return opened[-1]
 
-        def __exit__(self, *args: object) -> None:
-            return None
+    with patch("mira.db.postgres.connect", side_effect=connect):
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.get("/health")).status_code == 200
 
-        def execute(self, sql: str, params: tuple = ()) -> None:
-            return None
+    assert len(opened) == 1
+    assert opened[0].queries == ["SELECT 1", "SELECT 1"]
+    assert not opened[0].closed
 
-    class _ProbeConnection:
-        def cursor(self) -> _ProbeCursor:
-            return _ProbeCursor()
 
-        def close(self) -> None:
-            closed.append(1)
+async def test_health_reconnects_after_an_idle_drop(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    opened: list[_CountingConnection] = []
 
-    with patch("mira.db.postgres.connect", side_effect=lambda _url: _ProbeConnection()):
-        await client.get("/health")
-        await client.get("/health")
+    def connect(_url: str) -> _CountingConnection:
+        opened.append(_CountingConnection())
+        return opened[-1]
 
-    assert len(closed) == 2
+    with patch("mira.db.postgres.connect", side_effect=connect):
+        assert (await client.get("/health")).status_code == 200
+        opened[0].alive = False  # the server closed the idle session
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.get("/health")).status_code == 200
+
+    assert len(opened) == 2
+    assert opened[0].closed
+    assert opened[1].queries == ["SELECT 1", "SELECT 1"]
+
+
+async def test_health_does_not_wait_on_the_app_database_connection(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy application database connection never holds up the probe."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    from mira.dashboard.api import _app_db
+
+    with (
+        patch("mira.db.postgres.connect", side_effect=lambda _u: _CountingConnection()),
+        _app_db._pg_lock,
+    ):
+        resp = await client.get("/health")
+    assert resp.status_code == 200
+
+
+async def test_health_returns_503_when_the_database_goes_down(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
+    first = _CountingConnection()
+    calls: list[int] = []
+
+    def connect(_url: str) -> _CountingConnection:
+        calls.append(1)
+        if len(calls) > 1:
+            raise psycopg.OperationalError("connection refused")
+        return first
+
+    with patch("mira.db.postgres.connect", side_effect=connect):
+        assert (await client.get("/health")).status_code == 200
+        first.alive = False
+        resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "database unavailable"
 
 
 async def test_invalid_signature(client: AsyncClient) -> None:

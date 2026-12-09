@@ -984,6 +984,10 @@ def _diff_lines(path: str) -> int | None:
 # exactly those 2, to 27.
 # The Kory Source OpenAPI title changes one upstream line (+1/-1).
 # server.py now measures 28, so the cap moves to 29.
+# HAI-15193 changes one upstream line (+1/-1): the health check imports its
+# connection from the fork-owned mira.db.health, which reuses the application
+# database's connection. server.py measures 30, and the cap moves by exactly
+# those 2, to 31.
 # Model attribution, HAI-14053, and HAI-14384 edited engine.py without moving
 # this cap. At b6e2dc3 the file measures 131 (122 insertions, 9 deletions).
 # HAI-14718 adds 7 lines so the review reads an author self-review for the
@@ -991,7 +995,7 @@ def _diff_lines(path: str) -> int | None:
 # (129 insertions, 9 deletions). The cap moves to 139, one past that
 # measurement, so the next edit still fails.
 @pytest.mark.parametrize(
-    ("path", "cap"), [("src/mira/core/engine.py", 139), ("src/mira/platforms/server.py", 29)]
+    ("path", "cap"), [("src/mira/core/engine.py", 139), ("src/mira/platforms/server.py", 31)]
 )
 def test_upstream_edit_stays_under_cap(path, cap):
     changed = _diff_lines(path)
