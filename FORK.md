@@ -625,3 +625,24 @@ uses the Kory assets in `ui/mira/public/`, visible text and sign-in under
 `ui/mira/src/`, and metadata in `ui/mira/index.html`. The OpenAPI titles live
 in `src/mira/dashboard/api.py` and `src/mira/platforms/server.py`.
 `scripts/audit_public_image.py` lists the Kory assets as build inputs.
+
+## Idle MySQL connections and database-only state (HAI-15193)
+
+Configuration and database code only:
+
+- `src/mira/db/mysql.py` (fork-owned): a statement that finds the connection
+  lost outside a transaction reconnects once, applies the session settings
+  again and is retried. It raises inside a transaction or while a
+  `pg_try_advisory_lock` lock is held.
+- `src/mira/db/health.py` (new): the `/health` probe uses the application
+  database's connection when it is on the configured server.
+- `src/mira/platforms/server.py` (one line): the health check imports its
+  connection from `mira.db.health`. The registry test's `server.py` cap moves
+  by exactly those 2 lines, to 31.
+- `src/mira/dashboard/db.py`: the `relationship_overrides` and `custom_edges`
+  tables and their methods, and `server_url`/`server_cursor` for the probe.
+- `src/mira/index/relationships.py`: with a server `DATABASE_URL`,
+  overrides and custom edges go to the application database and
+  `_relationships.db` is not created.
+- `tests/test_mysql_reconnect.py`, `tests/test_relationship_overrides_db.py`
+  and health tests in `tests/test_webhooks.py`.

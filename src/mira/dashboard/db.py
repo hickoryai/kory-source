@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
@@ -208,6 +208,24 @@ CREATE TABLE IF NOT EXISTS pr_reviewers (
     bare_approval INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (owner, repo, pr_number, reviewer)
 );
+
+-- Cross-repo relationship overrides (confirm or deny an inferred edge) and
+-- edges added by hand.
+CREATE TABLE IF NOT EXISTS relationship_overrides (
+    source_repo TEXT NOT NULL,
+    target_repo TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'confirmed',
+    created_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_repo, target_repo)
+);
+
+CREATE TABLE IF NOT EXISTS custom_edges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_repo TEXT NOT NULL,
+    target_repo TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0
+);
 """
 
 _PG_SCHEMA = """
@@ -363,6 +381,22 @@ CREATE TABLE IF NOT EXISTS pr_reviewers (
     responded_at REAL NOT NULL DEFAULT 0,
     state TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (owner, repo, pr_number, reviewer)
+);
+
+CREATE TABLE IF NOT EXISTS relationship_overrides (
+    source_repo TEXT NOT NULL,
+    target_repo TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'confirmed',
+    created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_repo, target_repo)
+);
+
+CREATE TABLE IF NOT EXISTS custom_edges (
+    id SERIAL PRIMARY KEY,
+    source_repo TEXT NOT NULL,
+    target_repo TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
 """
 
@@ -709,6 +743,15 @@ class AppDatabase:
             conn = self._pg_conn
         with ReconnectingCursor(conn.cursor(), on_reconnect=refresh) as cur:
             yield cur
+
+    @property
+    def server_url(self) -> str:
+        """The server URL in use, or "" when this database runs on SQLite."""
+        return "" if self._backend == "sqlite" else self._url
+
+    def server_cursor(self) -> AbstractContextManager[Any]:
+        """A cursor on the open server connection that reconnects once if it was lost."""
+        return self._pg_cursor()
 
     def _pg_commit(self) -> None:
         with self._pg_lock:
@@ -2482,6 +2525,96 @@ class AppDatabase:
             }
             for r in rows
         ]
+
+    # ── Relationship overrides and custom edges ──
+
+    def set_relationship_override(
+        self, source_repo: str, target_repo: str, status: str, created_at: float
+    ) -> None:
+        sql = (
+            "INSERT INTO relationship_overrides (source_repo, target_repo, status, created_at) "
+            "VALUES ({p}, {p}, {p}, {p}) ON CONFLICT (source_repo, target_repo) "
+            "DO UPDATE SET status = excluded.status, created_at = excluded.created_at"
+        )
+        params = (source_repo, target_repo, status, created_at)
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            self._sqlite_conn.execute(sql.format(p="?"), params)
+            self._sqlite_conn.commit()
+            return
+        with self._pg_cursor() as cur:
+            cur.execute(sql.format(p="%s"), params)
+
+    def delete_relationship_override(self, source_repo: str, target_repo: str) -> None:
+        sql = "DELETE FROM relationship_overrides WHERE source_repo = {p} AND target_repo = {p}"
+        params = (source_repo, target_repo)
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            self._sqlite_conn.execute(sql.format(p="?"), params)
+            self._sqlite_conn.commit()
+            return
+        with self._pg_cursor() as cur:
+            cur.execute(sql.format(p="%s"), params)
+
+    def list_relationship_overrides(self) -> list[tuple[str, str, str, float]]:
+        """``(source_repo, target_repo, status, created_at)`` rows."""
+        sql = (
+            "SELECT source_repo, target_repo, status, created_at FROM relationship_overrides "
+            "ORDER BY source_repo, target_repo"
+        )
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            rows = self._sqlite_conn.execute(sql).fetchall()
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute(sql)
+                rows = cur.fetchall()
+        return [(r[0], r[1], r[2], float(r[3])) for r in rows]
+
+    def add_custom_edge(
+        self, source_repo: str, target_repo: str, reason: str, created_at: float
+    ) -> int:
+        """Store a hand-added edge and return its id."""
+        params = (source_repo, target_repo, reason, created_at)
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            cur = self._sqlite_conn.execute(
+                "INSERT INTO custom_edges (source_repo, target_repo, reason, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                params,
+            )
+            self._sqlite_conn.commit()
+            return int(cur.lastrowid or 0)
+        with self._pg_cursor() as cur:
+            cur.execute(
+                "INSERT INTO custom_edges (source_repo, target_repo, reason, created_at) "
+                "VALUES (%s, %s, %s, %s) RETURNING id",
+                params,
+            )
+            return int(cur.fetchone()[0])
+
+    def delete_custom_edge(self, edge_id: int) -> None:
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            self._sqlite_conn.execute("DELETE FROM custom_edges WHERE id = ?", (edge_id,))
+            self._sqlite_conn.commit()
+            return
+        with self._pg_cursor() as cur:
+            cur.execute("DELETE FROM custom_edges WHERE id = %s", (edge_id,))
+
+    def list_custom_edges(self) -> list[tuple[int, str, str, str, float]]:
+        """``(id, source_repo, target_repo, reason, created_at)`` rows, oldest first."""
+        sql = (
+            "SELECT id, source_repo, target_repo, reason, created_at FROM custom_edges ORDER BY id"
+        )
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            rows = self._sqlite_conn.execute(sql).fetchall()
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute(sql)
+                rows = cur.fetchall()
+        return [(int(r[0]), r[1], r[2], r[3], float(r[4])) for r in rows]
 
     def close(self) -> None:
         if self._sqlite_conn:

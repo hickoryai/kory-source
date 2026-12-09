@@ -142,7 +142,7 @@ def create_app(
     async def health() -> dict[str, str]:
         db_url = os.environ.get("DATABASE_URL", "")
         if db_url.startswith(("postgresql://", "postgres://", "mysql://", "mysql+pymysql://")):
-            from mira.db.postgres import connect
+            from mira.db.health import connect
 
             conn = None
             try:

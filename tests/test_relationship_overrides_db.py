@@ -1,0 +1,88 @@
+"""Relationship overrides and custom edges live in the application database.
+
+With a server ``DATABASE_URL`` nothing is written beside the indexes; without
+one the local ``_relationships.db`` is used as before.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from mira.dashboard.db import AppDatabase
+from mira.index.relationships import RelationshipStore
+from tests.server_db import BACKENDS, app_database
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_overrides_and_custom_edges_round_trip(kind: str, tmp_path: Path) -> None:
+    index_dir = tmp_path / "indexes"
+    with app_database(kind, str(tmp_path / "app.db")) as db:
+        rs = RelationshipStore(str(index_dir), app_db=db)
+        try:
+            rs.set_override("acme/api", "acme/lib", "confirmed")
+            rs.set_override("acme/api", "acme/lib", "denied")
+            rs.set_override("acme/web", "acme/api", "confirmed")
+            overrides = {(o.source_repo, o.target_repo): o.status for o in rs.list_overrides()}
+            assert overrides == {
+                ("acme/api", "acme/lib"): "denied",
+                ("acme/web", "acme/api"): "confirmed",
+            }
+            rs.delete_override("acme/api", "acme/lib")
+            assert [(o.source_repo, o.target_repo) for o in rs.list_overrides()] == [
+                ("acme/web", "acme/api")
+            ]
+
+            first = rs.add_custom_edge("acme/web", "acme/lib", "shared schema")
+            second = rs.add_custom_edge("acme/api", "acme/web", "")
+            assert first.id != second.id
+            edges = rs.list_custom_edges()
+            assert [(e.id, e.source_repo, e.target_repo, e.reason) for e in edges] == [
+                (first.id, "acme/web", "acme/lib", "shared schema"),
+                (second.id, "acme/api", "acme/web", ""),
+            ]
+            rs.delete_custom_edge(first.id)
+            assert [e.id for e in rs.list_custom_edges()] == [second.id]
+
+            # A second store (another replica) sees the same rows.
+            other = RelationshipStore(str(tmp_path / "other"), app_db=db)
+            assert [e.id for e in other.list_custom_edges()] == [second.id]
+            other.close()
+        finally:
+            rs.close()
+    assert not (index_dir / "_relationships.db").exists()
+
+
+def test_server_database_url_keeps_no_local_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db.example.test/app")
+    db = AppDatabase(url=str(tmp_path / "app.db"), admin_password="admin")
+    index_dir = tmp_path / "indexes"
+    with patch("mira.dashboard.api._app_db", db):
+        rs = RelationshipStore(str(index_dir))
+        rs.set_override("acme/api", "acme/lib", "denied")
+        rs.add_custom_edge("acme/web", "acme/lib", "manual")
+        rs.close()
+    assert not (index_dir / "_relationships.db").exists()
+    assert db.list_relationship_overrides()[0][:3] == ("acme/api", "acme/lib", "denied")
+    assert [e[1:4] for e in db.list_custom_edges()] == [("acme/web", "acme/lib", "manual")]
+    db.close()
+
+
+def test_without_database_url_the_local_file_is_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    rs = RelationshipStore(str(tmp_path))
+    rs.set_override("acme/api", "acme/lib", "confirmed")
+    edge = rs.add_custom_edge("acme/web", "acme/lib", "manual")
+    assert edge.id == 1
+    rs.close()
+    assert (tmp_path / "_relationships.db").exists()
+    rs = RelationshipStore(str(tmp_path))
+    assert [o.status for o in rs.list_overrides()] == ["confirmed"]
+    assert [e.reason for e in rs.list_custom_edges()] == ["manual"]
+    rs.close()
