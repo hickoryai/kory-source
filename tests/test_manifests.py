@@ -473,6 +473,22 @@ class TestNuGet:
         pkgs = parse_packages_lock_json(json.dumps(lock), "packages.lock.json")
         assert [(p.name, p.version) for p in pkgs] == [("Pkg", "9.0.0-rc.1")]
 
+    def test_nuget_version_ordering_follows_semver(self):
+        from mira.index.manifests import _nuget_version_key
+
+        ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-Beta",
+            "1.0.0-rc.2",
+            "1.0.0-rc.10",
+            "1.0.0+build.5",
+            "1.0.1",
+            "1.10.0",
+        ]
+        shuffled = [ordered[i] for i in (4, 7, 0, 5, 2, 6, 3, 1)]
+        assert sorted(shuffled, key=_nuget_version_key) == ordered
+
     def test_packages_lock_json_with_bom_and_invalid_input(self):
         content = "\ufeff" + json.dumps(PACKAGES_LOCK)
         assert parse_packages_lock_json(content, "packages.lock.json")

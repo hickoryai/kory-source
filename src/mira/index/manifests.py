@@ -535,11 +535,22 @@ def parse_package_lock_json(content: str, file_path: str) -> list[ParsedPackage]
     return out
 
 
-def _nuget_version_key(version: str) -> tuple[tuple[int, ...], int, str]:
-    """Sort key: numeric release parts, then a prerelease before its release."""
-    release, _, prerelease = version.partition("-")
+def _nuget_version_key(version: str) -> tuple:
+    """SemVer-style sort key, compared the way NuGet orders versions.
+
+    Build metadata is ignored. Release parts compare as numbers. A
+    prerelease sorts before its release, and its dot-separated identifiers
+    compare numerically when numeric (``rc.2 < rc.10``), otherwise
+    case-insensitively, with numeric identifiers first.
+    """
+    release, _, prerelease = version.split("+", 1)[0].partition("-")
     numbers = tuple(int(part) if part.isdigit() else 0 for part in release.split("."))
-    return numbers, 0 if prerelease else 1, prerelease
+    labels = tuple(
+        (0, int(label), "") if label.isdigit() else (1, 0, label.lower())
+        for label in prerelease.split(".")
+        if prerelease
+    )
+    return numbers, 0 if prerelease else 1, labels
 
 
 def parse_packages_lock_json(content: str, file_path: str) -> list[ParsedPackage]:
