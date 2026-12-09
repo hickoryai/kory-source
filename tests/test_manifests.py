@@ -453,12 +453,25 @@ class TestNuGet:
 
     def test_packages_lock_json_resolved_versions(self):
         pkgs = parse_packages_lock_json(json.dumps(PACKAGES_LOCK), "src/App/packages.lock.json")
+        # One row per name (package_manifests is unique on name, kind and
+        # path): System.Text.Json resolves to 10.0.0 and 8.0.5 under two
+        # target frameworks and keeps the lowest.
         assert sorted((p.name, p.version) for p in pkgs) == [
             ("Newtonsoft.Json", "13.0.3"),
-            ("System.Text.Json", "10.0.0"),
             ("System.Text.Json", "8.0.5"),
         ]
         assert {p.kind for p in pkgs} == {"nuget"}
+
+    def test_packages_lock_json_lowest_version_ordering(self):
+        lock = {
+            "dependencies": {
+                "net10.0": {"Pkg": {"type": "Direct", "resolved": "10.0.0"}},
+                "net9.0": {"pkg": {"type": "Direct", "resolved": "9.0.0-rc.1"}},
+                "net8.0": {"Pkg": {"type": "Direct", "resolved": "9.0.0"}},
+            }
+        }
+        pkgs = parse_packages_lock_json(json.dumps(lock), "packages.lock.json")
+        assert [(p.name, p.version) for p in pkgs] == [("Pkg", "9.0.0-rc.1")]
 
     def test_packages_lock_json_with_bom_and_invalid_input(self):
         content = "\ufeff" + json.dumps(PACKAGES_LOCK)
@@ -694,7 +707,8 @@ def test_org_wide_package_listing_includes_nuget(tmp_path, monkeypatch):
         store.replace_manifest_packages("packages.lock.json", rows)
     finally:
         store.close()
-    listed = list_packages_org_wide_sqlite()
-    assert ("nuget", "Newtonsoft.Json", "13.0.3") in {
-        (r["kind"], r["name"], r["version"]) for r in listed
-    }
+    listed = {(r["kind"], r["name"], r["version"]) for r in list_packages_org_wide_sqlite()}
+    assert ("nuget", "Newtonsoft.Json", "13.0.3") in listed
+    # Each per-framework row reaches the store; none is overwritten.
+    assert {v for k, n, v in listed if n == "System.Text.Json"} == {"8.0.5"}
+    assert len(listed) == len(rows)

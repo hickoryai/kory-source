@@ -535,13 +535,22 @@ def parse_package_lock_json(content: str, file_path: str) -> list[ParsedPackage]
     return out
 
 
+def _nuget_version_key(version: str) -> tuple[tuple[int, ...], int, str]:
+    """Sort key: numeric release parts, then a prerelease before its release."""
+    release, _, prerelease = version.partition("-")
+    numbers = tuple(int(part) if part.isdigit() else 0 for part in release.split("."))
+    return numbers, 0 if prerelease else 1, prerelease
+
+
 def parse_packages_lock_json(content: str, file_path: str) -> list[ParsedPackage]:
     """Parse a NuGet ``packages.lock.json``.
 
     Schema: ``{"dependencies": {"<tfm>": {"<name>": {"type": "Direct",
     "resolved": "1.2.3", ...}}}}``. Project-to-project references are not
-    packages and are skipped. A package resolved for several target
-    frameworks is reported once per distinct version.
+    packages and are skipped. Rows are unique per name within a file, so a
+    package resolved to different versions for several target frameworks
+    is reported once, at its lowest resolved version: the one most likely
+    to match an advisory.
     """
     try:
         data = json.loads(content.lstrip("\ufeff"))
@@ -551,8 +560,7 @@ def parse_packages_lock_json(content: str, file_path: str) -> list[ParsedPackage
     frameworks = data.get("dependencies") if isinstance(data, dict) else None
     if not isinstance(frameworks, dict):
         return []
-    out: list[ParsedPackage] = []
-    seen: set[tuple[str, str]] = set()
+    lowest: dict[str, tuple[str, str]] = {}  # lower name -> (name, version)
     for packages in frameworks.values():
         if not isinstance(packages, dict):
             continue
@@ -564,12 +572,13 @@ def parse_packages_lock_json(content: str, file_path: str) -> list[ParsedPackage
             version = info.get("resolved")
             if not isinstance(version, str) or not version:
                 continue
-            key = (name.lower(), version)
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(ParsedPackage(name=name, kind="nuget", version=version, file_path=file_path))
-    return out
+            current = lowest.get(name.lower())
+            if current is None or _nuget_version_key(version) < _nuget_version_key(current[1]):
+                lowest[name.lower()] = (current[0] if current else name, version)
+    return [
+        ParsedPackage(name=name, kind="nuget", version=version, file_path=file_path)
+        for name, version in lowest.values()
+    ]
 
 
 # ── Dispatch ──
