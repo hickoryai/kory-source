@@ -8,6 +8,7 @@ call for a head that already posted returns the existing review id.
 from __future__ import annotations
 
 import logging
+import os
 from contextvars import ContextVar
 from typing import Any
 
@@ -15,7 +16,7 @@ from mira.auto_review.config import REVIEW_EVENT, review_preamble
 from mira.auto_review.reviewer_routing import ReviewerRouting
 from mira.auto_review.store import AutoReviewStore
 from mira.exceptions import StaleReviewError
-from mira.models import PRInfo, ReviewResult
+from mira.models import PRInfo, ReviewResult, Severity
 from mira.providers.formatting import format_key_issues
 from mira.review_text import any_ci_config, strip_check_status
 
@@ -139,4 +140,42 @@ async def post_if_current(
         store.mark_skipped(request_id, "post_failed", str(exc))
         raise
     store.mark_posted(request_id, review_id, routing)
+    if (existing.role or "opinion") == "gate":
+        await publish_gate_status(provider, pr_info, result, head_sha)
     return review_id
+
+
+COMMIT_STATUS_ENV = "MIRA_GITHUB_COMMIT_STATUS"
+GATE_STATUS_CONTEXT = "kory-source/gate"
+
+
+def commit_status_enabled() -> bool:
+    return os.environ.get(COMMIT_STATUS_ENV, "").strip() == "1"
+
+
+async def publish_gate_status(
+    provider: object, pr_info: PRInfo, result: ReviewResult, head_sha: str
+) -> bool:
+    """Opt-in GitHub commit status for a gate review. Never raises.
+
+    ``failure`` when the review has a Blocker, ``success`` otherwise. The review
+    itself stays a ``COMMENT``; whether the status is required is the
+    repository's branch protection, which Kory Source never changes.
+    """
+    if not commit_status_enabled() or not head_sha:
+        return False
+    post = getattr(provider, "post_commit_status", None)
+    if post is None:
+        return False
+    blockers = sum(1 for c in result.comments if c.severity == Severity.BLOCKER)
+    warnings = sum(1 for c in result.comments if c.severity == Severity.WARNING)
+    state = "failure" if blockers else "success"
+    description = (
+        f"{blockers} blocker(s), {warnings} warning(s)" if blockers or warnings else "No blockers"
+    )
+    try:
+        await post(pr_info, head_sha, state, description, GATE_STATUS_CONTEXT, pr_info.url)
+    except Exception as exc:
+        logger.warning("auto review: gate commit status not posted: %s", exc)
+        return False
+    return True

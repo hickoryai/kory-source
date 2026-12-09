@@ -7,9 +7,9 @@ The deployment holds only SHA-256 digests, in the JSON file named by
       "kind": "agent", "repos": ["example/repository", "example/*"]}]
 
 Every entry must be ``kind: agent``; this file can never yield a human token.
-``repos`` is validated and kept with the entry, but it is not yet a claim in
-the minted token and ``/mcp`` does not enforce it. The file is re-read on every
-request so key rotation needs no restart.
+``repos`` becomes the ``repos`` claim of the minted token.
+``POST /api/registry/observe-merge`` enforces it; ``/mcp`` does not. The file is
+re-read on every request so key rotation needs no restart.
 """
 
 from __future__ import annotations
@@ -84,6 +84,25 @@ def load_entries() -> list[_Entry]:
             continue
         entries.append(_Entry(digest, AgentKey(sub, tuple(repos))))
     return entries
+
+
+def repo_allowed(patterns: object, repo: str) -> bool:
+    """Whether ``repo`` (``owner/name``) is in an allowlist of ``owner/name`` or ``owner/*``.
+
+    Case-insensitive. Anything but a list of strings allows nothing.
+    """
+    if not isinstance(patterns, list | tuple) or "/" not in repo:
+        return False
+    owner, _, name = repo.lower().partition("/")
+    if not owner or not name or "/" in name:
+        return False
+    for pattern in patterns:
+        if not isinstance(pattern, str):
+            continue
+        p_owner, _, p_name = pattern.strip().lower().partition("/")
+        if p_owner == owner and p_name in (name, "*"):
+            return True
+    return False
 
 
 def authenticate(api_key: str) -> AgentKey | None:

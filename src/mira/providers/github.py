@@ -721,6 +721,37 @@ class GitHubProvider(BaseProvider):
         except Exception as e:
             raise ProviderError(f"Failed to post comment: {e}") from e
 
+    async def post_commit_status(
+        self,
+        pr_info: PRInfo,
+        sha: str,
+        state: str,
+        description: str,
+        context: str,
+        target_url: str = "",
+    ) -> None:
+        """Set one commit status on ``sha``. Needs ``Commit statuses: write``."""
+        if state not in ("success", "failure", "error", "pending"):
+            raise ProviderError(f"unknown commit status state {state!r}")
+        token = await self._resolve_token()
+        gh = self._make_client(token)
+
+        @_retry_transient
+        def _post_status() -> None:
+            gh_repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
+            extra = {"target_url": target_url} if target_url else {}
+            # GitHub rejects descriptions over 140 characters.
+            gh_repo.get_commit(sha).create_status(
+                state, description=description[:140], context=context, **extra
+            )
+
+        try:
+            await asyncio.to_thread(_post_status)
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to post commit status: {e}") from e
+
     async def find_bot_comment(self, pr_info: PRInfo, marker: str) -> int | None:
         token = await self._resolve_token()
         gh = self._make_client(token)

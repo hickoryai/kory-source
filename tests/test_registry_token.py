@@ -257,7 +257,7 @@ async def test_exchanged_token_reaches_mcp(server, reg, keys_file):
     )
     assert body["expiresAt"] == claims["exp"] * 1000
     assert before + 899 <= claims["exp"] <= time.time() + 901
-    assert "repos" not in claims
+    assert claims["repos"] == ["example/repository"]  # /mcp does not enforce it
     await assert_mcp_works(server, reg, body["token"])
 
 

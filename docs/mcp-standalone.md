@@ -53,8 +53,9 @@ token endpoint answers `503` because it has nothing to sign with.
      can never produce a human token.
    - `sub` becomes the token's `sub`. To let this agent read the corpus, list
      the same `sub` as a `registry-jwt` reader in the corpus policy.
-   - `repos` is checked for shape and kept with the key. It is not yet a claim
-     in the token, and `/mcp` does not enforce it.
+   - `repos` becomes the token's `repos` claim. `/mcp` does not enforce it.
+     `POST /api/registry/observe-merge` does: a CI job may report merges only
+     for a repository in this list. See [merge reporting](merge-reporting.md).
    - Kory Source re-reads the file on every request, so you can add or revoke
      a key without a restart. Malformed entries are skipped and logged without
      the key.
@@ -76,7 +77,7 @@ token endpoint answers `503` because it has nothing to sign with.
 
 | Status | Meaning |
 |--------|---------|
-| `200` | A token `{kind: "agent", sub, model, exp}` that lasts 15 minutes. |
+| `200` | A token `{kind: "agent", sub, model, repos, exp}` that lasts 15 minutes. |
 | `400` | No model named, or the model is longer than 200 characters. |
 | `401` | No API key, or a key that matches no entry. A dashboard session cannot mint a token. |
 | `403` | The request came over plain HTTP to a host that is not loopback. |
@@ -85,6 +86,7 @@ token endpoint answers `503` because it has nothing to sign with.
 
 The token is always `kind: agent`; a `kind` in the request is ignored. An
 agent API key opens only this route. Every other `/api/*` route refuses it.
+The minted token opens `/mcp` and `POST /api/registry/observe-merge`.
 
 ## Minting a token by hand
 

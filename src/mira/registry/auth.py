@@ -79,6 +79,7 @@ def mint_token(
     key: str,
     alg: str = "HS256",
     now: float | None = None,
+    repos: tuple[str, ...] | None = None,
 ) -> str:
     """Sign a registry JWT under the same rules ``verify_token`` enforces.
 
@@ -104,6 +105,8 @@ def mint_token(
     claims: dict = {"kind": kind, "sub": sub, "iat": issued, "exp": issued + int(ttl)}
     if model:
         claims["model"] = model
+    if repos is not None:
+        claims["repos"] = list(repos)
     try:
         return jwt.encode(claims, key, algorithm=alg)
     except (jwt.PyJWTError, ValueError, TypeError) as exc:
