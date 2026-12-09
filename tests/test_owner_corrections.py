@@ -446,9 +446,84 @@ def test_ticket_candidates_are_live_claims_only(reg, monkeypatch):
     from mira.registry import service
 
     monkeypatch.setattr(service, "MAX_CANDIDATES", 1)
-    for n in range(10):  # More than the cap of inactive records on the ticket.
-        imported(reg, f"Old rule {n}.", source="linear", who=MATE_LINEAR, at=1, status="rejected")
     live = imported(reg, "Live rule.", source="linear", who=MATE_LINEAR, at=1)
+    below, n = 0, 0
+    while below < 8:  # More inactive ids sort before the live one than one read holds.
+        old = imported(
+            reg, f"Old rule {n}.", source="linear", who=MATE_LINEAR, at=1, status="rejected"
+        )
+        below += old["id"] < live["id"]
+        n += 1
     new = imported(reg, "Do not apply the live rule.", source="linear", who=OWNER_LINEAR, at=2)
     candidates, _ = reg.conflict_candidates(new, live=True)
     assert [c["id"] for c in candidates] == [live["id"]]
+
+
+def test_inactive_path_records_never_hide_a_ticket_claim(reg, monkeypatch):
+    from mira.registry import service
+
+    monkeypatch.setattr(service, "MAX_CANDIDATES", 1)
+    rejected = [
+        imported(
+            reg,
+            f"Old path rule {n}.",
+            source="linear",
+            who=MATE_LINEAR,
+            at=1,
+            status="rejected",
+            ticket="HAI-9",
+        )["id"]
+        for n in range(9)  # More than the eight ids one read holds.
+    ]
+    live = imported(reg, "Ticket rule.", source="linear", who=MATE_LINEAR, at=1)
+    new = imported(reg, "Do not apply the ticket rule.", source="linear", who=OWNER_LINEAR, at=2)
+    anchor = {"repo": "acme/app", "path": "app.py", "qualified_name": ""}
+    monkeypatch.setattr(reg, "anchors", lambda oid: [anchor] if oid == new["id"] else [])
+    monkeypatch.setattr(reg, "objects_on_paths", lambda *a, **k: list(rejected))
+    candidates, _ = reg.conflict_candidates(new, live=True)
+    assert [c["id"] for c in candidates] == [live["id"]]
+
+
+class PickyJudge(Judge):
+    """Finds no contradiction with the listed records."""
+
+    def __init__(self, agrees_with: set[str]):
+        super().__init__()
+        self.agrees_with = agrees_with
+
+    async def __call__(self, new: dict, existing: dict) -> dict:
+        if existing["id"] in self.agrees_with:
+            self.calls.append((new["id"], existing["id"]))
+            return {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
+        return await super().__call__(new, existing)
+
+
+def test_later_and_judged_records_never_take_the_capped_slots(reg, monkeypatch):
+    from mira.registry import service
+
+    monkeypatch.setattr(service, "MAX_CANDIDATES", 1)
+    # Both teammate records outrank the agent proposal, so either would take the slot.
+    imported(
+        reg, "Rotate keys weekly.", source="linear", who=MATE_LINEAR, at=300, status="approved"
+    )
+    judged = imported(
+        reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=50, status="approved"
+    )
+    agent = imported(
+        reg,
+        "Cache tokens for a day.",
+        source="linear",
+        who=OWNER_LINEAR,
+        at=100,
+        author_kind="agent",
+    )
+    new = imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = PickyJudge({judged["id"]})
+    run(reg, judge)
+    # The later record never takes the slot: the earlier teammate record is judged.
+    assert judge.calls == [(new["id"], judged["id"])]
+    run(reg, judge)
+    # The judged pair is skipped, so the next run reaches the agent proposal.
+    assert judge.calls[1:] == [(new["id"], agent["id"])]
+    assert reg.get(agent["id"])["status"] == "retired"
+    assert reg.get(judged["id"])["status"] == "approved"

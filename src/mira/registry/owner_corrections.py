@@ -181,13 +181,14 @@ class OwnerCorrections:
 
     def pairs(self, new: dict, identity: OwnerIdentity, mode: str) -> list[dict]:
         """Earlier live records to judge ``new`` against, not yet judged at these revisions."""
-        candidates, _ = self.registry.conflict_candidates(new, live=True)
         said = self.said_at(new)
-        return [
-            old
-            for old in candidates
-            if self.said_at(old) < said and not self._judged(new, old, mode)
-        ]
+        # Filter before the cap, so later or judged records never take a slot.
+        candidates, _ = self.registry.conflict_candidates(
+            new,
+            live=True,
+            keep=lambda old: self.said_at(old) < said and not self._judged(new, old, mode),
+        )
+        return candidates
 
     def said_at(self, obj: dict) -> float:
         """When the source said it, never when a person later approved it.

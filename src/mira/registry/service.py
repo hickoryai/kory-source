@@ -1359,7 +1359,13 @@ class Registry:
 
     # ── conflict check ────────────────────────────────────────────────
 
-    def conflict_candidates(self, obj: dict, *, live: bool = False) -> tuple[list[dict], int]:
+    def conflict_candidates(
+        self,
+        obj: dict,
+        *,
+        live: bool = False,
+        keep: Callable[[dict], bool] | None = None,
+    ) -> tuple[list[dict], int]:
         """Live claims to judge against ``obj`` and how many were left out.
 
         Shared-anchor and shared-concept candidates come first and count toward
@@ -1370,9 +1376,11 @@ class Registry:
         proposed or approved claim of the same corpus is a candidate, agent
         records included, and earlier records of the same ticket join the
         shared-anchor group. Who may be superseded is decided by the caller.
+        ``keep`` drops candidates before the cap, so the cap counts only the
+        records the caller can use.
         """
         if live:
-            return self._live_candidates(obj)
+            return self._live_candidates(obj, keep)
         # Org-wide word overlap stays on legacy rows. A shared anchor or concept
         # can surface a live human decision, including an imported one.
         legacy_live = (
@@ -1417,11 +1425,16 @@ class Registry:
             ranked += org[: MAX_CANDIDATES - len(ranked)]
         return ranked, remainder
 
-    def _live_candidates(self, obj: dict) -> tuple[list[dict], int]:
+    def _live_candidates(
+        self, obj: dict, keep: Callable[[dict], bool] | None = None
+    ) -> tuple[list[dict], int]:
         """Proposed or approved claims sharing an anchor, ticket or concept with ``obj``.
 
-        Reads a bounded set: at most ``MAX_CANDIDATES * 8`` ids per group, loaded
-        with one query each, never one query per member.
+        Every id of each group is read, in chunks of ``MAX_CANDIDATES * 8`` so an
+        ``IN`` list stays small, never one query per member. Rows are filtered to
+        live claims and by ``keep`` before ranking, and only the best
+        ``MAX_CANDIDATES`` of a group are held, so the cap never hides a usable
+        record behind ones that are not live, not kept or ranked first.
         """
         cap = MAX_CANDIDATES * 8
         live = (
@@ -1434,29 +1447,33 @@ class Registry:
                 a["repo"], [a["path"]], [a["qualified_name"]] if a["qualified_name"] else []
             )
         if obj.get("ticket"):
-            # Bounded: a ticket's live claims, never the corpus.
+            # A ticket's live claims, never the corpus.
             anchor_ids += [
                 r[0]
                 for r in self.db.execute(
-                    f"SELECT id FROM registry_objects WHERE ticket = ? AND {live} "
-                    "ORDER BY id LIMIT ?",
-                    (obj["ticket"], obj["corpus_id"], cap),
+                    f"SELECT id FROM registry_objects WHERE ticket = ? AND {live} ORDER BY id",
+                    (obj["ticket"], obj["corpus_id"]),
                 )
             ]
         concept_ids: list[str] = []
         for c in self._linked(obj["id"], "belongs_to"):
             concept_ids += self.concept_members(c["id"])
         ranked: list[dict] = []
+        found = 0
         seen = {obj["id"]}
         for group in (anchor_ids, concept_ids):
-            ids = [oid for oid in dict.fromkeys(group) if oid not in seen][:cap]
+            ids = [oid for oid in dict.fromkeys(group) if oid not in seen]
             seen.update(ids)
-            if not ids:
-                continue
-            marks = ", ".join("?" for _ in ids)
-            batch = self._select(f"id IN ({marks}) AND {live}", (*ids, obj["corpus_id"]))
-            ranked += sorted(batch, key=_candidate_rank)
-        return ranked[:MAX_CANDIDATES], max(0, len(ranked) - MAX_CANDIDATES)
+            best: list[dict] = []
+            for at in range(0, len(ids), cap):
+                chunk = ids[at : at + cap]
+                marks = ", ".join("?" for _ in chunk)
+                rows = self._select(f"id IN ({marks}) AND {live}", (*chunk, obj["corpus_id"]))
+                rows = [r for r in rows if keep is None or keep(r)]
+                found += len(rows)
+                best = sorted(best + rows, key=_candidate_rank)[:MAX_CANDIDATES]
+            ranked += best
+        return ranked[:MAX_CANDIDATES], max(0, found - MAX_CANDIDATES)
 
     def owner_supersede(self, new_id: str, old_id: str, actor: Actor, *, reason: str) -> bool:
         """An owner correction replaces ``old_id`` now, with no click.
