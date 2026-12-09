@@ -12,6 +12,7 @@ import jwt
 import pytest
 
 from mira.registry import Actor, Forbidden, RegistryError, set_registry
+from mira.registry.access import AccessContext
 from mira.registry.conflicts import parse_judgment
 from mira.registry.db import RegistryDB
 from mira.registry.learned import SOURCE_SYSTEM, import_learned_rules
@@ -330,39 +331,44 @@ async def test_import_replay_is_idempotent_and_versioned(reg):
     assert reg.sync_status("linear") == {}
 
 
-async def test_imported_agent_proposals_expire_by_the_time_their_source_said_them(reg, clock):
+async def test_imported_proposals_never_expire_and_live_ones_still_do(reg, clock):
+    """HAI-15194: imported history waits for a person; live agent proposals keep 14 days."""
+
     def item(sid: str) -> dict:
         return {"source_id": sid, "source_version": 1, "kind": "decision", "title": sid}
 
     reg.import_items("linear", [item("HAI-9#d1") | {"status": "approved"}], AGENT)
     old = reg.by_source("linear", "HAI-9#d1")
     assert old["status"] == "proposed"  # an import never approves
-    # Imported today, said a month ago: its 14 days are already over.
+    # Said a month ago by its source: still waits for a person.
     old["decided_at"] = clock.now - 30 * DAY
     reg._write(old)
-    reg.import_items("linear", [item("HAI-9#d2")], AGENT)
-    young = reg.by_source("linear", "HAI-9#d2")
-    # A person's statement is not on this clock. A proposal extracted from git is.
-    reg.import_items("linear", [item("HAI-9#d3")], AGENT)
-    human = reg.by_source("linear", "HAI-9#d3")
-    human.update(author_kind="human", decided_at=clock.now - 30 * DAY)
-    reg._write(human)
     git_source = "repo:docs/a.md:0123456789abcdef"
     reg.import_items("git", [item(git_source)], AGENT)
     git = reg.by_source("git", git_source)
     git["decided_at"] = old["decided_at"]
     reg._write(git)
-    assert set(reg.expire()) == {old["id"], git["id"]}
-    expired = reg.get(old["id"])
-    assert (expired["status"], expired["status_reason"]) == ("rejected", "expired")
-    clock.now += 13 * DAY
+    reg.import_items("session_history", [item("sess-old#d1")], AGENT)
+    session = reg.by_source("session_history", "sess-old#d1")
+    live = (await reg.put_object(claim(), AGENT))["object"]
+    assert live["source_system"] == ""
+
     assert reg.expire() == []
-    clock.now += 2 * DAY
-    assert reg.expire() == [young["id"]]
+    clock.now += 15 * DAY
+    assert reg.expire() == [live["id"]]
+    clock.now += 60 * DAY
+    assert reg.expire() == []
+    for obj in (old, git, session):
+        assert reg.get(obj["id"])["status"] == "proposed"
+
+    # An import a past release expired, once restored, does not expire again.
+    old = reg.get(old["id"])
+    old.update(status="rejected", status_reason="expired")
+    reg._write(old)
+    reg.restore(old["id"], HUMAN, AccessContext(legacy_sources=frozenset({"linear"})))
     clock.now += 30 * DAY
     assert reg.expire() == []
-    assert reg.get(human["id"])["status"] == "proposed"
-    assert reg.by_source("git", git_source)["status_reason"] == "expired"
+    assert reg.get(old["id"])["status"] == "proposed"
 
 
 # ── realization and merge ───────────────────────────────────────────────
