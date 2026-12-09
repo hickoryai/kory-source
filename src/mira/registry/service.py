@@ -57,6 +57,9 @@ from mira.registry.model import (
 
 logger = logging.getLogger(__name__)
 
+# Bulk triage: the actions a person may apply to many proposals.
+BATCH_ACTIONS = ("approve", "reject")
+
 COLUMNS = (
     "id",
     "kind",
@@ -202,8 +205,6 @@ AnchorLookup = Callable[[str, str], "dict | None"]
 
 # Reasons an import may retire an approved object, and so may later undo.
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
-# Rules mirrored directly into the registry follow the rule file's lifetime.
-_RULE_MIRROR_SOURCES = ("agents_md_rule", "mira_learned_rule")
 # Work fields the Linear importer writes. While Linear is authoritative an edit
 # to them through the registry would be overwritten or drift.
 _MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state", *SOURCE_WORK_FIELDS)
@@ -1689,6 +1690,43 @@ class Registry:
             self._lifecycle(obj, "rejected", actor)
             return self.get(object_id)
 
+    def batch_decision(
+        self,
+        object_ids: list[str],
+        action: str,
+        actor: Actor,
+        reason: str = "",
+        access: AccessContext | None = None,
+    ) -> list[dict]:
+        """Approve or reject many proposals for one person, one record at a time.
+
+        Each record goes through ``approve`` or ``reject`` under its own lock,
+        so each gets its own lifecycle version and attribution. One record's
+        failure does not stop the rest; each id reports its own outcome. A
+        record the caller cannot see reports the same words as a missing one.
+        Any number of ids is accepted; each is read and written on its own.
+        """
+        if action not in BATCH_ACTIONS:
+            raise RegistryError(f"action must be one of {', '.join(BATCH_ACTIONS)}")
+        self._require_human(actor, action)
+        ids = list(dict.fromkeys(i for i in object_ids if i))
+        if not ids:
+            raise RegistryError("no records selected")
+        results: list[dict] = []
+        for object_id in ids:
+            try:
+                if action == "approve":
+                    obj = self.approve(object_id, actor, access)
+                else:
+                    obj = self.reject(object_id, actor, reason, access)
+            except (NotFound, _access.AccessDenied):
+                results.append({"id": object_id, "ok": False, "error": "not found"})
+            except RegistryError as exc:
+                results.append({"id": object_id, "ok": False, "error": str(exc)})
+            else:
+                results.append({"id": object_id, "ok": True, "status": obj["status"]})
+        return results
+
     def retire(self, object_id: str, actor: Actor, access: AccessContext | None = None) -> dict:
         self._require_human(actor, "retire")
         with self._object_lock(object_id):
@@ -1909,23 +1947,20 @@ class Registry:
             return self.get(object_id)
 
     def expire(self) -> list[str]:
-        """Reject agent proposals that reached no merge within 14 days.
+        """Reject live agent proposals that reached no merge within 14 days.
 
-        A proposal made in the registry ages from its creation. An imported one
-        ages from the time its source said it, so an old agent note does not
-        become fresh by being imported late. A restore starts the 14 days
-        again. Rules mirrored directly from their rule files follow those files.
+        Only proposals made in the registry itself (no ``source_system``) expire,
+        aged from their creation or their latest restore. Imported history and
+        rules mirrored from their rule files never expire: they stay proposed
+        until a person approves or rejects them.
         """
         cutoff = self.clock() - EXPIRY_DAYS * _DAY
-        rule_mirrors = ", ".join("?" for _ in _RULE_MIRROR_SOURCES)
         stale = self._select(
-            f"status = 'proposed' AND author_kind = 'agent' AND source_system NOT IN ({rule_mirrors}) "
+            "status = 'proposed' AND author_kind = 'agent' AND source_system = '' "
             "AND realization IN ('stated', 'in_progress', 'abandoned') "
             "AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
-            "AND (CASE WHEN restored_at > created_at THEN restored_at "
-            "WHEN source_system <> '' AND decided_at > 0 "
-            "THEN decided_at ELSE created_at END) <= ?",
-            (*_RULE_MIRROR_SOURCES, cutoff),
+            "AND (CASE WHEN restored_at > created_at THEN restored_at ELSE created_at END) <= ?",
+            (cutoff,),
         )
         expired: list[str] = []
         for listed in stale:
@@ -1941,18 +1976,13 @@ class Registry:
 
     @staticmethod
     def _expirable(obj: dict, cutoff: float) -> bool:
-        said_at = obj["created_at"]
-        if obj["created_at"] < obj["restored_at"]:
-            said_at = obj["restored_at"]
-        elif obj["source_system"] and obj["decided_at"] > 0:
-            said_at = obj["decided_at"]
         return (
             obj["status"] == "proposed"
             and obj["author_kind"] == "agent"
-            and obj["source_system"] not in _RULE_MIRROR_SOURCES
+            and not obj["source_system"]
             and obj["realization"] in ("stated", "in_progress", "abandoned")
             and obj["kind"] in CLAIM_KINDS
-            and said_at <= cutoff
+            and max(obj["created_at"], obj["restored_at"]) <= cutoff
         )
 
     def refresh_confidence(self) -> int:

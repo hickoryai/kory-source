@@ -252,6 +252,12 @@ export interface ImportRun {
   finished_at: number
 }
 
+export interface BatchDecisionResult {
+  results: { id: string; ok: boolean; status?: string; error?: string }[]
+  succeeded: number
+  failed: number
+}
+
 const base = "/api/registry"
 const id = (value: string) => encodeURIComponent(value)
 
@@ -265,6 +271,8 @@ export const registryApi = {
   detail: (objectId: string) => fetchJson<RegistryDetail>(`${base}/objects/${id(objectId)}`),
   chain: (objectId: string) => fetchJson<RegistryObject[]>(`${base}/objects/${id(objectId)}/chain`),
   restore: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/restore`, {}),
+  batchDecision: (ids: string[], action: "approve" | "reject", reason = "") =>
+    postJson<BatchDecisionResult>(`${base}/objects/batch-decision`, { ids, action, reason }),
   resolve: (objectId: string, choice: "keep" | "supersede" | "defer") =>
     postJson<RegistryObject>(`${base}/objects/${id(objectId)}/resolve`, { choice }),
   sessionConflicts: (session: string) =>

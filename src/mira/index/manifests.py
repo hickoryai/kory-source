@@ -1,7 +1,8 @@
 """Deterministic parsers for package manifest files.
 
 Covers the common formats — package.json, requirements.txt, pyproject.toml,
-go.mod, Dockerfile. Unlike LLM-based extraction, these parsers are precise,
+go.mod, Dockerfile, composer.json and NuGet (.csproj, Directory.Packages.props,
+packages.lock.json). Unlike LLM-based extraction, these parsers are precise,
 zero-cost at inference time, and don't hallucinate versions. Each parser
 returns a list of ``ParsedPackage`` entries; a dispatcher matches file paths
 to the right parser.
@@ -27,7 +28,7 @@ class ParsedPackage:
     """A single dependency declared in a manifest file."""
 
     name: str
-    kind: str  # "npm" | "pip" | "docker" | "go" | "rust"
+    kind: str  # "npm" | "pip" | "docker" | "go" | "rust" | "composer" | "nuget"
     version: str  # raw constraint as written ("^4.18.0", ">=2.0", "4.18.0", etc.)
     file_path: str
     is_dev: bool = False
@@ -363,6 +364,76 @@ def parse_composer_lock(content: str, file_path: str) -> list[ParsedPackage]:
     return out
 
 
+# ── NuGet: *.csproj and Directory.Packages.props ──
+#
+# MSBuild files are XML. They are scanned with patterns rather than an XML
+# parser so a hostile repository can't use entity expansion, and so a file
+# with a stray syntax error still yields the references it does declare.
+
+_XML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_MSBUILD_ITEM = re.compile(
+    r"<(PackageReference|PackageVersion|GlobalPackageReference)\b([^>]*?)"
+    r"(?:/>|>(.*?)</\1\s*>)",
+    re.S,
+)
+_XML_ATTR = re.compile(r"([\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+_MSBUILD_PROPERTY = re.compile(r"<([A-Za-z_][\w.-]*)>\s*([^<]*?)\s*</\1\s*>")
+_MSBUILD_VERSION_CHILD = re.compile(r"<(Version|VersionOverride)>\s*([^<]*?)\s*</\1\s*>")
+_MSBUILD_REF = re.compile(r"\$\(([\w.-]+)\)")
+
+
+def _xml_text(value: str) -> str:
+    from xml.sax.saxutils import unescape
+
+    return unescape(value, {"&quot;": '"', "&apos;": "'"}).strip()
+
+
+def _parse_msbuild_packages(content: str, file_path: str) -> list[ParsedPackage]:
+    text = _XML_COMMENT.sub("", content)
+    properties = {m.group(1): _xml_text(m.group(2)) for m in _MSBUILD_PROPERTY.finditer(text)}
+
+    def resolve(version: str) -> str:
+        # "$(SerilogVersion)" resolves from a property in the same file;
+        # anything still unresolved is dropped rather than sent to OSV.
+        resolved = _MSBUILD_REF.sub(lambda m: properties.get(m.group(1), m.group(0)), version)
+        return "" if "$(" in resolved else resolved
+
+    out: list[ParsedPackage] = []
+    for item in _MSBUILD_ITEM.finditer(text):
+        attrs = {
+            m.group(1): _xml_text(m.group(2) if m.group(2) is not None else m.group(3))
+            for m in _XML_ATTR.finditer(item.group(2))
+        }
+        name = attrs.get("Include") or attrs.get("Update") or ""
+        version = attrs.get("VersionOverride") or attrs.get("Version") or ""
+        if not version and item.group(3):
+            children = {
+                m.group(1): _xml_text(m.group(2))
+                for m in _MSBUILD_VERSION_CHILD.finditer(item.group(3))
+            }
+            version = children.get("VersionOverride") or children.get("Version") or ""
+        if not name or "$(" in name:
+            continue
+        out.append(
+            ParsedPackage(name=name, kind="nuget", version=resolve(version), file_path=file_path)
+        )
+    return out
+
+
+def parse_csproj(content: str, file_path: str) -> list[ParsedPackage]:
+    """``<PackageReference Include="..." Version="..."/>`` entries.
+
+    Under central package management the reference carries no version; the
+    version comes from ``Directory.Packages.props``.
+    """
+    return _parse_msbuild_packages(content, file_path)
+
+
+def parse_directory_packages_props(content: str, file_path: str) -> list[ParsedPackage]:
+    """``<PackageVersion Include="..." Version="..."/>`` central versions."""
+    return _parse_msbuild_packages(content, file_path)
+
+
 # ── Lockfile parsers ──
 #
 # Lockfiles record the *resolved* version of every transitive dependency,
@@ -464,6 +535,65 @@ def parse_package_lock_json(content: str, file_path: str) -> list[ParsedPackage]
     return out
 
 
+def _nuget_version_key(version: str) -> tuple:
+    """SemVer-style sort key, compared the way NuGet orders versions.
+
+    Build metadata is ignored. Release parts compare as numbers. A
+    prerelease sorts before its release, and its dot-separated identifiers
+    compare numerically when numeric (``rc.2 < rc.10``), otherwise
+    case-insensitively, with numeric identifiers first.
+    """
+    release, _, prerelease = version.split("+", 1)[0].partition("-")
+    numbers = tuple(
+        int(part) if part.isascii() and part.isdigit() else 0 for part in release.split(".")
+    )
+    labels = tuple(
+        (0, int(label), "") if label.isascii() and label.isdigit() else (1, 0, label.lower())
+        for label in prerelease.split(".")
+        if prerelease
+    )
+    return numbers, 0 if prerelease else 1, labels
+
+
+def parse_packages_lock_json(content: str, file_path: str) -> list[ParsedPackage]:
+    """Parse a NuGet ``packages.lock.json``.
+
+    Schema: ``{"dependencies": {"<tfm>": {"<name>": {"type": "Direct",
+    "resolved": "1.2.3", ...}}}}``. Project-to-project references are not
+    packages and are skipped. Rows are unique per name within a file, so a
+    package resolved to different versions for several target frameworks
+    is reported once, at its lowest resolved version: the one most likely
+    to match an advisory.
+    """
+    try:
+        data = json.loads(content.lstrip("\ufeff"))
+    except json.JSONDecodeError as exc:
+        logger.debug("Skipping %s (invalid JSON): %s", file_path, exc)
+        return []
+    frameworks = data.get("dependencies") if isinstance(data, dict) else None
+    if not isinstance(frameworks, dict):
+        return []
+    lowest: dict[str, tuple[str, str]] = {}  # lower name -> (name, version)
+    for packages in frameworks.values():
+        if not isinstance(packages, dict):
+            continue
+        for name, info in packages.items():
+            if not isinstance(name, str) or not name or not isinstance(info, dict):
+                continue
+            if str(info.get("type", "")).lower() == "project":
+                continue
+            version = info.get("resolved")
+            if not isinstance(version, str) or not version:
+                continue
+            current = lowest.get(name.lower())
+            if current is None or _nuget_version_key(version) < _nuget_version_key(current[1]):
+                lowest[name.lower()] = (current[0] if current else name, version)
+    return [
+        ParsedPackage(name=name, kind="nuget", version=version, file_path=file_path)
+        for name, version in lowest.values()
+    ]
+
+
 # ── Dispatch ──
 
 _PARSERS: list[tuple[re.Pattern[str], object]] = [
@@ -473,18 +603,25 @@ _PARSERS: list[tuple[re.Pattern[str], object]] = [
     (re.compile(r"(^|/)poetry\.lock$"), parse_poetry_lock),
     (re.compile(r"(^|/)composer\.lock$"), parse_composer_lock),
     (re.compile(r"(^|/)package-lock\.json$"), parse_package_lock_json),
+    (re.compile(r"(^|/)packages\.lock\.json$"), parse_packages_lock_json),
     (re.compile(r"(^|/)package\.json$"), parse_package_json),
     (re.compile(r"(^|/)requirements[^/]*\.txt$"), parse_requirements_txt),
     (re.compile(r"(^|/)pyproject\.toml$"), parse_pyproject_toml),
     (re.compile(r"(^|/)go\.mod$"), parse_go_mod),
     (re.compile(r"(^|/)composer\.json$"), parse_composer_json),
+    (re.compile(r"(^|/)[^/]+\.csproj$"), parse_csproj),
+    (re.compile(r"(^|/)Directory\.Packages\.props$"), parse_directory_packages_props),
     (re.compile(r"(^|/)(Dockerfile|[^/]+\.Dockerfile)$"), parse_dockerfile),
 ]
 
 
 def _is_lockfile_path(path: str) -> bool:
     """Heuristic — does this path look like a lockfile (resolved versions)?"""
-    return bool(re.search(r"(^|/)(uv|poetry|composer)\.lock$|(^|/)package-lock\.json$", path))
+    return bool(
+        re.search(
+            r"(^|/)(uv|poetry|composer)\.lock$|(^|/)(package-lock|packages\.lock)\.json$", path
+        )
+    )
 
 
 def is_manifest(path: str) -> bool:
