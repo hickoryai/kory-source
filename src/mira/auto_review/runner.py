@@ -475,6 +475,10 @@ _TRANSIENT_LLM_CODES = frozenset(
     }
 )
 _TRANSIENT_ROUTER_KINDS = frozenset({"seat_exhausted", "workstation_outage", "timeout"})
+# A catch-all says nothing about the failure itself, so the error it was
+# explicitly raised from (``raise ... from cause``) decides instead.
+_CATCH_ALL_LLM_CODES = frozenset({"kory_failed"})
+_CATCH_ALL_ROUTER_KINDS = frozenset({"kory_failed", "router_failed"})
 
 
 def _provider_outage(exc: BaseException) -> bool:
@@ -489,9 +493,18 @@ def _provider_outage(exc: BaseException) -> bool:
             return True
         # The first provider error in the chain decides: a deterministic one
         # is not overridden by an earlier outage it was raised while handling.
+        # A catch-all defers to its explicit cause only; implicit context is
+        # not followed, so ``from None`` and an unrelated error raised while
+        # handling an outage both stay deterministic.
         if isinstance(current, LLMError):
+            if current.code in _CATCH_ALL_LLM_CODES:
+                current = current.__cause__
+                continue
             return current.code in _TRANSIENT_LLM_CODES
         if isinstance(current, RouterTransportError):
+            if current.kind in _CATCH_ALL_ROUTER_KINDS:
+                current = current.__cause__
+                continue
             return current.kind in _TRANSIENT_ROUTER_KINDS
         # An explicit cause always counts. Implicit context counts unless the
         # raise suppressed it (``from None``), so a deterministic error raised
