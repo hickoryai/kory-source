@@ -190,3 +190,84 @@ def test_route_pages_with_a_total_header_and_keeps_a_list_body(reg):
     counts = client.get("/api/registry/decision-counts").json()
     assert counts["proposed"] == 6
     assert counts["repos"] == [REPO]
+
+
+OWNER = "Owner One"
+WHERE = "Sample Runner"
+
+
+def _attr(reg: Registry, object_id: str, role: str, actor_kind: str, **values) -> None:
+    cols = ["attribution_id", "evidence_id", "object_id", "role", "actor_kind", "corpus_id"]
+    vals = [f"att_{object_id}_{role}", "ev-1", object_id, role, actor_kind, ""]
+    for key, value in values.items():
+        cols.append(key)
+        vals.append(value)
+    reg.db.execute(
+        f"INSERT INTO registry_attributions ({', '.join(cols)}) "
+        f"VALUES ({', '.join('?' for _ in cols)})",
+        vals,
+    )
+
+
+def test_agent_summary_names_whose_agent_and_where_it_ran():
+    from mira.registry.provenance import summarize_agent
+
+    rows = [
+        {
+            "role": "decision_author",
+            "actor_kind": "bot",
+            "provider_family": "anthropic",
+            "original_client": WHERE,
+        },
+        {"role": "invoking_actor", "actor_kind": "human", "original_identity": OWNER},
+    ]
+    assert summarize_agent(rows) == {"owner": OWNER, "agent": "Claude", "where": WHERE}
+
+
+def test_agent_summary_never_guesses_a_missing_owner():
+    from mira.registry.provenance import summarize_agent
+
+    # A bot account's display name is not an owner, and a bot invoker is not a person.
+    rows = [
+        {"role": "source_account", "actor_kind": "bot", "original_bot": "helper-bot"},
+        {"role": "invoking_actor", "actor_kind": "bot", "original_identity": "helper-bot"},
+    ]
+    assert summarize_agent(rows) == {"owner": None, "agent": "helper-bot", "where": None}
+    assert summarize_agent([], "sonnet-model claude-sonnet-4") == {
+        "owner": None,
+        "agent": "Claude",
+        "where": None,
+    }
+    assert summarize_agent([]) == {"owner": None, "agent": None, "where": None}
+
+
+def test_routes_carry_agent_attribution(reg):
+    with_rows = put(reg, "Attributed choice")
+    _attr(
+        reg,
+        with_rows["id"],
+        "decision_author",
+        "bot",
+        original_model="claude-sonnet-4",
+        original_environment=WHERE,
+    )
+    _attr(reg, with_rows["id"], "invoking_actor", "human", normalized_identity=OWNER)
+    bare = put(reg, "Bare choice")
+    client = _client()
+
+    items = {o["id"]: o for o in client.get("/api/registry/objects").json()}
+    assert items[with_rows["id"]]["agent_attribution"] == {
+        "owner": OWNER,
+        "agent": "Claude",
+        "where": WHERE,
+    }
+    # The record's own model names the agent; nobody recorded an owner.
+    assert items[bare["id"]]["agent_attribution"] == {
+        "owner": None,
+        "agent": "model-x",
+        "where": None,
+    }
+    detail = client.get(f"/api/registry/objects/{with_rows['id']}").json()
+    assert detail["agent_attribution"]["owner"] == OWNER
+    chain = client.get(f"/api/registry/objects/{bare['id']}/chain").json()
+    assert chain[0]["agent_attribution"]["owner"] is None

@@ -123,6 +123,16 @@ def _call(fn: Any, *args: Any, **kwargs: Any) -> Any:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
+def _with_agents(reg: Any, items: list[dict], ctx: AccessContext) -> list[dict]:
+    """Add ``agent_attribution`` (owner, agent, where; ``None`` when unrecorded)."""
+    from mira.registry.provenance import ProvenanceStore
+
+    summaries = ProvenanceStore(reg).agent_summaries(items, ctx)
+    for obj in items:
+        obj["agent_attribution"] = summaries.get(obj["id"])
+    return items
+
+
 @router.get("/queue")
 def queue(request: Request) -> list[dict]:
     return _reg().queue(_access(request))
@@ -168,7 +178,7 @@ def search(
     titles = reg.concept_titles([o["id"] for o in items], ctx)
     for obj in items:
         obj["concepts"] = titles.get(obj["id"], [])
-    return items
+    return _with_agents(reg, items, ctx)
 
 
 @router.get("/decision-counts")
@@ -179,12 +189,14 @@ def decision_counts(request: Request) -> dict:
 
 @router.get("/objects/{object_id}")
 def detail(object_id: str, request: Request) -> dict:
-    return _call(_reg().detail, object_id, _access(request))
+    reg, ctx = _reg(), _access(request)
+    return _with_agents(reg, [_call(reg.detail, object_id, ctx)], ctx)[0]
 
 
 @router.get("/objects/{object_id}/chain")
 def chain(object_id: str, request: Request) -> list[dict]:
-    return _call(_reg().chain, object_id, _access(request))
+    reg, ctx = _reg(), _access(request)
+    return _with_agents(reg, _call(reg.chain, object_id, ctx), ctx)
 
 
 @router.get("/objects/{object_id}/history")

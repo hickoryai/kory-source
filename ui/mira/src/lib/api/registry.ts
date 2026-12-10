@@ -72,6 +72,14 @@ export interface RegistryObject {
   requirement_id?: string
   /** Concept titles; the Decisions list and the detail view include them. */
   concepts?: string[]
+  /** Whose agent wrote it, which agent, and where it ran. ``null`` when unrecorded. */
+  agent_attribution?: AgentAttribution | null
+}
+
+export interface AgentAttribution {
+  owner: string | null
+  agent: string | null
+  where: string | null
 }
 
 export interface RegistryDetail extends RegistryObject {

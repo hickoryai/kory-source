@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select"
 import {
   registryApi,
+  type AgentAttribution,
   type DecisionQuery,
   type RegistryObject,
 } from "@/lib/api/registry"
@@ -60,7 +61,6 @@ const PILL_STYLES: Record<string, string> = {
   ok: "bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-400",
   proposed: "bg-yellow-100 text-yellow-700 dark:bg-yellow-950 dark:text-yellow-400",
   old: "bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400",
-  agent: "bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300",
 }
 
 function Pill({ tone, children }: { tone: keyof typeof PILL_STYLES; children: React.ReactNode }) {
@@ -76,6 +76,19 @@ function kindLabel(kind: string): string {
   return KIND_LABELS[kind] ?? kind
 }
 
+// The robot that marks bot-authored comments; agent records use it too.
+const ROBOT = "🤖"
+
+/**
+ * "Owner's Claude agent in Kory Code", from stored attribution only. A missing
+ * owner reads "unknown owner"; a missing agent or place is left out, never guessed.
+ */
+function agentName(attr: AgentAttribution | null | undefined): string {
+  const where = attr?.where ? ` in ${attr.where}` : ""
+  if (attr?.owner) return `${attr.owner}'s ${attr.agent ? `${attr.agent} agent` : "agent"}${where}`
+  return `${attr?.agent ? `${attr.agent} agent` : "Agent"}${where}, unknown owner`
+}
+
 type Who = { kind: "person" | "agent" | "unknown"; name: string }
 
 /**
@@ -83,9 +96,11 @@ type Who = { kind: "person" | "agent" | "unknown"; name: string }
  * An agent author or a bot_proposal tier is an agent. Anything else is
  * unknown. An agent's record never reads as a person's.
  */
-function whoOf(obj: Pick<RegistryObject, "author_kind" | "author" | "authority_tier">): Who {
+function whoOf(
+  obj: Pick<RegistryObject, "author_kind" | "author" | "authority_tier" | "agent_attribution">,
+): Who {
   if (obj.author_kind === "agent" || obj.authority_tier === "bot_proposal") {
-    return { kind: "agent", name: "Agent inferred" }
+    return { kind: "agent", name: agentName(obj.agent_attribution) }
   }
   if (obj.author_kind === "human" && obj.authority_tier === "explicit_human") {
     return { kind: "person", name: obj.author || "A person" }
@@ -93,9 +108,23 @@ function whoOf(obj: Pick<RegistryObject, "author_kind" | "author" | "authority_t
   return { kind: "unknown", name: "Unknown author" }
 }
 
+function whoLabel(obj: RegistryObject): string {
+  const who = whoOf(obj)
+  return who.kind === "agent" ? `${ROBOT} ${who.name}` : who.name
+}
+
 function WhoCell({ obj }: { obj: RegistryObject }) {
   const who = whoOf(obj)
-  if (who.kind === "agent") return <Pill tone="agent">{who.name}</Pill>
+  if (who.kind === "agent") {
+    return (
+      <span>
+        <span role="img" aria-label="Agent">
+          {ROBOT}
+        </span>{" "}
+        {who.name}
+      </span>
+    )
+  }
   if (who.kind === "unknown") return <span className="text-muted-foreground">{who.name}</span>
   return <span>{who.name}</span>
 }
@@ -348,7 +377,7 @@ export function DecisionsPage() {
                   >
                     <div className="font-semibold">{obj.title}</div>
                     <div className="mt-0.5 text-xs text-muted-foreground">
-                      {kindLabel(obj.kind)} · {whoOf(obj).name} · {easternDate(decidedAt(obj))}
+                      {kindLabel(obj.kind)} · {whoLabel(obj)} · {easternDate(decidedAt(obj))}
                     </div>
                     <div className="mt-1">
                       <StatusPill status={obj.status} />
@@ -440,7 +469,7 @@ function prLinks(obj: RegistryObject): { href: string; label: string }[] {
 function whoSentence(obj: RegistryObject, date: string): string {
   const who = whoOf(obj)
   if (who.kind === "person") return `${who.name} decided this on ${date}.`
-  if (who.kind === "agent") return `An agent inferred this on ${date}.`
+  if (who.kind === "agent") return `${ROBOT} ${who.name} inferred this on ${date}.`
   return `Recorded on ${date}. Who said it is not known.`
 }
 
@@ -453,7 +482,7 @@ function historyLine(node: RegistryObject, isCurrent: boolean): string {
       who.kind === "person"
         ? `${who.name} decided this`
         : who.kind === "agent"
-          ? "An agent inferred this"
+          ? `${ROBOT} ${who.name} inferred this`
           : "This was recorded"
     return `${date} · ${verb}. ${status}.`
   }
@@ -461,7 +490,7 @@ function historyLine(node: RegistryObject, isCurrent: boolean): string {
     who.kind === "person"
       ? `${who.name} decided`
       : who.kind === "agent"
-        ? "An agent inferred"
+        ? `${ROBOT} ${who.name} inferred`
         : "Someone recorded"
   return `${date} · ${verb} “${node.title}.” ${status}.`
 }
