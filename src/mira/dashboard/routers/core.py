@@ -119,6 +119,22 @@ async def events_stream(request: Request) -> StreamingResponse:
     )
 
 
+def _activity_repositories() -> list[tuple[str, str, str]]:
+    """Registered repositories plus any with a posted automatic review.
+
+    An automatic review records its event whether or not the repository was
+    ever registered or indexed, so its repository is listed here too.
+    """
+    seen = {(r.platform, r.owner, r.repo) for r in _api._app_db.list_repos()}
+    try:
+        from mira.auto_review.store import AutoReviewStore
+
+        seen.update(AutoReviewStore(_api._app_db).posted_repositories())
+    except Exception:
+        logger.warning("Failed to list automatically reviewed repositories", exc_info=True)
+    return sorted(seen)
+
+
 @router.get("/api/activity", response_model=ActivityResponse)
 def list_activity(limit: int = 200, repo: str = "", q: str = "") -> ActivityResponse:
     """Org-wide feed of review events across all repos.
@@ -130,18 +146,16 @@ def list_activity(limit: int = 200, repo: str = "", q: str = "") -> ActivityResp
     """
     terms = [t for t in q.lower().split() if t]
 
-    repos = _api._app_db.list_repos()
-    repo_slugs = sorted(f"{r.owner}/{r.repo}" for r in repos)
+    repos = _activity_repositories()
+    repo_slugs = sorted({f"{owner}/{name}" for _platform, owner, name in repos})
 
     events: list[ActivityEventModel] = []
-    for repo_record in repos:
-        slug = f"{repo_record.owner}/{repo_record.repo}"
+    for platform, owner, name in repos:
+        slug = f"{owner}/{name}"
         if repo and slug != repo:
             continue
         try:
-            store = IndexStore.open(
-                repo_record.owner, repo_record.repo, platform=repo_record.platform
-            )
+            store = IndexStore.open(owner, name, platform=platform)
             try:
                 for e in store.list_review_events(limit=500):
                     if terms:
@@ -164,8 +178,8 @@ def list_activity(limit: int = 200, repo: str = "", q: str = "") -> ActivityResp
                             duration_ms=e.duration_ms,
                             categories=e.categories,
                             created_at=e.created_at,
-                            owner=repo_record.owner,
-                            repo=repo_record.repo,
+                            owner=owner,
+                            repo=name,
                             author_username=e.author,
                             author_avatar_url=e.author_avatar_url,
                         )
