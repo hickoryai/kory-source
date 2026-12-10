@@ -21,8 +21,14 @@ from fastapi.responses import JSONResponse
 
 from mira.registry.access import AccessDenied, context_for_actor
 from mira.registry.auth import AuthError, verify_header
-from mira.registry.decision_evidence import Evidence, trusted_evidence
-from mira.registry.model import Actor, RegistryError
+from mira.registry.decision_evidence import (
+    CLAIM,
+    OWNER_TOOLS,
+    Evidence,
+    owner_approval,
+    trusted_evidence,
+)
+from mira.registry.model import Actor, Forbidden, RegistryError
 from mira.registry.pair_comparisons import (
     VERDICTS,
     get_pair_comparisons,
@@ -386,12 +392,12 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
     if name == "save_pair_comparison":
         return save_pair_comparison(reg, args, actor, access)
     if name == "supersede_decision":
-        return reg.supersede(args["new_id"], args["old_id"], actor, access)
+        return reg.supersede(args["new_id"], args["old_id"], actor, access, owner=evidence)
     if name == "get_decision_chain":
         return reg.chain(args["id"], access)
     if name == "link_anchor":
         anchor = {k: v for k, v in args.items() if k != "id"}
-        return reg.link_anchor(args["id"], anchor, actor, access)
+        return reg.link_anchor(args["id"], anchor, actor, access, owner=evidence)
     if name == "get_context":
         if args.get("work_id"):
             return reg.work_context(args["work_id"], access)
@@ -405,7 +411,9 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             access=access,
         )
     if name == "resolve_conflict":
-        return reg.resolve_conflict(args["id"], str(args.get("choice") or ""), actor, access)
+        return reg.resolve_conflict(
+            args["id"], str(args.get("choice") or ""), actor, access, owner=evidence
+        )
     if name == "session_conflicts":
         return reg.session_conflicts(str(args.get("session") or ""), access)
     if name == "conflict_prompt_counts":
@@ -415,7 +423,9 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             return reg.update_work(args["id"], args, actor, access)
         return await reg.put_work(args, actor)
     if name == "link_work":
-        return reg.link_work(args["work_id"], args["target_id"], str(args["type"]), actor, access)
+        return reg.link_work(
+            args["work_id"], args["target_id"], str(args["type"]), actor, access, owner=evidence
+        )
     if name == "put_evidence":
         return reg.put_evidence(args, actor, access)
     raise RegistryError(f"unknown tool {name}")
@@ -427,6 +437,25 @@ def _result(msg_id: Any, result: Any) -> dict:
 
 def _error(msg_id: Any, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+def _tool_evidence(name: str, params: Any, actor: Actor, claims: dict | None) -> Evidence | None:
+    """Trusted evidence for this call. Raises when a bound owner message does not hold.
+
+    ``put_decision`` uses the chain to label who said the record. On the owner
+    tools a token that binds evidence is the gateway acting on the owner's own
+    words: the change goes through only when that message verifies, and the
+    message is stored as the approval. A token without the claim (a Kory chat
+    confirmation, a dashboard session) is unchanged.
+    """
+    if name == "put_decision":
+        return trusted_evidence(params, claims)
+    if name not in OWNER_TOOLS or not (claims or {}).get(CLAIM):
+        return None
+    owner = owner_approval(trusted_evidence(params, claims), actor)
+    if owner is None:
+        raise Forbidden(f"{name} refused: the owner's quoted message did not verify")
+    return owner
 
 
 async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> dict | None:
@@ -458,7 +487,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name not in {t["name"] for t in TOOLS}:
             return _error(msg_id, -32602, f"unknown tool {name}")
         try:
-            evidence = trusted_evidence(params, claims) if name == "put_decision" else None
+            evidence = _tool_evidence(name, params, actor, claims)
             value = await call_tool(name, params.get("arguments") or {}, actor, evidence)
         except (RegistryError, KeyError, ValueError) as exc:
             if isinstance(exc, AccessDenied):
