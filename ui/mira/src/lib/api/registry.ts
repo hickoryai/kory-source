@@ -1,4 +1,4 @@
-import { fetchJson, patchJson, postJson } from "./http"
+import { fetchJson, fetchPage, patchJson, postJson } from "./http"
 
 // Kory Source work and decision registry (fork-owned; see FORK.md).
 
@@ -41,6 +41,9 @@ export interface RegistryObject {
   author: string
   model: string
   decided_by: string
+  decided_at?: number
+  authority_tier?: string
+  source_created_at?: number
   session: string
   branch: string
   pr: string
@@ -67,6 +70,16 @@ export interface RegistryObject {
   conflicts?: RegistryRelationship[]
   member_count?: number
   requirement_id?: string
+  /** Concept titles; the Decisions list and the detail view include them. */
+  concepts?: string[]
+  /** Whose agent wrote it, which agent, and where it ran. ``null`` when unrecorded. */
+  agent_attribution?: AgentAttribution | null
+}
+
+export interface AgentAttribution {
+  owner: string | null
+  agent: string | null
+  where: string | null
 }
 
 export interface RegistryDetail extends RegistryObject {
@@ -258,6 +271,25 @@ export interface BatchDecisionResult {
   failed: number
 }
 
+export interface DecisionCounts {
+  by_status: Record<string, number>
+  in_effect: number
+  proposed: number
+  superseded: number
+  open_conflicts: number
+  repos: string[]
+}
+
+export interface DecisionQuery {
+  q?: string
+  kinds: string[]
+  status?: string
+  who?: "person" | "agent" | "unknown"
+  repo?: string
+  limit: number
+  offset: number
+}
+
 const base = "/api/registry"
 const id = (value: string) => encodeURIComponent(value)
 
@@ -270,6 +302,19 @@ export const registryApi = {
     fetchJson<RegistryObject[]>(`${base}/objects?concept=${id(concept)}`),
   detail: (objectId: string) => fetchJson<RegistryDetail>(`${base}/objects/${id(objectId)}`),
   chain: (objectId: string) => fetchJson<RegistryObject[]>(`${base}/objects/${id(objectId)}/chain`),
+  decisions: (query: DecisionQuery) => {
+    const params = new URLSearchParams()
+    if (query.q) params.set("q", query.q)
+    for (const kind of query.kinds) params.append("kind", kind)
+    if (query.status) params.set("status", query.status)
+    if (query.who) params.set("who", query.who)
+    if (query.repo) params.set("repo", query.repo)
+    params.set("limit", String(query.limit))
+    params.set("offset", String(query.offset))
+    return fetchPage<RegistryObject>(`${base}/objects?${params.toString()}`)
+  },
+  decisionCounts: () => fetchJson<DecisionCounts>(`${base}/decision-counts`),
+  retire: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/retire`, {}),
   restore: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/restore`, {}),
   batchDecision: (ids: string[], action: "approve" | "reject", reason = "") =>
     postJson<BatchDecisionResult>(`${base}/objects/batch-decision`, { ids, action, reason }),

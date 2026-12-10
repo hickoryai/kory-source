@@ -47,6 +47,7 @@ from mira.registry.model import (
     INACTIVE_REL_STATUSES,
     KINDS,
     RELATIONSHIP_TYPES,
+    STATUSES,
     WORK_LINKS,
     Actor,
     Forbidden,
@@ -166,6 +167,16 @@ _CALLER_BASES = ("statement", "repository_analysis")
 # Unresolved conflict checks: a pending, capped, or failed check keeps a merge
 # ``merged_with_conflict`` (a merge never approves).
 _OPEN_CHECKS = ("pending", "partial", "failed")
+# Who made a claim, for the dashboard filter. A person is a human author at the
+# explicit_human tier. An agent author or a bot_proposal tier is an agent. Any
+# other pairing is unknown, so an agent's record never reads as a person's.
+_PERSON_SQL = "(author_kind = 'human' AND authority_tier = 'explicit_human')"
+_AGENT_SQL = "(author_kind = 'agent' OR authority_tier = 'bot_proposal')"
+WHO_FILTERS = {
+    "person": _PERSON_SQL,
+    "agent": _AGENT_SQL,
+    "unknown": f"(NOT {_PERSON_SQL} AND NOT {_AGENT_SQL})",
+}
 _REALIZED = ("in_progress", "submitted", "merged", "merged_with_conflict")
 # Approval queue: further-realized proposals first, because a merge already happened.
 _REALIZATION_RANK = {
@@ -876,6 +887,25 @@ class Registry:
             (concept, concept.lower()),
         )
         return [r[0] for r in rows]
+
+    def concept_titles(
+        self, object_ids: Iterable[str], access: AccessContext | None
+    ) -> dict[str, list[str]]:
+        """Visible concept titles each object belongs to, in one query, by title."""
+        ids = list(dict.fromkeys(object_ids))
+        out: dict[str, list[str]] = {i: [] for i in ids}
+        if not ids:
+            return out
+        pred, params = _access.visible_sql(access, "c")
+        marks = ", ".join("?" for _ in ids)
+        for source_id, title in self.db.execute(
+            "SELECT r.source_id, c.title FROM registry_relationships r JOIN registry_objects c "
+            f"ON c.id = r.target_id WHERE r.type = 'belongs_to' AND c.kind = 'concept' "
+            f"AND r.source_id IN ({marks}) AND {pred} ORDER BY LOWER(c.title)",
+            [*ids, *params],
+        ):
+            out[source_id].append(title)
+        return out
 
     def concepts_touched(
         self,
@@ -2211,17 +2241,23 @@ class Registry:
         limit: int | None = None,
         access: AccessContext | None = None,
         match: str = "all",
+        kinds: Iterable[str] | None = None,
+        who: str | None = None,
+        offset: int = 0,
     ) -> list[dict]:
         """Return the matching registry items."""
         items, _ = self.search_page(
             query,
             kind=kind,
+            kinds=kinds,
             concept=concept,
             repo=repo,
             path=path,
             symbol=symbol,
             statuses=statuses,
+            who=who,
             limit=limit,
+            offset=offset,
             access=access,
             match=match,
         )
@@ -2232,12 +2268,15 @@ class Registry:
         query: str = "",
         *,
         kind: str | None = None,
+        kinds: Iterable[str] | None = None,
         concept: str | None = None,
         repo: str | None = None,
         path: str | None = None,
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
+        who: str | None = None,
         limit: int | None = None,
+        offset: int = 0,
         access: AccessContext | None = None,
         match: str = "all",
     ) -> tuple[list[dict], bool]:
@@ -2249,10 +2288,91 @@ class Registry:
         the review tool keeps it. ``match="any"`` keeps a row when one word
         appears and ranks by how many distinct words match, then confidence.
         Every match is returned unless the caller passes a ``limit``; there is
-        no default or ceiling.
+        no default or ceiling. ``offset`` skips that many matches first; the
+        order ends on ``id`` so pages never overlap.
         """
+        built = self._search_where(
+            query,
+            kind=kind,
+            kinds=kinds,
+            concept=concept,
+            repo=repo,
+            path=path,
+            symbol=symbol,
+            statuses=statuses,
+            who=who,
+            access=access,
+            match=match,
+        )
+        if built is None:
+            return [], False
+        where, params, order, order_params = built
+        skip = max(0, int(offset or 0))
+        if limit is None:
+            rows = self._select(f"{where} {order}", [*params, *order_params])
+            return rows[skip:], False
+        limit_n = max(1, int(limit))
+        rows = self._select(
+            f"{where} {order} LIMIT ? OFFSET ?",
+            [*params, *order_params, limit_n + 1, skip],
+        )
+        return rows[:limit_n], len(rows) > limit_n
+
+    def search_count(
+        self,
+        query: str = "",
+        *,
+        kind: str | None = None,
+        kinds: Iterable[str] | None = None,
+        concept: str | None = None,
+        repo: str | None = None,
+        path: str | None = None,
+        symbol: str | None = None,
+        statuses: Iterable[str] | None = None,
+        who: str | None = None,
+        access: AccessContext | None = None,
+        match: str = "all",
+    ) -> int:
+        """How many items ``search_page`` would return with no limit or offset."""
+        built = self._search_where(
+            query,
+            kind=kind,
+            kinds=kinds,
+            concept=concept,
+            repo=repo,
+            path=path,
+            symbol=symbol,
+            statuses=statuses,
+            who=who,
+            access=access,
+            match=match,
+        )
+        if built is None:
+            return 0
+        where, params, _, _ = built
+        rows = self.db.execute(f"SELECT COUNT(*) FROM registry_objects WHERE {where}", params)
+        return int(rows[0][0]) if rows else 0
+
+    def _search_where(
+        self,
+        query: str,
+        *,
+        kind: str | None,
+        kinds: Iterable[str] | None,
+        concept: str | None,
+        repo: str | None,
+        path: str | None,
+        symbol: str | None,
+        statuses: Iterable[str] | None,
+        who: str | None,
+        access: AccessContext | None,
+        match: str,
+    ) -> tuple[str, list, str, list] | None:
+        """WHERE, its params, ORDER BY and its params; ``None`` when nothing can match."""
         if match not in ("all", "any"):
             raise RegistryError("match must be all or any")
+        if who and who not in WHO_FILTERS:
+            raise RegistryError(f"who must be one of {', '.join(WHO_FILTERS)}")
         statement = "LOWER(title || ' ' || summary || ' ' || body)"
         words: list[str] = []
         seen: set[str] = set()
@@ -2262,26 +2382,29 @@ class Registry:
                 words.append(word)
         pred, pparams = _access.visible_sql(access)
         where, params = [pred], list(pparams)
-        if kind:
-            where.append("kind = ?")
-            params.append(kind)
+        kind_list = list(dict.fromkeys([*([kind] if kind else []), *(kinds or [])]))
+        if kind_list:
+            where.append(f"kind IN ({', '.join('?' for _ in kind_list)})")
+            params += kind_list
         else:
             where.append("kind NOT IN ('concept', 'verification_evidence')")
         if statuses:
             st = list(statuses)
             where.append(f"status IN ({', '.join('?' for _ in st)})")
             params += st
+        if who:
+            where.append(WHO_FILTERS[who])
         if repo and not (path or symbol):
             where.append("(LOWER(repo) = ? OR scope = 'org')")
             params.append(repo.lower())
-        order = "ORDER BY confidence DESC, created_at DESC"
+        order = "ORDER BY confidence DESC, created_at DESC, id"
         order_params: list[str] = []
         if words and match == "any":
             where.append("(" + " OR ".join(f"{statement} LIKE ?" for _ in words) + ")")
             word_params = [f"%{word}%" for word in words]
             params.extend(word_params)
             score = " + ".join(f"(CASE WHEN {statement} LIKE ? THEN 1 ELSE 0 END)" for _ in words)
-            order = f"ORDER BY ({score}) DESC, confidence DESC, created_at DESC"
+            order = f"ORDER BY ({score}) DESC, confidence DESC, created_at DESC, id"
             order_params = word_params
         else:
             for word in words:
@@ -2299,7 +2422,7 @@ class Registry:
             ids = hits if ids is None else ids & hits
         if ids is not None:
             if not ids:
-                return [], False
+                return None
             # A path, symbol, or concept already narrowed the set. Approved
             # claims and live verified human claims can surface here; the
             # unscoped search still requires corpus access.
@@ -2312,14 +2435,55 @@ class Registry:
             params = [*pparams, *CLAIM_KINDS, *id_list, *params[len(pparams) :]]
             where.append(f"id IN ({marks})")
             params += id_list
-        if limit is None:
-            return self._select(" AND ".join(where) + f" {order}", [*params, *order_params]), False
-        limit_n = max(1, int(limit))
-        rows = self._select(
-            " AND ".join(where) + f" {order} LIMIT ?",
-            [*params, *order_params, limit_n + 1],
+        return " AND ".join(where), params, order, order_params
+
+    def decision_counts(self, access: AccessContext | None = None) -> dict:
+        """Tile counts and repository choices for the dashboard Decisions page.
+
+        Counts cover decisions, rules, constraints and requirements the caller
+        can see. ``open_conflicts`` counts visible proposals with an open
+        conflict check or a proposed conflict or supersession against a visible
+        approved record, the same test ``unresolved`` applies to one record.
+        """
+        pred, pparams = _access.visible_sql(access)
+        claim_marks = ", ".join("?" for _ in CLAIM_KINDS)
+        by_status = dict.fromkeys(STATUSES, 0)
+        for status, count in self.db.execute(
+            f"SELECT status, COUNT(*) FROM registry_objects WHERE {pred} "
+            f"AND kind IN ({claim_marks}) GROUP BY status",
+            [*pparams, *CLAIM_KINDS],
+        ):
+            by_status[status] = int(count)
+        o_pred, o_params = _access.visible_sql(access, "o")
+        t_pred, t_params = _access.visible_sql(access, "t")
+        check_marks = ", ".join("?" for _ in _OPEN_CHECKS)
+        conflict_rows = self.db.execute(
+            f"SELECT COUNT(*) FROM registry_objects o WHERE {o_pred} "
+            f"AND o.kind IN ({claim_marks}) AND o.status = 'proposed' "
+            f"AND (o.conflict_check IN ({check_marks}) OR EXISTS ("
+            "SELECT 1 FROM registry_relationships r "
+            "JOIN registry_objects t ON t.id = r.target_id "
+            "WHERE r.source_id = o.id AND r.status = 'proposed' "
+            "AND r.type IN ('conflicts_with', 'supersedes') "
+            f"AND t.status = 'approved' AND {t_pred}))",
+            [*o_params, *CLAIM_KINDS, *_OPEN_CHECKS, *t_params],
         )
-        return rows[:limit_n], len(rows) > limit_n
+        repos = [
+            row[0]
+            for row in self.db.execute(
+                f"SELECT DISTINCT repo FROM registry_objects WHERE {pred} "
+                f"AND kind IN ({claim_marks}) AND repo <> '' ORDER BY repo",
+                [*pparams, *CLAIM_KINDS],
+            )
+        ]
+        return {
+            "by_status": by_status,
+            "in_effect": by_status["approved"],
+            "proposed": by_status["proposed"],
+            "superseded": by_status["superseded"],
+            "open_conflicts": int(conflict_rows[0][0]) if conflict_rows else 0,
+            "repos": repos,
+        }
 
     def live_set(
         self,

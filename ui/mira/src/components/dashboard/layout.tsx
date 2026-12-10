@@ -8,6 +8,7 @@ import {
   Database,
   GitFork,
   KeyRound,
+  Gavel,
   Landmark,
   LayoutDashboard,
   LogOut,
@@ -73,6 +74,7 @@ import { UserAvatar } from "@/components/ui/user-avatar"
 const navItems = [
   { to: "/", icon: LayoutDashboard, label: "Dashboard" },
   { to: "/activity", icon: Activity, label: "Activity" },
+  { to: "/decisions", icon: Gavel, label: "Decisions" },
   { to: "/repos", icon: Database, label: "Repositories" },
   { to: "/contributors", icon: Users2, label: "Reviewers", adminOnly: true },
   { to: "/packages", icon: Package, label: "Packages" },
@@ -101,6 +103,7 @@ const PAGE_LABELS: Record<string, string> = {
   vulnerabilities: "Vulnerabilities",
   relationships: "Relationships",
   anchors: "Anchors",
+  decisions: "Decisions",
   registry: "Registry",
   rules: "Rules",
   learnings: "Learnings",

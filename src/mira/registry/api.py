@@ -11,9 +11,9 @@ same 404 for a protected object as for a missing one.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from mira.registry.access import (
@@ -123,6 +123,16 @@ def _call(fn: Any, *args: Any, **kwargs: Any) -> Any:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
+def _with_agents(reg: Any, items: list[dict], ctx: AccessContext) -> list[dict]:
+    """Add ``agent_attribution`` (owner, agent, where; ``None`` when unrecorded)."""
+    from mira.registry.provenance import ProvenanceStore
+
+    summaries = ProvenanceStore(reg).agent_summaries(items, ctx)
+    for obj in items:
+        obj["agent_attribution"] = summaries.get(obj["id"])
+    return items
+
+
 @router.get("/queue")
 def queue(request: Request) -> list[dict]:
     return _reg().queue(_access(request))
@@ -131,37 +141,62 @@ def queue(request: Request) -> list[dict]:
 @router.get("/objects")
 def search(
     request: Request,
+    response: Response,
     q: str = "",
-    kind: str | None = None,
+    kind: Annotated[list[str] | None, Query()] = None,
     status: str | None = None,
     concept: str | None = None,
     repo: str | None = None,
     path: str | None = None,
     symbol: str | None = None,
+    who: str | None = None,
     limit: int = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[dict]:
-    return _call(
-        _reg().search,
-        q,
-        kind=kind,
-        concept=concept,
-        repo=repo,
-        path=path,
-        symbol=symbol,
-        statuses=[status] if status else None,
-        limit=limit,
-        access=_access(request),
-    )
+    """One page of matching records; ``X-Total-Count`` carries the full match count.
+
+    ``kind`` may repeat to match any of several kinds. ``who`` is ``person``,
+    ``agent`` or ``unknown`` (see ``WHO_FILTERS``). Each item carries the
+    visible ``concepts`` it belongs to. The body stays a plain list so callers
+    that read only the first page keep working.
+    """
+    reg = _reg()
+    ctx = _access(request)
+    filters: dict[str, Any] = {
+        "kinds": kind or None,
+        "concept": concept,
+        "repo": repo,
+        "path": path,
+        "symbol": symbol,
+        "statuses": [status] if status else None,
+        "who": who,
+        "access": ctx,
+    }
+    items, _ = _call(reg.search_page, q, limit=limit, offset=offset, **filters)
+    total = _call(reg.search_count, q, **filters)
+    response.headers["X-Total-Count"] = str(total)
+    titles = reg.concept_titles([o["id"] for o in items], ctx)
+    for obj in items:
+        obj["concepts"] = titles.get(obj["id"], [])
+    return _with_agents(reg, items, ctx)
+
+
+@router.get("/decision-counts")
+def decision_counts(request: Request) -> dict:
+    """Tile counts and repository choices for the Decisions page."""
+    return _reg().decision_counts(_access(request))
 
 
 @router.get("/objects/{object_id}")
 def detail(object_id: str, request: Request) -> dict:
-    return _call(_reg().detail, object_id, _access(request))
+    reg, ctx = _reg(), _access(request)
+    return _with_agents(reg, [_call(reg.detail, object_id, ctx)], ctx)[0]
 
 
 @router.get("/objects/{object_id}/chain")
 def chain(object_id: str, request: Request) -> list[dict]:
-    return _call(_reg().chain, object_id, _access(request))
+    reg, ctx = _reg(), _access(request)
+    return _with_agents(reg, _call(reg.chain, object_id, ctx), ctx)
 
 
 @router.get("/objects/{object_id}/history")

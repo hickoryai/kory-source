@@ -29,7 +29,7 @@ from typing import Any
 
 from mira.registry import access as _access
 from mira.registry.access import AccessContext, CorpusPolicy
-from mira.registry.attribution import Attribution
+from mira.registry.attribution import Attribution, normalize_model
 from mira.registry.authority import AUTHORITY_POLICY_VERSION
 from mira.registry.model import NotFound, RegistryError
 
@@ -88,6 +88,66 @@ ATTRIBUTION_COLS = (
     "corpus_id",
     "created_at",
 )
+
+
+# Product names for the provider families ``attribution.normalize_model`` emits.
+_AGENT_BRANDS = {"anthropic": "Claude", "google": "Gemini", "openai": "OpenAI"}
+_OWNER_ROLES = ("invoking_actor", "director")
+_AGENT_ROLES = ("decision_author", "source_account")
+
+
+def _agent_name(provider_family: str | None, *labels: str | None) -> str | None:
+    """A product name from a normalized family, else the first label as given."""
+    if provider_family in _AGENT_BRANDS:
+        return _AGENT_BRANDS[provider_family]
+    for label in labels:
+        family = normalize_model(label)["provider_family"]
+        if family in _AGENT_BRANDS:
+            return _AGENT_BRANDS[family]
+    return next((label.strip() for label in labels if label and label.strip()), None)
+
+
+def summarize_agent(rows: list[dict], record_model: str = "") -> dict[str, str | None]:
+    """Whose agent wrote a record, which agent, and where it ran.
+
+    Reads only stored attribution values. ``owner`` comes from a human
+    ``invoking_actor`` or ``director`` row; ``agent`` from a bot or automation
+    ``decision_author`` or ``source_account`` row, else the record's own model;
+    ``where`` from the client or environment label as the source gave it. A
+    value nobody recorded stays ``None``; nothing is inferred from names.
+    """
+
+    def pick(roles: tuple[str, ...], kinds: tuple[str, ...]) -> list[dict]:
+        return [
+            r
+            for role in roles
+            for r in rows
+            if r.get("role") == role and r.get("actor_kind") in kinds
+        ]
+
+    owner = None
+    for r in pick(_OWNER_ROLES, ("human",)):
+        owner = (r.get("normalized_identity") or r.get("original_identity") or "").strip() or None
+        if owner:
+            break
+    agent = None
+    agent_rows = pick(_AGENT_ROLES, ("bot", "automation"))
+    for r in agent_rows:
+        agent = _agent_name(
+            r.get("provider_family"), r.get("original_model"), r.get("original_bot")
+        )
+        if agent:
+            break
+    if agent is None:
+        agent = _agent_name(None, record_model) if record_model else None
+    where = None
+    for r in [*agent_rows, *pick(_OWNER_ROLES, ("human",))]:
+        where = (r.get("original_client") or r.get("original_environment") or "").strip() or None
+        if where:
+            break
+    return {"owner": owner, "agent": agent, "where": where}
+
+
 EVIDENCE_ROLES = ("statement", "directive", "approval", "correction", "realization", "support")
 AVAILABILITY = ("available", "deleted", "unavailable")
 ANCHOR_STATUSES = (
@@ -596,6 +656,41 @@ class ProvenanceStore:
         for r in rows:
             r["field_states"] = _load(r["field_states"]) or {}
         return rows
+
+    def agent_summaries(
+        self, objects: Iterable[dict], access: AccessContext | None
+    ) -> dict[str, dict[str, str | None]]:
+        """``summarize_agent`` for many records in two queries, readable rows only.
+
+        A record's rows are those written for it, plus corpus rows on the
+        evidence its quotes cite (the same rows ``attributions`` returns).
+        Rows come oldest first, then by id, so the same row wins every time.
+        """
+        objs = list(objects)
+        ids = list(dict.fromkeys(o["id"] for o in objs))
+        if not ids:
+            return {}
+        marks = ", ".join("?" for _ in ids)
+        cols = ", ".join(f"a.{c}" for c in ATTRIBUTION_COLS)
+        by_object: dict[str, list[dict]] = {i: [] for i in ids}
+        direct = self._rows(
+            f"SELECT a.object_id, {cols} FROM registry_attributions a "
+            f"WHERE a.object_id IN ({marks}) ORDER BY a.created_at, a.attribution_id",
+            ids,
+            ("owner_id", *ATTRIBUTION_COLS),
+            access,
+        )
+        shared = self._rows(
+            f"SELECT DISTINCT e.object_id, {cols} FROM registry_decision_evidence e "
+            "JOIN registry_attributions a ON a.evidence_id = e.evidence_id AND a.object_id = '' "
+            f"WHERE e.object_id IN ({marks}) ORDER BY a.created_at, a.attribution_id",
+            ids,
+            ("owner_id", *ATTRIBUTION_COLS),
+            access,
+        )
+        for row in [*direct, *shared]:
+            by_object[row["owner_id"]].append(row)
+        return {o["id"]: summarize_agent(by_object[o["id"]], o.get("model") or "") for o in objs}
 
     def anchor_evidence(self, object_id: str, access: AccessContext | None) -> list[dict]:
         cols = (
