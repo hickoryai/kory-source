@@ -502,37 +502,77 @@ class SetupRequest(BaseModel):
     index_mode: str  # "full" or "light"
 
 
-async def _run_initial_indexing(default_mode: str) -> None:
-    """Index repos that `complete_setup` just enabled.
+_INDEXABLE_STATUSES = ("pending", "indexing")
 
-    Filtering on ``status`` is what scopes this to "just this setup batch" —
-    a bare ``index_mode != 'none'`` filter would re-index every previously
-    ready repo every time a new install lands.
+
+def _wants_initial_index(record: RepoRecord | None) -> bool:
+    """True when a repo still needs its first index.
+
+    ``index_mode == 'none'`` is an explicit opt-out from setup; ``ready``,
+    ``empty`` and ``failed`` rows already ran, so they never re-index here.
+    """
+    return (
+        record is not None and record.index_mode != "none" and record.status in _INDEXABLE_STATUSES
+    )
+
+
+async def _run_initial_indexing(
+    default_mode: str, only: set[tuple[str, str, str]] | None = None
+) -> None:
+    """Index repos that still need their first index.
+
+    Called after ``complete_setup`` enables repos, when a GitHub installation
+    adds repos, and once at server start for repos left pending. ``only``
+    limits the run to ``(platform, owner, repo)`` keys.
+
+    Filtering on ``status`` is what scopes this to "just this batch" — a bare
+    ``index_mode != 'none'`` filter would re-index every previously ready repo
+    every time a new install lands. Each repo is re-checked right before it
+    starts, so overlapping runs never index the same repo twice.
     """
     from mira.index.status import tracker
 
     repos = _app_db.list_repos()
-    to_index = [r for r in repos if r.index_mode != "none" and r.status in ("pending", "indexing")]
+    to_index = [
+        r
+        for r in repos
+        if _wants_initial_index(r) and (only is None or (r.platform, r.owner, r.repo) in only)
+    ]
 
     if not to_index:
         return
 
-    # Resolve a GitHub token once (used for github repos). GitLab repos use
-    # MIRA_GITLAB_TOKEN instead — each repo gets a fetcher for its platform.
-    github_token = os.environ.get("GITHUB_TOKEN", "")
-    if not github_token and any(r.platform == "github" for r in to_index):
-        try:
+    # GitHub repos use GITHUB_TOKEN or a token for their own App
+    # installation. GitLab repos use MIRA_GITLAB_TOKEN instead — each repo
+    # gets a fetcher for its platform.
+    github_env_token = os.environ.get("GITHUB_TOKEN", "")
+    github_tokens: dict[int, str] = {}
+    github_auth = None
+    if not github_env_token:
+        app_id = os.environ.get("MIRA_GITHUB_APP_ID", "")
+        private_key = os.environ.get("MIRA_GITHUB_PRIVATE_KEY", "")
+        if app_id and private_key:
             from mira.platforms.github.auth import GitHubAppAuth
 
-            app_id = os.environ.get("MIRA_GITHUB_APP_ID", "")
-            private_key = os.environ.get("MIRA_GITHUB_PRIVATE_KEY", "")
-            if app_id and private_key:
-                auth = GitHubAppAuth(app_id=app_id, private_key=private_key)
-                gh = next((r for r in to_index if r.platform == "github"), None)
-                if gh and gh.installation_id:
-                    github_token = await auth.get_installation_token(gh.installation_id)
-        except Exception as exc:
-            logger.warning("Failed to get GitHub token for indexing: %s", exc)
+            github_auth = GitHubAppAuth(app_id=app_id, private_key=private_key)
+
+    async def _github_token(installation_id: int) -> str:
+        if github_env_token:
+            return github_env_token
+        if github_auth is None or not installation_id:
+            return ""
+        if installation_id not in github_tokens:
+            try:
+                github_tokens[installation_id] = await github_auth.get_installation_token(
+                    installation_id
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to get GitHub token for installation %d: %s", installation_id, exc
+                )
+                github_tokens[installation_id] = ""
+        return github_tokens[installation_id]
+
     gitlab_token = os.environ.get("MIRA_GITLAB_TOKEN", "")
     forgejo_token = os.environ.get("MIRA_FORGEJO_TOKEN", "")
 
@@ -549,23 +589,37 @@ async def _run_initial_indexing(default_mode: str) -> None:
         # Runs as a fire-and-forget task: without this, the error is lost and
         # every repo in the batch stays "indexing" until a restart.
         logger.exception("Initial indexing setup failed")
+        active = {j.repo for j in tracker.get_active()}
         for r in to_index:
+            if f"{r.owner}/{r.repo}" in active:
+                continue  # another run owns this repo's status
             _app_db.set_repo_status(r.owner, r.repo, "failed", error=str(exc), platform=r.platform)
         return
 
-    for repo_record in to_index:
-        owner, repo, platform = repo_record.owner, repo_record.repo, repo_record.platform
+    for queued in to_index:
+        owner, repo, platform = queued.owner, queued.repo, queued.platform
         full_name = f"{owner}/{repo}"
-        token = (
-            gitlab_token
-            if platform == "gitlab"
-            else (forgejo_token if platform == "forgejo" else github_token)
-        )
+        if platform == "gitlab":
+            token = gitlab_token
+        elif platform == "forgejo":
+            token = forgejo_token
+        else:
+            token = await _github_token(queued.installation_id)
         if not token:
             # No usable token for this platform — leave it pending instead of
             # crashing on an empty auth header.
             logger.warning("Skipping initial index of %s — no %s token", full_name, platform)
             continue
+        # Another run (setup, an installation webhook, the Index button) may
+        # have indexed or started this repo since the batch was listed. The
+        # check and ``tracker.start`` run with no await between them, so two
+        # runs cannot both claim the repo.
+        repo_record = _app_db.get_repo(owner, repo, platform=platform)
+        if not _wants_initial_index(repo_record) or any(
+            j.repo == full_name for j in tracker.get_active()
+        ):
+            continue
+        assert repo_record is not None
         try:
             _app_db.set_repo_status(owner, repo, "indexing", platform=platform)
             tracker.start(full_name)
