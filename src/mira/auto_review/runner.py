@@ -36,7 +36,13 @@ from mira.auto_review.incremental import carry_findings
 from mira.auto_review.poster import ReviewPostDeferred, post_if_current, review_routing_context
 from mira.auto_review.result_codec import load_result
 from mira.auto_review.reviewer_routing import commit_companies, legacy_company, review_routing
-from mira.auto_review.store import AutoReviewRequest, AutoReviewStore, AutoReviewWork
+from mira.auto_review.store import (
+    PROVIDER_ERROR_CODE,
+    AutoReviewRequest,
+    AutoReviewStore,
+    AutoReviewWork,
+)
+from mira.exceptions import LLMError, MiraError
 from mira.registry.review_decisions import attach_review_decisions, without_decision_pass
 from mira.review_api.snapshot import (
     FrozenSnapshot,
@@ -436,9 +442,13 @@ async def execute_request(
         raise
     except SnapshotError as exc:
         store.mark_skipped(req.id, exc.code, str(exc))
-    except Exception:
+    except Exception as exc:
         logger.exception("auto review %s failed", req.id)
-        store.mark_skipped(req.id, "review_failed", "review_failed")
+        if _provider_outage(exc):
+            message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
+            store.mark_skipped(req.id, PROVIDER_ERROR_CODE, message)
+        else:
+            store.mark_skipped(req.id, "review_failed", "review_failed")
     finally:
         review_routing_context.reset(routing_token)
         review_skill_line.reset(skill_token)
@@ -449,6 +459,41 @@ async def execute_request(
             time.monotonic() - started,
             final.state if final else "missing",
         )
+
+
+# Provider failures that can clear by themselves: no free seat, a workstation
+# outage, a failed or timed-out completion. A bad configuration, a pinned-model
+# mismatch or an unusable reply is not listed and stays ``review_failed``.
+_TRANSIENT_LLM_CODES = frozenset(
+    {
+        "kory_seat_exhausted",
+        "kory_workstation_outage",
+        "kory_failed",
+        "kory_timeout",
+        "codex_timeout",
+    }
+)
+_TRANSIENT_ROUTER_KINDS = frozenset(
+    {"seat_exhausted", "workstation_outage", "router_failed", "timeout"}
+)
+
+
+def _provider_outage(exc: BaseException) -> bool:
+    """True when ``exc`` or an exception it wraps is a transient provider failure."""
+    from mira.llm.kory import RouterTransportError
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, TimeoutError):
+            return True
+        if isinstance(current, LLMError) and current.code in _TRANSIENT_LLM_CODES:
+            return True
+        if isinstance(current, RouterTransportError) and current.kind in _TRANSIENT_ROUTER_KINDS:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 async def _review(

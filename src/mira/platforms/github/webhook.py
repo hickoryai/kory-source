@@ -479,6 +479,11 @@ def _auto_review_status(payload: dict[str, Any]) -> str | None:
     from mira.auto_review.store import AutoReviewStore
 
     store = AutoReviewStore(_get_app_db())
+    previous_head_sha = (
+        str(payload.get("before") or "").strip()
+        if str(payload.get("action") or "") == "synchronize"
+        else ""
+    )
     prior = store.latest_posted_head("github", owner, repo, number, exclude_sha=head_sha)
     inserted_any = False
     for role, skill in jobs_for(prior is not None):
@@ -496,6 +501,9 @@ def _auto_review_status(payload: dict[str, Any]) -> str | None:
             # A head whose review was skipped without posting gets a fresh
             # request on the next pull request event instead of staying unreviewed.
             revive_unposted=True,
+            # A push names the head it replaced. When that is the newest head on
+            # record, a force-push went back to this head and it is current.
+            previous_head_sha=previous_head_sha,
             # An unchanged head with a posted 5/5 review is final. Only a push
             # changes the head, so only a push is reviewed again.
             unless_final=str(payload.get("action") or "") != "synchronize",

@@ -40,6 +40,32 @@ INTERRUPT_CAP_MESSAGE = (
     f"skipped after {MAX_INTERRUPTIONS} interrupted attempts; this head is not retried again"
 )
 
+# A transient GitHub write failure that outlasted the posting retry window.
+POST_TRANSIENT_FAILED_CODE = "post_transient_failed"
+# The review stopped on a model provider outage, exhaustion or timeout.
+PROVIDER_ERROR_CODE = "provider_error"
+
+# Skip codes a later pull request event may retry. Each one is an outage, a
+# timeout or a race that can clear by itself, so a fresh request can succeed.
+# Every other code, such as ``write_blocked``, ``diff_unavailable``,
+# ``post_failed`` (a GitHub 4xx), ``review_failed``, ``internal_error`` or
+# ``interrupted_retry_cap``, would fail the same way again, so its head stays
+# skipped until a push brings a new head.
+RETRYABLE_SKIP_CODES = frozenset(
+    {
+        POST_TRANSIENT_FAILED_CODE,
+        # Posting or head adoption lost a race with a push within its budget.
+        "post_retry_exhausted",
+        # A GitHub read failed with a 5xx, rate limit or connection error.
+        "github_unavailable",
+        PROVIDER_ERROR_CODE,
+        # The review ran past its deadline, usually a slow provider.
+        "deadline_exceeded",
+        # An operator paused automatic reviews; the head can run once resumed.
+        "paused",
+    }
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS auto_review_requests (
     id TEXT PRIMARY KEY,
@@ -389,6 +415,7 @@ class AutoReviewStore:
         role: str = "opinion",
         skill: str = "",
         revive_unposted: bool = False,
+        previous_head_sha: str = "",
         unless_final: bool = False,
     ) -> tuple[AutoReviewRequest, bool]:
         """Insert one row per head and role. A duplicate delivery returns that row.
@@ -398,10 +425,18 @@ class AutoReviewStore:
         running. The other role is not superseded. Posted heads stay.
 
         ``revive_unposted`` is for pull request events. A head of this role
-        that ended ``skipped`` without a posted review is queued again as a
-        fresh request with a new id, and counts as inserted, unless a newer
-        head of this pull request and role exists. A queued,
-        running, posted, or superseded head is still deduplicated.
+        that ended ``skipped`` without a posted review, with a code in
+        ``RETRYABLE_SKIP_CODES``, is queued again as a fresh request with a
+        new id, and counts as inserted. A head skipped for any other code
+        stays skipped. A queued, running, posted, or superseded head is still
+        deduplicated.
+
+        A late delivery for an older head is not revived when a newer head of
+        this pull request and role exists. ``previous_head_sha`` is the head
+        the event moved the pull request from (a push's ``before``). When it
+        is the newest other head on record, the event is newer than that row:
+        the pull request was force-pushed back to this head, which is current,
+        so it is revived.
 
         ``unless_final`` is for pull request events that are not a push. A
         head that already has a posted review showing ``Confidence: 5/5``,
@@ -450,22 +485,28 @@ class AutoReviewStore:
             superseded_by_newer = False
             if not inserted and revive_unposted:
                 # A late delivery for an older head must not take over from a
-                # newer head of this pull request and role, whatever its state.
+                # newer head of this pull request and role, whatever its state,
+                # unless the event moved the pull request from the newest head.
                 cur.execute(
-                    "SELECT 1 FROM auto_review_requests AS old "  # noqa: S608
+                    "SELECT newer.head_sha FROM auto_review_requests AS old "  # noqa: S608
                     "JOIN auto_review_requests AS newer "
                     "ON newer.platform = old.platform AND newer.owner = old.owner "
                     "AND newer.repo = old.repo AND newer.pr_number = old.pr_number "
                     "AND newer.role = old.role AND newer.head_sha != old.head_sha "
                     "AND newer.created_at > old.created_at "
                     "WHERE old.platform = ? AND old.owner = ? AND old.repo = ? "
-                    "AND old.pr_number = ? AND old.head_sha = ? AND old.role = ? LIMIT 1",
+                    "AND old.pr_number = ? AND old.head_sha = ? AND old.role = ? "
+                    "ORDER BY newer.created_at DESC, newer.id DESC LIMIT 1",
                     (platform, owner, repo, pr_number, head_sha, role),
                 )
-                superseded_by_newer = cur.fetchone() is not None
+                newest = cur.fetchone()
+                superseded_by_newer = newest is not None and not (
+                    previous_head_sha and str(newest[0]) == previous_head_sha
+                )
             if not inserted and revive_unposted and not superseded_by_newer:
+                retryable = sorted(RETRYABLE_SKIP_CODES)
                 cur.execute(
-                    "UPDATE auto_review_requests SET id = ?, state = 'queued', "
+                    "UPDATE auto_review_requests SET id = ?, state = 'queued', "  # noqa: S608
                     "base_sha = ?, title = ?, installation_id = ?, skill = ?, "
                     "posted_review_id = '', error_code = '', error_message = '', "
                     "lease_owner = '', lease_expires_at = 0, created_at = ?, updated_at = ?, "
@@ -474,7 +515,8 @@ class AutoReviewStore:
                     "retry_at = 0, retry_result_json = '' "
                     "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
                     "AND head_sha = ? AND role = ? AND state = 'skipped' "
-                    "AND posted_review_id = ''",
+                    "AND posted_review_id = '' "
+                    f"AND error_code IN ({', '.join('?' for _ in retryable)})",
                     (
                         request_id,
                         base_sha,
@@ -489,6 +531,7 @@ class AutoReviewStore:
                         pr_number,
                         head_sha,
                         role,
+                        *retryable,
                     ),
                 )
                 inserted = cur.rowcount == 1
