@@ -157,6 +157,9 @@ function metaLine(obj: RegistryObject): string {
   return parts.join(" · ")
 }
 
+/** One page of the list, with the offset of the rows it holds. */
+type DecisionPage = Awaited<ReturnType<typeof registryApi.decisions>> & { offset: number }
+
 const count = (n: number | undefined) => (n ?? 0).toLocaleString("en-US")
 
 function Tile({ value, label, failed }: { value: number | undefined; label: string; failed: boolean }) {
@@ -235,14 +238,33 @@ export function DecisionsPage() {
     offset,
   }
   const counts = useAsync(() => registryApi.decisionCounts(), [refreshKey])
+  // Identifies the newest page request, so a stale one cannot move the offset.
+  const pageRun = useRef(0)
+  // The page a step back already fetched, reused when the offset change re-runs the query.
+  const steppedBack = useRef<{ key: string; page: DecisionPage } | null>(null)
   const page = useAsync(async () => {
+    const run = ++pageRun.current
+    const key = JSON.stringify([q, kind, status, who, repo, offset, refreshKey])
+    const stepped = steppedBack.current
+    steppedBack.current = null
+    if (stepped && stepped.key === key) return stepped.page
     const result = await registryApi.decisions(query)
     // An action can empty the page being shown (e.g. retiring its only row).
     // Step back to the last page that still has records instead.
     if (result.items.length === 0 && offset > 0 && result.total > 0) {
       const lastStart = Math.floor((result.total - 1) / PAGE_SIZE) * PAGE_SIZE
       const back = await registryApi.decisions({ ...query, offset: lastStart })
-      return { ...back, offset: lastStart }
+      const shownPage = { ...back, offset: lastStart }
+      // Move the offset too, so later approve, reject or retire refreshes
+      // fetch this page directly instead of the emptied one first.
+      if (run === pageRun.current && lastStart !== offset) {
+        steppedBack.current = {
+          key: JSON.stringify([q, kind, status, who, repo, lastStart, refreshKey]),
+          page: shownPage,
+        }
+        setOffset(lastStart)
+      }
+      return shownPage
     }
     return { ...result, offset: result.items.length === 0 ? 0 : offset }
   }, [q, kind, status, who, repo, offset, refreshKey])
