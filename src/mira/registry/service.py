@@ -1911,8 +1911,10 @@ class Registry:
         approved; until then the link is proposed and blocks approval. The
         cycle check covers the union of ``supersedes`` and ``corrects``.
 
-        With ``owner``, the owner's matched message is the approval of the
-        link and of the replaced record's new version.
+        With ``owner`` (the owner's own words asking for it), the link is
+        active and the old record is replaced now, even while the new one is
+        proposed; the new record keeps its status. The owner's matched message
+        is the approval of the link and of the replaced record's new version.
         """
         return self._ancestry_link(new_id, old_id, "supersedes", actor, access, owner)
 
@@ -1940,7 +1942,11 @@ class Registry:
                 raise RegistryError(f"{old_id} is already {old['status']}")
             if new["status"] not in ("proposed", "approved"):
                 raise RegistryError(f"{new_id} is {new['status']}")
-            applied = old["status"] == "proposed" or new["status"] == "approved"
+            # The owner's own words replace the old record now, whatever the new
+            # record's status; the new record keeps its own status.
+            applied = (
+                old["status"] == "proposed" or new["status"] == "approved" or owner is not None
+            )
             with self._ancestry_guard():
                 self._add_rel(
                     new_id, old_id, type, actor, status="active" if applied else "proposed"
@@ -1949,14 +1955,11 @@ class Registry:
                 # the owner's own words asking for it.
                 approval = self._latest_approval(new_id) if applied else ""
                 if owner is not None:
-                    approval = ""
-                    if applied:
-                        self._replace(old, actor, owner)
-                        approval = self._current_words(old_id)
-                    if not approval:
-                        approval = self._owner_approved(
-                            self.get(old_id), "supersede_requested", actor, owner
-                        )
+                    self._replace(old, actor, owner)
+                    # A concurrent retirement stands; the words still go on record.
+                    approval = self._current_words(old_id) or self._owner_approved(
+                        self.get(old_id), "supersede_requested", actor, owner
+                    )
                 self._rel_receipt(
                     new_id,
                     old_id,

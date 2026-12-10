@@ -127,18 +127,37 @@ async def test_supersede_on_owner_words_retires_the_proposal_and_stores_the_word
     assert receipts(reg, new, "supersedes") == [("recorded active", evidence[0])]
 
 
-async def test_supersede_of_an_approved_decision_records_the_words_on_it(reg):
+async def test_owner_words_supersede_an_approved_record_with_a_proposed_replacement(reg):
     old = await decision(reg, "Retry three times", "b1")
     reg.approve(old, AUTHOR)
     new = await decision(reg, "Retry five times", "b2")
     out = await owner_call("supersede_decision", {"new_id": new, "old_id": old})
-    # The lifecycle is unchanged: the link waits for the new decision's approval.
-    assert out["applied"] is False and out["old"]["status"] == "approved"
-    _, evidence = current_version(reg, old)
+    assert out["applied"] is True
+    assert out["old"]["status"] == "superseded"
+    assert out["new"]["status"] == "proposed"
+    [edge] = reg.relationships(new, type="supersedes")
+    assert edge["status"] == "active"
+    status, evidence = current_version(reg, old)
+    assert status == "superseded" and len(evidence) == 2
     assert_owner_words(reg, evidence[0], old)
-    assert receipts(reg, new, "supersedes") == [("recorded proposed", evidence[0])]
-    # Words on a record are not the newer side's approval.
+    assert receipts(reg, new, "supersedes") == [("recorded active", evidence[0])]
+    # Words on the old record are not the newer side's approval.
     assert reg._latest_approval(new) == ""
+    # The replacement is still approved the usual way, and the old record stays replaced.
+    assert reg.approve(new, AUTHOR)["status"] == "approved"
+    assert reg.get(old)["status"] == "superseded"
+
+
+async def test_without_owner_words_an_approved_record_waits_for_the_replacement(reg):
+    old = await decision(reg, "Retry three times", "b1")
+    reg.approve(old, AUTHOR)
+    new = await decision(reg, "Retry five times", "b2")
+    result = await call("supersede_decision", {"new_id": new, "old_id": old})
+    assert result["isError"] is False
+    assert result["structuredContent"]["applied"] is False
+    assert reg.get(old)["status"] == "approved"
+    [edge] = reg.relationships(new, type="supersedes")
+    assert edge["status"] == "proposed"
 
 
 @pytest.mark.parametrize(("choice", "status"), [("supersede", "approved"), ("keep", "rejected")])
