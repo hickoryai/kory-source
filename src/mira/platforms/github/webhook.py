@@ -1033,12 +1033,33 @@ async def _count_files_for_repos(
             logger.warning("Failed to count files for %s: %s", full_name, exc)
 
 
+def _queue_initial_index(only: set[tuple[str, str, str]] | None = None) -> None:
+    """Start a background first index for repos that still need one.
+
+    Every connected repository indexes on its own; nobody has to click Index.
+    ``only`` limits the run to ``(platform, owner, repo)`` keys; ``None``
+    covers every pending repo. Repos already indexing, ready, or opted out
+    with ``index_mode='none'`` are skipped by the job itself.
+    """
+    import asyncio
+
+    from mira.dashboard.api import _run_initial_indexing
+
+    task = asyncio.create_task(_run_initial_indexing("full", only=only))
+    _INDEX_TASKS.add(task)
+    task.add_done_callback(_INDEX_TASKS.discard)
+
+
+# Strong references so fire-and-forget index runs aren't garbage collected.
+_INDEX_TASKS: set[Any] = set()
+
+
 async def handle_installation(
     payload: dict[str, Any],
     app_auth: GitHubAppAuth,
     bot_name: str,
 ) -> None:
-    """Handle installation.created — register all repos (no indexing until user confirms)."""
+    """Handle installation.created — register all repos and start indexing them."""
     installation_id: int = payload.get("installation", {}).get("id", 0)
     repos = payload.get("repositories", [])
 
@@ -1056,6 +1077,7 @@ async def handle_installation(
 
     try:
         app_db = _get_app_db()
+        registered: set[tuple[str, str, str]] = set()
         for repo_info in repos:
             full_name = repo_info.get("full_name", "")
             if "/" not in full_name:
@@ -1064,13 +1086,15 @@ async def handle_installation(
             app_db.register_repo(owner, repo, installation_id)
             if "private" in repo_info:
                 app_db.set_repo_visibility(owner, repo, bool(repo_info["private"]))
-            logger.info("Registered repo %s (pending indexing)", full_name)
+            registered.add(("github", owner, repo))
+            logger.info("Registered repo %s (queued for indexing)", full_name)
 
         # Count files in background — no LLM, just GitHub API
         import asyncio
 
         asyncio.create_task(_count_files_for_repos(app_auth, installation_id, repos))
         _schedule_contributor_backfill(app_auth, installation_id, repos)
+        _queue_initial_index(registered)
 
         # Notify connected clients
         from mira.dashboard.events import bus
@@ -1140,7 +1164,7 @@ async def handle_repos_added(
     app_auth: GitHubAppAuth,
     bot_name: str,
 ) -> None:
-    """Handle installation_repositories.added — register newly added repos."""
+    """Handle installation_repositories.added — register newly added repos and index them."""
     installation_id: int = payload.get("installation", {}).get("id", 0)
     repos = payload.get("repositories_added", [])
 
@@ -1148,6 +1172,7 @@ async def handle_repos_added(
 
     try:
         app_db = _get_app_db()
+        registered: set[tuple[str, str, str]] = set()
         for repo_info in repos:
             full_name = repo_info.get("full_name", "")
             if "/" not in full_name:
@@ -1156,12 +1181,14 @@ async def handle_repos_added(
             app_db.register_repo(owner, repo, installation_id)
             if "private" in repo_info:
                 app_db.set_repo_visibility(owner, repo, bool(repo_info["private"]))
-            logger.info("Registered repo %s (pending indexing)", full_name)
+            registered.add(("github", owner, repo))
+            logger.info("Registered repo %s (queued for indexing)", full_name)
 
         import asyncio
 
         asyncio.create_task(_count_files_for_repos(app_auth, installation_id, repos))
         _schedule_contributor_backfill(app_auth, installation_id, repos)
+        _queue_initial_index(registered)
 
         from mira.dashboard.events import bus
 
@@ -1259,7 +1286,7 @@ def _reconcile_repo_statuses() -> None:
 
     If the actual IndexStore has files for a repo whose row says 'indexing',
     promote the row to 'ready' with the real file count. If the store is
-    empty, demote to 'pending' so the user can retry from the dashboard.
+    empty, demote to 'pending' so the startup pass indexes it again.
     """
     app_db = _get_app_db()
     for r in app_db.list_repos():
@@ -1284,10 +1311,11 @@ def _reconcile_repo_statuses() -> None:
 async def backfill_missing_indexes(
     app_auth: GitHubAppAuth,
 ) -> None:
-    """Register all repos from GitHub App installations.
+    """Register all repos from GitHub App installations, then index pending ones.
 
-    Called at server startup. Only registers repos — does not start indexing.
-    Indexing is user-initiated via the setup page.
+    Called at server startup. After healing crashed ``indexing`` rows and
+    registering every installation repo, queues one first index for every
+    repo still ``pending``. Ready and indexing repos are left alone.
     """
     try:
         # Reconcile any stale 'indexing' rows left over from a previous run
@@ -1331,3 +1359,10 @@ async def backfill_missing_indexes(
         logger.info("Startup: registered %d repo(s)", registered)
     except Exception:
         logger.exception("Error during startup repo registration")
+
+    # Runs even when listing installations failed: repos registered on an
+    # earlier start still need their first index.
+    try:
+        _queue_initial_index()
+    except Exception:
+        logger.exception("Error queuing startup indexing")
