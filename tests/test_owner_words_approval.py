@@ -187,14 +187,34 @@ async def test_link_work_on_owner_words(reg):
     assert_owner_words(reg, eid, work["id"])
 
 
-async def test_link_anchor_on_owner_words_versions_the_decision(reg):
+def words_on_current_version(reg: Registry, oid: str) -> str:
+    [(eid,)] = reg.db.execute(
+        "SELECT a.evidence_id FROM registry_attributions a "
+        "JOIN registry_source_revisions r ON r.evidence_id = a.evidence_id "
+        "JOIN registry_objects o ON o.id = a.object_id "
+        "AND o.decision_revision = a.decision_revision "
+        "WHERE a.object_id = ? AND r.source_type = 'owner_message'",
+        (oid,),
+    )
+    return eid
+
+
+@pytest.mark.parametrize("approve", [False, True])
+async def test_link_anchor_on_owner_words_versions_the_decision(reg, approve):
     oid = await decision(reg, "Retry five times", "b2")
+    if approve:
+        reg.approve(oid, AUTHOR)
+    approval = reg._latest_approval(oid)
+    assert bool(approval) is approve
     before = reg.get(oid)["decision_revision"]
     await owner_call("link_anchor", {"id": oid, "repo": REPO, "path": "src/retry.py"})
     assert reg.get(oid)["decision_revision"] == before + 1
     status, evidence = current_version(reg, oid)
-    assert status == "proposed"
-    assert_owner_words(reg, evidence[0], oid)
+    assert status == ("approved" if approve else "proposed")
+    # Words asking for a code link are stored, but are not the record's approval.
+    assert evidence == []
+    assert_owner_words(reg, words_on_current_version(reg, oid), oid)
+    assert reg._latest_approval(oid) == approval
     assert [a["path"] for a in reg.anchors(oid)] == ["src/retry.py"]
 
 

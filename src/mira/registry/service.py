@@ -1576,10 +1576,18 @@ class Registry:
     # ── durable lifecycle provenance ──────────────────────
 
     _APPROVAL_EVENTS = ("approved", "approved_supersede")
+    # Owner words on these events ask for something else (a code link, a
+    # replacement that could not apply); they are not the record's approval.
+    _REQUEST_EVENTS = ("anchor_linked", "supersede_requested")
     _REALIZATION_EVENTS = ("realization",)
 
     def _lifecycle(
-        self, obj: dict, event: str, actor: Actor | None, owner: Evidence | None = None
+        self,
+        obj: dict,
+        event: str,
+        actor: Actor | None,
+        owner: Evidence | None = None,
+        words_out: list[str] | None = None,
     ) -> str:
         """Append an immutable record of a status or realization change.
 
@@ -1590,16 +1598,24 @@ class Registry:
         evidence id. Claims only; ``actor=None`` is the registry's own automation.
 
         With ``owner`` (the owner's own message, bound by the gateway token), the
-        message is stored too, listed first in the version's approval evidence,
-        and the owner is its ``approver``.
+        message is stored too and the owner is its ``approver``. The message is
+        listed first in the version's approval evidence unless the event is a
+        request (``_REQUEST_EVENTS``), so it never becomes the approval of a
+        record it asks to link or replace. ``words_out`` receives the stored
+        message evidence ids.
         """
         if obj["kind"] not in CLAIM_KINDS:
             return ""
         with self._object_lock(obj["id"]):
-            return self._lifecycle_locked(obj, event, actor, owner)
+            return self._lifecycle_locked(obj, event, actor, owner, words_out)
 
     def _lifecycle_locked(
-        self, obj: dict, event: str, actor: Actor | None, owner: Evidence | None = None
+        self,
+        obj: dict,
+        event: str,
+        actor: Actor | None,
+        owner: Evidence | None = None,
+        words_out: list[str] | None = None,
     ) -> str:
         from mira.registry.attribution import Attribution
         from mira.registry.provenance import ProvenanceStore, SourceRevision
@@ -1642,7 +1658,11 @@ class Registry:
         )
         revision = int(rows[0][0] or 0) + 1
         words = self._owner_words(owner, obj["id"], revision, corpus) if owner else []
-        approval = event in self._APPROVAL_EVENTS or bool(words)
+        if words_out is not None:
+            words_out.extend(words)
+        approval = event in self._APPROVAL_EVENTS or (
+            bool(words) and event not in self._REQUEST_EVENTS
+        )
         appended = store.add_decision_version(
             obj["id"],
             revision=revision,
@@ -1663,7 +1683,7 @@ class Registry:
             raise RegistryError(f"decision version {revision} of {obj['id']} already exists")
         if actor is not None and actor.is_human:
             att = Attribution(
-                "approver" if approval else "reviewer",
+                "approver" if approval or words else "reviewer",
                 eid,
                 obj["id"],
                 revision,
@@ -1738,8 +1758,9 @@ class Registry:
         Returns the evidence id of the owner's message.
         """
         if obj["kind"] in CLAIM_KINDS:
-            self._lifecycle(obj, event, actor, owner)
-            return self._current_words(obj["id"])
+            words: list[str] = []
+            self._lifecycle(obj, event, actor, owner, words)
+            return words[0] if words else ""
         corpus = (obj["corpus_id"], obj["policy_version"])
         revision = int(obj.get("decision_revision") or 0)
         return self._owner_words(owner, obj["id"], revision, corpus)[0]
