@@ -289,9 +289,11 @@ def work_team(obj: dict) -> str:
 
 
 def _work_status_sql(prefix: str = "") -> str:
+    """``work_status`` in SQL. A contains rule uses ``REPLACE``, not ``LIKE '%..%'``:
+    the server drivers read a literal ``%`` as a placeholder."""
     name = f"LOWER(TRIM({prefix}status_name))"
     cases = [
-        f"WHEN {name} LIKE '{p}' THEN '{group}'"
+        f"WHEN REPLACE({name}, '{p.strip('%')}', '') <> {name} THEN '{group}'"
         if "%" in p
         else f"WHEN {name} = '{p}' THEN '{group}'"
         for group, patterns in _STATUS_NAME_RULES
