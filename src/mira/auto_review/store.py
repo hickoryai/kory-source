@@ -390,7 +390,8 @@ class AutoReviewStore:
 
         ``revive_unposted`` is for pull request events. A head of this role
         that ended ``skipped`` without a posted review is queued again as a
-        fresh request with a new id, and counts as inserted. A queued,
+        fresh request with a new id, and counts as inserted, unless a newer
+        head of this pull request and role exists. A queued,
         running, posted, or superseded head is still deduplicated.
 
         ``unless_final`` is for pull request events that are not a push. A
@@ -437,7 +438,23 @@ class AutoReviewStore:
                 ),
             )
             inserted = cur.rowcount == 1
+            superseded_by_newer = False
             if not inserted and revive_unposted:
+                # A late delivery for an older head must not take over from a
+                # newer head of this pull request and role, whatever its state.
+                cur.execute(
+                    "SELECT 1 FROM auto_review_requests AS old "  # noqa: S608
+                    "JOIN auto_review_requests AS newer "
+                    "ON newer.platform = old.platform AND newer.owner = old.owner "
+                    "AND newer.repo = old.repo AND newer.pr_number = old.pr_number "
+                    "AND newer.role = old.role AND newer.head_sha != old.head_sha "
+                    "AND newer.created_at > old.created_at "
+                    "WHERE old.platform = ? AND old.owner = ? AND old.repo = ? "
+                    "AND old.pr_number = ? AND old.head_sha = ? AND old.role = ? LIMIT 1",
+                    (platform, owner, repo, pr_number, head_sha, role),
+                )
+                superseded_by_newer = cur.fetchone() is not None
+            if not inserted and revive_unposted and not superseded_by_newer:
                 cur.execute(
                     "UPDATE auto_review_requests SET id = ?, state = 'queued', "
                     "base_sha = ?, title = ?, installation_id = ?, skill = ?, "

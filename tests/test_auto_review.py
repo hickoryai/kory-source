@@ -2212,3 +2212,36 @@ async def test_posted_four_of_five_head_still_queues_its_gate(
 
     rows = {row.role: row.state for row in store.list_for_head("hickoryai", "hickory-ai", 7, HEAD)}
     assert rows == {"opinion": "posted", "gate": "queued"}
+
+
+def test_late_delivery_for_skipped_older_head_does_not_supersede_newer_head(
+    db: AppDatabase,
+) -> None:
+    store = _store(db)
+    old = _running(store)
+    assert store.mark_skipped(old.id, "review_failed", "boom")
+    newer, inserted = store.enqueue(
+        platform="github",
+        owner="hickoryai",
+        repo="hickory-ai",
+        pr_number=7,
+        head_sha=HEAD_NEXT,
+        base_sha=BASE,
+        installation_id=42,
+    )
+    assert inserted
+
+    row, revived = store.enqueue(
+        platform="github",
+        owner="hickoryai",
+        repo="hickory-ai",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        revive_unposted=True,
+    )
+
+    assert not revived
+    assert (row.id, row.state) == (old.id, "skipped")
+    assert store.get(newer.id).state == "queued"
