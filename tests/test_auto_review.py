@@ -2247,7 +2247,7 @@ def test_late_delivery_for_skipped_older_head_does_not_supersede_newer_head(
     assert store.get(newer.id).state == "queued"
 
 
-def _revive(store: AutoReviewStore, sha: str = HEAD, previous: str = ""):
+def _revive(store: AutoReviewStore, sha: str = HEAD, previous: str = "", event_at: float = 0.0):
     return store.enqueue(
         platform="github",
         owner="hickoryai",
@@ -2258,7 +2258,14 @@ def _revive(store: AutoReviewStore, sha: str = HEAD, previous: str = ""):
         installation_id=42,
         revive_unposted=True,
         previous_head_sha=previous,
+        event_at=event_at,
     )
+
+
+def _iso(epoch: float) -> str:
+    from datetime import UTC, datetime
+
+    return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @pytest.mark.parametrize("code", sorted(RETRYABLE_SKIP_CODES))
@@ -2315,16 +2322,48 @@ def test_force_push_back_to_skipped_older_head_revives_it(db: AppDatabase) -> No
     )
     assert inserted
 
+    later = time.time() + 60
     # Moved from some other head: a late delivery, so the newer head stays.
-    row, revived = _revive(store, previous=BASE)
+    row, revived = _revive(store, previous=BASE, event_at=later)
     assert not revived
     assert row.id == old.id
 
-    # Moved from the newest head: a force-push back, so this head is current.
-    row, revived = _revive(store, previous=HEAD_NEXT)
+    # From the newest head but with no push time or an older one: guard stays closed.
+    for event_at in (0.0, newer.created_at - 60):
+        row, revived = _revive(store, previous=HEAD_NEXT, event_at=event_at)
+        assert not revived
+        assert row.state == "skipped"
+
+    # Moved from the newest head after it was recorded: a force-push back.
+    row, revived = _revive(store, previous=HEAD_NEXT, event_at=later)
     assert revived
     assert row.state == "queued"
     assert store.get(newer.id).state == "superseded"
+
+
+def test_redelivered_push_does_not_revive_the_head_it_left(db: AppDatabase) -> None:
+    store = _store(db)
+    a = _running(store)
+    assert store.mark_skipped(a.id, "provider_error", "seat exhausted")
+    pushed_b = time.time()
+    b = _running(store, sha=HEAD_NEXT)
+    assert store.mark_skipped(b.id, "provider_error", "seat exhausted")
+
+    # Force-push from B back to A.
+    row_a, revived = _revive(store, sha=HEAD, previous=HEAD_NEXT, event_at=time.time() + 60)
+    assert revived
+
+    # The earlier A -> B push is redelivered with its original time.
+    row_b, revived = _revive(store, sha=HEAD_NEXT, previous=HEAD, event_at=pushed_b)
+    assert not revived
+    assert row_b.state == "skipped"
+    assert store.get(row_a.id).state == "queued"
+
+    # A real push from A to B afterwards still queues B.
+    row_b, revived = _revive(store, sha=HEAD_NEXT, previous=HEAD, event_at=time.time() + 120)
+    assert revived
+    assert row_b.state == "queued"
+    assert store.get(row_a.id).state == "superseded"
 
 
 async def test_synchronize_back_to_skipped_head_queues_it_again(
@@ -2335,13 +2374,21 @@ async def test_synchronize_back_to_skipped_head_queues_it_again(
     old = _running(store)
     assert store.mark_skipped(old.id, "github_unavailable", "GitHub returned 502")
     await _dispatch(db, _payload(action="synchronize", sha=HEAD_NEXT), monkeypatch)
+    later = _iso(time.time() + 60)
     late = _payload(action="synchronize")
     late["before"] = BASE
+    late["pull_request"]["updated_at"] = later
     await _dispatch(db, late, monkeypatch)
+    assert store.get(old.id).state == "skipped"
+
+    undated = _payload(action="synchronize")
+    undated["before"] = HEAD_NEXT
+    await _dispatch(db, undated, monkeypatch)
     assert store.get(old.id).state == "skipped"
 
     back = _payload(action="synchronize")
     back["before"] = HEAD_NEXT
+    back["pull_request"]["updated_at"] = later
     status, _ = await _dispatch(db, back, monkeypatch)
 
     assert status == "processing"
@@ -2369,6 +2416,20 @@ def test_provider_outage_classification() -> None:
             raise RuntimeError("engine failed") from inner
     except RuntimeError as wrapped:
         assert _provider_outage(wrapped)
+    try:
+        try:
+            raise TimeoutError
+        except TimeoutError:
+            raise ValueError("bug") from None
+    except ValueError as suppressed:
+        assert not _provider_outage(suppressed)
+    try:
+        try:
+            raise TimeoutError
+        except TimeoutError:
+            raise RuntimeError("cleanup failed")  # noqa: B904
+    except RuntimeError as implicit:
+        assert _provider_outage(implicit)
     assert not _provider_outage(
         NonRetriableLLMError("kory_model_mismatch", requested="a", actual="b")
     )

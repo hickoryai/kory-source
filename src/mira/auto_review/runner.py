@@ -492,7 +492,15 @@ def _provider_outage(exc: BaseException) -> bool:
             return True
         if isinstance(current, RouterTransportError) and current.kind in _TRANSIENT_ROUTER_KINDS:
             return True
-        current = current.__cause__ or current.__context__
+        # An explicit cause always counts. Implicit context counts unless the
+        # raise suppressed it (``from None``), so a deterministic error raised
+        # while handling a timeout is not mistaken for an outage.
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif not current.__suppress_context__:
+            current = current.__context__
+        else:
+            current = None
     return False
 
 

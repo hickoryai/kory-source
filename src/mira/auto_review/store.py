@@ -416,6 +416,7 @@ class AutoReviewStore:
         skill: str = "",
         revive_unposted: bool = False,
         previous_head_sha: str = "",
+        event_at: float = 0.0,
         unless_final: bool = False,
     ) -> tuple[AutoReviewRequest, bool]:
         """Insert one row per head and role. A duplicate delivery returns that row.
@@ -433,10 +434,14 @@ class AutoReviewStore:
 
         A late delivery for an older head is not revived when a newer head of
         this pull request and role exists. ``previous_head_sha`` is the head
-        the event moved the pull request from (a push's ``before``). When it
-        is the newest other head on record, the event is newer than that row:
-        the pull request was force-pushed back to this head, which is current,
-        so it is revived.
+        the event moved the pull request from (a push's ``before``), and
+        ``event_at`` is when the pull request changed (its ``updated_at``).
+        When ``previous_head_sha`` is the newest other head on record and
+        ``event_at`` is after that row was created, the pull request was
+        force-pushed back to this head, which is current, so it is revived. A
+        redelivered older push carries its earlier time, so it fails the time
+        check and the newer head keeps its place. Without ``event_at`` the
+        guard stays closed.
 
         ``unless_final`` is for pull request events that are not a push. A
         head that already has a posted review showing ``Confidence: 5/5``,
@@ -488,7 +493,7 @@ class AutoReviewStore:
                 # newer head of this pull request and role, whatever its state,
                 # unless the event moved the pull request from the newest head.
                 cur.execute(
-                    "SELECT newer.head_sha FROM auto_review_requests AS old "  # noqa: S608
+                    "SELECT newer.head_sha, newer.created_at FROM auto_review_requests AS old "  # noqa: S608
                     "JOIN auto_review_requests AS newer "
                     "ON newer.platform = old.platform AND newer.owner = old.owner "
                     "AND newer.repo = old.repo AND newer.pr_number = old.pr_number "
@@ -500,8 +505,12 @@ class AutoReviewStore:
                     (platform, owner, repo, pr_number, head_sha, role),
                 )
                 newest = cur.fetchone()
+                # ``created_at`` is set only when a row is inserted or revived,
+                # so it marks when that head became the newest one.
                 superseded_by_newer = newest is not None and not (
-                    previous_head_sha and str(newest[0]) == previous_head_sha
+                    previous_head_sha
+                    and str(newest[0]) == previous_head_sha
+                    and event_at > float(newest[1])
                 )
             if not inserted and revive_unposted and not superseded_by_newer:
                 retryable = sorted(RETRYABLE_SKIP_CODES)
