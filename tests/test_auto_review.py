@@ -2448,3 +2448,42 @@ def test_provider_outage_classification() -> None:
             )
     except NonRetriableLLMError as final:
         assert not _provider_outage(final)
+
+
+def test_provider_outage_follows_catch_all_explicit_cause() -> None:
+    from mira.auto_review.runner import _provider_outage
+    from mira.exceptions import LLMError
+    from mira.llm.kory import RouterTransportError
+
+    def raised(outer: BaseException, inner: BaseException, how: str) -> BaseException:
+        try:
+            try:
+                raise inner
+            except BaseException as caught:
+                if how == "cause":
+                    raise outer from caught
+                if how == "none":
+                    raise outer from None
+                raise outer  # noqa: B904
+        except BaseException as final:
+            return final
+
+    outage = RouterTransportError("busy", kind="seat_exhausted")
+    catch_alls = (
+        lambda: LLMError("kory_failed", detail="unknown state"),
+        lambda: RouterTransportError("failed", kind="router_failed"),
+        lambda: RouterTransportError("failed", kind="kory_failed"),
+    )
+    for catch_all in catch_alls:
+        assert _provider_outage(raised(catch_all(), outage, "cause"))
+        assert _provider_outage(raised(catch_all(), TimeoutError(), "cause"))
+        # ``from None`` suppresses the outage; implicit context is not a cause.
+        assert not _provider_outage(raised(catch_all(), outage, "none"))
+        assert not _provider_outage(raised(catch_all(), outage, "implicit"))
+        # A deterministic explicit cause stays deterministic.
+        mismatch = RouterTransportError("wrong", kind="model_mismatch")
+        assert not _provider_outage(raised(catch_all(), mismatch, "cause"))
+        assert not _provider_outage(catch_all())
+    # Nested catch-alls still reach the outage at the bottom.
+    middle = raised(RouterTransportError("mid", kind="router_failed"), outage, "cause")
+    assert _provider_outage(raised(LLMError("kory_failed", detail="outer"), middle, "cause"))
