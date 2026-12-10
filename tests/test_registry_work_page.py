@@ -274,6 +274,33 @@ def test_blocked_means_an_unfinished_blocker(reg):
     assert flags[blocker["id"]] is False
 
 
+def test_links_no_longer_in_force_do_not_count(reg):
+    item = work(reg, "Was blocked and recorded")
+    blocker = work(reg, "Old blocker", status_name="In Progress")
+    d = decision(reg, "Withdrawn link")
+    reg.link_work(blocker["id"], item["id"], "blocks", PERSON)
+    reg.link_work(item["id"], d["id"], "records", PERSON)
+    row = next(o for o in reg.work_page()[0] if o["id"] == item["id"])
+    assert row["blocked"] is True and row["decision_counts"]["proposed"] == 1
+    reg.db.execute(
+        "UPDATE registry_relationships SET status = 'withdrawn' WHERE type IN ('blocks', 'records')"
+    )
+    row = next(o for o in reg.work_page()[0] if o["id"] == item["id"])
+    assert row["blocked"] is False
+    assert row["decision_counts"] == {"in_effect": 0, "proposed": 0}
+    assert item["id"] not in ids(reg.work_page(has_decisions=True)[0])
+
+
+def test_search_words_are_literal_not_like_wildcards(reg):
+    under = work(reg, "Rename user_id")
+    work(reg, "Rename userXid")
+    work(reg, "Plain title")
+    # As a wildcard, "r_i" would also match "userXid". (Every id has a literal "_".)
+    assert ids(reg.work_page(q="r_i")[0]) == [under["id"]]
+    assert ids(reg.work_page(q="user_id")[0]) == [under["id"]]
+    assert reg.work_page(q="%")[0] == []
+
+
 def test_counts_cover_every_page_and_list_the_filter_choices(reg):
     for i in range(3):
         work(reg, f"Done {i}", status_name="Done", ticket=f"ENG-{i}", owner="pat@example.com")
@@ -333,6 +360,17 @@ def test_work_view_lists_ticket_decisions_and_who_wrote_each(reg):
     assert by_id[linked["id"]]["owner"] == "Jordan Patel"
     # No owner on the token: the record says so instead of guessing.
     assert by_id[named["id"]] == {"owner": None, "agent": "OpenAI", "where": None}
+
+
+def test_work_view_leaves_out_ticket_claims_that_are_no_longer_live(reg):
+    item = work(reg, "Only a rejected decision", ticket="ENG-13")
+    rejected = decision(reg, "Drop the cache", ticket="ENG-13")
+    reg.db.execute(
+        "UPDATE registry_objects SET status = 'rejected' WHERE id = ?", (rejected["id"],)
+    )
+    view = _client().get(f"/api/registry/work/{item['id']}").json()
+    assert view["decisions"] == []
+    assert view["work"]["decision_counts"] == {"in_effect": 0, "proposed": 0}
 
 
 # ── whose agent wrote it: every write path ────────────────────────────

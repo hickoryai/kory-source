@@ -255,12 +255,19 @@ _STATUS_LABELS = {
 # Claims a work item records. Requirements have their own section.
 _WORK_DECISION_KINDS = ("decision", "rule", "constraint")
 _WORK_DECISION_STATUSES = ("approved", "proposed")
+# A link counts on the Work page only while it is in force.
+_OPERATIVE_REL = f"r.status NOT IN ({', '.join(repr(s) for s in INACTIVE_REL_STATUSES)})"
 
 
 def _like(value: str, pattern: str) -> bool:
     if pattern.startswith("%") and pattern.endswith("%"):
         return pattern.strip("%") in value
     return value == pattern
+
+
+def _like_escape(text: str) -> str:
+    """``text`` as a literal inside a ``LIKE ... ESCAPE '!'`` pattern."""
+    return text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
 def work_status(obj: dict) -> str:
@@ -2878,14 +2885,15 @@ class Registry:
     def work_view(self, work_id: str, access: AccessContext | None = None) -> dict:
         """Implementation (derived from PR events), verification (evidence only), delivery."""
         ctx = self.work_context(work_id, access)
-        # Claims that name this work's ticket belong to it too, after the linked ones.
+        # Live claims that name this work's ticket belong to it too, after the linked ones.
         linked = {d["id"] for d in ctx["decisions"]}
         if ctx["work"]["ticket"]:
             kinds = ", ".join("?" for _ in _WORK_DECISION_KINDS)
             for claim in self._select_visible(
                 access,
-                f"ticket = ? AND kind IN ({kinds}) ORDER BY created_at, id",
-                (ctx["work"]["ticket"], *_WORK_DECISION_KINDS),
+                f"ticket = ? AND kind IN ({kinds}) AND status IN "
+                f"({', '.join('?' for _ in _WORK_DECISION_STATUSES)}) ORDER BY created_at, id",
+                (ctx["work"]["ticket"], *_WORK_DECISION_KINDS, *_WORK_DECISION_STATUSES),
             ):
                 if claim["id"] not in linked:
                     ctx["decisions"].append(claim)
@@ -3021,8 +3029,8 @@ class Registry:
             where.append(f"{_WORK_STATUS_SQL} = ?")
             params.append(status)
         if team:
-            where.append("UPPER(ticket) LIKE ?")
-            params.append(f"{team.upper()}-%")
+            where.append("UPPER(ticket) LIKE ? ESCAPE '!'")
+            params.append(f"{_like_escape(team.upper())}-%")
         if priority is not None:
             where.append("priority = ?")
             params.append(int(priority))
@@ -3039,7 +3047,8 @@ class Registry:
             recorded = (
                 "(EXISTS (SELECT 1 FROM registry_relationships r JOIN registry_objects t "
                 "ON t.id = r.target_id WHERE r.source_id = registry_objects.id "
-                f"AND r.type = 'records' AND t.status IN ({statuses}) AND {t_pred}) "
+                f"AND r.type = 'records' AND {_OPERATIVE_REL} "
+                f"AND t.status IN ({statuses}) AND {t_pred}) "
                 "OR (registry_objects.ticket <> '' AND EXISTS (SELECT 1 FROM registry_objects t "
                 f"WHERE t.ticket = registry_objects.ticket AND t.kind IN ({kinds}) "
                 f"AND t.status IN ({statuses}) AND {t_pred})))"
@@ -3055,9 +3064,9 @@ class Registry:
         for word in dict.fromkeys(q.lower().split()):
             where.append(
                 "LOWER(title || ' ' || ticket || ' ' || id || ' ' || summary || ' ' || body "
-                "|| ' ' || goal) LIKE ?"
+                "|| ' ' || goal) LIKE ? ESCAPE '!'"
             )
-            params.append(f"%{word}%")
+            params.append(f"%{_like_escape(word)}%")
         return " AND ".join(where), params
 
     def work_page(
@@ -3157,7 +3166,7 @@ class Registry:
             for source, target, status in self.db.execute(
                 "SELECT r.source_id, t.id, t.status FROM registry_relationships r "
                 "JOIN registry_objects t ON t.id = r.target_id "
-                f"WHERE r.type = 'records' AND r.source_id IN ({marks}) "
+                f"WHERE r.type = 'records' AND {_OPERATIVE_REL} AND r.source_id IN ({marks}) "
                 f"AND t.status IN ({statuses}) AND {t_pred}",
                 [*batch, *_WORK_DECISION_STATUSES, *t_params],
             ):
@@ -3193,7 +3202,8 @@ class Registry:
             for target, n in self.db.execute(
                 "SELECT r.target_id, COUNT(*) FROM registry_relationships r "
                 "JOIN registry_objects b ON b.id = r.source_id "
-                f"WHERE r.type = 'blocks' AND r.target_id IN ({marks}) AND b.kind = 'work' "
+                f"WHERE r.type = 'blocks' AND {_OPERATIVE_REL} AND r.target_id IN ({marks}) "
+                "AND b.kind = 'work' "
                 f"AND b.status <> 'retired' AND {status} NOT IN ('done', 'canceled') "
                 f"AND {b_pred} GROUP BY r.target_id",
                 [*batch, *b_params],
