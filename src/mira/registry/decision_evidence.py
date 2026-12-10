@@ -18,6 +18,10 @@ outer whitespace. Offsets are Unicode code points into the original event
 text, end exclusive.
 
 Missing, malformed or untrusted evidence is no match. Nothing here raises.
+
+The same bound chain lets a session change records on the owner's words
+(``OWNER_TOOLS``): the gateway forwards the owner's one matched message under a
+person token for the owner, and ``owner_approval`` checks it is theirs.
 """
 
 from __future__ import annotations
@@ -227,3 +231,34 @@ def attribute(registry: Any, fields: dict, evidence: Evidence | None, access: An
         return match_chain(evidence, spans)
     except Exception:  # noqa: BLE001 - a failed read never blocks the caller
         return None
+
+
+# ── owner approval on a session's change ─────────────────────────────────
+
+# Tools a Kory Code session may run on the owner's behalf when the gateway
+# forwards the owner's own matched message.
+OWNER_TOOLS = frozenset({"supersede_decision", "resolve_conflict", "link_work", "link_anchor"})
+MIN_OWNER_WORDS = 3
+
+
+def _words(text: str) -> int:
+    return sum(any(char.isalpha() for char in word) for word in text.split())
+
+
+def owner_approval(evidence: Evidence | None, actor: Any) -> Evidence | None:
+    """The owner's matched message when it authorizes this caller, else None.
+
+    The gateway matched a quote of at least three words, word for word, in a
+    message of the owner from the session or its parent chain, and mints a
+    person token for that owner binding the message by hash. Kory Source checks
+    the binding (``trusted_evidence``), that the token is a person's, that the
+    forwarded subject is that person, and that each message is one they could
+    have quoted three words from.
+    """
+    if evidence is None or not evidence.events or not getattr(actor, "is_human", False):
+        return None
+    if session_subject(getattr(actor, "sub", "")) != evidence.subject:
+        return None
+    if any(_words(event.text) < MIN_OWNER_WORDS for event in evidence.events):
+        return None
+    return evidence

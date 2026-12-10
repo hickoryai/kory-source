@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Any
 
@@ -445,12 +445,29 @@ class PRReviewProgress:
 
     @property
     def is_complete(self) -> bool:
-        return set(self.total_paths) == set(self.reviewed_paths) | set(self.skipped_paths)
+        return set(self.total_paths) <= set(self.reviewed_paths) | set(self.skipped_paths)
 
     @property
     def remaining_paths(self) -> list[str]:
         done = set(self.reviewed_paths) | set(self.skipped_paths)
         return [p for p in self.total_paths if p not in done]
+
+    def within_total(self) -> PRReviewProgress:
+        """Keep only reviewed and skipped paths that are in ``total_paths``.
+
+        Reviewed and skipped paths accumulate across passes while
+        ``total_paths`` is the latest diff, so a file a later push dropped must
+        not leave the progress incomplete with nothing left to review. A row
+        with no total is returned unchanged.
+        """
+        if not self.total_paths:
+            return self
+        current = set(self.total_paths)
+        return replace(
+            self,
+            reviewed_paths=[p for p in self.reviewed_paths if p in current],
+            skipped_paths=[p for p in self.skipped_paths if p in current],
+        )
 
 
 @dataclass
@@ -1784,7 +1801,7 @@ class AppDatabase:
             skipped_paths=json.loads(row[2]),
             chunk_index=int(row[3]),
             updated_at=float(row[4] or 0),
-        )
+        ).within_total()
 
     def get_last_reviewed_sha(
         self,

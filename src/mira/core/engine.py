@@ -1049,7 +1049,7 @@ class ReviewEngine:
                         reviewed_paths=sorted(new_reviewed),
                         skipped_paths=sorted(new_skipped),
                         chunk_index=(prior.chunk_index + 1) if prior else 1,
-                    ),
+                    ).within_total(),
                     platform=pr_info.platform,
                 )
             except Exception as progress_err:

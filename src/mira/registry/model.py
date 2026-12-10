@@ -108,6 +108,12 @@ class Actor:
     kind: str  # 'human' | 'agent'
     sub: str
     model: str = ""
+    # Optional facts the token's issuer verified about an agent call: the person
+    # whose agent it is, the client it ran in (such as a CLI or an IDE), and its
+    # session. Empty when the issuer did not say; nothing fills them in later.
+    owner: str = ""
+    client: str = ""
+    session: str = ""
 
     @property
     def is_human(self) -> bool:

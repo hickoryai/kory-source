@@ -672,6 +672,8 @@ def _parse_ttl(value: str) -> int:
 )
 @click.option("--sub", required=True, help="The caller's stable id (the token's sub claim)")
 @click.option("--model", default="", help="The agent's model; required for --kind agent")
+@click.option("--owner", default="", help="The person whose agent this is (the owner claim)")
+@click.option("--client", default="", help="Where the agent runs, like a CLI (the client claim)")
 @click.option("--ttl", default="24h", show_default=True, help="Lifetime: 900s, 15m, 24h, 7d")
 @click.option(
     "--secret-env",
@@ -690,6 +692,8 @@ def mint_token_cmd(
     kind: str,
     sub: str,
     model: str,
+    owner: str,
+    client: str,
     ttl: str,
     secret_env: str | None,
     private_key_file: str | None,
@@ -711,7 +715,9 @@ def mint_token_cmd(
         if not key:
             raise click.UsageError(f"{name} is not set")
     try:
-        token = mint_token(kind, sub, model=model, ttl=lifetime, key=key, alg=alg)
+        token = mint_token(
+            kind, sub, model=model, ttl=lifetime, key=key, alg=alg, owner=owner, client=client
+        )
     except AuthError as exc:
         raise click.UsageError(str(exc)) from None
     click.echo(token)

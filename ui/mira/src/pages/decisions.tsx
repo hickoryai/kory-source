@@ -11,16 +11,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import {
-  registryApi,
-  type AgentAttribution,
-  type DecisionQuery,
-  type RegistryObject,
-} from "@/lib/api/registry"
+import { registryApi, type DecisionQuery, type RegistryObject } from "@/lib/api/registry"
 import { useAuth } from "@/lib/auth"
 import { decisionPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
+import { ROBOT, whoOf } from "@/lib/who"
 
 // Kory Source Decisions page (fork-owned; see FORK.md). One searchable list of
 // every decision, rule, constraint and requirement, with who decided each.
@@ -74,38 +70,6 @@ function StatusPill({ status }: { status: string }) {
 
 function kindLabel(kind: string): string {
   return KIND_LABELS[kind] ?? kind
-}
-
-// The robot that marks bot-authored comments; agent records use it too.
-const ROBOT = "🤖"
-
-/**
- * "Owner's Claude agent in Kory Code", from stored attribution only. A missing
- * owner reads "unknown owner"; a missing agent or place is left out, never guessed.
- */
-function agentName(attr: AgentAttribution | null | undefined): string {
-  const where = attr?.where ? ` in ${attr.where}` : ""
-  if (attr?.owner) return `${attr.owner}'s ${attr.agent ? `${attr.agent} agent` : "agent"}${where}`
-  return `${attr?.agent ? `${attr.agent} agent` : "Agent"}${where}, unknown owner`
-}
-
-type Who = { kind: "person" | "agent" | "unknown"; name: string }
-
-/**
- * Who made a record. A person is a human author at the explicit_human tier.
- * An agent author or a bot_proposal tier is an agent. Anything else is
- * unknown. An agent's record never reads as a person's.
- */
-function whoOf(
-  obj: Pick<RegistryObject, "author_kind" | "author" | "authority_tier" | "agent_attribution">,
-): Who {
-  if (obj.author_kind === "agent" || obj.authority_tier === "bot_proposal") {
-    return { kind: "agent", name: agentName(obj.agent_attribution) }
-  }
-  if (obj.author_kind === "human" && obj.authority_tier === "explicit_human") {
-    return { kind: "person", name: obj.author || "A person" }
-  }
-  return { kind: "unknown", name: "Unknown author" }
 }
 
 function whoLabel(obj: RegistryObject): string {

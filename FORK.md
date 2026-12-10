@@ -355,6 +355,8 @@ These files are new and fork-owned:
 - `ui/mira/src/pages/registry.tsx` and `ui/mira/src/lib/api/registry.ts`.
 - `ui/mira/src/pages/decisions.tsx` and `ui/mira/src/lib/decision-links.ts`
   (the Decisions page and its `/decisions/<id>` links).
+- `ui/mira/src/pages/work.tsx` and `ui/mira/src/lib/who.ts` (the Work page and
+  its `/work/<id>` links, and who wrote a record, shared with Decisions).
 - `docs/registry-conflict-gate.md` (the client contract the hickory-ai
   push hook calls).
 - `tests/test_decision_registry.py`, `tests/test_contradiction_gate.py`, and
@@ -673,3 +675,20 @@ Configuration and database code only:
   while both tables are empty, and is left in place.
 - `tests/test_mysql_reconnect.py`, `tests/test_relationship_overrides_db.py`
   and health tests in `tests/test_webhooks.py`.
+
+## PR review progress after a dropped file (HAI-15305)
+
+Reviewed and skipped paths accumulate across review passes, while
+`total_paths` is the latest diff. A file a later push removed must not leave
+the progress incomplete with nothing left to review.
+
+- `src/mira/dashboard/db.py`: `PRReviewProgress.within_total()` keeps only
+  reviewed and skipped paths that are in `total_paths`. A loaded row passes
+  through it, so a row stored before this change heals on read, and
+  `is_complete` means every path in `total_paths` was reviewed or skipped.
+- `src/mira/auto_review/activity.py`: automatic reviews store that progress.
+- `src/mira/core/engine.py` (one line): the legacy reviewer stores that
+  progress. The registry test's `engine.py` cap moves by exactly those 2
+  lines, to 141.
+- Regression tests in `tests/test_auto_review_activity.py` and
+  `tests/test_engine.py`.

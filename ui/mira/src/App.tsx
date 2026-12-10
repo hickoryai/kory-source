@@ -29,6 +29,7 @@ import { ResetUserPasswordPage } from "@/pages/reset-user-password"
 import { UserFormPage } from "@/pages/user-form"
 import { UsersPage } from "@/pages/users"
 import { VulnerabilitiesPage } from "@/pages/vulnerabilities"
+import { WorkPage } from "@/pages/work"
 import { WebhookFormPage } from "@/pages/webhook-form"
 import { WebhooksPage } from "@/pages/webhooks"
 
@@ -212,6 +213,7 @@ export function App() {
           <Route path="packages" element={<PackagesPage />} />
           <Route path="relationships" element={<RelationshipsPage />} />
           <Route path="anchors" element={<AnchorsPage />} />
+          <Route path="work/:workId?" element={<WorkPage />} />
           <Route path="decisions/:objectId?" element={<DecisionsPage />} />
           <Route path="registry" element={<RegistryPage />} />
           <Route path="rules" element={<RulesPage />} />

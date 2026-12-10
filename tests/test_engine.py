@@ -2710,3 +2710,51 @@ class TestAgenticSecurityPass(TestAgenticToolsOnIndexedRepos):
         main_llm.complete_with_tools.assert_called_once()
         assert len(out) == 1
         assert out[0].source_pass == "security"
+
+
+class TestReviewProgressMerge:
+    """The legacy reviewer's progress counts only paths in the latest diff."""
+
+    @pytest.mark.asyncio
+    async def test_dropped_file_does_not_leave_progress_incomplete(self, tmp_path, monkeypatch):
+        from mira.dashboard.db import AppDatabase, PRReviewProgress
+        from mira.models import ReviewResult
+
+        monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+        db = AppDatabase("", admin_password="x")
+        monkeypatch.setattr("mira.dashboard.api._app_db", db)
+        db.upsert_pr_review_progress(
+            PRReviewProgress(
+                owner="o",
+                repo="r",
+                pr_number=1,
+                total_paths=["a.py", "b.py", "dropped.py"],
+                reviewed_paths=["a.py", "dropped.py"],
+                skipped_paths=["b.py"],
+                chunk_index=1,
+            )
+        )
+
+        async def fake_internal(self, diff_text, **kwargs):
+            return ReviewResult(
+                comments=[],
+                summary="",
+                reviewed_paths=["b.py"],
+                skipped_paths=[],
+                total_paths=["a.py", "b.py"],
+            )
+
+        monkeypatch.setattr(ReviewEngine, "_review_diff_internal", fake_internal)
+        provider = TestIncrementalDiff()._provider_with_threads_and_compare(threads=[])
+        engine = ReviewEngine(config=MiraConfig(), llm=AsyncMock(), provider=provider)
+
+        await engine.review_pr("https://github.com/o/r/pull/1")
+
+        progress = db.get_pr_review_progress("o", "r", 1)
+        assert progress is not None
+        assert progress.total_paths == ["a.py", "b.py"]
+        assert progress.reviewed_paths == ["a.py", "b.py"]
+        assert progress.skipped_paths == []
+        assert progress.remaining_paths == []
+        assert progress.is_complete
+        assert progress.chunk_index == 2
