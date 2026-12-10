@@ -202,3 +202,29 @@ async def test_github_token_resolved_per_installation(
 
     tokens = sorted(c.args[1] for c in make_fetcher.call_args_list)
     assert tokens == ["tok-7", "tok-8"]
+
+
+@pytest.mark.asyncio
+async def test_github_token_requested_per_repo_so_expiry_is_honored(
+    db: AppDatabase, index_repo: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # GitHubAppAuth caches tokens with their expiry; the run must ask it for
+    # each repo, so a long batch never reuses a token that has expired, and
+    # one failed mint does not skip the installation's other repos.
+    monkeypatch.delenv("GITHUB_TOKEN")
+    monkeypatch.setenv("MIRA_GITHUB_APP_ID", "1")
+    monkeypatch.setenv("MIRA_GITHUB_PRIVATE_KEY", "key")
+    db.register_repo("acme", "a", installation_id=7)
+    db.register_repo("acme", "b", installation_id=7)
+    db.register_repo("acme", "c", installation_id=7)
+
+    auth = AsyncMock()
+    auth.get_installation_token.side_effect = [RuntimeError("transient"), "tok-2", "tok-3"]
+    with (
+        patch("mira.platforms.github.auth.GitHubAppAuth", return_value=auth),
+        patch("mira.platforms.fetch.make_fetcher") as make_fetcher,
+    ):
+        await api._run_initial_indexing("full")
+
+    assert auth.get_installation_token.await_count == 3
+    assert [c.args[1] for c in make_fetcher.call_args_list] == ["tok-2", "tok-3"]

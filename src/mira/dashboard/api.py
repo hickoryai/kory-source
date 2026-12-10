@@ -546,7 +546,6 @@ async def _run_initial_indexing(
     # installation. GitLab repos use MIRA_GITLAB_TOKEN instead — each repo
     # gets a fetcher for its platform.
     github_env_token = os.environ.get("GITHUB_TOKEN", "")
-    github_tokens: dict[int, str] = {}
     github_auth = None
     if not github_env_token:
         app_id = os.environ.get("MIRA_GITHUB_APP_ID", "")
@@ -561,17 +560,16 @@ async def _run_initial_indexing(
             return github_env_token
         if github_auth is None or not installation_id:
             return ""
-        if installation_id not in github_tokens:
-            try:
-                github_tokens[installation_id] = await github_auth.get_installation_token(
-                    installation_id
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Failed to get GitHub token for installation %d: %s", installation_id, exc
-                )
-                github_tokens[installation_id] = ""
-        return github_tokens[installation_id]
+        # Ask for every repo: GitHubAppAuth caches tokens with their expiry,
+        # so a long run never hands a later repo an expired token, and one
+        # failed mint does not skip the installation's remaining repos.
+        try:
+            return await github_auth.get_installation_token(installation_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to get GitHub token for installation %d: %s", installation_id, exc
+            )
+            return ""
 
     gitlab_token = os.environ.get("MIRA_GITLAB_TOKEN", "")
     forgejo_token = os.environ.get("MIRA_FORGEJO_TOKEN", "")
