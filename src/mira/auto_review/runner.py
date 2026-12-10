@@ -462,20 +462,19 @@ async def execute_request(
 
 
 # Provider failures that can clear by themselves: no free seat, a workstation
-# outage, a failed or timed-out completion. A bad configuration, a pinned-model
-# mismatch or an unusable reply is not listed and stays ``review_failed``.
+# outage or a timed-out completion. The catch-all ``router_failed`` and
+# ``kory_failed`` also cover a rejected token or a malformed request, so they
+# are not listed. Neither is a bad configuration, a pinned-model mismatch or an
+# unusable reply; those stay ``review_failed``.
 _TRANSIENT_LLM_CODES = frozenset(
     {
         "kory_seat_exhausted",
         "kory_workstation_outage",
-        "kory_failed",
         "kory_timeout",
         "codex_timeout",
     }
 )
-_TRANSIENT_ROUTER_KINDS = frozenset(
-    {"seat_exhausted", "workstation_outage", "router_failed", "timeout"}
-)
+_TRANSIENT_ROUTER_KINDS = frozenset({"seat_exhausted", "workstation_outage", "timeout"})
 
 
 def _provider_outage(exc: BaseException) -> bool:
@@ -488,10 +487,12 @@ def _provider_outage(exc: BaseException) -> bool:
         seen.add(id(current))
         if isinstance(current, TimeoutError):
             return True
-        if isinstance(current, LLMError) and current.code in _TRANSIENT_LLM_CODES:
-            return True
-        if isinstance(current, RouterTransportError) and current.kind in _TRANSIENT_ROUTER_KINDS:
-            return True
+        # The first provider error in the chain decides: a deterministic one
+        # is not overridden by an earlier outage it was raised while handling.
+        if isinstance(current, LLMError):
+            return current.code in _TRANSIENT_LLM_CODES
+        if isinstance(current, RouterTransportError):
+            return current.kind in _TRANSIENT_ROUTER_KINDS
         # An explicit cause always counts. Implicit context counts unless the
         # raise suppressed it (``from None``), so a deterministic error raised
         # while handling a timeout is not mistaken for an outage.

@@ -2436,3 +2436,15 @@ def test_provider_outage_classification() -> None:
     assert not _provider_outage(LLMError("kory_tracing_unavailable", detail="no collector"))
     assert not _provider_outage(RouterTransportError("wrong", kind="model_mismatch"))
     assert not _provider_outage(ValueError("bug"))
+    assert not _provider_outage(RouterTransportError("unauthorized"))
+    assert not _provider_outage(RouterTransportError("bad request", kind="router_failed"))
+    assert not _provider_outage(NonRetriableLLMError("kory_failed", detail="401"))
+    try:
+        try:
+            raise RouterTransportError("busy", kind="seat_exhausted")
+        except RouterTransportError:
+            raise NonRetriableLLMError(  # noqa: B904
+                "kory_model_mismatch", requested="a", actual="b"
+            )
+    except NonRetriableLLMError as final:
+        assert not _provider_outage(final)
