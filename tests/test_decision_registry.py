@@ -994,8 +994,12 @@ def _diff_lines(path: str) -> int | None:
 # snapshot head and passes that section into the review prompt: 138
 # (129 insertions, 9 deletions). The cap moves to 139, one past that
 # measurement, so the next edit still fails.
+# HAI-15305 changes one upstream line (+1/-1): the PR progress keeps only
+# reviewed and skipped paths in the latest diff's total_paths. engine.py
+# measures 140 (125 insertions, 15 deletions), and the cap moves by exactly
+# those 2, to 141.
 @pytest.mark.parametrize(
-    ("path", "cap"), [("src/mira/core/engine.py", 139), ("src/mira/platforms/server.py", 31)]
+    ("path", "cap"), [("src/mira/core/engine.py", 141), ("src/mira/platforms/server.py", 31)]
 )
 def test_upstream_edit_stays_under_cap(path, cap):
     changed = _diff_lines(path)

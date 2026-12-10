@@ -128,7 +128,7 @@ def _record_progress(req: Any, result: ReviewResult) -> None:
                 reviewed_paths=sorted(reviewed),
                 skipped_paths=sorted(skipped),
                 chunk_index=(prior.chunk_index + 1) if prior else 1,
-            ),
+            ).within_total(),
             platform=req.platform,
         )
     except Exception:

@@ -673,3 +673,18 @@ Configuration and database code only:
   while both tables are empty, and is left in place.
 - `tests/test_mysql_reconnect.py`, `tests/test_relationship_overrides_db.py`
   and health tests in `tests/test_webhooks.py`.
+
+## PR review progress after a dropped file (HAI-15305)
+
+Reviewed and skipped paths accumulate across review passes, while
+`total_paths` is the latest diff. A file a later push removed must not leave
+the progress incomplete with nothing left to review.
+
+- `src/mira/dashboard/db.py`: `PRReviewProgress.within_total()` keeps only
+  reviewed and skipped paths that are in `total_paths`.
+- `src/mira/auto_review/activity.py`: automatic reviews store that progress.
+- `src/mira/core/engine.py` (one line): the legacy reviewer stores that
+  progress. The registry test's `engine.py` cap moves by exactly those 2
+  lines, to 141.
+- Regression tests in `tests/test_auto_review_activity.py` and
+  `tests/test_engine.py`.

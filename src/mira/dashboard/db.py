@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Any
 
@@ -451,6 +451,20 @@ class PRReviewProgress:
     def remaining_paths(self) -> list[str]:
         done = set(self.reviewed_paths) | set(self.skipped_paths)
         return [p for p in self.total_paths if p not in done]
+
+    def within_total(self) -> PRReviewProgress:
+        """Keep only reviewed and skipped paths that are in ``total_paths``.
+
+        Reviewed and skipped paths accumulate across passes while
+        ``total_paths`` is the latest diff, so a file a later push dropped must
+        not leave the progress incomplete with nothing left to review.
+        """
+        current = set(self.total_paths)
+        return replace(
+            self,
+            reviewed_paths=[p for p in self.reviewed_paths if p in current],
+            skipped_paths=[p for p in self.skipped_paths if p in current],
+        )
 
 
 @dataclass
