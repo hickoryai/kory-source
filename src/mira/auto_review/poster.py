@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import time
 from contextvars import ContextVar
 from typing import Any
 
 from mira.auto_review.config import REVIEW_EVENT, review_preamble
+from mira.auto_review.result_codec import dump_result
 from mira.auto_review.reviewer_routing import ReviewerRouting
 from mira.auto_review.store import AutoReviewStore
 from mira.exceptions import StaleReviewError
@@ -21,6 +24,96 @@ from mira.providers.formatting import format_key_issues
 from mira.review_text import any_ci_config, strip_check_status
 
 logger = logging.getLogger(__name__)
+
+# A transient GitHub failure requeues the head. Backoff doubles from the base
+# up to the cap. The head is marked failed only once the window has passed
+# since its first transient failure.
+POST_RETRY_WINDOW_SECONDS = 2 * 60 * 60
+POST_RETRY_BASE_DELAY_SECONDS = 30.0
+POST_RETRY_MAX_DELAY_SECONDS = 10 * 60.0
+TRANSIENT_POST_CODE = "post_transient"
+
+_TOO_MANY = re.compile(r"too many (\d{3}) error responses")
+
+
+class ReviewPostDeferred(Exception):
+    """The GitHub write failed transiently and the head was queued again."""
+
+    def __init__(self, attempt: int, delay: float, cause: BaseException) -> None:
+        super().__init__(
+            f"review post deferred (attempt {attempt}, retry in {delay:.0f}s): {cause}"
+        )
+        self.attempt = attempt
+        self.delay = delay
+
+
+def _transient_status(status: int) -> bool:
+    return status >= 500 or status in (403, 429)
+
+
+def is_transient_post_error(exc: BaseException) -> bool:
+    """Whether a provider failure is worth retrying later.
+
+    GitHub 5xx, 429, a secondary rate limit, a connection error, or a
+    timeout anywhere in the exception chain. Any other 4xx is final.
+    """
+    import httpx
+    import requests  # type: ignore[import-untyped]
+    import urllib3.exceptions
+    from github import GithubException, RateLimitExceededException
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, StaleReviewError):
+            return False
+        if isinstance(current, RateLimitExceededException):
+            return True
+        if isinstance(current, GithubException):
+            status = int(current.status or 0)
+            if status >= 500 or status == 429:
+                return True
+            if status == 403:
+                return "rate limit" in str(current).lower()
+            if status:
+                return False
+        match = _TOO_MANY.search(str(current))
+        if match:
+            return _transient_status(int(match.group(1)))
+        if isinstance(
+            current,
+            (
+                ConnectionError,
+                TimeoutError,
+                httpx.TransportError,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                requests.exceptions.RetryError,
+                urllib3.exceptions.MaxRetryError,
+                urllib3.exceptions.ProtocolError,
+                urllib3.exceptions.TimeoutError,
+            ),
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+async def find_posted_review(
+    provider: object, pr_info: PRInfo, head_sha: str, role: str
+) -> int | None:
+    """Id of a review already on the pull request for this head and role.
+
+    A provider without the lookup returns None.
+    """
+    find = getattr(provider, "find_review_with_marker", None)
+    if find is None:
+        return None
+    found = await find(pr_info, review_preamble(head_sha, role))
+    return int(found) if found else None
+
+
 review_routing_context: ContextVar[ReviewerRouting | None] = ContextVar(
     "auto_review_routing", default=None
 )
@@ -116,7 +209,15 @@ async def post_if_current(
     result: ReviewResult,
     head_sha: str,
 ) -> int | None:
-    """Post at most once. Superseded and already-posted heads do not write again."""
+    """Post at most once. Superseded and already-posted heads do not write again.
+
+    A review of this head and role already on the pull request is adopted
+    instead of posted again. A transient GitHub failure releases the
+    reservation, keeps the finished result, and queues the head for a later
+    attempt (``ReviewPostDeferred``); after ``POST_RETRY_WINDOW_SECONDS`` it
+    is marked ``post_failed``. Any other failure is marked ``post_failed``
+    and re-raised.
+    """
     existing = store.get(request_id)
     if existing is None:
         return None
@@ -129,20 +230,97 @@ async def post_if_current(
     )
     preference = review_routing_context.get()
     routing = preference.audit(result.actual_models) if preference else None
+    role = existing.role or "opinion"
     try:
-        review_id = await post_secondary_review(
-            provider, pr_info, result, head_sha, existing.role or "opinion", routing
+        adopted = await find_posted_review(provider, pr_info, head_sha, role)
+    except Exception as exc:
+        if is_transient_post_error(exc):
+            # Posting blind could duplicate a review an earlier attempt left.
+            _defer(store, existing, result, exc)
+        logger.warning(
+            "auto review: could not list reviews request=%s, posting: %s", request_id, exc
         )
+        adopted = None
+    if adopted:
+        return await _adopt(
+            store, request_id, provider, pr_info, result, head_sha, role, adopted, routing
+        )
+    try:
+        review_id = await post_secondary_review(provider, pr_info, result, head_sha, role, routing)
     except StaleReviewError:
         store.cancel_post(request_id)
         return None
     except Exception as exc:
-        store.mark_skipped(request_id, "post_failed", str(exc))
-        raise
+        if not is_transient_post_error(exc):
+            store.mark_skipped(request_id, "post_failed", str(exc))
+            raise
+        # GitHub can create the review and still answer with a server error.
+        try:
+            adopted = await find_posted_review(provider, pr_info, head_sha, role)
+        except Exception:
+            adopted = None
+        if adopted:
+            return await _adopt(
+                store, request_id, provider, pr_info, result, head_sha, role, adopted, routing
+            )
+        _defer(store, existing, result, exc)
     store.mark_posted(request_id, review_id, routing)
-    if (existing.role or "opinion") == "gate":
+    if role == "gate":
         await publish_gate_status(provider, pr_info, result, head_sha)
     return review_id
+
+
+async def _adopt(
+    store: AutoReviewStore,
+    request_id: str,
+    provider: object,
+    pr_info: PRInfo,
+    result: ReviewResult,
+    head_sha: str,
+    role: str,
+    review_id: int,
+    routing: dict[str, Any] | None,
+) -> int:
+    logger.info(
+        "auto review: adopted review %s already on GitHub request=%s head=%s role=%s",
+        review_id,
+        request_id,
+        head_sha,
+        role,
+    )
+    store.mark_posted(request_id, review_id, routing)
+    if role == "gate":
+        await publish_gate_status(provider, pr_info, result, head_sha)
+    return review_id
+
+
+def _defer(store: AutoReviewStore, existing: Any, result: ReviewResult, exc: BaseException) -> None:
+    """Queue the head for a later attempt, or fail it once the window is spent.
+
+    Always raises: ``ReviewPostDeferred`` when queued again, ``exc`` when failed.
+    """
+    now = time.time()
+    attempt = int(existing.post_attempts or 0) + 1
+    since = float(existing.post_retry_since or 0) or now
+    if now - since >= POST_RETRY_WINDOW_SECONDS:
+        store.mark_skipped(
+            existing.id,
+            "post_failed",
+            f"GitHub write still failing after {attempt} attempts over "
+            f"{(now - since) / 60:.0f} minutes: {exc}",
+        )
+        raise exc
+    delay = min(POST_RETRY_MAX_DELAY_SECONDS, POST_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1))
+    if not store.defer_post(
+        existing.id,
+        retry_at=now + delay,
+        result_json=dump_result(result),
+        code=TRANSIENT_POST_CODE,
+        message=str(exc),
+    ):
+        store.mark_skipped(existing.id, "post_failed", str(exc))
+        raise exc
+    raise ReviewPostDeferred(attempt, delay, exc) from exc
 
 
 COMMIT_STATUS_ENV = "MIRA_GITHUB_COMMIT_STATUS"

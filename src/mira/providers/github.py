@@ -752,6 +752,35 @@ class GitHubProvider(BaseProvider):
         except Exception as e:
             raise ProviderError(f"Failed to post commit status: {e}") from e
 
+    async def find_review_with_marker(self, pr_info: PRInfo, marker: str) -> int | None:
+        """Id of the newest bot-authored review whose body contains ``marker``.
+
+        Used before resubmitting a review whose write failed: GitHub can
+        create the review and still answer with a server error.
+        """
+        token = await self._resolve_token()
+        gh = self._make_client(token)
+
+        @_retry_transient
+        def _find() -> int | None:
+            gh_repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
+            pr = gh_repo.get_pull(pr_info.number)
+            found: int | None = None
+            for review in pr.get_reviews():
+                user = getattr(review, "user", None)
+                if getattr(user, "type", "") != "Bot":
+                    continue
+                if marker in (review.body or ""):
+                    found = int(review.id)
+            return found
+
+        try:
+            return await asyncio.to_thread(_find)
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to list reviews: {e}") from e
+
     async def find_bot_comment(self, pr_info: PRInfo, marker: str) -> int | None:
         token = await self._resolve_token()
         gh = self._make_client(token)

@@ -1785,3 +1785,330 @@ async def test_poll_excludes_in_flight_work_without_mutating_it(
         )
         assert response.status_code == 422
     assert all(store.get_work(work_id).state == "pending" for work_id in [*in_flight, last])
+
+
+# --- Transient GitHub posting failures -------------------------------------
+
+
+def _server_error(status: int = 500) -> Exception:
+    from github import GithubException
+
+    from mira.exceptions import ProviderError
+
+    try:
+        raise GithubException(status, {"message": "Server Error"}, None)
+    except GithubException as exc:
+        try:
+            raise ProviderError(f"Failed to post review: {exc}") from exc
+        except ProviderError as wrapped:
+            return wrapped
+
+
+class _FlakyProvider:
+    """Fails the first ``failures`` posts; ``landed`` reviews appear on listing."""
+
+    def __init__(self, failures: list[Exception], *, landed_after_failure: bool = False) -> None:
+        self.failures = list(failures)
+        self.landed_after_failure = landed_after_failure
+        self.landed: int | None = None
+        self.post_calls = 0
+        self.find_calls: list[str] = []
+        self.statuses: list[str] = []
+        self.last_review_id = 0
+
+    async def post_review(self, pr_info: PRInfo, result: ReviewResult, **kwargs) -> list[int]:
+        self.post_calls += 1
+        if self.failures:
+            exc = self.failures.pop(0)
+            if self.landed_after_failure:
+                self.landed = 555
+            raise exc
+        self.last_review_id = 77
+        return [1]
+
+    async def find_review_with_marker(self, pr_info: PRInfo, marker: str) -> int | None:
+        self.find_calls.append(marker)
+        return self.landed
+
+    async def post_commit_status(self, _pr, _sha, state, _description, _context, _url) -> None:
+        self.statuses.append(state)
+
+
+async def _execute(
+    store: AutoReviewStore, job, monkeypatch: pytest.MonkeyPatch, provider: object
+) -> _Engine:
+    async def _capture(_reader: object, req) -> FrozenSnapshot:
+        return _frozen(req.head_sha)
+
+    monkeypatch.setattr("mira.auto_review.runner.capture", _capture)
+    engine = _Engine()
+
+    async def _post(store_arg, request_id, pr_info, result, head_sha) -> int | None:
+        return await post_if_current(store_arg, request_id, provider, pr_info, result, head_sha)
+
+    async def _reader(_owner: str, _repo: str, _installation: int) -> object:
+        snapshot = _frozen(job.head_sha)
+        return SimpleNamespace(
+            get_pull=AsyncMock(return_value=snapshot.meta),
+            freeze=AsyncMock(return_value=snapshot),
+            incremental=AsyncMock(return_value=snapshot),
+            pull_commits=AsyncMock(return_value=[]),
+        )
+
+    await execute_request(store, job, _reader, engine_factory=lambda *_: engine, poster=_post)
+    return engine
+
+
+def _gate_running(store: AutoReviewStore):
+    row, inserted = store.enqueue(
+        platform="github",
+        owner="hickoryai",
+        repo="hickory-ai",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        role="gate",
+        skill="review-gate",
+    )
+    assert inserted
+    job = store.claim_next("worker-a", lease_seconds=60, deadline_seconds=60)
+    assert job is not None and job.id == row.id
+    return job
+
+
+def _backoff_over(store: AutoReviewStore, request_id: str) -> None:
+    with store._cursor() as cur:
+        cur.execute("UPDATE auto_review_requests SET retry_at = 1 WHERE id = ?", (request_id,))
+
+
+async def test_server_error_on_post_requeues_and_later_attempt_posts_once(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = _store(db)
+    job = _running(store)
+    provider = _FlakyProvider([_server_error(500)])
+
+    first = await _execute(store, job, monkeypatch, provider)
+
+    row = store.get(job.id)
+    assert first.snapshot_calls == 1
+    assert row.state == "queued"
+    assert row.posted_review_id == ""  # the reservation is released
+    assert row.error_code == "post_transient"
+    assert row.post_attempts == 1
+    assert row.retry_at > time.time()
+    assert row.retry_result_json
+    assert "auto review post deferred" in caplog.text
+    assert job.id in caplog.text
+    # Not claimable during the backoff.
+    assert store.claim_next("worker-b", lease_seconds=60, deadline_seconds=60) is None
+
+    _backoff_over(store, job.id)
+    again = store.claim_next("worker-b", lease_seconds=60, deadline_seconds=60)
+    assert again is not None and again.id == job.id
+    second = await _execute(store, again, monkeypatch, provider)
+
+    row = store.get(job.id)
+    assert second.snapshot_calls == 0  # the finished review was kept
+    assert row.state == "posted"
+    assert row.posted_review_id == "77"
+    assert row.retry_result_json == ""
+    assert provider.post_calls == 2  # one failed write, one review
+    assert provider.find_calls == [review_preamble(HEAD, "opinion")] * 3
+
+
+async def test_server_error_after_review_landed_adopts_it(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    store = _store(db)
+    job = _gate_running(store)
+    provider = _FlakyProvider([_server_error(502)], landed_after_failure=True)
+
+    await _execute(store, job, monkeypatch, provider)
+
+    row = store.get(job.id)
+    assert row.state == "posted"
+    assert row.posted_review_id == "555"
+    assert provider.post_calls == 1
+    assert provider.statuses == ["success"]
+    assert provider.find_calls[-1] == review_preamble(HEAD, "gate")
+
+
+async def test_retry_adopts_review_that_appeared_after_the_failure(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(db)
+    job = _running(store)
+    provider = _FlakyProvider([_server_error(500)])
+    await _execute(store, job, monkeypatch, provider)
+    assert store.get(job.id).state == "queued"
+
+    provider.landed = 999  # GitHub's listing caught up
+    _backoff_over(store, job.id)
+    again = store.claim_next("worker-b", lease_seconds=60, deadline_seconds=60)
+    await _execute(store, again, monkeypatch, provider)
+
+    row = store.get(job.id)
+    assert row.state == "posted"
+    assert row.posted_review_id == "999"
+    assert provider.post_calls == 1
+
+
+async def test_client_error_on_post_still_fails(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(db)
+    job = _running(store)
+    provider = _FlakyProvider([_server_error(404)])
+
+    await _execute(store, job, monkeypatch, provider)
+
+    row = store.get(job.id)
+    assert row.state == "skipped"
+    assert row.error_code == "post_failed"
+    assert provider.post_calls == 1
+
+
+async def test_transient_failures_stop_after_the_retry_window(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mira.auto_review.poster import POST_RETRY_WINDOW_SECONDS
+
+    store = _store(db)
+    job = _running(store)
+    with store._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_requests SET post_attempts = 12, post_retry_since = ? WHERE id = ?",
+            (time.time() - POST_RETRY_WINDOW_SECONDS - 1, job.id),
+        )
+    provider = _FlakyProvider([_server_error(503)])
+
+    await _execute(store, job, monkeypatch, provider)
+
+    row = store.get(job.id)
+    assert row.state == "skipped"
+    assert row.error_code == "post_failed"
+    assert "13 attempts" in row.error_message
+    assert row.posted_review_id == ""
+
+
+def test_transient_post_errors_are_classified_from_the_chain() -> None:
+    import requests
+    from github import GithubException, RateLimitExceededException
+
+    from mira.auto_review.poster import is_transient_post_error
+    from mira.exceptions import ProviderError, StaleReviewError
+
+    def wrapped(cause: BaseException) -> ProviderError:
+        try:
+            raise cause
+        except BaseException as exc:
+            try:
+                raise ProviderError(f"Failed to post review: {exc}") from exc
+            except ProviderError as outer:
+                return outer
+
+    assert is_transient_post_error(_server_error(500))
+    assert is_transient_post_error(_server_error(429))
+    assert is_transient_post_error(
+        wrapped(requests.exceptions.RetryError("too many 500 error responses"))
+    )
+    assert is_transient_post_error(
+        ProviderError(
+            "Failed to post review: (Caused by ResponseError('too many 502 error responses'))"
+        )
+    )
+    assert is_transient_post_error(wrapped(requests.exceptions.ConnectionError("reset")))
+    assert is_transient_post_error(wrapped(TimeoutError()))
+    assert is_transient_post_error(
+        wrapped(RateLimitExceededException(403, {"message": "secondary rate limit"}, None))
+    )
+    assert is_transient_post_error(
+        wrapped(GithubException(403, {"message": "You have exceeded a secondary rate limit"}, None))
+    )
+    assert not is_transient_post_error(
+        wrapped(GithubException(403, {"message": "Forbidden"}, None))
+    )
+    assert not is_transient_post_error(_server_error(422))
+    assert not is_transient_post_error(StaleReviewError("moved"))
+    assert not is_transient_post_error(ProviderError("PR has no commits"))
+
+
+def test_stored_review_result_round_trips() -> None:
+    from mira.auto_review.result_codec import dump_result, load_result
+    from mira.models import (
+        FileChangeType,
+        KeyIssue,
+        WalkthroughConfidenceScore,
+        WalkthroughEffort,
+        WalkthroughFileEntry,
+        WalkthroughResult,
+    )
+
+    result = ReviewResult(
+        comments=[_comment("one", "blocker", 0.9, path="a.py", line=3)],
+        key_issues=[KeyIssue(issue="x", path="a.py", line=3)],
+        summary="s",
+        walkthrough=WalkthroughResult(
+            summary="w",
+            file_changes=[WalkthroughFileEntry("a.py", FileChangeType.MODIFIED, "d")],
+            effort=WalkthroughEffort(1, "low", 5),
+            confidence_score=WalkthroughConfidenceScore(5, "high", "fine"),
+        ),
+        actual_models=["m"],
+        decisions_section="decisions",
+        audit=[{"dropped": 1}],
+    )
+    loaded = load_result(dump_result(result))
+    assert loaded == replace(result, audit=[])
+    assert loaded.comments[0].severity is Severity.BLOCKER
+    assert load_result("") is None
+    assert load_result("{not json") is None
+
+
+async def test_ready_for_review_after_failed_request_enqueues_again(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable(monkeypatch, db)
+    store = _store(db)
+    job = _running(store)
+    assert store.begin_post(job.id)
+    assert store.mark_skipped(job.id, "post_failed", "boom")
+
+    status, _ = await _dispatch(db, _payload(action="ready_for_review"), monkeypatch)
+
+    assert status == "processing"
+    fresh = store.get_by_head("hickoryai", "hickory-ai", 7, HEAD, role="opinion")
+    assert fresh is not None
+    assert fresh.id != job.id
+    assert fresh.state == "queued"
+    assert (fresh.error_code, fresh.posted_review_id, fresh.interrupt_count) == ("", "", 0)
+    assert store.get(job.id) is None
+
+
+async def test_posted_queued_and_running_heads_stay_deduplicated(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable(monkeypatch, db)
+    store = _store(db)
+    job = _running(store)
+    assert store.begin_post(job.id)
+    assert store.mark_posted(job.id, 4)
+
+    for action in ("ready_for_review", "reopened", "synchronize"):
+        await _dispatch(db, _payload(action=action), monkeypatch)
+    posted = store.get(job.id)
+    assert (posted.state, posted.posted_review_id) == ("posted", "4")
+
+    rows = {row.role: row for row in store.list_for_head("hickoryai", "hickory-ai", 7, HEAD)}
+    gate = rows["gate"]
+    assert gate.state == "queued"
+    await _dispatch(db, _payload(action="ready_for_review"), monkeypatch)
+    assert store.get(gate.id).state == "queued"
+    running = store.claim_next("worker-a", lease_seconds=60, deadline_seconds=60)
+    assert running is not None and running.id == gate.id
+    await _dispatch(db, _payload(action="ready_for_review"), monkeypatch)
+    assert store.get(gate.id).state == "running"
+    assert len(store.list_for_head("hickoryai", "hickory-ai", 7, HEAD)) == 2

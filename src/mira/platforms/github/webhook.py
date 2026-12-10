@@ -444,7 +444,8 @@ def _auto_review_status(payload: dict[str, Any]) -> str | None:
     reviewer does not run. The flag is read before any head sha, so
     deliveries that omit ``head.sha`` stay valid while the path is off.
     Drafts are included. ``ready_for_review`` for a sha that is already
-    queued inserts nothing. A first head queues an opinion and a gate.
+    queued, running, or posted inserts nothing. A sha whose review was
+    skipped without posting is queued again. A first head queues an opinion and a gate.
     A head after a posted review of another head queues a gate and a
     Grok-only opinion. A posted role of this head does not count.
     """
@@ -491,6 +492,9 @@ def _auto_review_status(payload: dict[str, Any]) -> str | None:
             title=str(pr.get("title") or ""),
             role=role,
             skill=skill,
+            # A head whose review was skipped without posting gets a fresh
+            # request on the next pull request event instead of staying unreviewed.
+            revive_unposted=True,
         )
         inserted_any = inserted_any or inserted
     if inserted_any:
