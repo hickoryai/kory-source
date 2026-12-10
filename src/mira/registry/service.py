@@ -1876,7 +1876,7 @@ class Registry:
             raise RegistryError(f"decision version {revision} of {obj['id']} already exists")
         if actor is not None and actor.is_human:
             att = Attribution(
-                "approver" if approval or words else "reviewer",
+                "approver" if approval else "reviewer",
                 eid,
                 obj["id"],
                 revision,

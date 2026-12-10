@@ -213,7 +213,15 @@ async def test_link_anchor_on_owner_words_versions_the_decision(reg, approve):
     assert status == ("approved" if approve else "proposed")
     # Words asking for a code link are stored, but are not the record's approval.
     assert evidence == []
-    assert_owner_words(reg, words_on_current_version(reg, oid), oid)
+    words_eid = words_on_current_version(reg, oid)
+    assert_owner_words(reg, words_eid, oid)
+    # The request event records its caller as reviewer, never as approver.
+    caller_roles = reg.db.execute(
+        "SELECT role FROM registry_attributions "
+        "WHERE object_id = ? AND decision_revision = ? AND evidence_id != ?",
+        (oid, before + 1, words_eid),
+    )
+    assert [r[0] for r in caller_roles] == ["reviewer"]
     assert reg._latest_approval(oid) == approval
     assert [a["path"] for a in reg.anchors(oid)] == ["src/retry.py"]
 
