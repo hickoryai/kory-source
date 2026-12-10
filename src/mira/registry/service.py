@@ -223,6 +223,106 @@ _MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state", *SOURCE_WORK_FIELDS
 _MIRRORED_WORK_LINKS = ("parent_of", "blocks", "relates")
 
 
+# The dashboard Work page (fork-owned; see FORK.md). Each work item falls in one
+# status group: a source ticket's own workflow status name when it has one
+# (first matching rule wins), else its delivery state.
+WORK_STATUSES = ("progress", "review", "todo", "backlog", "done", "canceled")
+WORK_VIEWS = ("all", "active", "backlog", "mine")
+_WORK_VIEW_STATUSES = {"active": ("progress", "review", "todo"), "backlog": ("backlog",)}
+_STATUS_NAME_RULES = (
+    ("review", ("%review%",)),
+    ("progress", ("%progress%", "started")),
+    ("todo", ("todo", "to do", "unstarted")),
+    ("backlog", ("backlog", "triage")),
+    ("done", ("done", "completed", "complete", "shipped")),
+    ("canceled", ("canceled", "cancelled", "duplicate")),
+)
+_DELIVERY_STATUS = {
+    "active": "progress",
+    "planned": "todo",
+    "shipped": "done",
+    "archived": "done",
+    "canceled": "canceled",
+}
+_STATUS_LABELS = {
+    "progress": "In Progress",
+    "review": "In Review",
+    "todo": "Todo",
+    "backlog": "Backlog",
+    "done": "Done",
+    "canceled": "Canceled",
+}
+# Claims a work item records. Requirements have their own section.
+_WORK_DECISION_KINDS = ("decision", "rule", "constraint")
+_WORK_DECISION_STATUSES = ("approved", "proposed")
+# A link counts on the Work page only while it is in force.
+_OPERATIVE_REL = f"r.status NOT IN ({', '.join(repr(s) for s in INACTIVE_REL_STATUSES)})"
+
+
+def _like(value: str, pattern: str) -> bool:
+    if pattern.startswith("%") and pattern.endswith("%"):
+        return pattern.strip("%") in value
+    return value == pattern
+
+
+def _like_escape(text: str) -> str:
+    """``text`` as a literal inside a ``LIKE ... ESCAPE '!'`` pattern."""
+    return text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def work_status(obj: dict) -> str:
+    """The status group of one work item; ``_WORK_STATUS_SQL`` is the same rule in SQL."""
+    name = str(obj.get("status_name") or "").strip().lower()
+    for group, patterns in _STATUS_NAME_RULES:
+        if any(_like(name, p) for p in patterns):
+            return group
+    return _DELIVERY_STATUS.get(str(obj.get("delivery_state") or ""), "todo")
+
+
+def work_status_label(obj: dict) -> str:
+    """The ticket's own status name, else the group's name (archived says so)."""
+    name = str(obj.get("status_name") or "").strip()
+    if name:
+        return name
+    if obj.get("delivery_state") == "archived":
+        return "Archived"
+    return _STATUS_LABELS[work_status(obj)]
+
+
+def work_team(obj: dict) -> str:
+    """The team key of a ticket id such as ``ENG-12``; empty for work with no ticket."""
+    ticket = str(obj.get("ticket") or "")
+    return ticket.split("-", 1)[0] if _TICKET_KEY.fullmatch(ticket) else ""
+
+
+def _work_status_sql(prefix: str = "") -> str:
+    """``work_status`` in SQL. A contains rule uses ``REPLACE``, not ``LIKE '%..%'``:
+    the server drivers read a literal ``%`` as a placeholder."""
+    name = f"LOWER(TRIM({prefix}status_name))"
+    cases = [
+        f"WHEN REPLACE({name}, '{p.strip('%')}', '') <> {name} THEN '{group}'"
+        if "%" in p
+        else f"WHEN {name} = '{p}' THEN '{group}'"
+        for group, patterns in _STATUS_NAME_RULES
+        for p in patterns
+    ]
+    cases += [
+        f"WHEN {prefix}delivery_state = '{state}' THEN '{group}'"
+        for state, group in _DELIVERY_STATUS.items()
+    ]
+    return f"(CASE {' '.join(cases)} ELSE 'todo' END)"
+
+
+# Module constants only, so inlining them in SQL is not an injection path.
+_WORK_STATUS_SQL = _work_status_sql()
+_WORK_STATUS_RANK_SQL = (
+    "(CASE "
+    + " ".join(f"WHEN {_WORK_STATUS_SQL} = '{g}' THEN {i}" for i, g in enumerate(WORK_STATUSES))
+    + f" ELSE {len(WORK_STATUSES)} END)"
+)
+_TICKET_KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
+
+
 # Ids per ``IN (...)`` read when an importer compares a page with stored rows.
 _IN_BATCH = 500
 
@@ -992,6 +1092,7 @@ class Registry:
                         source_url=said.source_url,
                     )
         self._write(obj, insert=True)
+        self._record_writer(obj, actor, evidence)
         self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
         for anchor in fields.get("anchors") or []:
             self.link_anchor(obj["id"], anchor, actor)
@@ -1140,9 +1241,101 @@ class Registry:
         )
         self._validate(obj)
         self._write(obj, insert=True)
+        self._record_writer(obj, actor)
         for rid in requirement_ids:
             self._add_rel(obj["id"], rid, "verifies", actor)
         return obj
+
+    def _record_writer(self, obj: dict, actor: Actor, evidence: Evidence | None = None) -> str:
+        """Store who wrote a new record: a ``registry_write`` revision and its attribution.
+
+        ``decision_author`` is the token's caller with its model, client and
+        session. For an agent, ``invoking_actor`` is the person whose agent it
+        is, when the token's issuer named them (the ``owner`` claim) or a
+        trusted session chain did. Nothing else supplies an owner: without one
+        there is no ``invoking_actor`` row and the dashboard says "unknown owner".
+        """
+        from mira.registry import attribution as attr
+        from mira.registry.provenance import ProvenanceStore, SourceRevision
+
+        now = self.clock()
+        session, session_pointer = actor.session, "/token/session"
+        owner, owner_pointer = actor.owner, "/token/owner"
+        if evidence is not None:
+            if not session:
+                session, session_pointer = evidence.session, "/_meta/decisionEvidence/session"
+            if not owner:
+                owner, owner_pointer = evidence.subject, "/_meta/decisionEvidence/subject"
+        labels = {
+            "event": "write",
+            "object_id": obj["id"],
+            "kind": obj["kind"],
+            "actor": f"{actor.kind}:{actor.sub}",
+            "model": actor.model,
+            "owner": owner,
+            "client": actor.client,
+            "session": session,
+            "at": now,
+        }
+        store = ProvenanceStore(self)
+        eid, _ = store.record_revision(
+            SourceRevision(
+                "registry",
+                "registry_write",
+                obj["id"],
+                f"write: {obj['kind']} {obj['id']} by {actor.kind}:{actor.sub}",
+                source_labels=labels,
+                source_created_at=now,
+                source_version=str(now),
+            ),
+            corpus=(obj["corpus_id"], obj["policy_version"]),
+        )
+        revision = int(obj.get("decision_revision") or 0)
+        reason = "authenticated registry caller (dashboard session or verified JWT)"
+        author = attr.Attribution("decision_author", eid, obj["id"], revision, reason=reason)
+        author.set(
+            "actor_kind", "human" if actor.is_human else "bot", "stated", pointer="/token/kind"
+        )
+        author.set("original_identity", actor.sub, "stated", pointer="/token/sub")
+        author.set(
+            "normalized_identity", f"registry-actor:{actor.sub}", "stated", pointer="/token/sub"
+        )
+        if actor.model:
+            attr.set_model(author, actor.model, pointer="/token/model")
+        elif not actor.is_human:
+            author.unknown("original_model", "the token named no model")
+        if actor.client:
+            author.set("original_client", actor.client, "stated", pointer="/token/client")
+            client = attr.normalize_client(actor.client)
+            if client:
+                author.set(
+                    "client_interface",
+                    client,
+                    "inferred",
+                    pointer="/token/client",
+                    reason=attr.NORMALIZATION_VERSION,
+                )
+        else:
+            author.unknown("original_client", "the token named no client")
+        if session:
+            author.set("source_session_id", session, "stated", pointer=session_pointer)
+        author.set("occurred_at", now, "stated", pointer="/source_labels/at")
+        rows = [author]
+        if not actor.is_human and owner:
+            invoker = attr.Attribution(
+                "invoking_actor",
+                eid,
+                obj["id"],
+                revision,
+                reason="the person the token's issuer says this agent acts for",
+            )
+            invoker.set("actor_kind", "human", "stated", pointer=owner_pointer)
+            invoker.set("original_identity", owner, "stated", pointer=owner_pointer)
+            if session:
+                invoker.set("source_session_id", session, "stated", pointer=session_pointer)
+            rows.append(invoker)
+        store.record_attributions(rows, corpus_id=obj["corpus_id"])
+        return eid
 
     # ── conflict check ────────────────────────────────────────────────
 
@@ -2692,6 +2885,26 @@ class Registry:
     def work_view(self, work_id: str, access: AccessContext | None = None) -> dict:
         """Implementation (derived from PR events), verification (evidence only), delivery."""
         ctx = self.work_context(work_id, access)
+        # Live claims that name this work's ticket belong to it too, after the linked ones.
+        linked = {d["id"] for d in ctx["decisions"]}
+        if ctx["work"]["ticket"]:
+            kinds = ", ".join("?" for _ in _WORK_DECISION_KINDS)
+            for claim in self._select_visible(
+                access,
+                f"ticket = ? AND kind IN ({kinds}) AND status IN "
+                f"({', '.join('?' for _ in _WORK_DECISION_STATUSES)}) ORDER BY created_at, id",
+                (ctx["work"]["ticket"], *_WORK_DECISION_KINDS, *_WORK_DECISION_STATUSES),
+            ):
+                if claim["id"] not in linked:
+                    ctx["decisions"].append(claim)
+        self._work_rows([ctx["work"]], access)
+        deps = ctx["dependencies"]
+        related = [*ctx["children"], *deps["blocks"], *deps["blocked_by"], *deps["relates"]]
+        for item in [*related, *([deps["parent"]] if deps["parent"] else [])]:
+            if item["kind"] == "work":
+                item["team"] = work_team(item)
+                item["status_group"] = work_status(item)
+                item["status_label"] = work_status_label(item)
         records = [*ctx["requirements"], *ctx["decisions"]]
         counts: dict[str, int] = {}
         for rec in records:
@@ -2776,6 +2989,227 @@ class Registry:
 
     def works(self, access: AccessContext | None = None) -> list[dict]:
         return self._select_visible(access, "kind = 'work' ORDER BY updated_at DESC")
+
+    # ── the dashboard Work page ───────────────────────────────────────
+
+    def _work_where(
+        self,
+        *,
+        q: str = "",
+        view: str = "all",
+        user: str = "",
+        team: str | None = None,
+        status: str | None = None,
+        priority: int | None = None,
+        owner: str | None = None,
+        has_decisions: bool | None = None,
+        repo: str | None = None,
+        access: AccessContext | None = None,
+    ) -> tuple[str, list]:
+        """WHERE and params for live work the caller can see, under the page's filters.
+
+        Retired work (a ticket deleted at its source) is left out. ``view``
+        narrows to active groups, the backlog, or work owned by ``user``.
+        """
+        if view not in WORK_VIEWS:
+            raise RegistryError(f"view must be one of {', '.join(WORK_VIEWS)}")
+        if status and status not in WORK_STATUSES:
+            raise RegistryError(f"status must be one of {', '.join(WORK_STATUSES)}")
+        pred, pparams = _access.visible_sql(access)
+        where, params = [pred, "kind = 'work'", "status <> 'retired'"], list(pparams)
+        groups = _WORK_VIEW_STATUSES.get(view)
+        if groups:
+            where.append(f"{_WORK_STATUS_SQL} IN ({', '.join('?' for _ in groups)})")
+            params += groups
+        if view == "mine":
+            # No signed-in name matches nothing rather than every unowned item.
+            where.append("LOWER(owner) = ?" if user.strip() else "1 = 0")
+            params += [user.strip().lower()] if user.strip() else []
+        if status:
+            where.append(f"{_WORK_STATUS_SQL} = ?")
+            params.append(status)
+        if team:
+            where.append("UPPER(ticket) LIKE ? ESCAPE '!'")
+            params.append(f"{_like_escape(team.upper())}-%")
+        if priority is not None:
+            where.append("priority = ?")
+            params.append(int(priority))
+        if owner is not None:
+            where.append("LOWER(owner) = ?")
+            params.append(owner.strip().lower())
+        if repo:
+            where.append("LOWER(repo) = ?")
+            params.append(repo.lower())
+        if has_decisions is not None:
+            t_pred, t_params = _access.visible_sql(access, "t")
+            kinds = ", ".join("?" for _ in _WORK_DECISION_KINDS)
+            statuses = ", ".join("?" for _ in _WORK_DECISION_STATUSES)
+            recorded = (
+                "(EXISTS (SELECT 1 FROM registry_relationships r JOIN registry_objects t "
+                "ON t.id = r.target_id WHERE r.source_id = registry_objects.id "
+                f"AND r.type = 'records' AND {_OPERATIVE_REL} "
+                f"AND t.status IN ({statuses}) AND {t_pred}) "
+                "OR (registry_objects.ticket <> '' AND EXISTS (SELECT 1 FROM registry_objects t "
+                f"WHERE t.ticket = registry_objects.ticket AND t.kind IN ({kinds}) "
+                f"AND t.status IN ({statuses}) AND {t_pred})))"
+            )
+            where.append(recorded if has_decisions else f"NOT {recorded}")
+            params += [
+                *_WORK_DECISION_STATUSES,
+                *t_params,
+                *_WORK_DECISION_KINDS,
+                *_WORK_DECISION_STATUSES,
+                *t_params,
+            ]
+        for word in dict.fromkeys(q.lower().split()):
+            where.append(
+                "LOWER(title || ' ' || ticket || ' ' || id || ' ' || summary || ' ' || body "
+                "|| ' ' || goal) LIKE ? ESCAPE '!'"
+            )
+            params.append(f"%{_like_escape(word)}%")
+        return " AND ".join(where), params
+
+    def work_page(
+        self, *, limit: int = 50, offset: int = 0, **filters: Any
+    ) -> tuple[list[dict], int]:
+        """One page of work and the full match count.
+
+        Ordered by status group (in progress, in review, todo, backlog, done,
+        canceled), then priority (urgent first, none last), then most recently
+        updated, ending on ``id`` so pages never overlap. Each item carries
+        ``team``, ``status_group``, ``status_label``, ``decision_counts`` and
+        ``blocked``.
+        """
+        where, params = self._work_where(**filters)
+        rows = self._select(
+            f"{where} ORDER BY {_WORK_STATUS_RANK_SQL}, "
+            "CASE WHEN priority BETWEEN 1 AND 4 THEN priority ELSE 5 END, "
+            "updated_at DESC, id LIMIT ? OFFSET ?",
+            [*params, max(1, int(limit)), max(0, int(offset))],
+        )
+        count = self.db.execute(f"SELECT COUNT(*) FROM registry_objects WHERE {where}", params)
+        return self._work_rows(rows, filters.get("access")), int(count[0][0]) if count else 0
+
+    def work_counts(self, **filters: Any) -> dict:
+        """Group counts under the page's filters (status aside) and the filter choices.
+
+        ``by_status`` counts every group across all pages. ``teams``,
+        ``owners`` and ``repos`` list what the caller's visible work holds.
+        """
+        filters = {k: v for k, v in filters.items() if k != "status"}
+        access = filters.get("access")
+        where, params = self._work_where(**filters)
+        by_status = dict.fromkeys(WORK_STATUSES, 0)
+        for group, n in self.db.execute(
+            f"SELECT {_WORK_STATUS_SQL}, COUNT(*) FROM registry_objects WHERE {where} "
+            f"GROUP BY {_WORK_STATUS_SQL}",
+            params,
+        ):
+            by_status[group] = int(n)
+        all_where, all_params = self._work_where(access=access)
+        teams: set[str] = set()
+        owners: set[str] = set()
+        repos: set[str] = set()
+        for ticket, owner, repo in self.db.execute(
+            f"SELECT DISTINCT ticket, owner, repo FROM registry_objects WHERE {all_where}",
+            all_params,
+        ):
+            if team := work_team({"ticket": ticket}):
+                teams.add(team.upper())
+            if owner:
+                owners.add(owner)
+            if repo:
+                repos.add(repo)
+        return {
+            "by_status": by_status,
+            "total": sum(by_status.values()),
+            "teams": sorted(teams),
+            "owners": sorted(owners, key=str.lower),
+            "repos": sorted(repos, key=str.lower),
+        }
+
+    def _work_rows(self, rows: list[dict], access: AccessContext | None) -> list[dict]:
+        """Add the Work page's derived fields to work rows."""
+        ids = [w["id"] for w in rows]
+        decisions = self._work_decision_ids(rows, access)
+        blockers = self._open_blockers(ids, access)
+        for w in rows:
+            w["team"] = work_team(w)
+            w["status_group"] = work_status(w)
+            w["status_label"] = work_status_label(w)
+            found = decisions.get(w["id"], {})
+            w["decision_counts"] = {
+                "in_effect": sum(1 for st in found.values() if st == "approved"),
+                "proposed": sum(1 for st in found.values() if st == "proposed"),
+            }
+            w["blocked"] = bool(blockers.get(w["id"]))
+        return rows
+
+    def _work_decision_ids(
+        self, works: list[dict], access: AccessContext | None
+    ) -> dict[str, dict[str, str]]:
+        """Live claims each work records, by id with status.
+
+        A claim belongs to work through a ``records`` link, or by naming the
+        work's ticket in its own ``ticket`` field.
+        """
+        out: dict[str, dict[str, str]] = {w["id"]: {} for w in works}
+        if not works:
+            return out
+        t_pred, t_params = _access.visible_sql(access, "t")
+        statuses = ", ".join("?" for _ in _WORK_DECISION_STATUSES)
+        kinds = ", ".join("?" for _ in _WORK_DECISION_KINDS)
+        ids = [w["id"] for w in works]
+        for start in range(0, len(ids), _IN_BATCH):
+            batch = ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            for source, target, status in self.db.execute(
+                "SELECT r.source_id, t.id, t.status FROM registry_relationships r "
+                "JOIN registry_objects t ON t.id = r.target_id "
+                f"WHERE r.type = 'records' AND {_OPERATIVE_REL} AND r.source_id IN ({marks}) "
+                f"AND t.status IN ({statuses}) AND {t_pred}",
+                [*batch, *_WORK_DECISION_STATUSES, *t_params],
+            ):
+                out[source][target] = status
+        by_ticket: dict[str, list[str]] = {}
+        for w in works:
+            if w.get("ticket"):
+                by_ticket.setdefault(w["ticket"], []).append(w["id"])
+        tickets = list(by_ticket)
+        for start in range(0, len(tickets), _IN_BATCH):
+            batch = tickets[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            for ticket, target, status in self.db.execute(
+                "SELECT t.ticket, t.id, t.status FROM registry_objects t "
+                f"WHERE t.ticket IN ({marks}) AND t.kind IN ({kinds}) "
+                f"AND t.status IN ({statuses}) AND {t_pred}",
+                [*batch, *_WORK_DECISION_KINDS, *_WORK_DECISION_STATUSES, *t_params],
+            ):
+                for work_id in by_ticket[ticket]:
+                    out[work_id][target] = status
+        return out
+
+    def _open_blockers(self, ids: list[str], access: AccessContext | None) -> dict[str, int]:
+        """How many visible, unfinished work items block each of ``ids``."""
+        out: dict[str, int] = {}
+        if not ids:
+            return out
+        b_pred, b_params = _access.visible_sql(access, "b")
+        status = _work_status_sql("b.")
+        for start in range(0, len(ids), _IN_BATCH):
+            batch = ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            for target, n in self.db.execute(
+                "SELECT r.target_id, COUNT(*) FROM registry_relationships r "
+                "JOIN registry_objects b ON b.id = r.source_id "
+                f"WHERE r.type = 'blocks' AND {_OPERATIVE_REL} AND r.target_id IN ({marks}) "
+                "AND b.kind = 'work' "
+                f"AND b.status <> 'retired' AND {status} NOT IN ('done', 'canceled') "
+                f"AND {b_pred} GROUP BY r.target_id",
+                [*batch, *b_params],
+            ):
+                out[target] = int(n)
+        return out
 
     # ── import seam ───────────────────────────────────────
 

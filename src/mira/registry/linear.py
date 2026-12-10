@@ -1887,9 +1887,12 @@ class LinearImporter:
             found = attr.markers(text)
             attrs = attr.linear_actor(rev.evidence_id, node, user_key="creator")
             attrs += attr.from_markers(rev.evidence_id, found)
-            author = attr.author_from_account(attrs[0], found)
-            if author is not None:
-                attrs.append(author)
+            for extra in (
+                attr.author_from_account(attrs[0], found),
+                attr.owner_from_account(attrs[0], found),
+            ):
+                if extra is not None:
+                    attrs.append(extra)
             withdrawn = issue_withdrawn(node)
             self._store(rev, attrs, counts, withdrawn=withdrawn)
             # Its comments are not read again when the ticket changes state.
@@ -1932,9 +1935,12 @@ class LinearImporter:
             found = attr.markers(text)
             attrs = attr.linear_actor(rev.evidence_id, node, user_key="creator")
             attrs += attr.from_markers(rev.evidence_id, found)
-            author = attr.author_from_account(attrs[0], found)
-            if author is not None:
-                attrs.append(author)
+            for extra in (
+                attr.author_from_account(attrs[0], found),
+                attr.owner_from_account(attrs[0], found),
+            ):
+                if extra is not None:
+                    attrs.append(extra)
             self._store(rev, attrs, counts)
 
     def _comment_evidence(self, nodes: list[dict], counts: Counter[str]) -> None:
@@ -1956,9 +1962,12 @@ class LinearImporter:
             found = attr.markers(text)
             attrs = attr.linear_actor(rev.evidence_id, node, user_key="user")
             attrs += attr.from_markers(rev.evidence_id, found)
-            author = attr.author_from_account(attrs[0], found)
-            if author is not None:
-                attrs.append(author)
+            for extra in (
+                attr.author_from_account(attrs[0], found),
+                attr.owner_from_account(attrs[0], found),
+            ):
+                if extra is not None:
+                    attrs.append(extra)
             self._store(rev, attrs, counts, withdrawn=issue_withdrawn(node.get("issue") or {}))
 
 

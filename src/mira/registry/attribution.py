@@ -503,6 +503,40 @@ def stated_author(account: Attribution, found: list[Marker]) -> tuple[str, str]:
     return "agent", ""
 
 
+def owner_from_account(account: Attribution, found: list[Marker]) -> Attribution | None:
+    """invoking_actor for agent-written text posted from a person's own account.
+
+    The agent posted with that person's credentials, so the account holder is
+    whose agent it was. Returns None unless the text states an agent author,
+    the source says the account is a person's (not an app), and the text does
+    not already name its invoker (``Invoked-by:``).
+    """
+    if not agent_authored(found) or any(m.key == "invoked-by" for m in found):
+        return None
+    if (
+        account.values.get("actor_kind") != "human"
+        or account.states.get("actor_kind", {}).get("state") != "stated"
+    ):
+        return None
+    identity = account.values.get("original_identity")
+    if not identity:
+        return None
+    attr = Attribution(
+        "invoking_actor",
+        account.evidence_id,
+        reason="agent-written text posted from this person's own account",
+    )
+    attr.set(
+        "actor_kind",
+        "human",
+        "inferred",
+        pointer="source_account.actor_kind",
+        reason="the posting account is a person's",
+    )
+    attr.set("original_identity", identity, "inferred", pointer="source_account.original_identity")
+    return attr
+
+
 def author_from_account(account: Attribution, found: list[Marker]) -> Attribution | None:
     """decision_author inferred from the posting account when the text names no agent.
 

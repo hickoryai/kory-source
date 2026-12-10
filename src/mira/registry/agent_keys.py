@@ -4,10 +4,13 @@ The deployment holds only SHA-256 digests, in the JSON file named by
 ``REGISTRY_AGENT_API_KEYS_FILE``::
 
     [{"sha256": "<hex digest of the raw key>", "sub": "example-agent",
-      "kind": "agent", "repos": ["example/repository", "example/*"]}]
+      "kind": "agent", "repos": ["example/repository", "example/*"],
+      "owner": "person@example.com", "client": "Example CLI"}]
 
 Every entry must be ``kind: agent``; this file can never yield a human token.
-``repos`` becomes the ``repos`` claim of the minted token.
+``repos`` becomes the ``repos`` claim of the minted token. The optional
+``owner`` (the person whose agent holds the key) and ``client`` (where it runs)
+become the claims of the same name, and every record the agent writes keeps them.
 ``POST /api/registry/observe-merge`` enforces it; ``/mcp`` does not. The file is
 re-read on every request so key rotation needs no restart.
 """
@@ -32,6 +35,8 @@ _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 class AgentKey:
     sub: str
     repos: tuple[str, ...]
+    owner: str = ""
+    client: str = ""
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,7 @@ def load_entries() -> list[_Entry]:
         sub = str(item.get("sub") or "").strip()
         digest = str(item.get("sha256") or "").strip().lower()
         repos = item.get("repos", [])
+        facts = [item.get("owner", ""), item.get("client", "")]
         if item.get("kind") != "agent":
             logger.warning("registry agent key entry %r skipped: kind must be agent", sub or index)
             continue
@@ -79,10 +85,12 @@ def load_entries() -> list[_Entry]:
             or not _DIGEST.match(digest)
             or not isinstance(repos, list)
             or not all(isinstance(r, str) and "/" in r for r in repos)
+            or not all(isinstance(f, str) and len(f.strip()) <= 200 for f in facts)
         ):
             logger.warning("registry agent key entry %r skipped: invalid fields", sub or index)
             continue
-        entries.append(_Entry(digest, AgentKey(sub, tuple(repos))))
+        owner, client = (f.strip() for f in facts)
+        entries.append(_Entry(digest, AgentKey(sub, tuple(repos), owner, client)))
     return entries
 
 
