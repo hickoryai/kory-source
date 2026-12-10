@@ -12,6 +12,7 @@ import { AnchorsPage } from "@/pages/anchors"
 import { ContributorDetailPage } from "@/pages/contributor-detail"
 import { ContributorsPage } from "@/pages/contributors"
 import { DashboardPage } from "@/pages/dashboard"
+import { DecisionsPage } from "@/pages/decisions"
 import { LearnedRulesPage } from "@/pages/learned-rules"
 import { LearningFormPage } from "@/pages/learning-form"
 import { LoginPage } from "@/pages/login"
@@ -211,6 +212,7 @@ export function App() {
           <Route path="packages" element={<PackagesPage />} />
           <Route path="relationships" element={<RelationshipsPage />} />
           <Route path="anchors" element={<AnchorsPage />} />
+          <Route path="decisions/:objectId?" element={<DecisionsPage />} />
           <Route path="registry" element={<RegistryPage />} />
           <Route path="rules" element={<RulesPage />} />
           <Route path="learnings" element={<LearnedRulesPage />} />

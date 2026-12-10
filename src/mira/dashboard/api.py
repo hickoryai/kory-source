@@ -40,6 +40,7 @@ def register_dashboard(app: FastAPI) -> None:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Total-Count"],
     )
     app.add_middleware(AuthMiddleware, db=_app_db)
     app.include_router(create_auth_router(_app_db))

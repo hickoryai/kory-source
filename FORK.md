@@ -353,6 +353,8 @@ These files are new and fork-owned:
   re-review, because an inline comment needs a diff line),
   `realization.py`, `auth.py` (registry JWT), `mcp.py`, and `api.py`.
 - `ui/mira/src/pages/registry.tsx` and `ui/mira/src/lib/api/registry.ts`.
+- `ui/mira/src/pages/decisions.tsx` and `ui/mira/src/lib/decision-links.ts`
+  (the Decisions page and its `/decisions/<id>` links).
 - `docs/registry-conflict-gate.md` (the client contract the hickory-ai
   push hook calls).
 - `tests/test_decision_registry.py`, `tests/test_contradiction_gate.py`, and

@@ -14,6 +14,18 @@ export async function fetchJson<T>(path: string): Promise<T> {
   return res.json() as Promise<T>
 }
 
+/** A list response plus the full match count the server puts in `X-Total-Count`. */
+export async function fetchPage<T>(path: string): Promise<{ items: T[]; total: number }> {
+  const res = await fetch(`${API_BASE}${path}`, { credentials: "include" })
+  if (!res.ok) {
+    if (res.status === 401) window.location.href = "/login"
+    throw new Error(`API error ${res.status}: ${await res.text()}`)
+  }
+  const items = (await res.json()) as T[]
+  const header = Number(res.headers.get("X-Total-Count"))
+  return { items, total: Number.isFinite(header) && header >= items.length ? header : items.length }
+}
+
 export async function postJson<T>(path: string, body: unknown): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: "POST",
