@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
+from mira.auto_review.activity import changed_lines
 from mira.auto_review.poster import post_if_current
 from mira.auto_review.runner import execute_request
 from mira.auto_review.store import AutoReviewStore
@@ -152,14 +153,11 @@ async def _execute(store: AutoReviewStore, job, provider: object, *, write: bool
             provider_arg.write_attempts.append("create_review")  # type: ignore[attr-defined]
         return _Engine(provider_arg)
 
-    async def _post(store_arg, request_id, pr_info, result, head_sha) -> int | None:
-        return await post_if_current(
-            store_arg, request_id, provider, pr_info, result, head_sha, lines_changed=3
-        )
-
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("mira.auto_review.runner.capture", _capture)
-        await execute_request(store, job, _reader, engine_factory=_factory, poster=_post)
+        # The runner's own posting path, so the event carries the lines it counts.
+        mp.setattr("mira.auto_review.runner._posting_provider", lambda _req: provider)
+        await execute_request(store, job, _reader, engine_factory=_factory)
 
 
 def _events() -> list:
@@ -273,3 +271,13 @@ async def test_failed_post_records_no_event(db: AppDatabase) -> None:
     assert (row.state, row.error_code) == ("skipped", "post_failed")
     assert _events() == []
     assert list_activity().events == []
+
+
+def test_changed_lines_skips_file_headers_across_files() -> None:
+    second = (
+        "diff --git a/b.sql b/b.sql\n--- a/b.sql\n+++ b/b.sql\n@@ -1,2 +1 @@\n"
+        "--- an old comment\n keep\n"
+    )
+    new_file = "diff --git a/c.py b/c.py\nnew file mode 100644\n--- /dev/null\n+++ b/c.py\n@@ -0,0 +1 @@\n+x\n"
+    assert changed_lines(DIFF) == 3
+    assert changed_lines(DIFF + second + new_file) == 5

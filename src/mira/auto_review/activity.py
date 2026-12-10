@@ -21,8 +21,21 @@ logger = logging.getLogger(__name__)
 
 
 def changed_lines(diff_text: str) -> int:
-    """Added plus removed lines, counted the way the legacy reviewer counts them."""
-    return sum(1 for line in diff_text.splitlines() if line.startswith(("+", "-")))
+    """Added plus removed lines inside hunks.
+
+    The ``---``/``+++`` file headers come before a file's first ``@@`` and are
+    not counted; a removed line whose text starts with ``-- `` still is.
+    """
+    count = 0
+    in_hunk = False
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line.startswith(("+", "-")):
+            count += 1
+    return count
 
 
 def record_posted_review(
