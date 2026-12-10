@@ -281,7 +281,7 @@ async def test_github_guard_checks_live_head_and_does_not_fall_back(monkeypatch)
     repo.get_pull.return_value = pull
     client = MagicMock()
     client.get_repo.return_value = repo
-    monkeypatch.setattr(provider, "_make_client", lambda _token: client)
+    monkeypatch.setattr(provider, "_make_single_post_client", lambda _token: client)
     with pytest.raises(StaleReviewError):
         await provider.post_review(
             frozen(HEADS[0]).pr_info(),

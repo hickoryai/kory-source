@@ -32,7 +32,8 @@ from mira.auto_review.config import (
     trial_mira_config,
 )
 from mira.auto_review.incremental import carry_findings
-from mira.auto_review.poster import post_if_current, review_routing_context
+from mira.auto_review.poster import ReviewPostDeferred, post_if_current, review_routing_context
+from mira.auto_review.result_codec import load_result
 from mira.auto_review.reviewer_routing import commit_companies, legacy_company, review_routing
 from mira.auto_review.store import AutoReviewRequest, AutoReviewStore, AutoReviewWork
 from mira.registry.review_decisions import attach_review_decisions, without_decision_pass
@@ -210,7 +211,6 @@ async def execute_request(
     current = store.get(req.id)
     if current is None or current.state != "running":
         return
-    engine: Any = None
     started = time.monotonic()
     logger.info(
         "auto review started request=%s queue_wait_seconds=%.3f",
@@ -234,7 +234,14 @@ async def execute_request(
             return
         from mira.core.engine import _restrict_diff_to_paths
 
+        # A head queued again after a transient GitHub write failure posts the
+        # review it already finished instead of reviewing again.
         result = None
+        resumed = load_result(fresh.retry_result_json)
+        if resumed is not None:
+            logger.info(
+                "auto review resuming post request=%s attempt=%d", req.id, fresh.post_attempts + 1
+            )
         carried = None
         diff_text = snapshot.diff_text
         comparison_base = snapshot.merge_base_sha
@@ -277,34 +284,22 @@ async def execute_request(
                 comparison_base_sha=comparison_base,
                 enable_repository_rules=role == "gate",
             )
-            engine = engine_factory(provider, seat_transport(store, req.id))
-            kwargs: dict[str, Any] = (
-                {"previous_result": carried, "full_diff_text": snapshot.diff_text}
-                if carried is not None
-                else {}
-            )
-            if reviewing_delta:
-                kwargs["incremental"] = True
-            # Already on the pull request, or absent. Never a wait.
-            # A matching description is left as captured. A matching author
-            # comment is appended so the review reads it from the description.
-            section = await load_author_self_review(reader, snapshot)
-            pr_info = snapshot.pr_info()
-            if section and section_for_head(pr_info.description, pr_info.head_sha) is None:
-                body = (pr_info.description or "").rstrip()
-                pr_info = replace(pr_info, description=f"{body}\n\n{section}" if body else section)
-            result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
-            await attach_review_decisions(engine, reader, snapshot, snapshot.diff_text, result)
-            if provider.write_attempts:
-                store.mark_skipped(
-                    req.id,
-                    "write_blocked",
-                    "review tried to write to GitHub: " + ", ".join(provider.write_attempts),
+            if resumed is not None:
+                result, resumed = resumed, None
+            else:
+                result = await _review(
+                    store,
+                    req,
+                    reader,
+                    snapshot,
+                    provider,
+                    engine_factory,
+                    diff_text,
+                    carried,
+                    reviewing_delta,
                 )
-                return
-            # Close before checking the head: cleanup can itself take a seat call.
-            await _close_seats(engine)
-            engine = None
+                if result is None:
+                    return
             posting_deadline = time.monotonic() + POST_RETRY_TIMEOUT_SECONDS
             advanced = False
             for attempt in range(POST_RETRY_MAX_ATTEMPTS):
@@ -391,23 +386,37 @@ async def execute_request(
                     advanced = True
                     break
                 store.supersede_queued_except(fresh, meta.head_sha)
-                if poster is None:
-                    posted = await post_if_current(
-                        store,
+                try:
+                    if poster is None:
+                        posted = await post_if_current(
+                            store,
+                            req.id,
+                            _posting_provider(req),
+                            snapshot.pr_info(),
+                            result,
+                            snapshot.meta.head_sha,
+                        )
+                    else:
+                        posted = await poster(
+                            store,
+                            req.id,
+                            snapshot.pr_info(),
+                            result,
+                            snapshot.meta.head_sha,
+                        )
+                except ReviewPostDeferred as deferred:
+                    # Queued again with its result; not a review failure.
+                    logger.warning(
+                        "auto review post deferred request=%s pr=%s head=%s attempt=%d "
+                        "retry_in=%.0fs: %s",
                         req.id,
-                        _posting_provider(req),
-                        snapshot.pr_info(),
-                        result,
+                        req.pr_number,
                         snapshot.meta.head_sha,
+                        deferred.attempt,
+                        deferred.delay,
+                        deferred.__cause__,
                     )
-                else:
-                    posted = await poster(
-                        store,
-                        req.id,
-                        snapshot.pr_info(),
-                        result,
-                        snapshot.meta.head_sha,
-                    )
+                    return
                 if posted is not None:
                     return
                 # Re-read after backoff if a push raced posting preparation.
@@ -431,8 +440,6 @@ async def execute_request(
     finally:
         review_routing_context.reset(routing_token)
         review_skill_line.reset(skill_token)
-        if engine is not None:
-            await _close_seats(engine)
         final = store.get(req.id)
         logger.info(
             "auto review finished request=%s seconds=%.3f state=%s",
@@ -440,6 +447,50 @@ async def execute_request(
             time.monotonic() - started,
             final.state if final else "missing",
         )
+
+
+async def _review(
+    store: AutoReviewStore,
+    req: AutoReviewRequest,
+    reader: SnapshotReader,
+    snapshot: FrozenSnapshot,
+    provider: ReadOnlySnapshotProvider,
+    engine_factory: Callable[..., Any],
+    diff_text: str,
+    carried: Any,
+    reviewing_delta: bool,
+) -> Any:
+    """Run the engine on the frozen head. None when the review tried to write."""
+    engine = engine_factory(provider, seat_transport(store, req.id))
+    try:
+        kwargs: dict[str, Any] = (
+            {"previous_result": carried, "full_diff_text": snapshot.diff_text}
+            if carried is not None
+            else {}
+        )
+        if reviewing_delta:
+            kwargs["incremental"] = True
+        # Already on the pull request, or absent. Never a wait.
+        # A matching description is left as captured. A matching author
+        # comment is appended so the review reads it from the description.
+        section = await load_author_self_review(reader, snapshot)
+        pr_info = snapshot.pr_info()
+        if section and section_for_head(pr_info.description, pr_info.head_sha) is None:
+            body = (pr_info.description or "").rstrip()
+            pr_info = replace(pr_info, description=f"{body}\n\n{section}" if body else section)
+        result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
+        await attach_review_decisions(engine, reader, snapshot, snapshot.diff_text, result)
+        if provider.write_attempts:
+            store.mark_skipped(
+                req.id,
+                "write_blocked",
+                "review tried to write to GitHub: " + ", ".join(provider.write_attempts),
+            )
+            return None
+        return result
+    finally:
+        # Close before checking the head: cleanup can itself take a seat call.
+        await _close_seats(engine)
 
 
 def _posting_provider(req: AutoReviewRequest) -> Any:
