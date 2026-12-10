@@ -44,7 +44,9 @@ token endpoint answers `503` because it has nothing to sign with.
        "sha256": "<hex digest>",
        "sub": "example-build-agent",
        "kind": "agent",
-       "repos": ["example/repository", "example/*"]
+       "repos": ["example/repository", "example/*"],
+       "owner": "person@example.com",
+       "client": "Example CLI"
      }
    ]
    ```
@@ -56,6 +58,11 @@ token endpoint answers `503` because it has nothing to sign with.
    - `repos` becomes the token's `repos` claim. `/mcp` does not enforce it.
      `POST /api/registry/observe-merge` does: a CI job may report merges only
      for a repository in this list. See [merge reporting](merge-reporting.md).
+   - `owner` and `client` are optional. `owner` names the person whose agent
+     holds the key and `client` names where it runs. They become the token's
+     `owner` and `client` claims. Every decision, work item and evidence record
+     the agent writes stores them as its attribution, so the dashboard shows
+     whose agent wrote it. Without `owner` the dashboard says "unknown owner".
    - Kory Source re-reads the file on every request, so you can add or revoke
      a key without a restart. Malformed entries are skipped and logged without
      the key.
@@ -103,6 +110,10 @@ mira registry mint-token --kind agent --sub example-local-agent \
   verifies with `REGISTRY_JWT_PUBLIC_KEY`. It cannot be combined with
   `--secret-env`.
 - `--ttl` takes `s`, `m`, `h` or `d` (default `24h`).
+- `--owner <person>` and `--client <name>` add the optional `owner` and
+  `client` claims: whose agent this is and where it runs. A gateway that signs
+  its own tokens can set the same claims, plus `session` for the agent's
+  session id.
 - `--kind human --sub <id>` mints a person's token. Only people may answer a
   conflict (`resolve_conflict`), so keep human tokens short-lived and treat them
   like a password.

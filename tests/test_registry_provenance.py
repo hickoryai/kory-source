@@ -263,7 +263,7 @@ async def test_lifecycle_events_append_versions_events_and_attributions(reg, sto
     assert event["source_labels"]["actor"] == "human:zane"
     roles = reg.db.execute(
         "SELECT role, original_identity, decision_revision FROM registry_attributions "
-        "WHERE object_id = ? ORDER BY decision_revision",
+        "WHERE object_id = ? AND role <> 'decision_author' ORDER BY decision_revision",
         (oid,),
     )
     assert roles == [("approver", "zane", 1), ("reviewer", "zane", 3)]

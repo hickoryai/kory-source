@@ -1,5 +1,9 @@
 """Registry JWTs: ``kind`` (human | agent), ``sub``, ``model``, ``exp``.
 
+An agent token may also carry ``owner`` (the person whose agent it is),
+``client`` (where the agent runs, such as a CLI or an IDE) and ``session``. The
+issuer vouches for them as it vouches for ``sub``; each write records them.
+
 HS256 verifies with ``REGISTRY_JWT_SECRET``; RS256 with ``REGISTRY_JWT_PUBLIC_KEY``
 (PEM). The token header picks the algorithm, and only a configured key is used.
 
@@ -56,7 +60,22 @@ def verify_token(token: str) -> tuple[Actor, dict]:
     sub = str(claims["sub"]).strip()
     if not sub:
         raise AuthError("token sub is empty")
-    return Actor(kind=kind, sub=sub, model=model), claims
+    facts = {name: _optional_claim(claims, name) for name in AGENT_FACT_CLAIMS}
+    return Actor(kind=kind, sub=sub, model=model, **facts), claims
+
+
+# Optional claims naming whose agent made a call, where it ran, and its session.
+AGENT_FACT_CLAIMS = ("owner", "client", "session")
+_MAX_FACT = 200
+
+
+def _optional_claim(claims: dict, name: str) -> str:
+    value = claims.get(name)
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value.strip()) > _MAX_FACT:
+        raise AuthError(f"token {name} must be a string of at most {_MAX_FACT} characters")
+    return value.strip()
 
 
 def actor_from_header(authorization: str) -> Actor:
@@ -80,10 +99,13 @@ def mint_token(
     alg: str = "HS256",
     now: float | None = None,
     repos: tuple[str, ...] | None = None,
+    owner: str = "",
+    client: str = "",
 ) -> str:
     """Sign a registry JWT under the same rules ``verify_token`` enforces.
 
     ``key`` is the shared secret for HS256 or a PEM private key for RS256.
+    ``owner`` and ``client`` become the optional claims of the same name.
     """
     import jwt
 
@@ -107,6 +129,11 @@ def mint_token(
         claims["model"] = model
     if repos is not None:
         claims["repos"] = list(repos)
+    for name, value in (("owner", owner.strip()), ("client", client.strip())):
+        if len(value) > _MAX_FACT:
+            raise AuthError(f"{name} is longer than {_MAX_FACT} characters")
+        if value:
+            claims[name] = value
     try:
         return jwt.encode(claims, key, algorithm=alg)
     except (jwt.PyJWTError, ValueError, TypeError) as exc:

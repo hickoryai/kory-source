@@ -86,6 +86,8 @@ async def issue_token(request: Request) -> JSONResponse:
             key=secret,
             now=now,
             repos=agent.repos,
+            owner=agent.owner,
+            client=agent.client,
         )
     except AuthError as exc:
         logger.warning("registry token for %r not minted: %s", agent.sub, exc)
