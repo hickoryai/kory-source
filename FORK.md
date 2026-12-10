@@ -355,6 +355,8 @@ These files are new and fork-owned:
 - `ui/mira/src/pages/registry.tsx` and `ui/mira/src/lib/api/registry.ts`.
 - `ui/mira/src/pages/decisions.tsx` and `ui/mira/src/lib/decision-links.ts`
   (the Decisions page and its `/decisions/<id>` links).
+- `ui/mira/src/pages/work.tsx` and `ui/mira/src/lib/who.ts` (the Work page and
+  its `/work/<id>` links, and who wrote a record, shared with Decisions).
 - `docs/registry-conflict-gate.md` (the client contract the hickory-ai
   push hook calls).
 - `tests/test_decision_registry.py`, `tests/test_contradiction_gate.py`, and

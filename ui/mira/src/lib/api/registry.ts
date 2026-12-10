@@ -1,4 +1,4 @@
-import { fetchJson, fetchPage, patchJson, postJson } from "./http"
+import { fetchJson, fetchPage, postJson } from "./http"
 
 // Kory Source work and decision registry (fork-owned; see FORK.md).
 
@@ -74,6 +74,56 @@ export interface RegistryObject {
   concepts?: string[]
   /** Whose agent wrote it, which agent, and where it ran. ``null`` when unrecorded. */
   agent_attribution?: AgentAttribution | null
+  ticket?: string
+  /** A source ticket's planning fields: Linear priority 0 none, 1 urgent .. 4 low. */
+  priority?: number
+  priority_label?: string
+  due_date?: string
+  status_name?: string
+}
+
+export type WorkStatus = "progress" | "review" | "todo" | "backlog" | "done" | "canceled"
+
+/** A work item as the Work page lists it. */
+export interface WorkItem extends RegistryObject {
+  team: string
+  status_group: WorkStatus
+  status_label: string
+  decision_counts: { in_effect: number; proposed: number }
+  blocked: boolean
+}
+
+export interface WorkComment {
+  id: string
+  source_id: string
+  author: string
+  /** "human", "agent", or "" when the mirror never classified it. */
+  author_kind: string
+  body: string
+  source_url: string
+  created_at: number
+  agent_attribution?: AgentAttribution | null
+}
+
+export interface WorkQuery {
+  q?: string
+  view: "all" | "active" | "backlog" | "mine"
+  team?: string
+  status?: WorkStatus
+  priority?: number
+  owner?: string
+  has_decisions?: boolean
+  repo?: string
+  limit: number
+  offset: number
+}
+
+export interface WorkCounts {
+  by_status: Record<WorkStatus, number>
+  total: number
+  teams: string[]
+  owners: string[]
+  repos: string[]
 }
 
 export interface AgentAttribution {
@@ -93,7 +143,7 @@ export interface AnchorGroup extends RegistryAnchor {
 }
 
 export interface WorkView {
-  work: RegistryObject
+  work: WorkItem
   requirements: RegistryObject[]
   decisions: RegistryObject[]
   children: RegistryObject[]
@@ -104,6 +154,8 @@ export interface WorkView {
     relates: RegistryObject[]
   }
   evidence: RegistryObject[]
+  comments: WorkComment[]
+  documents: RegistryObject[]
   delivery_state: string
   implementation: {
     realization_counts: Record<string, number>
@@ -116,14 +168,6 @@ export interface WorkView {
     latest_result: string
     latest_revision: string
   }[]
-}
-
-export interface NewWork {
-  title: string
-  goal: string
-  work_scope: string
-  plan: string
-  owner: string
 }
 
 // Provenance, history and cited questions. Only approved
@@ -293,6 +337,24 @@ export interface DecisionQuery {
 const base = "/api/registry"
 const id = (value: string) => encodeURIComponent(value)
 
+/** The Work page's filters; counts leave out status and paging. */
+function workParams(query: WorkQuery, page: boolean): URLSearchParams {
+  const params = new URLSearchParams()
+  if (query.q) params.set("q", query.q)
+  params.set("view", query.view)
+  if (query.team) params.set("team", query.team)
+  if (query.priority !== undefined) params.set("priority", String(query.priority))
+  if (query.owner) params.set("owner", query.owner)
+  if (query.has_decisions !== undefined) params.set("has_decisions", String(query.has_decisions))
+  if (query.repo) params.set("repo", query.repo)
+  if (page) {
+    if (query.status) params.set("status", query.status)
+    params.set("limit", String(query.limit))
+    params.set("offset", String(query.offset))
+  }
+  return params
+}
+
 export const registryApi = {
   queue: () => fetchJson<RegistryObject[]>(`${base}/queue`),
   expired: () => fetchJson<RegistryObject[]>(`${base}/expired`),
@@ -330,13 +392,11 @@ export const registryApi = {
       answers: { keep: number; supersede: number; defer: number }
       by_session: { session: string; prompts: number }[]
     }>(`${base}/conflict-prompts`),
-  works: () => fetchJson<RegistryObject[]>(`${base}/work`),
+  workPage: (query: WorkQuery) =>
+    fetchPage<WorkItem>(`${base}/work?${workParams(query, true).toString()}`),
+  workCounts: (query: WorkQuery) =>
+    fetchJson<WorkCounts>(`${base}/work-counts?${workParams(query, false).toString()}`),
   work: (workId: string) => fetchJson<WorkView>(`${base}/work/${id(workId)}`),
-  createWork: (body: NewWork) => postJson<RegistryObject>(`${base}/work`, { ...body, scope: "org" }),
-  setDeliveryState: (workId: string, delivery_state: string) =>
-    patchJson<RegistryObject>(`${base}/work/${id(workId)}`, { delivery_state }),
-  linkWork: (workId: string, target_id: string, type: string) =>
-    postJson<unknown>(`${base}/work/${id(workId)}/links`, { target_id, type }),
   evidence: (objectId: string) =>
     fetchJson<DecisionEvidence>(`${base}/objects/${id(objectId)}/evidence`),
   history: (objectId: string) => fetchJson<HistoryGraph>(`${base}/objects/${id(objectId)}/history`),

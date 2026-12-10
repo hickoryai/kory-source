@@ -20,22 +20,11 @@ import {
   type DecisionEvidence,
   type HistoryGraph,
   type QuestionAnswer,
-  type NewWork,
   type RegistryObject,
   type RegistryRelationship,
-  type WorkView,
 } from "@/lib/api/registry"
 import { useAuth } from "@/lib/auth"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
-
-const DELIVERY_STATES = ["planned", "active", "shipped", "canceled", "archived"]
-const WORK_LINKS = [
-  { type: "addresses", label: "Requirement" },
-  { type: "records", label: "Decision" },
-  { type: "parent_of", label: "Child work" },
-  { type: "blocks", label: "Blocks work" },
-  { type: "relates", label: "Related" },
-]
 
 function ago(epoch: number): string {
   const days = Math.floor((Date.now() / 1000 - epoch) / 86400)
@@ -116,7 +105,6 @@ export function RegistryPage() {
   const [refreshKey, setRefreshKey] = useState(0)
   const [actionError, setActionError] = useState<string | null>(null)
   const [openId, setOpenId] = useState<string | null>(null)
-  const [workId, setWorkId] = useState<string | null>(null)
   const [concept, setConcept] = useState<string | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [batchErrors, setBatchErrors] = useState<{ id: string; error?: string }[]>([])
@@ -125,7 +113,6 @@ export function RegistryPage() {
   const expired = useAsync(() => registryApi.expired(), [refreshKey])
   const concepts = useAsync(() => registryApi.concepts(), [refreshKey])
   const anchors = useAsync(() => registryApi.anchors(), [refreshKey])
-  const works = useAsync(() => registryApi.works(), [refreshKey])
 
   const run = async (action: () => Promise<unknown>) => {
     setActionError(null)
@@ -162,7 +149,7 @@ export function RegistryPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Registry</h1>
         <p className="text-sm text-muted-foreground">
-          Work, decisions, rules, constraints, and requirements. Each record says whether a person
+          Decisions, rules, constraints, and requirements. Each record says whether a person
           or an agent said it, decided when it is written. A merge records realization. Proposed
           and approved records reach a review. Imported history is visible only to approved corpus
           readers.
@@ -173,7 +160,6 @@ export function RegistryPage() {
       <Tabs defaultValue="queue">
         <TabsList>
           <TabsTrigger value="queue">Proposals</TabsTrigger>
-          <TabsTrigger value="work">Work</TabsTrigger>
           <TabsTrigger value="concepts">Concepts</TabsTrigger>
           <TabsTrigger value="anchors">Anchors</TabsTrigger>
           <TabsTrigger value="expired">Expired</TabsTrigger>
@@ -262,24 +248,6 @@ export function RegistryPage() {
               ))}
             </CardContent>
           </Card>
-        </TabsContent>
-
-        <TabsContent value="work" className="space-y-4">
-          <WorkList
-            works={works.data ?? []}
-            selected={workId}
-            onSelect={setWorkId}
-            onCreate={(body) => run(() => registryApi.createWork(body))}
-          />
-          {workId && (
-            <WorkPanel
-              key={`${workId}-${refreshKey}`}
-              workId={workId}
-              onOpen={setOpenId}
-              onWork={setWorkId}
-              run={run}
-            />
-          )}
         </TabsContent>
 
         <TabsContent value="concepts">
@@ -441,222 +409,6 @@ function ObjectPanel({ objectId, onOpen }: { objectId: string; onOpen: (id: stri
         )}
       </CardContent>
     </Card>
-  )
-}
-
-function WorkList({
-  works,
-  selected,
-  onSelect,
-  onCreate,
-}: {
-  works: RegistryObject[]
-  selected: string | null
-  onSelect: (id: string) => void
-  onCreate: (body: NewWork) => void
-}) {
-  const [draft, setDraft] = useState<NewWork>({ title: "", goal: "", work_scope: "", plan: "", owner: "" })
-  const set = (key: keyof NewWork) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
-    setDraft({ ...draft, [key]: e.target.value })
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Work</CardTitle>
-        <CardDescription>Goal, scope, plan, owner, and delivery state.</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        <div className="grid gap-2 md:grid-cols-2">
-          <Input placeholder="Title" value={draft.title} onChange={set("title")} />
-          <Input placeholder="Owner" value={draft.owner} onChange={set("owner")} />
-          <Input placeholder="Goal" value={draft.goal} onChange={set("goal")} />
-          <Input placeholder="Scope" value={draft.work_scope} onChange={set("work_scope")} />
-          <Textarea className="md:col-span-2" placeholder="Plan" value={draft.plan} onChange={set("plan")} />
-        </div>
-        <Button
-          size="sm"
-          disabled={!draft.title.trim()}
-          onClick={() => {
-            onCreate(draft)
-            setDraft({ title: "", goal: "", work_scope: "", plan: "", owner: "" })
-          }}
-        >
-          Create work
-        </Button>
-        {works.map((w) => (
-          <button
-            key={w.id}
-            className={`block w-full border-b pb-2 text-left text-sm last:border-0 ${w.id === selected ? "font-semibold" : ""}`}
-            onClick={() => onSelect(w.id)}
-          >
-            {w.title} <span className="font-mono text-xs text-muted-foreground">{w.id} · {w.delivery_state}</span>
-            {w.source_system && (
-              <span className="text-xs text-muted-foreground">
-                {" "}· {w.source_system} {w.source_id} ({w.sync_status})
-              </span>
-            )}
-          </button>
-        ))}
-      </CardContent>
-    </Card>
-  )
-}
-
-function WorkPanel({
-  workId,
-  onOpen,
-  onWork,
-  run,
-}: {
-  workId: string
-  onOpen: (id: string) => void
-  onWork: (id: string) => void
-  run: (action: () => Promise<unknown>) => Promise<void>
-}) {
-  const { data, error } = useAsync<WorkView>(() => registryApi.work(workId), [workId])
-  const [target, setTarget] = useState("")
-  const [linkType, setLinkType] = useState("addresses")
-  if (error) return <p className="text-sm text-destructive">{error}</p>
-  if (!data) return null
-  const { work } = data
-  const list = (items: RegistryObject[], open: (id: string) => void) =>
-    items.length === 0 ? (
-      <p className="text-xs text-muted-foreground">None.</p>
-    ) : (
-      items.map((o) => (
-        <button key={o.id} className="block text-left text-xs hover:underline" onClick={() => open(o.id)}>
-          {o.id} · {o.title} · {o.kind === "work" ? o.delivery_state : `${o.status}, ${o.realization}`}
-        </button>
-      ))
-    )
-  return (
-    <div className="grid gap-4 lg:grid-cols-3">
-      <Card className="lg:col-span-3">
-        <CardHeader>
-          <CardTitle>{work.title}</CardTitle>
-          <CardDescription>
-            {work.goal || "No goal recorded."} {work.owner && `· Owner ${work.owner}`}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-3 text-sm">
-          {work.work_scope && <p>Scope: {work.work_scope}</p>}
-          {work.plan && <p className="whitespace-pre-wrap">{work.plan}</p>}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-muted-foreground">Link</span>
-            <select
-              className="h-8 rounded border bg-transparent px-2 text-xs"
-              value={linkType}
-              onChange={(e) => setLinkType(e.target.value)}
-            >
-              {WORK_LINKS.map((l) => (
-                <option key={l.type} value={l.type}>
-                  {l.label}
-                </option>
-              ))}
-            </select>
-            <Input className="h-8 w-56" placeholder="reg_… id" value={target} onChange={(e) => setTarget(e.target.value)} />
-            <Button size="sm" disabled={!target.trim()} onClick={() => run(() => registryApi.linkWork(workId, target.trim(), linkType))}>
-              Add link
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Implementation</CardTitle>
-          <CardDescription>Derived from PR events on the linked records.</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-2 text-xs">
-          {Object.entries(data.implementation.realization_counts).map(([state, n]) => (
-            <p key={state}>
-              {state}: {n}
-            </p>
-          ))}
-          {data.implementation.prs.map((pr) => (
-            <a key={pr} className="block underline" href={pr} target="_blank" rel="noreferrer">
-              {pr}
-            </a>
-          ))}
-          {data.implementation.prs.length === 0 && <p className="text-muted-foreground">No PRs yet.</p>}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Verification</CardTitle>
-          <CardDescription>Evidence only. A merged PR does not verify a requirement.</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-2 text-xs">
-          {data.verification.length === 0 && <p className="text-muted-foreground">No requirements linked.</p>}
-          {data.verification.map((v) => (
-            <div key={v.requirement.id}>
-              <button className="text-left hover:underline" onClick={() => onOpen(v.requirement.id)}>
-                {v.requirement.title}
-              </button>
-              <Badge className="ml-2" variant={v.latest_result === "pass" ? "default" : v.latest_result === "fail" ? "destructive" : "outline"}>
-                {v.latest_result}
-              </Badge>
-              {v.evidence.map((e) => (
-                <p key={e.id} className="font-mono text-muted-foreground">
-                  {e.result} · {e.method} @ {e.tested_revision.slice(0, 12)}
-                  {e.artifact_url && (
-                    <a className="ml-1 underline" href={e.artifact_url} target="_blank" rel="noreferrer">
-                      artifact
-                    </a>
-                  )}
-                </p>
-              ))}
-            </div>
-          ))}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Delivery</CardTitle>
-          <CardDescription>Set by a person. A merge never changes it.</CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-wrap gap-2">
-          {DELIVERY_STATES.map((state) => (
-            <Button
-              key={state}
-              size="sm"
-              variant={data.delivery_state === state ? "default" : "outline"}
-              onClick={() => run(() => registryApi.setDeliveryState(workId, state))}
-            >
-              {state}
-            </Button>
-          ))}
-        </CardContent>
-      </Card>
-
-      <Card className="lg:col-span-3">
-        <CardContent className="grid gap-4 pt-6 md:grid-cols-2 lg:grid-cols-4">
-          <div>
-            <p className="mb-1 text-sm font-medium">Requirements</p>
-            {list(data.requirements, onOpen)}
-          </div>
-          <div>
-            <p className="mb-1 text-sm font-medium">Decisions</p>
-            {list(data.decisions, onOpen)}
-          </div>
-          <div>
-            <p className="mb-1 text-sm font-medium">Children</p>
-            {list(data.children, onWork)}
-            {data.dependencies.parent && (
-              <p className="mt-2 text-xs">Parent: {data.dependencies.parent.title}</p>
-            )}
-          </div>
-          <div>
-            <p className="mb-1 text-sm font-medium">Dependencies</p>
-            <p className="text-xs text-muted-foreground">Blocks</p>
-            {list(data.dependencies.blocks, onWork)}
-            <p className="mt-1 text-xs text-muted-foreground">Blocked by</p>
-            {list(data.dependencies.blocked_by, onWork)}
-          </div>
-        </CardContent>
-      </Card>
-    </div>
   )
 }
 

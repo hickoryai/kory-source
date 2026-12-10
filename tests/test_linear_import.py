@@ -2532,6 +2532,47 @@ def test_a_bot_note_comment_is_served_as_agent_and_its_decision_is_a_bot_proposa
     )
 
 
+def test_an_agent_ticket_from_a_person_s_account_names_whose_agent_it_was(reg, client, fake, clock):
+    """HAI-15301: the person whose account posted agent text is that agent's owner."""
+    from mira.registry.provenance import ProvenanceStore
+
+    fake.issue("HAI-1", t=T0 - 50, description=AGENT_STAMP + "\n\nReplay every case.")
+    fake.issue("HAI-2", t=T0 - 45, description="Fix the scorecard header.")
+    # An integration's own account: no person stands behind it.
+    fake.issue("HAI-3", t=T0 - 40, description=AGENT_STAMP, creator=None)
+    # The text names its invoker, so the account does not.
+    fake.issue(
+        "HAI-4",
+        t=T0 - 35,
+        description=AGENT_STAMP + "\n\nInvoked-by: Sam Rivera",
+    )
+    fake.comment("cm-bot", "HAI-1", BOT_NOTE, t=T0 - 30)
+    fake.comment("cm-own", "HAI-1", "Looks right to me.", t=T0 - 20)
+    importer(reg, client, clock).run(apply=True)
+    store = ProvenanceStore(reg)
+    works = [_work(reg, key) for key in ("HAI-1", "HAI-2", "HAI-3", "HAI-4")]
+    owners = {
+        w["ticket"]: summary["owner"]
+        for w in works
+        for summary in [store.agent_summaries([w], rp.reader())[w["id"]]]
+    }
+    assert owners == {
+        "HAI-1": "zane@example.com",
+        "HAI-2": None,
+        "HAI-3": None,
+        "HAI-4": "Sam Rivera",
+    }
+    comments = store.source_summaries([("linear", "cm-bot"), ("linear", "cm-own")], rp.reader())
+    assert comments[("linear", "cm-bot")]["owner"] == "zane@example.com"
+    assert comments[("linear", "cm-own")]["owner"] is None
+    # A reader outside the corpus learns nothing.
+    assert store.source_summaries([("linear", "cm-bot")], None)[("linear", "cm-bot")] == {
+        "owner": None,
+        "agent": None,
+        "where": None,
+    }
+
+
 def test_an_agent_authored_document_is_a_proposal(reg, client, fake, clock):
     fake.issue("HAI-1", t=T0 - 50, description="Ticket.")
     fake.document("doc-agent", "HAI-1", t=T0 - 40, content=AGENT_STAMP + "\n\nSpec.")

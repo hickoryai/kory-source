@@ -690,7 +690,50 @@ class ProvenanceStore:
         )
         for row in [*direct, *shared]:
             by_object[row["owner_id"]].append(row)
+        # An imported record (a ticket's work, say) also has the rows of its own
+        # source revisions, matched by source system and id.
+        keys = {
+            (o["source_system"], o["source_id"]): o["id"]
+            for o in objs
+            if o.get("source_system") and o.get("source_id")
+        }
+        for key, rows in self.source_rows(list(keys), access).items():
+            by_object[keys[key]].extend(rows)
         return {o["id"]: summarize_agent(by_object[o["id"]], o.get("model") or "") for o in objs}
+
+    def source_rows(
+        self, keys: list[tuple[str, str]], access: AccessContext | None
+    ) -> dict[tuple[str, str], list[dict]]:
+        """Readable attribution rows of each ``(source_system, source_id)``'s revisions.
+
+        Oldest first, then by id, as ``agent_summaries`` reads them.
+        """
+        out: dict[tuple[str, str], list[dict]] = {}
+        cols = ", ".join(f"a.{c}" for c in ATTRIBUTION_COLS)
+        for system in sorted({k[0] for k in keys}):
+            ids = sorted({k[1] for k in keys if k[0] == system})
+            for start in range(0, len(ids), 500):
+                batch = ids[start : start + 500]
+                marks = ", ".join("?" for _ in batch)
+                rows = self._rows(
+                    f"SELECT s.source_id, {cols} FROM registry_source_revisions s "
+                    "JOIN registry_attributions a ON a.evidence_id = s.evidence_id "
+                    f"AND a.object_id = '' WHERE s.source_system = ? AND s.source_id IN ({marks}) "
+                    "ORDER BY a.created_at, a.attribution_id",
+                    [system, *batch],
+                    ("key_id", *ATTRIBUTION_COLS),
+                    access,
+                )
+                for row in rows:
+                    out.setdefault((system, row["key_id"]), []).append(row)
+        return out
+
+    def source_summaries(
+        self, keys: list[tuple[str, str]], access: AccessContext | None
+    ) -> dict[tuple[str, str], dict[str, str | None]]:
+        """``summarize_agent`` of each source record (a mirrored comment, say)."""
+        rows = self.source_rows(keys, access)
+        return {key: summarize_agent(rows.get(key, [])) for key in keys}
 
     def anchor_evidence(self, object_id: str, access: AccessContext | None) -> list[dict]:
         cols = (
