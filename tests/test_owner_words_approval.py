@@ -1,0 +1,288 @@
+"""A Kory Code session changes records on the owner's own words (HAI-15314).
+
+The gateway matches a quote of at least three words in the owner's message and
+calls supersede_decision, resolve_conflict, link_work or link_anchor with a
+person token for the owner that binds that message by hash. Kory Source checks
+the binding, stores the message word for word as the approval, and names the
+owner as approver. Without a verified message the change is refused. A token
+without the evidence claim (a Kory chat confirmation) is unchanged.
+
+Every session, person, and repository here is synthetic.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from mira.registry import Actor, set_registry
+from mira.registry.db import RegistryDB
+from mira.registry.decision_evidence import CLAIM, canonical_sha256
+from mira.registry.mcp import handle_message
+from mira.registry.provenance import ProvenanceStore
+from mira.registry.service import Registry
+from tests import registry_policy as rp
+
+REPO = "example/widget"
+OWNER = "owner@example.test"
+OWNER_ACTOR = Actor("human", OWNER)
+AUTHOR = Actor("human", "author@example.test")
+SESSION = "child-0001"
+WORDS = "Please mark the old retry decision obsolete and use the new one."
+
+
+@pytest.fixture
+def reg(tmp_path):
+    registry = Registry(RegistryDB(path=str(tmp_path / "r.db")), judge=None, clock=lambda: 1e9)
+    set_registry(registry)
+    with rp.policy():
+        yield registry
+    set_registry(None)
+
+
+def chain(text: str = WORDS, subject: str = OWNER) -> dict:
+    return {
+        "session": SESSION,
+        "subject": subject,
+        "events": [{"session": SESSION, "event": "in-7", "text": text}],
+    }
+
+
+async def call(name: str, args: dict, *, value=None, claim=None, actor=OWNER_ACTOR) -> dict:
+    params: dict = {"name": name, "arguments": args}
+    if value is not None:
+        params["_meta"] = {"example/decisionEvidence": value}
+    claims = {} if claim is None else {CLAIM: claim}
+    reply = await handle_message(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}, actor, claims
+    )
+    return reply["result"]
+
+
+async def owner_call(name: str, args: dict, value: dict | None = None) -> dict:
+    value = value or chain()
+    result = await call(name, args, value=value, claim=canonical_sha256(value))
+    assert result["isError"] is False, result
+    return result["structuredContent"]
+
+
+async def decision(reg: Registry, title: str, branch: str) -> str:
+    out = await reg.put_object(
+        {"kind": "decision", "title": title, "repo": REPO, "session": "s", "branch": branch},
+        AUTHOR,
+    )
+    return out["object"]["id"]
+
+
+def current_version(reg: Registry, oid: str) -> tuple[str, list[str]]:
+    [(status, ev)] = reg.db.execute(
+        "SELECT v.approval_status, v.approval_evidence FROM registry_decision_versions v "
+        "JOIN registry_objects o ON o.id = v.object_id AND o.decision_revision = v.revision "
+        "WHERE v.object_id = ?",
+        (oid,),
+    )
+    return status, json.loads(ev)
+
+
+def assert_owner_words(reg: Registry, eid: str, object_id: str) -> None:
+    rev = ProvenanceStore(reg).revision(eid)
+    assert rev is not None
+    assert (rev["source_type"], rev["original_text"]) == ("owner_message", WORDS)
+    assert rev["source_url"] == f"session:{SESSION}#in-7"
+    approvers = reg.db.execute(
+        "SELECT actor_kind, original_identity FROM registry_attributions "
+        "WHERE evidence_id = ? AND object_id = ? AND role = 'approver'",
+        (eid, object_id),
+    )
+    assert approvers == [("human", OWNER)]
+
+
+def receipts(reg: Registry, source: str, type_: str) -> list[tuple[str, str]]:
+    [edge] = reg.relationships(source, type=type_)
+    return [
+        (r["stance"], r["approving_evidence_id"])
+        for r in ProvenanceStore(reg).relationship_evidence(edge["id"], None)
+    ]
+
+
+def owner_messages(reg: Registry) -> int:
+    rows = reg.db.execute(
+        "SELECT COUNT(*) FROM registry_source_revisions WHERE source_type = 'owner_message'"
+    )
+    return int(rows[0][0])
+
+
+# ── allow ───────────────────────────────────────────────────────────────
+
+
+async def test_supersede_on_owner_words_retires_the_proposal_and_stores_the_words(reg):
+    old = await decision(reg, "Retry three times", "b1")
+    new = await decision(reg, "Retry five times", "b2")
+    out = await owner_call("supersede_decision", {"new_id": new, "old_id": old})
+    assert out["applied"] is True and out["old"]["status"] == "retired"
+    status, evidence = current_version(reg, old)
+    assert status == "retired" and len(evidence) == 2
+    assert_owner_words(reg, evidence[0], old)
+    assert receipts(reg, new, "supersedes") == [("recorded active", evidence[0])]
+
+
+async def test_owner_words_supersede_an_approved_record_with_a_proposed_replacement(reg):
+    old = await decision(reg, "Retry three times", "b1")
+    reg.approve(old, AUTHOR)
+    new = await decision(reg, "Retry five times", "b2")
+    out = await owner_call("supersede_decision", {"new_id": new, "old_id": old})
+    assert out["applied"] is True
+    assert out["old"]["status"] == "superseded"
+    assert out["new"]["status"] == "proposed"
+    [edge] = reg.relationships(new, type="supersedes")
+    assert edge["status"] == "active"
+    status, evidence = current_version(reg, old)
+    assert status == "superseded" and len(evidence) == 2
+    assert_owner_words(reg, evidence[0], old)
+    assert receipts(reg, new, "supersedes") == [("recorded active", evidence[0])]
+    # Words on the old record are not the newer side's approval.
+    assert reg._latest_approval(new) == ""
+    # The replacement is still approved the usual way, and the old record stays replaced.
+    assert reg.approve(new, AUTHOR)["status"] == "approved"
+    assert reg.get(old)["status"] == "superseded"
+
+
+async def test_without_owner_words_an_approved_record_waits_for_the_replacement(reg):
+    old = await decision(reg, "Retry three times", "b1")
+    reg.approve(old, AUTHOR)
+    new = await decision(reg, "Retry five times", "b2")
+    result = await call("supersede_decision", {"new_id": new, "old_id": old})
+    assert result["isError"] is False
+    assert result["structuredContent"]["applied"] is False
+    assert reg.get(old)["status"] == "approved"
+    [edge] = reg.relationships(new, type="supersedes")
+    assert edge["status"] == "proposed"
+
+
+@pytest.mark.parametrize(("choice", "status"), [("supersede", "approved"), ("keep", "rejected")])
+async def test_resolve_conflict_on_owner_words(reg, choice, status):
+    approved = await decision(reg, "Retry three times", "b1")
+    reg.approve(approved, AUTHOR)
+    proposal = await decision(reg, "Retry five times", "b2")
+    reg._add_rel(proposal, approved, "conflicts_with", AUTHOR, status="proposed")
+    out = await owner_call("resolve_conflict", {"id": proposal, "choice": choice})
+    assert out["status"] == status and out["decided_by"] == OWNER
+    _, evidence = current_version(reg, proposal)
+    assert_owner_words(reg, evidence[0], proposal)
+    assert [eid for _, eid in receipts(reg, proposal, "conflicts_with")] == [evidence[0]]
+    if choice == "supersede":
+        assert reg.get(approved)["status"] == "superseded"
+        _, old_evidence = current_version(reg, approved)
+        assert old_evidence[0] == evidence[0]
+        assert_owner_words(reg, evidence[0], approved)
+
+
+async def test_link_work_on_owner_words(reg):
+    target = await decision(reg, "Retry five times", "b2")
+    work = await reg.put_work({"title": "Retry work", "repo": REPO}, AUTHOR)
+    await owner_call("link_work", {"work_id": work["id"], "target_id": target, "type": "records"})
+    [(stance, eid)] = receipts(reg, work["id"], "records")
+    assert stance == "linked on owner's words"
+    assert_owner_words(reg, eid, work["id"])
+
+
+def words_on_current_version(reg: Registry, oid: str) -> str:
+    [(eid,)] = reg.db.execute(
+        "SELECT a.evidence_id FROM registry_attributions a "
+        "JOIN registry_source_revisions r ON r.evidence_id = a.evidence_id "
+        "JOIN registry_objects o ON o.id = a.object_id "
+        "AND o.decision_revision = a.decision_revision "
+        "WHERE a.object_id = ? AND r.source_type = 'owner_message'",
+        (oid,),
+    )
+    return eid
+
+
+@pytest.mark.parametrize("approve", [False, True])
+async def test_link_anchor_on_owner_words_versions_the_decision(reg, approve):
+    oid = await decision(reg, "Retry five times", "b2")
+    if approve:
+        reg.approve(oid, AUTHOR)
+    approval = reg._latest_approval(oid)
+    assert bool(approval) is approve
+    before = reg.get(oid)["decision_revision"]
+    await owner_call("link_anchor", {"id": oid, "repo": REPO, "path": "src/retry.py"})
+    assert reg.get(oid)["decision_revision"] == before + 1
+    status, evidence = current_version(reg, oid)
+    assert status == ("approved" if approve else "proposed")
+    # Words asking for a code link are stored, but are not the record's approval.
+    assert evidence == []
+    words_eid = words_on_current_version(reg, oid)
+    assert_owner_words(reg, words_eid, oid)
+    # The request event records its caller as reviewer, never as approver.
+    caller_roles = reg.db.execute(
+        "SELECT role FROM registry_attributions "
+        "WHERE object_id = ? AND decision_revision = ? AND evidence_id != ?",
+        (oid, before + 1, words_eid),
+    )
+    assert [r[0] for r in caller_roles] == ["reviewer"]
+    assert reg._latest_approval(oid) == approval
+    assert [a["path"] for a in reg.anchors(oid)] == ["src/retry.py"]
+
+
+async def test_a_token_without_the_claim_is_unchanged(reg):
+    old = await decision(reg, "Retry three times", "b1")
+    new = await decision(reg, "Retry five times", "b2")
+    result = await call("supersede_decision", {"new_id": new, "old_id": old}, value=chain())
+    assert result["isError"] is False
+    assert result["structuredContent"]["applied"] is True
+    assert owner_messages(reg) == 0
+
+
+# ── refuse ──────────────────────────────────────────────────────────────
+
+
+def _refusals():
+    good = chain()
+    return {
+        "no evidence sent": (None, canonical_sha256(good), OWNER_ACTOR),
+        "hash does not bind": (good, "0" * 64, OWNER_ACTOR),
+        "another person's message": (
+            chain(subject="other@example.test"),
+            canonical_sha256(chain(subject="other@example.test")),
+            OWNER_ACTOR,
+        ),
+        "agent token": (good, canonical_sha256(good), Actor("agent", OWNER, "model-x")),
+        "fewer than three words": (
+            chain(text="yes do"),
+            canonical_sha256(chain(text="yes do")),
+            OWNER_ACTOR,
+        ),
+        "no message": (
+            {**good, "events": []},
+            canonical_sha256({**good, "events": []}),
+            OWNER_ACTOR,
+        ),
+    }
+
+
+@pytest.mark.parametrize("case", list(_refusals()))
+async def test_unverified_owner_words_refuse_every_tool(reg, case):
+    value, claim, actor = _refusals()[case]
+    approved = await decision(reg, "Retry three times", "b1")
+    reg.approve(approved, AUTHOR)
+    proposal = await decision(reg, "Retry five times", "b2")
+    reg._add_rel(proposal, approved, "conflicts_with", AUTHOR, status="proposed")
+    work = await reg.put_work({"title": "Retry work", "repo": REPO}, AUTHOR)
+    calls = {
+        "supersede_decision": {"new_id": proposal, "old_id": approved},
+        "resolve_conflict": {"id": proposal, "choice": "supersede"},
+        "link_work": {"work_id": work["id"], "target_id": proposal, "type": "records"},
+        "link_anchor": {"id": proposal, "repo": REPO, "path": "src/retry.py"},
+    }
+    for name, args in calls.items():
+        result = await call(name, args, value=value, claim=claim, actor=actor)
+        assert result["isError"] is True, name
+        assert "refused" in result["content"][0]["text"], name
+    assert reg.get(proposal)["status"] == "proposed"
+    assert reg.get(approved)["status"] == "approved"
+    assert reg.relationships(proposal, type="supersedes") == []
+    assert reg.relationships(work["id"], type="records") == []
+    assert reg.anchors(proposal) == []
+    assert owner_messages(reg) == 0
