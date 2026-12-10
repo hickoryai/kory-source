@@ -143,6 +143,15 @@ def _review_body(result: ReviewResult, head_sha: str, role: str) -> str:
     return "\n\n".join(part for part in parts if part)
 
 
+_CONFIDENCE = re.compile(r"Confidence: ([0-5])/5")
+
+
+def posted_confidence(result: ReviewResult, head_sha: str, role: str) -> int:
+    """The ``Confidence: N/5`` the review body shows, or 0 when it shows none."""
+    match = _CONFIDENCE.search(_review_body(result, head_sha, role))
+    return int(match.group(1)) if match else 0
+
+
 def _routing_footer(routing: dict[str, Any] | None) -> str:
     if routing is None:
         return ""
@@ -264,7 +273,7 @@ async def post_if_current(
                 store, request_id, provider, pr_info, result, head_sha, role, adopted, routing
             )
         _defer(store, existing, result, exc)
-    store.mark_posted(request_id, review_id, routing)
+    store.mark_posted(request_id, review_id, routing, posted_confidence(result, head_sha, role))
     if role == "gate":
         await publish_gate_status(provider, pr_info, result, head_sha)
     return review_id
@@ -288,7 +297,7 @@ async def _adopt(
         head_sha,
         role,
     )
-    store.mark_posted(request_id, review_id, routing)
+    store.mark_posted(request_id, review_id, routing, posted_confidence(result, head_sha, role))
     if role == "gate":
         await publish_gate_status(provider, pr_info, result, head_sha)
     return review_id

@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS auto_review_requests (
     post_retry_since DOUBLE PRECISION NOT NULL DEFAULT 0,
     retry_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     retry_result_json TEXT NOT NULL DEFAULT '',
+    posted_confidence INTEGER NOT NULL DEFAULT 0,
     UNIQUE (platform, owner, repo, pr_number, head_sha, role)
 );
 CREATE INDEX IF NOT EXISTS auto_review_requests_state_idx
@@ -113,7 +114,7 @@ _REQUEST_COLUMNS = (
     "id, platform, owner, repo, pr_number, head_sha, base_sha, title, installation_id, "
     "state, posted_review_id, error_code, error_message, lease_owner, lease_expires_at, "
     "created_at, updated_at, started_at, finished_at, interrupt_count, role, skill, reviewer_routing_json, "
-    "post_attempts, post_retry_since, retry_at, retry_result_json"
+    "post_attempts, post_retry_since, retry_at, retry_result_json, posted_confidence"
 )
 _REQUEST_COLUMN_NAMES = tuple(part.strip() for part in _REQUEST_COLUMNS.split(","))
 
@@ -123,6 +124,8 @@ _WORK_COLUMNS = (
 )
 
 ACTIVE_POST_STATES = ("queued", "running")
+# A posted review of an unchanged head with this confidence is final.
+FINAL_CONFIDENCE = 5
 
 
 @dataclass
@@ -157,6 +160,8 @@ class AutoReviewRequest:
     post_retry_since: float = 0.0
     retry_at: float = 0.0
     retry_result_json: str = ""
+    # The "Confidence: N/5" the posted review body shows; 0 when it shows none.
+    posted_confidence: int = 0
 
 
 @dataclass
@@ -322,6 +327,17 @@ class AutoReviewStore:
             )
             return [(str(review_id), str(routing)) for review_id, routing in cur.fetchall()]
 
+    def final_review(
+        self, platform: str, owner: str, repo: str, pr_number: int, head_sha: str
+    ) -> AutoReviewRequest | None:
+        """A posted review of this head, any role, whose body shows Confidence: 5/5."""
+        return self._one(
+            f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE platform = ? "  # noqa: S608
+            "AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ? "
+            "AND state = 'posted' AND posted_confidence = ? ORDER BY finished_at, id LIMIT 1",
+            (platform, owner, repo, pr_number, head_sha, FINAL_CONFIDENCE),
+        )
+
     def latest_posted_head(
         self,
         platform: str,
@@ -364,6 +380,7 @@ class AutoReviewStore:
         role: str = "opinion",
         skill: str = "",
         revive_unposted: bool = False,
+        unless_final: bool = False,
     ) -> tuple[AutoReviewRequest, bool]:
         """Insert one row per head and role. A duplicate delivery returns that row.
 
@@ -375,7 +392,26 @@ class AutoReviewStore:
         that ended ``skipped`` without a posted review is queued again as a
         fresh request with a new id, and counts as inserted. A queued,
         running, posted, or superseded head is still deduplicated.
+
+        ``unless_final`` is for pull request events that are not a push. A
+        head that already has a posted review showing ``Confidence: 5/5``,
+        in any role, is final: nothing is queued or revived for it. This
+        role's row is returned, or the final review's row when there is none.
         """
+        final = (
+            self.final_review(platform, owner, repo, pr_number, head_sha) if unless_final else None
+        )
+        if final is not None:
+            logger.info(
+                "auto review: %s/%s#%s %s already has a posted 5/5 review; %s not queued",
+                owner,
+                repo,
+                pr_number,
+                head_sha,
+                role,
+            )
+            existing = self.get_by_head(owner, repo, pr_number, head_sha, platform, role=role)
+            return existing or final, False
         request_id = "ar_" + uuid.uuid4().hex
         now = time.time()
         with self._cursor() as cur:
@@ -593,6 +629,7 @@ class AutoReviewStore:
             ("post_retry_since", "post_retry_since DOUBLE PRECISION NOT NULL DEFAULT 0"),
             ("retry_at", "retry_at DOUBLE PRECISION NOT NULL DEFAULT 0"),
             ("retry_result_json", "retry_result_json TEXT NOT NULL DEFAULT ''"),
+            ("posted_confidence", "posted_confidence INTEGER NOT NULL DEFAULT 0"),
         )
         if self._db._backend == "sqlite":
             cur.execute("PRAGMA table_info(auto_review_requests)")
@@ -680,6 +717,7 @@ class AutoReviewStore:
             "post_retry_since DOUBLE PRECISION NOT NULL DEFAULT 0, "
             "retry_at DOUBLE PRECISION NOT NULL DEFAULT 0, "
             "retry_result_json TEXT NOT NULL DEFAULT '', "
+            "posted_confidence INTEGER NOT NULL DEFAULT 0, "
             "UNIQUE (platform, owner, repo, pr_number, head_sha, role))"
         )
         cur.execute("PRAGMA table_info(auto_review_requests_old)")
@@ -909,7 +947,11 @@ class AutoReviewStore:
             return cur.rowcount == 1
 
     def mark_posted(
-        self, request_id: str, review_id: int, routing: dict[str, Any] | None = None
+        self,
+        request_id: str,
+        review_id: int,
+        routing: dict[str, Any] | None = None,
+        confidence: int = 0,
     ) -> bool:
         now = time.time()
         with self._cursor() as cur:
@@ -917,9 +959,16 @@ class AutoReviewStore:
                 "UPDATE auto_review_requests SET state = 'posted', posted_review_id = ?, "
                 "error_code = '', error_message = '', lease_owner = '', lease_expires_at = 0, "
                 "finished_at = ?, updated_at = ?, reviewer_routing_json = ?, "
-                "retry_at = 0, retry_result_json = '' "
+                "retry_at = 0, retry_result_json = '', posted_confidence = ? "
                 "WHERE id = ? AND posted_review_id = 'pending'",
-                (str(review_id), now, now, json.dumps(routing) if routing else "", request_id),
+                (
+                    str(review_id),
+                    now,
+                    now,
+                    json.dumps(routing) if routing else "",
+                    int(confidence),
+                    request_id,
+                ),
             )
             return cur.rowcount == 1
 

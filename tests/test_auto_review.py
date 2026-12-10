@@ -2112,3 +2112,103 @@ async def test_posted_queued_and_running_heads_stay_deduplicated(
     await _dispatch(db, _payload(action="ready_for_review"), monkeypatch)
     assert store.get(gate.id).state == "running"
     assert len(store.list_for_head("hickoryai", "hickory-ai", 7, HEAD)) == 2
+
+
+async def test_current_head_post_sends_create_review_exactly_once() -> None:
+    from github import GithubException
+
+    from mira.auto_review.poster import is_transient_post_error
+    from mira.exceptions import ProviderError
+    from mira.providers.github import _single_post_retry
+
+    provider = GitHubProvider("token")
+    pull = MagicMock()
+    pull.head.sha = HEAD
+    pull.create_review.side_effect = GithubException(500, {"message": "Server Error"}, None)
+    repo = MagicMock()
+    repo.get_pull.return_value = pull
+    client = MagicMock()
+    client.get_repo.return_value = repo
+    provider._make_single_post_client = lambda _token: client  # type: ignore[method-assign]
+    provider._make_client = MagicMock(side_effect=AssertionError("retrying client"))  # type: ignore[method-assign]
+    pr_info = _frozen(HEAD).pr_info()
+
+    with pytest.raises(ProviderError) as raised:
+        await provider.post_review(
+            pr_info,
+            ReviewResult(summary="ready"),
+            commit_sha=HEAD,
+            review_body="ready",
+            require_current_head=True,
+        )
+
+    assert pull.create_review.call_count == 1
+    assert is_transient_post_error(raised.value)
+    # The transport resends reads but never the POST.
+    policy = _single_post_retry()
+    assert policy.is_retry("GET", 502)
+    assert not policy.is_retry("POST", 500)
+    assert not policy.is_retry("POST", 403)
+
+
+def _rated(score: int) -> ReviewResult:
+    from mira.models import WalkthroughConfidenceScore, WalkthroughResult
+
+    return ReviewResult(
+        summary="rated",
+        walkthrough=WalkthroughResult(
+            summary="w", confidence_score=WalkthroughConfidenceScore(score, "label", "reason")
+        ),
+    )
+
+
+async def _post_rated(store: AutoReviewStore, score: int) -> str:
+    job = _running(store)
+    review_id = await post_if_current(
+        store, job.id, _FlakyProvider([]), _frozen(HEAD).pr_info(), _rated(score), HEAD
+    )
+    assert review_id == 77
+    row = store.get(job.id)
+    assert (row.state, row.posted_confidence) == ("posted", score)
+    return job.id
+
+
+@pytest.mark.parametrize("action", ["ready_for_review", "reopened", "opened"])
+async def test_posted_five_of_five_head_is_final_on_non_push_events(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    _enable(monkeypatch, db)
+    store = _store(db)
+    await _post_rated(store, 5)
+
+    await _dispatch(db, _payload(action=action), monkeypatch)
+
+    rows = store.list_for_head("hickoryai", "hickory-ai", 7, HEAD)
+    assert [(row.role, row.state) for row in rows] == [("opinion", "posted")]
+    assert store.claim_next("worker-b", lease_seconds=60, deadline_seconds=60) is None
+
+
+async def test_push_after_five_of_five_is_reviewed(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable(monkeypatch, db)
+    store = _store(db)
+    await _post_rated(store, 5)
+
+    await _dispatch(db, _payload(action="synchronize", sha=HEAD_NEXT), monkeypatch)
+
+    rows = store.list_for_head("hickoryai", "hickory-ai", 7, HEAD_NEXT)
+    assert {(row.role, row.state) for row in rows} == {("gate", "queued"), ("opinion", "queued")}
+
+
+async def test_posted_four_of_five_head_still_queues_its_gate(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable(monkeypatch, db)
+    store = _store(db)
+    await _post_rated(store, 4)
+
+    await _dispatch(db, _payload(action="ready_for_review"), monkeypatch)
+
+    rows = {row.role: row.state for row in store.list_for_head("hickoryai", "hickory-ai", 7, HEAD)}
+    assert rows == {"opinion": "posted", "gate": "queued"}

@@ -445,7 +445,8 @@ def _auto_review_status(payload: dict[str, Any]) -> str | None:
     deliveries that omit ``head.sha`` stay valid while the path is off.
     Drafts are included. ``ready_for_review`` for a sha that is already
     queued, running, or posted inserts nothing. A sha whose review was
-    skipped without posting is queued again. A first head queues an opinion and a gate.
+    skipped without posting is queued again. Any event other than a push
+    queues nothing for a sha that already has a posted 5/5 review. A first head queues an opinion and a gate.
     A head after a posted review of another head queues a gate and a
     Grok-only opinion. A posted role of this head does not count.
     """
@@ -495,6 +496,9 @@ def _auto_review_status(payload: dict[str, Any]) -> str | None:
             # A head whose review was skipped without posting gets a fresh
             # request on the next pull request event instead of staying unreviewed.
             revive_unposted=True,
+            # An unchanged head with a posted 5/5 review is final. Only a push
+            # changes the head, so only a push is reviewed again.
+            unless_final=str(payload.get("action") or "") != "synchronize",
         )
         inserted_any = inserted_any or inserted
     if inserted_any:

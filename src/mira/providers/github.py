@@ -13,7 +13,9 @@ from typing import Any
 
 import httpx
 from github import Github, GithubException
+from github.GithubRetry import GithubRetry
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from urllib3 import Retry
 
 from mira.exceptions import ProviderError, StaleReviewError
 from mira.llm.model_name import append_model_footer
@@ -70,6 +72,11 @@ _GRAPHQL_URL = os.environ.get(
     "MIRA_GITHUB_GRAPHQL_URL",
     f"{_GITHUB_API_URL}/graphql",
 )
+
+
+def _single_post_retry() -> GithubRetry:
+    """PyGithub's retry policy minus POST: a resent create_review can duplicate."""
+    return GithubRetry(allowed_methods=Retry.DEFAULT_ALLOWED_METHODS - {"POST"})
 
 
 _normalize_login = normalize_login  # Backward-compatible private import.
@@ -254,6 +261,14 @@ class GitHubProvider(BaseProvider):
 
     def _make_client(self, token: str):
         return Github(token, base_url=_GITHUB_API_URL)
+
+    def _make_single_post_client(self, token: str):
+        """Client whose transport retries reads but never resends a POST."""
+        return Github(
+            token,
+            base_url=_GITHUB_API_URL,
+            retry=_single_post_retry(),
+        )
 
     async def get_pr_info(self, pr_url: str) -> PRInfo:
         owner, repo, number = parse_pr_url(pr_url)
@@ -575,10 +590,16 @@ class GitHubProvider(BaseProvider):
             review_body += f"  \n{review_footer_suffix}"
 
         token = await self._resolve_token()
-        gh = self._make_client(token)
+        # The current-head path (the automatic reviewer) retries a failed
+        # write itself, after checking whether the review landed. Its client
+        # never resends a POST, because creating a review is not idempotent.
+        gh = (
+            self._make_single_post_client(token)
+            if require_current_head
+            else self._make_client(token)
+        )
 
-        @_retry_transient
-        def _post() -> list[int]:
+        def _prepare() -> tuple[Any, Any]:
             gh_repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
             pr = gh_repo.get_pull(pr_info.number)
 
@@ -603,7 +624,9 @@ class GitHubProvider(BaseProvider):
                 pr.update()
                 if pr.head.sha != commit_sha:
                     raise StaleReviewError("Pull request head changed before review submission")
+            return pr, latest_commit
 
+        def _create(pr: Any, latest_commit: Any) -> list[int]:
             # GitHub comment IDs aligned to result.comments (0 = unknown).
             ids = [0] * len(result.comments)
 
@@ -697,8 +720,16 @@ class GitHubProvider(BaseProvider):
             logger.info("Individual fallback: posted %d/%d comments", posted, len(review_comments))
             return ids
 
+        @_retry_transient
+        def _post() -> list[int]:
+            return _create(*_prepare())
+
+        def _post_once() -> list[int]:
+            # Reads are retried; the create_review POST runs exactly once.
+            return _create(*_retry_transient(_prepare)())
+
         try:
-            return await asyncio.to_thread(_post)
+            return await asyncio.to_thread(_post_once if require_current_head else _post)
         except ProviderError:
             raise
         except Exception as e:
