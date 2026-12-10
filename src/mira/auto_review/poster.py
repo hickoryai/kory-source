@@ -14,6 +14,7 @@ import time
 from contextvars import ContextVar
 from typing import Any
 
+from mira.auto_review.activity import record_posted_review
 from mira.auto_review.config import REVIEW_EVENT, review_preamble
 from mira.auto_review.result_codec import dump_result
 from mira.auto_review.reviewer_routing import ReviewerRouting
@@ -217,6 +218,8 @@ async def post_if_current(
     pr_info: PRInfo,
     result: ReviewResult,
     head_sha: str,
+    *,
+    lines_changed: int = 0,
 ) -> int | None:
     """Post at most once. Superseded and already-posted heads do not write again.
 
@@ -225,7 +228,8 @@ async def post_if_current(
     reservation, keeps the finished result, and queues the head for a later
     attempt (``ReviewPostDeferred``); after ``POST_RETRY_WINDOW_SECONDS`` it
     is marked ``post_failed``. Any other failure is marked ``post_failed``
-    and re-raised.
+    and re-raised. The request that records the post also records one
+    dashboard review event; ``lines_changed`` is its diff size.
     """
     existing = store.get(request_id)
     if existing is None:
@@ -252,7 +256,16 @@ async def post_if_current(
         adopted = None
     if adopted:
         return await _adopt(
-            store, request_id, provider, pr_info, result, head_sha, role, adopted, routing
+            store,
+            existing,
+            provider,
+            pr_info,
+            result,
+            head_sha,
+            role,
+            adopted,
+            routing,
+            lines_changed,
         )
     try:
         review_id = await post_secondary_review(provider, pr_info, result, head_sha, role, routing)
@@ -270,18 +283,47 @@ async def post_if_current(
             adopted = None
         if adopted:
             return await _adopt(
-                store, request_id, provider, pr_info, result, head_sha, role, adopted, routing
+                store,
+                existing,
+                provider,
+                pr_info,
+                result,
+                head_sha,
+                role,
+                adopted,
+                routing,
+                lines_changed,
             )
         _defer(store, existing, result, exc)
-    store.mark_posted(request_id, review_id, routing, posted_confidence(result, head_sha, role))
+    _mark_posted(
+        store, existing, pr_info, result, head_sha, role, review_id, routing, lines_changed
+    )
     if role == "gate":
         await publish_gate_status(provider, pr_info, result, head_sha)
     return review_id
 
 
+def _mark_posted(
+    store: AutoReviewStore,
+    existing: Any,
+    pr_info: PRInfo,
+    result: ReviewResult,
+    head_sha: str,
+    role: str,
+    review_id: int,
+    routing: dict[str, Any] | None,
+    lines_changed: int,
+) -> None:
+    """Record the post; only the call that moves the request to posted records its event."""
+    if store.mark_posted(
+        existing.id, review_id, routing, posted_confidence(result, head_sha, role)
+    ):
+        record_posted_review(existing, pr_info, result, lines_changed=lines_changed)
+
+
 async def _adopt(
     store: AutoReviewStore,
-    request_id: str,
+    existing: Any,
     provider: object,
     pr_info: PRInfo,
     result: ReviewResult,
@@ -289,15 +331,18 @@ async def _adopt(
     role: str,
     review_id: int,
     routing: dict[str, Any] | None,
+    lines_changed: int,
 ) -> int:
     logger.info(
         "auto review: adopted review %s already on GitHub request=%s head=%s role=%s",
         review_id,
-        request_id,
+        existing.id,
         head_sha,
         role,
     )
-    store.mark_posted(request_id, review_id, routing, posted_confidence(result, head_sha, role))
+    _mark_posted(
+        store, existing, pr_info, result, head_sha, role, review_id, routing, lines_changed
+    )
     if role == "gate":
         await publish_gate_status(provider, pr_info, result, head_sha)
     return review_id

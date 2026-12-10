@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
 
+from mira.auto_review.activity import changed_lines
 from mira.auto_review.author_self_review import (
     load_author_self_review,
     section_for_head,
@@ -395,6 +396,7 @@ async def execute_request(
                             snapshot.pr_info(),
                             result,
                             snapshot.meta.head_sha,
+                            lines_changed=changed_lines(snapshot.diff_text),
                         )
                     else:
                         posted = await poster(

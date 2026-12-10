@@ -366,6 +366,15 @@ class AutoReviewStore:
             row = cur.fetchone()
         return str(row[0]) if row else None
 
+    def posted_repositories(self) -> list[tuple[str, str, str]]:
+        """``(platform, owner, repo)`` of every repository with a posted review."""
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT platform, owner, repo FROM auto_review_requests "
+                "WHERE state = 'posted' ORDER BY platform, owner, repo"
+            )
+            return [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+
     def enqueue(
         self,
         *,

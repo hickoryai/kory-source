@@ -87,6 +87,28 @@ def _open_store(owner: str, repo: str) -> Generator[IndexStore, None, None]:
 
 
 @contextmanager
+def _open_activity_store(owner: str, repo: str) -> Generator[IndexStore, None, None]:
+    """``_open_store``, or the store an automatic review wrote for an unregistered repo."""
+    if _app_db.get_repo_any_platform(owner, repo):
+        with _open_store(owner, repo) as store:
+            yield store
+        return
+    from mira.auto_review.store import AutoReviewStore
+
+    platforms = [
+        p for p, o, r in AutoReviewStore(_app_db).posted_repositories() if (o, r) == (owner, repo)
+    ]
+    if not platforms:
+        raise HTTPException(status_code=404, detail=f"Repo {owner}/{repo} not found")
+    platform = min(platforms, key=lambda p: _PLATFORM_ORDER.get(p, 99))
+    store = IndexStore.open(owner, repo, platform=platform)
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+@contextmanager
 def _open_relationships() -> Generator[RelationshipStore, None, None]:
     rs = RelationshipStore(_get_index_dir())
     try:
@@ -1340,7 +1362,7 @@ def get_activity_detail(owner: str, repo: str, pr_number: int) -> ActivityDetail
     activity timeline renders."""
     import json as _json
 
-    with _open_store(owner, repo) as store:
+    with _open_activity_store(owner, repo) as store:
         all_events = store.list_review_events_for_pr(pr_number)
         # Guard against a mis-scoped store: per-repo SQLite DBs have no
         # owner/repo columns, so validate via the pr_url each event recorded.
