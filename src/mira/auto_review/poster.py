@@ -18,7 +18,7 @@ from mira.auto_review.activity import record_posted_review
 from mira.auto_review.config import REVIEW_EVENT, review_preamble
 from mira.auto_review.result_codec import dump_result
 from mira.auto_review.reviewer_routing import ReviewerRouting
-from mira.auto_review.store import AutoReviewStore
+from mira.auto_review.store import POST_TRANSIENT_FAILED_CODE, AutoReviewStore
 from mira.exceptions import StaleReviewError
 from mira.models import PRInfo, ReviewResult, Severity
 from mira.providers.formatting import format_key_issues
@@ -359,7 +359,7 @@ def _defer(store: AutoReviewStore, existing: Any, result: ReviewResult, exc: Bas
     if now - since >= POST_RETRY_WINDOW_SECONDS:
         store.mark_skipped(
             existing.id,
-            "post_failed",
+            POST_TRANSIENT_FAILED_CODE,
             f"GitHub write still failing after {attempt} attempts over "
             f"{(now - since) / 60:.0f} minutes: {exc}",
         )
@@ -372,7 +372,7 @@ def _defer(store: AutoReviewStore, existing: Any, result: ReviewResult, exc: Bas
         code=TRANSIENT_POST_CODE,
         message=str(exc),
     ):
-        store.mark_skipped(existing.id, "post_failed", str(exc))
+        store.mark_skipped(existing.id, POST_TRANSIENT_FAILED_CODE, str(exc))
         raise exc
     raise ReviewPostDeferred(attempt, delay, exc) from exc
 

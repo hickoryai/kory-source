@@ -41,7 +41,7 @@ from mira.auto_review.runner import (
     execute_request,
     seat_transport,
 )
-from mira.auto_review.store import AutoReviewStore
+from mira.auto_review.store import INTERRUPT_CAP_CODE, RETRYABLE_SKIP_CODES, AutoReviewStore
 from mira.auto_review.worker import run_worker
 from mira.config import load_config
 from mira.core.engine import ReviewEngine
@@ -1989,7 +1989,7 @@ async def test_transient_failures_stop_after_the_retry_window(
 
     row = store.get(job.id)
     assert row.state == "skipped"
-    assert row.error_code == "post_failed"
+    assert row.error_code == "post_transient_failed"
     assert "13 attempts" in row.error_message
     assert row.posted_review_id == ""
 
@@ -2075,7 +2075,7 @@ async def test_ready_for_review_after_failed_request_enqueues_again(
     store = _store(db)
     job = _running(store)
     assert store.begin_post(job.id)
-    assert store.mark_skipped(job.id, "post_failed", "boom")
+    assert store.mark_skipped(job.id, "post_transient_failed", "boom")
 
     status, _ = await _dispatch(db, _payload(action="ready_for_review"), monkeypatch)
 
@@ -2219,7 +2219,7 @@ def test_late_delivery_for_skipped_older_head_does_not_supersede_newer_head(
 ) -> None:
     store = _store(db)
     old = _running(store)
-    assert store.mark_skipped(old.id, "review_failed", "boom")
+    assert store.mark_skipped(old.id, "provider_error", "boom")
     newer, inserted = store.enqueue(
         platform="github",
         owner="hickoryai",
@@ -2245,3 +2245,206 @@ def test_late_delivery_for_skipped_older_head_does_not_supersede_newer_head(
     assert not revived
     assert (row.id, row.state) == (old.id, "skipped")
     assert store.get(newer.id).state == "queued"
+
+
+def _revive(store: AutoReviewStore, sha: str = HEAD, previous: str = "", event_at: float = 0.0):
+    return store.enqueue(
+        platform="github",
+        owner="hickoryai",
+        repo="hickory-ai",
+        pr_number=7,
+        head_sha=sha,
+        base_sha=BASE,
+        installation_id=42,
+        revive_unposted=True,
+        previous_head_sha=previous,
+        event_at=event_at,
+    )
+
+
+def _iso(epoch: float) -> str:
+    from datetime import UTC, datetime
+
+    return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.parametrize("code", sorted(RETRYABLE_SKIP_CODES))
+def test_retryable_skip_is_revived(db: AppDatabase, code: str) -> None:
+    store = _store(db)
+    job = _running(store)
+    assert store.mark_skipped(job.id, code, "transient")
+
+    row, revived = _revive(store)
+
+    assert revived
+    assert row.id != job.id
+    assert (row.state, row.error_code) == ("queued", "")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "write_blocked",
+        "diff_unavailable",
+        "diff_incomplete",
+        "repo_not_installed",
+        "post_failed",
+        "post_reservation_unknown",
+        "review_failed",
+        "internal_error",
+        INTERRUPT_CAP_CODE,
+    ],
+)
+def test_deterministic_skip_is_not_revived(db: AppDatabase, code: str) -> None:
+    assert code not in RETRYABLE_SKIP_CODES
+    store = _store(db)
+    job = _running(store)
+    assert store.mark_skipped(job.id, code, "deterministic")
+
+    row, revived = _revive(store)
+
+    assert not revived
+    assert (row.id, row.state, row.error_code) == (job.id, "skipped", code)
+
+
+def test_force_push_back_to_skipped_older_head_revives_it(db: AppDatabase) -> None:
+    store = _store(db)
+    old = _running(store)
+    assert store.mark_skipped(old.id, "provider_error", "seat exhausted")
+    newer, inserted = store.enqueue(
+        platform="github",
+        owner="hickoryai",
+        repo="hickory-ai",
+        pr_number=7,
+        head_sha=HEAD_NEXT,
+        base_sha=BASE,
+        installation_id=42,
+    )
+    assert inserted
+
+    later = time.time() + 60
+    # Moved from some other head: a late delivery, so the newer head stays.
+    row, revived = _revive(store, previous=BASE, event_at=later)
+    assert not revived
+    assert row.id == old.id
+
+    # From the newest head but with no push time or an older one: guard stays closed.
+    for event_at in (0.0, newer.created_at - 60):
+        row, revived = _revive(store, previous=HEAD_NEXT, event_at=event_at)
+        assert not revived
+        assert row.state == "skipped"
+
+    # Moved from the newest head after it was recorded: a force-push back.
+    row, revived = _revive(store, previous=HEAD_NEXT, event_at=later)
+    assert revived
+    assert row.state == "queued"
+    assert store.get(newer.id).state == "superseded"
+
+
+def test_redelivered_push_does_not_revive_the_head_it_left(db: AppDatabase) -> None:
+    store = _store(db)
+    a = _running(store)
+    assert store.mark_skipped(a.id, "provider_error", "seat exhausted")
+    pushed_b = time.time()
+    b = _running(store, sha=HEAD_NEXT)
+    assert store.mark_skipped(b.id, "provider_error", "seat exhausted")
+
+    # Force-push from B back to A.
+    row_a, revived = _revive(store, sha=HEAD, previous=HEAD_NEXT, event_at=time.time() + 60)
+    assert revived
+
+    # The earlier A -> B push is redelivered with its original time.
+    row_b, revived = _revive(store, sha=HEAD_NEXT, previous=HEAD, event_at=pushed_b)
+    assert not revived
+    assert row_b.state == "skipped"
+    assert store.get(row_a.id).state == "queued"
+
+    # A real push from A to B afterwards still queues B.
+    row_b, revived = _revive(store, sha=HEAD_NEXT, previous=HEAD, event_at=time.time() + 120)
+    assert revived
+    assert row_b.state == "queued"
+    assert store.get(row_a.id).state == "superseded"
+
+
+async def test_synchronize_back_to_skipped_head_queues_it_again(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable(monkeypatch, db)
+    store = _store(db)
+    old = _running(store)
+    assert store.mark_skipped(old.id, "github_unavailable", "GitHub returned 502")
+    await _dispatch(db, _payload(action="synchronize", sha=HEAD_NEXT), monkeypatch)
+    later = _iso(time.time() + 60)
+    late = _payload(action="synchronize")
+    late["before"] = BASE
+    late["pull_request"]["updated_at"] = later
+    await _dispatch(db, late, monkeypatch)
+    assert store.get(old.id).state == "skipped"
+
+    undated = _payload(action="synchronize")
+    undated["before"] = HEAD_NEXT
+    await _dispatch(db, undated, monkeypatch)
+    assert store.get(old.id).state == "skipped"
+
+    back = _payload(action="synchronize")
+    back["before"] = HEAD_NEXT
+    back["pull_request"]["updated_at"] = later
+    status, _ = await _dispatch(db, back, monkeypatch)
+
+    assert status == "processing"
+    fresh = store.get_by_head("hickoryai", "hickory-ai", 7, HEAD, role="opinion")
+    assert fresh is not None and fresh.id != old.id
+    assert fresh.state == "queued"
+    newer = {
+        row.role: row.state for row in store.list_for_head("hickoryai", "hickory-ai", 7, HEAD_NEXT)
+    }
+    assert set(newer.values()) == {"superseded"}
+
+
+def test_provider_outage_classification() -> None:
+    from mira.auto_review.runner import _provider_outage
+    from mira.exceptions import LLMError, NonRetriableLLMError
+    from mira.llm.kory import RouterTransportError
+
+    assert _provider_outage(NonRetriableLLMError("kory_timeout", seconds=60))
+    assert _provider_outage(RouterTransportError("busy", kind="seat_exhausted"))
+    assert _provider_outage(TimeoutError())
+    try:
+        try:
+            raise RouterTransportError("down", kind="workstation_outage")
+        except RouterTransportError as inner:
+            raise RuntimeError("engine failed") from inner
+    except RuntimeError as wrapped:
+        assert _provider_outage(wrapped)
+    try:
+        try:
+            raise TimeoutError
+        except TimeoutError:
+            raise ValueError("bug") from None
+    except ValueError as suppressed:
+        assert not _provider_outage(suppressed)
+    try:
+        try:
+            raise TimeoutError
+        except TimeoutError:
+            raise RuntimeError("cleanup failed")  # noqa: B904
+    except RuntimeError as implicit:
+        assert _provider_outage(implicit)
+    assert not _provider_outage(
+        NonRetriableLLMError("kory_model_mismatch", requested="a", actual="b")
+    )
+    assert not _provider_outage(LLMError("kory_tracing_unavailable", detail="no collector"))
+    assert not _provider_outage(RouterTransportError("wrong", kind="model_mismatch"))
+    assert not _provider_outage(ValueError("bug"))
+    assert not _provider_outage(RouterTransportError("unauthorized"))
+    assert not _provider_outage(RouterTransportError("bad request", kind="router_failed"))
+    assert not _provider_outage(NonRetriableLLMError("kory_failed", detail="401"))
+    try:
+        try:
+            raise RouterTransportError("busy", kind="seat_exhausted")
+        except RouterTransportError:
+            raise NonRetriableLLMError(  # noqa: B904
+                "kory_model_mismatch", requested="a", actual="b"
+            )
+    except NonRetriableLLMError as final:
+        assert not _provider_outage(final)
