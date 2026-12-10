@@ -209,6 +209,21 @@ def _attr(reg: Registry, object_id: str, role: str, actor_kind: str, **values) -
     )
 
 
+def test_agent_summary_picks_the_oldest_row_whatever_the_insert_order(reg):
+    from mira.registry.provenance import ProvenanceStore
+
+    obj = put(reg, "Two owners recorded")
+    for att_id, owner, created in (("att_z", "Later Owner", 20.0), ("att_a", OWNER, 10.0)):
+        reg.db.execute(
+            "INSERT INTO registry_attributions (attribution_id, evidence_id, object_id, role, "
+            "actor_kind, original_identity, corpus_id, created_at) "
+            "VALUES (?, 'ev-1', ?, 'invoking_actor', 'human', ?, '', ?)",
+            (att_id, obj["id"], owner, created),
+        )
+    summary = ProvenanceStore(reg).agent_summaries([obj], None)[obj["id"]]
+    assert summary["owner"] == OWNER
+
+
 def test_agent_summary_names_whose_agent_and_where_it_ran():
     from mira.registry.provenance import summarize_agent
 

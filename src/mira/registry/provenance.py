@@ -664,6 +664,7 @@ class ProvenanceStore:
 
         A record's rows are those written for it, plus corpus rows on the
         evidence its quotes cite (the same rows ``attributions`` returns).
+        Rows come oldest first, then by id, so the same row wins every time.
         """
         objs = list(objects)
         ids = list(dict.fromkeys(o["id"] for o in objs))
@@ -674,7 +675,7 @@ class ProvenanceStore:
         by_object: dict[str, list[dict]] = {i: [] for i in ids}
         direct = self._rows(
             f"SELECT a.object_id, {cols} FROM registry_attributions a "
-            f"WHERE a.object_id IN ({marks})",
+            f"WHERE a.object_id IN ({marks}) ORDER BY a.created_at, a.attribution_id",
             ids,
             ("owner_id", *ATTRIBUTION_COLS),
             access,
@@ -682,7 +683,7 @@ class ProvenanceStore:
         shared = self._rows(
             f"SELECT DISTINCT e.object_id, {cols} FROM registry_decision_evidence e "
             "JOIN registry_attributions a ON a.evidence_id = e.evidence_id AND a.object_id = '' "
-            f"WHERE e.object_id IN ({marks})",
+            f"WHERE e.object_id IN ({marks}) ORDER BY a.created_at, a.attribution_id",
             ids,
             ("owner_id", *ATTRIBUTION_COLS),
             access,

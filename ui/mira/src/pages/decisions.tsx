@@ -235,13 +235,22 @@ export function DecisionsPage() {
     offset,
   }
   const counts = useAsync(() => registryApi.decisionCounts(), [refreshKey])
-  const page = useAsync(
-    () => registryApi.decisions(query),
-    [q, kind, status, who, repo, offset, refreshKey],
-  )
+  const page = useAsync(async () => {
+    const result = await registryApi.decisions(query)
+    // An action can empty the page being shown (e.g. retiring its only row).
+    // Step back to the last page that still has records instead.
+    if (result.items.length === 0 && offset > 0 && result.total > 0) {
+      const lastStart = Math.floor((result.total - 1) / PAGE_SIZE) * PAGE_SIZE
+      const back = await registryApi.decisions({ ...query, offset: lastStart })
+      return { ...back, offset: lastStart }
+    }
+    return { ...result, offset: result.items.length === 0 ? 0 : offset }
+  }, [q, kind, status, who, repo, offset, refreshKey])
 
   const items = page.data?.items ?? []
   const total = page.data?.total ?? 0
+  // The offset of the rows on screen, which can trail `offset` after a step back.
+  const shown = page.data?.offset ?? offset
   const activeId = selectedId ?? items[0]?.id ?? null
 
   const filter = (setter: (value: string) => void) => (value: string) => {
@@ -259,8 +268,8 @@ export function DecisionsPage() {
 
   const refresh = () => setRefreshKey((key) => key + 1)
   const repos = counts.data?.repos ?? []
-  const first = total === 0 ? 0 : offset + 1
-  const last = offset + items.length
+  const first = items.length === 0 ? 0 : shown + 1
+  const last = shown + items.length
 
   return (
     <div className="space-y-4 p-4 md:p-6">
@@ -397,8 +406,8 @@ export function DecisionsPage() {
                 variant="link"
                 size="sm"
                 className="h-auto px-0 text-xs"
-                disabled={offset === 0 || page.loading}
-                onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                disabled={shown === 0 || page.loading}
+                onClick={() => setOffset(Math.max(0, shown - PAGE_SIZE))}
               >
                 Previous
               </Button>
@@ -408,7 +417,7 @@ export function DecisionsPage() {
                 size="sm"
                 className="h-auto px-0 text-xs"
                 disabled={last >= total || page.loading}
-                onClick={() => setOffset(offset + PAGE_SIZE)}
+                onClick={() => setOffset(shown + PAGE_SIZE)}
               >
                 Next
               </Button>
