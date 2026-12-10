@@ -681,7 +681,9 @@ Reviewed and skipped paths accumulate across review passes, while
 the progress incomplete with nothing left to review.
 
 - `src/mira/dashboard/db.py`: `PRReviewProgress.within_total()` keeps only
-  reviewed and skipped paths that are in `total_paths`.
+  reviewed and skipped paths that are in `total_paths`. A loaded row passes
+  through it, so a row stored before this change heals on read, and
+  `is_complete` means every path in `total_paths` was reviewed or skipped.
 - `src/mira/auto_review/activity.py`: automatic reviews store that progress.
 - `src/mira/core/engine.py` (one line): the legacy reviewer stores that
   progress. The registry test's `engine.py` cap moves by exactly those 2

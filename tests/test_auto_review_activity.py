@@ -318,3 +318,27 @@ def test_progress_counts_only_paths_in_the_latest_diff(db: AppDatabase) -> None:
     assert progress.remaining_paths == []
     assert progress.is_complete
     assert progress.chunk_index == 2
+
+
+def test_stored_progress_with_a_dropped_path_loads_complete(db: AppDatabase) -> None:
+    """A row stored before the fix still lists a dropped path and reads complete."""
+    from mira.dashboard.db import PRReviewProgress
+
+    db.upsert_pr_review_progress(
+        PRReviewProgress(
+            owner=OWNER,
+            repo=REPO,
+            pr_number=7,
+            total_paths=["a.py"],
+            reviewed_paths=["a.py", "dropped.py"],
+            skipped_paths=["gone.py"],
+            chunk_index=2,
+        )
+    )
+
+    progress = db.get_pr_review_progress(OWNER, REPO, 7)
+    assert progress is not None
+    assert progress.reviewed_paths == ["a.py"]
+    assert progress.skipped_paths == []
+    assert progress.remaining_paths == []
+    assert progress.is_complete

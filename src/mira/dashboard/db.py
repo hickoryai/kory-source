@@ -445,7 +445,7 @@ class PRReviewProgress:
 
     @property
     def is_complete(self) -> bool:
-        return set(self.total_paths) == set(self.reviewed_paths) | set(self.skipped_paths)
+        return set(self.total_paths) <= set(self.reviewed_paths) | set(self.skipped_paths)
 
     @property
     def remaining_paths(self) -> list[str]:
@@ -457,8 +457,11 @@ class PRReviewProgress:
 
         Reviewed and skipped paths accumulate across passes while
         ``total_paths`` is the latest diff, so a file a later push dropped must
-        not leave the progress incomplete with nothing left to review.
+        not leave the progress incomplete with nothing left to review. A row
+        with no total is returned unchanged.
         """
+        if not self.total_paths:
+            return self
         current = set(self.total_paths)
         return replace(
             self,
@@ -1798,7 +1801,7 @@ class AppDatabase:
             skipped_paths=json.loads(row[2]),
             chunk_index=int(row[3]),
             updated_at=float(row[4] or 0),
-        )
+        ).within_total()
 
     def get_last_reviewed_sha(
         self,
