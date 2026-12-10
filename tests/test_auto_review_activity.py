@@ -281,3 +281,64 @@ def test_changed_lines_skips_file_headers_across_files() -> None:
     new_file = "diff --git a/c.py b/c.py\nnew file mode 100644\n--- /dev/null\n+++ b/c.py\n@@ -0,0 +1 @@\n+x\n"
     assert changed_lines(DIFF) == 3
     assert changed_lines(DIFF + second + new_file) == 5
+
+
+def test_progress_counts_only_paths_in_the_latest_diff(db: AppDatabase) -> None:
+    """A later review that drops a file leaves nothing outstanding for it."""
+    from mira.auto_review.activity import _record_progress
+    from mira.dashboard.db import PRReviewProgress
+
+    db.upsert_pr_review_progress(
+        PRReviewProgress(
+            owner=OWNER,
+            repo=REPO,
+            pr_number=7,
+            total_paths=["a.py", "b.py", "dropped.py"],
+            reviewed_paths=["a.py", "dropped.py"],
+            skipped_paths=["b.py"],
+            chunk_index=1,
+        )
+    )
+    req = SimpleNamespace(id=1, platform="github", owner=OWNER, repo=REPO, pr_number=7)
+    result = ReviewResult(
+        comments=[],
+        summary="",
+        reviewed_paths=["b.py"],
+        skipped_paths=[],
+        total_paths=["a.py", "b.py"],
+    )
+
+    _record_progress(req, result)
+
+    progress = db.get_pr_review_progress(OWNER, REPO, 7)
+    assert progress is not None
+    assert progress.total_paths == ["a.py", "b.py"]
+    assert progress.reviewed_paths == ["a.py", "b.py"]
+    assert progress.skipped_paths == []
+    assert progress.remaining_paths == []
+    assert progress.is_complete
+    assert progress.chunk_index == 2
+
+
+def test_stored_progress_with_a_dropped_path_loads_complete(db: AppDatabase) -> None:
+    """A row stored before the fix still lists a dropped path and reads complete."""
+    from mira.dashboard.db import PRReviewProgress
+
+    db.upsert_pr_review_progress(
+        PRReviewProgress(
+            owner=OWNER,
+            repo=REPO,
+            pr_number=7,
+            total_paths=["a.py"],
+            reviewed_paths=["a.py", "dropped.py"],
+            skipped_paths=["gone.py"],
+            chunk_index=2,
+        )
+    )
+
+    progress = db.get_pr_review_progress(OWNER, REPO, 7)
+    assert progress is not None
+    assert progress.reviewed_paths == ["a.py"]
+    assert progress.skipped_paths == []
+    assert progress.remaining_paths == []
+    assert progress.is_complete
