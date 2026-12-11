@@ -20,18 +20,12 @@ import { cn } from "@/lib/utils"
 import { ROBOT, whoOf, type Who } from "@/lib/who"
 
 // Kory Source Decisions page (fork-owned; see FORK.md). One searchable list of
-// every decision, rule, constraint and requirement, with who decided each.
+// every decision, with who decided each.
 
 const PAGE_SIZE = 50
+// The page never names these kinds; HAI-15372 moves them out of the API.
 const CLAIM_KINDS = ["decision", "rule", "constraint", "requirement"]
 const ALL = "all"
-
-const KIND_LABELS: Record<string, string> = {
-  decision: "Decision",
-  rule: "Rule",
-  constraint: "Constraint",
-  requirement: "Requirement",
-}
 
 const STATUS_OPTIONS = [
   { value: "recorded", label: "Live" },
@@ -43,11 +37,12 @@ const STATUS_LABELS: Record<string, string> = Object.fromEntries(
   STATUS_OPTIONS.filter((o) => o.value !== ALL).map((o) => [o.value, o.label]),
 )
 
-const WHO_OPTIONS = [
+// The Bot filter matches the Bot column; its values are the API's `who` filter.
+const BOT_OPTIONS = [
   { value: ALL, label: "Anyone" },
-  { value: "person", label: "People" },
-  { value: "agent", label: "Agents" },
-  { value: "unknown", label: "Unknown author" },
+  { value: "agent", label: "Yes (bots)" },
+  { value: "person", label: "No (people)" },
+  { value: "unknown", label: "Unknown" },
 ]
 
 const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium"
@@ -64,10 +59,6 @@ function Pill({ tone, children }: { tone: keyof typeof PILL_STYLES; children: Re
 function StatusPill({ status }: { status: string }) {
   const tone = status === "recorded" ? "ok" : "old"
   return <Pill tone={tone}>{STATUS_LABELS[status] ?? status}</Pill>
-}
-
-function kindLabel(kind: string): string {
-  return KIND_LABELS[kind] ?? kind
 }
 
 /** Bot yes/no for the Bot column; an author nobody recorded is neither. */
@@ -259,8 +250,8 @@ export function DecisionsPage() {
 
   const open = (id: string) => {
     navigate(decisionPath(id), { replace: true })
-    // Below 2xl the panel sits below the list; bring it into view.
-    if (window.matchMedia("(max-width: 1535px)").matches) {
+    // On a phone or tablet the panel sits below the list; bring it into view.
+    if (window.matchMedia("(max-width: 1279px)").matches) {
       window.setTimeout(() => detailRef.current?.scrollIntoView({ behavior: "smooth" }), 0)
     }
   }
@@ -275,8 +266,7 @@ export function DecisionsPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Decisions</h1>
         <p className="text-sm text-muted-foreground">
-          Every decision, rule, constraint and requirement in Kory Source. Who made it, when, and
-          whether it still holds.
+          Every decision in Kory Source. Who made it, when, and whether it still holds.
         </p>
       </div>
 
@@ -296,7 +286,7 @@ export function DecisionsPage() {
           className="min-w-0 flex-[1_1_260px]"
         />
         <FilterSelect label="Status" value={status} onChange={filter(setStatus)} options={STATUS_OPTIONS} />
-        <FilterSelect label="Who" value={who} onChange={filter(setWho)} options={WHO_OPTIONS} />
+        <FilterSelect label="Bot" value={who} onChange={filter(setWho)} options={BOT_OPTIONS} />
         <FilterSelect
           label="Repository"
           value={repo}
@@ -306,7 +296,7 @@ export function DecisionsPage() {
         />
       </div>
 
-      <div className="grid items-start gap-3.5 2xl:grid-cols-[minmax(0,1fr)_420px]">
+      <div className="grid items-start gap-3.5 xl:grid-cols-[minmax(0,1fr)_420px]">
         <Card className="gap-0 overflow-hidden py-0">
           {page.error && <p className="p-3 text-sm text-destructive">{page.error}</p>}
           {!page.loading && !page.error && items.length === 0 && (
@@ -315,13 +305,11 @@ export function DecisionsPage() {
 
           {items.length > 0 && (
             <>
-              {/* Six columns need the full width; the detail panel sits beside the list only at 2xl. */}
               <div className="hidden overflow-x-auto lg:block">
                 <table className="w-full border-collapse text-sm">
                   <thead>
                     <tr className="border-b text-left text-xs text-muted-foreground">
                       <th className="px-3 py-2 font-medium">Decision</th>
-                      <th className="px-3 py-2 font-medium">Kind</th>
                       <th className="px-3 py-2 font-medium">Bot</th>
                       <th className="px-3 py-2 font-medium">Author</th>
                       <th className="px-3 py-2 font-medium">Decided</th>
@@ -338,7 +326,7 @@ export function DecisionsPage() {
                           obj.id === activeId && "bg-blue-50 dark:bg-blue-950/40",
                         )}
                       >
-                        <td className="px-3 py-2.5">
+                        <td className="px-3 py-2.5 [overflow-wrap:anywhere]">
                           <button
                             type="button"
                             className="text-left font-semibold hover:underline"
@@ -352,12 +340,9 @@ export function DecisionsPage() {
                           <div className="mt-0.5 text-xs text-muted-foreground">{metaLine(obj)}</div>
                         </td>
                         <td className="px-3 py-2.5">
-                          <Pill tone="neutral">{kindLabel(obj.kind)}</Pill>
-                        </td>
-                        <td className="px-3 py-2.5">
                           <BotCell who={whoOf(obj)} />
                         </td>
-                        <td className="px-3 py-2.5">
+                        <td className="px-3 py-2.5 [overflow-wrap:anywhere]">
                           <AuthorCell who={whoOf(obj)} />
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5">{easternDate(decidedAt(obj))}</td>
@@ -377,7 +362,7 @@ export function DecisionsPage() {
                     key={obj.id}
                     onClick={() => open(obj.id)}
                     className={cn(
-                      "block w-full border-b p-3 text-left last:border-0",
+                      "block w-full border-b p-3 text-left [overflow-wrap:anywhere] last:border-0",
                       obj.id === activeId && "bg-blue-50 dark:bg-blue-950/40",
                     )}
                   >
@@ -392,7 +377,7 @@ export function DecisionsPage() {
                       </span>
                     </div>
                     <div className="mt-0.5 text-xs text-muted-foreground">
-                      {kindLabel(obj.kind)} · {easternDate(decidedAt(obj))}
+                      {easternDate(decidedAt(obj))}
                     </div>
                     <div className="mt-1">
                       <StatusPill status={obj.status} />
@@ -431,7 +416,7 @@ export function DecisionsPage() {
           </div>
         </Card>
 
-        <div ref={detailRef} className="2xl:sticky 2xl:top-3">
+        <div ref={detailRef} className="xl:sticky xl:top-3">
           {activeId ? (
             <DecisionDetail
               key={`${activeId}:${refreshKey}`}
@@ -568,7 +553,6 @@ function DecisionDetail({
   return (
     <Card className="gap-0 p-4">
       <div className="flex flex-wrap gap-1.5">
-        <Pill tone="neutral">{kindLabel(obj.kind)}</Pill>
         <StatusPill status={obj.status} />
       </div>
       <h2 className="mt-1.5 mb-1 text-[17px] font-semibold">{obj.title}</h2>
