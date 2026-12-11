@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { useNavigate, useParams } from "react-router"
+import { Bot, CircleHelp, UserRound } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -16,21 +17,15 @@ import { useAuth } from "@/lib/auth"
 import { decisionPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
-import { ROBOT, whoOf } from "@/lib/who"
+import { ROBOT, whoOf, type Who } from "@/lib/who"
 
 // Kory Source Decisions page (fork-owned; see FORK.md). One searchable list of
-// every decision, rule, constraint and requirement, with who decided each.
+// every decision, with who decided each.
 
 const PAGE_SIZE = 50
+// The page never names these kinds; the API still lists them for now.
 const CLAIM_KINDS = ["decision", "rule", "constraint", "requirement"]
 const ALL = "all"
-
-const KIND_LABELS: Record<string, string> = {
-  decision: "Decision",
-  rule: "Rule",
-  constraint: "Constraint",
-  requirement: "Requirement",
-}
 
 const STATUS_OPTIONS = [
   { value: "recorded", label: "Live" },
@@ -42,11 +37,12 @@ const STATUS_LABELS: Record<string, string> = Object.fromEntries(
   STATUS_OPTIONS.filter((o) => o.value !== ALL).map((o) => [o.value, o.label]),
 )
 
-const WHO_OPTIONS = [
+// The Bot filter matches the Bot column; its values are the API's `who` filter.
+const BOT_OPTIONS = [
   { value: ALL, label: "Anyone" },
-  { value: "person", label: "People" },
-  { value: "agent", label: "Agents" },
-  { value: "unknown", label: "Unknown author" },
+  { value: "agent", label: "Yes (bots)" },
+  { value: "person", label: "No (people)" },
+  { value: "unknown", label: "Unknown" },
 ]
 
 const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium"
@@ -65,29 +61,41 @@ function StatusPill({ status }: { status: string }) {
   return <Pill tone={tone}>{STATUS_LABELS[status] ?? status}</Pill>
 }
 
-function kindLabel(kind: string): string {
-  return KIND_LABELS[kind] ?? kind
+/** Bot yes/no for the Bot column; an author nobody recorded is neither. */
+const BOT_LABELS: Record<Who["kind"], string> = { agent: "Yes", person: "No", unknown: "Unknown" }
+
+/** A bot or human profile icon, or a question mark when the author is unknown. */
+function ProfileIcon({ who }: { who: Who }) {
+  const Icon = who.kind === "agent" ? Bot : who.kind === "person" ? UserRound : CircleHelp
+  const label = who.kind === "agent" ? "Bot" : who.kind === "person" ? "Person" : "Unknown author"
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      className={cn(
+        "grid size-6 shrink-0 place-items-center rounded-full",
+        who.kind === "agent" && "bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300",
+        who.kind === "person" && "bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300",
+        who.kind === "unknown" && "bg-muted text-muted-foreground",
+      )}
+    >
+      <Icon className="size-3.5" aria-hidden />
+    </span>
+  )
 }
 
-function whoLabel(obj: RegistryObject): string {
-  const who = whoOf(obj)
-  return who.kind === "agent" ? `${ROBOT} ${who.name}` : who.name
+function BotCell({ who }: { who: Who }) {
+  return (
+    <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+      <ProfileIcon who={who} />
+      <span className={cn(who.kind === "unknown" && "text-muted-foreground")}>{BOT_LABELS[who.kind]}</span>
+    </span>
+  )
 }
 
-function WhoCell({ obj }: { obj: RegistryObject }) {
-  const who = whoOf(obj)
-  if (who.kind === "agent") {
-    return (
-      <span>
-        <span role="img" aria-label="Agent">
-          {ROBOT}
-        </span>{" "}
-        {who.name}
-      </span>
-    )
-  }
-  if (who.kind === "unknown") return <span className="text-muted-foreground">{who.name}</span>
-  return <span>{who.name}</span>
+function AuthorCell({ who }: { who: Who }) {
+  return <span className={cn(who.kind === "unknown" && "text-muted-foreground")}>{who.name}</span>
 }
 
 const EASTERN_DATE = new Intl.DateTimeFormat("en-US", {
@@ -170,7 +178,6 @@ export function DecisionsPage() {
 
   const [text, setText] = useState("")
   const [q, setQ] = useState("")
-  const [kind, setKind] = useState(ALL)
   const [status, setStatus] = useState("recorded")
   const [who, setWho] = useState(ALL)
   const [repo, setRepo] = useState(ALL)
@@ -191,7 +198,7 @@ export function DecisionsPage() {
 
   const query: DecisionQuery = {
     q,
-    kinds: kind === ALL ? CLAIM_KINDS : [kind],
+    kinds: CLAIM_KINDS,
     status: status === ALL ? undefined : status,
     who: who === ALL ? undefined : (who as DecisionQuery["who"]),
     repo: repo === ALL ? undefined : repo,
@@ -205,7 +212,7 @@ export function DecisionsPage() {
   const steppedBack = useRef<{ key: string; page: DecisionPage } | null>(null)
   const page = useAsync(async () => {
     const run = ++pageRun.current
-    const key = JSON.stringify([q, kind, status, who, repo, offset, refreshKey])
+    const key = JSON.stringify([q, status, who, repo, offset, refreshKey])
     const stepped = steppedBack.current
     steppedBack.current = null
     if (stepped && stepped.key === key) return stepped.page
@@ -220,7 +227,7 @@ export function DecisionsPage() {
       // fetch this page directly instead of the emptied one first.
       if (run === pageRun.current && lastStart !== offset) {
         steppedBack.current = {
-          key: JSON.stringify([q, kind, status, who, repo, lastStart, refreshKey]),
+          key: JSON.stringify([q, status, who, repo, lastStart, refreshKey]),
           page: shownPage,
         }
         setOffset(lastStart)
@@ -228,7 +235,7 @@ export function DecisionsPage() {
       return shownPage
     }
     return { ...result, offset: result.items.length === 0 ? 0 : offset }
-  }, [q, kind, status, who, repo, offset, refreshKey])
+  }, [q, status, who, repo, offset, refreshKey])
 
   const items = page.data?.items ?? []
   const total = page.data?.total ?? 0
@@ -243,8 +250,8 @@ export function DecisionsPage() {
 
   const open = (id: string) => {
     navigate(decisionPath(id), { replace: true })
-    // On a phone the panel sits below the list; bring it into view.
-    if (window.matchMedia("(max-width: 1279px)").matches) {
+    // Below xl the panel sits below the list (it is sticky only beside it); bring it into view.
+    if (detailRef.current && window.getComputedStyle(detailRef.current).position !== "sticky") {
       window.setTimeout(() => detailRef.current?.scrollIntoView({ behavior: "smooth" }), 0)
     }
   }
@@ -259,8 +266,7 @@ export function DecisionsPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Decisions</h1>
         <p className="text-sm text-muted-foreground">
-          Every decision, rule, constraint and requirement in Kory Source. Who made it, when, and
-          whether it still holds.
+          Every decision in Kory Source. Who made it, when, and whether it still holds.
         </p>
       </div>
 
@@ -279,17 +285,8 @@ export function DecisionsPage() {
           aria-label="Search decisions"
           className="min-w-0 flex-[1_1_260px]"
         />
-        <FilterSelect
-          label="Kind"
-          value={kind}
-          onChange={filter(setKind)}
-          options={[
-            { value: ALL, label: "All kinds" },
-            ...CLAIM_KINDS.map((k) => ({ value: k, label: kindLabel(k) })),
-          ]}
-        />
         <FilterSelect label="Status" value={status} onChange={filter(setStatus)} options={STATUS_OPTIONS} />
-        <FilterSelect label="Who" value={who} onChange={filter(setWho)} options={WHO_OPTIONS} />
+        <FilterSelect label="Bot" value={who} onChange={filter(setWho)} options={BOT_OPTIONS} />
         <FilterSelect
           label="Repository"
           value={repo}
@@ -308,68 +305,79 @@ export function DecisionsPage() {
 
           {items.length > 0 && (
             <>
-              <table className="hidden w-full border-collapse text-sm md:table">
-                <thead>
-                  <tr className="border-b text-left text-xs text-muted-foreground">
-                    <th className="px-3 py-2 font-medium">Decision</th>
-                    <th className="px-3 py-2 font-medium">Kind</th>
-                    <th className="px-3 py-2 font-medium">Who</th>
-                    <th className="px-3 py-2 font-medium">Decided</th>
-                    <th className="px-3 py-2 font-medium">Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((obj) => (
-                    <tr
-                      key={obj.id}
-                      onClick={() => open(obj.id)}
-                      className={cn(
-                        "cursor-pointer border-b align-top last:border-0 hover:bg-blue-50 dark:hover:bg-blue-950/40",
-                        obj.id === activeId && "bg-blue-50 dark:bg-blue-950/40",
-                      )}
-                    >
-                      <td className="px-3 py-2.5">
-                        <button
-                          type="button"
-                          className="text-left font-semibold hover:underline"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            open(obj.id)
-                          }}
-                        >
-                          {obj.title}
-                        </button>
-                        <div className="mt-0.5 text-xs text-muted-foreground">{metaLine(obj)}</div>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <Pill tone="neutral">{kindLabel(obj.kind)}</Pill>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <WhoCell obj={obj} />
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5">{easternDate(decidedAt(obj))}</td>
-                      <td className="px-3 py-2.5">
-                        <StatusPill status={obj.status} />
-                      </td>
+              <div className="hidden overflow-x-auto lg:block">
+                <table className="w-full border-collapse text-sm">
+                  <thead>
+                    <tr className="border-b text-left text-xs text-muted-foreground">
+                      <th className="px-3 py-2 font-medium">Decision</th>
+                      <th className="px-3 py-2 font-medium">Bot</th>
+                      <th className="px-3 py-2 font-medium">Author</th>
+                      <th className="px-3 py-2 font-medium">Decided</th>
+                      <th className="px-3 py-2 font-medium">Status</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {items.map((obj) => (
+                      <tr
+                        key={obj.id}
+                        onClick={() => open(obj.id)}
+                        className={cn(
+                          "cursor-pointer border-b align-top last:border-0 hover:bg-blue-50 dark:hover:bg-blue-950/40",
+                          obj.id === activeId && "bg-blue-50 dark:bg-blue-950/40",
+                        )}
+                      >
+                        <td className="px-3 py-2.5 [overflow-wrap:anywhere]">
+                          <button
+                            type="button"
+                            className="text-left font-semibold hover:underline"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              open(obj.id)
+                            }}
+                          >
+                            {obj.title}
+                          </button>
+                          <div className="mt-0.5 text-xs text-muted-foreground">{metaLine(obj)}</div>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <BotCell who={whoOf(obj)} />
+                        </td>
+                        <td className="px-3 py-2.5 [overflow-wrap:anywhere]">
+                          <AuthorCell who={whoOf(obj)} />
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5">{easternDate(decidedAt(obj))}</td>
+                        <td className="px-3 py-2.5">
+                          <StatusPill status={obj.status} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
 
-              <div className="md:hidden">
+              <div className="lg:hidden">
                 {items.map((obj) => (
                   <button
                     type="button"
                     key={obj.id}
                     onClick={() => open(obj.id)}
                     className={cn(
-                      "block w-full border-b p-3 text-left last:border-0",
+                      "block w-full border-b p-3 text-left [overflow-wrap:anywhere] last:border-0",
                       obj.id === activeId && "bg-blue-50 dark:bg-blue-950/40",
                     )}
                   >
                     <div className="font-semibold">{obj.title}</div>
+                    <div className="mt-1 flex items-center gap-1.5 text-xs">
+                      <ProfileIcon who={whoOf(obj)} />
+                      <span className="min-w-0">
+                        <span className="text-muted-foreground">Bot: </span>
+                        {BOT_LABELS[whoOf(obj).kind]}
+                        <span className="text-muted-foreground"> · Author: </span>
+                        <AuthorCell who={whoOf(obj)} />
+                      </span>
+                    </div>
                     <div className="mt-0.5 text-xs text-muted-foreground">
-                      {kindLabel(obj.kind)} · {whoLabel(obj)} · {easternDate(decidedAt(obj))}
+                      {easternDate(decidedAt(obj))}
                     </div>
                     <div className="mt-1">
                       <StatusPill status={obj.status} />
@@ -545,7 +553,6 @@ function DecisionDetail({
   return (
     <Card className="gap-0 p-4">
       <div className="flex flex-wrap gap-1.5">
-        <Pill tone="neutral">{kindLabel(obj.kind)}</Pill>
         <StatusPill status={obj.status} />
       </div>
       <h2 className="mt-1.5 mb-1 text-[17px] font-semibold">{obj.title}</h2>
