@@ -172,12 +172,38 @@ def test_retired_rejected_and_unrelated_links(reg):
     reg._add_rel(rejected["id"], live["id"], "corrects", HUMAN)
     reg._add_rel(live["id"], retired["id"], "supersedes", HUMAN, status="rejected")
     out = reg.live_set(ids=[retired["id"], rejected["id"], live["id"]])
-    assert [row["id"] for row in out["history"]] == [retired["id"]]
-    groups = {group["representative"]["status"]: group for group in out["groups"]}
-    assert groups["rejected"]["members"][0]["supersedes"] == []
-    assert groups["approved"]["members"][0]["superseded_by"] == []
-    assert groups["approved"]["members"][0]["supersedes"] == []
-    assert out["history"][0]["superseded_by"] == []
+    # A rejected record no longer holds: it is history, never a live group.
+    assert {row["id"] for row in out["history"]} == {retired["id"], rejected["id"]}
+    [group] = out["groups"]
+    assert group["representative"]["id"] == live["id"]
+    assert group["members"][0]["superseded_by"] == []
+    assert group["members"][0]["supersedes"] == []
+    history = {row["id"]: row for row in out["history"]}
+    assert history[rejected["id"]]["supersedes"] == []
+    assert history[retired["id"]]["superseded_by"] == []
+
+
+def test_inactive_records_never_count_as_live(reg):
+    live = record(reg, "deploy chain rule live")
+    proposal = record(reg, "deploy chain rule proposed", status="proposed", actor=AGENT)
+    inactive = [
+        record(reg, "deploy chain rule retired", status="retired", status_reason="source_retired"),
+        record(reg, "deploy chain rule superseded", status="superseded"),
+        record(reg, "deploy chain rule expired", status="rejected", status_reason="expired"),
+        record(reg, "deploy chain rule rejected", status="rejected"),
+    ]
+    inactive_ids = {row["id"] for row in inactive}
+    found = {row["id"] for row in reg.search("deploy chain rule", match="any")}
+    assert found == {live["id"], proposal["id"]}
+    grouped = reg.live_set("deploy chain rule")
+    assert {g["representative"]["id"] for g in grouped["groups"]} == {live["id"], proposal["id"]}
+    assert not inactive_ids & {m["id"] for g in grouped["groups"] for m in g["members"]}
+    # An explicit status still reads history, and the chain still shows it.
+    history = reg.search("deploy chain rule", statuses=("retired", "superseded", "rejected"))
+    assert {row["id"] for row in history} == inactive_ids
+    newer = record(reg, "deploy chain rule newer")
+    reg._add_rel(newer["id"], inactive[1]["id"], "supersedes", HUMAN)
+    assert [row["id"] for row in reg.chain(newer["id"])] == [inactive[1]["id"], newer["id"]]
 
 
 def test_search_and_id_scope_return_every_match(reg):

@@ -421,3 +421,42 @@ def test_request_cannot_supply_its_own_policy(reg):
 def test_unknown_registry_error_types_are_safe():
     assert issubclass(AccessDenied, RegistryError)
     assert "corpus access is not granted" in str(AccessDenied())
+
+
+def test_owner_corrections_default_off_and_read_ids_only():
+    assert parse_policy(rp.manifest()).owner_corrections == "off"
+    policy = parse_policy(
+        rp.manifest(
+            owner_corrections={
+                "mode": "preview",
+                "identities": {
+                    "session": ["Owner@Example.com"],
+                    "linear": ["lin-1"],
+                    "github": ["U_1"],
+                },
+            }
+        )
+    )
+    assert policy.owner_corrections == "preview"
+    assert policy.owner_identities == {
+        "session:owner@example.com",
+        "linear-user:lin-1",
+        "github:U_1",
+    }
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"mode": "always"},
+        {"mode": "apply"},  # no identity to act for
+        {"mode": "apply", "identities": {"slack": ["U1"]}},
+        {"mode": "apply", "identities": {"linear": "lin-1"}},
+        {"mode": "apply", "identities": {"linear": ["*"]}},
+        {"mode": "apply", "identities": {"session": ["not an email"]}},
+        "apply",
+    ],
+)
+def test_owner_corrections_refuses_doubtful_blocks(block):
+    with pytest.raises(PolicyError):
+        parse_policy(rp.manifest(owner_corrections=block))

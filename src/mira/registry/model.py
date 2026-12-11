@@ -22,6 +22,9 @@ IMPORT_ONLY_KINDS = ("verification_evidence", "document")
 CLAIM_KINDS = ("decision", "rule", "constraint", "requirement")
 
 STATUSES = ("proposed", "approved", "rejected", "superseded", "retired")
+# Statuses that can still hold. Rejected (expired included), superseded and
+# retired records stay stored for chains and history, never as live decisions.
+LIVE_STATUSES = ("proposed", "approved")
 REALIZATIONS = (
     "stated",
     "in_progress",

@@ -33,11 +33,11 @@ def add_claim(reg, title, **fields):
 
 
 def pair(reg, first, second):
-    groups = reg.live_set(ids=[first["id"], second["id"]], access=ACCESS)["groups"]
+    live = reg.live_set(ids=[first["id"], second["id"]], access=ACCESS)
+    # A rejected record is history, not a live member, and still has a revision.
     revisions = {
         member["id"]: member["comparison_revision"]
-        for group in groups
-        for member in group["members"]
+        for member in [*(m for g in live["groups"] for m in g["members"]), *live["history"]]
     }
     return {
         "first_id": first["id"],

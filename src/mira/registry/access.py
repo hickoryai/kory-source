@@ -99,6 +99,11 @@ class CorpusPolicy:
     session_subjects: tuple[str, ...] = ()
     raw: Mapping[str, Any] = field(default_factory=dict, compare=False, repr=False)
     slack_channels: tuple[str, ...] = ()
+    # Owner corrections: ``off``, ``preview`` or ``apply``, and the owner's
+    # verified account keys (``session:<email>``, ``linear-user:<id>``,
+    # ``github:<node id>``). Ids only: a display name never maps to the owner.
+    owner_corrections: str = "off"
+    owner_identities: frozenset[str] = frozenset()
 
     def active(self, now: float) -> bool:
         return self.enabled and now < self.expires_at
@@ -281,7 +286,41 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
         session_subjects=tuple(dict.fromkeys(map(session_subject, subjects))),
         raw=data,
         slack_channels=tuple(channels),
+        **_owner_corrections(data.get("owner_corrections")),
     )
+
+
+OWNER_CORRECTION_MODES = ("off", "preview", "apply")
+# Policy key -> the identity prefix the importers store for that source.
+_OWNER_SOURCES = {"session": "session", "linear": "linear-user", "github": "github"}
+
+
+def _owner_corrections(raw: Any) -> dict[str, Any]:
+    """Parse ``owner_corrections``: a mode and the owner's ids per source."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise PolicyError("owner_corrections must be an object")
+    mode = raw.get("mode", "off")
+    if mode not in OWNER_CORRECTION_MODES:
+        raise PolicyError(
+            f"owner_corrections.mode must be one of {', '.join(OWNER_CORRECTION_MODES)}"
+        )
+    ids = raw.get("identities") or {}
+    if not isinstance(ids, Mapping) or set(ids) - set(_OWNER_SOURCES):
+        raise PolicyError(f"owner_corrections.identities keys must be {', '.join(_OWNER_SOURCES)}")
+    keys: set[str] = set()
+    for source, values in ids.items():
+        if not isinstance(values, list):
+            raise PolicyError(f"owner_corrections.identities.{source} must be a list")
+        for value in values:
+            pid = session_subject(value) if source == "session" else value
+            if not isinstance(pid, str) or not pid.strip() or pid.strip().lower() in _WILDCARDS:
+                raise PolicyError(f"owner_corrections.identities.{source} holds an invalid id")
+            keys.add(f"{_OWNER_SOURCES[source]}:{pid.strip()}")
+    if mode != "off" and not keys:
+        raise PolicyError("owner_corrections needs at least one identity unless mode is off")
+    return {"owner_corrections": mode, "owner_identities": frozenset(keys)}
 
 
 def _pair(entry: Any, what: str, label: str) -> tuple[str, str]:

@@ -39,7 +39,7 @@ from mira.registry import access as _access
 from mira.registry.access import AccessContext, AccessDenied
 from mira.registry.history_graph import walk
 from mira.registry.imports import ImportRuns
-from mira.registry.model import CLAIM_KINDS, NotFound, RegistryError
+from mira.registry.model import CLAIM_KINDS, LIVE_STATUSES, NotFound, RegistryError
 from mira.registry.provenance import ProvenanceStore
 
 VERDICTS = (
@@ -206,6 +206,18 @@ class QuestionService:
         for oid in stated | stale_stated:
             prior.pop(oid, None)
         graph = walk(self.registry, sorted({*prior, *stated}), access)
+        # A retired, superseded or rejected record no longer holds. It stays a
+        # finding only when an edge ties it to a decision this PR states, so a
+        # supersession by this PR is still explained.
+        tied = {
+            end
+            for e in graph["edges"]
+            if {e["source_id"], e["target_id"]} & stated
+            for end in (e["source_id"], e["target_id"])
+        }
+        for oid in list(prior):
+            if oid not in tied and self.registry.get(oid)["status"] not in LIVE_STATUSES:
+                prior.pop(oid)
         if graph["truncated"]:
             limits += graph["truncated"]
         if graph["hidden_links"]:
