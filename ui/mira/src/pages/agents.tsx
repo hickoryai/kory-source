@@ -157,20 +157,31 @@ function AgentPanel({
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
   const [offline, setOffline] = useState(false)
+  // Sent history for an agent that is no longer live, kept apart from the live
+  // detail so it shows even when the panel opened on an ended session.
+  const [history, setHistory] = useState<AgentMessage[] | null>(null)
   const panel = useRef<HTMLElement>(null)
+  // Each load gets a number; a reply from an older load is ignored, so a late
+  // offline answer cannot overwrite a newer live one (or the reverse).
+  const generation = useRef(0)
   // The idempotency key of a send that has not succeeded yet. Retrying the same
   // text and mode reuses it, so a send whose reply was lost is not queued twice.
   const pending = useRef<{ key: string; id: string } | null>(null)
 
   const load = useCallback(() => {
+    const current = ++generation.current
+    const latest = () => current === generation.current
     agentsApi
       .getAgent(sessionId)
       .then((d) => {
+        if (!latest()) return
         setDetail(d)
+        setHistory(null)
         setOffline(false)
         setError(null)
       })
       .catch((e: Error) => {
+        if (!latest()) return
         if (!e.message.includes("404")) {
           setError(e.message)
           return
@@ -181,9 +192,9 @@ function AgentPanel({
         setError("This agent is no longer live.")
         agentsApi
           .getSentMessages(sessionId)
-          .then((messages) =>
-            setDetail((d) => (d ? { ...d, can_message: false, messages } : d))
-          )
+          .then((messages) => {
+            if (latest()) setHistory(messages)
+          })
           .catch(() => undefined)
       })
   }, [sessionId])
@@ -197,7 +208,7 @@ function AgentPanel({
 
   const send = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!body.trim() || !detail?.can_message) return
+    if (!body.trim() || offline || !detail?.can_message) return
     setSending(true)
     setSendError(null)
     const text = body.trim()
@@ -229,6 +240,7 @@ function AgentPanel({
   }
 
   const allowed = Boolean(detail?.can_message) && !offline
+  const messages = (offline ? history : detail?.messages) ?? []
   return (
     <article
       ref={panel}
@@ -257,7 +269,7 @@ function AgentPanel({
         </Button>
       </div>
       {error && <p className="mt-3 text-sm text-destructive">{error}</p>}
-      {detail && (
+      {detail && !offline && (
         <>
           <p className="mt-2 font-mono text-xs break-all text-muted-foreground">
             {[detail.repo || "No repository", refs(detail), detail.id].join(
@@ -316,31 +328,33 @@ function AgentPanel({
               <p className="text-sm text-destructive">{sendError}</p>
             )}
           </form>
-          <div aria-live="polite" className="mt-4 space-y-2">
-            {detail.messages.map((m) => (
-              <div
-                key={m.id}
-                className="border-l-2 border-primary/60 pl-3 text-sm"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <StatusBadge message={m} />
-                  <span className="text-xs text-muted-foreground">
-                    {MODE_LABELS[m.mode]}
-                  </span>
-                  <span className="text-xs text-muted-foreground">
-                    {new Date(m.created_at * 1000).toLocaleTimeString()}
-                  </span>
-                </div>
-                <p className="mt-1 break-words whitespace-pre-wrap">{m.body}</p>
-                {m.status_reason && (
-                  <p className="text-xs text-muted-foreground">
-                    {m.status_reason}
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
         </>
+      )}
+      {messages.length > 0 && (
+        <div aria-live="polite" className="mt-4 space-y-2">
+          {messages.map((m) => (
+            <div
+              key={m.id}
+              className="border-l-2 border-primary/60 pl-3 text-sm"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusBadge message={m} />
+                <span className="text-xs text-muted-foreground">
+                  {MODE_LABELS[m.mode]}
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  {new Date(m.created_at * 1000).toLocaleTimeString()}
+                </span>
+              </div>
+              <p className="mt-1 break-words whitespace-pre-wrap">{m.body}</p>
+              {m.status_reason && (
+                <p className="text-xs text-muted-foreground">
+                  {m.status_reason}
+                </p>
+              )}
+            </div>
+          ))}
+        </div>
       )}
     </article>
   )

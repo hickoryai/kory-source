@@ -179,6 +179,19 @@ def sender_principal(actor: Actor) -> str:
     return json.dumps([actor.kind, actor.sub, actor.owner, actor.session], separators=(",", ":"))
 
 
+def claimed_owner(row: dict) -> str:
+    """The person a session's registering token named, before resolution.
+
+    Read from the stored principal, so the owner follows dashboard accounts
+    as they change instead of the account resolved at registration.
+    """
+    principal = row.get("principal")
+    if not principal:
+        return row.get("owner") or ""
+    kind, sub, owner = json.loads(principal)
+    return owner or (sub if kind == "human" else "")
+
+
 def lease_digest(lease: str) -> str:
     return hashlib.sha256(lease.encode("utf-8")).hexdigest()
 
@@ -284,11 +297,15 @@ class AgentNetwork:
         cannot change that state between the check and the write. A nested
         call joins the outer transaction and its lock.
         """
-        outer = bool(getattr(self.db, "_depth", 0))
-        with self.db.transaction():
-            if self.db.server and not outer:
-                self.db.execute("SELECT pg_advisory_xact_lock(?)", (LOCK_KEY,))
-            yield
+        # The depth is read under the connection lock that transaction() takes,
+        # so it only counts this thread's own transaction: a writer that waited
+        # for another thread's transaction on the same connection still locks.
+        with getattr(self.db, "_lock", None) or contextlib.nullcontext():
+            outer = bool(getattr(self.db, "_depth", 0))
+            with self.db.transaction():
+                if self.db.server and not outer:
+                    self.db.execute("SELECT pg_advisory_xact_lock(?)", (LOCK_KEY,))
+                yield
 
     # ── rows ──────────────────────────────────────────────────────────
 
@@ -392,10 +409,14 @@ class AgentNetwork:
                     "AND created_at < ?",
                     (cutoff,),
                 )
+                # An ended session's details are cleared, but its row stays: it
+                # binds the address to its principal, so nobody else can take
+                # over an address that senders may still have saved.
                 self.db.execute(
-                    "DELETE FROM registry_agent_sessions WHERE status <> 'live' "
-                    "AND ended_at > 0 AND ended_at < ? AND id NOT IN "
-                    "(SELECT recipient_session FROM registry_agent_messages)",
+                    "UPDATE registry_agent_sessions SET model = '', client = '', "
+                    "workstation = '', repo = '', task = '', ticket = '', pr = '', "
+                    "parent_session = '', lease_sha256 = '' WHERE status <> 'live' "
+                    "AND ended_at > 0 AND ended_at < ?",
                     (cutoff,),
                 )
 
@@ -557,7 +578,8 @@ class AgentNetwork:
         Optionally renews, then returns up to a batch of queued messages not in
         ``exclude`` and the ids of every message still queued for the session.
         """
-        self.expire_stale()
+        # No expire_stale() here: bound() and _deliver() compare deadlines
+        # themselves, and every stream tick would otherwise take the write lock twice.
         with self._locked():
             row = self.bound(actor, session_id, lease)
             expires = self._extend(row) if renew else None
@@ -602,7 +624,7 @@ class AgentNetwork:
         policy = self._policy_snapshot()
         items = []
         for row in self.live_sessions():
-            row = {**row, "owner": resolve_person(row["owner"], members)}
+            row = {**row, "owner": resolve_person(claimed_owner(row), members)}
             if any(value and row[name] != value for name, value in filters.items()):
                 continue
             if query and not any(
@@ -620,7 +642,7 @@ class AgentNetwork:
         row = self._get_session(_address(session_id))
         if row is None or row["status"] != "live":
             raise NotFound(f"no live agent session {session_id}")
-        row = {**row, "owner": resolve_person(row["owner"], self.members())}
+        row = {**row, "owner": resolve_person(claimed_owner(row), self.members())}
         decision = self.decide(viewer, row)
         return {
             **self.public_session(row),
@@ -649,8 +671,9 @@ class AgentNetwork:
             return Decision(True, "organization")
         team = members if members is not None else self.members()
         person = person_of(sender, team)
-        # Resolved again: the owner may have signed in since the session registered.
-        owner = resolve_person(recipient["owner"], team)
+        # Resolved from the signed claim each time: accounts may have changed
+        # since the session registered.
+        owner = resolve_person(claimed_owner(recipient), team)
         if not owner:
             if sender.sub == recipient["sub"] and sender.kind == recipient["actor_kind"]:
                 return Decision(True, "same_agent")
@@ -804,10 +827,9 @@ class AgentNetwork:
         client_id = args.get("message_id")
         client_id = _address(client_id, "message_id") if client_id not in (None, "") else ""
         from_session = self._sender_session(sender, args.get("from_session"))
-        now = self.clock()
         sender_owner = self.person(sender)
         try:
-            row = self._queue(sender, sender_owner, to, mode, body, client_id, from_session, now)
+            row = self._queue(sender, sender_owner, to, mode, body, client_id, from_session)
         except Exception as exc:
             from mira.registry.db import is_unique_violation
 
@@ -850,9 +872,9 @@ class AgentNetwork:
         body: str,
         client_id: str,
         from_session: str,
-        now: float,
     ) -> dict:
         with self._locked():
+            now = self.clock()  # after the lock: a deadline passed while waiting counts
             if client_id:
                 existing = self._sent(sender, client_id, to, body, mode)
                 if existing is not None:
@@ -862,7 +884,8 @@ class AgentNetwork:
             recipient = self._get_session(to)
             if recipient is None or recipient["status"] != "live" or recipient["expires_at"] <= now:
                 raise NotFound(f"no live agent session {to}")
-            if not self.decide(sender, recipient).allowed:
+            team = self.members()
+            if not self.decide(sender, recipient, members=team).allowed:
                 raise Forbidden("the recipient's owner has not granted you communication access")
             self._check_quota(sender, to)
             message_id = f"m-{uuid.uuid4().hex}"
@@ -870,7 +893,7 @@ class AgentNetwork:
                 "id": message_id,
                 "client_message_id": client_id or message_id,
                 "recipient_session": to,
-                "recipient_owner": recipient["owner"],
+                "recipient_owner": resolve_person(claimed_owner(recipient), team),
                 "sender_principal": sender_principal(sender),
                 "sender_kind": sender.kind,
                 "sender_sub": sender.sub,
@@ -932,17 +955,26 @@ class AgentNetwork:
             )
         ]
         wanted = [i for i in queued if i not in skip][:DELIVERY_BATCH]
-        out = []
-        for message_id in wanted:
-            message = self._get_message(message_id)
-            if message is not None:
-                out.append(message)
-        for message in out:
-            self.db.execute(
-                "UPDATE registry_agent_messages SET attempts = attempts + 1, "
-                "last_delivered_at = ? WHERE id = ? AND status = 'queued'",
-                (now, message["id"]),
+        if not wanted:
+            return queued, []
+        marks = ", ".join("?" * len(wanted))
+        found = {
+            m["id"]: m
+            for m in map(
+                self._message_row,
+                self.db.execute(
+                    f"SELECT {_M} FROM registry_agent_messages WHERE id IN ({marks})",
+                    tuple(wanted),
+                ),
             )
+        }
+        out = [found[i] for i in wanted if i in found]
+        self.db.execute(
+            "UPDATE registry_agent_messages SET attempts = attempts + 1, "
+            f"last_delivered_at = ? WHERE status = 'queued' AND id IN ({marks})",
+            (now, *wanted),
+        )
+        for message in out:
             message["attempts"] = int(message["attempts"]) + 1
             message["last_delivered_at"] = now
         return queued, [self.public_message(m) for m in out]
@@ -965,8 +997,8 @@ class AgentNetwork:
         if outcome not in OUTCOMES:
             raise RegistryError(f"outcome must be one of {', '.join(OUTCOMES)}")
         reason = _text(args, "reason", 1000)
-        now = self.clock()
         with self._locked():
+            now = self.clock()  # after the lock: a deadline passed while waiting counts
             row = self.bound(actor, args.get("session_id"), args.get("lease"))
             message = self._get_message(message_id)
             if message is None or message["recipient_session"] != row["id"]:

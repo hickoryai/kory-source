@@ -36,6 +36,7 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -65,13 +66,20 @@ CLOSE_TOKEN_EXPIRED = 4401
 CLOSE_FORBIDDEN = 4403
 CLOSE_REPLACED = 4409
 CLOSE_ENDED = 4410
-# Client frames are read into a bounded queue: a client that sends faster than
-# its frames are answered waits (backpressure), and at most FRAME_BATCH frames
-# are handled before the token, the lease and delivery are checked again.
+# Client frames are read into a bounded queue. Answering them never waits for
+# the database poll, which runs on its own schedule (a send notification, the
+# poll interval or the heartbeat), so pings cannot drive database writes. A
+# client that gets FRAME_QUEUE frames ahead of the answers is closed with 1013
+# instead of being read on, and any socket write that cannot complete within
+# SEND_TIMEOUT_SECONDS ends the stream, so a peer that stops reading cannot
+# hold it open.
 FRAME_QUEUE = 32
 FRAME_BATCH = 8
+SEND_TIMEOUT_SECONDS = 10.0
+CLOSE_OVERLOADED = 1013
 _DISCONNECTED = object()
 _NOT_JSON = object()
+_OVERFLOW = object()
 
 
 def _close_for(exc: Exception) -> tuple[int, str]:
@@ -82,16 +90,18 @@ def _close_for(exc: Exception) -> tuple[int, str]:
     return CLOSE_FORBIDDEN, "forbidden"
 
 
-async def _handle_frame(ws: WebSocket, actor: Actor, session_id: str, lease: str, raw: Any) -> None:
+async def _handle_frame(
+    send: Callable[[dict], Awaitable[None]], actor: Actor, session_id: str, lease: str, raw: Any
+) -> None:
     if not isinstance(raw, dict):
-        await ws.send_json({"type": "error", "error": "frames are JSON objects"})
+        await send({"type": "error", "error": "frames are JSON objects"})
         return
     kind = raw.get("type")
     if kind == "ping":
-        await ws.send_json({"type": "pong"})
+        await send({"type": "pong"})
         return
     if kind != "ack":
-        await ws.send_json({"type": "error", "error": f"unknown frame type {kind!r}"})
+        await send({"type": "error", "error": f"unknown frame type {kind!r}"})
         return
     args = {
         "session_id": session_id,
@@ -105,11 +115,9 @@ async def _handle_frame(ws: WebSocket, actor: Actor, session_id: str, lease: str
     except (SessionFenced, SessionEnded):
         raise
     except RegistryError as exc:
-        await ws.send_json(
-            {"type": "error", "message_id": raw.get("message_id"), "error": str(exc)}
-        )
+        await send({"type": "error", "message_id": raw.get("message_id"), "error": str(exc)})
         return
-    await ws.send_json({"type": "ack_result", "message": message})
+    await send({"type": "ack_result", "message": message})
 
 
 @router.websocket(STREAM_PATH)
@@ -138,16 +146,26 @@ async def agent_stream(ws: WebSocket) -> None:
     token_exp = float(claims.get("exp") or 0)
     notifier = net.notifier
     entry = notifier.subscribe(row["id"])
-    event = entry[1]
+    inbox = entry[1]  # set when a message is queued for this session on this instance
+    wake = asyncio.Event()  # set when a client frame arrives or the reader stops
     sent: set[str] = set()
     frames: asyncio.Queue[Any] = asyncio.Queue(maxsize=FRAME_QUEUE)
+    stopped: object | None = None
+
+    async def send(frame: dict) -> None:
+        try:
+            await asyncio.wait_for(ws.send_json(frame), timeout=SEND_TIMEOUT_SECONDS)
+        except TimeoutError:
+            raise WebSocketDisconnect(code=1006) from None
 
     async def read_frames() -> None:
         """Queue client frames in arrival order and wake the loop for each.
 
-        Ends with a sentinel on disconnect, a non-text or non-JSON frame, or
-        any other failure, so the loop always learns the reader stopped.
+        Never waits on the queue: a full one stops reading with ``_OVERFLOW``.
+        Records why it stopped (disconnect, a non-text or non-JSON frame, an
+        overflow or any other failure), so the loop always learns of it.
         """
+        nonlocal stopped
         end: object = _DISCONNECTED
         try:
             while True:
@@ -163,19 +181,31 @@ async def agent_stream(ws: WebSocket) -> None:
                 except ValueError:
                     end = _NOT_JSON
                     break
-                await frames.put(frame)
-                event.set()
+                try:
+                    frames.put_nowait(frame)
+                except asyncio.QueueFull:
+                    end = _OVERFLOW
+                    break
+                wake.set()
         except WebSocketDisconnect:
             pass
         except Exception:  # noqa: BLE001 - surfaced to the loop as a disconnect
             logger.debug("agent stream reader stopped", exc_info=True)
-        await frames.put(end)
-        event.set()
+        stopped = end
+        wake.set()
+
+    async def wait_for_work(timeout: float) -> None:
+        waits = [asyncio.ensure_future(inbox.wait()), asyncio.ensure_future(wake.wait())]
+        try:
+            await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiting in waits:
+                waiting.cancel()
 
     reader = asyncio.create_task(read_frames())
     close: tuple[int, str] | None = None
     try:
-        await ws.send_json(
+        await send(
             {
                 "type": "ready",
                 "session_id": row["id"],
@@ -184,43 +214,54 @@ async def agent_stream(ws: WebSocket) -> None:
             }
         )
         last_beat = time.monotonic()
+        next_poll = 0.0  # deliver what is already queued at once
+        backlog = False
         while True:
             if token_exp and time.time() >= token_exp:
                 close = (CLOSE_TOKEN_EXPIRED, "token expired")
                 break
-            event.clear()
+            if stopped is _OVERFLOW:
+                close = (CLOSE_OVERLOADED, "too many unanswered frames")
+                break
+            wake.clear()
             try:
                 for _ in range(FRAME_BATCH):
                     if frames.empty():
                         break
-                    frame = frames.get_nowait()
-                    if frame is _NOT_JSON:
-                        close = (1003, "frames are JSON objects")
-                        raise WebSocketDisconnect
-                    if frame is _DISCONNECTED:
-                        raise WebSocketDisconnect
-                    await _handle_frame(ws, actor, row["id"], lease, frame)
-                beat = time.monotonic() - last_beat >= HEARTBEAT_SECONDS
-                # Fencing: the lease is checked in the same locked transaction that
-                # renews and selects messages, so an obsolete lease gets nothing.
-                step = await asyncio.to_thread(
-                    net.stream_poll, actor, row["id"], lease, renew=beat, exclude=sent
-                )
-                if beat:
-                    last_beat = time.monotonic()
-                    await ws.send_json({"type": "heartbeat", "expires_at": step["expires_at"]})
-                # Forget messages that are no longer queued (acknowledged anywhere, or expired).
-                sent &= set(step["queued"])
-                for message in step["messages"]:
-                    await ws.send_json({"type": "message", "message": message})
-                    sent.add(message["id"])
-                if not frames.empty():
-                    event.set()  # more client frames wait; handle them before sleeping
+                    await _handle_frame(send, actor, row["id"], lease, frames.get_nowait())
+                if frames.empty() and stopped is _NOT_JSON:
+                    close = (1003, "frames are JSON objects")
+                    break
+                if frames.empty() and stopped is _DISCONNECTED:
+                    break
+                now = time.monotonic()
+                beat = now - last_beat >= HEARTBEAT_SECONDS
+                if beat or backlog or inbox.is_set() or now >= next_poll:
+                    inbox.clear()
+                    # Fencing: the lease is checked in the same locked transaction
+                    # that renews and selects messages, so an obsolete lease gets nothing.
+                    step = await asyncio.to_thread(
+                        net.stream_poll, actor, row["id"], lease, renew=beat, exclude=sent
+                    )
+                    next_poll = time.monotonic() + POLL_SECONDS
+                    if beat:
+                        last_beat = time.monotonic()
+                        await send({"type": "heartbeat", "expires_at": step["expires_at"]})
+                    # Forget messages no longer queued (acknowledged anywhere, or expired).
+                    sent &= set(step["queued"])
+                    for message in step["messages"]:
+                        await send({"type": "message", "message": message})
+                        sent.add(message["id"])
+                    backlog = any(message_id not in sent for message_id in step["queued"])
             except (SessionFenced, SessionEnded, Forbidden) as exc:
                 close = _close_for(exc)
                 break
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(event.wait(), timeout=POLL_SECONDS)
+            if backlog or not frames.empty():
+                await asyncio.sleep(0)  # more work waits; let the reader run, then go on
+                continue
+            due = min(next_poll, last_beat + HEARTBEAT_SECONDS) - time.monotonic()
+            if due > 0:
+                await wait_for_work(due)
     except WebSocketDisconnect:
         pass
     finally:
@@ -230,4 +271,6 @@ async def agent_stream(ws: WebSocket) -> None:
             await reader
     if close is not None:
         with contextlib.suppress(Exception):
-            await ws.close(code=close[0], reason=close[1])
+            await asyncio.wait_for(
+                ws.close(code=close[0], reason=close[1]), timeout=SEND_TIMEOUT_SECONDS
+            )

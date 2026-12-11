@@ -952,12 +952,19 @@ def test_inbox_quotas_delivery_batches_and_retention(source, monkeypatch):
     register(source, tok, session_id="other")
     assert "unacknowledged" in source.err(sender, "send_agent_message", to="other", body="x")
 
-    # Finished messages and long-ended sessions are deleted after the retention window.
+    # Finished messages are deleted after the retention window. A long-ended
+    # session loses its details but keeps its address bound to its principal.
     source.ok(tok, "close_agent_session", session_id="bounded", lease=reg["lease"])
     source.clock.now += agent_network.RETENTION_SECONDS + agent_network.PRUNE_INTERVAL_SECONDS + 1
     source.net.expire_stale()
     assert source.net._get_message(ids[0]) is None
-    assert source.net._get_session("bounded") is None
+    kept = source.net._get_session("bounded")
+    assert kept is not None and (kept["task"], kept["lease_sha256"]) == ("", "")
+    stranger = source.token("agent", "agent-x", owner="someone@example.com")
+    assert "held by another caller" in source.err(
+        stranger, "register_agent_session", session_id="bounded"
+    )
+    assert register(source, tok, session_id="bounded")["epoch"] == kept["epoch"] + 1
 
 
 def test_repository_scoped_credentials_cannot_use_the_agent_network(source):
@@ -1001,19 +1008,215 @@ def test_the_stream_closes_on_a_binary_frame(source):
 
 
 def test_sustained_pings_do_not_starve_delivery(source, monkeypatch):
+    """A message queued between pings arrives before the pings sent after it are answered."""
     monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
     monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
     source.members.add("person@example.com")
     tok = source.token("agent", "agent-r", owner="person@example.com")
     reg = register(source, tok, session_id="busy")
+    sender = source.token("human", "person@example.com")
     with source.stream(tok, "busy", reg["lease"]) as ws:
         assert receive_within(ws, 5)["type"] == "ready"
-        for _ in range(100):
+        for _ in range(10):
             ws.send_json({"type": "ping"})
+        sent = source.ok(sender, "send_agent_message", to="busy", body="hi")
+        # Pings keep coming, one for every frame read, so input never runs dry.
+        for count in range(1, 60):
+            ws.send_json({"type": "ping"})
+            frame = receive_within(ws, 5)
+            if frame["type"] == "message":
+                assert frame["message"]["id"] == sent["id"]
+                break
+        else:
+            raise AssertionError("the message never arrived while pings continued")
+        assert count <= 10 + agent_stream.FRAME_BATCH + 1
+
+
+def test_pings_do_not_drive_database_polls(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    polls = []
+    real = source.net.stream_poll
+
+    def counted(*args, **kwargs):
+        polls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(source.net, "stream_poll", counted)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="idle")
+    with source.stream(tok, "idle", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        for _ in range(40):
+            ws.send_json({"type": "ping"})
+            assert receive_within(ws, 5)["type"] == "pong"
+        assert len(polls) <= 2  # the first delivery pass, and at most one scheduled poll
         sent = source.ok(
-            source.token("human", "person@example.com"), "send_agent_message", to="busy", body="hi"
+            source.token("human", "person@example.com"), "send_agent_message", to="idle", body="x"
         )
-        assert frames_until(ws, "message", limit=200, seconds=10)["message"]["id"] == sent["id"]
+        assert frames_until(ws, "message", seconds=5)["message"]["id"] == sent["id"]
+
+
+def test_a_backlog_drains_without_waiting_for_the_poll(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_network, "DELIVERY_BATCH", 2)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="backlog")
+    sender = source.token("human", "person@example.com")
+    ids = {
+        source.ok(sender, "send_agent_message", to="backlog", body=f"m{i}")["id"] for i in range(5)
+    }
+    with source.stream(tok, "backlog", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        got = {receive_within(ws, 5)["message"]["id"] for _ in range(5)}
+    assert got == ids
+
+
+def test_a_batch_is_read_with_one_query(source, monkeypatch):
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="one-query")
+    sender = source.token("human", "person@example.com")
+    ids = [
+        source.ok(sender, "send_agent_message", to="one-query", body=f"m{i}")["id"]
+        for i in range(6)
+    ]
+    statements = []
+    real = source.net.db.execute
+
+    def counted(sql, params=()):
+        statements.append(sql)
+        return real(sql, params)
+
+    monkeypatch.setattr(source.net.db, "execute", counted)
+    monkeypatch.setattr(source.net, "_get_message", lambda _id: pytest.fail("per-id read"))
+    step = source.net.stream_poll(
+        Actor("agent", "agent-r", "example-model-1", owner="person@example.com"),
+        "one-query",
+        reg["lease"],
+        renew=False,
+        exclude={ids[0]},
+    )
+    assert {m["id"] for m in step["messages"]} == set(ids[1:])
+    assert sum("FROM registry_agent_messages WHERE id IN" in sql for sql in statements) == 1
+
+
+def test_deadlines_are_checked_after_waiting_for_the_lock(source, monkeypatch):
+    """A send or an acknowledgement that waited out a deadline for the lock is refused."""
+    monkeypatch.setattr(agent_network, "MESSAGE_TTL_SECONDS", 10.0)
+    source.members.add("person@example.com")
+    owner = Actor("agent", "agent-r", "example-model-1", owner="person@example.com")
+    person = Actor("human", "person@example.com")
+    reg = source.net.register(owner, {"session_id": "waits"})
+    queued = source.net.send(person, {"to": "waits", "body": "soon expired"})
+
+    def while_locked(advance: float, call):
+        held, release, outcome = threading.Event(), threading.Event(), {}
+
+        def holder():
+            with source.net._locked():
+                held.set()
+                release.wait(5)
+
+        def caller():
+            try:
+                outcome["value"] = call()
+            except Exception as exc:  # noqa: BLE001
+                outcome["error"] = exc
+
+        first = threading.Thread(target=holder)
+        first.start()
+        held.wait(5)
+        second = threading.Thread(target=caller)
+        second.start()
+        time.sleep(0.2)  # the caller is now waiting for the lock
+        source.clock.now += advance
+        release.set()
+        first.join(5)
+        second.join(5)
+        return outcome
+
+    acked = while_locked(
+        11,
+        lambda: source.net.ack(
+            owner, {"session_id": "waits", "lease": reg["lease"], "message_id": queued["id"]}
+        ),
+    )
+    assert acked["value"]["status"] == "expired"
+    refused = while_locked(
+        SESSION_TTL_SECONDS,
+        lambda: source.net._queue(person, "person@example.com", "waits", "queue", "x", "", ""),
+    )
+    assert "no live agent session" in str(refused["error"])
+
+
+def test_the_owner_follows_the_signed_claim_as_accounts_change(source):
+    """Resolved again from the token's claim, not from the account matched at registration."""
+    source.members.update({"person@example.com", "teammate@example.com"})
+    tok = source.token("agent", "agent-r", owner="Person@example.com")
+    register(source, tok, session_id="claimed")
+    teammate = source.token("human", "teammate@example.com")
+    listed = source.ok(teammate, "find_agent_sessions")["items"]
+    assert [s["owner"] for s in listed] == ["person@example.com"]
+    # The account spelled exactly as signed appears, with team access off.
+    source.members.add("Person@example.com")
+    source.net.set_preferences("Person@example.com", allow_team=False, grants=[])
+    listed = source.ok(teammate, "find_agent_sessions")["items"]
+    assert [(s["owner"], s["can_message"]) for s in listed] == [("Person@example.com", False)]
+    assert "not granted" in source.err(teammate, "send_agent_message", to="claimed", body="x")
+
+
+def test_a_full_frame_queue_closes_instead_of_stalling(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "FRAME_QUEUE", 2)
+    real = agent_stream._handle_frame
+
+    async def slow(*args):
+        await anyio.sleep(0.3)  # answers lag behind the client's frames
+        await real(*args)
+
+    monkeypatch.setattr(agent_stream, "_handle_frame", slow)
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="flood")
+    with source.stream(tok, "flood", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        for _ in range(20):
+            ws.send_json({"type": "ping"})
+        with pytest.raises(WebSocketDisconnect) as closed:
+            for _ in range(30):
+                receive_within(ws, 5)
+        assert closed.value.code == agent_stream.CLOSE_OVERLOADED
+
+
+def test_a_peer_that_stops_reading_cannot_hold_the_stream(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "SEND_TIMEOUT_SECONDS", 0.2)
+    from starlette.websockets import WebSocket
+
+    real = WebSocket.send_json
+
+    async def stuck(self, data, mode="text"):
+        if data.get("type") == "pong":
+            await anyio.sleep(60)  # the peer's receive window is full
+        await real(self, data, mode)
+
+    monkeypatch.setattr(WebSocket, "send_json", stuck)
+    subscribed = []
+    real_unsubscribe = source.net.notifier.unsubscribe
+    monkeypatch.setattr(
+        source.net.notifier,
+        "unsubscribe",
+        lambda *a: (subscribed.append(a), real_unsubscribe(*a)),
+    )
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="stuck")
+    with source.stream(tok, "stuck", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        ws.send_json({"type": "ping"})
+        deadline = time.monotonic() + 5
+        while not subscribed and time.monotonic() < deadline:
+            time.sleep(0.05)
+    assert subscribed, "the stream did not end after its send timed out"
 
 
 # ── the same SQL on PostgreSQL and MySQL ───────────────────────────────
@@ -1063,10 +1266,12 @@ def test_core_flow_on_a_database_server(kind):
             assert raced["id"] == sent["id"] and len(calls) == 2
             del net._sent
 
-            # Two instances re-registering one address at once get distinct epochs.
+            # Writers re-registering one address at once get distinct epochs: two
+            # threads sharing this connection (so one often waits for the other's
+            # transaction) and a third instance on its own connection.
             other_db = RegistryDB(url=url)
             try:
-                nets = [net, AgentNetwork(other_db, clock=clock, members=net.members)]
+                nets = [net, net, AgentNetwork(other_db, clock=clock, members=net.members)]
                 epochs: list[int] = []
 
                 def churn(n: AgentNetwork) -> None:
@@ -1078,7 +1283,7 @@ def test_core_flow_on_a_database_server(kind):
                     w.start()
                 for w in workers:
                     w.join()
-                assert sorted(epochs) == list(range(3, 23))
+                assert sorted(epochs) == list(range(3, 33))
             finally:
                 other_db.close()
             second = net.register(agent, {"session_id": "srv-1"})

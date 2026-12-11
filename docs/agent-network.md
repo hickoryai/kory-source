@@ -75,8 +75,11 @@ used for permissions is resolved again against the current accounts.
   shared by every instance, so a replaced lease never closes, drains or
   acknowledges its replacement's inbox, and a send racing a close is either
   refused or expired by it.
-- **Retention.** Ended sessions with no remaining messages, and finished
-  messages, are deleted 7 days after they end.
+- **Retention.** Finished messages are deleted 7 days after they were sent.
+  An ended session's details (task, repository, workstation and the other
+  metadata) are cleared 7 days after it ends, but its address stays bound to
+  the principal that held it, so nobody else can take over an address that
+  senders may still have saved.
 
 ## Receive stream
 
@@ -101,13 +104,16 @@ is accepted, the server sends JSON frames:
 The client sends `{"type": "ack", "message_id", "outcome", "reason"}` once
 its router has accepted or refused a message. It may also send
 `{"type": "ping"}`, which gets a `pong`. Frames are JSON text; a binary or
-non-JSON frame closes the stream with `1003`. The server reads at most 32
-frames ahead and stops reading while they wait, so a client that sends
-faster than it is answered is slowed, and the token, the lease and delivery
-are checked again after every 8 frames.
+non-JSON frame closes the stream with `1003`. Client frames are answered
+without waiting for the inbox check, which runs when a message is sent on
+this instance, every second, and at each heartbeat, so pings do not cause
+database work. A client more than 32 frames ahead of the answers is closed
+with `1013`; reconnect and read what the server sends. A write the client does
+not take within 10 seconds ends the stream.
 
 | Close code | Meaning | Client action |
 |------------|---------|---------------|
+| `1013` | The client sent more than 32 frames without reading the answers. | Reconnect and read frames as they come. |
 | `4401` | The token expired. | Reconnect with a fresh token and the same lease. |
 | `4403` | The token cannot act for this session. | Stop; check the token's `sub`, `owner` and `session`. |
 | `4409` | A newer registration replaced this lease. | Stop. This connection is obsolete. |
