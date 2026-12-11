@@ -373,6 +373,29 @@ def test_work_view_leaves_out_ticket_claims_that_are_no_longer_live(reg):
     assert view["work"]["decision_counts"] == {"in_effect": 0, "proposed": 0}
 
 
+def test_work_view_is_addressed_by_its_ticket_key_in_any_case(reg):
+    """HAI-15374: ``/work/eng-21`` opens ticket ENG-21; the id still works for old links."""
+    item = work(reg, "Ticketed work", ticket="ENG-21")
+    client = _client()
+    for key in ("eng-21", "ENG-21", "Eng-21", item["id"]):
+        view = client.get(f"/api/registry/work/{key}")
+        assert view.status_code == 200
+        assert view.json()["work"]["id"] == item["id"]
+    missing = client.get("/api/registry/work/eng-404")
+    assert missing.status_code == 404
+    assert "ENG-404" in missing.json()["detail"]
+
+
+def test_a_ticket_key_prefers_live_work_then_the_oldest(reg):
+    retired = work(reg, "Retired first", ticket="ENG-22")
+    reg.db.execute("UPDATE registry_objects SET status = 'retired' WHERE id = ?", (retired["id"],))
+    live = work(reg, "Live second", ticket="ENG-22")
+    work(reg, "Live third", ticket="ENG-22")
+    assert reg.work_id_for("eng-22") == live["id"]
+    # Anything that is not a ticket key is taken as the id itself.
+    assert reg.work_id_for("reg_0123456789ab") == "reg_0123456789ab"
+
+
 # ── whose agent wrote it: every write path ────────────────────────────
 
 

@@ -5,7 +5,22 @@ export function decisionPath(id: string): string {
   return `/decisions/${encodeURIComponent(id)}`
 }
 
-/** The page URL that opens one work item in the Work page's detail panel. */
-export function workPath(id: string): string {
-  return `/work/${encodeURIComponent(id)}`
+/** The key a work item's page is addressed by: its ticket in lower case (``eng-123``), else its id. */
+export function workKey(work: { id: string; ticket?: string }): string {
+  return work.ticket ? work.ticket.toLowerCase() : work.id
+}
+
+/** The page URL of one work item, e.g. ``/work/eng-123``. */
+export function workPath(work: { id: string; ticket?: string }): string {
+  return `/work/${encodeURIComponent(workKey(work))}`
+}
+
+/** Whether a Work page address is a ticket key (``eng-123``) rather than an id. */
+export function isTicketKey(key: string): boolean {
+  return /^[a-z][a-z0-9]*-[0-9]+$/i.test(key)
+}
+
+/** A Work page address as people write it: ``eng-123`` reads ``ENG-123``; an id as is. */
+export function workKeyLabel(key: string): string {
+  return isTicketKey(key) ? key.toUpperCase() : key
 }

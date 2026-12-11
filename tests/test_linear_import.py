@@ -6,6 +6,7 @@ filters on team and ``updatedAt``, and can fail requests on demand.
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import os
@@ -2845,3 +2846,22 @@ def test_every_signed_in_account_sees_synced_work_when_the_policy_says_so(reg, c
     with rp.policy(rp.manifest(readers_all_dashboard_accounts=False)):
         assert _dashboard(8).get("/api/registry/work").json() == []
         assert _dashboard(8).get("/api/registry/work-counts").json()["total"] == 0
+
+
+def test_the_work_page_opens_a_synced_issue_by_its_ticket_key(reg, client, fake, clock):
+    """HAI-15374: ``/work/hai-1`` opens the synced issue, even when an agent filed
+    work naming the same ticket first."""
+    agent_copy = asyncio.run(
+        reg.put_work({"title": "Agent copy", "scope": "org"}, Actor("agent", "example-agent"))
+    )
+    reg.db.execute("UPDATE registry_objects SET ticket = 'HAI-1' WHERE id = ?", (agent_copy["id"],))
+    seed(fake)
+    importer(reg, client, clock).run(apply=True)
+
+    listed = _dashboard(7)
+    view = listed.get("/api/registry/work/hai-1")
+    assert view.status_code == 200
+    assert view.json()["work"]["ticket"] == "HAI-1"
+    assert view.json()["work"]["source_system"] == "linear"
+    # An account the corpus policy does not list cannot reach it by ticket either.
+    assert _dashboard(8).get("/api/registry/work/hai-2").status_code == 404

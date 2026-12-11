@@ -28,6 +28,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router"
 import { useTheme } from "@/components/theme-provider"
 import { api } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
+import { workKeyLabel } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
 
 const API_BASE = import.meta.env.VITE_API_URL || ""
@@ -176,6 +177,7 @@ function AppBreadcrumb() {
       if (part === "new") return "New"
       return webhookName || "Webhook"
     }
+    if (parts[0] === "work" && i === 1) return workKeyLabel(decodeURIComponent(part))
     return PAGE_LABELS[part] || decodeURIComponent(part)
   }
 

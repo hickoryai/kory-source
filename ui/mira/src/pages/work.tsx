@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 
+import { DecisionDetail } from "@/components/dashboard/decision-detail"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -9,6 +10,7 @@ import {
   SelectItem,
   SelectTrigger,
 } from "@/components/ui/select"
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import {
   registryApi,
   type RegistryObject,
@@ -18,14 +20,16 @@ import {
   type WorkStatus,
   type WorkView,
 } from "@/lib/api/registry"
-import { decisionPath, workPath } from "@/lib/decision-links"
+import { useAuth } from "@/lib/auth"
+import { isTicketKey, workKey, workKeyLabel, workPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
 import { ROBOT, agentName, initials, whoOf, type Who } from "@/lib/who"
 
 // Kory Source Work page (fork-owned; see FORK.md). Work imported from a
-// tracker or filed by agents, grouped by status, Linear style, with the
-// decisions each item records. Each decision opens on the Decisions page.
+// tracker or filed by agents, grouped by status, Linear style. Each item has
+// its own page at /work/<ticket>, listing the decisions it records; a decision
+// slides in the Decisions page's own panel over it.
 
 const PAGE_SIZE = 50
 const ANY = "any"
@@ -311,12 +315,16 @@ function FilterChip({
 
 // ── the page ──────────────────────────────────────────────────────────
 
+/**
+ * ``/work`` is the list; ``/work/eng-123`` is that ticket's full page. Both
+ * render here, so the list keeps its filters while a ticket is open.
+ */
 export function WorkPage() {
-  useDocumentTitle("Work")
-  const { workId: routeId } = useParams()
-  const navigate = useNavigate()
+  const { workId: routeKey } = useParams()
+  // A ticket's page is titled by its ticket; an old id link keeps "Work" until it redirects.
+  useDocumentTitle(routeKey && isTicketKey(routeKey) ? workKeyLabel(routeKey) : "Work")
 
-  const [view, setView] = useState<WorkQuery["view"]>("all")
+  const [view, setView] = useState<WorkQuery["view"]>("mine")
   const [text, setText] = useState("")
   const [q, setQ] = useState("")
   const [team, setTeam] = useState(ANY)
@@ -326,7 +334,6 @@ export function WorkPage() {
   const [hasDecisions, setHasDecisions] = useState(ANY)
   const [repo, setRepo] = useState(ANY)
   const [offset, setOffset] = useState(0)
-  const detailRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -352,21 +359,14 @@ export function WorkPage() {
   const counts = useAsync(() => registryApi.workCounts(query), deps)
   const page = useAsync(() => registryApi.workPage(query), [...deps, offset])
 
+  if (routeKey) return <WorkTicketPage key={routeKey} routeKey={routeKey} />
+
   const items = page.data?.items ?? []
   const total = page.data?.total ?? 0
-  const activeId = routeId ?? items[0]?.id ?? null
 
   const filter = (setter: (value: string) => void) => (value: string) => {
     setter(value)
     setOffset(0)
-  }
-
-  const open = (id: string) => {
-    navigate(workPath(id), { replace: true })
-    // Below the wide layout the panel sits under the list; bring it into view.
-    if (window.matchMedia("(max-width: 1279px)").matches) {
-      window.setTimeout(() => detailRef.current?.scrollIntoView({ behavior: "smooth" }), 0)
-    }
   }
 
   // Rows arrive ordered by status group, so each group is one run of rows.
@@ -382,160 +382,225 @@ export function WorkPage() {
 
   return (
     <div className="p-0 md:p-4">
-      <div className="grid overflow-hidden border-y bg-background md:rounded-lg md:border xl:grid-cols-[minmax(0,1fr)_440px]">
-        <section className="min-w-0 xl:border-r">
-          <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2.5">
-            <h1 className="mr-2 text-[15px] font-semibold">Work</h1>
-            {VIEWS.map((v) => (
+      <section className="min-w-0 overflow-hidden border-y bg-background md:rounded-lg md:border">
+        <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2.5">
+          <h1 className="mr-2 text-[15px] font-semibold">Work</h1>
+          {VIEWS.map((v) => (
+            <button
+              key={v.value}
+              type="button"
+              onClick={() => {
+                setView(v.value)
+                setOffset(0)
+              }}
+              className={cn(
+                "rounded-md border px-2.5 py-1 text-[13px] text-muted-foreground",
+                view === v.value && "bg-muted text-foreground",
+              )}
+              aria-pressed={view === v.value}
+            >
+              {v.label}
+            </button>
+          ))}
+          <Input
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            placeholder="Search work — title, id, text"
+            aria-label="Search work"
+            className="h-8 w-full text-[13px] sm:ml-auto sm:w-56"
+          />
+        </div>
+
+        <div className="flex flex-wrap gap-1.5 border-b px-4 py-2">
+          <FilterChip
+            label="Team"
+            value={team}
+            onChange={filter(setTeam)}
+            options={(facets?.teams ?? []).map((t) => ({ value: t, label: t }))}
+          />
+          <FilterChip
+            label="Status"
+            value={status}
+            onChange={filter(setStatus)}
+            options={STATUS_ORDER.map((s) => ({ value: s, label: STATUS_NAMES[s] }))}
+          />
+          <FilterChip
+            label="Priority"
+            value={priority}
+            onChange={filter(setPriority)}
+            options={[1, 2, 3, 4, 0].map((p) => ({ value: String(p), label: PRIORITY_NAMES[p] }))}
+          />
+          <FilterChip
+            label="Owner"
+            value={owner}
+            onChange={filter(setOwner)}
+            options={(facets?.owners ?? []).map((o) => ({ value: o, label: o }))}
+          />
+          <FilterChip
+            label="Has decisions"
+            value={hasDecisions}
+            onChange={filter(setHasDecisions)}
+            options={[
+              { value: "yes", label: "Yes" },
+              { value: "no", label: "No" },
+            ]}
+          />
+          <FilterChip
+            label="Repo"
+            value={repo}
+            onChange={filter(setRepo)}
+            options={(facets?.repos ?? []).map((r) => ({ value: r, label: r }))}
+          />
+          <span className="inline-flex h-7 items-center gap-1 rounded-md border border-dashed px-2.5 text-xs text-muted-foreground">
+            Group by <b className="font-medium text-foreground">Status</b>
+          </span>
+        </div>
+
+        {page.error && <p className="px-4 py-3 text-sm text-destructive">{page.error}</p>}
+        {!page.loading && !page.error && items.length === 0 && (
+          <p className="px-4 py-3 text-sm text-muted-foreground">
+            {view === "mine" ? "None of your work matches these filters. " : "No work matches these filters. "}
+            {view === "mine" && (
               <button
-                key={v.value}
                 type="button"
+                className="text-primary hover:underline"
                 onClick={() => {
-                  setView(v.value)
+                  setView("all")
                   setOffset(0)
                 }}
-                className={cn(
-                  "rounded-md border px-2.5 py-1 text-[13px] text-muted-foreground",
-                  view === v.value && "bg-muted text-foreground",
-                )}
-                aria-pressed={view === v.value}
               >
-                {v.label}
+                Show all work
               </button>
-            ))}
-            <Input
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              placeholder="Search work — title, id, text"
-              aria-label="Search work"
-              className="h-8 w-full text-[13px] sm:ml-auto sm:w-56"
-            />
-          </div>
+            )}
+          </p>
+        )}
 
-          <div className="flex flex-wrap gap-1.5 border-b px-4 py-2">
-            <FilterChip
-              label="Team"
-              value={team}
-              onChange={filter(setTeam)}
-              options={(facets?.teams ?? []).map((t) => ({ value: t, label: t }))}
-            />
-            <FilterChip
-              label="Status"
-              value={status}
-              onChange={filter(setStatus)}
-              options={STATUS_ORDER.map((s) => ({ value: s, label: STATUS_NAMES[s] }))}
-            />
-            <FilterChip
-              label="Priority"
-              value={priority}
-              onChange={filter(setPriority)}
-              options={[1, 2, 3, 4, 0].map((p) => ({ value: String(p), label: PRIORITY_NAMES[p] }))}
-            />
-            <FilterChip
-              label="Owner"
-              value={owner}
-              onChange={filter(setOwner)}
-              options={(facets?.owners ?? []).map((o) => ({ value: o, label: o }))}
-            />
-            <FilterChip
-              label="Has decisions"
-              value={hasDecisions}
-              onChange={filter(setHasDecisions)}
-              options={[
-                { value: "yes", label: "Yes" },
-                { value: "no", label: "No" },
-              ]}
-            />
-            <FilterChip
-              label="Repo"
-              value={repo}
-              onChange={filter(setRepo)}
-              options={(facets?.repos ?? []).map((r) => ({ value: r, label: r }))}
-            />
-            <span className="inline-flex h-7 items-center gap-1 rounded-md border border-dashed px-2.5 text-xs text-muted-foreground">
-              Group by <b className="font-medium text-foreground">Status</b>
-            </span>
-          </div>
-
-          {page.error && <p className="px-4 py-3 text-sm text-destructive">{page.error}</p>}
-          {!page.loading && !page.error && items.length === 0 && (
-            <p className="px-4 py-3 text-sm text-muted-foreground">No work matches these filters.</p>
-          )}
-
-          {groups.map((group) => (
-            <div key={group.status}>
-              <div className="flex items-center gap-2 border-b bg-muted px-4 py-1.5 text-[13px] font-semibold">
-                <StatusIcon status={group.status} />
-                {STATUS_NAMES[group.status]}
-                <span className="font-normal text-muted-foreground">
-                  {facets?.by_status[group.status] ?? group.rows.length}
-                </span>
-              </div>
-              {group.rows.map((item) => (
-                <button
-                  type="button"
-                  key={item.id}
-                  onClick={() => open(item.id)}
-                  aria-current={item.id === activeId ? "true" : undefined}
-                  className={cn(
-                    "grid w-full cursor-pointer grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-2.5 border-b px-4 py-1.5 text-left text-[13px] hover:bg-indigo-50 md:grid-cols-[18px_74px_16px_minmax(0,1fr)_auto_auto_64px] dark:hover:bg-indigo-950/40",
-                    item.id === activeId && "bg-indigo-50 dark:bg-indigo-950/40",
-                  )}
-                >
-                  <PriorityIcon priority={item.priority ?? 0} className="hidden md:block" />
-                  <span className="hidden truncate text-muted-foreground tabular-nums md:block">
-                    {item.ticket || item.id}
-                  </span>
-                  <span title={item.status_label}>
-                    <StatusIcon status={item.status_group} />
-                  </span>
-                  <span className="truncate">{item.title}</span>
-                  <span className="hidden md:block">
-                    <DecisionPills item={item} />
-                  </span>
-                  <span className="hidden md:block">
-                    <RowWho item={item} />
-                  </span>
-                  <span className="text-right text-xs text-muted-foreground">{dueDate(item.due_date)}</span>
-                </button>
-              ))}
+        {groups.map((group) => (
+          <div key={group.status}>
+            <div className="flex items-center gap-2 border-b bg-muted px-4 py-1.5 text-[13px] font-semibold">
+              <StatusIcon status={group.status} />
+              {STATUS_NAMES[group.status]}
+              <span className="font-normal text-muted-foreground">
+                {facets?.by_status[group.status] ?? group.rows.length}
+              </span>
             </div>
-          ))}
-
-          <div className="flex items-center justify-between px-4 py-2.5 text-xs text-muted-foreground">
-            <span>{page.loading ? "Loading…" : `${first}–${last} of ${total}`}</span>
-            <span className="flex items-center gap-1">
-              <Button
-                variant="link"
-                size="sm"
-                className="h-auto px-0 text-xs"
-                disabled={offset === 0 || page.loading}
-                onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+            {group.rows.map((item) => (
+              <Link
+                key={item.id}
+                to={workPath(item)}
+                className="grid w-full grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-2.5 border-b px-4 py-1.5 text-left text-[13px] hover:bg-indigo-50 md:grid-cols-[18px_74px_16px_minmax(0,1fr)_auto_auto_64px] dark:hover:bg-indigo-950/40"
               >
-                Previous
-              </Button>
-              ·
-              <Button
-                variant="link"
-                size="sm"
-                className="h-auto px-0 text-xs"
-                disabled={last >= total || page.loading}
-                onClick={() => setOffset(offset + PAGE_SIZE)}
-              >
-                Next
-              </Button>
-            </span>
+                <PriorityIcon priority={item.priority ?? 0} className="hidden md:block" />
+                <span className="hidden truncate text-muted-foreground tabular-nums md:block">
+                  {item.ticket || item.id}
+                </span>
+                <span title={item.status_label}>
+                  <StatusIcon status={item.status_group} />
+                </span>
+                <span className="truncate">{item.title}</span>
+                <span className="hidden md:block">
+                  <DecisionPills item={item} />
+                </span>
+                <span className="hidden md:block">
+                  <RowWho item={item} />
+                </span>
+                <span className="text-right text-xs text-muted-foreground">{dueDate(item.due_date)}</span>
+              </Link>
+            ))}
           </div>
-        </section>
+        ))}
 
-        <aside ref={detailRef} className="min-w-0 border-t xl:border-t-0">
-          {activeId ? (
-            <WorkDetail key={activeId} workId={activeId} onOpen={open} />
-          ) : (
-            <p className="p-4 text-sm text-muted-foreground">Pick a work item to see its decisions.</p>
-          )}
-        </aside>
+        <div className="flex items-center justify-between px-4 py-2.5 text-xs text-muted-foreground">
+          <span>{page.loading ? "Loading…" : `${first}–${last} of ${total}`}</span>
+          <span className="flex items-center gap-1">
+            <Button
+              variant="link"
+              size="sm"
+              className="h-auto px-0 text-xs"
+              disabled={offset === 0 || page.loading}
+              onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+            >
+              Previous
+            </Button>
+            ·
+            <Button
+              variant="link"
+              size="sm"
+              className="h-auto px-0 text-xs"
+              disabled={last >= total || page.loading}
+              onClick={() => setOffset(offset + PAGE_SIZE)}
+            >
+              Next
+            </Button>
+          </span>
+        </div>
+      </section>
+    </div>
+  )
+}
+
+// ── one ticket's page ─────────────────────────────────────────────────
+
+/**
+ * One work item's full page. A decision or requirement on it slides in the
+ * Decisions page's own panel from the right; closing it shows the ticket again.
+ * An old ``/work/<id>`` link, or a ticket key in another case, is replaced by
+ * the canonical ``/work/eng-123`` address once the work loads.
+ */
+function WorkTicketPage({ routeKey }: { routeKey: string }) {
+  const navigate = useNavigate()
+  const { user } = useAuth()
+  const [refreshKey, setRefreshKey] = useState(0)
+  const [decisionId, setDecisionId] = useState<string | null>(null)
+  const detail = useAsync(() => registryApi.work(routeKey), [routeKey, refreshKey])
+  const work = detail.data?.work
+
+  useEffect(() => {
+    if (work && workKey(work) !== routeKey) navigate(workPath(work), { replace: true })
+  }, [work, routeKey, navigate])
+
+  return (
+    <div className="p-0 md:p-4">
+      <div className="overflow-hidden border-y bg-background md:rounded-lg md:border">
+        <div className="flex items-center gap-2 border-b px-4 py-2.5 text-[13px]">
+          <Link to="/work" className="text-muted-foreground hover:text-foreground">
+            ← Work
+          </Link>
+        </div>
+        {!detail.data && detail.loading ? (
+          <p className="p-4 text-sm text-muted-foreground">Loading…</p>
+        ) : !detail.data ? (
+          <p className="p-4 text-sm text-destructive">{detail.error ?? "Not found"}</p>
+        ) : (
+          <WorkDetail view={detail.data} onOpenDecision={setDecisionId} />
+        )}
       </div>
+
+      {/* Not modal: the ticket stays in view beside the panel, as on the Decisions page. */}
+      <Sheet modal={false} open={decisionId !== null} onOpenChange={(open) => !open && setDecisionId(null)}>
+        <SheetContent
+          side="right"
+          aria-describedby={undefined}
+          // A click on another decision switches the panel to it instead of closing it.
+          onInteractOutside={(e) => {
+            if (e.target instanceof Element && e.target.closest("[data-decision-link]")) e.preventDefault()
+          }}
+          className="gap-0 overflow-y-auto bg-card p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[440px]"
+        >
+          <SheetHeader className="border-b px-4 py-3.5">
+            <SheetTitle>Decision</SheetTitle>
+          </SheetHeader>
+          {decisionId && (
+            <DecisionDetail
+              key={`${decisionId}:${refreshKey}`}
+              objectId={decisionId}
+              isAdmin={Boolean(user?.is_admin)}
+              onChanged={() => setRefreshKey((key) => key + 1)}
+              className="rounded-none ring-0"
+            />
+          )}
+        </SheetContent>
+      </Sheet>
     </div>
   )
 }
@@ -556,14 +621,29 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 const LINK_ROW =
   "flex items-center gap-2 rounded-md px-1.5 py-1 text-[13px] text-foreground hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
 
-function RecordLink({ obj, label, tone }: { obj: RegistryObject; label?: string; tone?: React.ReactNode }) {
+function RecordLink({
+  obj,
+  label,
+  tone,
+  onOpen,
+}: {
+  obj: RegistryObject
+  label?: string
+  tone?: React.ReactNode
+  onOpen: (id: string) => void
+}) {
   return (
-    <Link to={decisionPath(obj.id)} className={LINK_ROW}>
+    <button
+      type="button"
+      data-decision-link
+      onClick={() => onOpen(obj.id)}
+      className={cn(LINK_ROW, "w-full text-left")}
+    >
       <span className="min-w-[58px] text-xs text-muted-foreground">{label ?? KIND_SHORT[obj.kind] ?? obj.kind}</span>
       <span className="min-w-0 flex-1 truncate">{obj.title}</span>
       {tone ?? <Pill tone={decisionTone(obj.status)}>{DECISION_STATUS[obj.status] ?? obj.status}</Pill>}
       <span className="text-xs text-primary">Open →</span>
-    </Link>
+    </button>
   )
 }
 
@@ -588,9 +668,9 @@ function RelationLink({
   )
   if (obj.kind === "work") {
     return (
-      <button type="button" className={cn(LINK_ROW, "w-full text-left")} onClick={() => onOpen(obj.id)}>
+      <Link to={workPath(obj)} className={LINK_ROW}>
         {inner}
-      </button>
+      </Link>
     )
   }
   if (obj.kind === "document") {
@@ -603,9 +683,14 @@ function RelationLink({
     )
   }
   return (
-    <Link to={decisionPath(obj.id)} className={LINK_ROW}>
+    <button
+      type="button"
+      data-decision-link
+      className={cn(LINK_ROW, "w-full text-left")}
+      onClick={() => onOpen(obj.id)}
+    >
       {inner}
-    </Link>
+    </button>
   )
 }
 
@@ -688,14 +773,8 @@ function feed(view: WorkView): FeedEntry[] {
   return entries.sort((a, b) => a.at - b.at)
 }
 
-function WorkDetail({ workId, onOpen }: { workId: string; onOpen: (id: string) => void }) {
-  const detail = useAsync(() => registryApi.work(workId), [workId])
-
-  if (detail.loading) return <p className="p-4 text-sm text-muted-foreground">Loading…</p>
-  if (detail.error || !detail.data) {
-    return <p className="p-4 text-sm text-destructive">{detail.error ?? "Not found"}</p>
-  }
-  const view = detail.data
+/** A ticket's page body; ``onOpenDecision`` slides in a decision or requirement. */
+function WorkDetail({ view, onOpenDecision }: { view: WorkView; onOpenDecision: (id: string) => void }) {
   const work = view.work
   const parent = view.dependencies.parent
   const writer = whoOf(work)
@@ -712,23 +791,23 @@ function WorkDetail({ workId, onOpen }: { workId: string; onOpen: (id: string) =
   const isLinear = work.source_system === "linear"
 
   return (
-    <div>
-      <div className="border-b px-[18px] py-3.5">
+    <div className="grid lg:grid-cols-[minmax(0,1fr)_300px]">
+      <div className="min-w-0 border-b px-[18px] py-3.5 lg:col-start-1 lg:row-start-1">
         <div className="text-xs text-muted-foreground">
           {parent ? (
-            <button type="button" className="hover:underline" onClick={() => onOpen(parent.id)}>
+            <Link to={workPath(parent)} className="hover:underline">
               {workLabel(parent)}
-            </button>
+            </Link>
           ) : (
             "Work"
           )}
           {" › "}
           {work.ticket || work.id}
         </div>
-        <h2 className="mt-1.5 text-lg font-semibold">{work.title}</h2>
+        <h1 className="mt-1.5 text-xl font-semibold">{work.title}</h1>
       </div>
 
-      <dl className="grid grid-cols-[110px_minmax(0,1fr)] gap-x-2.5 gap-y-1.5 border-b px-[18px] py-3 text-[13px]">
+      <dl className="grid content-start grid-cols-[110px_minmax(0,1fr)] gap-x-2.5 gap-y-1.5 border-b px-[18px] py-3 text-[13px] lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:border-b-0 lg:border-l">
         <dt className="text-muted-foreground">Status</dt>
         <dd className="flex items-center gap-1.5">
           <StatusIcon status={work.status_group} /> {work.status_label}
@@ -774,73 +853,76 @@ function WorkDetail({ workId, onOpen }: { workId: string; onOpen: (id: string) =
         )}
       </dl>
 
-      <Section title={work.goal ? "Goal" : "Description"}>
-        {description ? (
-          <p className="max-h-60 overflow-auto text-[13px] whitespace-pre-wrap">{description}</p>
-        ) : (
-          <p className="text-[13px] text-muted-foreground">No goal recorded.</p>
-        )}
-      </Section>
+      <div className="min-w-0 lg:col-start-1 lg:row-start-2">
+        <Section title={work.goal ? "Goal" : "Description"}>
+          {description ? (
+            <p className="text-[13px] whitespace-pre-wrap break-words">{description}</p>
+          ) : (
+            <p className="text-[13px] text-muted-foreground">No goal recorded.</p>
+          )}
+        </Section>
 
-      <Section title="Decisions">
-        {view.decisions.length === 0 ? (
-          <p className="text-[13px] text-muted-foreground">No decisions recorded for this work yet.</p>
-        ) : (
-          view.decisions.map((d) => <RecordLink key={d.id} obj={d} />)
-        )}
-      </Section>
+        <Section title="Decisions">
+          {view.decisions.length === 0 ? (
+            <p className="text-[13px] text-muted-foreground">No decisions recorded for this work yet.</p>
+          ) : (
+            view.decisions.map((d) => <RecordLink key={d.id} obj={d} onOpen={onOpenDecision} />)
+          )}
+        </Section>
 
-      <Section title="Requirements">
-        {view.verification.length === 0 ? (
-          <p className="text-[13px] text-muted-foreground">No requirements linked.</p>
-        ) : (
-          view.verification.map((v) => (
-            <RecordLink
-              key={v.requirement.id}
-              obj={v.requirement}
-              label="Req."
-              tone={
-                <Pill tone={v.latest_result === "pass" ? "ok" : v.latest_result === "fail" ? "bad" : "neutral"}>
-                  {v.latest_result === "unverified" ? "not verified" : v.latest_result}
-                </Pill>
-              }
-            />
-          ))
-        )}
-      </Section>
+        <Section title="Requirements">
+          {view.verification.length === 0 ? (
+            <p className="text-[13px] text-muted-foreground">No requirements linked.</p>
+          ) : (
+            view.verification.map((v) => (
+              <RecordLink
+                key={v.requirement.id}
+                obj={v.requirement}
+                label="Req."
+                onOpen={onOpenDecision}
+                tone={
+                  <Pill tone={v.latest_result === "pass" ? "ok" : v.latest_result === "fail" ? "bad" : "neutral"}>
+                    {v.latest_result === "unverified" ? "not verified" : v.latest_result}
+                  </Pill>
+                }
+              />
+            ))
+          )}
+        </Section>
 
-      <Section title="Relations">
-        {relations.length === 0 ? (
-          <p className="text-[13px] text-muted-foreground">No parent, blockers or related work.</p>
-        ) : (
-          relations.map((r) => <RelationLink key={`${r.kind}:${r.obj.id}`} kind={r.kind} obj={r.obj} onOpen={onOpen} />)
-        )}
-      </Section>
+        <Section title="Relations">
+          {relations.length === 0 ? (
+            <p className="text-[13px] text-muted-foreground">No parent, blockers or related work.</p>
+          ) : (
+            relations.map((r) => <RelationLink key={`${r.kind}:${r.obj.id}`} kind={r.kind} obj={r.obj} onOpen={onOpenDecision} />)
+          )}
+        </Section>
 
-      <Section title="Pull requests">
-        {prs.length === 0 ? (
-          <p className="text-[13px] text-muted-foreground">No pull request yet.</p>
-        ) : (
-          prs.map((pr) => (
-            <a key={pr.href} href={pr.href} target="_blank" rel="noreferrer" className={LINK_ROW}>
-              <span className="min-w-[58px] text-xs text-muted-foreground">{pr.repo}</span>
-              <span className="min-w-0 flex-1 truncate">{pr.label}</span>
-              <span className="text-xs text-primary">↗</span>
-            </a>
-          ))
-        )}
-      </Section>
+        <Section title="Pull requests">
+          {prs.length === 0 ? (
+            <p className="text-[13px] text-muted-foreground">No pull request yet.</p>
+          ) : (
+            prs.map((pr) => (
+              <a key={pr.href} href={pr.href} target="_blank" rel="noreferrer" className={LINK_ROW}>
+                <span className="min-w-[58px] text-xs text-muted-foreground">{pr.repo}</span>
+                <span className="min-w-0 flex-1 truncate">{pr.label}</span>
+                <span className="text-xs text-primary">↗</span>
+              </a>
+            ))
+          )}
+        </Section>
 
-      <Section title="Activity">
-        {feed(view).map((e) => (
-          <div key={e.key} className="flex gap-2 py-1.5 text-[13px]">
-            <WhoMark who={e.who} />
-            <div className="min-w-0 break-words">
-              {e.text} <span className="text-xs text-muted-foreground">{eventDate(e.at)}</span>
+        <Section title="Activity">
+          {feed(view).map((e) => (
+            <div key={e.key} className="flex gap-2 py-1.5 text-[13px]">
+              <WhoMark who={e.who} />
+              <div className="min-w-0 break-words">
+                {e.text} <span className="text-xs text-muted-foreground">{eventDate(e.at)}</span>
+              </div>
             </div>
-          </div>
-        ))}
-      </Section>
+          ))}
+        </Section>
+      </div>
     </div>
   )
 }
