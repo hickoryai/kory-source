@@ -1004,9 +1004,18 @@ def test_retained_addresses_are_cleared_once_bounded_and_released(source, monkey
     assert "issued by the server" in source.err(
         stranger, "register_agent_session", session_id=issued["session_id"]
     )
-    assert "issued by the server" in source.err(
-        tok, "register_agent_session", session_id="s-chosen-by-the-caller"
+    for chosen in ("s-chosen-by-the-caller", "S-Kept"):
+        assert "issued by the server" in source.err(
+            tok, "register_agent_session", session_id=chosen
+        )
+    # A token pinned to the released address cannot claim it either.
+    pinned = source.token(
+        "agent", "agent-x", owner="someone@example.com", session=issued["session_id"]
     )
+    assert "issued by the server" in source.err(pinned, "register_agent_session")
+    # Only rows the server issued are deleted, whatever a chosen address looks like.
+    assert source.net._get_session("kept")["server_issued"] == 0
+    assert source.net._get_session("kept") is not None
 
 
 def test_repository_scoped_credentials_cannot_use_the_agent_network(source):
@@ -1383,6 +1392,64 @@ def test_acks_between_messages_do_not_reselect_the_batch(source, monkeypatch):
             elif frame["type"] == "ack_result":
                 acked.add(frame["message"]["id"])
     assert len(polls) <= 3, len(polls)
+
+
+def test_a_paused_batch_does_not_resume_after_the_session_ends(source, monkeypatch):
+    from starlette.websockets import WebSocket
+
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    owner = Actor("agent", "agent-r", "example-model-1", owner="person@example.com")
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="paused")
+    sender = source.token("human", "person@example.com")
+    for i in range(2):
+        source.ok(sender, "send_agent_message", to="paused", body=f"m{i}")
+    real = WebSocket.send_json
+
+    async def hooked(self, data, mode="text"):
+        if data.get("type") == "pong":
+            # The session closes on another instance (no local notification)
+            # while the batch is paused for this frame.
+            notify, source.net.notifier.notify = source.net.notifier.notify, lambda _id: None
+            try:
+                source.net.close(owner, {"session_id": "paused", "lease": reg["lease"]})
+            finally:
+                source.net.notifier.notify = notify
+        await real(self, data, mode)
+        if data.get("type") == "message":
+            await anyio.sleep(0.3)  # the client's ping arrives before the next message
+
+    monkeypatch.setattr(WebSocket, "send_json", hooked)
+    messages = 0
+    with source.stream(tok, "paused", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        assert receive_within(ws, 5)["type"] == "message"
+        ws.send_json({"type": "ping"})
+        with pytest.raises(WebSocketDisconnect) as closed:
+            for _ in range(10):
+                if receive_within(ws, 5)["type"] == "message":
+                    messages += 1
+    assert closed.value.code == agent_stream.CLOSE_ENDED and messages == 0
+
+
+def test_a_binding_error_after_the_token_expires_closes_as_expired(source, monkeypatch):
+    real = source.net.bound
+
+    def slow_bound(*args):
+        time.sleep(3)
+        return real(*args)
+
+    monkeypatch.setattr(source.net, "bound", slow_bound)
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    register(source, tok, session_id="slow-bind")
+    short = source.token("agent", "agent-r", owner="person@example.com", ttl=2)
+    with source.stream(short, "slow-bind", "not-the-lease") as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            frame = receive_within(ws, 8)
+            raise AssertionError(f"unexpected frame {frame}")
+        assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED
 
 
 # ── the same SQL on PostgreSQL and MySQL ───────────────────────────────

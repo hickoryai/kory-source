@@ -167,19 +167,22 @@ function AgentPanel({
   const loading = useRef(false)
   const again = useRef(false)
   // History loads on its own, so a slow one never holds back the live refresh.
-  // Its reply is used only if the panel is still offline and no newer history
-  // request was made.
+  // One request at a time: a refresh while one is in flight does not start
+  // another, and the reply is used if the panel is still offline.
   const live = useRef(true)
-  const historyRequest = useRef(0)
+  const historyLoading = useRef(false)
   const loadHistory = useCallback(() => {
-    const request = ++historyRequest.current
+    if (historyLoading.current) return
+    historyLoading.current = true
     agentsApi
       .getSentMessages(sessionId)
       .then((messages) => {
-        if (!live.current && request === historyRequest.current)
-          setHistory(messages)
+        if (!live.current) setHistory(messages)
       })
       .catch(() => undefined) // keep the history already shown
+      .finally(() => {
+        historyLoading.current = false
+      })
   }, [sessionId])
   // The idempotency key of a send that has not succeeded yet. Retrying the same
   // text and mode reuses it, so a send whose reply was lost is not queued twice.

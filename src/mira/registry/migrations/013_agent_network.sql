@@ -3,7 +3,9 @@
 -- row, raises epoch and replaces lease_sha256, so an older connection is fenced.
 -- principal is the registering token's kind, sub and owner claim as signed; it
 -- decides who holds the address. principal_key is its SHA-256 (hex), the
--- fixed-size key indexes use: a signed sub has no length limit. owner is the person resolved for policy and
+-- fixed-size key indexes use: a signed sub has no length limit.
+-- server_issued marks an address the server generated (prefix s-, which
+-- callers cannot claim); only those rows are deleted by retention. owner is the person resolved for policy and
 -- display, and is resolved again against the current accounts when read.
 CREATE TABLE IF NOT EXISTS registry_agent_sessions (
     id TEXT PRIMARY KEY,
@@ -27,7 +29,8 @@ CREATE TABLE IF NOT EXISTS registry_agent_sessions (
     registered_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     renewed_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     expires_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    ended_at DOUBLE PRECISION NOT NULL DEFAULT 0
+    ended_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    server_issued BIGINT NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS registry_agent_sessions_live
     ON registry_agent_sessions (status, expires_at);

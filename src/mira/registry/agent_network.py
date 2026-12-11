@@ -72,10 +72,11 @@ MAX_QUEUED_PER_SENDER = 500
 DELIVERY_BATCH = 50
 RETENTION_SECONDS = 7 * 24 * 3600.0
 PRUNE_INTERVAL_SECONDS = 600.0
-# An address a caller chose stays bound to its principal for good, so a saved
-# destination never reaches someone else. An address the server issued (the
-# GENERATED_PREFIX namespace, which callers cannot claim) is deleted this long
-# after its session ended: nobody can register it again. A principal holds at
+# An address a caller chose (or a token pinned) stays bound to its principal for
+# good, so a saved destination never reaches someone else. An address the
+# server issued is recorded as such and deleted this long after its session
+# ended. Issued addresses use GENERATED_PREFIX, which no caller or token can
+# claim in any letter case, so a deleted one can never be registered again. A principal holds at
 # most MAX_ADDRESSES_PER_PRINCIPAL addresses at a time.
 GENERATED_PREFIX = "s-"
 ADDRESS_RESERVATION_SECONDS = 90 * 24 * 3600.0
@@ -110,6 +111,7 @@ _SESSION_COLUMNS = (
     "renewed_at",
     "expires_at",
     "ended_at",
+    "server_issued",
 )
 _MESSAGE_COLUMNS = (
     "id",
@@ -439,9 +441,9 @@ class AgentNetwork:
                 )
                 self.db.execute(
                     "DELETE FROM registry_agent_sessions WHERE status <> 'live' "
-                    "AND id LIKE ? AND ended_at > 0 AND ended_at < ? AND id NOT IN "
+                    "AND server_issued = 1 AND ended_at > 0 AND ended_at < ? AND id NOT IN "
                     "(SELECT recipient_session FROM registry_agent_messages)",
-                    (f"{GENERATED_PREFIX}%", now - ADDRESS_RESERVATION_SECONDS),
+                    (now - ADDRESS_RESERVATION_SECONDS,),
                 )
 
     # ── sessions ──────────────────────────────────────────────────────
@@ -465,8 +467,9 @@ class AgentNetwork:
         """
         self.expire_stale()
         address = self._claimed_address(actor, args.get("session_id"))
-        # A caller-chosen address (not issued now, not pinned by the token).
-        claimed_new = not actor.session and args.get("session_id") not in (None, "")
+        # Issued by the server just now: the only way a new address in the
+        # reserved namespace is created, and the only kind retention deletes.
+        issued = not actor.session and args.get("session_id") in (None, "")
         meta = {name: _text(args, name) for name in METADATA_FIELDS}
         if meta["parent_session"]:
             meta["parent_session"] = _address(meta["parent_session"], "parent_session")
@@ -478,7 +481,11 @@ class AgentNetwork:
             now = self.clock()
             expires = now + SESSION_TTL_SECONDS
             row = self._get_session(address)
-            if row is None and claimed_new and address.startswith(GENERATED_PREFIX):
+            if (
+                row is None
+                and not issued
+                and address.casefold().startswith(GENERATED_PREFIX.casefold())
+            ):
                 raise RegistryError(
                     f"addresses starting with {GENERATED_PREFIX!r} are issued by the server; "
                     "omit session_id for a new one"
@@ -520,6 +527,7 @@ class AgentNetwork:
                         now,
                         expires,
                         0.0,
+                        1 if issued else 0,
                     ),
                 )
                 epoch = 1

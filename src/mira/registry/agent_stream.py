@@ -48,7 +48,7 @@ from mira.registry.agent_network import (
     get_network,
 )
 from mira.registry.auth import AuthError, verify_header
-from mira.registry.model import Actor, Forbidden, RegistryError
+from mira.registry.model import Actor, RegistryError
 
 logger = logging.getLogger(__name__)
 
@@ -139,23 +139,7 @@ async def agent_stream(ws: WebSocket) -> None:
     session_id = ws.headers.get(SESSION_HEADER, "").strip()
     lease = ws.headers.get(LEASE_HEADER, "").strip()
     net = get_network()
-    await ws.accept()
-    try:
-        row = await asyncio.to_thread(net.bound, actor, session_id, lease)
-    except RegistryError as exc:
-        code, reason = _close_for(exc)
-        await ws.send_json({"type": "error", "error": str(exc), "code": reason})
-        await ws.close(code=code)
-        return
-
     token_exp = float(claims.get("exp") or 0)
-    notifier = net.notifier
-    entry = notifier.subscribe(row["id"])
-    inbox = entry[1]  # set when a message is queued for this session on this instance
-    wake = asyncio.Event()  # set when a client frame arrives or the reader stops
-    sent: set[str] = set()
-    frames: asyncio.Queue[Any] = asyncio.Queue(maxsize=FRAME_QUEUE)
-    stopped: object | None = None
 
     async def send(frame: dict) -> None:
         """One write, bounded by the write timeout and by the token's expiry."""
@@ -169,6 +153,32 @@ async def agent_stream(ws: WebSocket) -> None:
             if token_left < limit:
                 raise _TokenExpired from None
             raise WebSocketDisconnect(code=1006) from None
+
+    async def close_with(code: int, reason: str) -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=SEND_TIMEOUT_SECONDS)
+
+    await ws.accept()
+    try:
+        row = await asyncio.to_thread(net.bound, actor, session_id, lease)
+    except RegistryError as exc:
+        code, reason = _close_for(exc)
+        try:
+            await send({"type": "error", "error": str(exc), "code": reason})
+        except _TokenExpired:
+            code, reason = CLOSE_TOKEN_EXPIRED, "token expired"
+        except WebSocketDisconnect:
+            return
+        await close_with(code, reason)
+        return
+
+    notifier = net.notifier
+    entry = notifier.subscribe(row["id"])
+    inbox = entry[1]  # set when a message is queued for this session on this instance
+    wake = asyncio.Event()  # set when a client frame arrives or the reader stops
+    sent: set[str] = set()
+    frames: asyncio.Queue[Any] = asyncio.Queue(maxsize=FRAME_QUEUE)
+    stopped: object | None = None
 
     async def read_frames() -> None:
         """Queue client frames in arrival order and wake the loop for each.
@@ -224,9 +234,8 @@ async def agent_stream(ws: WebSocket) -> None:
         last_beat = time.monotonic()
         next_poll = 0.0  # deliver what is already queued at once
         # Messages selected by the last poll and not sent yet. Delivery pauses
-        # for client frames and resumes from here instead of selecting again;
-        # the next poll (on schedule, a notification or a heartbeat) re-checks
-        # the lease and replaces it.
+        # for client frames and resumes from here instead of selecting again,
+        # after checking the lease is still current (one read, no write lock).
         pending: list[dict] = []
         queued: set[str] = set()
         while True:
@@ -266,6 +275,10 @@ async def agent_stream(ws: WebSocket) -> None:
                     queued = set(step["queued"])
                     sent &= queued
                     pending = list(step["messages"])
+                elif pending:
+                    # Resuming a batch selected earlier: the lease and the session
+                    # must still be current, or this connection stops here.
+                    await asyncio.to_thread(net.bound, actor, row["id"], lease)
                 delivered = 0
                 while pending:
                     # Between messages, stop for a client frame (an ack for one
@@ -281,7 +294,7 @@ async def agent_stream(ws: WebSocket) -> None:
                     await send({"type": "message", "message": message})
                     sent.add(message["id"])
                     delivered += 1
-            except (SessionFenced, SessionEnded, Forbidden) as exc:
+            except RegistryError as exc:  # fenced, ended, or no longer this caller's
                 close = _close_for(exc)
                 break
             backlog = any(message_id not in sent for message_id in queued)
@@ -301,7 +314,4 @@ async def agent_stream(ws: WebSocket) -> None:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await reader
     if close is not None:
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(
-                ws.close(code=close[0], reason=close[1]), timeout=SEND_TIMEOUT_SECONDS
-            )
+        await close_with(*close)
