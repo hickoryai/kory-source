@@ -2,7 +2,9 @@
 
 Stateless JSON-RPC: each POST carries a bearer registry JWT and gets a JSON
 response (the spec allows ``application/json`` instead of an SSE stream). No
-server-initiated messages, so GET returns 405.
+server-initiated messages, so GET returns 405. Agent sessions receive their
+messages on the separate WebSocket at ``/mcp/agent-stream``
+(``agent_stream.py``).
 
 Corpus access is decided here on every call from the verified
 token's ``sub`` against the deployment policy. ``kind``, ``model`` and the
@@ -19,6 +21,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
+from mira.registry import agent_network
 from mira.registry.access import AccessDenied, context_for_actor
 from mira.registry.auth import AuthError, verify_header
 from mira.registry.decision_evidence import (
@@ -323,12 +326,16 @@ TOOLS = [
         },
         ["requirement_ids", "tested_revision", "method", "result"],
     ),
+    *agent_network.TOOLS,
 ]
 
 
 async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
     from mira.registry import get_registry
 
+    if name in agent_network.TOOL_NAMES:
+        # Sessions and messages: identity from the token, no corpus access involved.
+        return agent_network.call_tool(name, args, actor)
     reg = get_registry()
     assert reg is not None
     # Re-derived per call from current policy, so a removed member's old token stops working.

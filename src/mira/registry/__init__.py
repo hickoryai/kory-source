@@ -163,7 +163,10 @@ def _known_repos() -> list[tuple[str, str, str]]:
 def install(app: Any) -> None:
     """Mount ``/api/registry`` (dashboard session), ``/mcp`` (registry JWT),
     ``POST /api/registry/token`` (agent API key, when a keys file is configured),
-    and ``POST /api/registry/observe-merge`` (repo-scoped registry JWT)."""
+    ``POST /api/registry/observe-merge`` (repo-scoped registry JWT), and the
+    agent receive stream at ``/mcp/agent-stream`` (registry JWT and lease)."""
+    from mira.registry.agent_stream import router as agent_stream_router
+    from mira.registry.agents_api import router as agents_router
     from mira.registry.api import router
     from mira.registry.mcp import router as mcp_router
     from mira.registry.merge_api import router as merge_router
@@ -172,6 +175,8 @@ def install(app: Any) -> None:
 
     app.include_router(token_router)
     app.include_router(merge_router)
+    app.include_router(agents_router)
     app.include_router(router)
     app.include_router(mcp_router)
+    app.include_router(agent_stream_router)
     app.include_router(slack_events_router)

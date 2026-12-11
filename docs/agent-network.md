@@ -1,0 +1,145 @@
+# Agent discovery and messaging
+
+Kory Source keeps a live list of the agent sessions in its organization and an
+inbox addressed to each one. A person or an agent can find a running session
+and send it a queued message or an interrupt. The recipient's CLI keeps an
+outbound WebSocket open, so messages reach a session that is idle.
+
+Each organization runs its own Kory Source. Its database, its JWT signing key
+and its dashboard accounts are the organization boundary: a token, a session
+or a dashboard login from one instance means nothing at another.
+
+## Identity
+
+Every call authenticates with a registry JWT, the same token `/mcp` takes (see
+[`mcp-standalone.md`](mcp-standalone.md) for deployments without a gateway).
+Identity comes only from the verified token, never from a request body:
+
+- **The owner of a session** is the person the token's issuer vouches for: a
+  human token's `sub`, or an agent token's `owner` claim. Use the dashboard
+  username for both, because grants and settings are keyed by it. An agent
+  token without `owner` registers an *unowned* session, shown as "Unknown
+  owner".
+- **A sender** is judged as its person by the same rule, so an agent never has
+  more reach than its owner. Each message keeps the sender's own identity:
+  `kind`, `sub`, `owner`, `model`, `client` and sending `session`.
+- A token with a `session` claim can register and act for that one address
+  only.
+
+## Session lifecycle (MCP tools)
+
+| Tool | Purpose |
+|------|---------|
+| `register_agent_session` | Register or re-register. Returns `session_id`, `lease`, `epoch`, `expires_at`, `renew_within_seconds` (30) and `session_ttl_seconds` (90). |
+| `renew_agent_session` | Extend the session. Any metadata field you pass replaces the stored value; an empty string clears it; omitted fields are kept. |
+| `close_agent_session` | Clean exit. Unacknowledged messages expire. |
+| `find_agent_sessions` | Live sessions with `task`, `owner`, `workstation`, `repo`, `ticket`, `pr`, `parent_session`, and `can_message` for the caller. Filters: `owner`, `workstation`, `repo`, `ticket`, `query`. |
+| `send_agent_message` | `to`, `body` (≤ 20,000 characters), `mode` (`queue` or `interrupt`), optional `message_id`, optional `from_session`. |
+| `receive_agent_messages` | Polling fallback for the stream. |
+| `ack_agent_message` | `message_id`, `outcome` (`accepted` or `rejected`), optional `reason`. |
+| `get_agent_message_status` | Delivery status of messages the caller sent. |
+
+Metadata fields are `task`, `repo`, `workstation`, `ticket`, `pr`, `client`
+and `parent_session` (the session that spawned this one).
+
+Renew, close, receive and acknowledge need the registering token's `sub`
+and owner, plus the current `lease`.
+
+- **Stable address.** Pass the same `session_id` after a restart, a reconnect
+  or an expiry. The row is kept, so the session appears once. `epoch` goes up
+  and a new `lease` is issued.
+- **Fencing.** A new registration makes every older lease obsolete. An
+  obsolete lease cannot stream, poll or acknowledge: tools answer "this
+  session was replaced by a newer registration", and an open stream closes
+  with `4409`.
+- **Expiry.** A session that is neither renewed nor streaming for 90 seconds
+  leaves the live list. Its unacknowledged messages expire with the reason
+  "the recipient session ended". Register the same address to come back.
+- **Ownership.** Another principal cannot register an address someone else
+  holds.
+
+## Receive stream
+
+```
+GET /mcp/agent-stream   (WebSocket)
+Authorization: Bearer <registry JWT>
+X-Kory-Agent-Session: <session_id>
+X-Kory-Agent-Lease: <lease>
+```
+
+A handshake without a valid token is refused (HTTP 403). Once the connection
+is accepted, the server sends JSON frames:
+
+| Frame | When |
+|-------|------|
+| `{"type": "ready", "session_id", "epoch", "expires_at"}` | Once, first. |
+| `{"type": "message", "message": {...}}` | For each unacknowledged message, oldest first. |
+| `{"type": "heartbeat", "expires_at"}` | Every 15 seconds. The open stream renews the session. |
+| `{"type": "ack_result", "message": {...}}` | Answer to an `ack` frame. |
+| `{"type": "error", "error", "code"?}` | A refused frame, or the reason before a close. |
+
+The client sends `{"type": "ack", "message_id", "outcome", "reason"}` once
+its router has accepted or refused a message. It may also send
+`{"type": "ping"}`, which gets a `pong`.
+
+| Close code | Meaning | Client action |
+|------------|---------|---------------|
+| `4401` | The token expired. | Reconnect with a fresh token and the same lease. |
+| `4403` | The token cannot act for this session. | Stop; check the token's `sub`, `owner` and `session`. |
+| `4409` | A newer registration replaced this lease. | Stop. This connection is obsolete. |
+| `4410` | The session ended (closed or expired). | Register the same address, then reconnect. |
+
+A message on another instance that shares the database arrives within one
+second. A message on the same instance arrives at once.
+
+### Delivery guarantees
+
+- A message stays `queued` until the recipient's router acknowledges it.
+  Each new connection, and each `receive_agent_messages` call, delivers every
+  queued message again **under the same id**. The router must deduplicate by
+  id. If the connection drops after the router accepts an interrupt but before
+  Source gets the acknowledgement, the next connection delivers the same id,
+  and the router must not interrupt a second time.
+- Acknowledgement is idempotent. The first outcome is kept, and a repeated or
+  contrary acknowledgement returns the stored one.
+- A sender that retries `send_agent_message` with the same `message_id` gets
+  the first message back. No second message is queued. Reusing a
+  `message_id` for a different body, mode or recipient is refused.
+- Statuses: `queued`, `accepted`, `rejected` (with the router's `reason`)
+  and `expired`. A message expires when it is not acknowledged within
+  24 hours or its recipient session ends.
+
+## Who may message whom
+
+One permission covers queueing and interrupting. The same rule applies to
+MCP sends and to dashboard sends. A sender may message a session when the
+first of these that holds is true:
+
+1. The organization override "Allow all agents to communicate" is on.
+2. The sender's person owns the session.
+3. The owner granted the sender's person explicitly.
+4. The owner turned on "Allow all team members to talk to my agents" and the
+   sender's person has a dashboard account on this instance.
+
+An unowned session can be reached only through the override, or by the same
+agent `sub`. Discovery is open to everyone authenticated on the instance, and
+each row says whether the caller may message it.
+
+Members manage their own preferences in **Settings → Agent Settings →
+Communication Preferences**. Team access starts off, with no grants. Only a
+dashboard administrator can change the organization override. Turning the
+override on or off never changes anyone's saved preferences, so turning it
+off restores them.
+
+## Dashboard routes
+
+These need a dashboard session. The caller is the signed-in person.
+
+| Route | Purpose |
+|-------|---------|
+| `GET /api/registry/agents` | The live directory with `can_message`. |
+| `GET /api/registry/agents/{id}` | One session, with the caller's messages to it and their status. |
+| `POST /api/registry/agents/{id}/messages` | Send as the signed-in person: `{body, mode, message_id?}`. |
+| `GET /api/registry/agent-settings` | The caller's own preferences, the team members they can grant, and the override. |
+| `PUT /api/registry/agent-settings/personal` | `{allow_team, grants}` for the caller only. |
+| `PUT /api/registry/agent-settings/organization` | `{allow_all}`, administrators only. |
