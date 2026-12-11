@@ -44,6 +44,21 @@ function ownerLabel(s: AgentSession): string {
   return s.owner_known ? s.owner : "Unknown owner"
 }
 
+// Filter values are prefixed so a real owner named "Unknown owner", an unowned
+// session, and a workstation spelled like the "all" option stay distinct.
+const UNKNOWN_OWNER = "unknown"
+function ownerValue(s: AgentSession): string {
+  return s.owner_known ? `owner:${s.owner}` : UNKNOWN_OWNER
+}
+function boxValue(name: string): string {
+  return `box:${name}`
+}
+
+interface FilterOption {
+  value: string
+  label: string
+}
+
 // Long addresses wrap after "@" rather than mid-word in narrow columns.
 function Breakable({ text }: { text: string }) {
   const at = text.indexOf("@")
@@ -91,7 +106,7 @@ function FilterSelect({
 }: {
   label: string
   value: string
-  options: string[]
+  options: FilterOption[]
   onChange: (value: string) => void
 }) {
   return (
@@ -108,8 +123,8 @@ function FilterSelect({
         <SelectContent>
           <SelectItem value={ALL}>All {label.toLowerCase()}s</SelectItem>
           {options.map((o) => (
-            <SelectItem key={o} value={o}>
-              {o}
+            <SelectItem key={o.value} value={o.value}>
+              {o.label}
             </SelectItem>
           ))}
         </SelectContent>
@@ -141,6 +156,7 @@ function AgentPanel({
   const [mode, setMode] = useState<DeliveryMode>("queue")
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
+  const [offline, setOffline] = useState(false)
   const panel = useRef<HTMLElement>(null)
   // The idempotency key of a send that has not succeeded yet. Retrying the same
   // text and mode reuses it, so a send whose reply was lost is not queued twice.
@@ -151,15 +167,25 @@ function AgentPanel({
       .getAgent(sessionId)
       .then((d) => {
         setDetail(d)
+        setOffline(false)
         setError(null)
       })
-      .catch((e: Error) =>
-        setError(
-          e.message.includes("404")
-            ? "This agent is no longer live."
-            : e.message
-        )
-      )
+      .catch((e: Error) => {
+        if (!e.message.includes("404")) {
+          setError(e.message)
+          return
+        }
+        // Offline: sending stops, and delivery history keeps updating (queued
+        // messages turn Expired) from the history endpoint.
+        setOffline(true)
+        setError("This agent is no longer live.")
+        agentsApi
+          .getSentMessages(sessionId)
+          .then((messages) =>
+            setDetail((d) => (d ? { ...d, can_message: false, messages } : d))
+          )
+          .catch(() => undefined)
+      })
   }, [sessionId])
 
   // The parent keys this panel by session, so a new selection starts fresh.
@@ -202,7 +228,7 @@ function AgentPanel({
     }
   }
 
-  const allowed = Boolean(detail?.can_message)
+  const allowed = Boolean(detail?.can_message) && !offline
   return (
     <article
       ref={panel}
@@ -342,19 +368,27 @@ export function AgentsPage() {
   useInterval(load, REFRESH_MS)
 
   const sessions = useMemo(() => data?.items ?? [], [data])
-  const owners = useMemo(
-    () => [...new Set(sessions.map(ownerLabel))].sort(),
-    [sessions]
-  )
+  const owners = useMemo(() => {
+    const byValue = new Map<string, string>()
+    for (const s of sessions) byValue.set(ownerValue(s), ownerLabel(s))
+    return [...byValue]
+      .map(([value, label]) => ({ value, label }))
+      .sort(
+        (a, b) =>
+          a.label.localeCompare(b.label) || a.value.localeCompare(b.value)
+      )
+  }, [sessions])
   const boxes = useMemo(
     () =>
-      [...new Set(sessions.map((s) => s.workstation).filter(Boolean))].sort(),
+      [...new Set(sessions.map((s) => s.workstation).filter(Boolean))]
+        .sort()
+        .map((name) => ({ value: boxValue(name), label: name })),
     [sessions]
   )
   const matches = sessions.filter(
     (s) =>
-      (owner === ALL || ownerLabel(s) === owner) &&
-      (box === ALL || s.workstation === box)
+      (owner === ALL || ownerValue(s) === owner) &&
+      (box === ALL || boxValue(s.workstation) === box)
   )
   const pick = (id: string | null) =>
     navigate(id ? `/agents/${encodeURIComponent(id)}` : "/agents")

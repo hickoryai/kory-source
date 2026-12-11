@@ -78,6 +78,11 @@ export const agentsApi = {
   listAgents: () => fetchJson<AgentDirectory>("/api/registry/agents"),
   getAgent: (id: string) =>
     fetchJson<AgentDetail>(`/api/registry/agents/${encodeURIComponent(id)}`),
+  // The caller's messages to one address; still answers after the session ends.
+  getSentMessages: (id: string) =>
+    fetchJson<AgentMessage[]>(
+      `/api/registry/agents/${encodeURIComponent(id)}/messages`
+    ),
   sendAgentMessage: (
     id: string,
     body: { body: string; mode: DeliveryMode; message_id?: string }

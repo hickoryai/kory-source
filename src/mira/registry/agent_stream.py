@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from typing import Any
@@ -64,6 +65,11 @@ CLOSE_TOKEN_EXPIRED = 4401
 CLOSE_FORBIDDEN = 4403
 CLOSE_REPLACED = 4409
 CLOSE_ENDED = 4410
+# Client frames are read into a bounded queue: a client that sends faster than
+# its frames are answered waits (backpressure), and at most FRAME_BATCH frames
+# are handled before the token, the lease and delivery are checked again.
+FRAME_QUEUE = 32
+FRAME_BATCH = 8
 _DISCONNECTED = object()
 _NOT_JSON = object()
 
@@ -113,6 +119,10 @@ async def agent_stream(ws: WebSocket) -> None:
     except AuthError:
         await ws.close(code=1008)  # refused before accept: the handshake gets 403
         return
+    if "repos" in claims:
+        # A repository-scoped credential is for its repositories, not the organization.
+        await ws.close(code=1008)
+        return
     session_id = ws.headers.get(SESSION_HEADER, "").strip()
     lease = ws.headers.get(LEASE_HEADER, "").strip()
     net = get_network()
@@ -130,18 +140,36 @@ async def agent_stream(ws: WebSocket) -> None:
     entry = notifier.subscribe(row["id"])
     event = entry[1]
     sent: set[str] = set()
-    frames: asyncio.Queue[Any] = asyncio.Queue()
+    frames: asyncio.Queue[Any] = asyncio.Queue(maxsize=FRAME_QUEUE)
 
     async def read_frames() -> None:
-        """Queue client frames in arrival order and wake the loop for each."""
+        """Queue client frames in arrival order and wake the loop for each.
+
+        Ends with a sentinel on disconnect, a non-text or non-JSON frame, or
+        any other failure, so the loop always learns the reader stopped.
+        """
+        end: object = _DISCONNECTED
         try:
             while True:
-                await frames.put(await ws.receive_json())
+                message = await ws.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+                text = message.get("text")
+                if text is None:
+                    end = _NOT_JSON  # a binary frame
+                    break
+                try:
+                    frame = json.loads(text)
+                except ValueError:
+                    end = _NOT_JSON
+                    break
+                await frames.put(frame)
                 event.set()
         except WebSocketDisconnect:
-            await frames.put(_DISCONNECTED)
-        except ValueError:
-            await frames.put(_NOT_JSON)
+            pass
+        except Exception:  # noqa: BLE001 - surfaced to the loop as a disconnect
+            logger.debug("agent stream reader stopped", exc_info=True)
+        await frames.put(end)
         event.set()
 
     reader = asyncio.create_task(read_frames())
@@ -162,7 +190,9 @@ async def agent_stream(ws: WebSocket) -> None:
                 break
             event.clear()
             try:
-                while not frames.empty():
+                for _ in range(FRAME_BATCH):
+                    if frames.empty():
+                        break
                     frame = frames.get_nowait()
                     if frame is _NOT_JSON:
                         close = (1003, "frames are JSON objects")
@@ -170,16 +200,22 @@ async def agent_stream(ws: WebSocket) -> None:
                     if frame is _DISCONNECTED:
                         raise WebSocketDisconnect
                     await _handle_frame(ws, actor, row["id"], lease, frame)
-                if time.monotonic() - last_beat >= HEARTBEAT_SECONDS:
-                    renewed = await asyncio.to_thread(net.touch, actor, row["id"], lease)
+                beat = time.monotonic() - last_beat >= HEARTBEAT_SECONDS
+                # Fencing: the lease is checked in the same locked transaction that
+                # renews and selects messages, so an obsolete lease gets nothing.
+                step = await asyncio.to_thread(
+                    net.stream_poll, actor, row["id"], lease, renew=beat, exclude=sent
+                )
+                if beat:
                     last_beat = time.monotonic()
-                    await ws.send_json({"type": "heartbeat", "expires_at": renewed["expires_at"]})
-                else:
-                    # Fencing: an obsolete lease stops here, before any delivery.
-                    await asyncio.to_thread(net.bound, actor, row["id"], lease)
-                for message in await asyncio.to_thread(net.deliverable, row["id"], exclude=sent):
+                    await ws.send_json({"type": "heartbeat", "expires_at": step["expires_at"]})
+                # Forget messages that are no longer queued (acknowledged anywhere, or expired).
+                sent &= set(step["queued"])
+                for message in step["messages"]:
                     await ws.send_json({"type": "message", "message": message})
                     sent.add(message["id"])
+                if not frames.empty():
+                    event.set()  # more client frames wait; handle them before sleeping
             except (SessionFenced, SessionEnded, Forbidden) as exc:
                 close = _close_for(exc)
                 break

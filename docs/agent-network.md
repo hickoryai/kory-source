@@ -32,6 +32,9 @@ Identity comes only from the verified token, never from a request body:
   `kind`, `sub`, `owner`, `model`, `client` and sending `session`.
 - A token with a `session` claim can register and act for that one address
   only.
+- A repository-scoped credential (a token with a `repos` claim, such as one
+  minted from an agent API key) cannot use the agent network: the tools
+  refuse it and the stream handshake is refused.
 
 ## Session lifecycle (MCP tools)
 
@@ -42,15 +45,18 @@ Identity comes only from the verified token, never from a request body:
 | `close_agent_session` | Clean exit. Unacknowledged messages expire. |
 | `find_agent_sessions` | Live sessions with `task`, `owner`, `workstation`, `repo`, `ticket`, `pr`, `parent_session`, and `can_message` for the caller. Filters: `owner`, `workstation`, `repo`, `ticket`, `query`. |
 | `send_agent_message` | `to`, `body` (≤ 20,000 characters), `mode` (`queue` or `interrupt`), optional `message_id`, optional `from_session`. |
-| `receive_agent_messages` | Polling fallback for the stream. |
+| `receive_agent_messages` | Polling fallback for the stream. Returns up to 50 of the oldest queued messages as `items`, and `queued`, the number still queued. |
 | `ack_agent_message` | `message_id`, `outcome` (`accepted` or `rejected`), optional `reason`. |
 | `get_agent_message_status` | Delivery status of messages the caller sent. |
 
 Metadata fields are `task`, `repo`, `workstation`, `ticket`, `pr`, `client`
 and `parent_session` (the session that spawned this one).
 
-Renew, close, receive and acknowledge need the registering token's `sub`
-and owner, plus the current `lease`.
+Renew, close, receive and acknowledge need a token with the registering
+token's `kind`, `sub` and `owner` claim exactly as signed, plus the current
+`lease`. The address belongs to that principal even if the owner later signs
+in to the dashboard under a differently cased account; the owner shown and
+used for permissions is resolved again against the current accounts.
 
 - **Stable address.** Pass the same `session_id` after a restart, a reconnect
   or an expiry. The row is kept, so the session appears once. `epoch` goes up
@@ -63,7 +69,14 @@ and owner, plus the current `lease`.
   leaves the live list. Its unacknowledged messages expire with the reason
   "the recipient session ended". Register the same address to come back.
 - **Ownership.** Another principal cannot register an address someone else
-  holds.
+  holds, including a token with the same `sub` but a different `kind`.
+- **Consistency.** Registration, renewal, close, delivery, acknowledgement,
+  sends and settings writes each check and write under one database lock
+  shared by every instance, so a replaced lease never closes, drains or
+  acknowledges its replacement's inbox, and a send racing a close is either
+  refused or expired by it.
+- **Retention.** Ended sessions with no remaining messages, and finished
+  messages, are deleted 7 days after they end.
 
 ## Receive stream
 
@@ -87,7 +100,11 @@ is accepted, the server sends JSON frames:
 
 The client sends `{"type": "ack", "message_id", "outcome", "reason"}` once
 its router has accepted or refused a message. It may also send
-`{"type": "ping"}`, which gets a `pong`.
+`{"type": "ping"}`, which gets a `pong`. Frames are JSON text; a binary or
+non-JSON frame closes the stream with `1003`. The server reads at most 32
+frames ahead and stops reading while they wait, so a client that sends
+faster than it is answered is slowed, and the token, the lease and delivery
+are checked again after every 8 frames.
 
 | Close code | Meaning | Client action |
 |------------|---------|---------------|
@@ -109,12 +126,15 @@ second. A message on the same instance arrives at once.
   and the router must not interrupt a second time.
 - Acknowledgement is idempotent. The first outcome is kept, and a repeated or
   contrary acknowledgement returns the stored one.
+- A recipient holds at most 1,000 queued messages and a sender at most 500
+  unacknowledged ones; a send past either limit is refused until messages are
+  acknowledged or expire. Each delivery sends at most 50 messages.
 - A sender that retries `send_agent_message` with the same `message_id` gets
   the first message back, even when the retry races the first request. No
   second message is queued. Reusing a `message_id` for a different body, mode
-  or recipient is refused. A sender is its token's `kind` and `sub` together:
-  only that sender reads its messages' status, and its `message_id`s are its
-  own.
+  or recipient is refused. A sender is its token's `kind`, `sub`, `owner`
+  and `session` claims together: only that sender reads its messages' status
+  and history, and its `message_id`s are its own.
 - Statuses: `queued`, `accepted`, `rejected` (with the router's `reason`)
   and `expired`. A message expires when it is not acknowledged within
   24 hours or its recipient session ends.

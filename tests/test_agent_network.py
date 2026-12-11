@@ -8,6 +8,7 @@ one test are isolated the way two organizations' deployments are.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -50,8 +51,10 @@ class Source:
     db: AppDatabase
     members: set[str] = field(default_factory=set)
 
-    def token(self, kind: str, sub: str, *, owner: str = "", session: str = "", ttl=600) -> str:
-        claims: dict = {"kind": kind, "sub": sub, "exp": int(time.time() + ttl)}
+    def token(
+        self, kind: str, sub: str, *, owner: str = "", session: str = "", ttl=600, **extra
+    ) -> str:
+        claims: dict = {"kind": kind, "sub": sub, "exp": int(time.time() + ttl), **extra}
         if kind == "agent":
             claims["model"] = "example-model-1"
         if owner:
@@ -871,6 +874,148 @@ def test_a_gateway_session_is_owned_by_the_signed_in_person(source):
     assert source.ok(gateway_person, "send_agent_message", to="cli-1", body="x")["id"]
 
 
+# ── review hardening: ownership, fencing, bounds, credentials ───────────
+
+
+def test_session_ownership_survives_the_owners_first_sign_in(source):
+    """The address belongs to the token as signed; policy follows the account it resolves to."""
+    tok = source.token("agent", "agent-r", owner="Person@Example.com")
+    first = register(source, tok, session_id="before-sign-in")
+    assert first["epoch"] == 1
+    # The person signs in for the first time; the account is the lowercased email.
+    source.members.update({"person@example.com", "teammate@example.com"})
+    source.ok(tok, "renew_agent_session", session_id="before-sign-in", lease=first["lease"])
+    again = register(source, tok, session_id="before-sign-in")
+    assert again["epoch"] == 2
+    listed = source.ok(tok, "find_agent_sessions", owner="person@example.com")["items"]
+    assert [s["id"] for s in listed] == ["before-sign-in"]
+    teammate = source.token("human", "teammate@example.com")
+    source.ok(teammate, "send_agent_message", to="before-sign-in", body="default on")
+    source.net.set_preferences("person@example.com", allow_team=False, grants=[])
+    assert "not granted" in source.err(
+        teammate, "send_agent_message", to="before-sign-in", body="x"
+    )
+
+
+def test_a_session_belongs_to_one_actor_kind(source):
+    agent = source.token("agent", "shared-sub", owner="person@example.com")
+    human = source.token("human", "shared-sub", owner="person@example.com")
+    reg = register(source, agent, session_id="kind-bound")
+    assert "held by another caller" in source.err(
+        human, "register_agent_session", session_id="kind-bound"
+    )
+    assert "no agent session" in source.err(
+        human, "renew_agent_session", session_id="kind-bound", lease=reg["lease"]
+    )
+    with pytest.raises(Forbidden):
+        source.net._sender_session(
+            Actor("human", "shared-sub", owner="person@example.com"), "kind-bound"
+        )
+
+
+def test_an_old_lease_cannot_close_or_drain_the_replacement(source):
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    old = register(source, tok, session_id="rotated")
+    new = register(source, tok, session_id="rotated")
+    sender = source.token("human", "person@example.com")
+    queued = source.ok(sender, "send_agent_message", to="rotated", body="for the new lease")
+    for tool, extra in (
+        ("close_agent_session", {}),
+        ("receive_agent_messages", {}),
+        ("ack_agent_message", {"message_id": queued["id"]}),
+        ("renew_agent_session", {}),
+    ):
+        text = source.err(tok, tool, session_id="rotated", lease=old["lease"], **extra)
+        assert "replaced" in text, (tool, text)
+    got = source.ok(tok, "receive_agent_messages", session_id="rotated", lease=new["lease"])
+    assert [m["id"] for m in got["items"]] == [queued["id"]]
+    assert got["items"][0]["status"] == "queued"
+
+
+def test_inbox_quotas_delivery_batches_and_retention(source, monkeypatch):
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="bounded")
+    sender = source.token("human", "person@example.com")
+    monkeypatch.setattr(agent_network, "MAX_QUEUED_PER_RECIPIENT", 3)
+    monkeypatch.setattr(agent_network, "DELIVERY_BATCH", 2)
+    ids = [
+        source.ok(sender, "send_agent_message", to="bounded", body=f"m{i}")["id"] for i in range(3)
+    ]
+    assert "inbox is full" in source.err(sender, "send_agent_message", to="bounded", body="x")
+    got = source.ok(tok, "receive_agent_messages", session_id="bounded", lease=reg["lease"])
+    batch = [m["id"] for m in got["items"]]
+    assert len(batch) == 2 and set(batch) < set(ids) and got["queued"] == 3
+    monkeypatch.setattr(agent_network, "MAX_QUEUED_PER_SENDER", 3)
+    monkeypatch.setattr(agent_network, "MAX_QUEUED_PER_RECIPIENT", 100)
+    register(source, tok, session_id="other")
+    assert "unacknowledged" in source.err(sender, "send_agent_message", to="other", body="x")
+
+    # Finished messages and long-ended sessions are deleted after the retention window.
+    source.ok(tok, "close_agent_session", session_id="bounded", lease=reg["lease"])
+    source.clock.now += agent_network.RETENTION_SECONDS + agent_network.PRUNE_INTERVAL_SECONDS + 1
+    source.net.expire_stale()
+    assert source.net._get_message(ids[0]) is None
+    assert source.net._get_session("bounded") is None
+
+
+def test_repository_scoped_credentials_cannot_use_the_agent_network(source):
+    scoped = source.token("agent", "agent-k", owner="person@example.com", repos=["example/service"])
+    assert "repository-scoped" in source.err(scoped, "find_agent_sessions")
+    assert "repository-scoped" in source.err(scoped, "register_agent_session")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="target")
+    with pytest.raises(WebSocketDisconnect), source.stream(scoped, "target", reg["lease"]) as ws:
+        ws.receive_json()
+
+
+def test_pinned_sessions_keep_their_sent_messages_apart(source):
+    source.members.add("person@example.com")
+    target = source.token("agent", "agent-r", owner="person@example.com")
+    register(source, target, session_id="target")
+    one = source.token("agent", "agent-s", owner="person@example.com", session="pinned-1")
+    two = source.token("agent", "agent-s", owner="person@example.com", session="pinned-2")
+    other_owner = source.token("agent", "agent-s", owner="someone@example.com", session="pinned-1")
+    first = source.ok(one, "send_agent_message", to="target", body="a", message_id="k-1")
+    second = source.ok(two, "send_agent_message", to="target", body="b", message_id="k-1")
+    assert first["id"] != second["id"]
+    for stranger in (two, other_owner):
+        assert (
+            source.ok(stranger, "get_agent_message_status", message_ids=[first["id"]])["items"]
+            == []
+        )
+    assert source.ok(one, "get_agent_message_status", message_ids=[first["id"]])["items"]
+
+
+def test_the_stream_closes_on_a_binary_frame(source):
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="binary")
+    with source.stream(tok, "binary", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        ws.send_bytes(b"\x00\x01")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            for _ in range(20):
+                receive_within(ws, 5)
+        assert closed.value.code == 1003
+
+
+def test_sustained_pings_do_not_starve_delivery(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="busy")
+    with source.stream(tok, "busy", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        for _ in range(100):
+            ws.send_json({"type": "ping"})
+        sent = source.ok(
+            source.token("human", "person@example.com"), "send_agent_message", to="busy", body="hi"
+        )
+        assert frames_until(ws, "message", limit=200, seconds=10)["message"]["id"] == sent["id"]
+
+
 # ── the same SQL on PostgreSQL and MySQL ───────────────────────────────
 
 
@@ -917,6 +1062,26 @@ def test_core_flow_on_a_database_server(kind):
             raced = net.send(person, {"to": "srv-1", "body": "hi", "message_id": "k-1"})
             assert raced["id"] == sent["id"] and len(calls) == 2
             del net._sent
+
+            # Two instances re-registering one address at once get distinct epochs.
+            other_db = RegistryDB(url=url)
+            try:
+                nets = [net, AgentNetwork(other_db, clock=clock, members=net.members)]
+                epochs: list[int] = []
+
+                def churn(n: AgentNetwork) -> None:
+                    for _ in range(10):
+                        epochs.append(n.register(agent, {"session_id": "srv-1"})["epoch"])
+
+                workers = [threading.Thread(target=churn, args=(n,)) for n in nets]
+                for w in workers:
+                    w.start()
+                for w in workers:
+                    w.join()
+                assert sorted(epochs) == list(range(3, 23))
+            finally:
+                other_db.close()
+            second = net.register(agent, {"session_id": "srv-1"})
             lease = {"session_id": "srv-1", "lease": second["lease"]}
             assert [m["id"] for m in net.receive(agent, lease)["items"]] == [sent["id"]]
             assert net.ack(agent, {**lease, "message_id": sent["id"]})["status"] == "accepted"

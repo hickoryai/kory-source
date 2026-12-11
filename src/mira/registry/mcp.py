@@ -14,6 +14,7 @@ this server is the final gate for wrapped and direct calls alike.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -335,7 +336,8 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
 
     if name in agent_network.TOOL_NAMES:
         # Sessions and messages: identity from the token, no corpus access involved.
-        return agent_network.call_tool(name, args, actor)
+        # Blocking database work runs off the event loop that serves the streams.
+        return await asyncio.to_thread(agent_network.call_tool, name, args, actor)
     reg = get_registry()
     assert reg is not None
     # Re-derived per call from current policy, so a removed member's old token stops working.
@@ -493,6 +495,9 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         name = str(params.get("name") or "")
         if name not in {t["name"] for t in TOOLS}:
             return _error(msg_id, -32602, f"unknown tool {name}")
+        if name in agent_network.TOOL_NAMES and "repos" in (claims or {}):
+            text = "a repository-scoped credential cannot use the agent network"
+            return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         try:
             evidence = _tool_evidence(name, params, actor, claims)
             value = await call_tool(name, params.get("arguments") or {}, actor, evidence)
