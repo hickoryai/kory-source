@@ -439,10 +439,9 @@ class AgentNetwork:
                 )
                 self.db.execute(
                     "DELETE FROM registry_agent_sessions WHERE status <> 'live' "
-                    f"AND id LIKE '{GENERATED_PREFIX}%' "
-                    "AND ended_at > 0 AND ended_at < ? AND id NOT IN "
+                    "AND id LIKE ? AND ended_at > 0 AND ended_at < ? AND id NOT IN "
                     "(SELECT recipient_session FROM registry_agent_messages)",
-                    (now - ADDRESS_RESERVATION_SECONDS,),
+                    (f"{GENERATED_PREFIX}%", now - ADDRESS_RESERVATION_SECONDS),
                 )
 
     # ── sessions ──────────────────────────────────────────────────────
