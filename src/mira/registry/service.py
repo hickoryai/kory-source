@@ -298,6 +298,26 @@ def work_team(obj: dict) -> str:
     return ticket.split("-", 1)[0] if _TICKET_KEY.fullmatch(ticket) else ""
 
 
+COMPACT_WORK_FIELDS = (
+    "id",
+    "ticket",
+    "title",
+    "status",
+    "status_name",
+    "team",
+    "updated_at",
+    "source_url",
+)
+
+
+def compact_work(obj: dict) -> dict:
+    """A work item's short fields for a work search; the full record is read by id."""
+    return {
+        field: work_team(obj) if field == "team" else obj.get(field, "")
+        for field in COMPACT_WORK_FIELDS
+    }
+
+
 def _work_status_sql(prefix: str = "") -> str:
     """``work_status`` in SQL. A contains rule uses ``REPLACE``, not ``LIKE '%..%'``:
     the server drivers read a literal ``%`` as a placeholder."""
