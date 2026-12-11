@@ -881,7 +881,10 @@ def test_core_flow_on_a_database_server(kind):
         try:
             clock = Clock()
             net = AgentNetwork(
-                db, clock=clock, members=lambda: {"p@example.com"}, notifier=Notifier()
+                db,
+                clock=clock,
+                members=lambda: {"p@example.com", "owner@example.com"},
+                notifier=Notifier(),
             )
             agent = Actor("agent", "agent-r", "example-model-1", owner="owner@example.com")
             person = Actor("human", "p@example.com")
@@ -903,6 +906,17 @@ def test_core_flow_on_a_database_server(kind):
                 net.send(person, {"to": "srv-1", "body": "hi", "message_id": "k-1"})["id"]
                 == sent["id"]
             )
+            # A retry racing the first insert hits the unique index and gets it back.
+            real, calls = net._sent, []
+
+            def racing(*args):
+                calls.append(args)
+                return None if len(calls) == 1 else real(*args)
+
+            net._sent = racing
+            raced = net.send(person, {"to": "srv-1", "body": "hi", "message_id": "k-1"})
+            assert raced["id"] == sent["id"] and len(calls) == 2
+            del net._sent
             lease = {"session_id": "srv-1", "lease": second["lease"]}
             assert [m["id"] for m in net.receive(agent, lease)["items"]] == [sent["id"]]
             assert net.ack(agent, {**lease, "message_id": sent["id"]})["status"] == "accepted"
