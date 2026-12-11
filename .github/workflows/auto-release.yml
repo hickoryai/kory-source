@@ -93,9 +93,15 @@ jobs:
               --limit 20 --json databaseId --jq 'length'
           }
           check_existing_run() {
-            local count
-            if ! count=$(release_runs); then
-              echo "::error::Could not check for a Release run on $TAG; the tag is kept. Check the Release runs for $TAG before rerunning."
+            local count="" try
+            for try in 1 2 3; do
+              if count=$(release_runs); then break; fi
+              count=""
+              sleep $((try * 10))
+            done
+            if [ -z "$count" ]; then
+              # A rerun skips an already tagged commit, so say how to finish it.
+              echo "::error::Could not check for a Release run on $TAG; the tag is kept. If the Release runs list has no run for $TAG, start it with: gh workflow run release.yml --ref $TAG"
               exit 1
             fi
             if [ "$count" != "0" ]; then
