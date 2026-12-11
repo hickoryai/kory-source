@@ -155,6 +155,10 @@ async def corpus(reg):
         (lambda m: m.update(schema="v0"), "schema"),
         (lambda m: m["readers"].append({"namespace": "email", "id": "a@b"}), "namespace"),
         (lambda m: m.update(enabled="yes"), "enabled"),
+        (
+            lambda m: m.update(readers_all_dashboard_accounts="yes"),
+            "readers_all_dashboard_accounts",
+        ),
         (lambda m: m["approval"].update(expires_at="soon"), "ISO"),
         (lambda m: m["repositories"].append({"id": "R", "full_name": "noslash"}), "owner/name"),
     ],
@@ -202,6 +206,35 @@ def test_membership_is_by_namespaced_stable_id_only():
     assert not context_for_dashboard_user(SimpleNamespace(id=8, username="7")).has_corpus
     # The dashboard id namespace never matches a JWT sub of the same value.
     assert not reader_context("registry-jwt", "7").has_corpus
+
+
+def test_all_dashboard_accounts_setting_admits_every_signed_in_account():
+    """HAI-15353: one opt-in setting admits every signed-in dashboard account."""
+    unlisted = SimpleNamespace(id=8, username="someone", is_admin=False)
+    assert parse_policy(rp.manifest()).readers_all_dashboard_accounts is False
+    assert not context_for_dashboard_user(unlisted).has_corpus
+
+    rp.install(rp.manifest(readers_all_dashboard_accounts=True))
+    ctx = context_for_dashboard_user(unlisted)
+    assert ctx.can_read(rp.CORPUS)
+    assert ctx.purpose == "read"
+    assert ctx.principal == "dashboard-account:8"
+    # The listed reader keeps its own context.
+    assert context_for_dashboard_user(SimpleNamespace(id=7, username="x")).principal == (
+        "dashboard-account:7"
+    )
+    # Only a real account id counts: no id, a bool, a string or a non-positive id do not.
+    for uid in (None, True, "8", 0, -1):
+        assert not context_for_dashboard_user(SimpleNamespace(id=uid, username="x")).has_corpus
+    # The setting is about dashboard accounts only.
+    assert not reader_context("registry-jwt", "8").has_corpus
+    assert not context_for_actor(ENGINEER).has_corpus
+
+    # An expired policy still denies everyone.
+    expired = rp.manifest(readers_all_dashboard_accounts=True)
+    expired["approval"]["expires_at"] = "2020-01-01T00:00:00Z"
+    rp.install(expired)
+    assert not context_for_dashboard_user(unlisted).has_corpus
 
 
 def test_member_expiry_and_revocation_take_effect_per_request():

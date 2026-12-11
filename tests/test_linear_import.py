@@ -2822,3 +2822,26 @@ def test_synced_issues_appear_on_the_work_page_for_a_policy_reader(reg, client, 
     unlisted = _dashboard(8)
     assert unlisted.get("/api/registry/work").json() == []
     assert unlisted.get("/api/registry/work-counts").json()["total"] == 0
+
+
+def test_every_signed_in_account_sees_synced_work_when_the_policy_says_so(reg, client, fake, clock):
+    """``readers_all_dashboard_accounts`` admits any signed-in dashboard account."""
+    seed(fake)
+    importer(reg, client, clock).run(apply=True)
+    clock.now += 120
+    fake.issue("HAI-5", t=clock.now - 10, title="Synced later", state="started")
+    importer(reg, client, clock).run(apply=True)
+    synced = {"HAI-1", "HAI-2", "HAI-3", "HAI-4", "HAI-5"}
+
+    with rp.policy(rp.manifest(readers_all_dashboard_accounts=True)):
+        unlisted = _dashboard(8)
+        page = unlisted.get("/api/registry/work", params={"limit": 50})
+        assert {w["ticket"] for w in page.json()} == synced
+        assert page.headers["X-Total-Count"] == "5"
+        assert unlisted.get("/api/registry/work-counts").json()["total"] == 5
+        # The listed reader keeps its access.
+        assert len(_dashboard(7).get("/api/registry/work").json()) == 5
+
+    with rp.policy(rp.manifest(readers_all_dashboard_accounts=False)):
+        assert _dashboard(8).get("/api/registry/work").json() == []
+        assert _dashboard(8).get("/api/registry/work-counts").json()["total"] == 0

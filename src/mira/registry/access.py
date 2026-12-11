@@ -19,6 +19,13 @@ or usernames:
   signs the server-resolved owner UUID there; a direct caller's ``sub`` is its
   own issued identity.
 - ``dashboard-account``: the dashboard's numeric account id.
+
+A deployment that admits every signed-in dashboard account as a reader sets
+``readers_all_dashboard_accounts: true`` in the policy (default ``false``).
+It then admits any account with a valid dashboard session, whether or not
+``readers`` lists its id. Listed ``dashboard-account`` readers keep working
+either way. The setting reaches no ``registry-jwt`` reader, import operator or
+the reviewer, and an account's admin flag still grants nothing by itself.
 - ``operator``: an import job's configured identity
   (``REGISTRY_IMPORT_OPERATOR``, set by the deployment, never by a request).
 
@@ -104,6 +111,8 @@ class CorpusPolicy:
     # ``github:<node id>``). Ids only: a display name never maps to the owner.
     owner_corrections: str = "off"
     owner_identities: frozenset[str] = frozenset()
+    # Every signed-in dashboard account reads the corpus, listed or not.
+    readers_all_dashboard_accounts: bool = False
 
     def active(self, now: float) -> bool:
         return self.enabled and now < self.expires_at
@@ -269,6 +278,9 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
     enabled = data.get("enabled")
     if not isinstance(enabled, bool):
         raise PolicyError("enabled must be true or false")
+    all_dashboard = data.get("readers_all_dashboard_accounts", False)
+    if not isinstance(all_dashboard, bool):
+        raise PolicyError("readers_all_dashboard_accounts must be true or false")
     return CorpusPolicy(
         corpus_id=_text(data, "corpus_id", "policy"),
         policy_version=_text(data, "policy_version", "policy"),
@@ -286,6 +298,7 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
         session_subjects=tuple(dict.fromkeys(map(session_subject, subjects))),
         raw=data,
         slack_channels=tuple(channels),
+        readers_all_dashboard_accounts=all_dashboard,
         **_owner_corrections(data.get("owner_corrections")),
     )
 
@@ -404,11 +417,26 @@ def context_for_actor(actor: Any, *, now: float | None = None) -> AccessContext:
 
 
 def context_for_dashboard_user(user: Any, *, now: float | None = None) -> AccessContext:
-    """From a logged-in dashboard account's immutable id. Admin grants nothing."""
+    """From a logged-in dashboard account's immutable id. Admin grants nothing.
+
+    A listed ``dashboard-account`` reader reads the corpus. When the policy sets
+    ``readers_all_dashboard_accounts``, so does any other signed-in account: one
+    with a positive integer account id, which only a validated dashboard session
+    carries.
+    """
     uid = getattr(user, "id", None)
     if uid is None or isinstance(uid, bool):
         return DENIED
-    return reader_context("dashboard-account", str(uid), now=now)
+    now = time.time() if now is None else now
+    ctx = reader_context("dashboard-account", str(uid), now=now)
+    if ctx.has_corpus:
+        return ctx
+    policy = current_policy(now)
+    if policy is None or not policy.readers_all_dashboard_accounts:
+        return DENIED
+    if not isinstance(uid, int) or uid <= 0:
+        return DENIED
+    return _context(policy, f"dashboard-account:{uid}", "read")
 
 
 def operator_context(identity: str | None = None, *, now: float | None = None) -> AccessContext:
