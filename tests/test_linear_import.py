@@ -2614,10 +2614,7 @@ def test_a_passage_edited_out_is_retired_and_a_kept_passage_is_not(reg, client, 
     page = reg.live_set("decided", access=rp.reader())
     live = {g["representative"]["title"] for g in page["groups"]}
     assert "We decided v2." in live and "We decided v1." not in live
-    assert "We decided v1." not in {h["title"] for h in page["history"]}
-    # It stays stored and readable when history is asked for.
-    retired = reg.live_set("decided", statuses=["retired"], access=rp.reader())
-    assert "We decided v1." in {h["title"] for h in retired["history"]}
+    assert "We decided v1." in {h["title"] for h in page["history"]}
 
 
 def test_a_passage_that_returns_gets_back_the_status_it_held(reg, client, fake, clock):

@@ -1418,8 +1418,11 @@ class Registry:
         The owner-correction pass judges all of them, agent records included,
         and earlier records of the same ticket join the shared-anchor group.
         Nothing is capped or ranked away: rows arrive in chunks of
-        ``CANDIDATE_CHUNK`` ids, one query per chunk, so neither memory nor an
-        ``IN`` list grows with the group. Each claim is yielded once.
+        ``CANDIDATE_CHUNK`` ids, one query per chunk. Ticket and concept
+        members are keyset-paged in the database with the live, kind and corpus
+        filter applied first, so an inactive id is never loaded. Each claim is
+        yielded once: only the live ids already yielded are remembered, and
+        every one of them is judged anyway.
         """
         live = (
             "status IN ('proposed', 'approved') "
@@ -1429,13 +1432,31 @@ class Registry:
 
         def rows(ids: Iterable[str]) -> Iterator[list[dict]]:
             fresh = [oid for oid in dict.fromkeys(ids) if oid not in seen]
-            seen.update(fresh)
             for at in range(0, len(fresh), CANDIDATE_CHUNK):
                 chunk = fresh[at : at + CANDIDATE_CHUNK]
                 marks = ", ".join("?" for _ in chunk)
                 found = self._select(f"id IN ({marks}) AND {live}", (*chunk, obj["corpus_id"]))
+                seen.update(o["id"] for o in found)
                 if found:
                     yield found
+
+        def paged(sql: str, params: tuple) -> Iterator[list[dict]]:
+            """Live ids from ``sql`` (selecting ``o.id``), one keyset page at a time."""
+            last = ""
+            while True:
+                page = [
+                    r[0]
+                    for r in self.db.execute(
+                        f"{sql} AND o.id > ? ORDER BY o.id LIMIT ?",
+                        (*params, last, CANDIDATE_CHUNK),
+                    )
+                ]
+                if not page:
+                    return
+                last = page[-1]
+                yield from rows(page)
+                if len(page) < CANDIDATE_CHUNK:
+                    return
 
         for a in self.anchors(obj["id"]):
             yield from rows(
@@ -1443,24 +1464,26 @@ class Registry:
                     a["repo"], [a["path"]], [a["qualified_name"]] if a["qualified_name"] else []
                 )
             )
+        live_o = (
+            "o.status IN ('proposed', 'approved') "
+            "AND o.kind IN ('decision', 'rule', 'constraint', 'requirement') AND o.corpus_id = ?"
+        )
         if obj.get("ticket"):
             # A ticket's live claims, never the corpus, read one page at a time.
-            last = ""
-            while True:
-                page = [
-                    r[0]
-                    for r in self.db.execute(
-                        f"SELECT id FROM registry_objects WHERE ticket = ? AND {live} "
-                        "AND id > ? ORDER BY id LIMIT ?",
-                        (obj["ticket"], obj["corpus_id"], last, CANDIDATE_CHUNK),
-                    )
-                ]
-                if not page:
-                    break
-                last = page[-1]
-                yield from rows(page)
+            yield from paged(
+                f"SELECT o.id FROM registry_objects o WHERE o.ticket = ? AND {live_o}",
+                (obj["ticket"], obj["corpus_id"]),
+            )
         for c in self._linked(obj["id"], "belongs_to"):
-            yield from rows(self.concept_members(c["id"]))
+            # Same membership rule as concept_members, paged and live-filtered in SQL.
+            yield from paged(
+                "SELECT o.id FROM registry_relationships r "
+                "JOIN registry_objects c ON c.id = r.target_id "
+                "JOIN registry_objects o ON o.id = r.source_id "
+                "WHERE r.type = 'belongs_to' AND c.kind = 'concept' "
+                f"AND (c.id = ? OR LOWER(c.title) = ?) AND {live_o}",
+                (c["id"], c["id"].lower(), obj["corpus_id"]),
+            )
 
     def owner_supersede(
         self,
@@ -1497,6 +1520,55 @@ class Registry:
                 self._rel_receipt(new_id, old_id, "supersedes", actor, reason)
                 self._replace(old, actor)
         return "superseded"
+
+    def owner_conflict(
+        self,
+        new_id: str,
+        old_id: str,
+        actor: Actor,
+        *,
+        new_revision: int,
+        old_revision: int,
+        still: Callable[[dict, dict], bool],
+        relation: str,
+        new_clause: str,
+        existing_clause: str,
+    ) -> str:
+        """Propose a ``conflicts_with`` link for a person to review, on fresh rows.
+
+        Both records are locked in id order and re-read, as in
+        :meth:`owner_supersede`. Returns ``stale`` when either no longer holds,
+        ``changed`` when either moved off its judged revision or
+        ``still(new, old)`` fails, ``answered`` when a person already answered
+        this link (it is never reopened), else ``conflict``.
+        """
+        first, second = sorted((new_id, old_id))
+        with self._object_lock(first), self._object_lock(second):
+            new, old = self.get(new_id), self.get(old_id)
+            if new["status"] not in LIVE_STATUSES or old["status"] not in LIVE_STATUSES:
+                return "stale"
+            if (
+                new["decision_revision"] != new_revision
+                or old["decision_revision"] != old_revision
+                or not still(new, old)
+            ):
+                return "changed"
+            if any(
+                r["target_id"] == old_id and r["status"] != "proposed"
+                for r in self.relationships(new_id, direction="out", type="conflicts_with")
+            ):
+                return "answered"
+            self._add_rel(
+                new_id,
+                old_id,
+                "conflicts_with",
+                actor,
+                status="proposed",
+                relation=relation,
+                new_clause=new_clause,
+                existing_clause=existing_clause,
+            )
+        return "conflict"
 
     async def check_conflicts(self, object_id: str, actor: Actor) -> list[dict]:
         obj = self.get(object_id)
@@ -2961,7 +3033,9 @@ class Registry:
                     repo=repo,
                     path=path,
                     symbol=symbol,
-                    statuses=statuses,
+                    # History is part of a live set: without an explicit
+                    # status, inactive matches are read and go to history.
+                    statuses=statuses or STATUSES,
                     limit=limit,
                     access=access,
                     match="any",

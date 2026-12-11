@@ -38,7 +38,7 @@ from collections import Counter
 from collections.abc import Iterator
 from typing import Any
 
-from mira.registry.access import AccessContext, CorpusPolicy, require_import
+from mira.registry.access import AccessContext, AccessDenied, CorpusPolicy, require_import
 from mira.registry.conflicts import Judge, seat_judge
 from mira.registry.import_work import (
     CORRECTION_EXTRACTOR,
@@ -67,8 +67,16 @@ MIN_CONFIDENCE = 0.8
 JUDGE_TIMEOUT_SECONDS = 300
 
 
-def _stored_time(obj: dict) -> float:
-    return float(obj.get("created_at") or 0)
+def _stored_time(obj: dict) -> float | None:
+    """When a registry-native record was stated; ``None`` for an imported one.
+
+    A record stated in the registry itself (no ``source_system``) was said when
+    it was stored. An imported record's store time is only when it was backfilled,
+    so it says nothing about when the source said it.
+    """
+    if obj.get("source_system"):
+        return None
+    return float(obj.get("created_at") or 0) or None
 
 
 class OwnerIdentity:
@@ -190,35 +198,46 @@ class OwnerCorrections:
             )
         }
 
-    def pair_batches(self, new: dict, mode: str) -> Iterator[list[dict]]:
+    def pair_batches(
+        self, new: dict, mode: str, counts: Counter[str] | None = None
+    ) -> Iterator[list[dict]]:
         """Every earlier live record to judge ``new`` against, not yet judged at these revisions.
 
         Nothing is capped: each candidate chunk is filtered with one said-at
-        query and one judged-pair query, whatever its size.
+        query and one judged-pair query, whatever its size. A pair whose order
+        is unknown (an imported record with no source time) is never judged:
+        it is counted in ``counts['pairs_undated']`` and changes nothing.
         """
+        counts = counts if counts is not None else Counter()
         said = self.said_at(new)
         for chunk in self.registry.live_candidate_chunks(new):
+            if said is None:
+                counts["pairs_undated"] += len(chunk)
+                continue
             times = self._said_at_many(chunk)
             judged = self._judged(new, chunk, mode)
-            batch = [
-                old
-                for old in chunk
-                if times[old["id"]] < said
-                and (old["id"], int(old["decision_revision"])) not in judged
-            ]
+            batch = []
+            for old in chunk:
+                at = times[old["id"]]
+                if at is None:
+                    counts["pairs_undated"] += 1
+                elif at < said and (old["id"], int(old["decision_revision"])) not in judged:
+                    batch.append(old)
             if batch:
                 yield batch
 
-    def said_at(self, obj: dict) -> float:
+    def said_at(self, obj: dict) -> float | None:
         """When the source said it, never when a person later approved it."""
         return self._said_at_many([obj])[obj["id"]]
 
-    def _said_at_many(self, objs: list[dict]) -> dict[str, float]:
+    def _said_at_many(self, objs: list[dict]) -> dict[str, float | None]:
         """Source time of each record's statements, in one query.
 
         Every source, sessions included, stores the time the text was said on
         its source revision. ``decided_at`` is never read: approving a record
-        later moves it. A record with no source time takes the time it was stored.
+        later moves it. A record stated in the registry itself takes the time it
+        was stored. An imported record with no source time is ``None``: its
+        order is unknown, so it is never used to decide which came first.
         """
         marks = ", ".join("?" for _ in objs)
         said = {
@@ -294,16 +313,16 @@ class OwnerCorrections:
 
         ``changed`` means a record moved to another revision or author while the
         judge ran: nothing is written or recorded, so the next run judges it again.
+        Both writes lock and re-read both records first.
         """
+
+        def still(fresh_new: dict, fresh_old: dict) -> bool:
+            # Re-decide on the locked rows: the author may have changed meanwhile.
+            return identity.is_owner(fresh_new) and (
+                self.outcome(verdict, identity.is_owner(fresh_old), fresh_old)[0] == outcome
+            )
+
         if outcome == "superseded":
-
-            def still(fresh_new: dict, fresh_old: dict) -> bool:
-                # Re-decide on the locked rows: the author may have changed meanwhile.
-                return identity.is_owner(fresh_new) and (
-                    self.outcome(verdict, identity.is_owner(fresh_old), fresh_old)[0]
-                    == "superseded"
-                )
-
             try:
                 return self.registry.owner_supersede(
                     new["id"],
@@ -318,22 +337,15 @@ class OwnerCorrections:
                 logger.warning("owner correction %s -> %s refused: %s", new["id"], old["id"], exc)
                 return "refused"
         if outcome == "conflict":
-            answered = [
-                r
-                for r in self.registry.relationships(
-                    new["id"], direction="out", type="conflicts_with"
-                )
-                if r["target_id"] == old["id"] and r["status"] != "proposed"
-            ]
-            if answered:  # A person already answered this link; never reopen it.
-                return "answered"
             try:
-                self.registry._add_rel(
+                # A person already answered this link: "answered", never reopened.
+                return self.registry.owner_conflict(
                     new["id"],
                     old["id"],
-                    "conflicts_with",
                     ACTOR,
-                    status="proposed",
+                    new_revision=new["decision_revision"],
+                    old_revision=old["decision_revision"],
+                    still=still,
                     relation=verdict["relation"],
                     new_clause=verdict["new_clause"],
                     existing_clause=verdict["existing_clause"],
@@ -348,20 +360,20 @@ class OwnerCorrections:
     def _transport_judge(self, run: dict) -> Judge:
         """The existing judge on a worker-answered seat of this admitted run."""
         from mira.config import load_config
-        from mira.llm.router_acp import RouterAcpProvider
+        from mira.llm.kory import KoryProvider
 
         config = load_config().llm.model_copy(
             update={
                 "model": self.model,
-                "provider": "router-acp",
-                "router_acp_timeout_seconds": JUDGE_TIMEOUT_SECONDS,
-                "router_acp_max_retries": 0,
+                "provider": "kory",
+                "kory_timeout_seconds": JUDGE_TIMEOUT_SECONDS,
+                "kory_max_retries": 0,
             }
         )
 
         async def _judge(new: dict, existing: dict) -> dict:
             end = time.monotonic() + JUDGE_TIMEOUT_SECONDS
-            provider = RouterAcpProvider(
+            provider = KoryProvider(
                 config,
                 transport=ImportWorkStore(self.registry).transport(
                     run["run_id"], run["corpus_id"], lambda: end
@@ -384,7 +396,7 @@ class OwnerCorrections:
                     continue
                 counts["owner_records"] += 1
                 counts["pairs_to_judge"] += sum(
-                    len(batch) for batch in self.pair_batches(new, _mode(policy))
+                    len(batch) for batch in self.pair_batches(new, _mode(policy), counts)
                 )
         return {"apply": False, "mode": policy.owner_corrections, **counts}
 
@@ -401,7 +413,15 @@ class OwnerCorrections:
             stream=correction_stream(policy.corpus_id),
             importer=IMPORTER,
             importer_version=IMPORTER_VERSION,
-            scope={"mode": mode, "identities": sorted(policy.owner_identities)},
+            # A run resumes only under the same worker admission: the same
+            # manifest (policy version included), operator and judge model.
+            scope={
+                "mode": mode,
+                "identities": sorted(policy.owner_identities),
+                "manifest_sha256": policy.manifest_sha256,
+                "operator": self.access.principal,
+                "model": self.model,
+            },
             extractor=CORRECTION_EXTRACTOR,
             extractor_version=IMPORTER_VERSION,
             extractor_model=self.model,
@@ -410,13 +430,17 @@ class OwnerCorrections:
         identity = OwnerIdentity(self.registry, policy)
         after = dict((run.get("checkpoint") or {}).get("after") or {})
         errors: list[str] = []
+        # Pairs left unrecorded on purpose (a record changed while it was judged).
+        retry: list[str] = []
         try:
             for source, ids in self._pages(policy.corpus_id, after):
-                owners = sum(self._one(run, mode, oid, identity, judge, errors) for oid in ids)
-                if not errors:
-                    # A page with a failed pair, and every page after it, keeps the
-                    # checkpoint where it was, so a later exception cannot skip the
-                    # failed pair: the next run resumes before it.
+                owners = sum(
+                    self._one(run, mode, oid, identity, judge, errors, retry) for oid in ids
+                )
+                if not errors and not retry:
+                    # A page with a failed or changed pair, and every page after it,
+                    # keeps the checkpoint where it was, so a later exception cannot
+                    # skip that unrecorded pair: the next run resumes before it.
                     after[source] = ids[-1]
                     run["next_checkpoint"] = {"after": dict(after)}
                 with self.runs.page(run, self.access) as counts:
@@ -449,15 +473,23 @@ class OwnerCorrections:
         identity: OwnerIdentity,
         judge: Judge,
         errors: list[str],
+        retry: list[str],
     ) -> bool:
         """Judge one record if it is a live owner record. Returns whether it was."""
         new = self.registry.get(oid)
         if new["status"] not in LIVE_STATUSES or not identity.is_owner(new):
             return False
-        for pairs in self.pair_batches(new, mode):
+        skipped: Counter[str] = Counter()
+        for pairs in self.pair_batches(new, mode, skipped):
             # Judge outside any transaction: the worker writes its answer meanwhile.
             verdicts = _run(_judge_all(judge, new, pairs))
             with self.runs.page(run, self.access) as counts:
+                # The judge may have taken minutes. Act only under the policy the
+                # run was started with: a new mode or identity list stops the run
+                # here, before anything in this batch is written.
+                current = require_import(self.access)
+                if _mode(current) != mode or current.owner_identities != identity.owner:
+                    raise AccessDenied("owner_corrections changed; start a new run")
                 for old, verdict in zip(pairs, verdicts, strict=True):
                     if isinstance(verdict, Exception):
                         counts["judge_failures"] += 1
@@ -466,9 +498,14 @@ class OwnerCorrections:
                     outcome, reason = self.outcome(verdict, identity.is_owner(old), old)
                     if mode == "apply":
                         outcome = self._act(new, old, verdict, outcome, identity)
-                    if outcome != "changed":
+                    if outcome == "changed":
+                        retry.append(f"{new['id']} vs {old['id']}")
+                    else:
                         self._record(run["run_id"], mode, new, old, verdict, outcome, reason)
                     counts[f"pairs_{outcome}"] += 1
+        if skipped:
+            with self.runs.page(run, self.access) as counts:
+                counts.update(skipped)
         return True
 
 
@@ -557,7 +594,8 @@ def main(argv: list[str] | None = None) -> int:
         out = OwnerCorrections(registry, access=access).run(apply=args.apply)
     json.dump(out, sys.stdout, indent=2, default=str)
     sys.stdout.write("\n")
-    return 0
+    # An incomplete run (a judge call failed) fails the invoking job.
+    return 1 if out.get("status") == "incomplete" else 0
 
 
 if __name__ == "__main__":

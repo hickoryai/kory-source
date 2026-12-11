@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
@@ -558,10 +559,10 @@ def test_a_judge_failure_is_rejudged_after_a_later_page_raises(reg, monkeypatch)
 
     batches = OwnerCorrections.pair_batches
 
-    def explode(self, new, mode):
+    def explode(self, new, mode, counts=None):
         if new["id"] == second["id"]:
             raise RegistryError("page 2 failed")
-        return batches(self, new, mode)
+        return batches(self, new, mode, counts)
 
     monkeypatch.setattr(OwnerCorrections, "pair_batches", explode)
     with pytest.raises(RegistryError):
@@ -653,3 +654,250 @@ def test_a_refused_conflict_link_is_recorded_and_the_pass_goes_on(reg, monkeypat
     assert not reg.relationships(later["id"], direction="out", type="conflicts_with")
     assert reg.get(agent["id"])["status"] == "retired"
     assert preview_counts(reg, rp.CORPUS) == {"apply": {"refused": 1, "superseded": 1}}
+
+
+def test_a_policy_change_while_judging_stops_the_batch_before_any_write(reg):
+    agent = imported(
+        reg, "Cache tokens.", source="linear", who=MATE_LINEAR, at=100, author_kind="agent"
+    )
+    mate = imported(reg, "Cache keys.", source="linear", who=MATE_LINEAR, at=100)
+    imported(reg, "Do not cache tokens or keys.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+
+    async def switch_to_preview(new, existing):
+        rp.install(manifest("preview"))
+        return await judge(new, existing)
+
+    with pytest.raises(AccessDenied):
+        run(reg, switch_to_preview)
+    assert reg.get(agent["id"])["status"] == "proposed"
+    assert not reg.relationships(agent["id"], direction="in")
+    assert not reg.relationships(mate["id"], direction="in")
+    assert preview_counts(reg, rp.CORPUS) == {}
+
+
+def test_a_policy_change_is_checked_inside_the_write_boundary(reg, monkeypatch):
+    """Even if a new manifest kept its hash, a new mode stops the batch."""
+    from mira.registry import owner_corrections as oc
+
+    agent = imported(
+        reg, "Cache tokens.", source="linear", who=MATE_LINEAR, at=100, author_kind="agent"
+    )
+    imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+    real = oc.require_import
+    calls = []
+
+    def preview_after_start(ctx):
+        policy = real(ctx)
+        calls.append(1)
+        return (
+            policy
+            if len(calls) < 2
+            else oc.CorpusPolicy(**{**policy.__dict__, "owner_corrections": "preview"})
+        )
+
+    monkeypatch.setattr(oc, "require_import", preview_after_start)
+    with pytest.raises(AccessDenied):
+        run(reg, judge)
+    assert judge.calls  # judged, then refused to write
+    assert reg.get(agent["id"])["status"] == "proposed"
+    assert preview_counts(reg, rp.CORPUS) == {}
+
+
+def test_a_conflict_link_waits_for_records_edited_while_judged(reg):
+    mate = imported(reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=100)
+    later = imported(reg, "Do not use queue A.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+
+    async def edits(new, existing):
+        reg.db.execute(
+            "UPDATE registry_objects SET body = 'Use queue A for jobs.', "
+            "decision_revision = decision_revision + 1 WHERE id = ?",
+            (existing["id"],),
+        )
+        return await judge(new, existing)
+
+    run(reg, edits)
+    assert not reg.relationships(later["id"], direction="out", type="conflicts_with")
+    assert preview_counts(reg, rp.CORPUS) == {}  # Not recorded: judged again next run.
+    run(reg, judge)
+    [rel] = reg.relationships(later["id"], direction="out", type="conflicts_with")
+    assert rel["target_id"] == mate["id"]
+    assert rel["existing_clause"] == "Use queue A for jobs."
+
+
+def test_a_conflict_link_is_not_proposed_against_a_record_that_stopped_holding(reg):
+    mate = imported(reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=100)
+    later = imported(reg, "Do not use queue A.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+
+    async def rejects(new, existing):
+        reg.db.execute(
+            "UPDATE registry_objects SET status = 'rejected' WHERE id = ?", (mate["id"],)
+        )
+        return await judge(new, existing)
+
+    run(reg, rejects)
+    assert not reg.relationships(later["id"], direction="out", type="conflicts_with")
+    assert preview_counts(reg, rp.CORPUS) == {"apply": {"stale": 1}}
+
+
+@pytest.mark.parametrize("undated", ["owner", "earlier"])
+def test_an_undated_import_never_decides_which_came_first(reg, undated):
+    agent = imported(
+        reg,
+        "Cache tokens.",
+        source="linear",
+        who=MATE_LINEAR,
+        at=0 if undated == "earlier" else 100,
+        author_kind="agent",
+    )
+    imported(
+        reg,
+        "Do not cache tokens.",
+        source="linear",
+        who=OWNER_LINEAR,
+        at=0 if undated == "owner" else 200,
+    )
+    judge = Judge()
+    out = run(reg, judge)
+    assert judge.calls == []
+    assert reg.get(agent["id"])["status"] == "proposed"
+    assert out["coverage"]["pairs_undated"] == 1
+    oc = OwnerCorrections(reg, access=rp.operator(), judge=judge, model="m-1")
+    assert oc.estimate()["pairs_undated"] == 1
+
+
+def test_a_registry_native_record_is_dated_by_when_it_was_stored(reg):
+    native = reg._blank("decision", Actor("agent", "claude"))
+    native.update(
+        title="Cache tokens.",
+        body="Cache tokens.",
+        author_kind="agent",
+        corpus_id=rp.CORPUS,
+        ticket="HAI-1",
+        created_at=100,
+    )
+    native = reg._write(native, insert=True)
+    later = imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+    run(reg, judge)
+    assert judge.calls == [(later["id"], native["id"])]
+    assert reg.get(native["id"])["status"] == "retired"
+
+
+def test_a_changed_pair_is_rejudged_after_a_later_page_raises(reg, monkeypatch):
+    first = imported(
+        reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200, ticket="HAI-1"
+    )
+    second = imported(
+        reg, "Do not shard logs.", source="linear", who=OWNER_LINEAR, at=200, ticket="HAI-2"
+    )
+    first, second = sorted((first, second), key=lambda r: r["id"])  # page order
+    old_first = imported(
+        reg,
+        "Cache tokens.",
+        source="github",
+        who=OWNER_GITHUB,
+        at=100,
+        author_kind="agent",
+        ticket=first["ticket"],
+    )
+    judge = Judge()
+    edited = []
+
+    async def edits_once(new, existing):
+        if not edited:
+            edited.append(existing["id"])
+            reg.db.execute(
+                "UPDATE registry_objects SET decision_revision = decision_revision + 1 "
+                "WHERE id = ?",
+                (existing["id"],),
+            )
+        return await judge(new, existing)
+
+    batches = OwnerCorrections.pair_batches
+
+    def explode(self, new, mode, counts=None):
+        if new["id"] == second["id"]:
+            raise RegistryError("page 2 failed")
+        return batches(self, new, mode, counts)
+
+    monkeypatch.setattr(OwnerCorrections, "pair_batches", explode)
+    with pytest.raises(RegistryError):
+        run(reg, edits_once, page_size=1)
+    assert reg.get(old_first["id"])["status"] == "proposed"
+    monkeypatch.setattr(OwnerCorrections, "pair_batches", batches)
+    run(reg, edits_once, page_size=1)
+    # The pair that changed on page 1 is judged again at its new revision.
+    assert judge.calls.count((first["id"], old_first["id"])) == 2
+    assert reg.get(old_first["id"])["status"] == "retired"
+
+
+def test_the_judge_provider_gets_the_kory_timeout_and_no_retries(reg, monkeypatch):
+    import mira.llm.kory as kory
+
+    seen = {}
+
+    class Capture:
+        def __init__(self, config, **kwargs):
+            seen["config"] = config
+            raise RuntimeError("stop here")
+
+    monkeypatch.setattr(kory, "KoryProvider", Capture)
+    oc = OwnerCorrections(reg, access=rp.operator(), model="m-1")
+    judge = oc._transport_judge({"run_id": "run_x", "corpus_id": rp.CORPUS})
+    with pytest.raises(RuntimeError, match="stop here"):
+        asyncio.run(judge({}, {}))
+    config = seen["config"]
+    assert (config.provider, config.model) == ("kory", "m-1")
+    assert (config.kory_timeout_seconds, config.kory_max_retries) == (300, 0)
+
+
+def test_an_incomplete_run_fails_the_invoking_job(reg, monkeypatch, capsys):
+    from mira.registry import owner_corrections as oc
+
+    monkeypatch.setattr("mira.registry.get_registry", lambda: reg)
+    for status, code in (("incomplete", 1), ("complete", 0)):
+        monkeypatch.setattr(
+            oc.OwnerCorrections, "run", lambda self, apply=False, s=status: {"status": s}
+        )
+        assert oc.main(["run", "--apply"]) == code
+        assert f'"status": "{status}"' in capsys.readouterr().out
+
+
+def test_a_run_resumes_only_under_the_same_policy_version(reg):
+    imported(reg, "Cache tokens.", source="linear", who=MATE_LINEAR, at=100, author_kind="agent")
+    imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+
+    async def fails(new, existing):
+        raise RuntimeError("seat timeout")
+
+    first = run(reg, fails)
+    assert first["status"] == "incomplete"
+    data = manifest()
+    data["policy_version"] = "test-2"
+    rp.install(data)
+    second = run(reg, Judge())
+    assert second["run_id"] != first["run_id"]
+    assert second["status"] == "complete"
+
+
+def test_candidates_from_overlapping_sources_are_yielded_once_and_live_only(reg):
+    concept = reg._blank("concept", IMPORTER)
+    concept.update(title="tokens", body="tokens", corpus_id=rp.CORPUS)
+    concept = reg._write(concept, insert=True)
+    new = imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+    same_ticket = imported(reg, "Cache tokens.", source="linear", who=MATE_LINEAR, at=100)
+    other = imported(
+        reg, "Cache tokens daily.", source="linear", who=MATE_LINEAR, at=100, ticket="HAI-9"
+    )
+    gone = imported(
+        reg, "Tokens live forever.", source="linear", who=MATE_LINEAR, at=100, ticket="HAI-9"
+    )
+    reg.db.execute("UPDATE registry_objects SET status = 'rejected' WHERE id = ?", (gone["id"],))
+    for oid in (new["id"], same_ticket["id"], other["id"], gone["id"]):
+        reg._add_rel(oid, concept["id"], "belongs_to", IMPORTER, status="active")
+    ids = [o["id"] for chunk in reg.live_candidate_chunks(new) for o in chunk]
+    assert sorted(ids) == sorted([same_ticket["id"], other["id"]])
