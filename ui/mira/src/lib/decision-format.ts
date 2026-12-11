@@ -3,21 +3,10 @@ import type { RegistryObject } from "@/lib/api/registry"
 // Words and dates the Decisions page and the shared decision panel both use
 // (fork-owned; see FORK.md).
 
-export const KIND_LABELS: Record<string, string> = {
-  decision: "Decision",
-  rule: "Rule",
-  constraint: "Constraint",
-  requirement: "Requirement",
-}
-
 export const STATUS_LABELS: Record<string, string> = {
   recorded: "Live",
   superseded: "Superseded",
   retired: "Retired",
-}
-
-export function kindLabel(kind: string): string {
-  return KIND_LABELS[kind] ?? kind
 }
 
 const EASTERN_DATE = new Intl.DateTimeFormat("en-US", {

@@ -7,7 +7,6 @@ import {
   STATUS_LABELS,
   decidedAt,
   easternDate,
-  kindLabel,
   shortRepo,
 } from "@/lib/decision-format"
 import { decisionPath } from "@/lib/decision-links"
@@ -26,7 +25,7 @@ const PILL_STYLES: Record<string, string> = {
   old: "bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400",
 }
 
-export function Pill({ tone, children }: { tone: keyof typeof PILL_STYLES; children: React.ReactNode }) {
+function Pill({ tone, children }: { tone: keyof typeof PILL_STYLES; children: React.ReactNode }) {
   return <span className={cn(PILL, PILL_STYLES[tone])}>{children}</span>
 }
 
@@ -159,7 +158,6 @@ export function DecisionDetail({
   return (
     <Card className={cn("gap-0 p-4", className)}>
       <div className="flex flex-wrap gap-1.5">
-        <Pill tone="neutral">{kindLabel(obj.kind)}</Pill>
         <StatusPill status={obj.status} />
       </div>
       <h2 className="mt-1.5 mb-1 text-[17px] font-semibold">{obj.title}</h2>
