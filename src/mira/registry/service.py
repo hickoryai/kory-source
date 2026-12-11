@@ -2587,6 +2587,73 @@ class Registry:
                 by[status] = by.get(status, 0) + int(count)
         return {"still_expired": remaining, "recovered": recovered}
 
+    _APPROVED_MARK = "approved_before_records"
+    # Lifecycle events the old approve() and resolve_conflict(supersede) routes wrote.
+    # Both required a person; merged_pr auto-approval, imports and source
+    # restores never wrote them.
+    _PERSON_APPROVAL_EVENTS = ("approved", "approved_supersede")
+    _TIER_EVENT = "tier_from_person_approval"
+
+    def settle_approved_tiers(self, batch: int = 500) -> dict:
+        """Give the explicit_human tier to claims a person approved before records.
+
+        Migration 015 marks claim rows that were ``approved`` with status
+        reason ``approved_before_records`` and keeps their author and tier.
+        Here a marked row becomes ``explicit_human`` only when a person
+        approved it through the registry: a ``registry_lifecycle_event`` for
+        ``approved`` or ``approved_supersede`` whose actor is a person. Each
+        upgraded row gets one lifecycle version naming it. ``decided_by`` alone
+        is not evidence (history imports set it to a session id), nor is
+        ``approved`` (merged_pr auto-approval, review-learning rules and source
+        restores set it with no person). Every marked row then loses the mark.
+        Safe to repeat. Returns ``{"explicit_human": n, "unchanged": n}``.
+        """
+        out = {"explicit_human": 0, "unchanged": 0}
+        while True:
+            listed = self._select(
+                "status_reason = ? ORDER BY id LIMIT ?", (self._APPROVED_MARK, batch)
+            )
+            if not listed:
+                return out
+            for row in listed:
+                with self._object_lock(row["id"]):
+                    obj = self.get(row["id"])  # re-read: a person may have acted since
+                    if obj["status_reason"] != self._APPROVED_MARK:
+                        continue
+                    obj["status_reason"] = ""
+                    upgrade = (
+                        obj["authority_tier"] != "explicit_human"
+                        and obj["status"] in LIVE_STATUSES
+                        and self._person_approved(obj["id"])
+                    )
+                    if upgrade:
+                        obj["authority_tier"] = "explicit_human"
+                    self._write(obj)
+                    if upgrade:
+                        self._lifecycle(obj, self._TIER_EVENT, None)
+                    out["explicit_human" if upgrade else "unchanged"] += 1
+
+    def _person_approved(self, object_id: str) -> bool:
+        """Whether a person approved ``object_id`` through the registry's approve routes."""
+        for event in self._PERSON_APPROVAL_EVENTS:
+            for (labels,) in self.db.execute(
+                "SELECT source_labels FROM registry_source_revisions "
+                "WHERE source_system = 'registry' AND source_type = 'registry_lifecycle_event' "
+                "AND source_id = ?",
+                (f"{object_id}:{event}",),
+            ):
+                try:
+                    stated = json.loads(labels or "{}")
+                except ValueError:
+                    continue
+                if (
+                    isinstance(stated, dict)
+                    and stated.get("event") == event
+                    and str(stated.get("actor", "")).startswith("human:")
+                ):
+                    return True
+        return False
+
     def settle_waiting_links(self) -> int:
         """Settle ancestry links that waited for an approval before records replaced proposals.
 

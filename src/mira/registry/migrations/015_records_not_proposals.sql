@@ -2,11 +2,15 @@
 -- provenance (author_kind, authority_tier and the source quote). Nothing is
 -- proposed and nothing awaits approval.
 --
--- A person approved every approved row, so a person stands behind it: the
--- explicit_human tier, as a confirmation now gives. Its approval stays in its
--- lifecycle versions and attributions. Then live rows, proposed or approved,
--- become recorded.
-UPDATE registry_objects SET authority_tier = 'explicit_human' WHERE status = 'approved';
+-- Authorship and tier stay as they were, so provenance stays truthful. The old
+-- code set approved without a person in several paths (merged_pr auto-approval,
+-- review-learning rules, non-claim imports, source restores), so approved alone
+-- does not mean a person stands behind a row. Approved claim rows are marked
+-- here; the registry's settle_approved_tiers job gives the explicit_human tier
+-- only to those a person approved through the registry (an approved lifecycle
+-- event whose actor is a person), then clears the mark.
+-- Then live rows, proposed or approved, become recorded.
+UPDATE registry_objects SET status_reason = 'approved_before_records' WHERE status = 'approved' AND kind IN ('decision', 'rule', 'constraint', 'requirement');
 UPDATE registry_objects SET status = 'recorded' WHERE status IN ('proposed', 'approved');
 -- An agent-authored marker on a status reason described the old proposal state.
 UPDATE registry_objects SET status_reason = '' WHERE status = 'recorded' AND status_reason = 'agent_authored';

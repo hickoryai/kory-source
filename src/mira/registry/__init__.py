@@ -129,6 +129,15 @@ def _recover_expired(registry: Any) -> int:
     return done["recorded"] + done["superseded"]
 
 
+def _settle_approved_tiers(registry: Any) -> None:
+    """Give explicit_human only to rows a person approved before records; log the counts."""
+    if registry is None:
+        return
+    done = registry.settle_approved_tiers()
+    if any(done.values()):
+        logger.info("Approved-row tiers settled: %s", done)
+
+
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:
     """Create the registry at startup; then hourly: recover records the former
     expiry rejected, mirror learned rules and AGENTS.md rules."""
@@ -137,15 +146,22 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
 
     # Create the registry schema at startup, not on first use, so a deploy's
     # post-service read-only probe finds real registry tables.
+    registry = None
     try:
-        await asyncio.to_thread(get_registry)
+        registry = await asyncio.to_thread(get_registry)
     except Exception as exc:
         logger.warning("Registry schema creation at startup failed: %s", exc)
+    try:
+        # Right after migration 015, before its marks are read anywhere.
+        await asyncio.to_thread(_settle_approved_tiers, registry)
+    except Exception as exc:
+        logger.warning("Settling approved tiers at startup failed: %s", exc)
     await asyncio.sleep(initial_delay)
     while True:
         try:
             registry = get_registry()
             assert registry is not None
+            await asyncio.to_thread(_settle_approved_tiers, registry)
             revived = await asyncio.to_thread(_recover_expired, registry)
             await asyncio.to_thread(registry.settle_waiting_links)
             repos = await asyncio.to_thread(_known_repos)
