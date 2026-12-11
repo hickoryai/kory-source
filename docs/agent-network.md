@@ -77,11 +77,14 @@ used for permissions is resolved again against the current accounts.
   refused or expired by it.
 - **Retention.** Finished messages are deleted 7 days after they were sent.
   An ended session's details (task, repository, workstation and the other
-  metadata) are cleared 7 days after it ends, but its address stays bound to
-  the principal that held it for 90 days, so nobody else can take over an
-  address that senders may still have saved. A caller holds at most 10,000
-  addresses at a time; past that, registering a new address is refused and
-  re-registering one it holds still works.
+  metadata) are cleared 7 days after it ends. An address the caller chose
+  stays bound to the principal that held it for good, so a destination a
+  sender saved never reaches someone else. Addresses starting with `s-` are
+  issued by the server (register without `session_id`) and cannot be chosen;
+  such an address is deleted 90 days after its session ended, and nobody can
+  register it again. A caller holds at most 10,000 addresses at a time; past
+  that, registering a new address is refused and re-registering one it holds
+  still works.
 
 ## Receive stream
 
@@ -111,7 +114,8 @@ without waiting for the inbox check, which runs when a message is sent on
 this instance, every second, and at each heartbeat, so pings do not cause
 database work. Delivery pauses between messages to handle waiting client
 frames (so an `ack` for each message as it arrives is answered promptly), to
-send a due heartbeat, and to close when the token expires. While 32 client
+send a due heartbeat, and resumes the same batch afterwards. No write
+continues past the token's expiry: the stream closes with `4401` instead. While 32 client
 frames wait to be handled, the server stops reading until it catches up. A
 write the client does not take within 10 seconds ends the stream.
 

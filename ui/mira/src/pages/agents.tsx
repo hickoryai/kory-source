@@ -166,6 +166,21 @@ function AgentPanel({
   // (a refresh tick, or after a send) runs once when it finishes.
   const loading = useRef(false)
   const again = useRef(false)
+  // History loads on its own, so a slow one never holds back the live refresh.
+  // Its reply is used only if the panel is still offline and no newer history
+  // request was made.
+  const live = useRef(true)
+  const historyRequest = useRef(0)
+  const loadHistory = useCallback(() => {
+    const request = ++historyRequest.current
+    agentsApi
+      .getSentMessages(sessionId)
+      .then((messages) => {
+        if (!live.current && request === historyRequest.current)
+          setHistory(messages)
+      })
+      .catch(() => undefined) // keep the history already shown
+  }, [sessionId])
   // The idempotency key of a send that has not succeeded yet. Retrying the same
   // text and mode reuses it, so a send whose reply was lost is not queued twice.
   const pending = useRef<{ key: string; id: string } | null>(null)
@@ -181,6 +196,7 @@ function AgentPanel({
         again.current = false
         try {
           const d = await agentsApi.getAgent(sessionId)
+          live.current = true
           setDetail(d)
           setHistory(null)
           setOffline(false)
@@ -193,19 +209,16 @@ function AgentPanel({
           }
           // Offline: sending stops, and delivery history keeps updating
           // (queued messages turn Expired) from the history endpoint.
+          live.current = false
           setOffline(true)
           setError("This agent is no longer live.")
-          try {
-            setHistory(await agentsApi.getSentMessages(sessionId))
-          } catch {
-            // Keep the history already shown.
-          }
+          loadHistory()
         }
       } while (again.current)
     } finally {
       loading.current = false
     }
-  }, [sessionId])
+  }, [sessionId, loadHistory])
 
   // The parent keys this panel by session, so a new selection starts fresh.
   useEffect(() => {

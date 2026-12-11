@@ -8,6 +8,7 @@ one test are isolated the way two organizations' deployments are.
 from __future__ import annotations
 
 import json
+import secrets
 import threading
 import time
 from dataclasses import dataclass, field
@@ -985,17 +986,27 @@ def test_retained_addresses_are_cleared_once_bounded_and_released(source, monkey
         tok, "register_agent_session", session_id="third"
     )
     assert register(source, tok, session_id="kept")["epoch"] == 2
-    # After the reservation window an ended address is released.
-    source.ok(
-        tok,
-        "close_agent_session",
-        session_id="second",
-        lease=source.ok(tok, "register_agent_session", session_id="second")["lease"],
-    )
+    # A chosen address stays bound for good. A server-issued one is deleted
+    # after the reservation window, and nobody can claim that namespace.
     source.clock.now += agent_network.ADDRESS_RESERVATION_SECONDS + 1
     source.net.expire_stale()
-    assert source.net._get_session("second") is None
-    assert register(source, tok, session_id="third")["epoch"] == 1
+    stranger = source.token("agent", "agent-x", owner="someone@example.com")
+    assert "held by another caller" in source.err(
+        stranger, "register_agent_session", session_id="second"
+    )
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 100)
+    issued = register(source, tok)
+    assert issued["session_id"].startswith(agent_network.GENERATED_PREFIX)
+    source.ok(tok, "close_agent_session", session_id=issued["session_id"], lease=issued["lease"])
+    source.clock.now += agent_network.ADDRESS_RESERVATION_SECONDS + 1
+    source.net.expire_stale()
+    assert source.net._get_session(issued["session_id"]) is None
+    assert "issued by the server" in source.err(
+        stranger, "register_agent_session", session_id=issued["session_id"]
+    )
+    assert "issued by the server" in source.err(
+        tok, "register_agent_session", session_id="s-chosen-by-the-caller"
+    )
 
 
 def test_repository_scoped_credentials_cannot_use_the_agent_network(source):
@@ -1322,6 +1333,58 @@ def test_delivery_stops_when_the_token_expires(source, monkeypatch):
     assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED and got < 20
 
 
+def test_a_write_cannot_outlast_the_token(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    _slow_messages(monkeypatch, 5.0)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="late-write")
+    source.ok(
+        source.token("human", "person@example.com"),
+        "send_agent_message",
+        to="late-write",
+        body="never delivered",
+    )
+    short = source.token("agent", "agent-r", owner="person@example.com", ttl=2)
+    with source.stream(short, "late-write", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            frame = receive_within(ws, 4)
+            assert frame["type"] != "message", frame
+            receive_within(ws, 4)
+        assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED
+
+
+def test_acks_between_messages_do_not_reselect_the_batch(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    polls = []
+    real = source.net.stream_poll
+
+    def counted(*args, **kwargs):
+        polls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(source.net, "stream_poll", counted)
+    _slow_messages(monkeypatch, 0.02)  # each ack arrives before the next message goes
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="steady")
+    sender = source.token("human", "person@example.com")
+    for i in range(20):
+        source.ok(sender, "send_agent_message", to="steady", body=f"m{i}")
+    acked = set()
+    with source.stream(tok, "steady", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        while len(acked) < 20:
+            frame = receive_within(ws, 5)
+            if frame["type"] == "message":
+                ws.send_json({"type": "ack", "message_id": frame["message"]["id"]})
+            elif frame["type"] == "ack_result":
+                acked.add(frame["message"]["id"])
+    assert len(polls) <= 3, len(polls)
+
+
 # ── the same SQL on PostgreSQL and MySQL ───────────────────────────────
 
 
@@ -1389,6 +1452,12 @@ def test_core_flow_on_a_database_server(kind):
                 assert sorted(epochs) == list(range(3, 33))
             finally:
                 other_db.close()
+            # A signed sub of any length registers and is counted for its quota:
+            # indexes use a fixed-size key of the principal.
+            long_sub = Actor("agent", secrets.token_hex(4000), "example-model-1")
+            net.register(long_sub, {"session_id": "srv-long"})
+            assert net.register(long_sub, {"session_id": "srv-long"})["epoch"] == 2
+            net.send(long_sub, {"to": "srv-long", "body": "self", "message_id": "k-long"})
             second = net.register(agent, {"session_id": "srv-1"})
             lease = {"session_id": "srv-1", "lease": second["lease"]}
             assert [m["id"] for m in net.receive(agent, lease)["items"]] == [sent["id"]]

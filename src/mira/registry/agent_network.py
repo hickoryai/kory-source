@@ -72,9 +72,12 @@ MAX_QUEUED_PER_SENDER = 500
 DELIVERY_BATCH = 50
 RETENTION_SECONDS = 7 * 24 * 3600.0
 PRUNE_INTERVAL_SECONDS = 600.0
-# An ended session's address stays reserved for its principal this long after
-# its details are cleared, then the row is deleted. A principal holds at most
-# MAX_ADDRESSES_PER_PRINCIPAL addresses (live, ended or reserved) at a time.
+# An address a caller chose stays bound to its principal for good, so a saved
+# destination never reaches someone else. An address the server issued (the
+# GENERATED_PREFIX namespace, which callers cannot claim) is deleted this long
+# after its session ended: nobody can register it again. A principal holds at
+# most MAX_ADDRESSES_PER_PRINCIPAL addresses at a time.
+GENERATED_PREFIX = "s-"
 ADDRESS_RESERVATION_SECONDS = 90 * 24 * 3600.0
 MAX_ADDRESSES_PER_PRINCIPAL = 10_000
 # Serializes every agent-network write across service instances (PostgreSQL
@@ -87,6 +90,7 @@ _ORG_ROW = 1
 _SESSION_COLUMNS = (
     "id",
     "principal",
+    "principal_key",
     "sub",
     "actor_kind",
     "owner",
@@ -113,6 +117,7 @@ _MESSAGE_COLUMNS = (
     "recipient_session",
     "recipient_owner",
     "sender_principal",
+    "sender_key",
     "sender_kind",
     "sender_sub",
     "sender_owner",
@@ -195,6 +200,11 @@ def claimed_owner(row: dict) -> str:
         return row.get("owner") or ""
     kind, sub, owner = json.loads(principal)
     return owner or (sub if kind == "human" else "")
+
+
+def principal_key(principal: str) -> str:
+    """A fixed-size index key for a principal. Queries also compare the principal itself."""
+    return hashlib.sha256(principal.encode("utf-8")).hexdigest()
 
 
 def lease_digest(lease: str) -> str:
@@ -429,6 +439,7 @@ class AgentNetwork:
                 )
                 self.db.execute(
                     "DELETE FROM registry_agent_sessions WHERE status <> 'live' "
+                    f"AND id LIKE '{GENERATED_PREFIX}%' "
                     "AND ended_at > 0 AND ended_at < ? AND id NOT IN "
                     "(SELECT recipient_session FROM registry_agent_messages)",
                     (now - ADDRESS_RESERVATION_SECONDS,),
@@ -444,7 +455,7 @@ class AgentNetwork:
                 raise Forbidden("this token may only act for its own session")
             return claimed
         if requested in (None, ""):
-            return f"s-{uuid.uuid4().hex}"
+            return f"{GENERATED_PREFIX}{uuid.uuid4().hex}"
         return _address(requested)
 
     def register(self, actor: Actor, args: dict) -> dict:
@@ -455,6 +466,8 @@ class AgentNetwork:
         """
         self.expire_stale()
         address = self._claimed_address(actor, args.get("session_id"))
+        # A caller-chosen address (not issued now, not pinned by the token).
+        claimed_new = not actor.session and args.get("session_id") not in (None, "")
         meta = {name: _text(args, name) for name in METADATA_FIELDS}
         if meta["parent_session"]:
             meta["parent_session"] = _address(meta["parent_session"], "parent_session")
@@ -466,10 +479,16 @@ class AgentNetwork:
             now = self.clock()
             expires = now + SESSION_TTL_SECONDS
             row = self._get_session(address)
+            if row is None and claimed_new and address.startswith(GENERATED_PREFIX):
+                raise RegistryError(
+                    f"addresses starting with {GENERATED_PREFIX!r} are issued by the server; "
+                    "omit session_id for a new one"
+                )
             if row is None:
                 held = self.db.execute(
-                    "SELECT COUNT(*) FROM registry_agent_sessions WHERE principal = ?",
-                    (principal,),
+                    "SELECT COUNT(*) FROM registry_agent_sessions "
+                    "WHERE principal_key = ? AND principal = ?",
+                    (principal_key(principal), principal),
                 )[0][0]
                 if int(held) >= MAX_ADDRESSES_PER_PRINCIPAL:
                     raise RegistryError(
@@ -482,6 +501,7 @@ class AgentNetwork:
                     (
                         address,
                         principal,
+                        principal_key(principal),
                         actor.sub,
                         actor.kind,
                         owner,
@@ -872,8 +892,8 @@ class AgentNetwork:
         """This sender's earlier message under ``client_id``, if it is the same message."""
         rows = self.db.execute(
             f"SELECT {_M} FROM registry_agent_messages "
-            "WHERE sender_principal = ? AND client_message_id = ?",
-            (sender_principal(sender), client_id),
+            "WHERE sender_key = ? AND sender_principal = ? AND client_message_id = ?",
+            (principal_key(sender_principal(sender)), sender_principal(sender), client_id),
         )
         if not rows:
             return None
@@ -918,6 +938,7 @@ class AgentNetwork:
                 "recipient_session": to,
                 "recipient_owner": resolve_person(claimed_owner(recipient), team),
                 "sender_principal": sender_principal(sender),
+                "sender_key": principal_key(sender_principal(sender)),
                 "sender_kind": sender.kind,
                 "sender_sub": sender.sub,
                 "sender_owner": sender_owner,
@@ -951,8 +972,8 @@ class AgentNetwork:
             raise RegistryError("the recipient's inbox is full; wait for it to acknowledge")
         pending = self.db.execute(
             "SELECT COUNT(*) FROM registry_agent_messages "
-            "WHERE sender_principal = ? AND status = 'queued'",
-            (sender_principal(sender),),
+            "WHERE sender_key = ? AND sender_principal = ? AND status = 'queued'",
+            (principal_key(sender_principal(sender)), sender_principal(sender)),
         )[0][0]
         if int(pending) >= MAX_QUEUED_PER_SENDER:
             raise RegistryError("too many of your messages are unacknowledged; try again later")
@@ -1062,8 +1083,13 @@ class AgentNetwork:
         self.expire_stale()
         rows = self.db.execute(
             f"SELECT {_M} FROM registry_agent_messages WHERE recipient_session = ? "
-            "AND sender_principal = ? ORDER BY created_at DESC, id LIMIT ?",
-            (_address(session_id), sender_principal(sender), limit),
+            "AND sender_key = ? AND sender_principal = ? ORDER BY created_at DESC, id LIMIT ?",
+            (
+                _address(session_id),
+                principal_key(sender_principal(sender)),
+                sender_principal(sender),
+                limit,
+            ),
         )
         return [self.public_message(self._message_row(r)) for r in rows]
 

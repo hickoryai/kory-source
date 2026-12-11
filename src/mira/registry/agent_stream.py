@@ -81,6 +81,10 @@ _DISCONNECTED = object()
 _NOT_JSON = object()
 
 
+class _TokenExpired(Exception):
+    """The token expired before or during a write."""
+
+
 def _close_for(exc: Exception) -> tuple[int, str]:
     if isinstance(exc, SessionFenced):
         return CLOSE_REPLACED, "replaced"
@@ -91,17 +95,18 @@ def _close_for(exc: Exception) -> tuple[int, str]:
 
 async def _handle_frame(
     send: Callable[[dict], Awaitable[None]], actor: Actor, session_id: str, lease: str, raw: Any
-) -> None:
+) -> dict | None:
+    """Answer one client frame. Returns the message an ``ack`` settled, if any."""
     if not isinstance(raw, dict):
         await send({"type": "error", "error": "frames are JSON objects"})
-        return
+        return None
     kind = raw.get("type")
     if kind == "ping":
         await send({"type": "pong"})
-        return
+        return None
     if kind != "ack":
         await send({"type": "error", "error": f"unknown frame type {kind!r}"})
-        return
+        return None
     args = {
         "session_id": session_id,
         "lease": lease,
@@ -115,8 +120,9 @@ async def _handle_frame(
         raise
     except RegistryError as exc:
         await send({"type": "error", "message_id": raw.get("message_id"), "error": str(exc)})
-        return
+        return None
     await send({"type": "ack_result", "message": message})
+    return message
 
 
 @router.websocket(STREAM_PATH)
@@ -152,9 +158,16 @@ async def agent_stream(ws: WebSocket) -> None:
     stopped: object | None = None
 
     async def send(frame: dict) -> None:
+        """One write, bounded by the write timeout and by the token's expiry."""
+        limit = SEND_TIMEOUT_SECONDS
+        token_left = token_exp - time.time() if token_exp else float("inf")
+        if token_left <= 0:
+            raise _TokenExpired
         try:
-            await asyncio.wait_for(ws.send_json(frame), timeout=SEND_TIMEOUT_SECONDS)
+            await asyncio.wait_for(ws.send_json(frame), timeout=min(limit, token_left))
         except TimeoutError:
+            if token_left < limit:
+                raise _TokenExpired from None
             raise WebSocketDisconnect(code=1006) from None
 
     async def read_frames() -> None:
@@ -210,17 +223,26 @@ async def agent_stream(ws: WebSocket) -> None:
         )
         last_beat = time.monotonic()
         next_poll = 0.0  # deliver what is already queued at once
-        backlog = False
+        # Messages selected by the last poll and not sent yet. Delivery pauses
+        # for client frames and resumes from here instead of selecting again;
+        # the next poll (on schedule, a notification or a heartbeat) re-checks
+        # the lease and replaces it.
+        pending: list[dict] = []
+        queued: set[str] = set()
         while True:
             if token_exp and time.time() >= token_exp:
-                close = (CLOSE_TOKEN_EXPIRED, "token expired")
-                break
+                raise _TokenExpired
             wake.clear()
             try:
                 for _ in range(FRAME_BATCH):
                     if frames.empty():
                         break
-                    await _handle_frame(send, actor, row["id"], lease, frames.get_nowait())
+                    settled = await _handle_frame(
+                        send, actor, row["id"], lease, frames.get_nowait()
+                    )
+                    if settled is not None and settled.get("status") != "queued":
+                        queued.discard(settled["id"])
+                        pending = [m for m in pending if m["id"] != settled["id"]]
                 if frames.empty() and stopped is _NOT_JSON:
                     close = (1003, "frames are JSON objects")
                     break
@@ -228,7 +250,8 @@ async def agent_stream(ws: WebSocket) -> None:
                     break
                 now = time.monotonic()
                 beat = now - last_beat >= HEARTBEAT_SECONDS
-                if beat or backlog or inbox.is_set() or now >= next_poll:
+                backlog = any(message_id not in sent for message_id in queued)
+                if beat or inbox.is_set() or now >= next_poll or (backlog and not pending):
                     inbox.clear()
                     # Fencing: the lease is checked in the same locked transaction
                     # that renews and selects messages, so an obsolete lease gets nothing.
@@ -240,32 +263,36 @@ async def agent_stream(ws: WebSocket) -> None:
                         last_beat = time.monotonic()
                         await send({"type": "heartbeat", "expires_at": step["expires_at"]})
                     # Forget messages no longer queued (acknowledged anywhere, or expired).
-                    sent &= set(step["queued"])
-                    for index, message in enumerate(step["messages"]):
-                        # Between messages, stop for a client frame (an ack for
-                        # one just sent) or a due heartbeat, after at least one
-                        # message so frames cannot starve delivery. Nothing is
-                        # sent once the token expires. What is left goes next pass.
-                        if token_exp and time.time() >= token_exp:
-                            break
-                        if index and (
-                            not frames.empty()
-                            or stopped is not None
-                            or time.monotonic() - last_beat >= HEARTBEAT_SECONDS
-                        ):
-                            break
-                        await send({"type": "message", "message": message})
-                        sent.add(message["id"])
-                    backlog = any(message_id not in sent for message_id in step["queued"])
+                    queued = set(step["queued"])
+                    sent &= queued
+                    pending = list(step["messages"])
+                delivered = 0
+                while pending:
+                    # Between messages, stop for a client frame (an ack for one
+                    # just sent) or a due heartbeat, after at least one message
+                    # so frames cannot starve delivery.
+                    if delivered and (
+                        not frames.empty()
+                        or stopped is not None
+                        or time.monotonic() - last_beat >= HEARTBEAT_SECONDS
+                    ):
+                        break
+                    message = pending.pop(0)
+                    await send({"type": "message", "message": message})
+                    sent.add(message["id"])
+                    delivered += 1
             except (SessionFenced, SessionEnded, Forbidden) as exc:
                 close = _close_for(exc)
                 break
-            if backlog or not frames.empty():
+            backlog = any(message_id not in sent for message_id in queued)
+            if pending or backlog or not frames.empty():
                 await asyncio.sleep(0)  # more work waits; let the reader run, then go on
                 continue
             due = min(next_poll, last_beat + HEARTBEAT_SECONDS) - time.monotonic()
             if due > 0:
                 await wait_for_work(due)
+    except _TokenExpired:
+        close = (CLOSE_TOKEN_EXPIRED, "token expired")
     except WebSocketDisconnect:
         pass
     finally:
