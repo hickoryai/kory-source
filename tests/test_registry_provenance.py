@@ -237,7 +237,7 @@ async def test_lifecycle_events_append_versions_events_and_attributions(reg, sto
         agent,
     )
     oid = out["object"]["id"]
-    reg.approve(oid, HUMAN)
+    reg.confirm(oid, HUMAN)
     observe_github(
         "pull_request",
         {
@@ -254,7 +254,7 @@ async def test_lifecycle_events_append_versions_events_and_attributions(reg, sto
     )
     reg.retire(oid, HUMAN)
     rows = _versions(reg, oid)
-    assert [r[1] for r in rows] == ["approved", "approved", "retired"]
+    assert [r[1] for r in rows] == ["recorded", "recorded", "retired"]
     approval_ids = json.loads(rows[0][2])
     assert len(approval_ids) == 1 and json.loads(rows[1][4])  # merge cites its own event
     assert rows[1][3] == "merged" and json.loads(rows[1][2]) == []  # merge is not approval
@@ -269,10 +269,10 @@ async def test_lifecycle_events_append_versions_events_and_attributions(reg, sto
     assert roles == [("approver", "zane", 1), ("reviewer", "zane", 3)]
     assert reg.get(oid)["decision_revision"] == 3
     ev = store.evidence_for(oid, None)
-    assert [v["approval_status"] for v in ev["versions"]] == ["approved", "approved", "retired"]
+    assert [v["approval_status"] for v in ev["versions"]] == ["recorded", "recorded", "retired"]
 
 
-async def test_supersession_activation_records_a_receipt_citing_the_approval(reg, store):
+async def test_a_persons_supersession_records_a_receipt_citing_their_action(reg, store):
     import json
 
     old = await reg.put_object(
@@ -282,12 +282,11 @@ async def test_supersession_activation_records_a_receipt_citing_the_approval(reg
         {"kind": "decision", "title": "New", "repo": REPO, "session": "s", "branch": "b2"}, HUMAN
     )
     o, n = old["object"]["id"], new["object"]["id"]
-    reg.approve(o, HUMAN)
     reg.supersede(n, o, HUMAN)
-    reg.approve(n, HUMAN)
     [rel] = reg.relationships(n, direction="out", type="supersedes")
+    assert rel["status"] == "active"
     receipts = store.relationship_evidence(rel["id"], None)
-    assert [r["stance"] for r in receipts] == ["recorded proposed", "activated by approval"]
+    assert [r["stance"] for r in receipts] == ["recorded active"]
     approval = json.loads(_versions(reg, n)[-1][2])[0]
     assert receipts[-1]["approving_evidence_id"] == approval
     assert reg.get(o)["status"] == "superseded"

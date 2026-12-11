@@ -1,7 +1,9 @@
 """The registry service: objects, relationships, lifecycle, and reads.
 
-Approval status is set by people. A merge is realization only: it never
-approves a proposal or applies a supersession (registry authority policy).
+A record is what happened, with its provenance: who said it and where. Nothing
+is proposed or awaits approval. A merge is realization only: it never makes an
+agent's record a person's and never resolves a conflict (registry authority
+policy).
 Realization is derived from branch and PR events. Confidence is recomputed on
 every write and never accepted from a caller.
 
@@ -42,7 +44,6 @@ from mira.registry.model import (
     CLAIM_KINDS,
     DELIVERY_STATES,
     EVIDENCE_RESULTS,
-    EXPIRY_DAYS,
     IMPORT_ONLY_KINDS,
     INACTIVE_REL_STATUSES,
     KINDS,
@@ -55,12 +56,16 @@ from mira.registry.model import (
     NotFound,
     RegistryError,
     compute_confidence,
+    normalize_status,
 )
 
 logger = logging.getLogger(__name__)
 
-# Bulk triage: the actions a person may apply to many proposals.
-BATCH_ACTIONS = ("approve", "reject")
+# Bulk triage: the actions a person may apply to many records. ``confirm``
+# moves a record from an agent to the person; ``retire`` withdraws it.
+BATCH_ACTIONS = ("confirm", "retire")
+# Action names from before records replaced proposals, accepted for one release.
+_LEGACY_BATCH_ACTIONS = {"approve": "confirm", "reject": "retire"}
 
 COLUMNS = (
     "id",
@@ -169,17 +174,17 @@ _CALLER_BASES = ("statement", "repository_analysis")
 # ``merged_with_conflict`` (a merge never approves).
 _OPEN_CHECKS = ("pending", "partial", "failed")
 # Who made a claim, for the dashboard filter. A person is a human author at the
-# explicit_human tier. An agent author or a bot_proposal tier is an agent. Any
+# explicit_human tier. An agent author or an agent_authored tier is an agent. Any
 # other pairing is unknown, so an agent's record never reads as a person's.
 _PERSON_SQL = "(author_kind = 'human' AND authority_tier = 'explicit_human')"
-_AGENT_SQL = "(author_kind = 'agent' OR authority_tier = 'bot_proposal')"
+_AGENT_SQL = "(author_kind = 'agent' OR authority_tier = 'agent_authored')"
 WHO_FILTERS = {
     "person": _PERSON_SQL,
     "agent": _AGENT_SQL,
     "unknown": f"(NOT {_PERSON_SQL} AND NOT {_AGENT_SQL})",
 }
 _REALIZED = ("in_progress", "submitted", "merged", "merged_with_conflict")
-# Approval queue: further-realized proposals first, because a merge already happened.
+# Conflict queue: further-realized records first, because a merge already happened.
 _REALIZATION_RANK = {
     "merged_with_conflict": 0,
     "merged": 1,
@@ -198,26 +203,28 @@ _ANCESTRY_LOCK = 1282_5002
 _LEGACY_ONLY = "corpus_id = '' AND source_system IN ({})".format(
     ", ".join(f"'{s}'" for s in _access.LEGACY_VISIBLE_SOURCES)
 )
-# A live record: proposed or approved. Superseded, retired, and rejected rows
-# are not live. Who said it, not approval, is what readers weigh.
+# A live record. Superseded and retired rows are not live. Who said it is
+# what readers weigh.
 # Owner corrections read every candidate, this many ids per query.
 CANDIDATE_CHUNK = 200
-_LIVE = "status IN ('proposed', 'approved')"
-# Keep the existing scoped path and concept exception for approved claims.
-# Verified human attribution also qualifies a proposal for that exception.
-_EXPLICIT_HUMAN = "author_kind = 'human' AND authority_tier = 'explicit_human'"
-_SCOPED_CLAIM = f"({_LIVE} AND (status = 'approved' OR ({_EXPLICIT_HUMAN})))"
+_LIVE = "status = 'recorded'"
+# A verified person's record: the explicit_human tier, which only a person's
+# own words, their own write, their confirmation or (before migration 015)
+# their approval sets. Scoped path and concept reads may surface these across
+# corpora, and an agent's record is checked against them. A bare
+# ``author_kind = 'human'`` is not enough here: an importer may run as a person.
+_EXPLICIT_HUMAN = "authority_tier = 'explicit_human'"
+_SCOPED_CLAIM = f"({_LIVE} AND {_EXPLICIT_HUMAN})"
 _TOUCH_LIVE = (
     "kind IN ('decision', 'rule', 'constraint', 'requirement') AND "
-    f"{_LIVE} AND ({_LEGACY_ONLY} OR ({_EXPLICIT_HUMAN}) "
-    "OR (status = 'approved' AND (author_kind = 'human' OR authority_tier = 'explicit_human')))"
+    f"{_LIVE} AND ({_LEGACY_ONLY} OR {_EXPLICIT_HUMAN})"
 )
 # ``_linked`` without filtering: internal callers that never return rows.
 _UNFILTERED: Any = object()
 
 AnchorLookup = Callable[[str, str], "dict | None"]
 
-# Reasons an import may retire an approved object, and so may later undo.
+# Reasons an import may retire a live object, and so may later undo.
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
 # Work fields the Linear importer writes. While Linear is authoritative an edit
 # to them through the registry would be overwritten or drift.
@@ -257,7 +264,12 @@ _STATUS_LABELS = {
 }
 # Claims a work item records. Requirements have their own section.
 _WORK_DECISION_KINDS = ("decision", "rule", "constraint")
-_WORK_DECISION_STATUSES = ("approved", "proposed")
+_WORK_DECISION_STATUSES = LIVE_STATUSES
+_WHO_T = (
+    "CASE WHEN t.author_kind = 'human' AND t.authority_tier = 'explicit_human' THEN 'person' "
+    "WHEN t.author_kind = 'agent' OR t.authority_tier = 'agent_authored' THEN 'agent' "
+    "ELSE 'unknown' END"
+)
 # A link counts on the Work page only while it is in force.
 _OPERATIVE_REL = f"r.status NOT IN ({', '.join(repr(s) for s in INACTIVE_REL_STATUSES)})"
 
@@ -271,6 +283,16 @@ def _like(value: str, pattern: str) -> bool:
 def _like_escape(text: str) -> str:
     """``text`` as a literal inside a ``LIKE ... ESCAPE '!'`` pattern."""
     return text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def is_person_record(obj: dict) -> bool:
+    """A person's record: a human author at the explicit_human tier (``_PERSON_SQL``).
+
+    Reviews label, order and score records with this rule, the same one the
+    dashboard's who filter uses. A human author at another tier, or an agent
+    author at any tier, is not a person's record.
+    """
+    return obj.get("author_kind") == "human" and obj.get("authority_tier") == "explicit_human"
 
 
 def work_status(obj: dict) -> str:
@@ -504,7 +526,6 @@ class Registry:
             obj["source_refs"] = json.loads(obj["source_refs"]) if obj["source_refs"] else {}
         except ValueError:
             obj["source_refs"] = {}
-        obj["proposal"] = obj["status"] == "proposed"
         return obj
 
     def _rel(self, row: tuple) -> dict:
@@ -526,6 +547,48 @@ class Registry:
             raise NotFound(f"no registry object {object_id}")
         return obj
 
+    def _confidence(self, obj: dict) -> float:
+        """``obj``'s confidence from its current fields (and a learned rule's weight)."""
+        score = compute_confidence(
+            status=obj["status"],
+            author_kind=obj["author_kind"],
+            realization=obj["realization"],
+            authority_tier=obj["authority_tier"],
+        )
+        if obj.get("source_system") == "mira_learned_rule":
+            rows = self.db.execute(
+                "SELECT weight FROM registry_learned_rule_weights WHERE object_id = ?",
+                (obj["id"],),
+            )
+            if rows:
+                score = round(score * float(rows[0][0]), 4)
+        return score
+
+    def refresh_confidence(self, batch: int = 1000) -> int:
+        """Store today's confidence on every row whose stored score is stale.
+
+        Confidence is computed on write, so rows written under an earlier
+        formula (approval and age before records; the person weight on any
+        human author or explicit_human tier) keep their old score until this
+        runs. It changes only ``confidence``, never ``updated_at`` or a
+        record's history. Safe to repeat. Returns the number of rows changed.
+        """
+        changed = 0
+        after = ""
+        while True:
+            rows = self._select("id > ? ORDER BY id LIMIT ?", (after, batch))
+            if not rows:
+                return changed
+            after = rows[-1]["id"]
+            for obj in rows:
+                score = self._confidence(obj)
+                if abs(score - float(obj["confidence"] or 0.0)) > 1e-9:
+                    # A write since the read already stored a current score.
+                    changed += self.db.execute_rowcount(
+                        "UPDATE registry_objects SET confidence = ? WHERE id = ? AND updated_at = ?",
+                        (score, obj["id"], obj["updated_at"]),
+                    )
+
     def _select_visible(
         self, access: AccessContext | None, where: str = "1=1", params: Iterable = ()
     ) -> list[dict]:
@@ -540,21 +603,7 @@ class Registry:
         """Persist ``obj`` with a freshly computed confidence."""
         now = self.clock()
         obj["updated_at"] = now
-        obj["confidence"] = compute_confidence(
-            status=obj["status"],
-            author_kind=obj["author_kind"],
-            realization=obj["realization"],
-            created_at=obj["created_at"],
-            restored_at=obj["restored_at"],
-            now=now,
-        )
-        if obj.get("source_system") == "mira_learned_rule":
-            rows = self.db.execute(
-                "SELECT weight FROM registry_learned_rule_weights WHERE object_id = ?",
-                (obj["id"],),
-            )
-            if rows:
-                obj["confidence"] = round(obj["confidence"] * float(rows[0][0]), 4)
+        obj["confidence"] = self._confidence(obj)
         values = [obj[c] for c in COLUMNS]
         values[COLUMNS.index("alternatives")] = (
             json.dumps(obj["alternatives"]) if obj["alternatives"] else ""
@@ -569,7 +618,6 @@ class Registry:
             self.db.execute(
                 f"UPDATE registry_objects SET {sets} WHERE id = ?", [*values[1:], obj["id"]]
             )
-        obj["proposal"] = obj["status"] == "proposed"
         return obj
 
     def _blank(self, kind: str, actor: Actor) -> dict:
@@ -579,7 +627,7 @@ class Registry:
             id=new_id(),
             kind=kind,
             scope="repo",
-            status="approved" if kind not in (*CLAIM_KINDS,) else "proposed",
+            status="recorded",
             realization="stated",
             confidence=0.0,
             author_kind=actor.kind,
@@ -793,7 +841,7 @@ class Registry:
         type: str,
         actor: Actor,
         *,
-        status: str = "proposed",
+        status: str = "active",
         new_clause: str = "",
         existing_clause: str = "",
         origin: str = "",
@@ -1094,7 +1142,8 @@ class Registry:
         evidence: Evidence | None = None,
         access: AccessContext | None = None,
     ) -> dict:
-        """Record an object. Claims start ``proposed`` and run the conflict check.
+        """Record an object as what happened. Claims run the conflict check against
+        people's records at write time and keep any conflict found with the record.
 
         An agent's claim is labelled at write time: a person's when its quote
         matches what that person said (``decision_evidence.attribute``), else
@@ -1119,9 +1168,11 @@ class Registry:
             raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
         if kind in CLAIM_KINDS:
             obj["conflict_check"] = "pending"
-            if not actor.is_human:
+            if actor.is_human:
+                obj["authority_tier"] = "explicit_human"
+            else:
                 said = decision_evidence.attribute(self, fields, evidence, access)
-                obj["authority_tier"] = "explicit_human" if said else "bot_proposal"
+                obj["authority_tier"] = "explicit_human" if said else "agent_authored"
                 if said:
                     obj.update(
                         author_kind="human",
@@ -1437,7 +1488,7 @@ class Registry:
         return ranked, remainder
 
     def live_candidate_chunks(self, obj: dict) -> Iterator[list[dict]]:
-        """Every proposed or approved claim sharing an anchor, ticket or concept with ``obj``.
+        """Every live claim sharing an anchor, ticket or concept with ``obj``.
 
         The owner-correction pass judges all of them, agent records included,
         and earlier records of the same ticket join the shared-anchor group.
@@ -1449,7 +1500,7 @@ class Registry:
         every one of them is judged anyway.
         """
         live = (
-            "status IN ('proposed', 'approved') "
+            "status = 'recorded' "
             "AND kind IN ('decision', 'rule', 'constraint', 'requirement') AND corpus_id = ?"
         )
         seen = {obj["id"]}
@@ -1489,7 +1540,7 @@ class Registry:
                 )
             )
         live_o = (
-            "o.status IN ('proposed', 'approved') "
+            "o.status = 'recorded' "
             "AND o.kind IN ('decision', 'rule', 'constraint', 'requirement') AND o.corpus_id = ?"
         )
         if obj.get("ticket"):
@@ -1558,7 +1609,7 @@ class Registry:
         new_clause: str,
         existing_clause: str,
     ) -> str:
-        """Propose a ``conflicts_with`` link for a person to review, on fresh rows.
+        """Record a ``conflicts_with`` finding for a person to answer, on fresh rows.
 
         Both records are locked in id order and re-read, as in
         :meth:`owner_supersede`. Returns ``stale`` when either no longer holds,
@@ -1578,7 +1629,7 @@ class Registry:
             ):
                 return "changed"
             if any(
-                r["target_id"] == old_id and r["status"] != "proposed"
+                r["target_id"] == old_id and r["status"] != "active"
                 for r in self.relationships(new_id, direction="out", type="conflicts_with")
             ):
                 return "answered"
@@ -1587,7 +1638,7 @@ class Registry:
                 old_id,
                 "conflicts_with",
                 actor,
-                status="proposed",
+                status="active",
                 relation=relation,
                 new_clause=new_clause,
                 existing_clause=existing_clause,
@@ -1612,7 +1663,7 @@ class Registry:
                 logger.warning("Registry conflict judge failed on %s: %s", cand["id"], exc)
                 return None
             # Keep put_object's conflict response stable. Confidence is used by
-            # the import-correction preview, not by proposal-time conflict resolution.
+            # the import-correction preview, not by write-time conflict findings.
             verdict = {key: verdict[key] for key in ("relation", "new_clause", "existing_clause")}
             return {"existing_id": cand["id"], "existing_title": cand["title"], **verdict}
 
@@ -1625,7 +1676,7 @@ class Registry:
                     j["existing_id"],
                     "conflicts_with",
                     actor,
-                    status="proposed",
+                    status="active",
                     relation=j["relation"],
                     new_clause=j["new_clause"],
                     existing_clause=j["existing_clause"],
@@ -1644,22 +1695,26 @@ class Registry:
             self._write(obj)
 
     def unresolved(self, obj: dict, access: Any = _UNFILTERED) -> list[str]:
-        """Open conflicts on this proposal. A merge with any is ``merged_with_conflict``.
+        """Open conflicts on this live record. A merge with any is ``merged_with_conflict``.
 
-        With ``access`` (a caller's view), blockers on objects the caller cannot
-        see are left out, so no hidden id is ever named.
+        A conflict is open while its ``conflicts_with`` finding is active (no
+        person answered keep or supersede) and the record it names is a live
+        person's record. With ``access`` (a caller's view), blockers on objects
+        the caller cannot see are left out, so no hidden id is ever named.
         """
-        reasons = []
+        reasons: list[str] = []
+        if obj["status"] not in LIVE_STATUSES:
+            return reasons
         if obj["conflict_check"] in _OPEN_CHECKS:
             reasons.append(f"conflict check {obj['conflict_check']}")
-        for rel in self.relationships(obj["id"], direction="out"):
-            if rel["status"] != "proposed" or rel["type"] not in ("conflicts_with", "supersedes"):
+        for rel in self.relationships(obj["id"], direction="out", type="conflicts_with"):
+            if rel["status"] != "active":
                 continue
             try:
                 target = self.get(rel["target_id"])
             except NotFound:
                 continue
-            if target["status"] != "approved":
+            if not self._live_human(target):
                 continue
             if access is not _UNFILTERED and not _access.visible(target, access):
                 continue
@@ -1682,13 +1737,25 @@ class Registry:
             if not _access.visible(target, access):
                 raise NotFound(f"no registry object {root_id}")
 
-    def _approval_affects(self, object_id: str) -> list[str]:
-        """Objects an approval of ``object_id`` would change or is blocked by."""
-        out = []
-        for rel in self.relationships(object_id, direction="out"):
-            if rel["status"] == "proposed" and rel["type"] in (*ANCESTRY_TYPES, "conflicts_with"):
-                out.append(rel["target_id"])
-        return out
+    @staticmethod
+    def _is_human(obj: dict) -> bool:
+        """A record an agent may not replace on its own: a human author or the explicit_human tier.
+
+        Broader than ``is_person_record`` on purpose. It guards replacement, so
+        a record that may be a person's gets a conflict for a person to answer.
+        """
+        return obj["author_kind"] == "human" or obj["authority_tier"] == "explicit_human"
+
+    def _live_human(self, obj: dict) -> bool:
+        return obj["status"] in LIVE_STATUSES and self._is_human(obj)
+
+    def _open_conflicts(self, object_id: str) -> list[dict]:
+        """Active ``conflicts_with`` findings from ``object_id``: no person answered them."""
+        return [
+            r
+            for r in self.relationships(object_id, direction="out", type="conflicts_with")
+            if r["status"] == "active"
+        ]
 
     def _record_prompt(self, session: str, object_id: str, candidate_id: str) -> None:
         self.db.execute(
@@ -1746,7 +1813,7 @@ class Registry:
         conflicts = []
         rows = self._select_visible(
             access,
-            "session = ? AND status = 'proposed' "
+            f"session = ? AND {_LIVE} "
             "AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
             (session,),
         )
@@ -1754,14 +1821,12 @@ class Registry:
             answer = self._answer(obj["id"], session)
             if answer is not None and answer["choice"] in ("keep", "supersede"):
                 continue
-            for rel in self.relationships(obj["id"], direction="out", type="conflicts_with"):
-                if rel["status"] != "proposed":
-                    continue
+            for rel in self._open_conflicts(obj["id"]):
                 try:
                     target = self.get(rel["target_id"])
                 except NotFound:
                     continue
-                if target["status"] != "approved" or not _access.visible(target, access):
+                if not self._live_human(target) or not _access.visible(target, access):
                     continue
                 conflicts.append(
                     {
@@ -1795,16 +1860,16 @@ class Registry:
             "by_session": sorted(by_session, key=lambda row: row["session"]),
         }
 
-    def _open_proposal(self, approved_id: str, repo: str, branch: str) -> str | None:
-        """A proposed object that already conflicts with ``approved_id`` on this branch."""
-        for rel in self.relationships(approved_id, direction="in", type="conflicts_with"):
-            if rel["status"] != "proposed":
+    def _open_conflicting(self, decision_id: str, repo: str, branch: str) -> str | None:
+        """A live record on this branch with an open conflict against ``decision_id``."""
+        for rel in self.relationships(decision_id, direction="in", type="conflicts_with"):
+            if rel["status"] != "active":
                 continue
             try:
                 src = self.get(rel["source_id"])
             except NotFound:
                 continue
-            if src["status"] != "proposed":
+            if src["status"] not in LIVE_STATUSES:
                 continue
             if repo and src["repo"].lower() != repo.lower():
                 continue
@@ -1853,7 +1918,7 @@ class Registry:
         child_brief: str = "",
         child_plan: str = "",
     ) -> dict:
-        """Judge a PR against approved decisions on the symbols it touches.
+        """Judge a PR against people's decisions on the symbols it touches.
 
         ``status`` is ``ran`` or ``not_run``. An empty candidate list is ``ran``.
         A missing judge, or any judge error, is ``not_run``. This does not write
@@ -1896,7 +1961,7 @@ class Registry:
                 "new_clause": verdict["new_clause"],
                 "existing_clause": verdict["existing_clause"],
                 "approved_id": cand["id"],
-                "proposal_id": self._open_proposal(cand["id"], repo, branch) or "",
+                "conflicting_id": self._open_conflicting(cand["id"], repo, branch) or "",
                 "path": path,
                 "line": line,
             }
@@ -1953,7 +2018,8 @@ class Registry:
 
     # ── durable lifecycle provenance ──────────────────────
 
-    _APPROVAL_EVENTS = ("approved", "approved_supersede")
+    # A person's own action on a record: its version cites the event as evidence.
+    _APPROVAL_EVENTS = ("confirmed", "resolved_supersede", "supersede_chosen")
     # Owner words on these events ask for something else (a code link, a
     # replacement that could not apply); they are not the record's approval.
     _REQUEST_EVENTS = ("anchor_linked", "supersede_requested")
@@ -2188,45 +2254,29 @@ class Registry:
             created_by=f"{actor.kind}:{actor.sub}",
         )
 
-    def approve(self, object_id: str, actor: Actor, access: AccessContext | None = None) -> dict:
-        self._require_human(actor, "approve")
-        with self._object_lock(object_id):
-            obj = self.get_visible(object_id, access)
-            # Supersession targets and blockers must all be visible to this caller.
-            self._require_affected_visible(object_id, self._approval_affects(object_id), access)
-            if obj["status"] != "proposed":
-                raise RegistryError(f"{object_id} is {obj['status']}, not proposed")
-            open_conflicts = [r for r in self.unresolved(obj) if r.startswith("conflicts_with")]
-            if open_conflicts:
-                raise RegistryError(f"resolve the conflict first: {', '.join(open_conflicts)}")
-            obj.update(
-                status="approved", status_reason="", decided_by=actor.sub, decided_at=self.clock()
-            )
-            self._write(obj)
-            approval = self._lifecycle(obj, "approved", actor)
-            self._apply_supersedes(object_id, actor, approval, access)
-            return self.get(object_id)
+    def confirm(self, object_id: str, actor: Actor, access: AccessContext | None = None) -> dict:
+        """A person takes an agent's record as their own.
 
-    def reject(
-        self,
-        object_id: str,
-        actor: Actor,
-        reason: str = "",
-        access: AccessContext | None = None,
-    ) -> dict:
-        self._require_human(actor, "reject")
+        The author becomes the person at the explicit_human tier, with a
+        ``confirmed`` lifecycle version naming them. Status, realization,
+        links and open conflicts are unchanged.
+        """
+        self._require_human(actor, "confirm")
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
-            if obj["status"] != "proposed":
-                raise RegistryError(f"{object_id} is {obj['status']}, not proposed")
+            if obj["status"] not in LIVE_STATUSES:
+                raise RegistryError(f"{object_id} is {obj['status']}, not recorded")
+            if obj["author_kind"] == "human" and obj["authority_tier"] == "explicit_human":
+                raise RegistryError(f"{object_id} is already a person's record")
             obj.update(
-                status="rejected",
-                status_reason=reason or "rejected",
+                author_kind="human",
+                author=actor.sub,
+                authority_tier="explicit_human",
                 decided_by=actor.sub,
                 decided_at=self.clock(),
             )
             self._write(obj)
-            self._lifecycle(obj, "rejected", actor)
+            self._lifecycle(obj, "confirmed", actor)
             return self.get(object_id)
 
     def batch_decision(
@@ -2237,14 +2287,15 @@ class Registry:
         reason: str = "",
         access: AccessContext | None = None,
     ) -> list[dict]:
-        """Approve or reject many proposals for one person, one record at a time.
+        """Confirm or retire many records for one person, one record at a time.
 
-        Each record goes through ``approve`` or ``reject`` under its own lock,
+        Each record goes through ``confirm`` or ``retire`` under its own lock,
         so each gets its own lifecycle version and attribution. One record's
         failure does not stop the rest; each id reports its own outcome. A
         record the caller cannot see reports the same words as a missing one.
         Any number of ids is accepted; each is read and written on its own.
         """
+        action = _LEGACY_BATCH_ACTIONS.get(action, action)
         if action not in BATCH_ACTIONS:
             raise RegistryError(f"action must be one of {', '.join(BATCH_ACTIONS)}")
         self._require_human(actor, action)
@@ -2254,10 +2305,10 @@ class Registry:
         results: list[dict] = []
         for object_id in ids:
             try:
-                if action == "approve":
-                    obj = self.approve(object_id, actor, access)
+                if action == "confirm":
+                    obj = self.confirm(object_id, actor, access)
                 else:
-                    obj = self.reject(object_id, actor, reason, access)
+                    obj = self.retire(object_id, actor, access, reason=reason)
             except (NotFound, _access.AccessDenied):
                 results.append({"id": object_id, "ok": False, "error": "not found"})
             except RegistryError as exc:
@@ -2266,32 +2317,28 @@ class Registry:
                 results.append({"id": object_id, "ok": True, "status": obj["status"]})
         return results
 
-    def retire(self, object_id: str, actor: Actor, access: AccessContext | None = None) -> dict:
+    def retire(
+        self,
+        object_id: str,
+        actor: Actor,
+        access: AccessContext | None = None,
+        *,
+        reason: str = "",
+    ) -> dict:
+        """A person withdraws a live record. It stays stored, with the reason."""
         self._require_human(actor, "retire")
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
-            if obj["status"] != "approved":
-                raise RegistryError(f"{object_id} is {obj['status']}, not approved")
+            if obj["status"] not in LIVE_STATUSES:
+                raise RegistryError(f"{object_id} is {obj['status']}, not recorded")
             obj.update(
                 status="retired",
-                status_reason="retired",
+                status_reason=reason or "retired",
                 decided_by=actor.sub,
                 decided_at=self.clock(),
             )
             self._write(obj)
             self._lifecycle(obj, "retired", actor)
-            return self.get(object_id)
-
-    def restore(self, object_id: str, actor: Actor, access: AccessContext | None = None) -> dict:
-        """Bring an expired proposal back. Its 14 days restart now."""
-        self._require_human(actor, "restore")
-        with self._object_lock(object_id):
-            obj = self.get_visible(object_id, access)
-            if obj["status"] != "rejected" or obj["status_reason"] != "expired":
-                raise RegistryError(f"{object_id} did not expire")
-            obj.update(status="proposed", status_reason="", restored_at=self.clock())
-            self._write(obj)
-            self._lifecycle(obj, "restored", actor)
             return self.get(object_id)
 
     def supersede(
@@ -2303,17 +2350,16 @@ class Registry:
         *,
         owner: Evidence | None = None,
     ) -> dict:
-        """``new_id`` replaces ``old_id``.
+        """``new_id`` replaces ``old_id``. The link is active when it is written.
 
-        A proposal is replaced now: retired if it never reached code, else
-        superseded. An approved object is superseded only when the new one is
-        approved; until then the link is proposed and blocks approval. The
-        cycle check covers the union of ``supersedes`` and ``corrects``.
-
-        With ``owner`` (the owner's own words asking for it), the link is
-        active and the old record is replaced now, even while the new one is
-        proposed; the new record keeps its status. The owner's matched message
-        is the approval of the link and of the replaced record's new version.
+        An agent's record never silently replaces a person's. The old record is
+        superseded now when it is an agent's own record, when a person makes the
+        call, when the new record is a person's, or with ``owner`` (the owner's
+        own words asking for it; the message is the evidence of the link and of
+        the replaced record's new version). A person's call is recorded as a
+        ``supersede_chosen`` version on the new record and cited by the link. Otherwise nothing is replaced and
+        an open ``conflicts_with`` finding is recorded for a person to answer.
+        The cycle check covers the union of ``supersedes`` and ``corrects``.
         """
         return self._ancestry_link(new_id, old_id, "supersedes", actor, access, owner)
 
@@ -2337,63 +2383,74 @@ class Registry:
             for o in (new, old):
                 if o["kind"] not in CLAIM_KINDS:
                     raise RegistryError(f"{o['id']} is a {o['kind']}; only claims supersede")
-            if old["status"] not in ("proposed", "approved"):
+            if old["status"] not in LIVE_STATUSES:
                 raise RegistryError(f"{old_id} is already {old['status']}")
-            if new["status"] not in ("proposed", "approved"):
+            if new["status"] not in LIVE_STATUSES:
                 raise RegistryError(f"{new_id} is {new['status']}")
-            # The owner's own words replace the old record now, whatever the new
-            # record's status; the new record keeps its own status.
+            # Protect any record a person may have written; only a verified
+            # person's newer record (explicit_human) replaces one on its own.
             applied = (
-                old["status"] == "proposed" or new["status"] == "approved" or owner is not None
+                owner is not None
+                or actor.is_human
+                or not self._is_human(old)
+                or new["authority_tier"] == "explicit_human"
             )
-            with self._ancestry_guard():
+            if not applied:
+                # An agent asked to replace a person's record: record the conflict.
+                verb = "correct" if type == "corrects" else "supersede"
                 self._add_rel(
-                    new_id, old_id, type, actor, status="active" if applied else "proposed"
+                    new_id,
+                    old_id,
+                    "conflicts_with",
+                    actor,
+                    status="active",
+                    relation="reverses",
+                    new_clause=f"{new_id} would {verb} {old_id}",
                 )
-                # Approval of an applied edge is the newer side's own approval, or
-                # the owner's own words asking for it.
-                approval = self._latest_approval(new_id) if applied else ""
+                self._rel_receipt(
+                    new_id,
+                    old_id,
+                    "conflicts_with",
+                    actor,
+                    f"{verb} of a person's record recorded as a conflict",
+                )
+                return {"new": self.get(new_id), "old": self.get(old_id), "applied": False}
+            with self._ancestry_guard():
+                self._add_rel(new_id, old_id, type, actor, status="active")
+                approval = ""
+                if owner is None and actor.is_human:
+                    # A person made the call: their action is the link's evidence.
+                    approval = self._lifecycle(new, "supersede_chosen", actor)
                 if owner is not None:
                     self._replace(old, actor, owner)
                     # A concurrent retirement stands; the words still go on record.
                     approval = self._current_words(old_id) or self._owner_approved(
                         self.get(old_id), "supersede_requested", actor, owner
                     )
-                self._rel_receipt(
-                    new_id,
-                    old_id,
-                    type,
-                    actor,
-                    f"recorded {'active' if applied else 'proposed'}",
-                    approval,
-                )
-                if applied and owner is None:
+                self._rel_receipt(new_id, old_id, type, actor, "recorded active", approval)
+                if owner is None:
                     self._replace(old, actor)
-            return {"new": self.get(new_id), "old": self.get(old_id), "applied": applied}
+            return {"new": self.get(new_id), "old": self.get(old_id), "applied": True}
 
     def _replace(self, old: dict | str, actor: Actor, owner: Evidence | None = None) -> None:
         """Supersede ``old`` from its current row, never from a caller's snapshot.
 
         Locks the target, re-reads it, and changes it only if it is still
-        proposed or approved, so a concurrent retirement or rejection stands.
+        live, so a concurrent retirement stands.
         """
         old_id = old if isinstance(old, str) else old["id"]
         with self._object_lock(old_id):
             fresh = self.get(old_id)
-            if fresh["status"] not in ("proposed", "approved"):
+            if fresh["status"] not in LIVE_STATUSES:
                 return
-            if fresh["status"] == "proposed" and fresh["realization"] == "stated":
-                fresh.update(status="retired", status_reason="superseded_before_realization")
-            else:
-                fresh.update(status="superseded", status_reason="superseded")
+            fresh.update(status="superseded", status_reason="superseded")
             self._write(fresh)
             self._lifecycle(fresh, fresh["status_reason"], actor, owner)
 
     def _latest_approval(self, object_id: str) -> str:
-        """The newest approval-event evidence id for an object, or ``''``."""
+        """The newest evidence id a person's action or words left on an object, or ``''``."""
         rows = self.db.execute(
             "SELECT approval_evidence FROM registry_decision_versions WHERE object_id = ? "
-            "AND approval_status = 'approved' "
             "AND approval_evidence <> '' AND approval_evidence <> '[]' "
             "ORDER BY revision DESC LIMIT 1",
             (object_id,),
@@ -2406,33 +2463,6 @@ class Registry:
             return ""
         return ids[-1] if ids else ""
 
-    def _apply_supersedes(
-        self, new_id: str, actor: Actor, approval: str = "", access: Any = _UNFILTERED
-    ) -> None:
-        """A person approved ``new_id``: its proposed ancestry edges take effect.
-
-        Every target must be visible to the caller; callers check this before
-        writing, and this re-check runs before any edge or target changes.
-        """
-        self._require_human(actor, "apply a supersession")
-        if access is not _UNFILTERED:
-            targets = [
-                r["target_id"]
-                for t in ANCESTRY_TYPES
-                for r in self.relationships(new_id, direction="out", type=t)
-                if r["status"] == "proposed"
-            ]
-            self._require_affected_visible(new_id, targets, access)
-        for type in ANCESTRY_TYPES:
-            for rel in self.relationships(new_id, direction="out", type=type):
-                if rel["status"] != "proposed":
-                    continue
-                self._replace(rel["target_id"], actor)
-                self._set_rel_status(new_id, rel["target_id"], type, "active", actor.sub)
-                self._rel_receipt(
-                    new_id, rel["target_id"], type, actor, "activated by approval", approval
-                )
-
     def resolve_conflict(
         self,
         object_id: str,
@@ -2442,52 +2472,45 @@ class Registry:
         *,
         owner: Evidence | None = None,
     ) -> dict:
-        """A person answers keep, supersede, or defer for this proposal's session.
+        """A person answers keep, supersede, or defer for this record's session.
 
-        With ``owner``, the owner's matched message is stored as the approval
-        on each record the answer changes. Defer changes no record.
+        keep retires this record and leaves the existing one in force.
+        supersede replaces the existing record with this one. With ``owner``,
+        the owner's matched message is stored as the evidence on each record
+        the answer changes. Defer changes no record.
         """
         if not actor.is_human:
             raise Forbidden("resolve_conflict needs a person; an agent token cannot answer")
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
             if actor.sub == obj["author"]:
-                raise Forbidden("the author of a proposal cannot resolve its conflict")
+                raise Forbidden("the author of a record cannot resolve its conflict")
             if choice not in ("keep", "supersede", "defer"):
                 raise RegistryError("choice must be keep, supersede, or defer")
-            if obj["status"] != "proposed":
-                raise RegistryError(f"{object_id} is {obj['status']}, not proposed")
-            conflicts = [
-                r
-                for r in self.relationships(object_id, direction="out", type="conflicts_with")
-                if r["status"] == "proposed"
-            ]
+            if obj["status"] not in LIVE_STATUSES:
+                raise RegistryError(f"{object_id} is {obj['status']}, not recorded")
+            conflicts = self._open_conflicts(object_id)
             if not conflicts:
-                raise RegistryError("no proposed conflict to answer")
-            # Every object the answer touches (conflict targets, and for supersede
-            # any other proposed ancestry target) must be visible to this caller.
-            self._require_affected_visible(
-                object_id,
-                [r["target_id"] for r in conflicts] + self._approval_affects(object_id),
-                access,
-            )
+                raise RegistryError("no open conflict to answer")
+            # Every object the answer touches must be visible to this caller.
+            self._require_affected_visible(object_id, [r["target_id"] for r in conflicts], access)
             now = self.clock()
             if choice == "defer":
-                # The object stays proposed and the conflict stays open for merge.
-                # The answer is recorded for this object's session only. Defer does
-                # not clear session_conflicts, so push stays blocked.
+                # The record and its conflict stay open for merge. The answer is
+                # recorded for this object's session only. Defer does not clear
+                # session_conflicts, so push stays blocked.
                 self._record_answer(object_id, obj["session"], "defer", actor)
                 return self.get(object_id)
             self._record_answer(object_id, obj["session"], choice, actor)
             if choice == "keep":
                 obj.update(
-                    status="rejected",
-                    status_reason="conflicts_with_approved",
+                    status="retired",
+                    status_reason="conflicts_with_existing",
                     decided_by=actor.sub,
                     decided_at=now,
                 )
                 self._write(obj)
-                self._lifecycle(obj, "rejected_keep_existing", actor, owner)
+                self._lifecycle(obj, "retired_keep_existing", actor, owner)
                 words = self._current_words(object_id) if owner else ""
                 for r in conflicts:
                     self._set_rel_status(
@@ -2498,13 +2521,13 @@ class Registry:
                     )
                 return self.get(object_id)
 
-            obj.update(status="approved", status_reason="", decided_by=actor.sub, decided_at=now)
+            obj.update(decided_by=actor.sub, decided_at=now)
             if obj["realization"] == "merged_with_conflict":
                 obj["realization"] = "merged"
             if obj["conflict_check"] in _OPEN_CHECKS:
                 obj["conflict_check"] = "done"
             self._write(obj)
-            approval = self._lifecycle(obj, "approved_supersede", actor, owner)
+            approval = self._lifecycle(obj, "resolved_supersede", actor, owner)
             words = self._current_words(object_id) if owner else ""
             for r in conflicts:
                 target = r["target_id"]
@@ -2516,74 +2539,242 @@ class Registry:
                 )
                 self._add_rel(object_id, target, "supersedes", actor)
                 self._rel_receipt(
-                    object_id, target, "supersedes", actor, "approved supersession", approval
+                    object_id, target, "supersedes", actor, "supersession chosen", approval
                 )
                 # Re-read under the target's lock: a concurrent retirement stands.
                 with self._object_lock(target):
                     old = self.get(target)
-                    if old["status"] in ("approved", "proposed"):
+                    if old["status"] in LIVE_STATUSES:
                         old.update(status="superseded", status_reason="superseded")
                         self._write(old)
                         self._lifecycle(old, "superseded", actor, owner)
-            self._apply_supersedes(object_id, actor, approval, access)
             return self.get(object_id)
 
-    def expire(self) -> list[str]:
-        """Reject live agent proposals that reached no merge within 14 days.
+    _EXPIRED = (
+        "status IN ('rejected', 'retired') AND status_reason = 'expired' "
+        "AND kind IN ('decision', 'rule', 'constraint', 'requirement')"
+    )
+    _RECOVERED_EVENT = "recovered_from_expiry"
 
-        Only proposals made in the registry itself (no ``source_system``) expire,
-        aged from their creation or their latest restore. Imported history and
-        rules mirrored from their rule files never expire: they stay proposed
-        until a person approves or rejects them.
+    def recover_expired(self, batch: int = 500) -> dict:
+        """Give every claim the former 14-day expiry rejected the state it would have had.
+
+        No person rejected these rows; automation did. Each becomes a live
+        ``recorded`` record, or ``superseded`` when an active ``supersedes`` /
+        ``corrects`` link points at it or a later live record of the same source
+        passage replaced it. Authorship is unchanged: a person's row stays a
+        person's, an agent's stays an agent's. Conflict findings recorded on
+        it stay with it in the conflict system. Each row gets one
+        ``recovered_from_expiry`` lifecycle version. A row a person retired or
+        rejected keeps its state. Safe to repeat: a recovered row no longer
+        matches. Returns ``{"recorded": n, "superseded": n, "by_source": {..}}``.
         """
-        cutoff = self.clock() - EXPIRY_DAYS * _DAY
-        stale = self._select(
-            "status = 'proposed' AND author_kind = 'agent' AND source_system = '' "
-            "AND realization IN ('stated', 'in_progress', 'abandoned') "
-            "AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
-            "AND (CASE WHEN restored_at > created_at THEN restored_at ELSE created_at END) <= ?",
-            (cutoff,),
-        )
-        expired: list[str] = []
-        for listed in stale:
-            with self._object_lock(listed["id"]):
-                obj = self.get(listed["id"])  # re-read: a person may have acted since
-                if not self._expirable(obj, cutoff):
-                    continue
-                obj.update(status="rejected", status_reason="expired", decided_at=self.clock())
-                self._write(obj)
-                self._lifecycle(obj, "expired", None)
-                expired.append(obj["id"])
-        return expired
+        out: dict[str, Any] = {"recorded": 0, "superseded": 0, "by_source": {}}
+        while True:
+            listed = self._select(f"{self._EXPIRED} ORDER BY id LIMIT ?", (batch,))
+            if not listed:
+                return out
+            for row in listed:
+                with self._object_lock(row["id"]):
+                    obj = self.get(row["id"])  # re-read: a person may have acted since
+                    if obj["status"] not in ("rejected", "retired") or (
+                        obj["status_reason"] != "expired"
+                    ):
+                        continue
+                    if self._replaced(obj):
+                        obj.update(status="superseded", status_reason="superseded")
+                    else:
+                        obj.update(status="recorded", status_reason="")
+                    self._write(obj)
+                    self._lifecycle(obj, self._RECOVERED_EVENT, None)
+                    out[obj["status"]] += 1
+                    source = obj["source_system"] or "registry"
+                    out["by_source"][source] = out["by_source"].get(source, 0) + 1
 
-    @staticmethod
-    def _expirable(obj: dict, cutoff: float) -> bool:
-        return (
-            obj["status"] == "proposed"
-            and obj["author_kind"] == "agent"
-            and not obj["source_system"]
-            and obj["realization"] in ("stated", "in_progress", "abandoned")
-            and obj["kind"] in CLAIM_KINDS
-            and max(obj["created_at"], obj["restored_at"]) <= cutoff
-        )
+    def _replaced(self, obj: dict) -> bool:
+        """Whether something newer already replaced ``obj``, as if it had never expired.
 
-    def refresh_confidence(self) -> int:
-        """Recompute age-dependent confidence for open proposals."""
-        count = 0
-        for listed in self._select("status = 'proposed'"):
-            with self._object_lock(listed["id"]):
-                obj = self.get(listed["id"])  # never write back a stale snapshot
-                if obj["status"] != "proposed":
+        An active ``supersedes`` / ``corrects`` link into it, or a later live
+        record of the same source passage (an imported ``identity:hash``
+        source id whose identity matches and whose text hash differs).
+        """
+        for type in ANCESTRY_TYPES:
+            if any(
+                r["status"] == "active"
+                for r in self.relationships(obj["id"], direction="in", type=type)
+            ):
+                return True
+        system, source_id = obj["source_system"], obj["source_id"]
+        match = re.fullmatch(r"(?P<identity>.+):[0-9a-f]{16}", source_id or "")
+        if not system or not match:
+            return False
+        identity = _like_escape(match["identity"])
+        later = self.db.execute(
+            "SELECT 1 FROM registry_objects WHERE source_system = ? AND source_id LIKE ? "
+            "ESCAPE '!' AND source_id <> ? AND id <> ? AND created_at > ? AND kind = ? "
+            # A later row the expiry also caught counts: recovery brings it back too.
+            f"AND ({_LIVE} OR (status IN ('rejected', 'retired') AND status_reason = 'expired')) "
+            "LIMIT 1",
+            (system, f"{identity}:%", source_id, obj["id"], obj["created_at"], obj["kind"]),
+        )
+        return bool(later)
+
+    def expiry_recovery_counts(self) -> dict:
+        """Rows the former expiry still holds, and rows recovered, by source system and state."""
+        remaining: dict[str, int] = {}
+        for system, count in self.db.execute(
+            f"SELECT source_system, COUNT(*) FROM registry_objects WHERE {self._EXPIRED} "
+            "GROUP BY source_system"
+        ):
+            remaining[system or "registry"] = int(count)
+        suffix = f":{self._RECOVERED_EVENT}"
+        ids = [
+            str(r[0])[: -len(suffix)]
+            for r in self.db.execute(
+                "SELECT DISTINCT source_id FROM registry_source_revisions "
+                "WHERE source_system = 'registry' AND source_type = 'registry_lifecycle_event' "
+                "AND source_id LIKE ?",
+                (f"%{suffix}",),
+            )
+        ]
+        recovered: dict[str, dict[str, int]] = {}
+        for start in range(0, len(ids), _IN_BATCH):
+            chunk = ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in chunk)
+            for system, status, count in self.db.execute(
+                "SELECT source_system, status, COUNT(*) FROM registry_objects "
+                f"WHERE id IN ({marks}) GROUP BY source_system, status",
+                chunk,
+            ):
+                by = recovered.setdefault(system or "registry", {})
+                by[status] = by.get(status, 0) + int(count)
+        return {"still_expired": remaining, "recovered": recovered}
+
+    _APPROVED_MARK = "approved_before_records"
+    # Lifecycle events the old approve() and resolve_conflict(supersede) routes wrote.
+    # Both required a person; merged_pr auto-approval, imports and source
+    # restores never wrote them.
+    _PERSON_APPROVAL_EVENTS = ("approved", "approved_supersede")
+    _TIER_EVENT = "tier_from_person_approval"
+
+    def settle_approved_tiers(self, batch: int = 500) -> dict:
+        """Give the explicit_human tier to claims a person approved before records.
+
+        Migration 015 marks claim rows that were ``approved`` with status
+        reason ``approved_before_records`` and keeps their author and tier.
+        Here a marked row becomes ``explicit_human`` only when a person
+        approved it through the registry: a ``registry_lifecycle_event`` for
+        ``approved`` or ``approved_supersede`` whose actor is a person. Each
+        upgraded row gets one lifecycle version naming it. ``decided_by`` alone
+        is not evidence (history imports set it to a session id), nor is
+        ``approved`` (merged_pr auto-approval, review-learning rules and source
+        restores set it with no person). Every marked row then loses the mark.
+        Safe to repeat. Returns ``{"explicit_human": n, "unchanged": n}``.
+        """
+        out = {"explicit_human": 0, "unchanged": 0}
+        while True:
+            listed = self._select(
+                "status_reason = ? ORDER BY id LIMIT ?", (self._APPROVED_MARK, batch)
+            )
+            if not listed:
+                return out
+            for row in listed:
+                with self._object_lock(row["id"]):
+                    obj = self.get(row["id"])  # re-read: a person may have acted since
+                    if obj["status_reason"] != self._APPROVED_MARK:
+                        continue
+                    obj["status_reason"] = ""
+                    upgrade = (
+                        obj["authority_tier"] != "explicit_human"
+                        and obj["status"] in LIVE_STATUSES
+                        and self._person_approved(obj["id"])
+                    )
+                    if upgrade:
+                        obj["authority_tier"] = "explicit_human"
+                    self._write(obj)
+                    if upgrade:
+                        self._lifecycle(obj, self._TIER_EVENT, None)
+                    out["explicit_human" if upgrade else "unchanged"] += 1
+
+    def _person_approved(self, object_id: str) -> bool:
+        """Whether a person approved ``object_id`` through the registry's approve routes."""
+        for event in self._PERSON_APPROVAL_EVENTS:
+            for (labels,) in self.db.execute(
+                "SELECT source_labels FROM registry_source_revisions "
+                "WHERE source_system = 'registry' AND source_type = 'registry_lifecycle_event' "
+                "AND source_id = ?",
+                (f"{object_id}:{event}",),
+            ):
+                try:
+                    stated = json.loads(labels or "{}")
+                except ValueError:
                     continue
-                self._write(obj)
-                count += 1
-        return count
+                if (
+                    isinstance(stated, dict)
+                    and stated.get("event") == event
+                    and str(stated.get("actor", "")).startswith("human:")
+                ):
+                    return True
+        return False
+
+    def settle_waiting_links(self) -> int:
+        """Settle ancestry links that waited for an approval before records replaced proposals.
+
+        Migration 015 marks them ``withdrawn`` with relation ``awaiting_person``.
+        Each is applied now when the older record is an agent's own, or becomes
+        an open ``conflicts_with`` finding when it is a person's. Returns the
+        number settled; safe to run repeatedly.
+        """
+        system = Actor("agent", "registry-migration")
+        rows = self.db.execute(
+            f"SELECT {', '.join(_REL_COLS)} FROM registry_relationships "
+            "WHERE status = 'withdrawn' AND relation = 'awaiting_person' "
+            "AND type IN ('supersedes', 'corrects') ORDER BY created_at, id"
+        )
+        settled = 0
+        for rel in (self._rel(r) for r in rows):
+            new_id, old_id, type = rel["source_id"], rel["target_id"], rel["type"]
+            self._set_rel_status(new_id, old_id, type, "withdrawn", "registry-migration")
+            self.db.execute(
+                "UPDATE registry_relationships SET relation = '' "
+                "WHERE source_id = ? AND target_id = ? AND type = ?",
+                (new_id, old_id, type),
+            )
+            try:
+                new, old = self.get(new_id), self.get(old_id)
+            except NotFound:
+                settled += 1
+                continue
+            if new["status"] in LIVE_STATUSES and old["status"] in LIVE_STATUSES:
+                try:
+                    if self._is_human(old) and new["authority_tier"] != "explicit_human":
+                        verb = "correct" if type == "corrects" else "supersede"
+                        self._add_rel(
+                            new_id,
+                            old_id,
+                            "conflicts_with",
+                            system,
+                            status="active",
+                            relation="reverses",
+                            new_clause=f"{new_id} would {verb} {old_id}",
+                        )
+                        self._rel_receipt(
+                            new_id, old_id, "conflicts_with", system, "recorded as a conflict"
+                        )
+                    else:
+                        self._add_rel(new_id, old_id, type, system, status="active")
+                        self._rel_receipt(new_id, old_id, type, system, "recorded active")
+                        self._replace(old, system)
+                except RegistryError as exc:
+                    logger.warning("Could not settle %s %s %s: %s", new_id, type, old_id, exc)
+            settled += 1
+        return settled
 
     # ── realization ───────────────────────────────────────────────────
 
     def _on_branch(self, repo: str, branch: str) -> list[dict]:
         return self._select(
-            "LOWER(repo) = ? AND branch = ? AND status IN ('proposed', 'approved') "
+            "LOWER(repo) = ? AND branch = ? AND status = 'recorded' "
             "AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
             (repo.lower(), branch),
         )
@@ -2606,7 +2797,7 @@ class Registry:
         return (
             obj["repo"].lower() == repo.lower()
             and obj["branch"] == branch
-            and obj["status"] in ("proposed", "approved")
+            and obj["status"] in LIVE_STATUSES
             and obj["kind"] in CLAIM_KINDS
         )
 
@@ -2674,7 +2865,7 @@ class Registry:
             marks = ", ".join("?" for _ in chunk)
             listed_rows += self._select(
                 f"LOWER(repo) = ? AND session IN ({marks}) "  # noqa: S608
-                "AND status IN ('proposed', 'approved') "
+                "AND status = 'recorded' "
                 "AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
                 "AND realization NOT IN ('merged', 'merged_with_conflict')",
                 (repo.lower(), *chunk),
@@ -2722,7 +2913,7 @@ class Registry:
         return (
             obj["repo"].lower() == repo.lower()
             and obj["session"] in sessions
-            and obj["status"] in ("proposed", "approved")
+            and obj["status"] in LIVE_STATUSES
             and obj["kind"] in CLAIM_KINDS
         )
 
@@ -2751,10 +2942,10 @@ class Registry:
     def _merge(self, obj: dict) -> None:
         """A merge records realization only (registry authority policy).
 
-        It never approves a proposal and never applies a proposed supersession:
-        a merged PR is not evidence that a person approved the decision in it.
+        It never makes an agent's record a person's and never resolves a
+        conflict: a merged PR is not evidence that a person stands behind it.
         """
-        if obj["status"] == "proposed" and self.unresolved(obj):
+        if self.unresolved(obj):
             obj["realization"] = "merged_with_conflict"
             return
         obj["realization"] = "merged"
@@ -2771,7 +2962,7 @@ class Registry:
             "concepts": [c["title"] for c in self._linked(object_id, "belongs_to", access=access)],
             "relationships": rels,
             "conflicts": [c for c in self.conflict_views(obj) if c["target_id"] in visible_ids],
-            "unresolved": self.unresolved(obj, access) if obj["status"] == "proposed" else [],
+            "unresolved": self.unresolved(obj, access),
         }
 
     def search(
@@ -2828,8 +3019,8 @@ class Registry:
     ) -> tuple[list[dict], bool]:
         """Return matching registry items and whether more matches exist.
 
-        Concept and symbol never match prose. Without ``statuses`` only
-        proposed and approved records match; pass statuses to read history.
+        Concept and symbol never match prose. Without ``statuses`` only live
+        records match; pass statuses to read history.
 
         ``match="all"`` requires every query word. That is the default, and
         the review tool keeps it. ``match="any"`` keeps a row when one word
@@ -2936,7 +3127,7 @@ class Registry:
         else:
             where.append("kind NOT IN ('concept', 'verification_evidence')")
         # Without an explicit status only records that can still hold match.
-        st = list(statuses or LIVE_STATUSES)
+        st = list(dict.fromkeys(normalize_status(s) for s in (statuses or LIVE_STATUSES)))
         where.append(f"status IN ({', '.join('?' for _ in st)})")
         params += st
         if who:
@@ -2988,9 +3179,11 @@ class Registry:
         """Tile counts and repository choices for the dashboard Decisions page.
 
         Counts cover decisions, rules, constraints and requirements the caller
-        can see. ``open_conflicts`` counts visible proposals with an open
-        conflict check or a proposed conflict or supersession against a visible
-        approved record, the same test ``unresolved`` applies to one record.
+        can see. ``recorded`` counts every live record, split into
+        ``by_person`` and ``by_agent``. ``open_conflicts`` counts visible live
+        records with an open conflict check or an active conflict finding
+        against a visible live person's record, the same test ``unresolved``
+        applies to one record.
         """
         pred, pparams = _access.visible_sql(access)
         claim_marks = ", ".join("?" for _ in CLAIM_KINDS)
@@ -3006,13 +3199,14 @@ class Registry:
         check_marks = ", ".join("?" for _ in _OPEN_CHECKS)
         conflict_rows = self.db.execute(
             f"SELECT COUNT(*) FROM registry_objects o WHERE {o_pred} "
-            f"AND o.kind IN ({claim_marks}) AND o.status = 'proposed' "
+            f"AND o.kind IN ({claim_marks}) AND o.status = 'recorded' "
             f"AND (o.conflict_check IN ({check_marks}) OR EXISTS ("
             "SELECT 1 FROM registry_relationships r "
             "JOIN registry_objects t ON t.id = r.target_id "
-            "WHERE r.source_id = o.id AND r.status = 'proposed' "
-            "AND r.type IN ('conflicts_with', 'supersedes') "
-            f"AND t.status = 'approved' AND {t_pred}))",
+            "WHERE r.source_id = o.id AND r.status = 'active' "
+            "AND r.type = 'conflicts_with' AND t.status = 'recorded' "
+            "AND (t.author_kind = 'human' OR t.authority_tier = 'explicit_human') "
+            f"AND {t_pred}))",
             [*o_params, *CLAIM_KINDS, *_OPEN_CHECKS, *t_params],
         )
         repos = [
@@ -3023,10 +3217,19 @@ class Registry:
                 [*pparams, *CLAIM_KINDS],
             )
         ]
+        who_counts = {}
+        for who in ("person", "agent"):
+            rows = self.db.execute(
+                f"SELECT COUNT(*) FROM registry_objects WHERE {pred} "
+                f"AND kind IN ({claim_marks}) AND {_LIVE} AND {WHO_FILTERS[who]}",
+                [*pparams, *CLAIM_KINDS],
+            )
+            who_counts[who] = int(rows[0][0]) if rows else 0
         return {
             "by_status": by_status,
-            "in_effect": by_status["approved"],
-            "proposed": by_status["proposed"],
+            "recorded": by_status["recorded"],
+            "by_person": who_counts["person"],
+            "by_agent": who_counts["agent"],
             "superseded": by_status["superseded"],
             "open_conflicts": int(conflict_rows[0][0]) if conflict_rows else 0,
             "repos": repos,
@@ -3101,7 +3304,7 @@ class Registry:
             f"SELECT rel.{local_endpoint}, rel.{other_endpoint}, rel.status "
             "FROM registry_relationships rel "
             f"WHERE rel.{local_endpoint} IN ({marks}) AND rel.type = 'supersedes' "
-            "AND rel.status IN ('active', 'proposed') "
+            "AND rel.status = 'active' "
             "AND EXISTS (SELECT 1 FROM registry_objects other "
             f"WHERE other.id = rel.{other_endpoint} AND {visible}) "
             "ORDER BY rel.created_at, rel.id",
@@ -3165,16 +3368,16 @@ class Registry:
         *,
         symbols: Iterable[str] = (),
         concepts: Iterable[str] = (),
-        include_proposals: bool = True,
+        include_agent_records: bool = True,
         access: AccessContext | None = None,
     ) -> list[dict]:
-        """Claims on these files, symbols, or concepts, plus org-scope rules, by confidence.
+        """Live claims on these files, symbols, or concepts, plus org-scope rules, by confidence.
 
-        Scoped lookups can include approved claims and live verified human
-        claims from protected corpora. Unscoped reads still use normal corpus
-        access.
+        Scoped lookups can include live people's claims from protected
+        corpora. Unscoped reads still use normal corpus access. With
+        ``include_agent_records`` false, only people's records are returned.
         """
-        statuses = ("approved", "proposed") if include_proposals else ("approved",)
+        statuses = LIVE_STATUSES
         ids = list(self.objects_on_paths(repo, paths, symbols)) if repo else []
         for c in concepts:
             ids += self.concept_members(c)
@@ -3184,12 +3387,11 @@ class Registry:
                 obj = self.get(oid)
             except NotFound:
                 continue
-            touched = obj["status"] == "approved" or (
-                obj["author_kind"] == "human" and obj["authority_tier"] == "explicit_human"
-            )
+            touched = obj["authority_tier"] == "explicit_human"
             if (
                 obj["kind"] in CLAIM_KINDS
                 and obj["status"] in statuses
+                and (include_agent_records or is_person_record(obj))
                 and (_access.visible(obj, access) or touched)
             ):
                 found[oid] = obj
@@ -3197,11 +3399,12 @@ class Registry:
         for obj in self._select_visible(
             access, f"scope = 'org' AND kind = 'rule' AND status IN ({marks})", statuses
         ):
-            found.setdefault(obj["id"], obj)
+            if include_agent_records or is_person_record(obj):
+                found.setdefault(obj["id"], obj)
         out = sorted(found.values(), key=lambda o: (-o["confidence"], o["created_at"]))
         for obj in out:
             obj["anchors"] = self.anchors(obj["id"])
-            obj["unresolved"] = self.unresolved(obj, access) if obj["status"] == "proposed" else []
+            obj["unresolved"] = self.unresolved(obj, access)
         return out
 
     def work_context(self, work_id: str, access: AccessContext | None = None) -> dict:
@@ -3291,30 +3494,28 @@ class Registry:
         }
 
     def queue(self, access: AccessContext | None = None) -> list[dict]:
-        """Proposals for review: unresolved conflicts first, then realization, then age."""
+        """Live records with an open conflict a person can answer, merged ones first, then age."""
         rows = self._select_visible(
             access,
-            "status = 'proposed' AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
+            f"{_LIVE} AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
         )
+        open_rows = []
         for obj in rows:
             obj["unresolved"] = self.unresolved(obj, access)
             obj["conflicts"] = [
                 c
                 for c in self.conflict_views(obj)
-                if c["status"] == "proposed" and self._visible_id(c["target_id"], access)
+                if c["status"] == "active" and self._visible_id(c["target_id"], access)
             ]
+            if obj["unresolved"] or obj["realization"] == "merged_with_conflict":
+                open_rows.append(obj)
         return sorted(
-            rows,
+            open_rows,
             key=lambda o: (
                 0 if o["unresolved"] or o["realization"] == "merged_with_conflict" else 1,
                 _REALIZATION_RANK.get(o["realization"], 9),
                 o["created_at"],
             ),
-        )
-
-    def expired(self, access: AccessContext | None = None) -> list[dict]:
-        return self._select_visible(
-            access, "status = 'rejected' AND status_reason = 'expired' ORDER BY decided_at DESC"
         )
 
     def concepts(self, access: AccessContext | None = None) -> list[dict]:
@@ -3495,8 +3696,8 @@ class Registry:
             w["status_label"] = work_status_label(w)
             found = decisions.get(w["id"], {})
             w["decision_counts"] = {
-                "in_effect": sum(1 for st in found.values() if st == "approved"),
-                "proposed": sum(1 for st in found.values() if st == "proposed"),
+                "by_person": sum(1 for who in found.values() if who == "person"),
+                "by_agent": sum(1 for who in found.values() if who == "agent"),
             }
             w["blocked"] = bool(blockers.get(w["id"]))
         return rows
@@ -3504,7 +3705,7 @@ class Registry:
     def _work_decision_ids(
         self, works: list[dict], access: AccessContext | None
     ) -> dict[str, dict[str, str]]:
-        """Live claims each work records, by id with status.
+        """Live claims each work records, by id with who said it (person or agent).
 
         A claim belongs to work through a ``records`` link, or by naming the
         work's ticket in its own ``ticket`` field.
@@ -3520,7 +3721,7 @@ class Registry:
             batch = ids[start : start + _IN_BATCH]
             marks = ", ".join("?" for _ in batch)
             for source, target, status in self.db.execute(
-                "SELECT r.source_id, t.id, t.status FROM registry_relationships r "
+                f"SELECT r.source_id, t.id, {_WHO_T} FROM registry_relationships r "
                 "JOIN registry_objects t ON t.id = r.target_id "
                 f"WHERE r.type = 'records' AND {_OPERATIVE_REL} AND r.source_id IN ({marks}) "
                 f"AND t.status IN ({statuses}) AND {t_pred}",
@@ -3536,7 +3737,7 @@ class Registry:
             batch = tickets[start : start + _IN_BATCH]
             marks = ", ".join("?" for _ in batch)
             for ticket, target, status in self.db.execute(
-                "SELECT t.ticket, t.id, t.status FROM registry_objects t "
+                f"SELECT t.ticket, t.id, {_WHO_T} FROM registry_objects t "
                 f"WHERE t.ticket IN ({marks}) AND t.kind IN ({kinds}) "
                 f"AND t.status IN ({statuses}) AND {t_pred}",
                 [*batch, *_WORK_DECISION_KINDS, *_WORK_DECISION_STATUSES, *t_params],
@@ -3697,7 +3898,7 @@ class Registry:
                 policy_version=corpus[1],
             )
             if status:
-                obj["status"] = status
+                obj["status"] = normalize_status(status)
             outcome = "created"
         if obj["kind"] != kind:
             raise RegistryError(f"{source_id} changed kind from {obj['kind']} to {kind}")
@@ -3714,22 +3915,19 @@ class Registry:
         ):
             if key in item and item[key] is not None:
                 obj[key] = item[key]
-        held = obj["status"] == "approved" or (
-            obj["status"] == "proposed" and obj["status_reason"] == "agent_authored"
-        )
-        if item.get("status") == "retired" and held:
-            # A source may withdraw what it holds approved, or holds as its own
-            # agent-authored record; it never approves a proposal.
+        stated_status = normalize_status(str(item.get("status") or ""))
+        if stated_status == "retired" and obj["status"] in LIVE_STATUSES:
+            # A source may withdraw what it records.
             reason = item.get("status_reason")
             reason = reason if reason in _SOURCE_RETIRE_REASONS else "source_retired"
             obj.update(status="retired", status_reason=reason)
         elif (
-            item.get("status") == "approved"
+            stated_status == "recorded"
             and obj["status"] == "retired"
             and obj["status_reason"] in _SOURCE_RETIRE_REASONS
         ):
             # The source restored what it had withdrawn (an untrashed ticket).
-            obj.update(status="approved", status_reason="")
+            obj.update(status="recorded", status_reason="")
         self._apply_source_author(obj, item.get("source_author"), actor)
         if isinstance(obj["alternatives"], str):
             obj["alternatives"] = [obj["alternatives"]]
@@ -3755,26 +3953,22 @@ class Registry:
     def _apply_source_author(obj: dict, stated: dict | None, actor: Actor) -> None:
         """Label an imported record with the author its own source states.
 
-        A record a person wrote is theirs and holds. A record an agent wrote is
-        a proposal, whichever account posted it. The label follows the source:
-        a later version that gains or loses an agent marker changes it. A
-        status a person set through the registry (``decided_by`` is no longer
-        the importer) is left alone.
+        A record a person wrote is theirs. A record an agent wrote is the
+        agent's, whichever account posted it. Both are records of what was
+        said. The label follows the source: a later version that gains or
+        loses an agent marker changes it. A record a person took as their own
+        through the registry (``confirm``) is never handed back to an agent.
         """
         if not stated:
             return
         human = stated.get("kind") == "human"
+        if not human and obj["author_kind"] == "human" and obj["decided_by"] != actor.sub:
+            return
         obj.update(
             author_kind="human" if human else "agent",
             author=stated.get("identity") or "",
-            authority_tier="explicit_human" if human else "bot_proposal",
+            authority_tier="explicit_human" if human else "agent_authored",
         )
-        if obj["decided_by"] != actor.sub:
-            return
-        if human and obj["status"] == "proposed" and obj["status_reason"] == "agent_authored":
-            obj.update(status="approved", status_reason="")
-        elif not human and obj["status"] == "approved":
-            obj.update(status="proposed", status_reason="agent_authored")
 
     def _import_links(
         self, system: str, item: dict, obj: dict, actor: Actor
@@ -3949,8 +4143,8 @@ class Registry:
     def retire_source_deleted(self, source_system: str, source_id: str) -> bool:
         """Retire an imported row its source confirmed deleted. True if it changed.
 
-        Only an approved row is retired, as for a trashed ticket; a row a person
-        retired or rejected keeps its state. A later import of the same source
+        Only a live row is retired, as for a trashed ticket; a row a person
+        retired keeps its state. A later import of the same source
         id restores it, because the reason is a source retire reason.
         """
         with self.db.transaction():
@@ -3959,7 +4153,7 @@ class Registry:
                 return False
             self._lock_row(obj["id"])
             obj = self.get(obj["id"])
-            if obj["status"] != "approved":
+            if obj["status"] not in LIVE_STATUSES:
                 return False
             obj.update(status="retired", status_reason="source_deleted", synced_at=self.clock())
             self._write(obj)
@@ -4043,7 +4237,7 @@ class Registry:
     ) -> dict[str, int]:
         """Retire the live ``records`` not in ``stated``; restore the stated ones a source retired.
 
-        A record a person rejected, retired or superseded keeps its state. An
+        A record a person retired or superseded keeps its state. An
         agent summary of a quote follows that quote.
         """
         counts = {"retired": 0, "restored": 0}
@@ -4060,7 +4254,7 @@ class Registry:
                     continue
                 with self._object_lock(listed["id"]):
                     obj = self.get(listed["id"])
-                    live = obj["status"] in ("proposed", "approved")
+                    live = obj["status"] in LIVE_STATUSES
                     source_retired = (
                         obj["status"] == "retired" and obj["status_reason"] == "source_retired"
                     )
@@ -4070,21 +4264,11 @@ class Registry:
                         self._lifecycle(obj, "retired", None)
                         counts["retired"] += 1
                     elif object_id in stated and source_retired:
-                        obj.update(status=self._status_before_source_retire(obj), status_reason="")
+                        obj.update(status="recorded", status_reason="")
                         self._write(obj)
                         self._lifecycle(obj, "restored", None)
                         counts["restored"] += 1
         return counts
-
-    def _status_before_source_retire(self, obj: dict) -> str:
-        """Approved if a person approved it or the import stored it approved; else proposed."""
-        approved = self.db.execute(
-            "SELECT 1 FROM registry_source_revisions WHERE source_system = 'registry' "
-            "AND source_type = 'registry_lifecycle_event' AND source_id = ? LIMIT 1",
-            (f"{obj['id']}:approved",),
-        )
-        statement = obj["author_kind"] == "human" and obj["basis"] == "statement"
-        return "approved" if approved or statement else "proposed"
 
     def _by_sources(self, system: str, items: list[dict]) -> list[dict]:
         wanted = sorted({str(i.get("source_id") or "") for i in items} - {""})

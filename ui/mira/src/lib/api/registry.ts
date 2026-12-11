@@ -65,7 +65,6 @@ export interface RegistryObject {
   sync_status: string
   created_at: number
   restored_at: number
-  proposal: boolean
   unresolved?: string[]
   conflicts?: RegistryRelationship[]
   member_count?: number
@@ -89,7 +88,7 @@ export interface WorkItem extends RegistryObject {
   team: string
   status_group: WorkStatus
   status_label: string
-  decision_counts: { in_effect: number; proposed: number }
+  decision_counts: { by_person: number; by_agent: number }
   blocked: boolean
 }
 
@@ -317,8 +316,9 @@ export interface BatchDecisionResult {
 
 export interface DecisionCounts {
   by_status: Record<string, number>
-  in_effect: number
-  proposed: number
+  recorded: number
+  by_person: number
+  by_agent: number
   superseded: number
   open_conflicts: number
   repos: string[]
@@ -357,7 +357,6 @@ function workParams(query: WorkQuery, page: boolean): URLSearchParams {
 
 export const registryApi = {
   queue: () => fetchJson<RegistryObject[]>(`${base}/queue`),
-  expired: () => fetchJson<RegistryObject[]>(`${base}/expired`),
   concepts: () => fetchJson<RegistryObject[]>(`${base}/concepts`),
   anchors: () => fetchJson<AnchorGroup[]>(`${base}/anchors`),
   conceptMembers: (concept: string) =>
@@ -377,8 +376,8 @@ export const registryApi = {
   },
   decisionCounts: () => fetchJson<DecisionCounts>(`${base}/decision-counts`),
   retire: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/retire`, {}),
-  restore: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/restore`, {}),
-  batchDecision: (ids: string[], action: "approve" | "reject", reason = "") =>
+  confirm: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/confirm`, {}),
+  batchDecision: (ids: string[], action: "confirm" | "retire", reason = "") =>
     postJson<BatchDecisionResult>(`${base}/objects/batch-decision`, { ids, action, reason }),
   resolve: (objectId: string, choice: "keep" | "supersede" | "defer") =>
     postJson<RegistryObject>(`${base}/objects/${id(objectId)}/resolve`, { choice }),

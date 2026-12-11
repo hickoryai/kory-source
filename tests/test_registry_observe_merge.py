@@ -94,7 +94,8 @@ async def test_stated_decision_on_wip_branch_is_merged_on_staging(server, reg, k
     assert r.json() == {"changed": [obj["id"]], "matched_by": ["session_ids"]}
     done = reg.get(obj["id"])
     assert (done["realization"], done["merge_commit"]) == ("merged", MERGE)
-    assert done["status"] == "proposed"  # a merge never approves
+    # A merge never confers authority.
+    assert (done["status"], done["author_kind"]) == ("recorded", "agent")
 
 
 async def test_replay_is_idempotent(server, reg, keys_file):  # noqa: F811
@@ -174,9 +175,9 @@ async def test_merge_onto_unresolved_conflict_records_merged_with_conflict(
     r = report(server, scoped_token(server), session_ids=["sess-wip"])
     assert r.json()["changed"] == [conflicted["id"]]
     after = reg.get(conflicted["id"])
-    assert (after["status"], after["realization"]) == ("proposed", "merged_with_conflict")
+    assert (after["status"], after["realization"]) == ("recorded", "merged_with_conflict")
     assert reg.unresolved(after)  # still unresolved: a merge resolves nothing
-    assert reg.get(existing["id"])["status"] == "approved"
+    assert reg.get(existing["id"])["status"] == "recorded"
 
 
 async def test_token_whose_repos_exclude_the_target_is_refused(server, reg, keys_file):  # noqa: F811

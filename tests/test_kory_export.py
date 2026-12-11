@@ -417,9 +417,9 @@ def test_export_round_trips_through_import_apply(state, backend):
         assert {row["repo"] for row in rows.values()} == {REPO}
         assert not any("ORG-B" in body for body in rows)
         # No prompt is a person's approval: nothing in the log says a person typed it.
-        assert {row["status"] for row in rows.values()} == {"proposed"}
+        assert {row["status"] for row in rows.values()} == {"recorded"}
         brief = rows["We decided the brief is binding."]
-        assert (brief["author_kind"], brief["authority_tier"]) == ("agent", "bot_proposal")
+        assert (brief["author_kind"], brief["authority_tier"]) == ("agent", "agent_authored")
 
         # A replay of the same bundle adds nothing.
         assert run(first["bundle"], apply=True)["counts"]["stored_evidence"] == 0

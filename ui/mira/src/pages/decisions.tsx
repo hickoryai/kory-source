@@ -126,7 +126,7 @@ export function DecisionsPage() {
   const [text, setText] = useState("")
   const [q, setQ] = useState("")
   const [kind, setKind] = useState(ALL)
-  const [status, setStatus] = useState("approved")
+  const [status, setStatus] = useState("recorded")
   const [who, setWho] = useState(ALL)
   const [repo, setRepo] = useState(ALL)
   const [offset, setOffset] = useState(0)
@@ -171,7 +171,7 @@ export function DecisionsPage() {
       const lastStart = Math.floor((result.total - 1) / PAGE_SIZE) * PAGE_SIZE
       const back = await registryApi.decisions({ ...query, offset: lastStart })
       const shownPage = { ...back, offset: lastStart }
-      // Move the offset too, so later approve, reject or retire refreshes
+      // Move the offset too, so later confirm or retire refreshes
       // fetch this page directly instead of the emptied one first.
       if (run === pageRun.current && lastStart !== offset) {
         steppedBack.current = {
@@ -220,8 +220,8 @@ export function DecisionsPage() {
       </div>
 
       <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
-        <Tile failed={Boolean(counts.error)} value={counts.data?.in_effect} label="In effect" />
-        <Tile failed={Boolean(counts.error)} value={counts.data?.proposed} label="Proposed, waiting for a person" />
+        <Tile failed={Boolean(counts.error)} value={counts.data?.recorded} label="Live" />
+        <Tile failed={Boolean(counts.error)} value={counts.data?.by_agent} label="Said by an agent" />
         <Tile failed={Boolean(counts.error)} value={counts.data?.superseded} label="Superseded" />
         <Tile failed={Boolean(counts.error)} value={counts.data?.open_conflicts} label="Open conflicts" />
       </div>

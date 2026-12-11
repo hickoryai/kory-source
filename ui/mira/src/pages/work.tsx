@@ -55,11 +55,9 @@ const STATUS_NAMES: Record<WorkStatus, string> = {
 const PRIORITY_NAMES = ["No priority", "Urgent", "High", "Medium", "Low"]
 
 const DECISION_STATUS: Record<string, string> = {
-  approved: "In effect",
-  proposed: "Proposed",
+  recorded: "Live",
   superseded: "Superseded",
   retired: "Retired",
-  rejected: "Rejected",
 }
 
 const KIND_SHORT: Record<string, string> = {
@@ -253,7 +251,7 @@ const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-px
 const TONES = {
   neutral: "border text-muted-foreground",
   ok: "bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-400",
-  proposed: "bg-yellow-100 text-yellow-700 dark:bg-yellow-950 dark:text-yellow-400",
+  agent: "bg-yellow-100 text-yellow-700 dark:bg-yellow-950 dark:text-yellow-400",
   bad: "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-400",
 }
 
@@ -262,18 +260,18 @@ function Pill({ tone = "neutral", children }: { tone?: keyof typeof TONES; child
 }
 
 function DecisionPills({ item }: { item: WorkItem }) {
-  const { in_effect, proposed } = item.decision_counts
+  const { by_person, by_agent } = item.decision_counts
   return (
     <span className="flex items-center gap-1">
-      {in_effect > 0 && <Pill tone="ok">{in_effect === 1 ? "1 decision" : `${in_effect} decisions`}</Pill>}
-      {proposed > 0 && <Pill tone="proposed">{`${proposed} proposed`}</Pill>}
+      {by_person > 0 && <Pill tone="ok">{by_person === 1 ? "1 decision" : `${by_person} decisions`}</Pill>}
+      {by_agent > 0 && <Pill tone="agent">{`${by_agent} by agents`}</Pill>}
       {item.blocked && <Pill>blocked</Pill>}
     </span>
   )
 }
 
 function decisionTone(status: string): keyof typeof TONES {
-  return status === "approved" ? "ok" : status === "proposed" ? "proposed" : "neutral"
+  return status === "recorded" ? "ok" : "neutral"
 }
 
 function FilterChip({

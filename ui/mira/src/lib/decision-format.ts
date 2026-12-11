@@ -11,11 +11,9 @@ export const KIND_LABELS: Record<string, string> = {
 }
 
 export const STATUS_LABELS: Record<string, string> = {
-  approved: "In effect",
-  proposed: "Proposed",
+  recorded: "Live",
   superseded: "Superseded",
   retired: "Retired",
-  rejected: "Rejected",
 }
 
 export function kindLabel(kind: string): string {

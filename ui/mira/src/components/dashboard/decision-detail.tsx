@@ -23,7 +23,6 @@ const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.
 const PILL_STYLES: Record<string, string> = {
   neutral: "bg-muted text-foreground",
   ok: "bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-400",
-  proposed: "bg-yellow-100 text-yellow-700 dark:bg-yellow-950 dark:text-yellow-400",
   old: "bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400",
 }
 
@@ -32,7 +31,7 @@ export function Pill({ tone, children }: { tone: keyof typeof PILL_STYLES; child
 }
 
 export function StatusPill({ status }: { status: string }) {
-  const tone = status === "approved" ? "ok" : status === "proposed" ? "proposed" : "old"
+  const tone = status === "recorded" ? "ok" : "old"
   return <Pill tone={tone}>{STATUS_LABELS[status] ?? status}</Pill>
 }
 
@@ -107,7 +106,7 @@ export function DecisionDetail({
 }: {
   objectId: string
   isAdmin: boolean
-  /** Called after an approve, reject or retire succeeds. */
+  /** Called after a confirm or retire succeeds. */
   onChanged: () => void
   className?: string
 }) {
@@ -130,7 +129,7 @@ export function DecisionDetail({
     }
   }
 
-  const decide = (action: "approve" | "reject") =>
+  const decide = (action: "confirm" | "retire") =>
     act(async () => {
       const outcome = await registryApi.batchDecision([objectId], action)
       const failed = outcome.results.find((r) => !r.ok)
@@ -248,28 +247,13 @@ export function DecisionDetail({
       )}
 
       <div className="mt-4 flex flex-wrap gap-2">
-        {isAdmin && obj.status === "proposed" && (
-          <>
-            <Button size="sm" disabled={busy} onClick={() => decide("approve")}>
-              Approve
-            </Button>
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => decide("reject")}>
-              Reject
-            </Button>
-          </>
+        {isAdmin && obj.status === "recorded" && whoOf(obj).kind !== "person" && (
+          <Button size="sm" disabled={busy} onClick={() => decide("confirm")}>
+            Confirm as mine
+          </Button>
         )}
-        {isAdmin && obj.status === "approved" && (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() =>
-              act(async () => {
-                await registryApi.retire(objectId)
-                return null
-              })
-            }
-          >
+        {isAdmin && obj.status === "recorded" && (
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => decide("retire")}>
             Retire
           </Button>
         )}

@@ -75,8 +75,13 @@ def decision(reg: Registry, title: str, *, actor: Actor = BARE_AGENT, **fields) 
     return asyncio.run(reg.put_object(body, actor))["object"]
 
 
-def approve(reg: Registry, object_id: str) -> None:
-    reg.db.execute("UPDATE registry_objects SET status = 'approved' WHERE id = ?", (object_id,))
+def make_persons(reg: Registry, object_id: str) -> None:
+    """Make a record a verified person's, as a confirmation does."""
+    reg.db.execute(
+        "UPDATE registry_objects SET author_kind = 'human', authority_tier = 'explicit_human' "
+        "WHERE id = ?",
+        (object_id,),
+    )
 
 
 def ids(items: list[dict]) -> list[str]:
@@ -240,15 +245,13 @@ def test_has_decisions_counts_linked_and_ticket_named_live_claims(reg):
     linked = work(reg, "Linked work", ticket="ENG-10")
     named = work(reg, "Named by ticket", ticket="ENG-11")
     bare = work(reg, "No decisions", ticket="ENG-12")
-    stale = work(reg, "Only a rejected one", ticket="ENG-13")
+    stale = work(reg, "Only a retired one", ticket="ENG-13")
     d1 = decision(reg, "Use one queue")
-    approve(reg, d1["id"])
+    make_persons(reg, d1["id"])
     reg.link_work(linked["id"], d1["id"], "records", PERSON)
     decision(reg, "Cache for a week", ticket="ENG-11")
     rejected = decision(reg, "Drop the cache", ticket="ENG-13")
-    reg.db.execute(
-        "UPDATE registry_objects SET status = 'rejected' WHERE id = ?", (rejected["id"],)
-    )
+    reg.db.execute("UPDATE registry_objects SET status = 'retired' WHERE id = ?", (rejected["id"],))
 
     with_decisions = set(ids(reg.work_page(has_decisions=True)[0]))
     without = set(ids(reg.work_page(has_decisions=False)[0]))
@@ -256,9 +259,9 @@ def test_has_decisions_counts_linked_and_ticket_named_live_claims(reg):
     assert without == {bare["id"], stale["id"]}
 
     counts = {o["id"]: o["decision_counts"] for o in reg.work_page()[0]}
-    assert counts[linked["id"]] == {"in_effect": 1, "proposed": 0}
-    assert counts[named["id"]] == {"in_effect": 0, "proposed": 1}
-    assert counts[stale["id"]] == {"in_effect": 0, "proposed": 0}
+    assert counts[linked["id"]] == {"by_person": 1, "by_agent": 0}
+    assert counts[named["id"]] == {"by_person": 0, "by_agent": 1}
+    assert counts[stale["id"]] == {"by_person": 0, "by_agent": 0}
 
 
 def test_blocked_means_an_unfinished_blocker(reg):
@@ -281,13 +284,13 @@ def test_links_no_longer_in_force_do_not_count(reg):
     reg.link_work(blocker["id"], item["id"], "blocks", PERSON)
     reg.link_work(item["id"], d["id"], "records", PERSON)
     row = next(o for o in reg.work_page()[0] if o["id"] == item["id"])
-    assert row["blocked"] is True and row["decision_counts"]["proposed"] == 1
+    assert row["blocked"] is True and row["decision_counts"]["by_agent"] == 1
     reg.db.execute(
         "UPDATE registry_relationships SET status = 'withdrawn' WHERE type IN ('blocks', 'records')"
     )
     row = next(o for o in reg.work_page()[0] if o["id"] == item["id"])
     assert row["blocked"] is False
-    assert row["decision_counts"] == {"in_effect": 0, "proposed": 0}
+    assert row["decision_counts"] == {"by_person": 0, "by_agent": 0}
     assert item["id"] not in ids(reg.work_page(has_decisions=True)[0])
 
 
@@ -350,7 +353,7 @@ def test_work_view_lists_ticket_decisions_and_who_wrote_each(reg):
     view = _client().get(f"/api/registry/work/{item['id']}").json()
     assert [d["id"] for d in view["decisions"]] == [linked["id"], named["id"]]
     assert view["work"]["status_group"] == "progress"
-    assert view["work"]["decision_counts"] == {"in_effect": 0, "proposed": 2}
+    assert view["work"]["decision_counts"] == {"by_person": 0, "by_agent": 2}
     assert view["work"]["agent_attribution"] == {
         "owner": "Jordan Patel",
         "agent": "Claude",
@@ -363,14 +366,12 @@ def test_work_view_lists_ticket_decisions_and_who_wrote_each(reg):
 
 
 def test_work_view_leaves_out_ticket_claims_that_are_no_longer_live(reg):
-    item = work(reg, "Only a rejected decision", ticket="ENG-13")
+    item = work(reg, "Only a retired decision", ticket="ENG-13")
     rejected = decision(reg, "Drop the cache", ticket="ENG-13")
-    reg.db.execute(
-        "UPDATE registry_objects SET status = 'rejected' WHERE id = ?", (rejected["id"],)
-    )
+    reg.db.execute("UPDATE registry_objects SET status = 'retired' WHERE id = ?", (rejected["id"],))
     view = _client().get(f"/api/registry/work/{item['id']}").json()
     assert view["decisions"] == []
-    assert view["work"]["decision_counts"] == {"in_effect": 0, "proposed": 0}
+    assert view["work"]["decision_counts"] == {"by_person": 0, "by_agent": 0}
 
 
 def test_work_view_is_addressed_by_its_ticket_key_in_any_case(reg):
@@ -606,7 +607,7 @@ def test_work_page_queries_agree_on_every_backend(backend, tmp_path):
             assert ids(registry.work_page(has_decisions=True)[0]) == [a["id"]]
             assert set(ids(registry.work_page(has_decisions=False)[0])) == {b["id"], c["id"]}
             flags = {
-                o["id"]: (o["blocked"], o["decision_counts"]["proposed"])
+                o["id"]: (o["blocked"], o["decision_counts"]["by_agent"])
                 for o in registry.work_page()[0]
             }
             assert flags == {a["id"]: (False, 1), b["id"]: (False, 0), c["id"]: (True, 0)}

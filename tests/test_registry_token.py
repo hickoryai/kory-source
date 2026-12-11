@@ -327,5 +327,5 @@ async def test_admin_resolves_through_a_real_login_cookie(server, reg):
     assert login.status_code == 200, login.text
     r = server.post(path, json={"choice": "keep"})
     assert r.status_code == 200, r.text
-    assert (r.json()["status"], r.json()["decided_by"]) == ("rejected", "admin")
-    assert reg.get(existing["id"])["status"] == "approved"
+    assert (r.json()["status"], r.json()["decided_by"]) == ("retired", "admin")
+    assert reg.get(existing["id"])["status"] == "recorded"

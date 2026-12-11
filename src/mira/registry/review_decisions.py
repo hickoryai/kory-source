@@ -473,7 +473,7 @@ class _DecisionReads:
             repo=args.get("repo") or None,
             path=args.get("path") or None,
             symbol=args.get("symbol") or None,
-            # A human statement counts whether or not its record is approved.
+            # A human statement counts whatever its record's status.
             statuses=None,
             access=self.access,
             match="any",
@@ -493,7 +493,7 @@ class _DecisionReads:
             symbols=args.get("symbols") or [],
             concepts=args.get("concepts") or [],
             access=self.access,
-            include_proposals=True,
+            include_agent_records=True,
         )
 
 
