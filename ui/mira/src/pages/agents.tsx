@@ -167,21 +167,23 @@ function AgentPanel({
   const loading = useRef(false)
   const again = useRef(false)
   // History loads on its own, so a slow one never holds back the live refresh.
-  // One request at a time: a refresh while one is in flight does not start
-  // another, and the reply is used if the panel is still offline.
+  // Each offline period (from a 404 until the agent is live again) gets a
+  // number and at most one request; a reply is used only in its own period.
   const live = useRef(true)
-  const historyLoading = useRef(false)
+  const period = useRef(0)
+  const historyFor = useRef<number | null>(null)
   const loadHistory = useCallback(() => {
-    if (historyLoading.current) return
-    historyLoading.current = true
+    const current = period.current
+    if (historyFor.current === current) return
+    historyFor.current = current
     agentsApi
       .getSentMessages(sessionId)
       .then((messages) => {
-        if (!live.current) setHistory(messages)
+        if (!live.current && period.current === current) setHistory(messages)
       })
       .catch(() => undefined) // keep the history already shown
       .finally(() => {
-        historyLoading.current = false
+        if (historyFor.current === current) historyFor.current = null
       })
   }, [sessionId])
   // The idempotency key of a send that has not succeeded yet. Retrying the same
@@ -212,7 +214,10 @@ function AgentPanel({
           }
           // Offline: sending stops, and delivery history keeps updating
           // (queued messages turn Expired) from the history endpoint.
-          live.current = false
+          if (live.current) {
+            live.current = false
+            period.current += 1
+          }
           setOffline(true)
           setError("This agent is no longer live.")
           loadHistory()

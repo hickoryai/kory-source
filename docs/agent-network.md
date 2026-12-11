@@ -80,10 +80,11 @@ used for permissions is resolved again against the current accounts.
   metadata) are cleared 7 days after it ends. An address the caller chose,
   or a token's `session` claim pinned, stays bound to the principal that held
   it for good, so a destination a sender saved never reaches someone else.
-  Addresses starting with `s-` (in any letter case) are issued by the server
-  (register without `session_id`) and can be neither chosen nor pinned. Only
-  an issued address is deleted, 90 days after its session ended, and nobody
-  can register it again. A caller holds at most 10,000 addresses at a time; past
+  Only the server can create a new address starting with `s-` (in any letter
+  case); register without `session_id` to get one. While its row exists, the
+  same principal can re-register it by passing it as `session_id` or through
+  a pinned `session` claim. Only an issued address is deleted, 90 days after
+  its session ended, and nobody can register it again. A caller holds at most 10,000 addresses at a time; past
   that, registering a new address is refused and re-registering one it holds
   still works.
 

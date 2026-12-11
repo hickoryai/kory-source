@@ -1407,6 +1407,14 @@ def test_a_paused_batch_does_not_resume_after_the_session_ends(source, monkeypat
     for i in range(2):
         source.ok(sender, "send_agent_message", to="paused", body=f"m{i}")
     real = WebSocket.send_json
+    real_receive = WebSocket.receive
+    pinged = threading.Event()
+
+    async def watched(self):
+        message = await real_receive(self)
+        if "ping" in (message.get("text") or ""):
+            pinged.set()  # the reader queues it before it next yields
+        return message
 
     async def hooked(self, data, mode="text"):
         if data.get("type") == "pong":
@@ -1419,13 +1427,18 @@ def test_a_paused_batch_does_not_resume_after_the_session_ends(source, monkeypat
                 source.net.notifier.notify = notify
         await real(self, data, mode)
         if data.get("type") == "message":
-            await anyio.sleep(0.3)  # the client's ping arrives before the next message
+            # Hold the batch until the client's ping is queued, however late it is.
+            with anyio.fail_after(5):
+                while not pinged.is_set():
+                    await anyio.sleep(0.01)
 
     monkeypatch.setattr(WebSocket, "send_json", hooked)
+    monkeypatch.setattr(WebSocket, "receive", watched)
     messages = 0
     with source.stream(tok, "paused", reg["lease"]) as ws:
         assert receive_within(ws, 5)["type"] == "ready"
         assert receive_within(ws, 5)["type"] == "message"
+        time.sleep(0.5)  # a slow client: the batch still waits for its ping
         ws.send_json({"type": "ping"})
         with pytest.raises(WebSocketDisconnect) as closed:
             for _ in range(10):
