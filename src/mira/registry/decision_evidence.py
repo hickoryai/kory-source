@@ -254,10 +254,14 @@ def owner_approval(evidence: Evidence | None, actor: Any) -> Evidence | None:
     the binding (``trusted_evidence``), that the token is a person's, that the
     forwarded subject is that person, and that each message is one they could
     have quoted three words from.
+
+    The token's ``sub`` is the issuer's user id, not an email, so the person is
+    the token's ``owner`` claim. A token without one approves nothing.
     """
     if evidence is None or not evidence.events or not getattr(actor, "is_human", False):
         return None
-    if session_subject(getattr(actor, "sub", "")) != evidence.subject:
+    owner = session_subject(getattr(actor, "owner", ""))
+    if not owner or owner != evidence.subject:
         return None
     if any(_words(event.text) < MIN_OWNER_WORDS for event in evidence.events):
         return None

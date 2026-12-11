@@ -26,7 +26,8 @@ from tests import registry_policy as rp
 
 REPO = "example/widget"
 OWNER = "owner@example.test"
-OWNER_ACTOR = Actor("human", OWNER)
+# Gateway person tokens carry a user id as sub and the owner's email as owner.
+OWNER_ACTOR = Actor("human", "user-0001", owner=OWNER)
 AUTHOR = Actor("human", "author@example.test")
 SESSION = "child-0001"
 WORDS = "Please mark the old retry decision obsolete and use the new one."
@@ -127,6 +128,24 @@ async def test_supersede_on_owner_words_retires_the_proposal_and_stores_the_word
     assert receipts(reg, new, "supersedes") == [("recorded active", evidence[0])]
 
 
+async def test_owner_words_match_the_token_owner_not_its_user_id_sub(reg):
+    old = await decision(reg, "Retry three times", "b1")
+    new = await decision(reg, "Retry five times", "b2")
+    actor = Actor("human", "usr_7f3a9c", owner="Owner@Example.test")
+    value = chain()
+    result = await call(
+        "supersede_decision",
+        {"new_id": new, "old_id": old},
+        value=value,
+        claim=canonical_sha256(value),
+        actor=actor,
+    )
+    assert result["isError"] is False, result
+    assert result["structuredContent"]["applied"] is True
+    _, evidence = current_version(reg, old)
+    assert_owner_words(reg, evidence[0], old)
+
+
 async def test_owner_words_supersede_an_approved_record_with_a_proposed_replacement(reg):
     old = await decision(reg, "Retry three times", "b1")
     reg.approve(old, AUTHOR)
@@ -167,7 +186,8 @@ async def test_resolve_conflict_on_owner_words(reg, choice, status):
     proposal = await decision(reg, "Retry five times", "b2")
     reg._add_rel(proposal, approved, "conflicts_with", AUTHOR, status="proposed")
     out = await owner_call("resolve_conflict", {"id": proposal, "choice": choice})
-    assert out["status"] == status and out["decided_by"] == OWNER
+    # decided_by stays the token sub; the approver attribution names the owner.
+    assert out["status"] == status and out["decided_by"] == OWNER_ACTOR.sub
     _, evidence = current_version(reg, proposal)
     assert_owner_words(reg, evidence[0], proposal)
     assert [eid for _, eid in receipts(reg, proposal, "conflicts_with")] == [evidence[0]]
@@ -248,7 +268,18 @@ def _refusals():
             canonical_sha256(chain(subject="other@example.test")),
             OWNER_ACTOR,
         ),
-        "agent token": (good, canonical_sha256(good), Actor("agent", OWNER, "model-x")),
+        "agent token": (
+            good,
+            canonical_sha256(good),
+            Actor("agent", "user-0001", "model-x", owner=OWNER),
+        ),
+        "token owner is another person": (
+            good,
+            canonical_sha256(good),
+            Actor("human", "user-0001", owner="other@example.test"),
+        ),
+        "token without an owner": (good, canonical_sha256(good), Actor("human", "user-0001")),
+        "sub is the email but no owner": (good, canonical_sha256(good), Actor("human", OWNER)),
         "fewer than three words": (
             chain(text="yes do"),
             canonical_sha256(chain(text="yes do")),
