@@ -146,15 +146,21 @@ async def test_caller_confidence_and_provenance_are_ignored(reg):
 
 
 def test_every_persons_record_outranks_every_agents_record():
+    """Only a human author at the explicit_human tier gets the person weight."""
+    realizations = ("stated", "in_progress", "submitted", "merged", "merged_with_conflict")
     lowest_person = min(
-        compute_confidence(status="recorded", author_kind=a, realization=r, authority_tier=t)
-        for a, t in (("human", ""), ("human", "explicit_human"), ("agent", "explicit_human"))
-        for r in ("stated", "in_progress", "submitted", "merged", "merged_with_conflict")
+        compute_confidence(
+            status="recorded", author_kind="human", realization=r, authority_tier="explicit_human"
+        )
+        for r in realizations
     )
+    not_a_person = [("agent", t) for t in ("agent_authored", "human_directed_agent", "inference")]
+    not_a_person += [("agent", ""), ("agent", "explicit_human")]
+    not_a_person += [("human", ""), ("human", "agent_authored"), ("human", "inference")]
     highest_agent = max(
-        compute_confidence(status="recorded", author_kind="agent", realization=r, authority_tier=t)
-        for t in ("agent_authored", "human_directed_agent", "inference", "")
-        for r in ("stated", "in_progress", "submitted", "merged", "merged_with_conflict")
+        compute_confidence(status="recorded", author_kind=a, realization=r, authority_tier=t)
+        for a, t in not_a_person
+        for r in realizations
     )
     assert lowest_person > highest_agent
     assert compute_confidence(status="recorded", author_kind="agent", realization="stated") == (
@@ -228,6 +234,54 @@ async def test_every_live_record_reaches_the_block_peoples_first():
     assert len(lines) == 50
     ids = [line.split("(registry: ")[1].split(")")[0] for line in lines]
     assert ids == [r["id"] for r in people] + [r["id"] for r in agents]
+
+
+@pytest.mark.parametrize(
+    "author_kind,tier,said",
+    [
+        ("human", "explicit_human", "a person"),
+        ("human", "", "an agent"),
+        ("human", "agent_authored", "an agent"),
+        ("agent", "explicit_human", "an agent"),
+        ("agent", "agent_authored", "an agent"),
+    ],
+)
+async def test_only_a_human_author_at_explicit_human_is_labelled_a_person(author_kind, tier, said):
+    """The review block uses the dashboard's who rule for a person's record."""
+    row = {
+        "id": "reg_1",
+        "kind": "decision",
+        "title": "t",
+        "summary": "",
+        "body": "",
+        "scope": "repo",
+        "confidence": 0.5,
+        "status": "recorded",
+        "author_kind": author_kind,
+        "authority_tier": tier,
+    }
+    block = render_block([row])
+    assert block is not None
+    assert f"said by {said}," in block["content"]
+
+
+async def test_refresh_confidence_rescores_rows_written_under_an_older_formula(reg):
+    person = await approved(reg, title="Person record")
+    agent = (await reg.put_object(claim(title="Agent record"), AGENT))["object"]
+    # Scores an older formula stored, and an agent row at the explicit_human tier.
+    reg.db.execute("UPDATE registry_objects SET confidence = 0.2 WHERE id = ?", (person["id"],))
+    reg.db.execute(
+        "UPDATE registry_objects SET authority_tier = 'explicit_human', confidence = 0.9 "
+        "WHERE id = ?",
+        (agent["id"],),
+    )
+    before = {i: reg.get(i)["updated_at"] for i in (person["id"], agent["id"])}
+    assert reg.refresh_confidence(batch=1) == 2
+    assert reg.get(person["id"])["confidence"] >= 0.85
+    assert reg.get(agent["id"])["confidence"] <= 0.67
+    # Only the score changes, never the write time.
+    assert {i: reg.get(i)["updated_at"] for i in before} == before
+    assert reg.refresh_confidence() == 0
 
 
 async def test_search_decisions_tool_returns_live_records(reg):

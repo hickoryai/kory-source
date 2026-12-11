@@ -73,7 +73,9 @@ def _line(obj: dict) -> str:
 
 
 def _by_person(obj: dict) -> bool:
-    return obj.get("author_kind") == "human" or obj.get("authority_tier") == "explicit_human"
+    from mira.registry.service import is_person_record
+
+    return is_person_record(obj)
 
 
 def render_block(objects: Iterable[dict]) -> dict[str, str] | None:

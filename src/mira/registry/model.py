@@ -136,12 +136,13 @@ def compute_confidence(
 ) -> float:
     """``clamp(status + who said it + realization, 0.01, 0.99)``.
 
-    A person's live record (>= 0.85) outranks any agent's (<= 0.67).
+    A person's live record (a human author at the explicit_human tier, >= 0.85)
+    outranks any other live record (<= 0.67).
     """
     score = _STATUS_WEIGHT.get(status, 0.0)
-    if author_kind == "human":
-        score += _AUTHORITY_WEIGHT["explicit_human"]
-    else:
+    # Only a person's record (a human author at the explicit_human tier) gets the
+    # person weight; any other pairing scores on its tier, never as a person.
+    if authority_tier != "explicit_human" or author_kind == "human":
         score += _AUTHORITY_WEIGHT.get(authority_tier, 0.0)
     score += _REALIZATION_WEIGHT.get(realization, 0.0)
     return round(min(0.99, max(0.01, score)), 4)

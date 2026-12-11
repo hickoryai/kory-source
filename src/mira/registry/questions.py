@@ -15,7 +15,7 @@ The central question: "Does PR #X override any prior decisions?"
    ``confirmed_supersession`` (an active supersedes/corrects edge a person
    stands behind: a person's recorded action or words cited on the edge, or a
    newer record that is a person's), ``agent_supersession`` (an agent's record
-   replaced an agent's record), ``conflict``, ``compatible``,
+   replaced a record that is not a person's), ``conflict``, ``compatible``,
    ``no_supported_override_found``, or ``insufficient_evidence``. "The PR
    changes code contrary to D" is a conflict; an agent never overrides a
    person's decision.
@@ -43,6 +43,7 @@ from mira.registry.history_graph import walk
 from mira.registry.imports import ImportRuns
 from mira.registry.model import CLAIM_KINDS, LIVE_STATUSES, NotFound, RegistryError
 from mira.registry.provenance import ProvenanceStore
+from mira.registry.service import is_person_record
 
 VERDICTS = (
     "confirmed_supersession",
@@ -566,6 +567,7 @@ class QuestionService:
                 by_agent = newer["author_kind"] == "agent" or (
                     newer["authority_tier"] == "agent_authored"
                 )
+                older_is_person = is_person_record(self.registry.get(oid))
                 if approval is not None:
                     v = "confirmed_supersession"
                     who = ", ".join(a["original_identity"] or "?" for a in approval["approvers"])
@@ -586,6 +588,14 @@ class QuestionService:
                     }
                     receipts[person["id"]] = person
                     cited.append(person["id"])
+                elif e["status"] == "active" and by_agent and older_is_person:
+                    # An agent never overrides a person's decision.
+                    v = "insufficient_evidence"
+                    unproven = True
+                    reasons.append(
+                        f"{newer['id']} {e['type']} it, but it is an agent's record and {oid} is "
+                        "a person's, and no person's action or words back the edge"
+                    )
                 elif e["status"] == "active" and by_agent:
                     v = "agent_supersession"
                     reasons.append(
@@ -600,9 +610,9 @@ class QuestionService:
                         "is not proof)"
                     )
                 else:
-                    v = "insufficient_evidence"
-                    unproven = True
-                    reasons.append(f"{newer['id']} {e['type']} it, in state {e['status']}")
+                    # A link that is not active is history, never a current verdict.
+                    inactive.append(e)
+                    continue
             elif e["type"] in ("supersedes", "corrects"):
                 continue  # the PR's decision is the older side: not an override of this one
             elif e["type"] == "conflicts_with":

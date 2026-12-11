@@ -156,6 +156,14 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
         await asyncio.to_thread(_settle_approved_tiers, registry)
     except Exception as exc:
         logger.warning("Settling approved tiers at startup failed: %s", exc)
+    try:
+        # Rows written under an earlier confidence formula; writes keep it current after.
+        if registry is not None:
+            fixed = await asyncio.to_thread(registry.refresh_confidence)
+            if fixed:
+                logger.info("Registry confidence refreshed on %d rows", fixed)
+    except Exception as exc:
+        logger.warning("Refreshing registry confidence at startup failed: %s", exc)
     await asyncio.sleep(initial_delay)
     while True:
         try:

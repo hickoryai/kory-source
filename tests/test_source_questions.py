@@ -203,6 +203,35 @@ async def test_an_agent_record_replacing_an_agent_record_is_an_agent_supersessio
     assert f["verdict"] == "agent_supersession"
 
 
+async def test_an_active_agent_edge_over_a_persons_record_is_never_an_agent_supersession(
+    reg, world
+):
+    """An agent never overrides a person: an unbacked agent edge over D is unproven."""
+    reg.db.execute(
+        "UPDATE registry_objects SET author_kind = 'agent', authority_tier = 'agent_authored' "
+        "WHERE id = ?",
+        (world["N"],),
+    )
+    # A legacy active edge with no person's action or words behind it.
+    reg._add_rel(world["N"], world["D"], "supersedes", AGENT)
+    out = await _explain(reg)
+    f = _finding(out, world["D"])
+    assert f["verdict"] == "insufficient_evidence"
+    assert any("an agent's record and" in r for r in f["reasons"])
+
+
+async def test_a_supersede_link_in_any_other_state_is_history(reg, world):
+    """Only an active supersede link is judged; every other state is history."""
+    reg.supersede(world["N"], world["D"], HUMAN, rp.reader())
+    reg._set_rel_status(world["N"], world["D"], "supersedes", "pending_legacy", "zane")
+    out = await _explain(reg)
+    f = _finding(out, world["D"])
+    assert f["verdict"] == "no_supported_override_found"
+    assert [(e["type"], e["status"]) for e in f["inactive_links"]] == [
+        ("supersedes", "pending_legacy")
+    ]
+
+
 async def test_conflict_is_reported_as_conflict_not_override(reg, world):
     reg.relate(
         world["N"],

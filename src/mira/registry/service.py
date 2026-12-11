@@ -286,8 +286,13 @@ def _like_escape(text: str) -> str:
 
 
 def is_person_record(obj: dict) -> bool:
-    """A person's record for review reads: a human author or the explicit_human tier."""
-    return obj["author_kind"] == "human" or obj["authority_tier"] == "explicit_human"
+    """A person's record: a human author at the explicit_human tier (``_PERSON_SQL``).
+
+    Reviews label, order and score records with this rule, the same one the
+    dashboard's who filter uses. A human author at another tier, or an agent
+    author at any tier, is not a person's record.
+    """
+    return obj.get("author_kind") == "human" and obj.get("authority_tier") == "explicit_human"
 
 
 def work_status(obj: dict) -> str:
@@ -538,6 +543,48 @@ class Registry:
             raise NotFound(f"no registry object {object_id}")
         return obj
 
+    def _confidence(self, obj: dict) -> float:
+        """``obj``'s confidence from its current fields (and a learned rule's weight)."""
+        score = compute_confidence(
+            status=obj["status"],
+            author_kind=obj["author_kind"],
+            realization=obj["realization"],
+            authority_tier=obj["authority_tier"],
+        )
+        if obj.get("source_system") == "mira_learned_rule":
+            rows = self.db.execute(
+                "SELECT weight FROM registry_learned_rule_weights WHERE object_id = ?",
+                (obj["id"],),
+            )
+            if rows:
+                score = round(score * float(rows[0][0]), 4)
+        return score
+
+    def refresh_confidence(self, batch: int = 1000) -> int:
+        """Store today's confidence on every row whose stored score is stale.
+
+        Confidence is computed on write, so rows written under an earlier
+        formula (approval and age before records; the person weight on any
+        human author or explicit_human tier) keep their old score until this
+        runs. It changes only ``confidence``, never ``updated_at`` or a
+        record's history. Safe to repeat. Returns the number of rows changed.
+        """
+        changed = 0
+        after = ""
+        while True:
+            rows = self._select("id > ? ORDER BY id LIMIT ?", (after, batch))
+            if not rows:
+                return changed
+            after = rows[-1]["id"]
+            for obj in rows:
+                score = self._confidence(obj)
+                if abs(score - float(obj["confidence"] or 0.0)) > 1e-9:
+                    # A write since the read already stored a current score.
+                    changed += self.db.execute_rowcount(
+                        "UPDATE registry_objects SET confidence = ? WHERE id = ? AND updated_at = ?",
+                        (score, obj["id"], obj["updated_at"]),
+                    )
+
     def _select_visible(
         self, access: AccessContext | None, where: str = "1=1", params: Iterable = ()
     ) -> list[dict]:
@@ -552,19 +599,7 @@ class Registry:
         """Persist ``obj`` with a freshly computed confidence."""
         now = self.clock()
         obj["updated_at"] = now
-        obj["confidence"] = compute_confidence(
-            status=obj["status"],
-            author_kind=obj["author_kind"],
-            realization=obj["realization"],
-            authority_tier=obj["authority_tier"],
-        )
-        if obj.get("source_system") == "mira_learned_rule":
-            rows = self.db.execute(
-                "SELECT weight FROM registry_learned_rule_weights WHERE object_id = ?",
-                (obj["id"],),
-            )
-            if rows:
-                obj["confidence"] = round(obj["confidence"] * float(rows[0][0]), 4)
+        obj["confidence"] = self._confidence(obj)
         values = [obj[c] for c in COLUMNS]
         values[COLUMNS.index("alternatives")] = (
             json.dumps(obj["alternatives"]) if obj["alternatives"] else ""
@@ -1700,7 +1735,11 @@ class Registry:
 
     @staticmethod
     def _is_human(obj: dict) -> bool:
-        """A person's record: a human author or the explicit_human tier."""
+        """A record an agent may not replace on its own: a human author or the explicit_human tier.
+
+        Broader than ``is_person_record`` on purpose. It guards replacement, so
+        a record that may be a person's gets a conflict for a person to answer.
+        """
         return obj["author_kind"] == "human" or obj["authority_tier"] == "explicit_human"
 
     def _live_human(self, obj: dict) -> bool:
