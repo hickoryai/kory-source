@@ -19,6 +19,8 @@ or usernames:
   signs the server-resolved owner UUID there; a direct caller's ``sub`` is its
   own issued identity.
 - ``dashboard-account``: the dashboard's numeric account id.
+- ``operator``: an import job's configured identity
+  (``REGISTRY_IMPORT_OPERATOR``, set by the deployment, never by a request).
 
 A deployment that admits every signed-in dashboard account as a reader sets
 ``readers_all_dashboard_accounts: true`` in the policy (default ``false``).
@@ -26,8 +28,6 @@ It then admits any account with a valid dashboard session, whether or not
 ``readers`` lists its id. Listed ``dashboard-account`` readers keep working
 either way. The setting reaches no ``registry-jwt`` reader, import operator or
 the reviewer, and an account's admin flag still grants nothing by itself.
-- ``operator``: an import job's configured identity
-  (``REGISTRY_IMPORT_OPERATOR``, set by the deployment, never by a request).
 
 The SQL reader (``pg_read_all_data``) is a separate approval for the entire
 database; nothing in this module grants or implies it.
