@@ -543,8 +543,13 @@ def test_an_open_stream_keeps_the_session_live(source, monkeypatch):
     with source.stream(tok, "streaming", reg["lease"]) as ws:
         ws.receive_json()
         source.clock.now += SESSION_TTL_SECONDS - 1
-        beat = frames_until(ws, "heartbeat")
-        assert beat["expires_at"] == source.clock.now + SESSION_TTL_SECONDS
+        expected = source.clock.now + SESSION_TTL_SECONDS
+        # A heartbeat sent before the clock moved may still be in flight; the next
+        # ones renew from the new time.
+        beats = [frames_until(ws, "heartbeat")["expires_at"]]
+        while beats[-1] != expected and len(beats) < 20:
+            beats.append(frames_until(ws, "heartbeat")["expires_at"])
+        assert beats[-1] == expected, beats
     source.clock.now += SESSION_TTL_SECONDS - 1
     assert [s["id"] for s in source.net.live_sessions()] == ["streaming"]
 
@@ -768,6 +773,10 @@ def test_core_flow_on_a_database_server(kind):
             assert second["epoch"] == 2
             with pytest.raises(Forbidden):
                 net.bound(agent, "srv-1", first["lease"])
+            # No saved row: team access is on; an explicit off persists.
+            assert net.find(person)["items"][0]["can_message"]
+            net.set_preferences("owner@example.com", allow_team=False, grants=[])
+            assert net.preferences("owner@example.com")["allow_team"] is False
             assert not net.find(person)["items"][0]["can_message"]
             net.set_preferences("owner@example.com", allow_team=True, grants=["p@example.com"])
             net.set_preferences("owner@example.com", allow_team=True, grants=["p@example.com"])
