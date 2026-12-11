@@ -597,6 +597,20 @@ def test_cli_failure_names_transcript_and_cause_with_secrets_redacted(setup, mon
     assert registry.db.execute(
         "SELECT COUNT(*) FROM registry_source_revisions WHERE availability = 'available'"
     ) == [(1,)]
+    # The run keeps the same cause, so a scheduled sweep is diagnosable from the database.
+    [(status, errors)] = registry.db.execute(
+        "SELECT status, errors FROM registry_import_runs WHERE source_system = 'session_history'"
+    )
+    assert status == "incomplete"
+    assert "private-token" not in errors
+    [error] = json.loads(errors)
+    stated, _, source = error.partition(" (source ")
+    assert stated == (
+        "session history operation interrupted at transcript 2 of 2 during classify "
+        "(RuntimeError): classifier transport failed with [redacted]. Caused by ValueError: "
+        "worker rejected HTTP 403 [redacted]"
+    )
+    assert source.endswith("/second.jsonl)")
 
 
 def test_empty_bundle_cannot_mark_cutover(setup, monkeypatch, capsys):

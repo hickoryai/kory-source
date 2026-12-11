@@ -15,6 +15,8 @@
 #   REVIEWER_OVERRIDES  space-separated NAME=VALUE pins passed to the resolver
 #   IMAGE_LABELS        newline-separated extra labels
 #   BUILDX_ARGS         extra arguments for `docker buildx build` (cache settings)
+#   KORY_SOURCE_VERSION the released version (e.g. 1.2.3); the running image
+#                       reports it. Unset, the package metadata version is used.
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
@@ -53,6 +55,9 @@ args=(--load --provenance=false --sbom=false
 while IFS= read -r build_arg; do
   args+=(--build-arg "$build_arg")
 done < <(python3 "$root/scripts/resolve_reviewer_deps.py" --build-args "$manifest")
+if [ -n "${KORY_SOURCE_VERSION:-}" ]; then
+  args+=(--build-arg "KORY_SOURCE_VERSION=$KORY_SOURCE_VERSION")
+fi
 for tag in "$@"; do
   args+=(--tag "$tag")
 done

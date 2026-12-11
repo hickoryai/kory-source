@@ -587,6 +587,7 @@ class SessionHistoryImporter:
         self.store = ProvenanceStore(registry)
         # (transcript index, pending total, stage) for the failure message.
         self.failure_position: tuple[int, int, str] | None = None
+        self.failure_source = ""
         self.report: dict | None = None
 
     def _policy(self):
@@ -711,6 +712,7 @@ class SessionHistoryImporter:
 
     def run(self, *, apply: bool = False) -> dict:
         self.failure_position = None
+        self.failure_source = ""
         self.report = None
         policy = self._policy()
         if self.mark_cutover and not apply:
@@ -806,6 +808,7 @@ class SessionHistoryImporter:
                 classifier.import_run_id = run["run_id"]
             for index, entry in enumerate(pending, 1):
                 self.failure_position = (index, len(pending), "load")
+                self.failure_source = entry.source_id
                 with self._lock(namespace):
                     if not self._new_files([entry], namespace):
                         continue
@@ -846,6 +849,7 @@ class SessionHistoryImporter:
                             next(iter(unresolved.values())), classify_position
                         )
             self.failure_position = None
+            self.failure_source = ""
             with self._lock(namespace):
                 run = self.runs.get(run["run_id"])
                 for revision in self._new_unavailable(exceptions, namespace).values():
@@ -870,7 +874,7 @@ class SessionHistoryImporter:
                         cursor=checksum,
                     )
             return {**out, "cutover": self._cutover(namespace)}
-        except Exception:
+        except Exception as exc:
             if run is not None:
                 with self.registry.db.transaction():
                     current = self.runs.get(run["run_id"])
@@ -878,9 +882,16 @@ class SessionHistoryImporter:
                         self.runs.finish(
                             current,
                             complete=False,
-                            errors=["session history import interrupted"],
+                            errors=[self._interrupted(exc)],
                         )
             raise
+
+    def _interrupted(self, exc: BaseException) -> str:
+        """The run's error: the redacted exception chain and the transcript it stopped on."""
+        line = _failure_line(_failure(exc, self.failure_position), outcome="interrupted")
+        if self.failure_source:
+            line += f" (source {self.failure_source})"
+        return line
 
     def _record(self, run: dict, file: BundleFile, candidates: list, counts: Counter[str]) -> None:
         corpus = (run["corpus_id"], run["policy_version"])

@@ -154,6 +154,13 @@ header grant nothing.
 - Reader namespaces: `registry-jwt` (verified JWT `sub`; the gateway signs the
   resolved owner UUID there) and `dashboard-account` (numeric account id).
   Display names and usernames are never keys.
+- `readers_all_dashboard_accounts` (optional, default `false`): when `true`,
+  every account with a valid dashboard session reads the corpus, whether or not
+  `readers` lists its id. Listed `dashboard-account` readers keep working either
+  way. It changes nothing for `registry-jwt` readers, import operators or the
+  PR reviewer, and an account's admin flag still grants nothing by itself.
+  Anyone the deployment lets sign in to the dashboard then sees every imported
+  ticket and decision, so set it only where that audience is approved.
 - The policy is read per request: removing a member denies their next call even
   with an unexpired token.
 - Every service read and mutation takes an `access` context. Without

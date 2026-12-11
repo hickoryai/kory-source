@@ -22,6 +22,16 @@ tag). Approving an implementation or PR does not by itself authorize publication
 Publication does not depend on any particular agent, session, or reviewer chain.
 Until a package's history passes review, keep that package private.
 
+Automatic patch releases (decision reg_b8eee38837ce): a merge to `main` whose CI
+run passes, followed by every test and audit in `release.yml` passing for that
+exact image, is the maintainer approval to push the patch tag that
+`.github/workflows/auto-release.yml` cuts for that merge commit and to publish
+that image and its GitHub release. A failed check or an audit finding withdraws
+it, and nothing is pushed or published. It covers only that tag, cut by that
+workflow. It does not cover a tag pushed by hand, a minor or major version, a
+prerelease, a rebuild of a published version, or a change of package
+visibility. Those still need the approval described above.
+
 # Update to the latest dependencies
 
 When asked to update this project to the latest dependencies, run
@@ -54,7 +64,8 @@ the Release workflow from the version tag with `overrides`; do not add a
 version to the `Dockerfile`.
 
 After the pull request merges, the next version is released under the
-publication rules above. A maintainer with publishing authority who gives the
+publication rules above; when its merge passes CI, the Auto release workflow
+cuts that patch release. A maintainer with publishing authority who gives the
 instruction to update to the latest dependencies and publish a new version has
 approved, on the record, the one version tag that refresh produces. That
 approval holds only if every audit passes for that exact image; a finding, a

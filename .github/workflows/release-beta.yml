@@ -55,6 +55,8 @@ jobs:
           load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            KORY_SOURCE_VERSION=${{ steps.meta.outputs.version }}
 
       - name: Audit every candidate layer before pushing the same image
         env:
