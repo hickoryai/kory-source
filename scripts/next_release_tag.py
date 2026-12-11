@@ -7,6 +7,12 @@ prints one line of ``key=value`` pairs for ``$GITHUB_OUTPUT``:
 - ``action=release tag=vX.Y.Z`` when the commit should be tagged and released;
 - ``action=skip reason=...`` when it should not.
 
+With ``--newest-green-on origin/main --green-shas FILE`` it first picks the
+commit to release: the newest commit on that branch's first-parent history
+whose SHA is listed in FILE (the commits with a successful CI push run). So a
+late CI run for an older merge still releases the newest green merge, and it
+also prints ``commit=<sha>``.
+
 A commit is skipped when it already carries a ``v*`` tag (the workflow ran
 before, or someone tagged it), or when it is already contained in the newest
 release (a later merge was released first). The next tag is the highest
@@ -89,6 +95,15 @@ def decide(
     return Decision("release", tag=next_patch_tag(tags))
 
 
+def newest_green_commit(main_commits: Iterable[str], green_shas: Iterable[str]) -> str | None:
+    """The first of ``main_commits`` (newest first) that CI passed on."""
+    green = {sha.strip() for sha in green_shas if sha.strip()}
+    for commit in main_commits:
+        if commit.strip() in green:
+            return commit.strip()
+    return None
+
+
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], capture_output=True, text=True, check=False)
 
@@ -113,21 +128,43 @@ def decide_for_commit(commit: str) -> Decision:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--commit", required=True, help="the main commit CI passed on")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--commit", help="the main commit CI passed on")
+    target.add_argument(
+        "--newest-green-on", metavar="REF", help="release the newest green commit on REF"
+    )
+    parser.add_argument(
+        "--green-shas", metavar="FILE", help="commit SHAs with a successful CI run, one per line"
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the decision in words only")
     args = parser.parse_args(argv)
+    if args.newest_green_on and not args.green_shas:
+        parser.error("--newest-green-on needs --green-shas")
     try:
-        decision = decide_for_commit(args.commit)
-    except (RuntimeError, ValueError) as exc:
+        commit = args.commit
+        if args.newest_green_on:
+            with open(args.green_shas, encoding="utf-8") as handle:
+                green = handle.read().split()
+            commit = newest_green_commit(
+                _git_lines("rev-list", "--first-parent", args.newest_green_on), green
+            )
+        if commit is None:
+            decision = Decision("skip", reason=f"no commit on {args.newest_green_on} passed CI")
+        else:
+            decision = decide_for_commit(commit)
+    except (OSError, RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     if args.dry_run:
         if decision.action == "release":
-            print(f"would tag {args.commit} as {decision.tag} and start the release")
+            print(f"would tag {commit} as {decision.tag} and start the release")
         else:
-            print(f"would skip {args.commit}: {decision.reason}")
+            print(f"would skip {commit or args.newest_green_on}: {decision.reason}")
     else:
-        print("\n".join(decision.output_lines()))
+        lines = decision.output_lines()
+        if commit and args.newest_green_on:
+            lines.insert(0, f"commit={commit}")
+        print("\n".join(lines))
     return 0
 
 

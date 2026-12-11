@@ -7,6 +7,7 @@ from scripts.next_release_tag import (
     decide_for_commit,
     latest_release_tag,
     main,
+    newest_green_commit,
     next_patch_tag,
 )
 
@@ -111,3 +112,42 @@ def test_unknown_commit_fails(repo, capsys):
     _commit(repo, "first")
     assert main(["--commit", "0" * 40]) == 1
     assert "error:" in capsys.readouterr().err
+
+
+def test_newest_green_commit_picks_the_first_green_on_main():
+    assert newest_green_commit(["c3", "c2", "c1"], ["c1", "c2"]) == "c2"
+    assert newest_green_commit(["c3", "c2"], ["zz"]) is None
+
+
+def test_a_late_run_for_an_older_merge_releases_the_newest_green_merge(repo, tmp_path, capsys):
+    _commit(repo, "first")
+    _git(repo, "tag", "v0.3.0")
+    older = _commit(repo, "older merge")
+    newer = _commit(repo, "newer merge")
+    red = _commit(repo, "merge whose CI is still running")
+    green = tmp_path / "green-shas"
+    green.write_text(f"{older}\n{newer}\n")
+
+    assert main(["--newest-green-on", "HEAD", "--green-shas", str(green)]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"commit={newer}",
+        "action=release",
+        "tag=v0.3.1",
+    ]
+    assert red != newer
+
+    _git(repo, "tag", "v0.3.1", newer)
+    assert main(["--newest-green-on", "HEAD", "--green-shas", str(green)]) == 0
+    assert capsys.readouterr().out.splitlines()[:2] == [f"commit={newer}", "action=skip"]
+
+
+def test_no_green_commit_on_main_is_a_skip(repo, tmp_path, capsys):
+    _commit(repo, "first")
+    _git(repo, "tag", "v0.3.0")
+    green = tmp_path / "green-shas"
+    green.write_text("0" * 40 + "\n")
+    assert main(["--newest-green-on", "HEAD", "--green-shas", str(green)]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "action=skip",
+        "reason=no commit on HEAD passed CI",
+    ]

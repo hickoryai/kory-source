@@ -1,7 +1,7 @@
 name: Auto release
 
 # Every merge to main that passes CI is released as the next patch version.
-# This workflow tags that exact commit vX.Y.Z and starts the Release workflow
+# This workflow tags the newest such commit vX.Y.Z and starts the Release workflow
 # for the tag. Release then runs its own test gate and every image audit, and
 # it pushes the image and publishes the GitHub release only when they all pass.
 # See "Public image contract" in AGENTS.md: a CI-green merge plus every
@@ -21,9 +21,11 @@ permissions:
   contents: read
 
 # One release decision at a time, so two merges never pick the same version.
-# A run never cancels one in progress. GitHub keeps at most one run waiting;
-# when a newer merge's run replaces a waiting one, the newer commit contains
-# the older one, so its release includes both.
+# A run never cancels one in progress. GitHub keeps at most one run waiting,
+# and a later run replaces a waiting one; CI for an older merge can finish
+# after CI for a newer one. So a run never releases only its own commit: it
+# releases the newest commit on main whose CI push run succeeded, and whichever
+# run goes last still releases the newest green merge.
 concurrency:
   group: auto-release
   cancel-in-progress: false
@@ -54,28 +56,46 @@ jobs:
           git fetch --quiet origin main
           git merge-base --is-ancestor "$COMMIT" origin/main
 
-      - name: Pick the next patch version
+      - name: Pick the newest green main commit and its patch version
         id: next
         env:
           COMMIT: ${{ github.event.workflow_run.head_sha }}
+          CI_WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git fetch --quiet --force --tags origin
-          python3 scripts/next_release_tag.py --commit "$COMMIT" --dry-run
-          python3 scripts/next_release_tag.py --commit "$COMMIT" >> "$GITHUB_OUTPUT"
+          {
+            echo "$COMMIT"
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$CI_WORKFLOW_ID/runs?branch=main&event=push&status=success&per_page=100" \
+              --jq '.workflow_runs[].head_sha'
+          } > /tmp/green-shas
+          python3 scripts/next_release_tag.py --newest-green-on origin/main --green-shas /tmp/green-shas --dry-run
+          python3 scripts/next_release_tag.py --newest-green-on origin/main --green-shas /tmp/green-shas >> "$GITHUB_OUTPUT"
 
+      # If Release cannot be started, the tag is removed again, so a rerun
+      # cuts it instead of skipping a version that was never published.
       - name: Tag the commit and start the release
         if: steps.next.outputs.action == 'release'
         env:
-          COMMIT: ${{ github.event.workflow_run.head_sha }}
+          COMMIT: ${{ steps.next.outputs.commit }}
           TAG: ${{ steps.next.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git tag "$TAG" "$COMMIT"
           git push origin "refs/tags/$TAG"
-          gh workflow run release.yml --ref "$TAG"
-          echo "Tagged $COMMIT as $TAG and started Release." >> "$GITHUB_STEP_SUMMARY"
+          for attempt in 1 2 3 4; do
+            if gh workflow run release.yml --ref "$TAG"; then
+              echo "Tagged $COMMIT as $TAG and started Release." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::warning::Starting Release for $TAG failed (attempt $attempt)."
+            sleep $((attempt * 15))
+          done
+          git push origin --delete "refs/tags/$TAG"
+          echo "::error::Release for $TAG could not be started; the tag was removed. Rerun this workflow."
+          exit 1
 
       - name: Explain a skip
         if: steps.next.outputs.action == 'skip'
