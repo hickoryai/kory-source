@@ -108,6 +108,8 @@ jobs:
         env:
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
           IMAGE_LABELS: ${{ steps.meta.outputs.labels }}
+          # The tag's version (v1.2.3 -> 1.2.3); the dashboard shows it.
+          KORY_SOURCE_VERSION: ${{ steps.meta.outputs.version }}
           REVIEWER_OVERRIDES: ${{ inputs.overrides }}
           REVIEWER_MANIFEST: /tmp/reviewer-manifest.json
           BUILDX_ARGS: >-
