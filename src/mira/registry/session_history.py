@@ -733,7 +733,7 @@ class SessionHistoryImporter:
             excluded_events=sum(file.excluded for file in empty),
             stored_evidence=0,
             unavailable_stored=0,
-            proposed=0,
+            by_agent=0,
             passages_unresolved=0,
             transcripts_deferred=0,
         )

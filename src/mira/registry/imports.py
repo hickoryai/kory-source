@@ -41,8 +41,8 @@ COVERAGE_KEYS = (
     "unlinked_anchors",
     "attributed_fields",
     "unknown_fields",
-    "approved",
-    "proposed",
+    "by_person",
+    "by_agent",
     "conflicted",
     "unavailable",
     "deleted",
@@ -410,8 +410,8 @@ _ANY_HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
 _ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?P<text>\S.*)$")
 _SENT = re.compile(r"[^.!?\n]+(?:[.!?]+|$)")
 # These labels occur in source prose as well as under a ``Decisions`` heading.
-# They are signals only. A human session quote is stored approved in
-# ``materialize``. Every other import stays proposed.
+# They are signals only. Every import is a record labelled with who said it
+# (``materialize``).
 _EXPLICIT_DECISION = re.compile(
     r"\b(?:the\s+)?(?:owner|case)\s+decision\s*:\s*"
     r"|\bdecided\s+(?:on\s+)?\d{4}-\d{2}-\d{2}\b"
@@ -449,8 +449,8 @@ def extract_decisions(text: str) -> list[Candidate]:
 
     Deterministic and conservative: an explicit commitment ("we decided",
     "Decision:") in prose, or an item under a "Decisions" / ADR heading.
-    Questions, negations and hypotheticals are skipped. Everything returned is
-    still only a proposal; extraction never approves.
+    Questions, negations and hypotheticals are skipped. Extraction never makes
+    an agent's record a person's.
     """
     from mira.registry.uncited import _COMMIT, _HYPOTHETICAL, _NEGATED, _mask
 
@@ -587,9 +587,9 @@ def materialize(
 
     Each decision's legacy ``author`` columns come from the source's
     decision_author attribution, never from the importer. A person's own
-    session quote is stored approved, and the body is that quote. Every other
-    import stays proposed. When an agent summary differs from the quote, the
-    summary is a second proposed object linked to the quote.
+    session quote is stored as theirs, and the body is that quote. Every other
+    import is an agent's record. When an agent summary differs from the quote,
+    the summary is a second, agent-authored record linked to the quote.
 
     ``identity`` keys a passage across revisions of one document (a Markdown
     file): the same quote in a later revision adds supporting evidence to the
@@ -617,7 +617,7 @@ def materialize(
 
         ``decided_by`` is lifecycle approval provenance once a reviewer has
         acted.  The importer may replace only its own default (or a blank) and
-        writes source occurrence time only while the object remains proposed.
+        writes source occurrence time only while the object is a live record.
         """
         changed = False
         missing_provenance = obj.get("decided_by") in ("", IMPORT_ACTOR_SUB)
@@ -632,7 +632,7 @@ def materialize(
         ):
             if (
                 (legacy or not obj.get(key))
-                and obj.get("status") == "proposed"
+                and obj.get("status") == "recorded"
                 and obj.get(key) != value
             ):
                 if key == "decision_revision" and obj.get(key, 0) > 1:
@@ -653,7 +653,7 @@ def materialize(
             changed = True
         if (
             (decision_time or session_history)
-            and obj.get("status") == "proposed"
+            and obj.get("status") == "recorded"
             and (needs_time or legacy)
             and obj.get("decided_at") != decision_time
         ):
@@ -710,7 +710,6 @@ def materialize(
             source_system,
             [item],
             actor,
-            status="approved" if human_statement else None,
             corpus=corpus,
         )
         if res.get("outcome") == "error":
@@ -812,7 +811,7 @@ def materialize(
                 corpus_id=corpus[0],
                 authority_tier="explicit_human",
                 authority_reasons=reasons,
-                approval_status="approved",
+                approval_status="recorded",
                 scope=str(item["scope"]),
                 basis="statement",
                 effective_from=decision_time,
@@ -845,9 +844,9 @@ def materialize(
                 corpus_id=corpus[0],
             )
         if human_statement:
-            counts["approved"] += 1
+            counts["by_person"] += 1
         else:
-            counts["proposed"] += 1
+            counts["by_agent"] += 1
         ids.append(oid)
         summary = cand.statement.strip()
         if human_statement and summary and summary != cand.quote.strip():
@@ -877,6 +876,6 @@ def materialize(
                     actor,
                     corpus_id=corpus[0],
                 )
-                counts["proposed"] += 1
+                counts["by_agent"] += 1
                 ids.append(summary_res["object_id"])
     return ids

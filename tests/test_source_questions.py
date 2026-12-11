@@ -27,6 +27,7 @@ from mira.registry.service import Registry
 from tests import registry_policy as rp
 
 HUMAN = Actor("human", "zane")
+AGENT = Actor("agent", "assistant")
 REPO = "hickoryai/kory-source"
 PR = 7
 TABLES = (
@@ -126,12 +127,12 @@ def _decision(reg, store, source_id, text, *, path=None, parent=None, head="head
 
 @pytest.fixture
 def world(reg):
-    """D: an approved prior decision anchored on auth.py. N: a decision stated in PR #7."""
+    """D: a person's prior decision anchored on auth.py. N: a decision stated in PR #7."""
     store = ProvenanceStore(reg)
     d, d_ev = _decision(
         reg, store, f"{REPO}#3", "We decided sessions last seven days.", path="src/app/auth.py"
     )
-    reg.approve(d, HUMAN, rp.reader())
+    reg.confirm(d, HUMAN, rp.reader())
     n, n_ev = _decision(reg, store, f"{REPO}#{PR}", "We decided sessions last one day.")
     runs = ImportRuns(reg)
     run = runs.start(
@@ -173,20 +174,33 @@ async def test_unrelated_touch_with_complete_coverage_is_no_supported_override(r
     )
 
 
-async def test_proposed_supersession_is_not_an_override(reg, world):
-    reg.supersede(world["N"], world["D"], HUMAN, rp.reader())  # D approved, N proposed
+async def test_an_agent_supersede_of_a_persons_decision_is_a_conflict_not_an_override(reg, world):
+    out = reg.supersede(world["N"], world["D"], AGENT, rp.reader())
+    assert out["applied"] is False
     out = await _explain(reg)
-    assert out["verdict"] == "proposed_supersession"
-    assert reg.get(world["D"])["status"] == "approved"
+    assert out["verdict"] == "conflict"
+    assert reg.get(world["D"])["status"] == "recorded"
 
 
-async def test_confirmed_supersession_needs_a_person_to_approve_the_newer_decision(reg, world):
+async def test_confirmed_supersession_cites_the_person_who_made_the_call(reg, world):
     reg.supersede(world["N"], world["D"], HUMAN, rp.reader())
-    reg.approve(world["N"], HUMAN, rp.reader())
     out = await _explain(reg)
     assert out["verdict"] == "confirmed_supersession"
     f = _finding(out, world["D"])
-    assert any("approval recorded for zane" in r for r in f["reasons"])
+    assert any("recorded for zane" in r for r in f["reasons"])
+
+
+async def test_an_agent_record_replacing_an_agent_record_is_an_agent_supersession(reg, world):
+    for oid in (world["D"], world["N"]):
+        reg.db.execute(
+            "UPDATE registry_objects SET author_kind = 'agent', authority_tier = "
+            "'agent_authored' WHERE id = ?",
+            (oid,),
+        )
+    assert reg.supersede(world["N"], world["D"], AGENT, rp.reader())["applied"] is True
+    out = await _explain(reg)
+    f = _finding(out, world["D"])
+    assert f["verdict"] == "agent_supersession"
 
 
 async def test_conflict_is_reported_as_conflict_not_override(reg, world):
@@ -328,7 +342,7 @@ def test_narrative_sentences_must_cite_proof_for_what_they_assert():
     # An empty evidence list cannot carry a relationship claim.
     with pytest.raises(CitationError, match="relationship"):
         validate_citations([{"text": "x", "evidence": [], "verdict": "conflict"}], cites, rec)
-    with pytest.raises(CitationError, match="approval"):
+    with pytest.raises(CitationError, match="person behind it"):
         validate_citations(
             [
                 {
@@ -519,7 +533,6 @@ async def test_inactive_links_are_history_not_current_verdicts(reg, world, link)
     type_, status = link
     if type_ == "supersedes":
         reg.supersede(world["N"], world["D"], HUMAN, rp.reader())
-        reg.approve(world["N"], HUMAN, rp.reader())
     else:
         reg.relate(world["N"], world["D"], type_, HUMAN, access=rp.reader())
     reg._set_rel_status(world["N"], world["D"], type_, status, "zane")
@@ -535,7 +548,6 @@ async def test_inactive_links_are_history_not_current_verdicts(reg, world, link)
 
 async def test_head_mismatch_never_yields_an_affirmative_verdict(reg, world):
     reg.supersede(world["N"], world["D"], HUMAN, rp.reader())
-    reg.approve(world["N"], HUMAN, rp.reader())
     assert (await _explain(reg))["verdict"] == "confirmed_supersession"
     out = await _explain(reg, expected_head_sha="different-head")
     assert out["verdict"] == "insufficient_evidence"
@@ -545,7 +557,6 @@ async def test_head_mismatch_never_yields_an_affirmative_verdict(reg, world):
 
 async def test_stale_import_is_insufficient_and_old_head_statements_do_not_count(reg, world):
     reg.supersede(world["N"], world["D"], HUMAN, rp.reader())
-    reg.approve(world["N"], HUMAN, rp.reader())
     out = await _explain(reg, snap=snapshot(head="head8"))  # PR moved on; import is at head7
     assert out["verdict"] == "insufficient_evidence"
     assert any(limit.startswith("stale import") for limit in out["limits"])
@@ -561,7 +572,6 @@ async def test_unimported_pr_description_is_insufficient(reg, world):
 
 async def test_confirmed_supersession_cites_edge_and_approval_receipts(reg, world):
     reg.supersede(world["N"], world["D"], HUMAN, rp.reader())
-    reg.approve(world["N"], HUMAN, rp.reader())
     out = await _explain(reg)
     f = _finding(out, world["D"])
     kinds = {out["receipts"][r]["kind"]: out["receipts"][r] for r in f["receipts"]}
@@ -575,15 +585,9 @@ async def test_confirmed_supersession_cites_edge_and_approval_receipts(reg, worl
 
 
 async def test_legacy_decided_by_alone_is_not_approval_proof(reg, world):
-    reg.supersede(world["N"], world["D"], HUMAN, rp.reader())
-    # A pre-provenance approval: status and decided_by set, no lifecycle event.
-    reg.db.execute(
-        "UPDATE registry_objects SET status = 'approved', decided_by = 'someone' WHERE id = ?",
-        (world["N"],),
-    )
-    reg.db.execute(
-        "UPDATE registry_relationships SET status = 'active' WHERE source_id = ?", (world["N"],)
-    )
+    # A pre-provenance link: active, decided_by set, no lifecycle event or receipt.
+    reg._add_rel(world["N"], world["D"], "supersedes", HUMAN, status="active")
+    reg.db.execute("UPDATE registry_objects SET decided_by = 'someone' WHERE id = ?", (world["N"],))
     out = await _explain(reg)
     f = _finding(out, world["D"])
     assert f["verdict"] == "insufficient_evidence"
@@ -626,8 +630,8 @@ async def test_http_resolve_cannot_reach_a_protected_target(reg, world):
     r = admin.post(f"/api/registry/objects/{p}/resolve", json={"choice": "supersede"})
     assert r.status_code == 404
     assert world["D"] not in r.text
-    assert reg.get(world["D"])["status"] == "approved"
-    assert reg.get(p)["status"] == "proposed"
+    assert reg.get(world["D"])["status"] == "recorded"
+    assert reg.get(p)["status"] == "recorded"
     detail = admin.get(f"/api/registry/objects/{p}").json()
     assert all(world["D"] not in reason for reason in detail["unresolved"])
     member = _app(SimpleNamespace(id=7, username="m", is_admin=True))  # listed in the policy
@@ -669,18 +673,18 @@ async def test_mcp_resolve_cannot_reach_a_protected_target(reg, world, monkeypat
     denied = resolve("unlisted-user")
     assert denied["isError"] is True
     assert denied["content"][0]["text"] == f"no registry object {p}"
-    assert reg.get(world["D"])["status"] == "approved"
+    assert reg.get(world["D"])["status"] == "recorded"
     ok = resolve(rp.READER_SUB)
     assert ok["isError"] is False
     assert reg.get(world["D"])["status"] == "superseded"
 
 
-# ── a young agent proposal is never presented as a decision that holds ──
+# ── an agent's record is shown as an agent's, never as a person's decision ──
 
 
 @pytest.fixture
 def proposal(reg, world):
-    """P: an agent's note, a day old, anchored on the same file as the approved D."""
+    """P: an agent's note, a day old, anchored on the same file as the person's D."""
     store = ProvenanceStore(reg)
     rev = SourceRevision(
         "session_history",
@@ -726,47 +730,52 @@ def proposal(reg, world):
         evidence_id=eid,
     )
     obj = reg.get(oid)
-    assert (obj["status"], obj["author_kind"]) == ("proposed", "agent")
+    assert (obj["status"], obj["author_kind"]) == ("recorded", "agent")
     return oid
 
 
-def test_search_flags_the_proposal_and_an_approved_only_search_leaves_it_out(reg, world, proposal):
+def test_search_labels_the_agent_record_and_a_people_only_search_leaves_it_out(
+    reg, world, proposal
+):
     items, _ = reg.search_page("sessions", access=rp.reader(), match="any")
     found = {o["id"]: o for o in items}
-    assert found[proposal]["proposal"] is True and found[proposal]["status"] == "proposed"
-    assert found[world["D"]]["proposal"] is False
-    held, _ = reg.search_page("sessions", statuses=["approved"], access=rp.reader(), match="any")
+    assert (found[proposal]["status"], found[proposal]["author_kind"]) == ("recorded", "agent")
+    assert found[world["D"]]["authority_tier"] == "explicit_human"
+    assert "proposal" not in found[proposal]
+    held, _ = reg.search_page("sessions", who="person", access=rp.reader(), match="any")
     assert proposal not in {o["id"] for o in held}
 
 
-def test_the_live_set_shows_the_proposal_as_proposed(reg, world, proposal):
+def test_the_live_set_shows_the_agent_record_as_an_agents(reg, world, proposal):
     page = reg.live_set("sessions", access=rp.reader())
-    status = {m["id"]: m["status"] for g in page["groups"] for m in g["members"]}
-    assert status[proposal] == "proposed" and status[world["D"]] == "approved"
-    held = reg.live_set("sessions", statuses=["approved"], access=rp.reader())
-    assert proposal not in {m["id"] for g in held["groups"] for m in g["members"]}
+    members = {m["id"]: m for g in page["groups"] for m in g["members"]}
+    assert (members[proposal]["status"], members[proposal]["author_kind"]) == (
+        "recorded",
+        "agent",
+    )
+    assert members[world["D"]]["authority_tier"] == "explicit_human"
+    retired = reg.live_set("sessions", statuses=["retired"], access=rp.reader())
+    assert proposal not in {m["id"] for g in retired["groups"] for m in g["members"]}
 
 
-def test_path_context_flags_the_proposal_and_can_leave_it_out(reg, world, proposal):
+def test_path_context_labels_the_agent_record_and_can_leave_it_out(reg, world, proposal):
     reg.link_anchor(proposal, {"repo": REPO, "path": "src/app/auth.py"}, HUMAN, rp.reader())
     reg.link_anchor(world["D"], {"repo": REPO, "path": "src/app/auth.py"}, HUMAN, rp.reader())
     claims = {
         o["id"]: o for o in reg.context_for_paths(REPO, ["src/app/auth.py"], access=rp.reader())
     }
-    assert claims[proposal]["proposal"] is True
-    assert claims[world["D"]]["proposal"] is False
+    assert claims[proposal]["author_kind"] == "agent"
+    assert claims[world["D"]]["authority_tier"] == "explicit_human"
     held = reg.context_for_paths(
-        REPO, ["src/app/auth.py"], include_proposals=False, access=rp.reader()
+        REPO, ["src/app/auth.py"], include_agent_records=False, access=rp.reader()
     )
     assert proposal not in {o["id"] for o in held}
 
 
-async def test_a_source_question_reports_the_proposal_as_proposed_not_as_a_decision_that_holds(
-    reg, world, proposal
-):
+async def test_a_source_question_reports_the_agent_record_as_an_agents(reg, world, proposal):
     out = await _explain(reg)
     finding = _finding(out, proposal)
-    assert finding["decision"]["status"] == "proposed"
-    assert _finding(out, world["D"])["decision"]["status"] == "approved"
-    # It overrides nothing: only a decision a person approved can.
+    assert finding["decision"]["status"] == "recorded"
+    assert _finding(out, world["D"])["decision"]["status"] == "recorded"
+    # It overrides nothing: only a person's call can.
     assert out["verdict"] == "no_supported_override_found"

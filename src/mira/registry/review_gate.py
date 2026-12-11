@@ -1,10 +1,9 @@
 """Review-time contradiction check.
 
-A PR can state a rule that narrows, widens, or reverses an approved decision
+A PR can state a rule that narrows, widens, or reverses a person's decision
 without anyone calling ``put_decision``. The check reuses the registry judge
 and returns review comments only. It does not write a registry object: a
-reviewer-generated proposal would land in the approval queue as agent-authored
-churn.
+reviewer-generated record would be agent-authored churn.
 
 When the registry cannot answer, the review still posts. The check is a
 suggestion that says it did not run. That note is not a pass and it is not
@@ -81,7 +80,7 @@ async def attach(
     pr_title: str,
     pr_body: str,
 ) -> None:
-    """Put the approved-registry block first.
+    """Put the registry block first.
 
     Contradiction hits stay on the check. They are not review comments.
     Failures here skip the block and leave the review itself running.

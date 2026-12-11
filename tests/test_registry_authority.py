@@ -67,9 +67,9 @@ def test_tiers():
     tier, reasons = classify(author=_attr("human", "inferred"))
     assert tier == "explicit_human" and any("unverified" in r for r in reasons)
     assert classify(author=_attr("bot"), director=_attr("human"))[0] == "human_directed_agent"
-    assert classify(author=_attr("bot"))[0] == "bot_proposal"
-    assert classify(author=_attr("automation"))[0] == "bot_proposal"
-    assert classify(author=None)[0] == "bot_proposal"
+    assert classify(author=_attr("bot"))[0] == "agent_authored"
+    assert classify(author=_attr("automation"))[0] == "agent_authored"
+    assert classify(author=None)[0] == "agent_authored"
     assert classify(author=_attr("bot"), approvals=[_attr("human")])[0] == "explicit_human"
     assert classify(author=_attr("human"), stated_or_inferred="inferred")[0] == "inference"
 
@@ -93,17 +93,18 @@ def _merge_event(branch: str) -> dict:
 
 async def test_clean_merge_records_realization_and_cannot_authorize_supersession(reg):
     old = await _claim(reg, "Old rule", HUMAN, branch="feat/old")
-    reg.approve(old, HUMAN)
     new = await _claim(reg, "New rule")
-    reg.supersede(new, old, AGENT)  # proposed: old is approved, new is not
+    out = reg.supersede(new, old, AGENT)  # an agent's record never replaces a person's
+    assert out["applied"] is False
     observe_github("pull_request", _merge_event("feat/x"), reg)
     after_new, after_old = reg.get(new), reg.get(old)
-    assert after_new["status"] == "proposed"
-    assert after_new["realization"] in ("merged", "merged_with_conflict")
-    assert after_old["status"] == "approved"
-    [rel] = reg.relationships(new, direction="out", type="supersedes")
-    assert rel["status"] == "proposed"
-    reg.approve(new, HUMAN)  # a person approves: now it applies
+    assert after_new["status"] == "recorded"
+    assert after_new["realization"] == "merged_with_conflict"
+    assert after_old["status"] == "recorded"
+    assert reg.relationships(new, direction="out", type="supersedes") == []
+    [rel] = reg.relationships(new, direction="out", type="conflicts_with")
+    assert (rel["status"], rel["target_id"]) == ("active", old)
+    reg.resolve_conflict(new, "supersede", HUMAN)  # a person answers: now it applies
     assert reg.get(old)["status"] == "superseded"
     assert reg.relationships(new, direction="out", type="supersedes")[0]["status"] == "active"
 

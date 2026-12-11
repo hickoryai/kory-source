@@ -337,3 +337,52 @@ def test_mysql_migration_resumes_after_failing_at_any_statement(monkeypatch):
                 assert _mysql_schema(restarted) == expected, (mig.name, applied_count)
             finally:
                 restarted.close()
+
+
+def test_015_turns_proposals_and_approvals_into_records(tmp_path):
+    """HAI-15354: records, not proposals. Expired rows wait for recover_expired."""
+    db = RegistryDB(path=str(tmp_path / "r.db"))
+    db.execute("DELETE FROM registry_schema_migrations WHERE version = 15")
+    rows = [
+        ("reg_p", "proposed", "agent_authored", "bot_proposal"),
+        ("reg_a", "approved", "", "explicit_human"),
+        ("reg_x", "rejected", "expired", "bot_proposal"),
+        ("reg_k", "rejected", "conflicts_with_approved", "bot_proposal"),
+        ("reg_r", "rejected", "not what we decided", ""),
+        ("reg_s", "superseded", "superseded", ""),
+    ]
+    for oid, status, reason, tier in rows:
+        db.execute(
+            "INSERT INTO registry_objects (id, kind, title, status, status_reason, "
+            "authority_tier) VALUES (?, 'decision', ?, ?, ?, ?)",
+            (oid, oid, status, reason, tier),
+        )
+    for source, type, status in (
+        ("reg_p", "conflicts_with", "proposed"),
+        ("reg_a", "supersedes", "proposed"),
+        ("reg_s", "corrects", "active"),
+    ):
+        db.execute(
+            "INSERT INTO registry_relationships (id, source_id, target_id, type, status) "
+            "VALUES (?, ?, 'reg_x', ?, ?)",
+            (f"rel_{source}", source, type, status),
+        )
+    assert migrations.migrate(db) == [15]
+    assert db.execute(
+        "SELECT id, status, status_reason, authority_tier FROM registry_objects ORDER BY id"
+    ) == [
+        ("reg_a", "recorded", "", "explicit_human"),
+        ("reg_k", "retired", "conflicts_with_existing", "agent_authored"),
+        ("reg_p", "recorded", "", "agent_authored"),
+        ("reg_r", "retired", "not what we decided", ""),
+        ("reg_s", "superseded", "superseded", ""),
+        ("reg_x", "rejected", "expired", "agent_authored"),
+    ]
+    assert db.execute(
+        "SELECT source_id, type, status, relation FROM registry_relationships ORDER BY source_id"
+    ) == [
+        ("reg_a", "supersedes", "withdrawn", "awaiting_person"),
+        ("reg_p", "conflicts_with", "active", ""),
+        ("reg_s", "corrects", "active", ""),
+    ]
+    db.close()

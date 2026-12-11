@@ -88,7 +88,7 @@ async def put(reg: Registry, value: dict | None, **extra) -> dict:
 def assert_agent(obj: dict) -> None:
     assert (obj["author_kind"], obj["authority_tier"], obj["decided_by"]) == (
         "agent",
-        "bot_proposal",
+        "agent_authored",
         AGENT.sub,
     )
 
@@ -144,7 +144,7 @@ async def test_explicit_session_pair_in_the_named_event_is_that_person(reg):
         OWNER,
         OWNER,
     )
-    assert obj["status"] == "proposed"
+    assert obj["status"] == "recorded"
     assert obj["source_url"] == f"session:{CHILD}#in-1:2-{2 + len(OWNER_WORDS)}"
 
 
@@ -183,7 +183,7 @@ async def test_quoted_span_in_a_parent_pick_is_that_person(reg):
     obj = await put(reg, value, body=f'The owner picked "{PICK}" for the build.')
     assert (obj["author_kind"], obj["decided_by"]) == ("human", OWNER)
     assert obj["source_url"] == f"session:{PARENT}#el-7:0-{len(PICK)}"
-    assert obj["status"] == "proposed"
+    assert obj["status"] == "recorded"
 
 
 async def test_longest_matching_span_wins(reg):
@@ -288,10 +288,10 @@ async def test_source_pair_needs_the_quote_and_a_readable_corpus(reg):
 # ── readers ─────────────────────────────────────────────────────────────
 
 
-async def test_a_proposed_human_record_reaches_context_review_and_conflict_candidates(reg):
+async def test_a_human_record_reaches_context_review_and_conflict_candidates(reg):
     value = chain((PARENT, "in-2", OWNER_WORDS))
     human = await put(reg, value, body=f'"{OWNER_WORDS}"')
-    assert (human["status"], human["author_kind"]) == ("proposed", "human")
+    assert (human["status"], human["author_kind"]) == ("recorded", "human")
 
     ctx = reg.context_for_paths(REPO, ["src/labels.py"])
     assert human["id"] in {o["id"] for o in ctx}
@@ -309,7 +309,7 @@ async def test_a_proposed_human_record_reaches_context_review_and_conflict_candi
     review = reg._review_candidates(REPO, {"src/labels.py": {"text": "x", "line": 1}})
     assert human["id"] in {c["id"] for c in review}
 
-    reg.reject(human["id"], Actor("human", "someone@example.test"))
+    reg.retire(human["id"], Actor("human", "someone@example.test"))
     assert human["id"] not in {o["id"] for o in reg.context_for_paths(REPO, ["src/labels.py"])}
 
 
@@ -330,7 +330,7 @@ def test_verified_human_corpus_proposal_is_visible_only_to_scoped_readers(reg):
                 }
             ],
             actor,
-            status="proposed",
+            status="recorded",
             corpus=rp.CORPUS_TAG,
         )
         rows[kind] = result["object_id"]
@@ -345,13 +345,13 @@ def test_verified_human_corpus_proposal_is_visible_only_to_scoped_readers(reg):
     } == {rows["human"]}
 
 
-async def test_proposed_agent_contradiction_is_an_informational_hit(reg):
+async def test_an_agent_records_contradiction_is_an_informational_hit(reg):
     from types import SimpleNamespace
 
     from mira.registry import review_gate
 
     proposed = await put(reg, None, body="Keep the existing option.")
-    assert (proposed["status"], proposed["author_kind"]) == ("proposed", "agent")
+    assert (proposed["status"], proposed["author_kind"]) == ("recorded", "agent")
 
     async def judge(_statement, candidate):
         return {
@@ -376,7 +376,7 @@ async def test_proposed_agent_contradiction_is_an_informational_hit(reg):
     assert await review_gate.finish(engine, []) == []
 
 
-def test_approve_and_reject_endpoints_do_not_change_a_record(reg):
+def test_deprecated_approve_and_reject_endpoints_do_not_change_a_record(reg):
     from fastapi import FastAPI, Request
     from fastapi.testclient import TestClient
 
@@ -395,8 +395,8 @@ def test_approve_and_reject_endpoints_do_not_change_a_record(reg):
     for action, body in (("approve", None), ("reject", {"reason": "no"})):
         res = client.post(f"/api/registry/objects/{obj['id']}/{action}", json=body or {})
         assert res.status_code == 200, res.text
-        assert res.json()["status"] == "proposed"
-    assert reg.get(obj["id"])["status"] == "proposed"
+        assert res.json()["status"] == "recorded"
+    assert reg.get(obj["id"])["status"] == "recorded"
 
 
 # ── MCP ─────────────────────────────────────────────────────────────────
@@ -467,4 +467,4 @@ def test_an_imported_claim_takes_the_author_its_source_states(reg):
     }
     reg.import_items("linear", [agent_item], importer)
     obj = reg.by_source("linear", "ex-claim-1")
-    assert (obj["author_kind"], obj["authority_tier"]) == ("agent", "bot_proposal")
+    assert (obj["author_kind"], obj["authority_tier"]) == ("agent", "agent_authored")

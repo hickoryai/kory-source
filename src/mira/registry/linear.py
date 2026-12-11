@@ -36,8 +36,9 @@ relations past the first page are paged before the issue is written.
 Each issue description, comment and document is also kept as an immutable
 source revision with its author, bot, and invoker attribution
 (``provenance.py``), so a later edit adds a revision instead of erasing what was
-there. Explicit decision statements in that text become ``proposed`` decisions
-that cite the exact quote (``imports.extract_decisions``); nothing is approved.
+there. Explicit decision statements in that text become recorded decisions
+that cite the exact quote (``imports.extract_decisions``), labelled with who
+said them.
 
 Documents are workspace-wide, including initiative, cycle, release and mixed-team
 project documents. ``--team`` narrows issues and issue comments only; it never
@@ -491,7 +492,7 @@ def issue_item(node: dict) -> dict:
         "owner": assignee.get("email") or assignee.get("displayName") or "",
         "delivery_state": delivery,
         # A trashed ticket retires its work; restoring it from the trash restores the work.
-        "status": "retired" if trashed else "approved",
+        "status": "retired" if trashed else "recorded",
         "status_reason": "source_deleted" if trashed else "",
         "source_created_at": to_epoch(node.get("createdAt")),
         "source_updated_at": to_epoch(node.get("updatedAt")),
@@ -559,7 +560,7 @@ def document_item(node: dict) -> dict:
         "body": node.get("content") or "",
         "source_author": source_author(node, node.get("content") or "", user_key="creator"),
         "source_url": node.get("url") or "",
-        "status": "retired" if trashed else "approved",
+        "status": "retired" if trashed else "recorded",
         "status_reason": "source_deleted" if trashed else "",
         "source_created_at": to_epoch(node.get("createdAt")),
         "source_updated_at": to_epoch(node.get("updatedAt")),
@@ -1358,7 +1359,7 @@ class LinearImporter:
     def _absent_documents(self) -> list[str]:
         rows = self.registry.db.execute(
             "SELECT o.source_id FROM registry_objects o WHERE o.source_system = ? "
-            "AND o.kind = 'document' AND o.status = 'approved' AND o.corpus_id = ? "
+            "AND o.kind = 'document' AND o.status = 'recorded' AND o.corpus_id = ? "
             "AND NOT EXISTS (SELECT 1 FROM registry_sync_seen s WHERE s.source_system = ? "
             "AND s.stream = ? AND s.source_id = o.source_id) ORDER BY o.source_id",
             (SOURCE_SYSTEM, self.corpus[0], SOURCE_SYSTEM, "document_reconcile"),

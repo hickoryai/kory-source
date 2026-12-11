@@ -1057,7 +1057,7 @@ async def test_the_pass_does_not_call_put_decision(monkeypatch: pytest.MonkeyPat
     assert list(registry.context_for_paths.call_args.args[1]) == ["app/policy.py"]
     assert "work_id" not in registry.context_for_paths.call_args.kwargs
     assert "ticket" not in registry.context_for_paths.call_args.kwargs
-    assert registry.context_for_paths.call_args.kwargs["include_proposals"] is True
+    assert registry.context_for_paths.call_args.kwargs["include_agent_records"] is True
     tool_messages = [message for message in seat.transcript if message["role"] == "tool"]
     assert json.loads(tool_messages[-1]["content"]) == {"error": "UnknownTool"}
     assert seat.ended == [seat.message_ids[0]]

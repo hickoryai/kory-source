@@ -118,9 +118,20 @@ def set_registry(registry: Registry | None) -> None:
     _registry = registry
 
 
+def _recover_expired(registry: Any) -> int:
+    """Recover what the former expiry rejected, logging counts by source before and after."""
+    before = registry.expiry_recovery_counts()
+    if not before["still_expired"]:
+        return 0
+    logger.info("Expiry recovery: before %s", before)
+    done = registry.recover_expired()
+    logger.info("Expiry recovery: recovered %s; after %s", done, registry.expiry_recovery_counts())
+    return done["recorded"] + done["superseded"]
+
+
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:
-    """Create the registry at startup; then hourly: expire stale agent proposals,
-    age confidence, mirror learned rules and AGENTS.md rules."""
+    """Create the registry at startup; then hourly: recover records the former
+    expiry rejected, mirror learned rules and AGENTS.md rules."""
     from mira.registry.agent_rules import sync_configured
     from mira.registry.learned import import_learned_rules
 
@@ -135,12 +146,12 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
         try:
             registry = get_registry()
             assert registry is not None
-            expired = await asyncio.to_thread(registry.expire)
-            await asyncio.to_thread(registry.refresh_confidence)
+            revived = await asyncio.to_thread(_recover_expired, registry)
+            await asyncio.to_thread(registry.settle_waiting_links)
             repos = await asyncio.to_thread(_known_repos)
             totals = await asyncio.to_thread(import_learned_rules, registry, repos)
-            if expired or totals.get("created") or totals.get("retired"):
-                logger.info("Registry jobs: expired %d, learned rules %s", len(expired), totals)
+            if revived or totals.get("created") or totals.get("retired"):
+                logger.info("Registry jobs: revived %d, learned rules %s", revived, totals)
             agent_rules = await asyncio.to_thread(sync_configured, registry, trigger="hourly")
             for run in agent_rules:
                 if run.get("status") not in ("unchanged", None):

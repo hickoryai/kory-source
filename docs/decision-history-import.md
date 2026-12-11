@@ -1,8 +1,8 @@
 # Decision history import (HAI-12825)
 
 Read-only imports that turn source history into immutable evidence and
-proposed decisions. They never write to GitHub, Linear or the repository, and
-they never approve anything.
+decision records, each labelled with who said it. They never write to GitHub,
+Linear or the repository, and they never make an agent's text a person's.
 
 All import and coverage commands need an enabled corpus policy (see
 [decision-provenance.md](decision-provenance.md)) and
@@ -15,7 +15,7 @@ separate approval; nothing here runs automatically.
 | Command | Reads |
 |---|---|
 | `python -m mira.registry.linear inventory` | Team list (to report unapproved teams), counts for manifest teams. |
-| `python -m mira.registry.linear import [--team KEY] [--apply]` | Issues and issue comments of manifest teams, plus every workspace document (including initiative, cycle, release and mixed-team project documents); immutable revisions and proposed decisions with exact cited quotes. `--team` narrows issues and issue comments only. |
+| `python -m mira.registry.linear import [--team KEY] [--apply]` | Issues and issue comments of manifest teams, plus every workspace document (including initiative, cycle, release and mixed-team project documents); immutable revisions and decision records with exact cited quotes. `--team` narrows issues and issue comments only. |
 | `python -m mira.registry.github_history import [--repo owner/name] [--max-pulls N] [--apply]` | PR descriptions, conversation comments, reviews, inline review comments. REST GET only (`GITHUB_HISTORY_TOKEN`, read scope). |
 | `python -m mira.registry.repository_history import --repo owner/name --checkout PATH [--commit SHA] [--max-commits N] [--apply]` | Markdown, SQL, data and template revisions along history; code comments/docstrings at the frozen commit; commit messages. Allowlisted read-only git commands. |
 | `python -m mira.registry.session_history import --user EMAIL --bundle DIR [--apply]` | One session-history bundle: prompts and replies from agent sessions. See [Kory CLI session history](#kory-cli-session-history) for building a bundle from the kory CLI's session state. |
@@ -103,8 +103,9 @@ fail. Tests use fake router transport/tracing, with no live calls in CI.
 
 Linear and GitHub source extraction retains the existing deterministic
 `imports.extract_decisions` path; the reusable classifier is available to other
-source plugins. All extracted interpretations remain `proposed` with exact
-cited evidence; source wording never grants registry approval.
+source plugins. Every extracted interpretation is a `recorded` record with
+exact cited evidence; source wording never turns an agent's text into a
+person's decision.
 
 ## Extracted records follow their source
 
@@ -117,8 +118,7 @@ stays live for want of a person's click:
 - **Edited text.** `Registry.follow_source` finds the latest stored revision
   of the text. A live record that revision does not cite is retired with
   reason `source_retired`. A record the text states again is restored to the
-  status it held. A record a person rejected, retired or superseded keeps its
-  state. Linear, GitHub and Slack use this step.
+  status it held. A record a person retired or superseded keeps its state. Linear, GitHub and Slack use this step.
 - **Deleted text.** A deletion record is the latest revision, so every record
   of that text is retired. A Slack `message_deleted` event writes it. GitHub
   writes it for a stored comment, review or review comment that the complete
@@ -132,16 +132,24 @@ stays live for want of a person's click:
 - **Files.** Git history is read so an old passage keeps its evidence.
   `Registry.follow_text` then retires a file's record whose quote is not in
   the file at the imported commit. A removed file retires all of its records.
-- **Imported proposals wait for a person.** An imported proposal never
-  expires, whatever its source date, and neither does a claim extracted from
-  git history or a rule mirrored from its rule file. It stays proposed until
-  an admin approves or rejects it, one at a time or in bulk from the
-  dashboard's Proposals tab or `POST /api/registry/objects/batch-decision`.
-  Each record in a bulk action gets its own lifecycle version and approver or
-  reviewer attribution. Only an agent proposal made in the registry itself
-  (`put_decision`) is rejected with reason `expired` after 14 days without a
-  merge, counted from its creation or its latest restore. A person's statement
-  never expires.
+- **Records never expire.** Every imported record is live from the moment
+  it is written, whatever its source date, and so is every claim extracted
+  from git history and every rule mirrored from its rule file. Nothing waits
+  for approval. An admin can confirm an agent's record as their own or retire
+  a record, one at a time or in bulk with `POST
+  /api/registry/objects/batch-decision` (`confirm` or `retire`). Each record
+  in a bulk action gets its own lifecycle version and attribution.
+- **Expiry recovery.** An earlier release rejected agent records with reason
+  `expired` after 14 days. The service recovers every such row on its own, in
+  the periodic registry job (first run about a minute after startup, then
+  hourly). Each row gets the state it would have had: `superseded` if an
+  active `supersedes`/`corrects` link or a later revision of the same source
+  passage replaced it, otherwise `recorded`. Its author and tier are kept, and
+  each row gets one `recovered_from_expiry` lifecycle event. A recovered
+  agent record that contradicts a person's decision shows up as an open
+  conflict through the usual check. A row a person retired keeps its state.
+  The job logs counts by source before and after, and admins can read them at
+  `GET /api/registry/expiry-recovery`.
 
 Evidence is never removed by any of these steps. Only the record's status
 changes, and each change appends a lifecycle event.
@@ -207,7 +215,7 @@ A report alone is not proof that an import is complete or that publication is sa
 The first Linear run after upgrading from importer version 2 revisits prior
 observations so unchanged descriptions and comments also get decision extraction;
 subsequent runs resume the per-stream incremental cursors. Replays preserve
-proposed status and never infer human approval.
+each record's status and never infer that a person said an agent's text.
 
 ## Linear documents, relations and reconciliation sweeps
 
@@ -362,7 +370,7 @@ report = sources.run_all("example/widgets", registry)  # dry runs only
 # A caller can sources.register("other-tickets", custom_factory) at runtime.
 ```
 
-Imported proposed decision rows carry the source system, stable source URL,
+Imported decision rows carry the source system, stable source URL,
 source author identity in `author` and `decided_by`, and source occurrence time in
 `decided_at`. Repository passages use Git blame for their line author/date and
 Git log for historical revisions; URLs name the frozen commit, path and exact
@@ -375,7 +383,7 @@ comment or document author/time and source URL. Unknown identities remain
 unknown instead of being replaced with the importer.
 
 Replaying repository v4, or Linear from before v3, revisits existing evidence and backfills
-missing provenance without approving decisions. Existing lifecycle approvers
+missing provenance without changing who a decision belongs to. Existing lifecycle approvers
 and statuses are preserved; after a registry lifecycle action `decided_by` and
 `decided_at` retain their lifecycle meaning, while source attribution and
 immutable evidence retain the original author/time. Upgraded importer versions
@@ -519,7 +527,7 @@ that service as the Slack event request URL. Subscribe to `message.channels` and
 approved channels. Apply drains those events for the token's workspace.
 
 ```text
-Slack channel history → Import job → Registry evidence → Proposed decisions
+Slack channel history → Import job → Registry evidence → Decision records
 Slack message events → Signed inbox ↗
 ```
 
@@ -536,9 +544,9 @@ stay in Slack. An edit adds an immutable revision and an explicit deletion
 adds a tombstone. A failed history request records an error. A failed author
 lookup stores the message with an unknown author in the attribution.
 
-The same classifier used for repository history proposes decisions with an
+The same classifier used for repository history records decisions with an
 exact quote, a permalink, the message timestamp, and the Slack author fields.
-Apply keeps decisions proposed and sets their basis to migration.
+Apply records them with their basis set to migration.
 
 ## Kory CLI session history
 
@@ -620,7 +628,7 @@ Streaming chunks, tool calls and their output, terminal events, context
 injections and router notes are skipped. Prompts in a spawned session are
 marked as coming from the spawning agent. The log does not record whether a
 person typed a prompt, so no exported prompt is marked as a person's. Each
-decision from an export stays proposed until someone approves it.
+decision from an export is an agent's record until a person confirms it.
 
 Re-running with the same `--out` skips every session whose log has not
 changed since the last run. A session that grew is written again in full under
@@ -640,7 +648,7 @@ A bullet names a hook file when a backticked span is the hook's path, its
 file name, or its file name without `.py`, and that file exists under the hook
 directory. Files whose name starts with `_` are helpers, not hooks. A file
 name that two hooks share names neither; only its full path does. Each bullet
-that names a hook becomes one proposed rule with one path anchor per named
+that names a hook becomes one recorded rule with one path anchor per named
 hook. Every other bullet is an exception: it is listed in the run report and
 is not written. Paragraph lines that name a hook, and hooks no bullet names,
 are counted and listed in the report only. Fenced code is skipped.
@@ -673,9 +681,9 @@ timeout or any partial read writes and retires nothing; the run is saved as
 failed and the next trigger retries.
 
 Apply writes rows under the policy's corpus with source system
-`agents_md_rule`, status `proposed`, repository scope, the bullet as the body
+`agents_md_rule`, status `recorded`, repository scope, the bullet as the body
 and the `AGENTS.md` blob URL at the head commit as the source URL. These
-proposals do not expire: they follow the file. `registry_agent_rule_identities` keeps one identity
+records do not expire: they follow the file. `registry_agent_rule_identities` keeps one identity
 per rule, `registry_agent_rule_versions` every text version, and
 `registry_agent_rule_runs` every run and its report. A run pairs bullets with
 identities in this order:
@@ -690,10 +698,10 @@ identities in this order:
 
 Anything else is a new rule. A new version is written only when the text, the
 hook paths or the `AGENTS.md` path changed; the old version is kept. An edited
-rule keeps its status, so an approved rule stays approved. A bullet that is
-gone, or whose hook file is gone, retires its rule with `source_removed`. When
-it comes back the rule returns to the status it had. A rule a person rejected
-stays rejected.
+rule keeps its status and author, so a rule a person confirmed stays theirs.
+A bullet that is gone, or whose hook file is gone, retires its rule with
+`source_removed`. When it comes back the rule returns to the status it had. A
+rule a person retired stays retired.
 
 Use `dry-run` first and approve the reported change set before setting
 `REGISTRY_AGENT_RULES_MODE=apply`. Switching mode reruns at the same head.

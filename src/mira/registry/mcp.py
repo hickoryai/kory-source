@@ -118,7 +118,8 @@ TOOLS = [
         "search_decisions",
         "Search by concept, file path, or symbol (and optionally words). A word "
         "query matches any word and ranks by how many words match, then by "
-        "confidence. Proposals are included and flagged unless status is set. "
+        "confidence. Live records match unless status is set; each says whether a person "
+        "or an agent said it. "
         "Every match is returned, so has_more is always false.",
         {
             "query": _STR,
@@ -181,8 +182,9 @@ TOOLS = [
     ),
     _tool(
         "supersede_decision",
-        "Mark new_id as replacing old_id. A proposal is replaced at once. An approved "
-        "object is replaced when new_id is approved.",
+        "Mark new_id as replacing old_id. The link is active when written. An agent's "
+        "record never replaces a person's record: unless the owner's own words in this "
+        "session ask for it, a conflict is recorded instead for a person to answer.",
         {"new_id": _STR, "old_id": _STR},
         ["new_id", "old_id"],
     ),
@@ -203,8 +205,8 @@ TOOLS = [
         "Call before the first source edit. With work_id, or ticket (a Linear key such as "
         "ENG-123): the plan, then requirements, decisions, children, dependencies, "
         "evidence, and the ticket's comments. With repo plus paths, symbols, or concepts: "
-        "claims in play with approval status, realization, and confidence, proposals "
-        "flagged. Every answer adds stale and stale_sources: stale is true when an in-scope "
+        "live claims in play with who said each (a person or an agent), realization, and "
+        "confidence. Every answer adds stale and stale_sources: stale is true when an in-scope "
         "source input is behind its threshold or freshness could not be read.",
         {
             "work_id": _STR,
@@ -220,9 +222,9 @@ TOOLS = [
         "ask_source_question",
         "Read-only, cited answer about decision history: 'Does PR #12 override any prior "
         "decisions?', or the history behind a path or symbol. Cites the original source, "
-        "exact quotes, and who authored, invoked and approved each decision, with unknowns "
-        "marked. Returns needs_context instead of guessing a repository. Never imports, "
-        "approves or writes. Needs approved complete-corpus access.",
+        "exact quotes, and who authored, invoked and confirmed each decision, with unknowns "
+        "marked. Returns needs_context instead of guessing a repository. Never imports "
+        "or writes. Needs approved complete-corpus access.",
         {
             "question": _STR,
             "repo": {"type": "string", "description": "owner/name"},
@@ -237,7 +239,7 @@ TOOLS = [
         "explain_pr_decisions",
         "Does this PR override any prior decisions? Freezes base/head, resolves old and new "
         "anchors, walks every supersedes/corrects/conflict/compatible link, and returns a "
-        "per-decision verdict (confirmed_supersession, proposed_supersession, conflict, "
+        "per-decision verdict (confirmed_supersession, agent_supersession, conflict, "
         "compatible, no_supported_override_found, insufficient_evidence) with citations. "
         "Pass expected_head_sha to detect a head that moved. Read-only.",
         {
@@ -249,11 +251,11 @@ TOOLS = [
     ),
     _tool(
         "resolve_conflict",
-        "A person answers a conflict on one proposal. keep rejects the new object "
-        "(reason conflicts_with_approved). supersede approves it and supersedes the "
-        "approved one, with decided_by set to the person. defer leaves the new object "
-        "proposed. The answer binds to that proposal's session only. Refused for agent "
-        "tokens and for the author.",
+        "A person answers an open conflict on one record. keep retires the new record "
+        "(reason conflicts_with_existing). supersede replaces the existing record with "
+        "it, with decided_by set to the person. defer leaves both as they are. The "
+        "answer binds to that record's session only. Refused for agent tokens and for "
+        "the author.",
         {
             "id": _STR,
             "choice": {"type": "string", "enum": ["keep", "supersede", "defer"]},
@@ -263,7 +265,7 @@ TOOLS = [
     _tool(
         "session_conflicts",
         "Does this session hold a conflict that still blocks push? True until this "
-        "session's proposal is answered keep or supersede. Defer lets the session "
+        "session's conflicting record is answered keep or supersede. Defer lets the session "
         "continue editing, but push and gh pr create stay blocked. A second session "
         "does not inherit the answer. Call before git push or gh pr create.",
         {"session": _STR},

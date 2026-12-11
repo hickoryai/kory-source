@@ -6,14 +6,14 @@ Tiers, strongest first, each within the same scope and applicable revision:
    approval naming the decision. Both are cited.
 2. ``human_directed_agent``: an agent wrote it under a source-backed, bounded
    human direction. The agent is the author, the person the director.
-3. ``bot_proposal``: autonomous suggestions, automated reviews, summaries.
+3. ``agent_authored``: an agent's own record, automated reviews, summaries.
 4. ``inference``: code-derived rationale or similarity. Never approval or
    supersession.
 
-A merge is realization, never approval. Newer, more confident, repeated, or
-merged statements never silently override an approved decision; only an
-approved ``supersedes`` / ``corrects`` edge does, and it leaves the older
-decision and its evidence visible.
+A merge is realization, never authority. Newer, more confident, repeated, or
+merged agent statements never silently override a person's decision; only a
+``supersedes`` / ``corrects`` edge a person stands behind does, and it leaves
+the older decision and its evidence visible.
 
 Cycles: ``supersedes`` and ``corrects`` are directed ancestry edges (newer ->
 older). Their UNION is a DAG. Everything else (``compatible_with``,
@@ -28,14 +28,24 @@ from collections.abc import Callable, Iterable
 from mira.registry.model import ANCESTRY_TYPES, INACTIVE_REL_STATUSES, SYMMETRIC_TYPES
 
 AUTHORITY_POLICY_VERSION = "authority/1"
-TIERS = ("explicit_human", "human_directed_agent", "bot_proposal", "inference")
+TIERS = ("explicit_human", "human_directed_agent", "agent_authored", "inference")
 TIER_RANK = {t: i for i, t in enumerate(TIERS)}
+# Tier names from before records replaced proposals, accepted on input for one
+# release; never output.
+LEGACY_TIERS = {"bot_proposal": "agent_authored"}
+
+
+def normalize_tier(tier: str) -> str:
+    """A tier a caller sent, with a pre-records name mapped to today's."""
+    return LEGACY_TIERS.get(tier, tier)
+
+
 CONFIDENCE_LABELS = ("high", "medium", "low", "unknown")
 
 
 def authority_rank(tier: str | None, author_kind: str | None) -> int:
     """Lower is stronger. A human author ranks at least as explicit human."""
-    rank = TIER_RANK.get(tier or "", len(TIER_RANK))
+    rank = TIER_RANK.get(normalize_tier(tier or ""), len(TIER_RANK))
     return min(rank, TIER_RANK["explicit_human"]) if author_kind == "human" else rank
 
 
@@ -89,9 +99,9 @@ def classify(
         return "human_directed_agent", reasons
     if a_kind in ("bot", "automation"):
         reasons.append("agent or automation author with no human direction or approval")
-        return "bot_proposal", reasons
-    reasons.append("author unknown; treated as a proposal")
-    return "bot_proposal", reasons
+        return "agent_authored", reasons
+    reasons.append("author unknown; treated as an agent's record")
+    return "agent_authored", reasons
 
 
 def merge_is_approval() -> bool:
@@ -157,7 +167,7 @@ def check_ancestry_edge(
     """Refuse an ancestry edge that would put a node in its own ancestry.
 
     ``edges_out(node)`` yields targets of operative ``supersedes`` OR ``corrects``
-    edges out of ``node``; proposed edges count, rejected ones do not.
+    edges out of ``node``; inactive (rejected, withdrawn) ones do not count.
     """
     if type not in ANCESTRY_TYPES:
         return

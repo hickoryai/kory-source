@@ -103,8 +103,9 @@ def gate(tmp_path, seat, monkeypatch):
 
 
 async def _approve(reg: Registry) -> dict:
+    """A person's own record, live as soon as it is written."""
     out = await reg.put_object(_claim("human-session", APPROVED, branch="feat/policy"), OPERATOR)
-    return reg.approve(out["object"]["id"], Actor("human", "pat"))
+    return reg.get(out["object"]["id"])
 
 
 def _merge(branch: str = "feat/apps") -> dict:
@@ -201,18 +202,18 @@ async def test_replay_quotes_clauses_and_answers_do_not_cross_sessions(
     assert gate.session_conflicts("sess-log")["unresolved"] is False
 
     kept = gate.resolve_conflict(out["object"]["id"], "keep", OPERATOR)
-    assert (kept["status"], kept["status_reason"]) == ("rejected", "conflicts_with_approved")
-    assert gate.get(approved["id"])["status"] == "approved"
+    assert (kept["status"], kept["status_reason"]) == ("retired", "conflicts_with_existing")
+    assert gate.get(approved["id"])["status"] == "recorded"
     assert gate.session_conflicts("sess-a")["unresolved"] is False
 
     second = await gate.put_object(_claim("sess-b", NARROW, branch="feat/b"), _agent("agent-b"))
     assert gate.session_conflicts("sess-b")["unresolved"] is True
-    assert gate.get(second["object"]["id"])["status"] == "proposed"
+    assert gate.get(second["object"]["id"])["status"] == "recorded"
     assert gate.session_conflicts("sess-a")["unresolved"] is False
 
     deferred = await gate.put_object(_claim("sess-c", NARROW, branch="feat/c"), _agent("agent-c"))
     gate.resolve_conflict(deferred["object"]["id"], "defer", OPERATOR)
-    assert gate.get(deferred["object"]["id"])["status"] == "proposed"
+    assert gate.get(deferred["object"]["id"])["status"] == "recorded"
     deferred_hold = gate.session_conflicts("sess-c")
     assert deferred_hold["unresolved"] is True
     assert deferred_hold["conflicts"][0]["answer"] == "defer"
@@ -221,7 +222,7 @@ async def test_replay_quotes_clauses_and_answers_do_not_cross_sessions(
     assert (view["answer"], view["answered_by"], view["session"]) == ("defer", "operator", "sess-c")
 
     won = gate.resolve_conflict(second["object"]["id"], "supersede", OPERATOR)
-    assert (won["status"], won["decided_by"]) == ("approved", "operator")
+    assert (won["status"], won["decided_by"]) == ("recorded", "operator")
     assert gate.get(approved["id"])["status"] == "superseded"
     chain = gate.chain(won["id"])
     assert [node["id"] for node in chain] == [approved["id"], won["id"]]
@@ -234,13 +235,13 @@ async def test_replay_quotes_clauses_and_answers_do_not_cross_sessions(
     assert {row["session"] for row in counts["by_session"]} >= {"sess-a", "sess-b", "sess-c"}
 
 
-async def test_unanswered_merge_stays_proposed_and_review_names_both_ids(gate: Registry):
+async def test_unanswered_merge_is_flagged_and_review_names_both_ids(gate: Registry):
     approved = await _approve(gate)
     out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
     proposal_id = out["object"]["id"]
     observe_github("pull_request", _merge(), gate)
     stored = gate.get(proposal_id)
-    assert stored["status"] == "proposed"
+    assert stored["status"] == "recorded"
     assert stored["realization"] == "merged_with_conflict"
     assert [row["id"] for row in gate.queue()][0] == proposal_id
 
@@ -256,7 +257,7 @@ async def test_unanswered_merge_stays_proposed_and_review_names_both_ids(gate: R
     assert len(gate._select("1=1")) == before
     assert len(hits) == 1
     assert hits[0]["approved_id"] == approved["id"]
-    assert hits[0]["proposal_id"] == proposal_id
+    assert hits[0]["conflicting_id"] == proposal_id
     assert hits[0]["new_clause"] == NEW_CLAUSE
     assert hits[0]["existing_clause"] == OLD_CLAUSE
 
@@ -307,17 +308,17 @@ async def test_defer_keeps_push_blocked_until_keep_or_supersede(gate: Registry):
 
     gate.resolve_conflict(first["object"]["id"], "keep", OPERATOR)
     assert gate.session_conflicts("sess-a")["unresolved"] is False
-    assert gate.get(other["object"]["id"])["status"] == "proposed"
+    assert gate.get(other["object"]["id"])["status"] == "recorded"
     assert gate.session_conflicts("sess-b")["unresolved"] is True
 
 
-async def test_deferred_merge_does_not_auto_approve(gate: Registry):
+async def test_deferred_merge_stays_flagged(gate: Registry):
     await _approve(gate)
     out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
     gate.resolve_conflict(out["object"]["id"], "defer", OPERATOR)
     observe_github("pull_request", _merge(), gate)
     stored = gate.get(out["object"]["id"])
-    assert stored["status"] == "proposed"
+    assert stored["status"] == "recorded"
     assert stored["realization"] == "merged_with_conflict"
     held = gate.session_conflicts("sess-a")
     assert held["unresolved"] is True
@@ -332,7 +333,7 @@ async def test_http_and_mcp_session_query(gate: Registry):
     client = TestClient(app)
 
     approved_task = await _approve(gate)
-    assert approved_task["status"] == "approved"
+    assert approved_task["status"] == "recorded"
     await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
 
     http = client.get("/api/registry/session-conflicts", params={"session": "sess-a"})

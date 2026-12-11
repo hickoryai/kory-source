@@ -236,7 +236,7 @@ def test_apply_creates_proposed_rules_anchored_to_hooks(reg, reader):
     for obj in objs:
         assert (obj["kind"], obj["status"], obj["scope"], obj["repo"]) == (
             "rule",
-            "proposed",
+            "recorded",
             "repo",
             REPO,
         )
@@ -262,10 +262,11 @@ def test_rules_are_visible_to_corpus_readers_only(reg, reader):
         reg.get_visible(obj["id"], None)
 
 
-def test_imported_proposals_do_not_expire(reg, reader):
+def test_imported_rules_stay_recorded_with_age(reg, reader):
     sync(reg, reader)
     reg.clock.now += 30 * 86400
-    assert reg.expire() == []
+    assert reg.recover_expired() == {"recorded": 0, "superseded": 0, "by_source": {}}
+    assert {o["status"] for o in rules(reg)} == {"recorded"}
 
 
 def test_idempotent_rerun_at_new_head_with_no_change(reg, reader):
@@ -290,18 +291,18 @@ def test_edit_keeps_object_and_bumps_version(reg, reader):
     new = reg.get(obj["id"])
     assert "any library module" in new["body"]
     assert new["source_version"] == obj["source_version"] + 1
-    assert new["status"] == "proposed"
+    assert new["status"] == "recorded"
 
 
-def test_approved_edit_stays_approved_and_keeps_old_version(reg, reader):
+def test_confirmed_edit_stays_a_persons_and_keeps_old_version(reg, reader):
     sync(reg, reader)
     obj = by_text(reg, "Never call")
-    reg.approve(obj["id"], HUMAN, rp.reader())
+    reg.confirm(obj["id"], HUMAN, rp.reader())
     old_body = obj["body"]
     edit_root(reader, "in library code", "in any library module")
     sync(reg, reader)
     new = reg.get(obj["id"])
-    assert new["status"] == "approved"
+    assert (new["status"], new["author_kind"]) == ("recorded", "human")
     rows = reg.db.execute(
         "SELECT version, body FROM registry_agent_rule_versions WHERE object_id = ? "
         "ORDER BY version",
@@ -379,7 +380,7 @@ def test_two_bullets_one_hook_edit_pairs_by_similarity(reg, reader):
 def test_bullet_delete_retires_and_reappearance_restores(reg, reader):
     sync(reg, reader)
     obj = by_text(reg, "Numbered")
-    reg.approve(obj["id"], HUMAN, rp.reader())
+    reg.confirm(obj["id"], HUMAN, rp.reader())
     line = "1. Numbered bullet naming `max_line`.\n"
     edit_root(reader, line, "")
     run = sync(reg, reader)
@@ -394,7 +395,7 @@ def test_bullet_delete_retires_and_reappearance_restores(reg, reader):
     run = sync(reg, reader)
     assert run["counts"]["restore"] == 1 and run["counts"]["create"] == 0
     back = reg.get(obj["id"])
-    assert (back["status"], back["status_reason"]) == ("approved", "")
+    assert (back["status"], back["status_reason"]) == ("recorded", "")
 
 
 def test_hook_delete_retires_the_rule_and_lists_the_bullet_as_exception(reg, reader):
@@ -407,17 +408,17 @@ def test_hook_delete_retires_the_rule_and_lists_the_bullet_as_exception(reg, rea
     assert any("Templates" in e["text"] for e in report(reg)["exceptions"])
 
 
-def test_rejected_stays_rejected_through_removal_and_reappearance(reg, reader):
+def test_a_persons_retirement_stands_through_removal_and_reappearance(reg, reader):
     sync(reg, reader)
     obj = by_text(reg, "Templates")
-    reg.reject(obj["id"], HUMAN, "not a hard rule", rp.reader())
+    reg.retire(obj["id"], HUMAN, rp.reader(), reason="not a hard rule")
     original = reader.files["web/AGENTS.md"]
     reader.set("web/AGENTS.md", "- Write tests first.\n")
     sync(reg, reader)
-    assert reg.get(obj["id"])["status"] == "rejected"
+    assert reg.get(obj["id"])["status"] == "retired"
     reader.set("web/AGENTS.md", original)
     sync(reg, reader)
-    assert reg.get(obj["id"])["status"] == "rejected"
+    assert reg.get(obj["id"])["status"] == "retired"
     assert len(rules(reg)) == 5
 
 

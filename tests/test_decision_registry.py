@@ -12,7 +12,6 @@ import jwt
 import pytest
 
 from mira.registry import Actor, Forbidden, RegistryError, set_registry
-from mira.registry.access import AccessContext
 from mira.registry.conflicts import parse_judgment
 from mira.registry.db import RegistryDB
 from mira.registry.learned import SOURCE_SYSTEM, import_learned_rules
@@ -109,8 +108,9 @@ def claim(**extra) -> dict:
 
 
 async def approved(reg: Registry, **extra) -> dict:
+    """A person's own record: live as soon as it is written."""
     out = await reg.put_object(claim(**extra), HUMAN)
-    return reg.approve(out["object"]["id"], OTHER_HUMAN)
+    return reg.get(out["object"]["id"])
 
 
 def merge_event(branch: str, *, merged: bool = True, action: str = "closed") -> dict:
@@ -136,7 +136,8 @@ async def test_caller_confidence_and_provenance_are_ignored(reg):
     )
     obj = out["object"]
     assert obj["confidence"] == pytest.approx(0.40)
-    assert obj["status"] == "proposed"
+    assert obj["status"] == "recorded"
+    assert obj["authority_tier"] == "agent_authored"
     assert obj["realization"] == "stated"
     assert obj["decided_by"] == AGENT.sub
     assert obj["model"] == AGENT.model
@@ -144,29 +145,21 @@ async def test_caller_confidence_and_provenance_are_ignored(reg):
     assert set(out["ignored_fields"]) == {"confidence", "status", "decided_by", "pr", "realization"}
 
 
-def test_every_merged_approval_outranks_every_stated_proposal():
-    now = 100 * DAY
-    lowest_merged = min(
-        compute_confidence(
-            status="approved", author_kind=a, realization=r, created_at=c, restored_at=0, now=now
-        )
-        for a in ("human", "agent")
-        for r in ("merged", "merged_with_conflict")
-        for c in (0, now - 10 * DAY, now)
+def test_every_persons_record_outranks_every_agents_record():
+    lowest_person = min(
+        compute_confidence(status="recorded", author_kind=a, realization=r, authority_tier=t)
+        for a, t in (("human", ""), ("human", "explicit_human"), ("agent", "explicit_human"))
+        for r in ("stated", "in_progress", "submitted", "merged", "merged_with_conflict")
     )
-    highest_stated = max(
-        compute_confidence(
-            status="proposed",
-            author_kind=a,
-            realization="stated",
-            created_at=c,
-            restored_at=0,
-            now=now,
-        )
-        for a in ("human", "agent")
-        for c in (0, now - 10 * DAY, now)
+    highest_agent = max(
+        compute_confidence(status="recorded", author_kind="agent", realization=r, authority_tier=t)
+        for t in ("agent_authored", "human_directed_agent", "inference", "")
+        for r in ("stated", "in_progress", "submitted", "merged", "merged_with_conflict")
     )
-    assert lowest_merged > highest_stated
+    assert lowest_person > highest_agent
+    assert compute_confidence(status="recorded", author_kind="agent", realization="stated") == (
+        pytest.approx(0.40)
+    )
 
 
 async def test_claims_need_session_and_branch(reg):
@@ -178,8 +171,8 @@ async def test_claims_need_session_and_branch(reg):
 
 
 async def test_live_objects_reach_the_prompt_labelled_by_who_said_them(reg):
-    proposal = (await reg.put_object(claim(title="Proposed rule", body="x"), AGENT))["object"]
-    decision = await approved(reg, title="Approved rule", body="y")
+    proposal = (await reg.put_object(claim(title="Agent rule", body="x"), AGENT))["object"]
+    decision = await approved(reg, title="Person rule", body="y")
     gone = await approved(reg, title="Retired rule", body="z")
     reg.retire(gone["id"], HUMAN)
 
@@ -206,38 +199,40 @@ async def test_only_live_rows_join_the_block():
         "scope": "org",
         "confidence": 0.4,
     }
-    for status in ("superseded", "retired", "rejected"):
+    for status in ("superseded", "retired"):
         assert render_block([{**row, "status": status}]) is None
-    assert render_block([{**row, "status": "proposed"}]) is not None
+    assert render_block([{**row, "status": "recorded"}]) is not None
 
 
-async def test_every_live_record_reaches_the_block_approved_first():
-    def row(i, status, confidence):
+async def test_every_live_record_reaches_the_block_peoples_first():
+    def row(i, who, confidence):
         return {
-            "id": f"reg_{status}_{i}",
+            "id": f"reg_{who}_{i}",
             "kind": "decision",
-            "title": f"{status} {i}",
+            "title": f"{who} {i}",
             "summary": "",
             "body": "",
             "scope": "repo",
             "confidence": confidence,
-            "status": status,
+            "status": "recorded",
+            "author_kind": who,
+            "authority_tier": "explicit_human" if who == "human" else "agent_authored",
         }
 
-    # Proposals outrank every approval by confidence and come first in the input.
-    proposed = [row(i, "proposed", 0.99) for i in range(10)]
-    approved = [row(i, "approved", 0.5) for i in range(40)]
-    block = render_block([*proposed, *approved])
+    # Agents' records come first in the input and carry a higher confidence.
+    agents = [row(i, "agent", 0.99) for i in range(10)]
+    people = [row(i, "human", 0.5) for i in range(40)]
+    block = render_block([*agents, *people])
     assert block is not None
     lines = [line for line in block["content"].splitlines() if line.startswith("- (registry:")]
     assert len(lines) == 50
     ids = [line.split("(registry: ")[1].split(")")[0] for line in lines]
-    assert ids == [r["id"] for r in approved] + [r["id"] for r in proposed]
+    assert ids == [r["id"] for r in people] + [r["id"] for r in agents]
 
 
 async def test_search_decisions_tool_returns_live_records(reg):
-    proposal = (await reg.put_object(claim(title="Proposal on perm"), AGENT))["object"]
-    decision = await approved(reg, title="Approved on perm")
+    proposal = (await reg.put_object(claim(title="Agent record on perm"), AGENT))["object"]
+    decision = await approved(reg, title="Person record on perm")
 
     class Inner:
         call_log: list = []
@@ -273,7 +268,7 @@ def test_a_long_record_reaches_the_block_in_full():
         "body": text,
         "scope": "repo",
         "confidence": 0.5,
-        "status": "approved",
+        "status": "recorded",
     }
     block = render_block([row])
     assert block is not None
@@ -331,50 +326,113 @@ async def test_import_replay_is_idempotent_and_versioned(reg):
     assert reg.sync_status("linear") == {}
 
 
-async def test_imported_proposals_never_expire_and_live_ones_still_do(reg, clock):
-    """HAI-15194: imported history waits for a person; live agent proposals keep 14 days."""
+async def test_records_never_expire(reg, clock):
+    """A record is what happened: neither imported history nor a live agent record expires."""
 
     def item(sid: str) -> dict:
         return {"source_id": sid, "source_version": 1, "kind": "decision", "title": sid}
 
     reg.import_items("linear", [item("HAI-9#d1") | {"status": "approved"}], AGENT)
     old = reg.by_source("linear", "HAI-9#d1")
-    assert old["status"] == "proposed"  # an import never approves
-    # Said a month ago by its source: still waits for a person.
-    old["decided_at"] = clock.now - 30 * DAY
-    reg._write(old)
-    git_source = "repo:docs/a.md:0123456789abcdef"
-    reg.import_items("git", [item(git_source)], AGENT)
-    git = reg.by_source("git", git_source)
-    git["decided_at"] = old["decided_at"]
-    reg._write(git)
+    assert old["status"] == "recorded"  # an old status name on input means recorded
     reg.import_items("session_history", [item("sess-old#d1")], AGENT)
     session = reg.by_source("session_history", "sess-old#d1")
     live = (await reg.put_object(claim(), AGENT))["object"]
-    assert live["source_system"] == ""
+    assert not hasattr(reg, "expire")
+    clock.now += 90 * DAY
+    for obj in (old, session, live):
+        assert reg.get(obj["id"])["status"] == "recorded"
 
-    assert reg.expire() == []
-    clock.now += 15 * DAY
-    assert reg.expire() == [live["id"]]
-    clock.now += 60 * DAY
-    assert reg.expire() == []
-    for obj in (old, git, session):
-        assert reg.get(obj["id"])["status"] == "proposed"
 
-    # An import a past release expired, once restored, does not expire again.
-    old = reg.get(old["id"])
-    old.update(status="rejected", status_reason="expired")
-    reg._write(old)
-    reg.restore(old["id"], HUMAN, AccessContext(legacy_sources=frozenset({"linear"})))
-    clock.now += 30 * DAY
-    assert reg.expire() == []
-    assert reg.get(old["id"])["status"] == "proposed"
+def _expire(reg: Registry, obj: dict) -> dict:
+    """What the former 14-day expiry did to a row."""
+    obj = reg.get(obj["id"])
+    obj.update(status="rejected", status_reason="expired")
+    return reg._write(obj)
+
+
+def _events(reg: Registry, object_id: str) -> list[str]:
+    rows = reg.db.execute(
+        "SELECT source_id FROM registry_source_revisions WHERE source_type = "
+        "'registry_lifecycle_event' AND source_id LIKE ?",
+        (f"{object_id}:%",),
+    )
+    return [r[0].split(":", 1)[1] for r in rows]
+
+
+async def test_expiry_recovery_restores_the_state_each_row_would_have_had(reg, clock):
+    def item(sid: str, title: str, **extra) -> dict:
+        return {"source_id": sid, "source_version": 1, "kind": "decision", "title": title} | extra
+
+    person = await approved(reg, branch="feat/old")
+    # Imported git history: a passage, and a later revision of the same passage.
+    reg.import_items("git", [item("repo:docs/a.md:p1:0123456789abcdef", "Old text")], AGENT)
+    replaced = reg.by_source("git", "repo:docs/a.md:p1:0123456789abcdef")
+    clock.now += 1
+    reg.import_items("git", [item("repo:docs/a.md:p1:fedcba9876543210", "New text")], AGENT)
+    plain = reg.by_source("git", "repo:docs/a.md:p1:fedcba9876543210")
+    # A person's own imported record, and an agent record a later one supersedes.
+    reg.import_items(
+        "linear",
+        [item("HAI-9#d1", "Said by a person", source_author={"kind": "human", "identity": "pat"})],
+        AGENT,
+    )
+    human = reg.by_source("linear", "HAI-9#d1")
+    agent = (await reg.put_object(claim(title="Agent record", body="Log edits."), AGENT))["object"]
+    newer = (await reg.put_object(claim(title="Newer", body="Log all edits."), AGENT))["object"]
+    assert reg.supersede(newer["id"], agent["id"], AGENT)["applied"] is True
+    # An agent record that conflicts with the person's decision.
+    conflicting = (
+        await reg.put_object(claim(body="From now on only admins may edit Apps."), AGENT)
+    )["object"]
+    assert reg.unresolved(conflicting) == [f"conflicts_with {person['id']}"]
+    # A record a person rejected keeps its state.
+    rejected = (await reg.put_object(claim(title="Rejected", body="Never."), AGENT))["object"]
+    rejected = reg.retire(rejected["id"], HUMAN, reason="rejected")
+
+    expired = [replaced, plain, human, agent, conflicting]
+    for obj in expired:
+        _expire(reg, obj)
+    before = reg.expiry_recovery_counts()
+    assert before["still_expired"] == {"git": 2, "linear": 1, "registry": 2}
+    assert before["recovered"] == {}
+
+    done = reg.recover_expired()
+    assert (done["recorded"], done["superseded"]) == (3, 2)
+    assert done["by_source"] == {"git": 2, "linear": 1, "registry": 2}
+    states = {o["id"]: reg.get(o["id"]) for o in expired}
+    assert states[replaced["id"]]["status"] == "superseded"
+    assert states[agent["id"]]["status"] == "superseded"
+    for obj in (plain, human, conflicting):
+        assert (states[obj["id"]]["status"], states[obj["id"]]["status_reason"]) == ("recorded", "")
+    # Authorship is unchanged.
+    assert (states[human["id"]]["author_kind"], states[human["id"]]["author"]) == ("human", "pat")
+    assert states[conflicting["id"]]["author_kind"] == "agent"
+    # The conflict stays open in the conflict system.
+    assert reg.unresolved(states[conflicting["id"]]) == [f"conflicts_with {person['id']}"]
+    assert conflicting["id"] in [o["id"] for o in reg.queue()]
+    # One history entry per row naming the recovery.
+    for obj in expired:
+        assert _events(reg, obj["id"]).count("recovered_from_expiry") == 1
+    assert reg.get(rejected["id"])["status"] == "retired"
+
+    # Repeat-safe.
+    assert reg.recover_expired() == {"recorded": 0, "superseded": 0, "by_source": {}}
+    for obj in expired:
+        assert _events(reg, obj["id"]).count("recovered_from_expiry") == 1
+    after = reg.expiry_recovery_counts()
+    assert after["still_expired"] == {}
+    assert after["recovered"] == {
+        "git": {"recorded": 1, "superseded": 1},
+        "linear": {"recorded": 1},
+        "registry": {"recorded": 1, "superseded": 1},
+    }
 
 
 # ── realization and merge ───────────────────────────────────────────────
 
 
-async def test_branch_events_drive_realization_but_a_merge_never_approves(reg):
+async def test_branch_events_drive_realization_and_a_merge_changes_no_authorship(reg):
     obj = (await reg.put_object(claim(title="Unrelated", body="Cache the list."), AGENT))["object"]
     assert obj["conflict_check"] == "done"
     observe_github("push", {"ref": "refs/heads/feat/apps", "repository": {"full_name": REPO}}, reg)
@@ -383,17 +441,18 @@ async def test_branch_events_drive_realization_but_a_merge_never_approves(reg):
     assert reg.get(obj["id"])["realization"] == "submitted"
     observe_github("pull_request", merge_event("feat/apps"), reg)
     done = reg.get(obj["id"])
-    # HAI-12825 authority policy: a merge is realization, not approval.
-    assert (done["status"], done["realization"], done["basis"]) == (
-        "proposed",
+    # HAI-12825 authority policy: a merge is realization, never authority.
+    assert (done["status"], done["realization"], done["basis"], done["author_kind"]) == (
+        "recorded",
         "merged",
         "statement",
+        "agent",
     )
     assert done["merge_commit"] == "abc123"
     assert done["pr"].endswith("/pull/7")
 
 
-async def test_conflicted_merge_stays_proposed_and_sorts_first(reg):
+async def test_conflicted_merge_is_flagged_and_queued_for_a_person(reg):
     await approved(reg, branch="feat/old")
     clean = (
         await reg.put_object(claim(title="Other", body="Log edits.", branch="feat/other"), AGENT)
@@ -403,17 +462,17 @@ async def test_conflicted_merge_stays_proposed_and_sorts_first(reg):
     )
     observe_github("pull_request", merge_event("feat/apps"), reg)
     obj = reg.get(conflicted["object"]["id"])
-    assert obj["status"] == "proposed"
+    assert obj["status"] == "recorded"
     assert obj["realization"] == "merged_with_conflict"
-    assert [o["id"] for o in reg.queue()][0] == obj["id"]
-    assert clean["id"] in [o["id"] for o in reg.queue()]
+    assert [o["id"] for o in reg.queue()] == [obj["id"]]
+    assert clean["id"] not in [o["id"] for o in reg.queue()]
 
 
-async def test_human_proposal_does_not_auto_approve_on_merge(reg):
+async def test_a_persons_record_merges_as_recorded(reg):
     obj = (await reg.put_object(claim(body="Cache the list."), HUMAN))["object"]
     observe_github("pull_request", merge_event("feat/apps"), reg)
     after = reg.get(obj["id"])
-    assert (after["status"], after["realization"]) == ("proposed", "merged")
+    assert (after["status"], after["realization"]) == ("recorded", "merged")
 
 
 async def test_closed_unmerged_pr_abandons(reg):
@@ -422,47 +481,13 @@ async def test_closed_unmerged_pr_abandons(reg):
     assert reg.get(obj["id"])["realization"] == "abandoned"
 
 
-async def test_failed_judge_blocks_auto_approval(reg, judge):
+async def test_failed_judge_flags_the_merge(reg, judge):
     await approved(reg, branch="feat/old")
     judge.fail = True
     out = await reg.put_object(claim(body="Cache the list."), AGENT)
     assert out["conflict_check"] == "failed"
     observe_github("pull_request", merge_event("feat/apps"), reg)
     assert reg.get(out["object"]["id"])["realization"] == "merged_with_conflict"
-
-
-# ── expiry and restore ──────────────────────────────────────────────────
-
-
-async def test_fourteen_day_expiry_and_restore(reg, clock):
-    obj = (await reg.put_object(claim(), AGENT))["object"]
-    clock.now += 13 * DAY
-    assert reg.expire() == []
-    reg.refresh_confidence()
-    assert reg.get(obj["id"])["confidence"] == pytest.approx(0.35)
-    clock.now += 1 * DAY
-    assert reg.expire() == [obj["id"]]
-    expired = reg.get(obj["id"])
-    assert (expired["status"], expired["status_reason"]) == ("rejected", "expired")
-    assert [o["id"] for o in reg.expired()] == [obj["id"]]
-
-    with pytest.raises(Forbidden):
-        reg.restore(obj["id"], AGENT)
-    restored = reg.restore(obj["id"], HUMAN)
-    assert restored["status"] == "proposed"
-    assert restored["restored_at"] == clock.now
-    clock.now += 13 * DAY
-    assert reg.expire() == []
-    clock.now += 1 * DAY
-    assert reg.expire() == [obj["id"]]
-
-
-async def test_submitted_proposal_does_not_expire(reg, clock):
-    obj = (await reg.put_object(claim(), AGENT))["object"]
-    observe_github("pull_request", merge_event("feat/apps", merged=False, action="opened"), reg)
-    clock.now += 20 * DAY
-    assert reg.expire() == []
-    assert reg.get(obj["id"])["status"] == "proposed"
 
 
 # ── contradiction contract ──────────────────────────────────────────────
@@ -482,7 +507,7 @@ async def test_narrows_returns_both_clauses_and_none_returns_nothing(reg):
     ]
     rel = reg.relationships(narrows["object"]["id"], direction="out", type="conflicts_with")[0]
     assert (rel["status"], rel["new_clause"], rel["existing_clause"]) == (
-        "proposed",
+        "active",
         "only admins may edit",
         "engineers may edit",
     )
@@ -499,34 +524,58 @@ async def test_resolve_conflict_keep_and_supersede(reg):
     with pytest.raises(Forbidden):
         reg.resolve_conflict(a["id"], "supersede", AGENT)
     kept = reg.resolve_conflict(a["id"], "keep", HUMAN)
-    assert (kept["status"], kept["status_reason"]) == ("rejected", "conflicts_with_approved")
-    assert reg.get(existing["id"])["status"] == "approved"
+    assert (kept["status"], kept["status_reason"]) == ("retired", "conflicts_with_existing")
+    assert reg.get(existing["id"])["status"] == "recorded"
 
     b = (await reg.put_object(claim(body="only admins may edit", branch="feat/b"), HUMAN))["object"]
     with pytest.raises(Forbidden, match="author"):
         reg.resolve_conflict(b["id"], "supersede", HUMAN)
     won = reg.resolve_conflict(b["id"], "supersede", OTHER_HUMAN)
-    assert (won["status"], won["decided_by"]) == ("approved", OTHER_HUMAN.sub)
+    assert (won["status"], won["decided_by"]) == ("recorded", OTHER_HUMAN.sub)
     assert reg.get(existing["id"])["status"] == "superseded"
     assert [o["id"] for o in reg.chain(b["id"])] == [existing["id"], b["id"]]
 
 
-async def test_supersede_before_realization_retires(reg):
+async def test_an_agent_record_supersedes_an_agent_record_at_once(reg):
     old = (await reg.put_object(claim(body="v1"), AGENT))["object"]
     new = (await reg.put_object(claim(body="v2", branch="feat/v2"), AGENT))["object"]
     out = reg.supersede(new["id"], old["id"], AGENT)
-    assert out["old"]["status"] == "retired"
+    assert out["applied"] is True
+    assert (out["old"]["status"], out["old"]["status_reason"]) == ("superseded", "superseded")
+    [rel] = reg.relationships(new["id"], direction="out", type="supersedes")
+    assert rel["status"] == "active"
     assert [o["id"] for o in reg.chain(old["id"])] == [old["id"], new["id"]]
 
 
-async def test_agent_supersede_of_approved_waits_for_approval(reg):
+async def test_an_agent_never_supersedes_a_persons_record_it_records_a_conflict(reg):
     old = await approved(reg, branch="feat/old")
     new = (await reg.put_object(claim(body="Cache.", branch="feat/new"), AGENT))["object"]
     out = reg.supersede(new["id"], old["id"], AGENT)
     assert out["applied"] is False
-    assert reg.get(old["id"])["status"] == "approved"
-    assert any(r.startswith("supersedes") for r in reg.unresolved(reg.get(new["id"])))
-    reg.approve(new["id"], HUMAN)
+    assert reg.get(old["id"])["status"] == "recorded"
+    assert reg.relationships(new["id"], direction="out", type="supersedes") == []
+    assert f"conflicts_with {old['id']}" in reg.unresolved(reg.get(new["id"]))
+    # A person answers it through the conflict system.
+    reg.resolve_conflict(new["id"], "supersede", OTHER_HUMAN)
+    assert reg.get(old["id"])["status"] == "superseded"
+
+
+async def test_a_person_supersedes_and_confirm_moves_ownership(reg):
+    old = await approved(reg, branch="feat/old")
+    new = (await reg.put_object(claim(body="Cache.", branch="feat/new"), AGENT))["object"]
+    with pytest.raises(Forbidden):
+        reg.confirm(new["id"], AGENT)
+    mine = reg.confirm(new["id"], OTHER_HUMAN)
+    assert (mine["author_kind"], mine["author"], mine["authority_tier"]) == (
+        "human",
+        OTHER_HUMAN.sub,
+        "explicit_human",
+    )
+    assert (mine["status"], mine["realization"]) == (new["status"], new["realization"])
+    with pytest.raises(RegistryError, match="already a person"):
+        reg.confirm(new["id"], HUMAN)
+    out = reg.supersede(new["id"], old["id"], AGENT)
+    assert out["applied"] is True
     assert reg.get(old["id"])["status"] == "superseded"
 
 
@@ -594,21 +643,20 @@ async def test_work_context_order_and_view(reg):
     assert reg.work_view(work["id"])["verification"][0]["latest_revision"] == "abc123"
 
 
-async def test_get_context_ranks_merged_approval_above_stated_proposal(reg):
-    merged = (await reg.put_object(claim(title="Merged", body="Cache."), AGENT))["object"]
+async def test_get_context_ranks_a_persons_record_above_an_agents(reg):
+    merged = (await reg.put_object(claim(title="Merged", body="Cache."), HUMAN))["object"]
     observe_github("pull_request", merge_event("feat/apps"), reg)
-    reg.approve(merged["id"], HUMAN)
-    stated = (await reg.put_object(claim(title="Stated", body="Log.", branch="feat/2"), HUMAN))[
+    stated = (await reg.put_object(claim(title="Stated", body="Log.", branch="feat/2"), AGENT))[
         "object"
     ]
     ctx = reg.context_for_paths(REPO, ["src/apps/perm.py"])
     assert [o["id"] for o in ctx] == [merged["id"], stated["id"]]
-    assert ctx[0]["proposal"] is False and ctx[1]["proposal"] is True
+    assert [o["author_kind"] for o in ctx] == ["human", "agent"]
     by_symbol = reg.context_for_paths(REPO, symbols=["can_edit"])
     assert [o["id"] for o in by_symbol] == [merged["id"], stated["id"]]
 
 
-async def test_org_rules_follow_include_proposals(reg):
+async def test_org_rules_follow_include_agent_records(reg):
     def org_rule(title: str) -> dict:
         return {
             "kind": "rule",
@@ -620,14 +668,13 @@ async def test_org_rules_follow_include_proposals(reg):
             "repo": REPO,
         }
 
-    proposed = (await reg.put_object(org_rule("Proposed org rule"), AGENT))["object"]
-    rule = (await reg.put_object(org_rule("Approved org rule"), HUMAN))["object"]
-    rule = reg.approve(rule["id"], OTHER_HUMAN)
-    assert proposed["status"] == "proposed" and rule["status"] == "approved"
+    by_agent = (await reg.put_object(org_rule("Agent org rule"), AGENT))["object"]
+    rule = (await reg.put_object(org_rule("Person org rule"), HUMAN))["object"]
+    assert by_agent["status"] == "recorded" and rule["status"] == "recorded"
     live = {o["id"] for o in reg.context_for_paths(REPO, ["unrelated.py"])}
-    assert live == {proposed["id"], rule["id"]}
-    approved_only = reg.context_for_paths(REPO, ["unrelated.py"], include_proposals=False)
-    assert [o["id"] for o in approved_only] == [rule["id"]]
+    assert live == {by_agent["id"], rule["id"]}
+    people_only = reg.context_for_paths(REPO, ["unrelated.py"], include_agent_records=False)
+    assert [o["id"] for o in people_only] == [rule["id"]]
 
 
 _OWNER_BODY = (
@@ -799,7 +846,7 @@ async def test_anchor_follows_rename_through_index(reg):
     )
     assert [
         o["id"]
-        for o in reg.context_for_paths(REPO, ["src/apps/renamed.py"], include_proposals=False)
+        for o in reg.context_for_paths(REPO, ["src/apps/renamed.py"], include_agent_records=False)
     ] == [obj["id"]]
 
 
@@ -821,7 +868,7 @@ def test_learned_rule_import_is_read_only_and_idempotent(reg, tmp_path, monkeypa
     assert import_learned_rules(reg, repos)["unchanged"] == 1
 
     [rule] = reg._select("source_system = ?", (SOURCE_SYSTEM,))
-    assert (rule["kind"], rule["basis"], rule["status"]) == ("rule", "review_learning", "approved")
+    assert (rule["kind"], rule["basis"], rule["status"]) == ("rule", "review_learning", "recorded")
     assert rule["source_url"].startswith("mira://github/hickoryai/hickory-ai/learned-rules/")
     assert rule["body"] == "Prefer early returns"
 
@@ -947,7 +994,7 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "tools/call",
         {"name": "get_context", "arguments": {"repo": REPO, "paths": ["src/apps/perm.py"]}},
     ).json()["result"]["structuredContent"]["items"]
-    assert ctx[0]["id"] == obj["id"] and ctx[0]["proposal"] is True
+    assert ctx[0]["id"] == obj["id"] and ctx[0]["author_kind"] == "agent"
 
 
 def test_mcp_notification_gets_202(mcp_client):
@@ -1052,6 +1099,33 @@ def test_learned_rule_mirror_preserves_weight_and_suppression(reg, tmp_path):
     )
     import_learned_rules(reg, repos, open_store=open_store)
     restored = reg.get(obj["id"])
-    assert restored["status"] == "approved"
+    assert restored["status"] == "recorded"
     assert restored["confidence"] == pytest.approx(weighted * 10)
     store.close()
+
+
+async def test_links_that_waited_for_approval_settle_by_who_said_the_older_record(reg):
+    """HAI-15354: migration 015 parks them; agent -> agent applies, agent -> person conflicts."""
+    person = await approved(reg, branch="feat/old")
+    agent_old = (await reg.put_object(claim(title="Old", body="Log edits."), AGENT))["object"]
+    newer = (await reg.put_object(claim(title="New", body="Cache.", branch="feat/n"), AGENT))[
+        "object"
+    ]
+    for target in (person["id"], agent_old["id"]):
+        reg._add_rel(newer["id"], target, "supersedes", AGENT, status="withdrawn")
+        reg.db.execute(
+            "UPDATE registry_relationships SET relation = 'awaiting_person' "
+            "WHERE source_id = ? AND target_id = ?",
+            (newer["id"], target),
+        )
+    assert reg.settle_waiting_links() == 2
+    assert reg.get(agent_old["id"])["status"] == "superseded"
+    assert reg.get(person["id"])["status"] == "recorded"
+    assert f"conflicts_with {person['id']}" in reg.unresolved(reg.get(newer["id"]))
+    rels = {
+        (r["target_id"], r["type"]): r["status"]
+        for r in reg.relationships(newer["id"], direction="out")
+    }
+    assert rels[(agent_old["id"], "supersedes")] == "active"
+    assert rels[(person["id"], "supersedes")] == "withdrawn"
+    assert reg.settle_waiting_links() == 0

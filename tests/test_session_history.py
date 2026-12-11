@@ -129,7 +129,7 @@ def test_dry_run_does_not_write_or_classify(setup):
         "excluded_events": 2,
         "stored_evidence": 0,
         "unavailable_stored": 0,
-        "proposed": 0,
+        "by_agent": 0,
         "passages_unresolved": 0,
         "transcripts_deferred": 0,
     }
@@ -144,9 +144,9 @@ def test_apply_replay_new_revision_and_cutover(setup):
     _write(transcript)
     first = _bundle(tmp_path / "first", sources)
     report = _importer(registry, first, classifier).run(apply=True)
-    assert report["counts"]["stored_evidence"] == report["counts"]["proposed"] == 1
+    assert report["counts"]["stored_evidence"] == report["counts"]["by_agent"] == 1
     [decision] = registry._select("source_system = 'kory_code_session'")
-    assert decision["status"] == "proposed"
+    assert decision["status"] == "recorded"
     assert decision["realization"] == "stated"
     assert decision["branch"] == ""
     assert decision["ticket"] == "T-1"
@@ -176,7 +176,7 @@ def test_apply_replay_new_revision_and_cutover(setup):
     second = _bundle(tmp_path / "second", sources)
     report = _importer(registry, second, classifier).run(apply=True)
     assert report["counts"]["stored_evidence"] == 1
-    assert report["counts"]["proposed"] == 0
+    assert report["counts"]["by_agent"] == 0
     evidence = ProvenanceStore(registry).evidence_for(decision["id"], rp.reader())
     assert len(evidence["revisions"]) == 1
     assert {quote["evidence_role"] for quote in evidence["quotes"]} == {"statement"}
@@ -194,7 +194,7 @@ def test_apply_replay_new_revision_and_cutover(setup):
         )
     }
     report = _importer(registry, second, classifier).run(apply=True)
-    assert report["counts"]["stored_evidence"] == report["counts"]["proposed"] == 0
+    assert report["counts"]["stored_evidence"] == report["counts"]["by_agent"] == 0
     assert report["counts"]["files_read"] == 0
     for table, count in snapshot.items():
         assert registry.db.execute(f"SELECT COUNT(*) FROM registry_{table}") == count  # noqa: S608
@@ -331,9 +331,9 @@ def test_structured_answers_keep_full_text_and_actor_in_distinct_files(setup):
     assert {json.loads(row[0]).get("spawned_by") for row in labels} == {"parent", None}
     decisions = registry._select("source_system = 'kory_code_session'")
     assert sorted((d["body"], d["author_kind"], d["status"], d["repo"]) for d in decisions) == [
-        ("Keep it\nUse the short title", "agent", "proposed", "example/project"),
-        ("Keep it\nUse the short title", "human", "approved", "example/project"),
-        (QUOTE, "agent", "proposed", "example/project"),
+        ("Keep it\nUse the short title", "agent", "recorded", "example/project"),
+        ("Keep it\nUse the short title", "human", "recorded", "example/project"),
+        (QUOTE, "agent", "recorded", "example/project"),
     ]
 
 
@@ -380,7 +380,7 @@ def test_bad_quote_rolls_back_file_and_checkpoint(setup):
     ]
     classifier.fail = False
     report = _importer(registry, bundle, classifier).run(apply=True)
-    assert report["counts"]["proposed"] == 1
+    assert report["counts"]["by_agent"] == 1
     [(status, checkpoint)] = registry.db.execute(
         "SELECT status, checkpoint FROM registry_import_runs"
     )
@@ -765,14 +765,14 @@ def test_relay_and_spawn_brief_text_is_never_a_human_decision(setup):
         row = rows[next(key for key in rows if key.startswith(body.split(".")[0]))]
         assert (row["author_kind"], row["authority_tier"], row["status"]) == (
             "agent",
-            "bot_proposal",
-            "proposed",
+            "agent_authored",
+            "recorded",
         )
     owner = rows["We decided the owner can approve."]
     assert (owner["author_kind"], owner["authority_tier"], owner["status"]) == (
         "human",
         "explicit_human",
-        "approved",
+        "recorded",
     )
 
 
@@ -783,4 +783,4 @@ def test_unspawned_first_human_event_stays_a_human_decision(setup):
     )
     _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
     [row] = _decisions(registry).values()
-    assert (row["author_kind"], row["status"]) == ("human", "approved")
+    assert (row["author_kind"], row["status"]) == ("human", "recorded")

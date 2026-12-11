@@ -1,4 +1,4 @@
-"""HAI-15194: a person approves or rejects many proposals in one action.
+"""A person confirms or retires many records in one action (HAI-15194, HAI-15354).
 
 Every person, session, and source here is synthetic.
 """
@@ -67,14 +67,14 @@ def audit(reg: Registry, object_id: str) -> tuple[list[str], list[tuple[str, str
     return versions, people
 
 
-def test_bulk_approve_audits_each_record_and_reports_each_failure(reg):
+def test_bulk_confirm_audits_each_record_and_reports_each_failure(reg):
     a, b = propose(reg, "Ship weekly"), propose(reg, "Cache the list")
-    done = propose(reg, "Already rejected")
-    reg.reject(done["id"], HUMAN)
+    done = propose(reg, "Already retired")
+    reg.retire(done["id"], HUMAN)
     before = {o: audit(reg, o)[0] for o in (a["id"], b["id"])}
 
     results = reg.batch_decision(
-        [a["id"], "missing-id", done["id"], b["id"], a["id"]], "approve", HUMAN
+        [a["id"], "missing-id", done["id"], b["id"], a["id"]], "confirm", HUMAN
     )
 
     assert [(r["id"], r["ok"]) for r in results] == [
@@ -84,48 +84,62 @@ def test_bulk_approve_audits_each_record_and_reports_each_failure(reg):
         (b["id"], True),
     ]
     assert results[1]["error"] == "not found"
-    assert "not proposed" in results[2]["error"]
+    assert "not recorded" in results[2]["error"]
     for obj in (a, b):
         current = reg.get(obj["id"])
-        assert (current["status"], current["decided_by"]) == ("approved", HUMAN.sub)
+        assert (current["status"], current["decided_by"]) == ("recorded", HUMAN.sub)
+        # Confirming moves the record from the agent to the person, and nothing else.
+        assert (current["author_kind"], current["author"], current["authority_tier"]) == (
+            "human",
+            HUMAN.sub,
+            "explicit_human",
+        )
         versions, people = audit(reg, obj["id"])
-        assert versions == [*before[obj["id"]], "approved"]
+        assert versions == [*before[obj["id"]], "recorded"]
         assert people == [("approver", HUMAN.sub)]
 
 
-def test_bulk_reject_audits_each_record_with_its_reason(reg):
+def test_old_action_names_are_still_accepted(reg):
     a, b = propose(reg, "Ship weekly"), propose(reg, "Cache the list")
-    results = reg.batch_decision([a["id"], b["id"]], "reject", HUMAN, "stale history")
-    assert all(r["ok"] and r["status"] == "rejected" for r in results)
+    [ok] = reg.batch_decision([a["id"]], "approve", HUMAN)
+    assert ok["ok"] and reg.get(a["id"])["author_kind"] == "human"
+    [ok] = reg.batch_decision([b["id"]], "reject", HUMAN, "old name")
+    assert ok["ok"] and reg.get(b["id"])["status"] == "retired"
+
+
+def test_bulk_retire_audits_each_record_with_its_reason(reg):
+    a, b = propose(reg, "Ship weekly"), propose(reg, "Cache the list")
+    results = reg.batch_decision([a["id"], b["id"]], "retire", HUMAN, "stale history")
+    assert all(r["ok"] and r["status"] == "retired" for r in results)
     for obj in (a, b):
         current = reg.get(obj["id"])
-        assert (current["status"], current["status_reason"]) == ("rejected", "stale history")
+        assert (current["status"], current["status_reason"]) == ("retired", "stale history")
         assert audit(reg, obj["id"])[1] == [("reviewer", HUMAN.sub)]
 
 
 def test_only_a_person_may_triage(reg):
     obj = propose(reg, "Ship weekly")
     with pytest.raises(Forbidden):
-        reg.batch_decision([obj["id"]], "approve", AGENT)
-    assert reg.get(obj["id"])["status"] == "proposed"
+        reg.batch_decision([obj["id"]], "confirm", AGENT)
+    assert reg.get(obj["id"])["author_kind"] == "agent"
 
 
 def test_bad_requests_change_nothing(reg):
     obj = propose(reg, "Ship weekly")
     with pytest.raises(RegistryError, match="action"):
-        reg.batch_decision([obj["id"]], "retire", HUMAN)
+        reg.batch_decision([obj["id"]], "publish", HUMAN)
     with pytest.raises(RegistryError, match="no records"):
-        reg.batch_decision([], "approve", HUMAN)
-    assert reg.get(obj["id"])["status"] == "proposed"
+        reg.batch_decision([], "confirm", HUMAN)
+    assert reg.get(obj["id"])["status"] == "recorded"
 
 
 def test_one_call_decides_more_than_five_hundred_records(reg):
-    ids = [propose(reg, f"Proposal {n}")["id"] for n in range(520)]
-    results = reg.batch_decision(ids, "reject", HUMAN, "bulk triage")
+    ids = [propose(reg, f"Record {n}")["id"] for n in range(520)]
+    results = reg.batch_decision(ids, "retire", HUMAN, "bulk triage")
     assert len(results) == 520
     assert all(r["ok"] for r in results)
     rejected = reg.db.execute(
-        "SELECT COUNT(*) FROM registry_objects WHERE status = 'rejected' "
+        "SELECT COUNT(*) FROM registry_objects WHERE status = 'retired' "
         "AND status_reason = 'bulk triage'"
     )
     assert rejected[0][0] == 520
@@ -133,13 +147,13 @@ def test_one_call_decides_more_than_five_hundred_records(reg):
 
 def test_hidden_imports_read_as_missing_and_readers_can_triage_them(reg):
     hidden = imported(reg, "EX-1#d1")
-    [outcome] = reg.batch_decision([hidden["id"]], "reject", HUMAN, access=None)
+    [outcome] = reg.batch_decision([hidden["id"]], "retire", HUMAN, access=None)
     assert outcome == {"id": hidden["id"], "ok": False, "error": "not found"}
-    assert reg.get(hidden["id"])["status"] == "proposed"
+    assert reg.get(hidden["id"])["status"] == "recorded"
 
-    [outcome] = reg.batch_decision([hidden["id"]], "reject", HUMAN, access=LINEAR_READER)
+    [outcome] = reg.batch_decision([hidden["id"]], "retire", HUMAN, access=LINEAR_READER)
     assert outcome["ok"] is True
-    assert reg.get(hidden["id"])["status"] == "rejected"
+    assert reg.get(hidden["id"])["status"] == "retired"
 
 
 def _client(admin: bool):
@@ -162,10 +176,10 @@ def _client(admin: bool):
 def test_batch_route_requires_an_admin(reg):
     obj = propose(reg, "Ship weekly")
     res = _client(admin=False).post(
-        "/api/registry/objects/batch-decision", json={"ids": [obj["id"]], "action": "approve"}
+        "/api/registry/objects/batch-decision", json={"ids": [obj["id"]], "action": "confirm"}
     )
     assert res.status_code == 403
-    assert reg.get(obj["id"])["status"] == "proposed"
+    assert reg.get(obj["id"])["author_kind"] == "agent"
 
 
 def test_batch_route_decides_each_record_for_an_admin(reg):
@@ -173,15 +187,15 @@ def test_batch_route_decides_each_record_for_an_admin(reg):
     hidden = imported(reg, "EX-2#d1")
     res = _client(admin=True).post(
         "/api/registry/objects/batch-decision",
-        json={"ids": [a["id"], hidden["id"], b["id"]], "action": "approve"},
+        json={"ids": [a["id"], hidden["id"], b["id"]], "action": "confirm"},
     )
     assert res.status_code == 200, res.text
     body = res.json()
     assert (body["succeeded"], body["failed"]) == (2, 1)
     assert body["results"][1] == {"id": hidden["id"], "ok": False, "error": "not found"}
     assert reg.get(a["id"])["decided_by"] == "person"
-    assert reg.get(hidden["id"])["status"] == "proposed"
+    assert reg.get(hidden["id"])["author_kind"] == "agent"
     bad = _client(admin=True).post(
-        "/api/registry/objects/batch-decision", json={"ids": [a["id"]], "action": "retire"}
+        "/api/registry/objects/batch-decision", json={"ids": [a["id"]], "action": "publish"}
     )
     assert bad.status_code == 400

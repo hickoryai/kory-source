@@ -71,7 +71,7 @@ def imported(
     at: float,
     who: str = "",
     author_kind: str = "human",
-    status: str = "proposed",
+    status: str = "recorded",
     ticket: str = "HAI-1",
     verified: bool = True,
     tier: str | None = None,
@@ -91,7 +91,7 @@ def imported(
         decided_at=at,
         authority_tier=tier
         if tier is not None
-        else ("explicit_human" if author_kind == "human" else "bot_proposal"),
+        else ("explicit_human" if author_kind == "human" else "agent_authored"),
     )
     obj = reg._write(obj, insert=True)
     store = ProvenanceStore(reg)
@@ -155,7 +155,7 @@ def test_owner_correction_from_another_source_supersedes_with_no_click(reg):
         source="kory_code_session",
         who=OWNER_EMAIL,
         at=100,
-        status="approved",
+        status="recorded",
     )
     later = imported(reg, "Do not deploy on Fridays.", source="linear", who=OWNER_LINEAR, at=200)
     out = run(reg, Judge())
@@ -180,7 +180,7 @@ def test_owner_correction_from_another_source_supersedes_with_no_click(reg):
     assert preview_counts(reg, rp.CORPUS) == {"apply": {"superseded": 1}}
 
 
-def test_a_github_owner_correction_retires_an_earlier_agent_proposal(reg):
+def test_a_github_owner_correction_supersedes_an_earlier_agent_record(reg):
     agent = imported(
         reg,
         "Cache tokens for a day.",
@@ -192,21 +192,21 @@ def test_a_github_owner_correction_retires_an_earlier_agent_proposal(reg):
     later = imported(reg, "Do not cache tokens.", source="github", who=OWNER_GITHUB, at=200)
     run(reg, Judge())
     old = reg.get(agent["id"])
-    assert (old["status"], old["status_reason"]) == ("retired", "superseded_before_realization")
-    assert reg.get(later["id"])["status"] == "proposed"
+    assert (old["status"], old["status_reason"]) == ("superseded", "superseded")
+    assert reg.get(later["id"])["status"] == "recorded"
 
 
 def test_a_teammates_record_gets_a_conflict_link_not_a_retirement(reg):
     mate = imported(
-        reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=100, status="approved"
+        reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=100, status="recorded"
     )
     later = imported(reg, "Do not use queue A.", source="linear", who=OWNER_LINEAR, at=200)
     run(reg, Judge())
-    assert reg.get(mate["id"])["status"] == "approved"
+    assert reg.get(mate["id"])["status"] == "recorded"
     [rel] = reg.relationships(later["id"], direction="out", type="conflicts_with")
     assert (rel["target_id"], rel["status"], rel["relation"]) == (
         mate["id"],
-        "proposed",
+        "active",
         "reverses",
     )
     assert not reg.relationships(later["id"], direction="out", type="supersedes")
@@ -224,7 +224,7 @@ def test_a_teammates_record_gets_a_conflict_link_not_a_retirement(reg):
 )
 def test_only_verified_owner_text_supersedes(reg, later):
     earlier = imported(
-        reg, "Ship weekly.", source="kory_code_session", who=OWNER_EMAIL, at=100, status="approved"
+        reg, "Ship weekly.", source="kory_code_session", who=OWNER_EMAIL, at=100, status="recorded"
     )
     agent = imported(
         reg, "Ship daily.", source="linear", who=OWNER_LINEAR, at=50, author_kind="agent"
@@ -232,8 +232,8 @@ def test_only_verified_owner_text_supersedes(reg, later):
     text = imported(reg, "Do not ship weekly.", source="linear", at=200, **later)
     judge = Judge()
     run(reg, judge)
-    assert reg.get(earlier["id"])["status"] == "approved"
-    assert reg.get(agent["id"])["status"] == "proposed"
+    assert reg.get(earlier["id"])["status"] == "recorded"
+    assert reg.get(agent["id"])["status"] == "recorded"
     assert text["id"] not in {new for new, _ in judge.calls}
 
 
@@ -241,20 +241,22 @@ def test_an_earlier_record_never_supersedes_a_later_one(reg):
     later = imported(reg, "Keep logs 30 days.", source="linear", who=MATE_LINEAR, at=300)
     imported(reg, "Do not keep logs.", source="linear", who=OWNER_LINEAR, at=100)
     run(reg, Judge())
-    assert reg.get(later["id"])["status"] == "proposed"
+    assert reg.get(later["id"])["status"] == "recorded"
 
 
-def test_order_is_when_the_source_said_it_not_when_a_person_approved_it(reg):
-    # The Linear record was said first and approved by a person afterwards.
+def test_order_is_when_the_source_said_it_not_when_a_person_acted_on_it(reg):
+    # The Linear record was said first and acted on by a person afterwards.
     first = imported(reg, "Do not shard the index.", source="linear", who=OWNER_LINEAR, at=100)
-    reg.approve(first["id"], Actor("human", "reviewer"), rp.reader())
+    row = reg.get(first["id"])  # a person acted on it after a later record was said
+    row["decided_at"] = reg.clock()
+    reg._write(row)
     assert reg.get(first["id"])["decided_at"] > 200
     second = imported(reg, "Shard the index.", source="github", who=OWNER_GITHUB, at=200)
     judge = Judge()
     run(reg, judge)
     # Only the later text is judged against the earlier one, never the reverse.
     assert judge.calls == [(second["id"], first["id"])]
-    assert reg.get(first["id"])["status"] == "approved"
+    assert reg.get(first["id"])["status"] == "recorded"
 
 
 def test_narrows_and_low_confidence_reversals_change_nothing(reg):
@@ -264,11 +266,11 @@ def test_narrows_and_low_confidence_reversals_change_nothing(reg):
         source="kory_code_session",
         who=OWNER_EMAIL,
         at=100,
-        status="approved",
+        status="recorded",
     )
     imported(reg, "Do not retry writes.", source="linear", who=OWNER_LINEAR, at=200)
     run(reg, Judge(relation="narrows"))
-    assert reg.get(earlier["id"])["status"] == "approved"
+    assert reg.get(earlier["id"])["status"] == "recorded"
     assert preview_counts(reg, rp.CORPUS) == {"apply": {"below_threshold": 1}}
 
 
@@ -280,14 +282,14 @@ def test_preview_records_outcomes_and_changes_no_record(reg):
         source="kory_code_session",
         who=OWNER_EMAIL,
         at=100,
-        status="approved",
+        status="recorded",
     )
     later = imported(reg, "Do not pin the base image.", source="linear", who=OWNER_LINEAR, at=200)
     judge = Judge()
     run(reg, judge)
     run(reg, judge)  # A rerun does not judge the same pair again.
     assert len(judge.calls) == 1
-    assert reg.get(earlier["id"])["status"] == "approved"
+    assert reg.get(earlier["id"])["status"] == "recorded"
     assert not reg.relationships(later["id"], direction="out")
     assert preview_counts(reg, rp.CORPUS) == {"preview": {"superseded": 1}}
 
@@ -308,7 +310,7 @@ def test_the_pass_pages_and_estimates_without_judging(reg):
             source="kory_code_session",
             who=OWNER_EMAIL,
             at=n + 1,
-            status="approved",
+            status="recorded",
         )
     imported(reg, "Rule 1 also holds.", source="linear", who=OWNER_LINEAR, at=10)
     passes = OwnerCorrections(reg, access=rp.operator(), judge=Judge(), model="m-1", page_size=1)
@@ -366,9 +368,9 @@ def test_a_record_of_unknown_author_gets_a_conflict_link_not_a_retirement(reg, a
     )
     later = imported(reg, "Do not use region east.", source="linear", who=OWNER_LINEAR, at=200)
     run(reg, Judge())
-    assert reg.get(unknown["id"])["status"] == "proposed"
+    assert reg.get(unknown["id"])["status"] == "recorded"
     [rel] = reg.relationships(later["id"], direction="out", type="conflicts_with")
-    assert (rel["target_id"], rel["status"]) == (unknown["id"], "proposed")
+    assert (rel["target_id"], rel["status"]) == (unknown["id"], "active")
     assert not reg.relationships(later["id"], direction="out", type="supersedes")
 
 
@@ -383,7 +385,7 @@ def test_the_preview_report_counts_narrows_and_widens_apart(reg):
             source="kory_code_session",
             who=OWNER_EMAIL,
             at=1,
-            status="approved",
+            status="recorded",
             ticket=f"T-{n}",
         )
         imported(
@@ -407,13 +409,13 @@ def test_the_preview_report_counts_narrows_and_widens_apart(reg):
 
 def test_a_teammates_human_record_with_a_bot_tier_is_not_retired(reg):
     mate = imported(
-        reg, "Use queue B.", source="linear", who=MATE_LINEAR, at=100, tier="bot_proposal"
+        reg, "Use queue B.", source="linear", who=MATE_LINEAR, at=100, tier="agent_authored"
     )
     later = imported(reg, "Do not use queue B.", source="linear", who=OWNER_LINEAR, at=200)
     run(reg, Judge())
-    assert reg.get(mate["id"])["status"] == "proposed"
+    assert reg.get(mate["id"])["status"] == "recorded"
     [rel] = reg.relationships(later["id"], direction="out", type="conflicts_with")
-    assert (rel["target_id"], rel["status"]) == (mate["id"], "proposed")
+    assert (rel["target_id"], rel["status"]) == (mate["id"], "active")
     assert not reg.relationships(later["id"], direction="out", type="supersedes")
 
 
@@ -424,7 +426,7 @@ def test_a_failed_judge_call_is_retried_by_the_next_run(reg):
         source="kory_code_session",
         who=OWNER_EMAIL,
         at=100,
-        status="approved",
+        status="recorded",
     )
     imported(reg, "Do not keep backups.", source="linear", who=OWNER_LINEAR, at=200)
     judge = Judge()
@@ -437,7 +439,7 @@ def test_a_failed_judge_call_is_retried_by_the_next_run(reg):
         return await judge(new, existing)
 
     assert run(reg, flaky)["status"] == "incomplete"
-    assert reg.get(earlier["id"])["status"] == "approved"
+    assert reg.get(earlier["id"])["status"] == "recorded"
     assert run(reg, flaky)["status"] == "complete"
     assert len(judge.calls) == 1
     assert reg.get(earlier["id"])["status"] == "superseded"
@@ -500,9 +502,9 @@ def test_every_earlier_candidate_is_judged_with_no_cap(reg, monkeypatch):
     new = imported(reg, "Do not apply agent rules.", source="linear", who=OWNER_LINEAR, at=200)
     judge = Judge()
     run(reg, judge)
-    # All twenty earlier records are judged and retired; the later one is never judged.
+    # All twenty earlier records are judged and superseded; the later one is never judged.
     assert {old for nid, old in judge.calls if nid == new["id"]} == earlier
-    assert {reg.get(oid)["status"] for oid in earlier} == {"retired"}
+    assert {reg.get(oid)["status"] for oid in earlier} == {"superseded"}
 
 
 def test_judged_pairs_and_source_times_are_one_lookup_per_chunk(reg, monkeypatch):
@@ -567,12 +569,12 @@ def test_a_judge_failure_is_rejudged_after_a_later_page_raises(reg, monkeypatch)
     monkeypatch.setattr(OwnerCorrections, "pair_batches", explode)
     with pytest.raises(RegistryError):
         run(reg, flaky, page_size=1)
-    assert reg.get(old_first["id"])["status"] == "proposed"
+    assert reg.get(old_first["id"])["status"] == "recorded"
     monkeypatch.setattr(OwnerCorrections, "pair_batches", batches)
     run(reg, flaky, page_size=1)
     # The page-1 pair whose judge call failed is judged again, not skipped.
     assert (first["id"], old_first["id"]) in judge.calls
-    assert reg.get(old_first["id"])["status"] == "retired"
+    assert reg.get(old_first["id"])["status"] == "superseded"
 
 
 def test_one_statement_from_another_account_is_not_the_owners(reg):
@@ -595,19 +597,21 @@ def test_one_statement_from_another_account_is_not_the_owners(reg):
     judge = Judge()
     run(reg, judge)
     assert judge.calls == []
-    assert reg.get(earlier["id"])["status"] == "proposed"
+    assert reg.get(earlier["id"])["status"] == "recorded"
 
 
-def test_approving_an_older_session_record_never_makes_it_later(reg):
+def test_acting_on_an_older_session_record_never_makes_it_later(reg):
     session = imported(reg, "Shard the index.", source="kory_code_session", who=OWNER_EMAIL, at=100)
-    reg.approve(session["id"], Actor("human", "reviewer"), rp.reader())
+    row = reg.get(session["id"])  # a person acted on it after a later record was said
+    row["decided_at"] = reg.clock()
+    reg._write(row)
     assert reg.get(session["id"])["decided_at"] > 200
     linear = imported(reg, "Do not shard the index.", source="linear", who=OWNER_LINEAR, at=200)
     judge = Judge()
     run(reg, judge)
     assert judge.calls == [(linear["id"], session["id"])]
     assert reg.get(session["id"])["status"] == "superseded"
-    assert reg.get(linear["id"])["status"] == "proposed"
+    assert reg.get(linear["id"])["status"] == "recorded"
 
 
 def test_a_record_that_changes_author_while_judged_is_not_retired(reg):
@@ -625,17 +629,17 @@ def test_a_record_that_changes_author_while_judged_is_not_retired(reg):
         return await judge(new, existing)
 
     run(reg, becomes_human)
-    assert reg.get(agent["id"])["status"] == "proposed"
+    assert reg.get(agent["id"])["status"] == "recorded"
     assert not reg.relationships(later["id"], direction="out", type="supersedes")
     assert preview_counts(reg, rp.CORPUS) == {}  # Not recorded: the next run judges it again.
     run(reg, judge)
     [rel] = reg.relationships(later["id"], direction="out", type="conflicts_with")
-    assert (rel["target_id"], rel["status"]) == (agent["id"], "proposed")
+    assert (rel["target_id"], rel["status"]) == (agent["id"], "active")
 
 
 def test_a_refused_conflict_link_is_recorded_and_the_pass_goes_on(reg, monkeypatch):
     mate = imported(
-        reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=100, status="approved"
+        reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=100, status="recorded"
     )
     agent = imported(
         reg, "Use queue B.", source="linear", who=OWNER_LINEAR, at=100, author_kind="agent"
@@ -650,9 +654,9 @@ def test_a_refused_conflict_link_is_recorded_and_the_pass_goes_on(reg, monkeypat
 
     monkeypatch.setattr(reg, "_add_rel", refuse)
     assert run(reg, Judge())["status"] == "complete"
-    assert reg.get(mate["id"])["status"] == "approved"
+    assert reg.get(mate["id"])["status"] == "recorded"
     assert not reg.relationships(later["id"], direction="out", type="conflicts_with")
-    assert reg.get(agent["id"])["status"] == "retired"
+    assert reg.get(agent["id"])["status"] == "superseded"
     assert preview_counts(reg, rp.CORPUS) == {"apply": {"refused": 1, "superseded": 1}}
 
 
@@ -670,7 +674,7 @@ def test_a_policy_change_while_judging_stops_the_batch_before_any_write(reg):
 
     with pytest.raises(AccessDenied):
         run(reg, switch_to_preview)
-    assert reg.get(agent["id"])["status"] == "proposed"
+    assert reg.get(agent["id"])["status"] == "recorded"
     assert not reg.relationships(agent["id"], direction="in")
     assert not reg.relationships(mate["id"], direction="in")
     assert preview_counts(reg, rp.CORPUS) == {}
@@ -701,7 +705,7 @@ def test_a_policy_change_is_checked_inside_the_write_boundary(reg, monkeypatch):
     with pytest.raises(AccessDenied):
         run(reg, judge)
     assert judge.calls  # judged, then refused to write
-    assert reg.get(agent["id"])["status"] == "proposed"
+    assert reg.get(agent["id"])["status"] == "recorded"
     assert preview_counts(reg, rp.CORPUS) == {}
 
 
@@ -763,7 +767,7 @@ def test_an_undated_import_never_decides_which_came_first(reg, undated):
     judge = Judge()
     out = run(reg, judge)
     assert judge.calls == []
-    assert reg.get(agent["id"])["status"] == "proposed"
+    assert reg.get(agent["id"])["status"] == "recorded"
     assert out["coverage"]["pairs_undated"] == 1
     oc = OwnerCorrections(reg, access=rp.operator(), judge=judge, model="m-1")
     assert oc.estimate()["pairs_undated"] == 1
@@ -784,7 +788,7 @@ def test_a_registry_native_record_is_dated_by_when_it_was_stored(reg):
     judge = Judge()
     run(reg, judge)
     assert judge.calls == [(later["id"], native["id"])]
-    assert reg.get(native["id"])["status"] == "retired"
+    assert reg.get(native["id"])["status"] == "superseded"
 
 
 def test_a_changed_pair_is_rejudged_after_a_later_page_raises(reg, monkeypatch):
@@ -827,12 +831,12 @@ def test_a_changed_pair_is_rejudged_after_a_later_page_raises(reg, monkeypatch):
     monkeypatch.setattr(OwnerCorrections, "pair_batches", explode)
     with pytest.raises(RegistryError):
         run(reg, edits_once, page_size=1)
-    assert reg.get(old_first["id"])["status"] == "proposed"
+    assert reg.get(old_first["id"])["status"] == "recorded"
     monkeypatch.setattr(OwnerCorrections, "pair_batches", batches)
     run(reg, edits_once, page_size=1)
     # The pair that changed on page 1 is judged again at its new revision.
     assert judge.calls.count((first["id"], old_first["id"])) == 2
-    assert reg.get(old_first["id"])["status"] == "retired"
+    assert reg.get(old_first["id"])["status"] == "superseded"
 
 
 def test_the_judge_provider_gets_the_kory_timeout_and_no_retries(reg, monkeypatch):

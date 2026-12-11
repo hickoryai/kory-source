@@ -1,4 +1,4 @@
-"""Contradiction judge: does a new claim narrow, widen, or reverse an approved one?
+"""Contradiction judge: does a new claim narrow, widen, or reverse an existing one?
 
 The judge is one seat call per candidate through the configured review model.
 In Kory Source that is the running review job's requester seat. It returns the quoted clause on

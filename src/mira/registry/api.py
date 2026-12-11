@@ -27,7 +27,7 @@ from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 router = APIRouter(prefix="/api/registry", tags=["registry"])
 
 
-class RejectBody(BaseModel):
+class RetireBody(BaseModel):
     reason: str = ""
 
 
@@ -271,21 +271,27 @@ async def pr_decisions(
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
+@router.post("/objects/{object_id}/confirm")
+def confirm(object_id: str, request: Request) -> dict:
+    """A person takes an agent's record as their own. Admins only."""
+    return _call(_reg().confirm, object_id, _actor(request, admin=True), _access(request))
+
+
 @router.post("/objects/{object_id}/approve")
 def approve(object_id: str, request: Request) -> dict:
-    """A record is labelled at write time. Approving does not change it."""
+    """Deprecated; kept for one release. A record is never waiting for approval."""
     return _call(_reg().get_visible, object_id, _access(request))
 
 
 @router.post("/objects/{object_id}/reject")
-def reject(object_id: str, body: RejectBody, request: Request) -> dict:
-    """A record is labelled at write time. Rejecting does not change it."""
+def reject(object_id: str, request: Request, body: RetireBody | None = None) -> dict:
+    """Deprecated; kept for one release. Rejecting does not change a record."""
     return _call(_reg().get_visible, object_id, _access(request))
 
 
 @router.post("/objects/batch-decision")
 def batch_decision(body: BatchDecisionBody, request: Request) -> dict:
-    """Approve or reject many proposals in one call. Admins only.
+    """Confirm or retire many records in one call. Admins only.
 
     Each record is decided on its own and gets its own audit entry; the
     response lists every id with its outcome.
@@ -302,13 +308,14 @@ def batch_decision(body: BatchDecisionBody, request: Request) -> dict:
 
 
 @router.post("/objects/{object_id}/retire")
-def retire(object_id: str, request: Request) -> dict:
-    return _call(_reg().retire, object_id, _actor(request, admin=True), _access(request))
-
-
-@router.post("/objects/{object_id}/restore")
-def restore(object_id: str, request: Request) -> dict:
-    return _call(_reg().restore, object_id, _actor(request, admin=True), _access(request))
+def retire(object_id: str, request: Request, body: RetireBody | None = None) -> dict:
+    return _call(
+        _reg().retire,
+        object_id,
+        _actor(request, admin=True),
+        _access(request),
+        reason=body.reason if body else "",
+    )
 
 
 @router.post("/objects/{object_id}/resolve")
@@ -341,9 +348,11 @@ def conflict_prompts() -> dict:
     return _reg().conflict_prompt_counts()
 
 
-@router.get("/expired")
-def expired(request: Request) -> list[dict]:
-    return _reg().expired(_access(request))
+@router.get("/expiry-recovery")
+def expiry_recovery(request: Request) -> dict:
+    """Admin count: rows the former 14-day expiry still holds and rows recovered, by source."""
+    _actor(request, admin=True)
+    return _reg().expiry_recovery_counts()
 
 
 @router.get("/concepts")
