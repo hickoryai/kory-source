@@ -1,0 +1,1239 @@
+"""Agent discovery and messaging.
+
+A live session registry, an addressed inbox, and the recipient policy, shared
+by the MCP tools (``mcp.py``), the receive stream (``agent_stream.py``) and the
+dashboard (``agents_api.py``).
+
+Identity always comes from the verified caller, never from a request body:
+
+- A session's ``owner`` is the person the token's issuer vouches for: the
+  token's ``owner`` claim, or else a human token's ``sub``. An agent token
+  without ``owner`` registers an unowned session, the rare fallback. Only the
+  organization override, or the same agent ``sub``, can reach it.
+- A sender is judged as its person (the same rule), so an agent speaks with
+  its owner's permissions and never more. Its own identity (kind, ``sub``,
+  model, session) travels with every message it sends.
+- A dashboard username, a human token ``sub`` and an ``owner`` claim are the
+  same identity (see ``FORK.md``). A claim resolves to the dashboard account
+  with exactly that username, else to the one account it matches ignoring
+  case (an issuer may sign an email in another case than Google sign-in
+  stored), else it is kept as given. Stored keys are always exact.
+
+Session binding: registering returns a ``lease``. Renew, close, receive and
+acknowledge need the registering token's ``sub`` and the current lease.
+Registering the same address again keeps the row, raises ``epoch`` and issues
+a new lease, so every older connection is fenced. A token whose ``session``
+claim is set can only register, and act for, that one address.
+
+Recipient policy, one rule for MCP and dashboard sends, checked in this order:
+the organization override; the recipient's owner themselves; an explicit
+grant from the owner; the owner's "all team members" setting, for a sender who
+is a dashboard member. The override never edits a person's saved choices.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import hmac
+import json
+import logging
+import re
+import secrets
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
+
+logger = logging.getLogger(__name__)
+
+# A session that is neither renewed nor streaming for this long leaves the list.
+SESSION_TTL_SECONDS = 90.0
+RENEW_INTERVAL_SECONDS = 30.0
+# A message the recipient's router has not acknowledged by then expires.
+MESSAGE_TTL_SECONDS = 24 * 3600.0
+MAX_BODY = 20_000
+MAX_FIELD = 300
+# A person who never saved preferences lets every team member reach their agents.
+DEFAULT_ALLOW_TEAM = True
+MODES = ("queue", "interrupt")
+OUTCOMES = ("accepted", "rejected")
+FINAL_STATUSES = ("accepted", "rejected", "expired")
+# Storage bounds. A recipient's queue and a sender's unacknowledged messages are
+# capped, one delivery returns at most a batch, and ended sessions and finished
+# messages are deleted once they are older than the retention window.
+MAX_QUEUED_PER_RECIPIENT = 1000
+MAX_QUEUED_PER_SENDER = 500
+DELIVERY_BATCH = 50
+RETENTION_SECONDS = 7 * 24 * 3600.0
+PRUNE_INTERVAL_SECONDS = 600.0
+# An address a caller chose (or a token pinned) stays bound to its principal for
+# good, so a saved destination never reaches someone else. An address the
+# server issued is recorded as such and deleted this long after its session
+# ended. Issued addresses use GENERATED_PREFIX, which no caller or token can
+# claim in any letter case, so a deleted one can never be registered again. A principal holds at
+# most MAX_ADDRESSES_PER_PRINCIPAL addresses at a time.
+GENERATED_PREFIX = "s-"
+ADDRESS_RESERVATION_SECONDS = 90 * 24 * 3600.0
+MAX_ADDRESSES_PER_PRINCIPAL = 10_000
+# Serializes every agent-network write across service instances (PostgreSQL
+# advisory lock, MySQL named lock); SQLite writers already serialize.
+LOCK_KEY = 1530_9001
+METADATA_FIELDS = ("task", "repo", "workstation", "ticket", "pr", "client", "parent_session")
+_ADDRESS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+_ORG_ROW = 1
+
+_SESSION_COLUMNS = (
+    "id",
+    "principal",
+    "principal_key",
+    "sub",
+    "actor_kind",
+    "owner",
+    "model",
+    "client",
+    "workstation",
+    "repo",
+    "task",
+    "ticket",
+    "pr",
+    "parent_session",
+    "status",
+    "epoch",
+    "lease_sha256",
+    "created_at",
+    "registered_at",
+    "renewed_at",
+    "expires_at",
+    "ended_at",
+    "server_issued",
+)
+_MESSAGE_COLUMNS = (
+    "id",
+    "client_message_id",
+    "recipient_session",
+    "recipient_owner",
+    "sender_principal",
+    "sender_key",
+    "sender_kind",
+    "sender_sub",
+    "sender_owner",
+    "sender_model",
+    "sender_session",
+    "sender_client",
+    "mode",
+    "body",
+    "status",
+    "status_reason",
+    "attempts",
+    "created_at",
+    "last_delivered_at",
+    "acked_at",
+    "expires_at",
+)
+_S = ", ".join(_SESSION_COLUMNS)
+_M = ", ".join(_MESSAGE_COLUMNS)
+
+
+class SessionFenced(Forbidden):
+    """The lease is not the session's current one: a newer registration replaced it."""
+
+
+class SessionEnded(NotFound):
+    """The session is closed or expired. Register the same address again."""
+
+
+def resolve_person(value: str, accounts: Iterable[str]) -> str:
+    """The dashboard account a person claim names, or the claim as given.
+
+    An exact username wins. Otherwise the one account equal to the claim
+    ignoring case: an issuer may sign an email in another case than sign-in
+    stored it. Two accounts that differ only by case are never folded
+    together; such a claim stays as given and matches neither.
+    """
+    value = (value or "").strip()
+    if not value:
+        return ""
+    accounts = set(accounts)
+    if value in accounts:
+        return value
+    folded = value.casefold()
+    matches = [a for a in accounts if a.casefold() == folded]
+    return matches[0] if len(matches) == 1 else value
+
+
+def person_of(actor: Actor, accounts: Iterable[str] = ()) -> str:
+    """The person a caller acts for, resolved against ``accounts``.
+
+    The token's ``owner`` claim when its issuer named one, for either kind: a
+    gateway signs its own user id as ``sub`` and the person's sign-in identity
+    as ``owner``. Otherwise a human's ``sub`` (a dashboard username, or a
+    standalone human token). An agent token without ``owner`` has no person.
+    """
+    return resolve_person(actor.owner or (actor.sub if actor.is_human else ""), accounts)
+
+
+def session_principal(actor: Actor) -> str:
+    """Who holds a session address: the token's kind, ``sub`` and ``owner`` as signed.
+
+    Stable while dashboard accounts change, unlike the resolved owner.
+    """
+    return json.dumps([actor.kind, actor.sub, actor.owner], separators=(",", ":"))
+
+
+def sender_principal(actor: Actor) -> str:
+    """Whose sent messages these are: the session principal plus a pinned ``session``."""
+    return json.dumps([actor.kind, actor.sub, actor.owner, actor.session], separators=(",", ":"))
+
+
+def claimed_owner(row: dict) -> str:
+    """The person a session's registering token named, before resolution.
+
+    Read from the stored principal, so the owner follows dashboard accounts
+    as they change instead of the account resolved at registration.
+    """
+    principal = row.get("principal")
+    if not principal:
+        return row.get("owner") or ""
+    kind, sub, owner = json.loads(principal)
+    return owner or (sub if kind == "human" else "")
+
+
+def principal_key(principal: str) -> str:
+    """A fixed-size index key for a principal. Queries also compare the principal itself."""
+    return hashlib.sha256(principal.encode("utf-8")).hexdigest()
+
+
+def lease_digest(lease: str) -> str:
+    return hashlib.sha256(lease.encode("utf-8")).hexdigest()
+
+
+def _dashboard_members() -> set[str]:
+    """Usernames of this instance's dashboard accounts: the organization's people."""
+    try:
+        from mira.dashboard.api import _app_db
+    except Exception:  # pragma: no cover - dashboard not importable
+        return set()
+    if _app_db is None:
+        return set()
+    return {u.username for u in _app_db.list_users()}
+
+
+class Notifier:
+    """Wakes this process's receive streams when a message is queued for them.
+
+    Other instances sharing the database find the message on their next poll.
+    Safe to call from any thread.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+
+    def subscribe(self, session_id: str) -> tuple[asyncio.AbstractEventLoop, asyncio.Event]:
+        entry = (asyncio.get_running_loop(), asyncio.Event())
+        with self._lock:
+            self._waiters.setdefault(session_id, set()).add(entry)
+        return entry
+
+    def unsubscribe(
+        self, session_id: str, entry: tuple[asyncio.AbstractEventLoop, asyncio.Event]
+    ) -> None:
+        with self._lock:
+            waiters = self._waiters.get(session_id)
+            if waiters is not None:
+                waiters.discard(entry)
+                if not waiters:
+                    del self._waiters[session_id]
+
+    def notify(self, session_id: str) -> None:
+        with self._lock:
+            waiters = list(self._waiters.get(session_id, ()))
+        for loop, event in waiters:
+            with contextlib.suppress(RuntimeError):  # loop already closed
+                loop.call_soon_threadsafe(event.set)
+
+
+NOTIFIER = Notifier()
+
+
+@dataclass(frozen=True)
+class Decision:
+    allowed: bool
+    reason: str  # organization | owner | same_agent | grant | team | denied
+
+
+def _text(args: dict, name: str, limit: int = MAX_FIELD) -> str:
+    value = args.get(name)
+    if value is None:
+        return ""
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = str(value)
+    if not isinstance(value, str):
+        raise RegistryError(f"{name} must be a string")
+    value = value.strip()
+    if len(value) > limit:
+        raise RegistryError(f"{name} is longer than {limit} characters")
+    return value
+
+
+def _address(value: Any, name: str = "session_id") -> str:
+    if not isinstance(value, str) or not _ADDRESS.match(value.strip()):
+        raise RegistryError(
+            f"{name} must be 1-200 characters of letters, digits, '.', '_', ':' or '-'"
+        )
+    return value.strip()
+
+
+class AgentNetwork:
+    def __init__(
+        self,
+        db: Any,
+        *,
+        clock: Callable[[], float] = time.time,
+        members: Callable[[], set[str]] = _dashboard_members,
+        notifier: Notifier = NOTIFIER,
+    ) -> None:
+        self.db = db
+        self.clock = clock
+        self.members = members
+        self.notifier = notifier
+        self._pruned_at = 0.0
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """A transaction holding the agent-network write lock.
+
+        Every check that a write depends on (a lease, liveness, a message's
+        status, a missing settings row) runs inside it, so another instance
+        cannot change that state between the check and the write. A nested
+        call joins the outer transaction and its lock.
+        """
+        # The depth is read under the connection lock that transaction() takes,
+        # so it only counts this thread's own transaction: a writer that waited
+        # for another thread's transaction on the same connection still locks.
+        with getattr(self.db, "_lock", None) or contextlib.nullcontext():
+            outer = bool(getattr(self.db, "_depth", 0))
+            with self.db.transaction():
+                if self.db.server and not outer:
+                    self.db.execute("SELECT pg_advisory_xact_lock(?)", (LOCK_KEY,))
+                yield
+
+    # ── rows ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _session_row(row: tuple) -> dict:
+        return dict(zip(_SESSION_COLUMNS, row, strict=True))
+
+    @staticmethod
+    def _message_row(row: tuple) -> dict:
+        return dict(zip(_MESSAGE_COLUMNS, row, strict=True))
+
+    @staticmethod
+    def public_session(row: dict) -> dict:
+        """A session as anyone in the organization may see it. Never the lease or principal."""
+        return {
+            "id": row["id"],
+            "owner": row["owner"],
+            "owner_known": bool(row["owner"]),
+            "agent": row["sub"],
+            "actor_kind": row["actor_kind"],
+            "model": row["model"],
+            "client": row["client"],
+            "workstation": row["workstation"],
+            "repo": row["repo"],
+            "task": row["task"],
+            "ticket": row["ticket"],
+            "pr": row["pr"],
+            "parent_session": row["parent_session"],
+            "status": row["status"],
+            "epoch": int(row["epoch"]),
+            "registered_at": row["registered_at"],
+            "renewed_at": row["renewed_at"],
+            "expires_at": row["expires_at"],
+        }
+
+    @staticmethod
+    def public_message(row: dict) -> dict:
+        return {
+            "id": row["id"],
+            "client_message_id": row["client_message_id"],
+            "to": row["recipient_session"],
+            "mode": row["mode"],
+            "body": row["body"],
+            "status": row["status"],
+            "status_reason": row["status_reason"],
+            "sender": {
+                "kind": row["sender_kind"],
+                "sub": row["sender_sub"],
+                "owner": row["sender_owner"],
+                "model": row["sender_model"],
+                "session": row["sender_session"],
+                "client": row["sender_client"],
+            },
+            "attempts": int(row["attempts"]),
+            "created_at": row["created_at"],
+            "last_delivered_at": row["last_delivered_at"],
+            "acked_at": row["acked_at"],
+            "expires_at": row["expires_at"],
+        }
+
+    def _get_session(self, session_id: str) -> dict | None:
+        rows = self.db.execute(
+            f"SELECT {_S} FROM registry_agent_sessions WHERE id = ?", (session_id,)
+        )
+        return self._session_row(rows[0]) if rows else None
+
+    def _get_message(self, message_id: str) -> dict | None:
+        rows = self.db.execute(
+            f"SELECT {_M} FROM registry_agent_messages WHERE id = ?", (message_id,)
+        )
+        return self._message_row(rows[0]) if rows else None
+
+    # ── housekeeping ──────────────────────────────────────────────────
+
+    def expire_stale(self) -> None:
+        """End sessions past their renewal deadline and expire undeliverable messages."""
+        now = self.clock()
+        with self._locked():
+            self.db.execute(
+                "UPDATE registry_agent_sessions SET status = 'expired', ended_at = ? "
+                "WHERE status = 'live' AND expires_at <= ?",
+                (now, now),
+            )
+            self.db.execute(
+                "UPDATE registry_agent_messages SET status = 'expired', "
+                "status_reason = 'not acknowledged before it expired' "
+                "WHERE status = 'queued' AND expires_at <= ?",
+                (now,),
+            )
+            self.db.execute(
+                "UPDATE registry_agent_messages SET status = 'expired', "
+                "status_reason = 'the recipient session ended' "
+                "WHERE status = 'queued' AND recipient_session IN "
+                "(SELECT id FROM registry_agent_sessions WHERE status <> 'live')",
+            )
+            if now - self._pruned_at >= PRUNE_INTERVAL_SECONDS:
+                self._pruned_at = now
+                cutoff = now - RETENTION_SECONDS
+                self.db.execute(
+                    "DELETE FROM registry_agent_messages WHERE status <> 'queued' "
+                    "AND created_at < ?",
+                    (cutoff,),
+                )
+                # An ended session's details are cleared, but its row stays: it
+                # binds the address to its principal, so nobody else can take
+                # over an address that senders may still have saved.
+                self.db.execute(
+                    "UPDATE registry_agent_sessions SET model = '', client = '', "
+                    "workstation = '', repo = '', task = '', ticket = '', pr = '', "
+                    "parent_session = '', lease_sha256 = '' WHERE status <> 'live' "
+                    "AND ended_at > 0 AND ended_at < ? "
+                    "AND (model <> '' OR client <> '' OR workstation <> '' OR repo <> '' "
+                    "OR task <> '' OR ticket <> '' OR pr <> '' OR parent_session <> '' "
+                    "OR lease_sha256 <> '')",
+                    (cutoff,),
+                )
+                self.db.execute(
+                    "DELETE FROM registry_agent_sessions WHERE status <> 'live' "
+                    "AND server_issued = 1 AND ended_at > 0 AND ended_at < ? AND id NOT IN "
+                    "(SELECT recipient_session FROM registry_agent_messages)",
+                    (now - ADDRESS_RESERVATION_SECONDS,),
+                )
+
+    # ── sessions ──────────────────────────────────────────────────────
+
+    def _claimed_address(self, actor: Actor, requested: Any) -> str:
+        """The address this caller may use. A token ``session`` claim pins it."""
+        if actor.session:
+            claimed = _address(actor.session, "token session")
+            if requested not in (None, "") and _address(requested) != claimed:
+                raise Forbidden("this token may only act for its own session")
+            return claimed
+        if requested in (None, ""):
+            return f"{GENERATED_PREFIX}{uuid.uuid4().hex}"
+        return _address(requested)
+
+    def register(self, actor: Actor, args: dict) -> dict:
+        """Register or re-register a session. Returns its address and a new lease.
+
+        Re-registering an address the same principal already holds (after a
+        restart, a reconnect, or expiry) keeps one row and fences the old lease.
+        """
+        self.expire_stale()
+        address = self._claimed_address(actor, args.get("session_id"))
+        # Issued by the server just now: the only way a new address in the
+        # reserved namespace is created, and the only kind retention deletes.
+        issued = not actor.session and args.get("session_id") in (None, "")
+        meta = {name: _text(args, name) for name in METADATA_FIELDS}
+        if meta["parent_session"]:
+            meta["parent_session"] = _address(meta["parent_session"], "parent_session")
+        meta["client"] = meta["client"] or actor.client
+        owner = self.person(actor)
+        principal = session_principal(actor)
+        lease = secrets.token_urlsafe(32)
+        with self._locked():
+            now = self.clock()
+            expires = now + SESSION_TTL_SECONDS
+            row = self._get_session(address)
+            if (
+                row is None
+                and not issued
+                and address.casefold().startswith(GENERATED_PREFIX.casefold())
+            ):
+                raise RegistryError(
+                    f"addresses starting with {GENERATED_PREFIX!r} are issued by the server; "
+                    "omit session_id for a new one"
+                )
+            if row is None:
+                held = self.db.execute(
+                    "SELECT COUNT(*) FROM registry_agent_sessions "
+                    "WHERE principal_key = ? AND principal = ?",
+                    (principal_key(principal), principal),
+                )[0][0]
+                if int(held) >= MAX_ADDRESSES_PER_PRINCIPAL:
+                    raise RegistryError(
+                        "this caller holds too many session addresses; "
+                        "register an address it already holds"
+                    )
+                self.db.execute(
+                    f"INSERT INTO registry_agent_sessions ({_S}) "
+                    f"VALUES ({', '.join('?' * len(_SESSION_COLUMNS))})",
+                    (
+                        address,
+                        principal,
+                        principal_key(principal),
+                        actor.sub,
+                        actor.kind,
+                        owner,
+                        actor.model,
+                        meta["client"],
+                        meta["workstation"],
+                        meta["repo"],
+                        meta["task"],
+                        meta["ticket"],
+                        meta["pr"],
+                        meta["parent_session"],
+                        "live",
+                        1,
+                        lease_digest(lease),
+                        now,
+                        now,
+                        now,
+                        expires,
+                        0.0,
+                        1 if issued else 0,
+                    ),
+                )
+                epoch = 1
+            else:
+                if row["principal"] != principal:
+                    raise Forbidden("that session address is held by another caller")
+                epoch = int(row["epoch"]) + 1
+                self.db.execute(
+                    "UPDATE registry_agent_sessions SET owner = ?, model = ?, client = ?, "
+                    "workstation = ?, repo = ?, task = ?, ticket = ?, pr = ?, "
+                    "parent_session = ?, status = 'live', epoch = ?, lease_sha256 = ?, "
+                    "registered_at = ?, renewed_at = ?, expires_at = ?, ended_at = 0 "
+                    "WHERE id = ?",
+                    (
+                        owner,
+                        actor.model,
+                        meta["client"],
+                        meta["workstation"],
+                        meta["repo"],
+                        meta["task"],
+                        meta["ticket"],
+                        meta["pr"],
+                        meta["parent_session"],
+                        epoch,
+                        lease_digest(lease),
+                        now,
+                        now,
+                        expires,
+                        address,
+                    ),
+                )
+        # A connection holding the old lease must notice at once.
+        self.notifier.notify(address)
+        return {
+            "session_id": address,
+            "lease": lease,
+            "epoch": epoch,
+            "expires_at": expires,
+            "renew_within_seconds": RENEW_INTERVAL_SECONDS,
+            "session_ttl_seconds": SESSION_TTL_SECONDS,
+        }
+
+    def bound(self, actor: Actor, session_id: Any, lease: Any) -> dict:
+        """The session, if this caller holds its current lease and it is live.
+
+        Raises ``NotFound`` for an address the caller does not hold (same words
+        whether or not it exists), ``SessionFenced`` for a replaced lease and
+        ``SessionEnded`` for a closed or expired session.
+        """
+        address = _address(session_id)
+        if actor.session and actor.session != address:
+            raise Forbidden("this token may only act for its own session")
+        if not isinstance(lease, str) or not lease:
+            raise RegistryError("lease is required")
+        row = self._get_session(address)
+        if row is None or row["principal"] != session_principal(actor):
+            raise NotFound(f"no agent session {address} for this caller")
+        if not hmac.compare_digest(row["lease_sha256"], lease_digest(lease)):
+            raise SessionFenced("this session was replaced by a newer registration")
+        if row["status"] != "live" or row["expires_at"] <= self.clock():
+            raise SessionEnded("this session ended; register the same address again")
+        return row
+
+    def renew(self, actor: Actor, args: dict) -> dict:
+        """Extend the session and refresh any metadata field that is present."""
+        self.expire_stale()
+        changes = {name: _text(args, name) for name in METADATA_FIELDS if name in args}
+        if changes.get("parent_session"):
+            changes["parent_session"] = _address(changes["parent_session"], "parent_session")
+        with self._locked():
+            row = self.bound(actor, args.get("session_id"), args.get("lease"))
+            expires = self._extend(row, changes)
+        return {
+            "session_id": row["id"],
+            "epoch": int(row["epoch"]),
+            "expires_at": expires,
+            "renew_within_seconds": RENEW_INTERVAL_SECONDS,
+        }
+
+    def _extend(self, row: dict, changes: dict | None = None) -> float:
+        """Renew a session already bound under the lock; returns its new expiry."""
+        changes = changes or {}
+        now = self.clock()
+        expires = now + SESSION_TTL_SECONDS
+        assignments = "".join(f", {name} = ?" for name in changes)
+        self.db.execute(
+            f"UPDATE registry_agent_sessions SET renewed_at = ?, expires_at = ?{assignments} "
+            "WHERE id = ? AND lease_sha256 = ?",
+            (now, expires, *changes.values(), row["id"], row["lease_sha256"]),
+        )
+        return expires
+
+    def stream_poll(
+        self, actor: Actor, session_id: str, lease: str, *, renew: bool, exclude: Iterable[str]
+    ) -> dict:
+        """One receive-stream step, fenced by the lease in one locked transaction.
+
+        Optionally renews, then returns up to a batch of queued messages not in
+        ``exclude`` and the ids of every message still queued for the session.
+        """
+        # No expire_stale() here: bound() and _deliver() compare deadlines
+        # themselves, and every stream tick would otherwise take the write lock twice.
+        with self._locked():
+            row = self.bound(actor, session_id, lease)
+            expires = self._extend(row) if renew else None
+            queued, messages = self._deliver(row["id"], exclude)
+        return {"expires_at": expires, "messages": messages, "queued": queued}
+
+    def close(self, actor: Actor, args: dict) -> dict:
+        now = self.clock()
+        with self._locked():
+            row = self.bound(actor, args.get("session_id"), args.get("lease"))
+            self.db.execute(
+                "UPDATE registry_agent_sessions SET status = 'closed', ended_at = ? "
+                "WHERE id = ? AND lease_sha256 = ?",
+                (now, row["id"], row["lease_sha256"]),
+            )
+            self.db.execute(
+                "UPDATE registry_agent_messages SET status = 'expired', "
+                "status_reason = 'the recipient session ended' "
+                "WHERE recipient_session = ? AND status = 'queued'",
+                (row["id"],),
+            )
+        self.notifier.notify(row["id"])
+        return {"session_id": row["id"], "status": "closed"}
+
+    def live_sessions(self) -> list[dict]:
+        self.expire_stale()
+        rows = self.db.execute(
+            f"SELECT {_S} FROM registry_agent_sessions WHERE status = 'live' AND expires_at > ? "
+            "ORDER BY registered_at DESC, id",
+            (self.clock(),),
+        )
+        return [self._session_row(r) for r in rows]
+
+    def find(self, sender: Actor, args: dict | None = None) -> dict:
+        """Live sessions in this organization, each with whether ``sender`` may message it."""
+        args = args or {}
+        filters = {name: _text(args, name) for name in ("owner", "workstation", "repo", "ticket")}
+        query = _text(args, "query").lower()
+        org = self.org_allows_all()
+        members = self.members()
+        filters["owner"] = resolve_person(filters["owner"], members)
+        policy = self._policy_snapshot()
+        items = []
+        for row in self.live_sessions():
+            row = {**row, "owner": resolve_person(claimed_owner(row), members)}
+            if any(value and row[name] != value for name, value in filters.items()):
+                continue
+            if query and not any(
+                query in str(row[name]).lower()
+                for name in ("id", "task", "repo", "ticket", "pr", "owner", "workstation")
+            ):
+                continue
+            decision = self.decide(sender, row, org=org, members=members, policy=policy)
+            items.append({**self.public_session(row), "can_message": decision.allowed})
+        return {"items": items, "organization_allows_all": org}
+
+    def session(self, viewer: Actor, session_id: str) -> dict:
+        """One live session as the directory shows it."""
+        self.expire_stale()
+        row = self._get_session(_address(session_id))
+        if row is None or row["status"] != "live":
+            raise NotFound(f"no live agent session {session_id}")
+        row = {**row, "owner": resolve_person(claimed_owner(row), self.members())}
+        decision = self.decide(viewer, row)
+        return {
+            **self.public_session(row),
+            "can_message": decision.allowed,
+            "access": decision.reason,
+        }
+
+    # ── policy ────────────────────────────────────────────────────────
+
+    def org_allows_all(self) -> bool:
+        rows = self.db.execute(
+            "SELECT allow_all FROM registry_agent_comm_org WHERE id = ?", (_ORG_ROW,)
+        )
+        return bool(rows and rows[0][0])
+
+    def decide(
+        self,
+        sender: Actor,
+        recipient: dict,
+        *,
+        org: bool | None = None,
+        members: set[str] | None = None,
+        policy: tuple[dict[str, bool], dict[str, set[str]]] | None = None,
+    ) -> Decision:
+        if org if org is not None else self.org_allows_all():
+            return Decision(True, "organization")
+        team = members if members is not None else self.members()
+        person = person_of(sender, team)
+        # Resolved from the signed claim each time: accounts may have changed
+        # since the session registered.
+        owner = resolve_person(claimed_owner(recipient), team)
+        if not owner:
+            if sender.sub == recipient["sub"] and sender.kind == recipient["actor_kind"]:
+                return Decision(True, "same_agent")
+            return Decision(False, "denied")
+        if person and person == owner:
+            return Decision(True, "owner")
+        if not person:
+            return Decision(False, "denied")
+        if policy is not None:
+            grants, saved = policy[1].get(owner, set()), policy[0].get(owner)
+        else:
+            grants, saved = set(self._grants(owner)), self._saved_allow_team(owner)
+        if person in grants:
+            return Decision(True, "grant")
+        # The default applies only to an owner with a dashboard account, who can
+        # turn it off; a standalone token's owner without one gets no team access.
+        allow_team = saved if saved is not None else (DEFAULT_ALLOW_TEAM and owner in team)
+        if not allow_team:
+            return Decision(False, "denied")
+        if person in team:
+            return Decision(True, "team")
+        return Decision(False, "denied")
+
+    def person(self, actor: Actor) -> str:
+        """The caller's person, resolved against this instance's dashboard accounts."""
+        return person_of(actor, self.members())
+
+    def _policy_snapshot(self) -> tuple[dict[str, bool], dict[str, set[str]]]:
+        """Every saved team setting and grant, read once for a directory listing."""
+        saved = {
+            str(person): bool(allow)
+            for person, allow in self.db.execute(
+                "SELECT person, allow_team FROM registry_agent_comm_prefs"
+            )
+        }
+        grants: dict[str, set[str]] = {}
+        for person, grantee in self.db.execute(
+            "SELECT person, grantee FROM registry_agent_comm_grants"
+        ):
+            grants.setdefault(str(person), set()).add(str(grantee))
+        return saved, grants
+
+    def _saved_allow_team(self, person: str) -> bool | None:
+        rows = self.db.execute(
+            "SELECT allow_team FROM registry_agent_comm_prefs WHERE person = ?", (person,)
+        )
+        return bool(rows[0][0]) if rows else None
+
+    def _grants(self, person: str) -> list[str]:
+        rows = self.db.execute(
+            "SELECT grantee FROM registry_agent_comm_grants WHERE person = ? ORDER BY grantee",
+            (person,),
+        )
+        return [g[0] for g in rows]
+
+    def preferences(self, person: str) -> dict:
+        """A signed-in person's own preferences, as the settings page shows them."""
+        saved = self._saved_allow_team(person)
+        return {
+            "person": person,
+            # No saved row: team access is on until the person turns it off.
+            "allow_team": saved if saved is not None else DEFAULT_ALLOW_TEAM,
+            "grants": self._grants(person),
+        }
+
+    def set_preferences(self, person: str, *, allow_team: bool, grants: Iterable[str]) -> dict:
+        """Replace one person's own preferences. Saved even while the override is on."""
+        person = (person or "").strip()
+        if not person:
+            raise Forbidden("preferences belong to a signed-in person")
+        cleaned: set[str] = set()
+        for grantee in grants:
+            if not isinstance(grantee, str) or not grantee.strip():
+                raise RegistryError("each grant names a team member")
+            grantee = grantee.strip()
+            if len(grantee) > MAX_FIELD:
+                raise RegistryError("a grant is too long")
+            if grantee != person:
+                cleaned.add(grantee)
+        if len(cleaned) > 500:
+            raise RegistryError("too many grants")
+        now = self.clock()
+        with self._locked():
+            updated = self.db.execute_rowcount(
+                "UPDATE registry_agent_comm_prefs SET allow_team = ?, updated_at = ? "
+                "WHERE person = ?",
+                (int(bool(allow_team)), now, person),
+            )
+            if not updated:
+                self.db.execute(
+                    "INSERT INTO registry_agent_comm_prefs (person, allow_team, updated_at) "
+                    "VALUES (?, ?, ?)",
+                    (person, int(bool(allow_team)), now),
+                )
+            self.db.execute("DELETE FROM registry_agent_comm_grants WHERE person = ?", (person,))
+            for grantee in sorted(cleaned):
+                self.db.execute(
+                    "INSERT INTO registry_agent_comm_grants (person, grantee, created_at) "
+                    "VALUES (?, ?, ?)",
+                    (person, grantee, now),
+                )
+        return self.preferences(person)
+
+    def set_org_allows_all(self, enabled: bool, *, by: str) -> dict:
+        """The organization override. The caller checks administrator rights."""
+        now = self.clock()
+        with self._locked():
+            updated = self.db.execute_rowcount(
+                "UPDATE registry_agent_comm_org SET allow_all = ?, updated_by = ?, updated_at = ? "
+                "WHERE id = ?",
+                (int(bool(enabled)), by, now, _ORG_ROW),
+            )
+            if not updated:
+                self.db.execute(
+                    "INSERT INTO registry_agent_comm_org (id, allow_all, updated_by, updated_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (_ORG_ROW, int(bool(enabled)), by, now),
+                )
+        return {"allow_all": bool(enabled), "updated_by": by, "updated_at": now}
+
+    # ── messages ──────────────────────────────────────────────────────
+
+    def _sender_session(self, sender: Actor, requested: Any) -> str:
+        """The sending session: the token's claim, or one this principal registered."""
+        if sender.session:
+            return sender.session
+        if requested in (None, ""):
+            return ""
+        address = _address(requested, "from_session")
+        row = self._get_session(address)
+        if row is None or row["principal"] != session_principal(sender):
+            raise Forbidden("from_session must be a session this caller registered")
+        return address
+
+    def send(self, sender: Actor, args: dict) -> dict:
+        """Queue a message for a live session the sender may reach.
+
+        A repeated ``message_id`` from the same sender returns the first
+        message instead of queueing another.
+        """
+        self.expire_stale()
+        to = _address(args.get("to"), "to")
+        mode = _text(args, "mode") or "queue"
+        if mode not in MODES:
+            raise RegistryError(f"mode must be one of {', '.join(MODES)}")
+        body = args.get("body")
+        if not isinstance(body, str) or not body.strip():
+            raise RegistryError("body is required")
+        if len(body) > MAX_BODY:
+            raise RegistryError(f"body is longer than {MAX_BODY} characters")
+        client_id = args.get("message_id")
+        client_id = _address(client_id, "message_id") if client_id not in (None, "") else ""
+        from_session = self._sender_session(sender, args.get("from_session"))
+        sender_owner = self.person(sender)
+        try:
+            row = self._queue(sender, sender_owner, to, mode, body, client_id, from_session)
+        except Exception as exc:
+            from mira.registry.db import is_unique_violation
+
+            # A concurrent retry with the same message_id inserted first.
+            if not (client_id and is_unique_violation(exc)):
+                raise
+            existing = self._sent(sender, client_id, to, body, mode)
+            if existing is None:
+                raise
+            return existing
+        if row.get("_existing"):
+            return row["message"]
+        self.notifier.notify(to)
+        return self.public_message(row)
+
+    def _sent(self, sender: Actor, client_id: str, to: str, body: str, mode: str) -> dict | None:
+        """This sender's earlier message under ``client_id``, if it is the same message."""
+        rows = self.db.execute(
+            f"SELECT {_M} FROM registry_agent_messages "
+            "WHERE sender_key = ? AND sender_principal = ? AND client_message_id = ?",
+            (principal_key(sender_principal(sender)), sender_principal(sender), client_id),
+        )
+        if not rows:
+            return None
+        existing = self._message_row(rows[0])
+        if (
+            existing["recipient_session"] != to
+            or existing["body"] != body
+            or existing["mode"] != mode
+        ):
+            raise RegistryError("message_id was already used for another message")
+        return self.public_message(existing)
+
+    def _queue(
+        self,
+        sender: Actor,
+        sender_owner: str,
+        to: str,
+        mode: str,
+        body: str,
+        client_id: str,
+        from_session: str,
+    ) -> dict:
+        with self._locked():
+            now = self.clock()  # after the lock: a deadline passed while waiting counts
+            if client_id:
+                existing = self._sent(sender, client_id, to, body, mode)
+                if existing is not None:
+                    return {"_existing": True, "message": existing}
+            # Liveness is read under the lock that close and registration take, so
+            # a session that ends now either refuses this message or expires it.
+            recipient = self._get_session(to)
+            if recipient is None or recipient["status"] != "live" or recipient["expires_at"] <= now:
+                raise NotFound(f"no live agent session {to}")
+            team = self.members()
+            if not self.decide(sender, recipient, members=team).allowed:
+                raise Forbidden("the recipient's owner has not granted you communication access")
+            self._check_quota(sender, to)
+            message_id = f"m-{uuid.uuid4().hex}"
+            row = {
+                "id": message_id,
+                "client_message_id": client_id or message_id,
+                "recipient_session": to,
+                "recipient_owner": resolve_person(claimed_owner(recipient), team),
+                "sender_principal": sender_principal(sender),
+                "sender_key": principal_key(sender_principal(sender)),
+                "sender_kind": sender.kind,
+                "sender_sub": sender.sub,
+                "sender_owner": sender_owner,
+                "sender_model": sender.model,
+                "sender_session": from_session,
+                "sender_client": sender.client,
+                "mode": mode,
+                "body": body,
+                "status": "queued",
+                "status_reason": "",
+                "attempts": 0,
+                "created_at": now,
+                "last_delivered_at": 0.0,
+                "acked_at": 0.0,
+                "expires_at": now + MESSAGE_TTL_SECONDS,
+            }
+            self.db.execute(
+                f"INSERT INTO registry_agent_messages ({_M}) "
+                f"VALUES ({', '.join('?' * len(_MESSAGE_COLUMNS))})",
+                tuple(row[c] for c in _MESSAGE_COLUMNS),
+            )
+        return row
+
+    def _check_quota(self, sender: Actor, to: str) -> None:
+        queued = self.db.execute(
+            "SELECT COUNT(*) FROM registry_agent_messages "
+            "WHERE recipient_session = ? AND status = 'queued'",
+            (to,),
+        )[0][0]
+        if int(queued) >= MAX_QUEUED_PER_RECIPIENT:
+            raise RegistryError("the recipient's inbox is full; wait for it to acknowledge")
+        pending = self.db.execute(
+            "SELECT COUNT(*) FROM registry_agent_messages "
+            "WHERE sender_key = ? AND sender_principal = ? AND status = 'queued'",
+            (principal_key(sender_principal(sender)), sender_principal(sender)),
+        )[0][0]
+        if int(pending) >= MAX_QUEUED_PER_SENDER:
+            raise RegistryError("too many of your messages are unacknowledged; try again later")
+
+    def _deliver(
+        self, session_id: str, exclude: Iterable[str] = ()
+    ) -> tuple[list[str], list[dict]]:
+        """Up to a batch of queued messages for a bound session, oldest first.
+
+        Each is marked as delivered once more and stays queued until the router
+        acknowledges it, so a reconnect delivers it again under the same id.
+        Bodies are read only for messages not in ``exclude``. Returns the ids of
+        every message still queued, and the batch.
+        """
+        skip = set(exclude)
+        now = self.clock()
+        queued = [
+            str(r[0])
+            for r in self.db.execute(
+                "SELECT id FROM registry_agent_messages WHERE recipient_session = ? "
+                "AND status = 'queued' AND expires_at > ? ORDER BY created_at, id",
+                (session_id, now),
+            )
+        ]
+        wanted = [i for i in queued if i not in skip][:DELIVERY_BATCH]
+        if not wanted:
+            return queued, []
+        marks = ", ".join("?" * len(wanted))
+        found = {
+            m["id"]: m
+            for m in map(
+                self._message_row,
+                self.db.execute(
+                    f"SELECT {_M} FROM registry_agent_messages WHERE id IN ({marks})",
+                    tuple(wanted),
+                ),
+            )
+        }
+        out = [found[i] for i in wanted if i in found]
+        self.db.execute(
+            "UPDATE registry_agent_messages SET attempts = attempts + 1, "
+            f"last_delivered_at = ? WHERE status = 'queued' AND id IN ({marks})",
+            (now, *wanted),
+        )
+        for message in out:
+            message["attempts"] = int(message["attempts"]) + 1
+            message["last_delivered_at"] = now
+        return queued, [self.public_message(m) for m in out]
+
+    def receive(self, actor: Actor, args: dict) -> dict:
+        """Polling fallback for the stream: the oldest unacknowledged messages, again."""
+        self.expire_stale()
+        with self._locked():
+            row = self.bound(actor, args.get("session_id"), args.get("lease"))
+            queued, items = self._deliver(row["id"])
+        return {"session_id": row["id"], "items": items, "queued": len(queued)}
+
+    def ack(self, actor: Actor, args: dict) -> dict:
+        """The recipient's router accepted or rejected a message. Idempotent.
+
+        The first outcome wins; a repeated acknowledgement returns the stored one.
+        """
+        message_id = _text(args, "message_id")
+        outcome = _text(args, "outcome") or "accepted"
+        if outcome not in OUTCOMES:
+            raise RegistryError(f"outcome must be one of {', '.join(OUTCOMES)}")
+        reason = _text(args, "reason", 1000)
+        with self._locked():
+            now = self.clock()  # after the lock: a deadline passed while waiting counts
+            row = self.bound(actor, args.get("session_id"), args.get("lease"))
+            message = self._get_message(message_id)
+            if message is None or message["recipient_session"] != row["id"]:
+                raise NotFound(f"no message {message_id} for this session")
+            if message["status"] == "queued":
+                if message["expires_at"] <= now:
+                    self.db.execute(
+                        "UPDATE registry_agent_messages SET status = 'expired', "
+                        "status_reason = 'not acknowledged before it expired' "
+                        "WHERE id = ? AND status = 'queued'",
+                        (message_id,),
+                    )
+                else:
+                    self.db.execute(
+                        "UPDATE registry_agent_messages SET status = ?, status_reason = ?, "
+                        "acked_at = ? WHERE id = ? AND status = 'queued'",
+                        (outcome, reason, now, message_id),
+                    )
+            stored = self._get_message(message_id)
+        assert stored is not None
+        return self.public_message(stored)
+
+    def status(self, actor: Actor, args: dict) -> dict:
+        """Delivery status of messages this caller sent."""
+        self.expire_stale()
+        ids = args.get("message_ids")
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids) or len(ids) > 100:
+            raise RegistryError("message_ids must be a list of at most 100 strings")
+        items = []
+        for message_id in ids:
+            message = self._get_message(message_id)
+            if message is not None and message["sender_principal"] == sender_principal(actor):
+                items.append(self.public_message(message))
+        return {"items": items}
+
+    def sent_to(self, sender: Actor, session_id: str, *, limit: int = 50) -> list[dict]:
+        """This sender's latest messages to one session, newest first."""
+        self.expire_stale()
+        rows = self.db.execute(
+            f"SELECT {_M} FROM registry_agent_messages WHERE recipient_session = ? "
+            "AND sender_key = ? AND sender_principal = ? ORDER BY created_at DESC, id LIMIT ?",
+            (
+                _address(session_id),
+                principal_key(sender_principal(sender)),
+                sender_principal(sender),
+                limit,
+            ),
+        )
+        return [self.public_message(self._message_row(r)) for r in rows]
+
+
+def get_network() -> AgentNetwork:
+    """The service over the process-wide registry database."""
+    from mira.registry import get_registry
+
+    reg = get_registry()
+    assert reg is not None
+    cached = getattr(reg, "_agent_network", None)
+    if cached is None:
+        cached = AgentNetwork(reg.db, clock=reg.clock)
+        reg._agent_network = cached  # type: ignore[attr-defined]
+    return cached
+
+
+# ── MCP tools ─────────────────────────────────────────────────────────
+
+_STR = {"type": "string"}
+_SESSION_ARGS = {
+    "session_id": {"type": "string", "description": "This session's address."},
+    "lease": {"type": "string", "description": "The lease from register_agent_session."},
+}
+_METADATA = {
+    "task": {"type": "string", "description": "What the session is working on."},
+    "repo": {"type": "string", "description": "owner/name of the working repository."},
+    "workstation": {"type": "string", "description": "The machine the session runs on."},
+    "ticket": _STR,
+    "pr": _STR,
+    "client": {"type": "string", "description": "Where it runs, such as a CLI."},
+    "parent_session": {"type": "string", "description": "The session that spawned this one."},
+}
+
+
+def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": {"type": "object", "properties": properties, "required": required},
+    }
+
+
+TOOLS = [
+    _tool(
+        "register_agent_session",
+        "Register this session so people and agents in the organization can find and "
+        "message it. Pass the same session_id after a restart or reconnect to keep one "
+        "address; that issues a new lease and fences every older connection. The owner "
+        "comes from your token. Renew within renew_within_seconds or the session expires. "
+        "Open the receive stream at /mcp/agent-stream to get messages while idle.",
+        {"session_id": _STR, **_METADATA},
+        [],
+    ),
+    _tool(
+        "renew_agent_session",
+        "Keep a registered session live. Any metadata field you pass replaces the stored "
+        "value (an empty string clears it); fields you omit are kept.",
+        {**_SESSION_ARGS, **_METADATA},
+        ["session_id", "lease"],
+    ),
+    _tool(
+        "close_agent_session",
+        "End a session on a clean exit. Its unacknowledged messages expire.",
+        _SESSION_ARGS,
+        ["session_id", "lease"],
+    ),
+    _tool(
+        "find_agent_sessions",
+        "List live sessions in this organization with task, owner, workstation, repository, "
+        "ticket and PR, and whether you may message each one.",
+        {"owner": _STR, "workstation": _STR, "repo": _STR, "ticket": _STR, "query": _STR},
+        [],
+    ),
+    _tool(
+        "send_agent_message",
+        "Send a message to a live session. mode queue waits for the recipient's next turn; "
+        "interrupt asks its router to interrupt an active turn. Your identity is taken from "
+        "your token, and the recipient's router keeps it. Reuse message_id to retry without "
+        "sending twice. The status stays queued until the recipient's router acknowledges.",
+        {
+            "to": {"type": "string", "description": "The recipient session_id."},
+            "body": _STR,
+            "mode": {"type": "string", "enum": list(MODES)},
+            "message_id": {"type": "string", "description": "Optional idempotency key."},
+            "from_session": {
+                "type": "string",
+                "description": "Optional: your own registered session_id.",
+            },
+        },
+        ["to", "body"],
+    ),
+    _tool(
+        "receive_agent_messages",
+        "Polling fallback for the receive stream: every message addressed to this session "
+        "that its router has not acknowledged, oldest first. Acknowledge each one.",
+        _SESSION_ARGS,
+        ["session_id", "lease"],
+    ),
+    _tool(
+        "ack_agent_message",
+        "Report that this session's router accepted or rejected a message. Idempotent: the "
+        "first outcome is kept.",
+        {
+            **_SESSION_ARGS,
+            "message_id": _STR,
+            "outcome": {"type": "string", "enum": list(OUTCOMES)},
+            "reason": _STR,
+        },
+        ["session_id", "lease", "message_id"],
+    ),
+    _tool(
+        "get_agent_message_status",
+        "Delivery status of messages you sent: queued, accepted, rejected or expired.",
+        {"message_ids": {"type": "array", "items": _STR}},
+        ["message_ids"],
+    ),
+]
+TOOL_NAMES = frozenset(t["name"] for t in TOOLS)
+
+
+def call_tool(name: str, args: dict, actor: Actor) -> dict:
+    net = get_network()
+    if name == "register_agent_session":
+        return net.register(actor, args)
+    if name == "renew_agent_session":
+        return net.renew(actor, args)
+    if name == "close_agent_session":
+        return net.close(actor, args)
+    if name == "find_agent_sessions":
+        return net.find(actor, args)
+    if name == "send_agent_message":
+        return net.send(actor, args)
+    if name == "receive_agent_messages":
+        return net.receive(actor, args)
+    if name == "ack_agent_message":
+        return net.ack(actor, args)
+    if name == "get_agent_message_status":
+        return net.status(actor, args)
+    raise RegistryError(f"unknown tool {name}")

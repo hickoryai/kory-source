@@ -8,6 +8,8 @@ import { UninstallModal } from "@/components/dashboard/uninstall-modal"
 import { api } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { ActivityPage } from "@/pages/activity"
+import { AgentSettingsPage } from "@/pages/agent-settings"
+import { AgentsPage } from "@/pages/agents"
 import { AnchorsPage } from "@/pages/anchors"
 import { ContributorDetailPage } from "@/pages/contributor-detail"
 import { ContributorsPage } from "@/pages/contributors"
@@ -209,7 +211,10 @@ export function App() {
           <Route path="repos" element={<ReposPage />} />
           <Route path="repos/*" element={<RepoDetailPage />} />
           <Route path="contributors" element={<ContributorsPage />} />
-          <Route path="contributors/:login" element={<ContributorDetailPage />} />
+          <Route
+            path="contributors/:login"
+            element={<ContributorDetailPage />}
+          />
           <Route path="packages" element={<PackagesPage />} />
           <Route path="relationships" element={<RelationshipsPage />} />
           <Route path="anchors" element={<AnchorsPage />} />
@@ -222,6 +227,7 @@ export function App() {
           <Route path="learnings/edit" element={<LearningFormPage />} />
           <Route path="vulnerabilities" element={<VulnerabilitiesPage />} />
           <Route path="users" element={<UsersPage />} />
+          <Route path="agents/:sessionId?" element={<AgentsPage />} />
           <Route path="users/new" element={<UserFormPage />} />
           <Route
             path="users/:id/password"
@@ -232,6 +238,7 @@ export function App() {
             path="settings"
             element={<Navigate to="/settings/models" replace />}
           />
+          <Route path="settings/agents" element={<AgentSettingsPage />} />
           <Route path="settings/webhooks" element={<WebhooksPage />} />
           <Route path="settings/webhooks/new" element={<WebhookFormPage />} />
           <Route path="settings/webhooks/:id" element={<WebhookFormPage />} />

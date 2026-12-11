@@ -1,6 +1,7 @@
 import {
   Activity,
   Anchor,
+  Bot,
   BookOpen,
   Brain,
   ChevronRight,
@@ -87,14 +88,16 @@ const navItems = [
   { to: "/rules", icon: BookOpen, label: "Rules" },
   { to: "/learnings", icon: Brain, label: "Learnings" },
   { to: "/users", icon: Users, label: "Users", adminOnly: true },
+  { to: "/agents", icon: Bot, label: "Agents" },
 ]
 
-// Settings is rendered as a collapsible group (admin-only) with these
-// children rather than a flat nav item.
+// Settings is rendered as a collapsible group with these children rather than
+// a flat nav item. Members see only their own Agent Settings.
 const settingsSubItems = [
-  { to: "/settings/models", label: "Models" },
-  { to: "/settings/review", label: "Review" },
-  { to: "/settings/webhooks", label: "Webhooks" },
+  { to: "/settings/models", label: "Models", adminOnly: true },
+  { to: "/settings/review", label: "Review", adminOnly: true },
+  { to: "/settings/webhooks", label: "Webhooks", adminOnly: true },
+  { to: "/settings/agents", label: "Agent Settings", adminOnly: false },
 ]
 
 const PAGE_LABELS: Record<string, string> = {
@@ -119,6 +122,7 @@ const PAGE_LABELS: Record<string, string> = {
   models: "Models",
   review: "Review",
   webhooks: "Webhooks",
+  agents: "Agents",
 }
 
 function AppBreadcrumb() {
@@ -165,6 +169,9 @@ function AppBreadcrumb() {
   }
 
   const label = (part: string, i: number) => {
+    if (parts[0] === "settings" && part === "agents" && i === 1) {
+      return "Agent Settings"
+    }
     if (parts[0] === "settings" && parts[1] === "webhooks" && i === 2) {
       if (part === "new") return "New"
       return webhookName || "Webhook"
@@ -289,7 +296,7 @@ export function DashboardLayout() {
                   </SidebarMenuItem>
                 ))}
 
-                {user?.is_admin && (
+                {user && (
                   <Collapsible
                     asChild
                     defaultOpen={onSettings}
@@ -305,18 +312,20 @@ export function DashboardLayout() {
                       </CollapsibleTrigger>
                       <CollapsibleContent>
                         <SidebarMenuSub>
-                          {settingsSubItems.map((sub) => (
-                            <SidebarMenuSubItem key={sub.to}>
-                              <SidebarMenuSubButton
-                                asChild
-                                className={navActive}
-                              >
-                                <NavLink to={sub.to}>
-                                  <span>{sub.label}</span>
-                                </NavLink>
-                              </SidebarMenuSubButton>
-                            </SidebarMenuSubItem>
-                          ))}
+                          {settingsSubItems
+                            .filter((sub) => !sub.adminOnly || user.is_admin)
+                            .map((sub) => (
+                              <SidebarMenuSubItem key={sub.to}>
+                                <SidebarMenuSubButton
+                                  asChild
+                                  className={navActive}
+                                >
+                                  <NavLink to={sub.to}>
+                                    <span>{sub.label}</span>
+                                  </NavLink>
+                                </SidebarMenuSubButton>
+                              </SidebarMenuSubItem>
+                            ))}
                         </SidebarMenuSub>
                       </CollapsibleContent>
                     </SidebarMenuItem>

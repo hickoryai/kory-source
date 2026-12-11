@@ -897,6 +897,14 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "put_evidence",
         "ask_source_question",
         "explain_pr_decisions",
+        "register_agent_session",
+        "renew_agent_session",
+        "close_agent_session",
+        "find_agent_sessions",
+        "send_agent_message",
+        "receive_agent_messages",
+        "ack_agent_message",
+        "get_agent_message_status",
     }
     res = rpc(
         mcp_client,

@@ -1,0 +1,1562 @@
+"""HAI-15309: agent discovery, the addressed inbox, the receive stream and the policy.
+
+Every identity here is synthetic. Each test builds its own Source instance
+(registry database, signing secret and dashboard accounts), so two instances in
+one test are isolated the way two organizations' deployments are.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field
+
+import anyio
+import jwt
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from mira.dashboard.auth import SESSION_COOKIE, AuthMiddleware, create_auth_router
+from mira.dashboard.db import AppDatabase
+from mira.registry import agent_network, agent_stream, set_registry
+from mira.registry.agent_network import (
+    SESSION_TTL_SECONDS,
+    AgentNetwork,
+    Notifier,
+)
+from mira.registry.db import RegistryDB
+from mira.registry.model import Actor, Forbidden
+from mira.registry.service import Registry
+from tests.server_db import SERVERS, fresh_database
+from tests.test_decision_registry import Clock, ScriptedJudge
+
+SECRET_A = "test-secret-for-instance-a-0123456789"
+SECRET_B = "test-secret-for-instance-b-0123456789"
+ADMIN_PASSWORD = "admin-password-for-tests"
+MEMBER_PASSWORD = "member-password-for-tests"
+
+
+@dataclass
+class Source:
+    """One organization's Kory Source: its own database, secret and accounts."""
+
+    client: TestClient
+    reg: Registry
+    net: AgentNetwork
+    clock: Clock
+    secret: str
+    db: AppDatabase
+    members: set[str] = field(default_factory=set)
+
+    def token(
+        self, kind: str, sub: str, *, owner: str = "", session: str = "", ttl=600, **extra
+    ) -> str:
+        claims: dict = {"kind": kind, "sub": sub, "exp": int(time.time() + ttl), **extra}
+        if kind == "agent":
+            claims["model"] = "example-model-1"
+        if owner:
+            claims["owner"] = owner
+        if session:
+            claims["session"] = session
+        return jwt.encode(claims, self.secret, algorithm="HS256")
+
+    def tool(self, tok: str, name: str, **arguments):
+        reply = self.client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert reply.status_code == 200, reply.text
+        return reply.json()["result"]
+
+    def ok(self, tok: str, name: str, **arguments) -> dict:
+        result = self.tool(tok, name, **arguments)
+        assert not result["isError"], result
+        return result["structuredContent"]
+
+    def err(self, tok: str, name: str, **arguments) -> str:
+        result = self.tool(tok, name, **arguments)
+        assert result["isError"], result
+        return result["content"][0]["text"]
+
+    def stream(self, tok: str, session_id: str, lease: str):
+        return self.client.websocket_connect(
+            agent_stream.STREAM_PATH,
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "X-Kory-Agent-Session": session_id,
+                "X-Kory-Agent-Lease": lease,
+            },
+        )
+
+    def login(self, username: str, password: str) -> TestClient:
+        browser = TestClient(self.client.app, base_url="https://testserver")
+        reply = browser.post("/api/auth/login", json={"username": username, "password": password})
+        assert reply.status_code == 200, reply.text
+        return browser
+
+    def login_as(self, user) -> TestClient:
+        """A browser holding a dashboard session for ``user``, however it signs in."""
+        browser = TestClient(self.client.app, base_url="https://testserver")
+        browser.cookies.set(SESSION_COOKIE, self.db.create_session(user.id))
+        return browser
+
+    def add_member(self, username: str, *, admin: bool = False) -> TestClient:
+        self.db.create_user(username, MEMBER_PASSWORD, is_admin=admin)
+        self.members.add(username)
+        return self.login(username, MEMBER_PASSWORD)
+
+
+def build_source(tmp_path, monkeypatch, name: str, secret: str) -> Source:
+    root = tmp_path / name
+    root.mkdir()
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(root))
+    monkeypatch.delenv("AUTH_PROVIDER", raising=False)
+    monkeypatch.delenv("REGISTRY_JWT_PUBLIC_KEY", raising=False)
+    clock = Clock()
+    reg = Registry(RegistryDB(path=str(root / "registry.db")), judge=ScriptedJudge(), clock=clock)
+    db = AppDatabase(url="", admin_password=ADMIN_PASSWORD)
+    members = {"admin"}
+    net = AgentNetwork(reg.db, clock=clock, members=lambda: set(members), notifier=Notifier())
+    reg._agent_network = net  # type: ignore[attr-defined]
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware, db=db)
+    app.include_router(create_auth_router(db))
+    from mira.registry import install
+
+    install(app)
+    return Source(
+        TestClient(app, base_url="https://testserver"), reg, net, clock, secret, db, members
+    )
+
+
+@pytest.fixture(autouse=True)
+def fast_stream(monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 0.02)
+
+
+@pytest.fixture
+def source(tmp_path, monkeypatch):
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", SECRET_A)
+    src = build_source(tmp_path, monkeypatch, "a", SECRET_A)
+    set_registry(src.reg)
+    yield src
+    set_registry(None)
+
+
+def register(src: Source, tok: str, **meta) -> dict:
+    return src.ok(tok, "register_agent_session", **meta)
+
+
+def receive_within(ws, seconds: float) -> dict:
+    """The next frame, or a test failure once ``seconds`` pass without one."""
+
+    async def receive():
+        with anyio.fail_after(seconds):
+            return await ws._send_rx.receive()
+
+    try:
+        message = ws.portal.call(receive)
+    except TimeoutError:
+        raise AssertionError(f"no frame within {seconds} s") from None
+    ws._raise_on_close(message)
+    return json.loads(message["text"])
+
+
+def frames_until(ws, kind: str, limit: int = 20, *, seconds: float = 10.0) -> dict:
+    """The next frame of ``kind``, failing after ``limit`` frames or ``seconds``."""
+    deadline = time.monotonic() + seconds
+    for _ in range(limit):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        frame = receive_within(ws, remaining)
+        if frame["type"] == kind:
+            return frame
+    raise AssertionError(f"no {kind} frame")
+
+
+# ── 1. discovery, metadata, and messages both ways ──────────────────────
+
+
+def test_two_workstations_discover_filter_follow_and_message_both_ways(source):
+    source.members.update({"person-a@example.com", "person-b@example.com"})
+    a_tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    b_tok = source.token("agent", "agent-b", owner="person-b@example.com")
+    a = register(
+        source,
+        a_tok,
+        session_id="session-a",
+        task="Fix the importer",
+        repo="example/service",
+        workstation="workstation-a",
+    )
+    b = register(source, b_tok, session_id="session-b", task="Review", workstation="workstation-b")
+    assert a["session_id"] == "session-a" and a["epoch"] == 1 and a["lease"]
+
+    found = source.ok(a_tok, "find_agent_sessions")["items"]
+    assert {s["id"] for s in found} == {"session-a", "session-b"}
+    assert all("lease" not in s and "lease_sha256" not in s for s in found)
+    by_box = source.ok(a_tok, "find_agent_sessions", workstation="workstation-b")["items"]
+    assert [s["id"] for s in by_box] == ["session-b"]
+    by_owner = source.ok(a_tok, "find_agent_sessions", owner="person-a@example.com")["items"]
+    assert [s["id"] for s in by_owner] == ["session-a"]
+    assert source.ok(a_tok, "find_agent_sessions", owner="nobody")["items"] == []
+
+    # Ticket and PR start empty and follow renewals; omitted fields are kept.
+    assert by_owner[0]["ticket"] == "" and by_owner[0]["pr"] == ""
+    source.ok(a_tok, "renew_agent_session", session_id="session-a", lease=a["lease"], ticket="EX-1")
+    source.ok(a_tok, "renew_agent_session", session_id="session-a", lease=a["lease"], pr="42")
+    row = source.ok(a_tok, "find_agent_sessions", owner="person-a@example.com")["items"][0]
+    assert (row["ticket"], row["pr"], row["task"]) == ("EX-1", "42", "Fix the importer")
+
+    # Explicit grants both ways, then a message each way.
+    source.net.set_preferences(
+        "person-a@example.com", allow_team=False, grants=["person-b@example.com"]
+    )
+    source.net.set_preferences(
+        "person-b@example.com", allow_team=False, grants=["person-a@example.com"]
+    )
+    to_b = source.ok(
+        a_tok, "send_agent_message", to="session-b", body="hello b", from_session="session-a"
+    )
+    to_a = source.ok(b_tok, "send_agent_message", to="session-a", body="hello a", mode="interrupt")
+    assert to_b["status"] == "queued" and to_b["sender"]["kind"] == "agent"
+    assert to_b["sender"] == {
+        "kind": "agent",
+        "sub": "agent-a",
+        "owner": "person-a@example.com",
+        "model": "example-model-1",
+        "session": "session-a",
+        "client": "",
+    }
+    got_b = source.ok(b_tok, "receive_agent_messages", session_id="session-b", lease=b["lease"])
+    assert [m["body"] for m in got_b["items"]] == ["hello b"]
+    got_a = source.ok(a_tok, "receive_agent_messages", session_id="session-a", lease=a["lease"])
+    assert [(m["body"], m["mode"]) for m in got_a["items"]] == [("hello a", "interrupt")]
+    acked = source.ok(
+        b_tok, "ack_agent_message", session_id="session-b", lease=b["lease"], message_id=to_b["id"]
+    )
+    assert acked["status"] == "accepted"
+    status = source.ok(a_tok, "get_agent_message_status", message_ids=[to_b["id"], to_a["id"]])
+    assert [m["status"] for m in status["items"]] == ["accepted"]  # only what a sent
+
+
+def test_idle_recipient_gets_pushed_messages_and_again_after_reconnecting(source):
+    source.members.add("person-a@example.com")
+    tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    sender = source.token("human", "person-a@example.com")
+    reg = register(source, tok, session_id="idle-1")
+    with source.stream(tok, "idle-1", reg["lease"]) as ws:
+        ready = ws.receive_json()
+        assert ready["type"] == "ready" and ready["session_id"] == "idle-1"
+        first = source.ok(sender, "send_agent_message", to="idle-1", body="while idle")
+        pushed = frames_until(ws, "message")["message"]
+        assert pushed["id"] == first["id"] and pushed["sender"]["kind"] == "human"
+        ws.send_json({"type": "ack", "message_id": first["id"], "outcome": "accepted"})
+        assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+    # The network dropped; the router reconnects with the same lease.
+    with source.stream(tok, "idle-1", reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        second = source.ok(sender, "send_agent_message", to="idle-1", body="after reconnect")
+        pushed = frames_until(ws, "message")["message"]
+        assert pushed["id"] == second["id"]  # the accepted one is not sent again
+        ws.send_json({"type": "ack", "message_id": second["id"]})
+        assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+
+
+def test_human_composer_send_and_an_interrupt_during_a_turn(source):
+    member = source.add_member("person-h@example.com")
+    owner_tok = source.token("agent", "agent-o", owner="admin")
+    reg = register(source, owner_tok, session_id="busy-1", task="Active turn")
+    source.net.set_preferences("admin", allow_team=False, grants=[])
+    admin = source.login("admin", ADMIN_PASSWORD)
+
+    listing = admin.get("/api/registry/agents").json()
+    assert listing["me"] == "admin"
+    assert [(s["id"], s["can_message"]) for s in listing["items"]] == [("busy-1", True)]
+    assert member.get("/api/registry/agents").json()["items"][0]["can_message"] is False
+
+    sent = admin.post(
+        "/api/registry/agents/busy-1/messages",
+        json={"body": "stop and rebase", "mode": "interrupt"},
+    )
+    assert sent.status_code == 200, sent.text
+    message = sent.json()
+    assert message["sender"]["kind"] == "human" and message["sender"]["sub"] == "admin"
+    with source.stream(owner_tok, "busy-1", reg["lease"]) as ws:
+        ws.receive_json()
+        pushed = frames_until(ws, "message")["message"]
+        assert (pushed["mode"], pushed["body"]) == ("interrupt", "stop and rebase")
+        detail = admin.get("/api/registry/agents/busy-1").json()
+        assert [m["status"] for m in detail["messages"]] == ["queued"]  # until acknowledged
+        ws.send_json({"type": "ack", "message_id": pushed["id"]})
+        frames_until(ws, "ack_result")
+    detail = admin.get("/api/registry/agents/busy-1").json()
+    assert [m["status"] for m in detail["messages"]] == ["accepted"]
+    denied = member.post("/api/registry/agents/busy-1/messages", json={"body": "hi"})
+    assert denied.status_code == 403
+    bad_mode = admin.post(
+        "/api/registry/agents/busy-1/messages", json={"body": "x", "mode": "loud"}
+    )
+    assert bad_mode.status_code == 400
+
+
+# ── 2. the recipient policy ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("sender_kind", ["human", "agent"])
+@pytest.mark.parametrize("mode", ["queue", "interrupt"])
+def test_grants_team_access_and_the_organization_override(source, sender_kind, mode):
+    owner, friend, stranger = "owner@example.com", "friend@example.com", "stranger@example.com"
+    outsider = "outsider@example.com"  # holds a token, but no dashboard account
+    source.members.update({owner, friend, stranger})
+    recipient_tok = source.token("agent", "agent-r", owner=owner)
+    register(source, recipient_tok, session_id="target")
+
+    def sender(person: str) -> str:
+        if sender_kind == "human":
+            return source.token("human", person)
+        return source.token("agent", f"agent-of-{person}", owner=person)
+
+    def attempt(person: str) -> bool:
+        result = source.tool(sender(person), "send_agent_message", to="target", body="x", mode=mode)
+        if result["isError"]:
+            assert "not granted" in result["content"][0]["text"]
+        return not result["isError"]
+
+    assert attempt(owner)  # an owner always reaches their own agents
+    # No saved preferences: team access is on, for this organization's members only.
+    assert source.net.preferences(owner)["allow_team"] is True
+    assert attempt(friend) and attempt(stranger) and not attempt(outsider)
+
+    # An explicit off persists and closes team access.
+    source.net.set_preferences(owner, allow_team=False, grants=[])
+    assert source.net.preferences(owner) == {"person": owner, "allow_team": False, "grants": []}
+    assert not attempt(friend) and not attempt(stranger) and not attempt(outsider)
+
+    source.net.set_preferences(owner, allow_team=False, grants=[friend])
+    assert attempt(friend) and not attempt(stranger)
+
+    source.net.set_preferences(owner, allow_team=True, grants=[friend])
+    assert attempt(stranger)  # a team member
+    assert not attempt(outsider)  # not a member of this organization's dashboard
+
+    source.net.set_preferences(owner, allow_team=False, grants=[])
+    source.net.set_org_allows_all(True, by="admin")
+    assert attempt(stranger) and attempt(outsider)
+    assert source.net.preferences(owner) == {"person": owner, "allow_team": False, "grants": []}
+
+    source.net.set_org_allows_all(False, by="admin")
+    assert not attempt(stranger)  # the saved preferences apply again
+
+
+def test_an_agent_without_an_owner_is_reachable_only_by_itself_or_the_override(source):
+    source.members.add("person@example.com")
+    lone = source.token("agent", "lone-agent")
+    register(source, lone, session_id="lone")
+    listed = source.ok(lone, "find_agent_sessions")["items"][0]
+    assert listed["owner"] == "" and listed["owner_known"] is False and listed["can_message"]
+    person = source.token("human", "person@example.com")
+    assert "not granted" in source.err(person, "send_agent_message", to="lone", body="x")
+    # Another agent without an owner is not the same principal.
+    other = source.token("agent", "other-agent")
+    assert "not granted" in source.err(other, "send_agent_message", to="lone", body="x")
+    source.ok(lone, "send_agent_message", to="lone", body="note to self")
+    source.net.set_org_allows_all(True, by="admin")
+    source.ok(person, "send_agent_message", to="lone", body="x")
+
+
+def test_members_edit_their_own_settings_and_only_admins_edit_the_override(source):
+    member = source.add_member("member@example.com")
+    source.add_member("teammate@example.com")
+    admin = source.login("admin", ADMIN_PASSWORD)
+
+    settings = member.get("/api/registry/agent-settings").json()
+    assert settings["personal"] == {  # no saved row: team access starts on
+        "person": "member@example.com",
+        "allow_team": True,
+        "grants": [],
+    }
+    assert settings["members"] == ["admin", "teammate@example.com"]
+    assert settings["organization"] == {"allow_all": False, "can_edit": False}
+
+    saved = member.put(
+        "/api/registry/agent-settings/personal",
+        json={"allow_team": False, "grants": ["teammate@example.com", "member@example.com"]},
+    )
+    assert saved.status_code == 200
+    assert saved.json()["grants"] == ["teammate@example.com"]  # no self-grant
+    # The explicit off persists across reads.
+    assert member.get("/api/registry/agent-settings").json()["personal"]["allow_team"] is False
+    assert (
+        member.put(
+            "/api/registry/agent-settings/organization", json={"allow_all": True}
+        ).status_code
+        == 403
+    )
+    assert not source.net.org_allows_all()
+
+    assert admin.get("/api/registry/agent-settings").json()["organization"]["can_edit"] is True
+    turned_on = admin.put("/api/registry/agent-settings/organization", json={"allow_all": True})
+    assert turned_on.status_code == 200 and source.net.org_allows_all()
+    # The member's own row is untouched by the override and by the admin's edits.
+    assert member.get("/api/registry/agent-settings").json()["personal"]["allow_team"] is False
+    assert source.net.preferences("admin")["allow_team"] is True  # still the default
+
+    anonymous = TestClient(source.client.app, base_url="https://testserver")
+    assert anonymous.get("/api/registry/agents").status_code == 401
+    assert (
+        anonymous.put(
+            "/api/registry/agent-settings/personal", json={"allow_team": True}
+        ).status_code
+        == 401
+    )
+
+
+# ── 3. acknowledgement, retries, rejection and expiry ───────────────────
+
+
+def test_an_interrupt_redelivered_after_a_lost_ack_is_one_interrupt(source):
+    tok = source.token("agent", "agent-r", owner="owner@example.com")
+    sender = source.token("human", "owner@example.com")
+    reg = register(source, tok, session_id="target")
+    sent = source.ok(sender, "send_agent_message", to="target", body="halt", mode="interrupt")
+    # The router accepts the interrupt, then the connection drops before the ack.
+    with source.stream(tok, "target", reg["lease"]) as ws:
+        ws.receive_json()
+        first = frames_until(ws, "message")["message"]
+    assert source.reg.db.execute(
+        "SELECT status FROM registry_agent_messages WHERE id = ?", (sent["id"],)
+    ) == [("queued",)]
+    # Reconnect: the same message id arrives again, so the router can deduplicate.
+    with source.stream(tok, "target", reg["lease"]) as ws:
+        ws.receive_json()
+        again = frames_until(ws, "message")["message"]
+        assert again["id"] == first["id"] and again["attempts"] == 2
+        ws.send_json({"type": "ack", "message_id": again["id"], "outcome": "accepted"})
+        assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+        # A duplicate ack, and a late contrary one, keep the first outcome.
+        ws.send_json({"type": "ack", "message_id": again["id"], "outcome": "rejected"})
+        assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+    # The sender's retry with the same message id does not queue a second interrupt.
+    retry_a = source.ok(
+        sender, "send_agent_message", to="target", body="again", mode="interrupt", message_id="k-1"
+    )
+    retry_b = source.ok(
+        sender, "send_agent_message", to="target", body="again", mode="interrupt", message_id="k-1"
+    )
+    assert retry_a["id"] == retry_b["id"]
+    assert "already used" in source.err(
+        sender, "send_agent_message", to="target", body="different", message_id="k-1"
+    )
+    rows = source.reg.db.execute(
+        "SELECT COUNT(*) FROM registry_agent_messages WHERE mode = 'interrupt'"
+    )
+    assert rows == [(2,)]
+
+
+def test_rejection_and_expiration_are_surfaced(source, monkeypatch):
+    monkeypatch.setattr(agent_network, "MESSAGE_TTL_SECONDS", 120.0)
+    tok = source.token("agent", "agent-r", owner="owner@example.com")
+    sender = source.token("human", "owner@example.com")
+    reg = register(source, tok, session_id="target")
+    refused = source.ok(sender, "send_agent_message", to="target", body="a", mode="interrupt")
+    late = source.ok(sender, "send_agent_message", to="target", body="b")
+    source.ok(
+        tok,
+        "ack_agent_message",
+        session_id="target",
+        lease=reg["lease"],
+        message_id=refused["id"],
+        outcome="rejected",
+        reason="no active turn",
+    )
+    # Keep the session alive past the message lifetime; the message expires.
+    for _ in range(3):
+        source.clock.now += 60
+        source.ok(tok, "renew_agent_session", session_id="target", lease=reg["lease"])
+    status = {
+        m["id"]: m
+        for m in source.ok(
+            sender, "get_agent_message_status", message_ids=[refused["id"], late["id"]]
+        )["items"]
+    }
+    assert (status[refused["id"]]["status"], status[refused["id"]]["status_reason"]) == (
+        "rejected",
+        "no active turn",
+    )
+    assert status[late["id"]]["status"] == "expired"
+    # Acknowledging an expired message does not revive it.
+    acked = source.ok(
+        tok, "ack_agent_message", session_id="target", lease=reg["lease"], message_id=late["id"]
+    )
+    assert acked["status"] == "expired"
+
+
+# ── 4. offline start, reconnect, restart, clean exit ────────────────────
+
+
+def test_restart_reappears_once_fences_the_old_connection_and_expiry_leaves_the_list(source):
+    tok = source.token("agent", "agent-r", owner="owner@example.com")
+    sender = source.token("human", "owner@example.com")
+    old = register(source, tok, session_id="stable", task="before restart")
+    with source.stream(tok, "stable", old["lease"]) as old_ws:
+        assert old_ws.receive_json()["type"] == "ready"
+        # The router restarts and registers the same address again.
+        new = register(source, tok, session_id="stable", task="after restart")
+        assert new["epoch"] == 2 and new["lease"] != old["lease"]
+        with pytest.raises(WebSocketDisconnect) as closed:
+            for _ in range(20):
+                assert old_ws.receive_json()["type"] != "message"
+        assert closed.value.code == agent_stream.CLOSE_REPLACED
+    listed = source.ok(sender, "find_agent_sessions")["items"]
+    assert [(s["id"], s["task"], s["epoch"]) for s in listed] == [("stable", "after restart", 2)]
+
+    # The obsolete lease can neither stream, poll, nor acknowledge.
+    with source.stream(tok, "stable", old["lease"]) as ws:
+        assert ws.receive_json()["code"] == "replaced"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == agent_stream.CLOSE_REPLACED
+    assert "replaced" in source.err(
+        tok, "receive_agent_messages", session_id="stable", lease=old["lease"]
+    )
+
+    # Missed renewals: the session leaves the live list and its queue expires.
+    queued = source.ok(sender, "send_agent_message", to="stable", body="x")
+    source.clock.now += SESSION_TTL_SECONDS + 1
+    assert source.ok(sender, "find_agent_sessions")["items"] == []
+    status = source.ok(sender, "get_agent_message_status", message_ids=[queued["id"]])["items"][0]
+    assert (status["status"], status["status_reason"]) == ("expired", "the recipient session ended")
+    assert "no live agent session" in source.err(
+        sender, "send_agent_message", to="stable", body="x"
+    )
+    assert "ended" in source.err(
+        tok, "renew_agent_session", session_id="stable", lease=new["lease"]
+    )
+
+    # Back online: the same address registers again, still one row.
+    back = register(source, tok, session_id="stable")
+    assert back["epoch"] == 3
+    assert [s["id"] for s in source.ok(sender, "find_agent_sessions")["items"]] == ["stable"]
+    assert source.reg.db.execute("SELECT COUNT(*) FROM registry_agent_sessions") == [(1,)]
+
+    # Clean exit.
+    pending = source.ok(sender, "send_agent_message", to="stable", body="y")
+    assert source.ok(tok, "close_agent_session", session_id="stable", lease=back["lease"]) == {
+        "session_id": "stable",
+        "status": "closed",
+    }
+    assert source.ok(sender, "find_agent_sessions")["items"] == []
+    status = source.ok(sender, "get_agent_message_status", message_ids=[pending["id"]])["items"][0]
+    assert status["status"] == "expired"
+
+
+def test_an_open_stream_keeps_the_session_live(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 0.0)
+    tok = source.token("agent", "agent-r", owner="owner@example.com")
+    reg = register(source, tok, session_id="streaming")
+    with source.stream(tok, "streaming", reg["lease"]) as ws:
+        ws.receive_json()
+        source.clock.now += SESSION_TTL_SECONDS - 1
+        expected = source.clock.now + SESSION_TTL_SECONDS
+        # A heartbeat sent before the clock moved may still be in flight; the next
+        # ones renew from the new time. One deadline bounds the whole wait.
+        deadline = time.monotonic() + 10.0
+        beats: list[float] = []
+        while not beats or beats[-1] != expected:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, f"no heartbeat expiring at {expected}; got {beats}"
+            frame = receive_within(ws, remaining)
+            if frame["type"] == "heartbeat":
+                beats.append(frame["expires_at"])
+    source.clock.now += SESSION_TTL_SECONDS - 1
+    assert [s["id"] for s in source.net.live_sessions()] == ["streaming"]
+
+
+def test_the_stream_refuses_bad_tokens_and_closes_when_the_token_expires(source):
+    tok = source.token("agent", "agent-r", owner="owner@example.com")
+    reg = register(source, tok, session_id="target")
+    with (
+        pytest.raises(WebSocketDisconnect),
+        source.stream("not-a-token", "target", reg["lease"]) as ws,
+    ):
+        ws.receive_json()
+    stranger = source.token("agent", "agent-x", owner="owner@example.com")
+    with source.stream(stranger, "target", reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "error"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == agent_stream.CLOSE_FORBIDDEN
+    short = source.token("agent", "agent-r", owner="owner@example.com", ttl=1)
+    with source.stream(short, "target", reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            for _ in range(200):
+                ws.receive_json()
+        assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED
+
+
+def test_a_token_session_claim_pins_the_address(source):
+    tok = source.token("agent", "agent-r", owner="owner@example.com", session="claimed-1")
+    assert register(source, tok)["session_id"] == "claimed-1"
+    assert "own session" in source.err(tok, "register_agent_session", session_id="other")
+    # Another principal cannot take over an address someone else holds.
+    thief = source.token("agent", "agent-x", owner="thief@example.com")
+    assert "another caller" in source.err(thief, "register_agent_session", session_id="claimed-1")
+    same_sub_other_owner = source.token("agent", "agent-r", owner="thief@example.com")
+    assert "another caller" in source.err(
+        same_sub_other_owner, "register_agent_session", session_id="claimed-1"
+    )
+    assert "from_session" in source.err(
+        thief, "send_agent_message", to="claimed-1", body="x", from_session="claimed-1"
+    )
+
+
+def test_child_sessions_record_their_parent_and_input_is_validated(source):
+    tok = source.token("agent", "agent-r", owner="owner@example.com")
+    register(source, tok, session_id="parent")
+    register(source, tok, session_id="child", parent_session="parent")
+    rows = {s["id"]: s for s in source.ok(tok, "find_agent_sessions")["items"]}
+    assert rows["child"]["parent_session"] == "parent"
+    assert "session_id" in source.err(tok, "register_agent_session", session_id="has space")
+    assert "body" in source.err(tok, "send_agent_message", to="parent", body="  ")
+    assert "longer" in source.err(tok, "send_agent_message", to="parent", body="x" * 20_001)
+    assert "lease" in source.err(tok, "receive_agent_messages", session_id="parent", lease="")
+
+
+# ── 5. two organizations ────────────────────────────────────────────────
+
+
+def test_two_instances_cannot_discover_or_message_each_other(tmp_path, monkeypatch):
+    a = build_source(tmp_path, monkeypatch, "a", SECRET_A)
+    b = build_source(tmp_path, monkeypatch, "b", SECRET_B)
+    a_tok = a.token("agent", "agent-a", owner="person@example-a.test")
+    b_tok = b.token("agent", "agent-b", owner="person@example-b.test")
+
+    def use(src: Source):
+        monkeypatch.setenv("REGISTRY_JWT_SECRET", src.secret)
+        set_registry(src.reg)
+
+    try:
+        use(a)
+        reg_a = register(a, a_tok, session_id="shared-name", repo="example-a/service")
+        a.net.set_org_allows_all(True, by="admin")
+        use(b)
+        reg_b = register(b, b_tok, session_id="shared-name", repo="example-b/service")
+        b.net.set_org_allows_all(True, by="admin")
+
+        # Instance B rejects instance A's token on MCP and on the stream.
+        rejected = b.client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={"Authorization": f"Bearer {a_tok}"},
+        )
+        assert rejected.status_code == 401
+        with (
+            pytest.raises(WebSocketDisconnect),
+            b.stream(a_tok, "shared-name", reg_a["lease"]) as ws,
+        ):
+            ws.receive_json()
+        # B's directory holds only B's session; a message there stays in B.
+        listed = b.ok(b_tok, "find_agent_sessions")["items"]
+        assert [(s["id"], s["repo"]) for s in listed] == [("shared-name", "example-b/service")]
+        b.ok(b_tok, "send_agent_message", to="shared-name", body="inside b")
+        assert "replaced" in b.err(
+            b_tok, "receive_agent_messages", session_id="shared-name", lease=reg_a["lease"]
+        )
+
+        use(a)
+        listed = a.ok(a_tok, "find_agent_sessions")["items"]
+        assert [(s["id"], s["repo"]) for s in listed] == [("shared-name", "example-a/service")]
+        assert (
+            a.ok(a_tok, "receive_agent_messages", session_id="shared-name", lease=reg_a["lease"])[
+                "items"
+            ]
+            == []
+        )
+        # A's dashboard session is not valid at B either.
+        browser = a.login("admin", ADMIN_PASSWORD)
+        assert browser.get("/api/registry/agents").status_code == 200
+        foreign = TestClient(b.client.app, base_url="https://testserver")
+        foreign.cookies.update(browser.cookies)
+        assert foreign.get("/api/registry/agents").status_code == 401
+        assert reg_b["lease"] != reg_a["lease"]
+    finally:
+        set_registry(None)
+
+
+def test_tools_are_listed_with_schemas(source):
+    tok = source.token("agent", "agent-a")
+    listed = source.client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        headers={"Authorization": f"Bearer {tok}"},
+    ).json()["result"]["tools"]
+    names = {t["name"] for t in listed}
+    assert {
+        "register_agent_session",
+        "renew_agent_session",
+        "close_agent_session",
+        "find_agent_sessions",
+        "send_agent_message",
+        "receive_agent_messages",
+        "ack_agent_message",
+        "get_agent_message_status",
+    } <= names
+
+
+def test_dashboard_detail_for_a_missing_session_is_404(source):
+    admin = source.login("admin", ADMIN_PASSWORD)
+    assert admin.get("/api/registry/agents/missing").status_code == 404
+    assert (
+        admin.post("/api/registry/agents/missing/messages", json={"body": "x"}).status_code == 404
+    )
+
+
+def test_actor_person_rules():
+    from mira.registry.agent_network import person_of
+
+    accounts = {"p@example.com", "Jordan"}
+    assert person_of(Actor("human", "p@example.com"), accounts) == "p@example.com"
+    assert person_of(Actor("agent", "a", "m", owner="p@example.com")) == "p@example.com"
+    assert person_of(Actor("agent", "a", "m"), accounts) == ""
+    # An issuer that signs its own user id as sub names the person in owner,
+    # in whatever case; it resolves to the one matching account.
+    assert (
+        person_of(Actor("human", "user-id-1", owner="P@Example.com"), accounts) == "p@example.com"
+    )
+    assert (
+        person_of(Actor("agent", "user-id-1", "m", owner=" P@Example.COM "), accounts)
+        == "p@example.com"
+    )
+    assert person_of(Actor("human", "jordan"), accounts) == "Jordan"
+    # No account: kept as given, never rewritten.
+    assert person_of(Actor("agent", "a", "m", owner="Q@Example.com"), accounts) == "Q@Example.com"
+
+
+def test_case_distinct_accounts_stay_separate(source):
+    """Two dashboard accounts that differ only by case are two people."""
+    upper, lower = "Twin@example.com", "twin@example.com"
+    source.members.update({upper, lower})
+    tok = source.token("agent", "agent-l", owner=lower)
+    register(source, tok, session_id="twin-l")
+    source.net.set_preferences(lower, allow_team=False, grants=[])
+    source.net.set_preferences(upper, allow_team=True, grants=[])
+    assert source.net.preferences(lower)["allow_team"] is False  # not overwritten
+    other = source.token("human", upper)
+    assert "not granted" in source.err(other, "send_agent_message", to="twin-l", body="x")
+    # A claim in a third spelling matches neither account.
+    third = source.token("agent", "agent-t", owner="TWIN@example.com")
+    assert "not granted" in source.err(third, "send_agent_message", to="twin-l", body="x")
+    source.ok(source.token("human", lower), "send_agent_message", to="twin-l", body="mine")
+
+
+def test_team_access_by_default_needs_an_owner_with_a_dashboard_account(source):
+    source.members.update({"teammate@example.com", "member@example.com"})
+    teammate = source.token("human", "teammate@example.com")
+    standalone = source.token("agent", "agent-s", owner="no-account@example.com")
+    register(source, standalone, session_id="standalone")
+    member = source.token("agent", "agent-m", owner="member@example.com")
+    register(source, member, session_id="member-owned")
+    # The owner without an account could never turn the default off, so it does not apply.
+    assert "not granted" in source.err(teammate, "send_agent_message", to="standalone", body="x")
+    source.ok(teammate, "send_agent_message", to="member-owned", body="x")
+    # An explicit choice still counts for an owner without an account.
+    source.net.set_preferences("no-account@example.com", allow_team=True, grants=[])
+    source.ok(teammate, "send_agent_message", to="standalone", body="x")
+
+
+def test_messages_are_keyed_by_the_sender_kind_and_sub(source):
+    """An agent whose sub equals a person's username is a different sender."""
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    register(source, tok, session_id="target")
+    person = source.token("human", "person@example.com")
+    lookalike = source.token("agent", "person@example.com", owner="person@example.com")
+    mine = source.ok(person, "send_agent_message", to="target", body="private", message_id="k-1")
+    theirs = source.ok(lookalike, "send_agent_message", to="target", body="other", message_id="k-1")
+    assert theirs["id"] != mine["id"]  # separate idempotency namespaces
+    seen = source.ok(lookalike, "get_agent_message_status", message_ids=[mine["id"]])
+    assert seen["items"] == []
+    assert source.ok(person, "get_agent_message_status", message_ids=[mine["id"]])["items"]
+
+
+def test_a_concurrent_retry_returns_the_first_message(source, monkeypatch):
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    register(source, tok, session_id="target")
+    sender = Actor("human", "person@example.com")
+    first = source.net.send(sender, {"to": "target", "body": "hi", "message_id": "k-1"})
+    # The retry's lookup runs before the first request committed, so it inserts too.
+    real = source.net._sent
+    calls = []
+
+    def racing(*args):
+        calls.append(args)
+        return None if len(calls) == 1 else real(*args)
+
+    monkeypatch.setattr(source.net, "_sent", racing)
+    again = source.net.send(sender, {"to": "target", "body": "hi", "message_id": "k-1"})
+    assert again["id"] == first["id"] and len(calls) == 2
+
+
+def test_a_send_wakes_an_open_stream_without_waiting_for_the_poll(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="woken")
+    with source.stream(tok, "woken", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        sent = source.ok(
+            source.token("human", "person@example.com"),
+            "send_agent_message",
+            to="woken",
+            body="now",
+        )
+        assert frames_until(ws, "message", seconds=5)["message"]["id"] == sent["id"]
+
+
+def test_a_gateway_session_is_owned_by_the_signed_in_person(source):
+    """A gateway signs its own user id as ``sub`` and the person's sign-in email as
+    ``owner``. The session's owner is the identity the same person has in the
+    dashboard, so the owner filter, grants and team access all match it."""
+    # Google sign-in stores the verified email, lowercased, as the username.
+    signed_in = source.db.google_user("google-subject-1", "person@example.com", False)
+    assert signed_in is not None and signed_in.username == "person@example.com"
+    source.members.add(signed_in.username)
+    person = source.login_as(signed_in)
+    teammate = source.add_member("teammate@example.com")
+
+    gateway_agent = source.token(
+        "agent", "00000000-0000-4000-8000-000000000001", owner="Person@Example.com"
+    )
+    register(source, gateway_agent, session_id="cli-1", task="From the CLI")
+
+    listing = person.get("/api/registry/agents").json()
+    row = next(s for s in listing["items"] if s["id"] == "cli-1")
+    assert listing["me"] == "person@example.com"
+    assert (row["owner"], row["owner_known"], row["can_message"]) == (
+        "person@example.com",
+        True,
+        True,
+    )
+    by_owner = source.ok(gateway_agent, "find_agent_sessions", owner="person@example.com")
+    assert [s["id"] for s in by_owner["items"]] == ["cli-1"]
+
+    # The person's own dashboard send is an owner send; their settings govern others.
+    assert (
+        person.post("/api/registry/agents/cli-1/messages", json={"body": "hi"}).status_code == 200
+    )
+    assert teammate.get("/api/registry/agents/cli-1").json()["can_message"] is True  # default on
+    person.put("/api/registry/agent-settings/personal", json={"allow_team": False, "grants": []})
+    assert teammate.get("/api/registry/agents/cli-1").json()["can_message"] is False
+    person.put(
+        "/api/registry/agent-settings/personal",
+        json={"allow_team": False, "grants": ["teammate@example.com"]},
+    )
+    assert teammate.get("/api/registry/agents/cli-1").json()["can_message"] is True
+
+    # A human-kind gateway token (sub = user id) acts as the same person.
+    gateway_person = source.token(
+        "human", "00000000-0000-4000-8000-000000000001", owner="person@example.com"
+    )
+    assert source.ok(gateway_person, "send_agent_message", to="cli-1", body="x")["id"]
+
+
+# ── review hardening: ownership, fencing, bounds, credentials ───────────
+
+
+def test_session_ownership_survives_the_owners_first_sign_in(source):
+    """The address belongs to the token as signed; policy follows the account it resolves to."""
+    tok = source.token("agent", "agent-r", owner="Person@Example.com")
+    first = register(source, tok, session_id="before-sign-in")
+    assert first["epoch"] == 1
+    # The person signs in for the first time; the account is the lowercased email.
+    source.members.update({"person@example.com", "teammate@example.com"})
+    source.ok(tok, "renew_agent_session", session_id="before-sign-in", lease=first["lease"])
+    again = register(source, tok, session_id="before-sign-in")
+    assert again["epoch"] == 2
+    listed = source.ok(tok, "find_agent_sessions", owner="person@example.com")["items"]
+    assert [s["id"] for s in listed] == ["before-sign-in"]
+    teammate = source.token("human", "teammate@example.com")
+    source.ok(teammate, "send_agent_message", to="before-sign-in", body="default on")
+    source.net.set_preferences("person@example.com", allow_team=False, grants=[])
+    assert "not granted" in source.err(
+        teammate, "send_agent_message", to="before-sign-in", body="x"
+    )
+
+
+def test_a_session_belongs_to_one_actor_kind(source):
+    agent = source.token("agent", "shared-sub", owner="person@example.com")
+    human = source.token("human", "shared-sub", owner="person@example.com")
+    reg = register(source, agent, session_id="kind-bound")
+    assert "held by another caller" in source.err(
+        human, "register_agent_session", session_id="kind-bound"
+    )
+    assert "no agent session" in source.err(
+        human, "renew_agent_session", session_id="kind-bound", lease=reg["lease"]
+    )
+    with pytest.raises(Forbidden):
+        source.net._sender_session(
+            Actor("human", "shared-sub", owner="person@example.com"), "kind-bound"
+        )
+
+
+def test_an_old_lease_cannot_close_or_drain_the_replacement(source):
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    old = register(source, tok, session_id="rotated")
+    new = register(source, tok, session_id="rotated")
+    sender = source.token("human", "person@example.com")
+    queued = source.ok(sender, "send_agent_message", to="rotated", body="for the new lease")
+    for tool, extra in (
+        ("close_agent_session", {}),
+        ("receive_agent_messages", {}),
+        ("ack_agent_message", {"message_id": queued["id"]}),
+        ("renew_agent_session", {}),
+    ):
+        text = source.err(tok, tool, session_id="rotated", lease=old["lease"], **extra)
+        assert "replaced" in text, (tool, text)
+    got = source.ok(tok, "receive_agent_messages", session_id="rotated", lease=new["lease"])
+    assert [m["id"] for m in got["items"]] == [queued["id"]]
+    assert got["items"][0]["status"] == "queued"
+
+
+def test_inbox_quotas_delivery_batches_and_retention(source, monkeypatch):
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="bounded")
+    sender = source.token("human", "person@example.com")
+    monkeypatch.setattr(agent_network, "MAX_QUEUED_PER_RECIPIENT", 3)
+    monkeypatch.setattr(agent_network, "DELIVERY_BATCH", 2)
+    ids = [
+        source.ok(sender, "send_agent_message", to="bounded", body=f"m{i}")["id"] for i in range(3)
+    ]
+    assert "inbox is full" in source.err(sender, "send_agent_message", to="bounded", body="x")
+    got = source.ok(tok, "receive_agent_messages", session_id="bounded", lease=reg["lease"])
+    batch = [m["id"] for m in got["items"]]
+    assert len(batch) == 2 and set(batch) < set(ids) and got["queued"] == 3
+    monkeypatch.setattr(agent_network, "MAX_QUEUED_PER_SENDER", 3)
+    monkeypatch.setattr(agent_network, "MAX_QUEUED_PER_RECIPIENT", 100)
+    register(source, tok, session_id="other")
+    assert "unacknowledged" in source.err(sender, "send_agent_message", to="other", body="x")
+
+    # Finished messages are deleted after the retention window. A long-ended
+    # session loses its details but keeps its address bound to its principal.
+    source.ok(tok, "close_agent_session", session_id="bounded", lease=reg["lease"])
+    source.clock.now += agent_network.RETENTION_SECONDS + agent_network.PRUNE_INTERVAL_SECONDS + 1
+    source.net.expire_stale()
+    assert source.net._get_message(ids[0]) is None
+    kept = source.net._get_session("bounded")
+    assert kept is not None and (kept["task"], kept["lease_sha256"]) == ("", "")
+    stranger = source.token("agent", "agent-x", owner="someone@example.com")
+    assert "held by another caller" in source.err(
+        stranger, "register_agent_session", session_id="bounded"
+    )
+    assert register(source, tok, session_id="bounded")["epoch"] == kept["epoch"] + 1
+
+
+def test_retained_addresses_are_cleared_once_bounded_and_released(source, monkeypatch):
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="kept", task="t")
+    source.ok(tok, "close_agent_session", session_id="kept", lease=reg["lease"])
+    source.clock.now += agent_network.RETENTION_SECONDS + agent_network.PRUNE_INTERVAL_SECONDS + 1
+    source.net.expire_stale()
+    before = source.net.db._conn.total_changes
+    source.clock.now += agent_network.PRUNE_INTERVAL_SECONDS + 1
+    source.net.expire_stale()
+    assert source.net.db._conn.total_changes == before  # already cleared: nothing rewritten
+
+    # A caller holds a bounded number of addresses; ones it holds still re-register.
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    register(source, tok, session_id="second")
+    assert "too many session addresses" in source.err(
+        tok, "register_agent_session", session_id="third"
+    )
+    assert register(source, tok, session_id="kept")["epoch"] == 2
+    # A chosen address stays bound for good. A server-issued one is deleted
+    # after the reservation window, and nobody can claim that namespace.
+    source.clock.now += agent_network.ADDRESS_RESERVATION_SECONDS + 1
+    source.net.expire_stale()
+    stranger = source.token("agent", "agent-x", owner="someone@example.com")
+    assert "held by another caller" in source.err(
+        stranger, "register_agent_session", session_id="second"
+    )
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 100)
+    issued = register(source, tok)
+    assert issued["session_id"].startswith(agent_network.GENERATED_PREFIX)
+    source.ok(tok, "close_agent_session", session_id=issued["session_id"], lease=issued["lease"])
+    source.clock.now += agent_network.ADDRESS_RESERVATION_SECONDS + 1
+    source.net.expire_stale()
+    assert source.net._get_session(issued["session_id"]) is None
+    assert "issued by the server" in source.err(
+        stranger, "register_agent_session", session_id=issued["session_id"]
+    )
+    for chosen in ("s-chosen-by-the-caller", "S-Kept"):
+        assert "issued by the server" in source.err(
+            tok, "register_agent_session", session_id=chosen
+        )
+    # A token pinned to the released address cannot claim it either.
+    pinned = source.token(
+        "agent", "agent-x", owner="someone@example.com", session=issued["session_id"]
+    )
+    assert "issued by the server" in source.err(pinned, "register_agent_session")
+    # Only rows the server issued are deleted, whatever a chosen address looks like.
+    assert source.net._get_session("kept")["server_issued"] == 0
+    assert source.net._get_session("kept") is not None
+
+
+def test_repository_scoped_credentials_cannot_use_the_agent_network(source):
+    scoped = source.token("agent", "agent-k", owner="person@example.com", repos=["example/service"])
+    assert "repository-scoped" in source.err(scoped, "find_agent_sessions")
+    assert "repository-scoped" in source.err(scoped, "register_agent_session")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="target")
+    with pytest.raises(WebSocketDisconnect), source.stream(scoped, "target", reg["lease"]) as ws:
+        ws.receive_json()
+
+
+def test_pinned_sessions_keep_their_sent_messages_apart(source):
+    source.members.add("person@example.com")
+    target = source.token("agent", "agent-r", owner="person@example.com")
+    register(source, target, session_id="target")
+    one = source.token("agent", "agent-s", owner="person@example.com", session="pinned-1")
+    two = source.token("agent", "agent-s", owner="person@example.com", session="pinned-2")
+    other_owner = source.token("agent", "agent-s", owner="someone@example.com", session="pinned-1")
+    first = source.ok(one, "send_agent_message", to="target", body="a", message_id="k-1")
+    second = source.ok(two, "send_agent_message", to="target", body="b", message_id="k-1")
+    assert first["id"] != second["id"]
+    for stranger in (two, other_owner):
+        assert (
+            source.ok(stranger, "get_agent_message_status", message_ids=[first["id"]])["items"]
+            == []
+        )
+    assert source.ok(one, "get_agent_message_status", message_ids=[first["id"]])["items"]
+
+
+def test_the_stream_closes_on_a_binary_frame(source):
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="binary")
+    with source.stream(tok, "binary", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        ws.send_bytes(b"\x00\x01")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            for _ in range(20):
+                receive_within(ws, 5)
+        assert closed.value.code == 1003
+
+
+def test_sustained_pings_do_not_starve_delivery(source, monkeypatch):
+    """A message queued between pings arrives before the pings sent after it are answered."""
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="busy")
+    sender = source.token("human", "person@example.com")
+    with source.stream(tok, "busy", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        for _ in range(10):
+            ws.send_json({"type": "ping"})
+        sent = source.ok(sender, "send_agent_message", to="busy", body="hi")
+        # Pings keep coming, one for every frame read, so input never runs dry.
+        for count in range(1, 60):
+            ws.send_json({"type": "ping"})
+            frame = receive_within(ws, 5)
+            if frame["type"] == "message":
+                assert frame["message"]["id"] == sent["id"]
+                break
+        else:
+            raise AssertionError("the message never arrived while pings continued")
+        assert count <= 10 + agent_stream.FRAME_BATCH + 1
+
+
+def test_pings_do_not_drive_database_polls(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    polls = []
+    real = source.net.stream_poll
+
+    def counted(*args, **kwargs):
+        polls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(source.net, "stream_poll", counted)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="idle")
+    with source.stream(tok, "idle", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        for _ in range(40):
+            ws.send_json({"type": "ping"})
+            assert receive_within(ws, 5)["type"] == "pong"
+        assert len(polls) <= 2  # the first delivery pass, and at most one scheduled poll
+        sent = source.ok(
+            source.token("human", "person@example.com"), "send_agent_message", to="idle", body="x"
+        )
+        assert frames_until(ws, "message", seconds=5)["message"]["id"] == sent["id"]
+
+
+def test_a_backlog_drains_without_waiting_for_the_poll(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_network, "DELIVERY_BATCH", 2)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="backlog")
+    sender = source.token("human", "person@example.com")
+    ids = {
+        source.ok(sender, "send_agent_message", to="backlog", body=f"m{i}")["id"] for i in range(5)
+    }
+    with source.stream(tok, "backlog", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        got = {receive_within(ws, 5)["message"]["id"] for _ in range(5)}
+    assert got == ids
+
+
+def test_a_batch_is_read_with_one_query(source, monkeypatch):
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="one-query")
+    sender = source.token("human", "person@example.com")
+    ids = [
+        source.ok(sender, "send_agent_message", to="one-query", body=f"m{i}")["id"]
+        for i in range(6)
+    ]
+    statements = []
+    real = source.net.db.execute
+
+    def counted(sql, params=()):
+        statements.append(sql)
+        return real(sql, params)
+
+    monkeypatch.setattr(source.net.db, "execute", counted)
+    monkeypatch.setattr(source.net, "_get_message", lambda _id: pytest.fail("per-id read"))
+    step = source.net.stream_poll(
+        Actor("agent", "agent-r", "example-model-1", owner="person@example.com"),
+        "one-query",
+        reg["lease"],
+        renew=False,
+        exclude={ids[0]},
+    )
+    assert {m["id"] for m in step["messages"]} == set(ids[1:])
+    assert sum("FROM registry_agent_messages WHERE id IN" in sql for sql in statements) == 1
+
+
+def test_deadlines_are_checked_after_waiting_for_the_lock(source, monkeypatch):
+    """A send or an acknowledgement that waited out a deadline for the lock is refused."""
+    monkeypatch.setattr(agent_network, "MESSAGE_TTL_SECONDS", 10.0)
+    source.members.add("person@example.com")
+    owner = Actor("agent", "agent-r", "example-model-1", owner="person@example.com")
+    person = Actor("human", "person@example.com")
+    reg = source.net.register(owner, {"session_id": "waits"})
+    queued = source.net.send(person, {"to": "waits", "body": "soon expired"})
+
+    def while_locked(advance: float, call):
+        held, release, outcome = threading.Event(), threading.Event(), {}
+
+        def holder():
+            with source.net._locked():
+                held.set()
+                release.wait(5)
+
+        def caller():
+            try:
+                outcome["value"] = call()
+            except Exception as exc:  # noqa: BLE001
+                outcome["error"] = exc
+
+        first = threading.Thread(target=holder)
+        first.start()
+        held.wait(5)
+        second = threading.Thread(target=caller)
+        second.start()
+        time.sleep(0.2)  # the caller is now waiting for the lock
+        source.clock.now += advance
+        release.set()
+        first.join(5)
+        second.join(5)
+        return outcome
+
+    acked = while_locked(
+        11,
+        lambda: source.net.ack(
+            owner, {"session_id": "waits", "lease": reg["lease"], "message_id": queued["id"]}
+        ),
+    )
+    assert acked["value"]["status"] == "expired"
+    refused = while_locked(
+        SESSION_TTL_SECONDS,
+        lambda: source.net._queue(person, "person@example.com", "waits", "queue", "x", "", ""),
+    )
+    assert "no live agent session" in str(refused["error"])
+
+
+def test_the_owner_follows_the_signed_claim_as_accounts_change(source):
+    """Resolved again from the token's claim, not from the account matched at registration."""
+    source.members.update({"person@example.com", "teammate@example.com"})
+    tok = source.token("agent", "agent-r", owner="Person@example.com")
+    register(source, tok, session_id="claimed")
+    teammate = source.token("human", "teammate@example.com")
+    listed = source.ok(teammate, "find_agent_sessions")["items"]
+    assert [s["owner"] for s in listed] == ["person@example.com"]
+    # The account spelled exactly as signed appears, with team access off.
+    source.members.add("Person@example.com")
+    source.net.set_preferences("Person@example.com", allow_team=False, grants=[])
+    listed = source.ok(teammate, "find_agent_sessions")["items"]
+    assert [(s["owner"], s["can_message"]) for s in listed] == [("Person@example.com", False)]
+    assert "not granted" in source.err(teammate, "send_agent_message", to="claimed", body="x")
+
+
+def test_a_full_frame_queue_slows_the_client_without_dropping_frames(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "FRAME_QUEUE", 2)
+    real = agent_stream._handle_frame
+
+    async def slow(*args):
+        await anyio.sleep(0.05)  # answers lag behind the client's frames
+        await real(*args)
+
+    monkeypatch.setattr(agent_stream, "_handle_frame", slow)
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="flood")
+    with source.stream(tok, "flood", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        for _ in range(20):
+            ws.send_json({"type": "ping"})
+        pongs = 0
+        while pongs < 20:
+            if receive_within(ws, 5)["type"] == "pong":
+                pongs += 1
+
+
+def test_a_peer_that_stops_reading_cannot_hold_the_stream(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "SEND_TIMEOUT_SECONDS", 0.2)
+    from starlette.websockets import WebSocket
+
+    real = WebSocket.send_json
+
+    async def stuck(self, data, mode="text"):
+        if data.get("type") == "pong":
+            await anyio.sleep(60)  # the peer's receive window is full
+        await real(self, data, mode)
+
+    monkeypatch.setattr(WebSocket, "send_json", stuck)
+    subscribed = []
+    real_unsubscribe = source.net.notifier.unsubscribe
+    monkeypatch.setattr(
+        source.net.notifier,
+        "unsubscribe",
+        lambda *a: (subscribed.append(a), real_unsubscribe(*a)),
+    )
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="stuck")
+    with source.stream(tok, "stuck", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        ws.send_json({"type": "ping"})
+        deadline = time.monotonic() + 5
+        while not subscribed and time.monotonic() < deadline:
+            time.sleep(0.05)
+    assert subscribed, "the stream did not end after its send timed out"
+
+
+def test_a_recipient_acks_each_message_as_it_arrives(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "FRAME_QUEUE", 4)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="acker")
+    sender = source.token("human", "person@example.com")
+    for i in range(50):
+        source.ok(sender, "send_agent_message", to="acker", body=f"m{i}")
+    acked, delivered = set(), set()
+    with source.stream(tok, "acker", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        while len(acked) < 50:
+            frame = receive_within(ws, 5)
+            if frame["type"] == "message":
+                delivered.add(frame["message"]["id"])
+                ws.send_json({"type": "ack", "message_id": frame["message"]["id"]})
+            elif frame["type"] == "ack_result":
+                acked.add(frame["message"]["id"])
+    assert acked == delivered and len(acked) == 50
+
+
+def _slow_messages(monkeypatch, seconds: float) -> None:
+    from starlette.websockets import WebSocket
+
+    real = WebSocket.send_json
+
+    async def slow(self, data, mode="text"):
+        if data.get("type") == "message":
+            await anyio.sleep(seconds)
+        await real(self, data, mode)
+
+    monkeypatch.setattr(WebSocket, "send_json", slow)
+
+
+def test_a_heartbeat_is_not_held_back_by_a_long_delivery(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 0.3)
+    _slow_messages(monkeypatch, 0.1)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="long")
+    sender = source.token("human", "person@example.com")
+    for i in range(20):
+        source.ok(sender, "send_agent_message", to="long", body=f"m{i}")
+    kinds = []
+    with source.stream(tok, "long", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        while kinds.count("message") < 20:
+            kinds.append(receive_within(ws, 5)["type"])
+    assert "heartbeat" in kinds[: kinds.index("message") + 10]
+
+
+def test_delivery_stops_when_the_token_expires(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    _slow_messages(monkeypatch, 0.4)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="expiring")
+    sender = source.token("human", "person@example.com")
+    for i in range(20):
+        source.ok(sender, "send_agent_message", to="expiring", body=f"m{i}")
+    short = source.token("agent", "agent-r", owner="person@example.com", ttl=2)
+    got = 0
+    with source.stream(short, "expiring", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            for _ in range(40):
+                if receive_within(ws, 5)["type"] == "message":
+                    got += 1
+    assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED and got < 20
+
+
+def test_a_write_cannot_outlast_the_token(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    _slow_messages(monkeypatch, 5.0)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="late-write")
+    source.ok(
+        source.token("human", "person@example.com"),
+        "send_agent_message",
+        to="late-write",
+        body="never delivered",
+    )
+    short = source.token("agent", "agent-r", owner="person@example.com", ttl=2)
+    with source.stream(short, "late-write", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            frame = receive_within(ws, 4)
+            assert frame["type"] != "message", frame
+            receive_within(ws, 4)
+        assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED
+
+
+def test_acks_between_messages_do_not_reselect_the_batch(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    polls = []
+    real = source.net.stream_poll
+
+    def counted(*args, **kwargs):
+        polls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(source.net, "stream_poll", counted)
+    _slow_messages(monkeypatch, 0.02)  # each ack arrives before the next message goes
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="steady")
+    sender = source.token("human", "person@example.com")
+    for i in range(20):
+        source.ok(sender, "send_agent_message", to="steady", body=f"m{i}")
+    acked = set()
+    with source.stream(tok, "steady", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        while len(acked) < 20:
+            frame = receive_within(ws, 5)
+            if frame["type"] == "message":
+                ws.send_json({"type": "ack", "message_id": frame["message"]["id"]})
+            elif frame["type"] == "ack_result":
+                acked.add(frame["message"]["id"])
+    assert len(polls) <= 3, len(polls)
+
+
+def test_a_paused_batch_does_not_resume_after_the_session_ends(source, monkeypatch):
+    from starlette.websockets import WebSocket
+
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    owner = Actor("agent", "agent-r", "example-model-1", owner="person@example.com")
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="paused")
+    sender = source.token("human", "person@example.com")
+    for i in range(2):
+        source.ok(sender, "send_agent_message", to="paused", body=f"m{i}")
+    real = WebSocket.send_json
+    real_receive = WebSocket.receive
+    pinged = threading.Event()
+
+    async def watched(self):
+        message = await real_receive(self)
+        if "ping" in (message.get("text") or ""):
+            pinged.set()  # the reader queues it before it next yields
+        return message
+
+    async def hooked(self, data, mode="text"):
+        if data.get("type") == "pong":
+            # The session closes on another instance (no local notification)
+            # while the batch is paused for this frame.
+            notify, source.net.notifier.notify = source.net.notifier.notify, lambda _id: None
+            try:
+                source.net.close(owner, {"session_id": "paused", "lease": reg["lease"]})
+            finally:
+                source.net.notifier.notify = notify
+        await real(self, data, mode)
+        if data.get("type") == "message":
+            # Hold the batch until the client's ping is queued, however late it is.
+            with anyio.fail_after(5):
+                while not pinged.is_set():
+                    await anyio.sleep(0.01)
+
+    monkeypatch.setattr(WebSocket, "send_json", hooked)
+    monkeypatch.setattr(WebSocket, "receive", watched)
+    # Scheduled polls and heartbeats are 30 s away, so only the lease check
+    # made when the paused batch resumes can stop the second message.
+    after_ping: list[str] = []
+    code = None
+    with source.stream(tok, "paused", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        assert receive_within(ws, 5)["type"] == "message"
+        time.sleep(0.5)  # a slow client: the batch still waits for its ping
+        ws.send_json({"type": "ping"})
+        try:
+            for _ in range(10):
+                after_ping.append(receive_within(ws, 3)["type"])
+        except WebSocketDisconnect as closed:
+            code = closed.code
+        except AssertionError:
+            pass  # no close: the stream carried on under the ended session
+    assert "message" not in after_ping, after_ping
+    assert code == agent_stream.CLOSE_ENDED, (code, after_ping)
+
+
+def test_a_binding_error_after_the_token_expires_closes_as_expired(source, monkeypatch):
+    real = source.net.bound
+
+    def slow_bound(*args):
+        time.sleep(3)
+        return real(*args)
+
+    monkeypatch.setattr(source.net, "bound", slow_bound)
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    register(source, tok, session_id="slow-bind")
+    short = source.token("agent", "agent-r", owner="person@example.com", ttl=2)
+    with source.stream(short, "slow-bind", "not-the-lease") as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            frame = receive_within(ws, 8)
+            raise AssertionError(f"unexpected frame {frame}")
+        assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED
+
+
+# ── the same SQL on PostgreSQL and MySQL ───────────────────────────────
+
+
+@pytest.mark.parametrize("kind", SERVERS)
+def test_core_flow_on_a_database_server(kind):
+    with fresh_database(kind) as url:
+        db = RegistryDB(url=url)
+        try:
+            clock = Clock()
+            net = AgentNetwork(
+                db,
+                clock=clock,
+                members=lambda: {"p@example.com", "owner@example.com"},
+                notifier=Notifier(),
+            )
+            agent = Actor("agent", "agent-r", "example-model-1", owner="owner@example.com")
+            person = Actor("human", "p@example.com")
+            first = net.register(agent, {"session_id": "srv-1", "task": "t"})
+            second = net.register(agent, {"session_id": "srv-1", "ticket": "EX-1"})
+            assert second["epoch"] == 2
+            with pytest.raises(Forbidden):
+                net.bound(agent, "srv-1", first["lease"])
+            # No saved row: team access is on; an explicit off persists.
+            assert net.find(person)["items"][0]["can_message"]
+            net.set_preferences("owner@example.com", allow_team=False, grants=[])
+            assert net.preferences("owner@example.com")["allow_team"] is False
+            assert not net.find(person)["items"][0]["can_message"]
+            net.set_preferences("owner@example.com", allow_team=True, grants=["p@example.com"])
+            net.set_preferences("owner@example.com", allow_team=True, grants=["p@example.com"])
+            assert net.preferences("owner@example.com")["grants"] == ["p@example.com"]
+            sent = net.send(person, {"to": "srv-1", "body": "hi", "message_id": "k-1"})
+            assert (
+                net.send(person, {"to": "srv-1", "body": "hi", "message_id": "k-1"})["id"]
+                == sent["id"]
+            )
+            # A retry racing the first insert hits the unique index and gets it back.
+            real, calls = net._sent, []
+
+            def racing(*args):
+                calls.append(args)
+                return None if len(calls) == 1 else real(*args)
+
+            net._sent = racing
+            raced = net.send(person, {"to": "srv-1", "body": "hi", "message_id": "k-1"})
+            assert raced["id"] == sent["id"] and len(calls) == 2
+            del net._sent
+
+            # Writers re-registering one address at once get distinct epochs: two
+            # threads sharing this connection (so one often waits for the other's
+            # transaction) and a third instance on its own connection.
+            other_db = RegistryDB(url=url)
+            try:
+                nets = [net, net, AgentNetwork(other_db, clock=clock, members=net.members)]
+                epochs: list[int] = []
+
+                def churn(n: AgentNetwork) -> None:
+                    for _ in range(10):
+                        epochs.append(n.register(agent, {"session_id": "srv-1"})["epoch"])
+
+                workers = [threading.Thread(target=churn, args=(n,)) for n in nets]
+                for w in workers:
+                    w.start()
+                for w in workers:
+                    w.join()
+                assert sorted(epochs) == list(range(3, 33))
+            finally:
+                other_db.close()
+            # A signed sub of any length registers and is counted for its quota:
+            # indexes use a fixed-size key of the principal.
+            long_sub = Actor("agent", secrets.token_hex(4000), "example-model-1")
+            net.register(long_sub, {"session_id": "srv-long"})
+            assert net.register(long_sub, {"session_id": "srv-long"})["epoch"] == 2
+            net.send(long_sub, {"to": "srv-long", "body": "self", "message_id": "k-long"})
+            second = net.register(agent, {"session_id": "srv-1"})
+            lease = {"session_id": "srv-1", "lease": second["lease"]}
+            assert [m["id"] for m in net.receive(agent, lease)["items"]] == [sent["id"]]
+            assert net.ack(agent, {**lease, "message_id": sent["id"]})["status"] == "accepted"
+            net.set_org_allows_all(True, by="admin")
+            net.set_org_allows_all(False, by="admin")
+            assert not net.org_allows_all()
+            late = net.send(person, {"to": "srv-1", "body": "late"})
+            clock.now += 1000
+            assert net.find(person)["items"] == []
+            assert (
+                net.status(person, {"message_ids": [late["id"]]})["items"][0]["status"] == "expired"
+            )
+        finally:
+            db.close()

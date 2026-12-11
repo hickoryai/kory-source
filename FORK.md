@@ -692,3 +692,34 @@ the progress incomplete with nothing left to review.
   lines, to 141.
 - Regression tests in `tests/test_auto_review_activity.py` and
   `tests/test_engine.py`.
+
+## Agent discovery and messaging (HAI-15309)
+
+A live session registry, an addressed inbox, and an authenticated receive
+stream for CLI sessions. The contract is in `docs/agent-network.md`. The
+delta stays inside the fork-owned `registry` package, one migration, and
+dashboard pages. No upstream file is edited.
+
+- `src/mira/registry/agent_network.py` (new): sessions, leases and fencing,
+  expiry, the inbox, idempotent sends and acknowledgements, the recipient
+  policy, and the eight MCP tools;
+- `src/mira/registry/agent_stream.py` (new): the `/mcp/agent-stream`
+  WebSocket;
+- `src/mira/registry/agents_api.py` (new): `/api/registry/agents` and
+  `/api/registry/agent-settings`;
+- `src/mira/registry/migrations/013_agent_network.sql` (new): five additive
+  tables;
+- `src/mira/registry/mcp.py` (tool list and dispatch) and
+  `src/mira/registry/__init__.py` (mounts the two routers);
+- `ui/mira/src/pages/agents.tsx`, `ui/mira/src/pages/agent-settings.tsx` and
+  `ui/mira/src/lib/api/agents.ts` (new); `ui/mira/src/App.tsx` (two routes)
+  and `ui/mira/src/components/dashboard/layout.tsx` (the Agents item, and a
+  Settings group that members see with only Agent Settings);
+- `docs/agent-network.md`;
+- `tests/test_agent_network.py` and the tool list in
+  `tests/test_decision_registry.py`.
+
+`src/mira/platforms/server.py`, `src/mira/core/engine.py` and
+`src/mira/dashboard/auth.py` are unchanged. The stream lives under `/mcp`, so
+the dashboard middleware does not see it, and it authenticates the registry
+JWT itself.

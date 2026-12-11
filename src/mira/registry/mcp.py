@@ -2,7 +2,9 @@
 
 Stateless JSON-RPC: each POST carries a bearer registry JWT and gets a JSON
 response (the spec allows ``application/json`` instead of an SSE stream). No
-server-initiated messages, so GET returns 405.
+server-initiated messages, so GET returns 405. Agent sessions receive their
+messages on the separate WebSocket at ``/mcp/agent-stream``
+(``agent_stream.py``).
 
 Corpus access is decided here on every call from the verified
 token's ``sub`` against the deployment policy. ``kind``, ``model`` and the
@@ -12,6 +14,7 @@ this server is the final gate for wrapped and direct calls alike.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -19,6 +22,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
+from mira.registry import agent_network
 from mira.registry.access import AccessDenied, context_for_actor
 from mira.registry.auth import AuthError, verify_header
 from mira.registry.decision_evidence import (
@@ -323,12 +327,17 @@ TOOLS = [
         },
         ["requirement_ids", "tested_revision", "method", "result"],
     ),
+    *agent_network.TOOLS,
 ]
 
 
 async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
     from mira.registry import get_registry
 
+    if name in agent_network.TOOL_NAMES:
+        # Sessions and messages: identity from the token, no corpus access involved.
+        # Blocking database work runs off the event loop that serves the streams.
+        return await asyncio.to_thread(agent_network.call_tool, name, args, actor)
     reg = get_registry()
     assert reg is not None
     # Re-derived per call from current policy, so a removed member's old token stops working.
@@ -486,6 +495,9 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         name = str(params.get("name") or "")
         if name not in {t["name"] for t in TOOLS}:
             return _error(msg_id, -32602, f"unknown tool {name}")
+        if name in agent_network.TOOL_NAMES and "repos" in (claims or {}):
+            text = "a repository-scoped credential cannot use the agent network"
+            return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         try:
             evidence = _tool_evidence(name, params, actor, claims)
             value = await call_tool(name, params.get("arguments") or {}, actor, evidence)
