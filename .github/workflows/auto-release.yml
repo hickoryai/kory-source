@@ -1,0 +1,85 @@
+name: Auto release
+
+# Every merge to main that passes CI is released as the next patch version.
+# This workflow tags that exact commit vX.Y.Z and starts the Release workflow
+# for the tag. Release then runs its own test gate and every image audit, and
+# it pushes the image and publishes the GitHub release only when they all pass.
+# See "Public image contract" in AGENTS.md: a CI-green merge plus every
+# release.yml audit passing for that exact artifact is the approval for the
+# automatically cut patch tag and image.
+#
+# A tag pushed with GITHUB_TOKEN starts no workflow, so this workflow
+# dispatches Release on the tag itself; a workflow_dispatch from GITHUB_TOKEN
+# does run.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One release decision at a time, so two merges never pick the same version.
+# A run never cancels one in progress. GitHub keeps at most one run waiting;
+# when a newer merge's run replaces a waiting one, the newer commit contains
+# the older one, so its release includes both.
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  tag-and-release:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the version tag
+      actions: write # dispatch the Release workflow
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check the commit is on main
+        env:
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin main
+          git merge-base --is-ancestor "$COMMIT" origin/main
+
+      - name: Pick the next patch version
+        id: next
+        env:
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet --force --tags origin
+          python3 scripts/next_release_tag.py --commit "$COMMIT" --dry-run
+          python3 scripts/next_release_tag.py --commit "$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Tag the commit and start the release
+        if: steps.next.outputs.action == 'release'
+        env:
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+          TAG: ${{ steps.next.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git tag "$TAG" "$COMMIT"
+          git push origin "refs/tags/$TAG"
+          gh workflow run release.yml --ref "$TAG"
+          echo "Tagged $COMMIT as $TAG and started Release." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Explain a skip
+        if: steps.next.outputs.action == 'skip'
+        env:
+          REASON: ${{ steps.next.outputs.reason }}
+        run: |
+          echo "No release: $REASON" >> "$GITHUB_STEP_SUMMARY"
