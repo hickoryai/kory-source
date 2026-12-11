@@ -390,7 +390,12 @@ def test_a_ticket_key_prefers_live_work_then_the_oldest(reg):
     retired = work(reg, "Retired first", ticket="ENG-22")
     reg.db.execute("UPDATE registry_objects SET status = 'retired' WHERE id = ?", (retired["id"],))
     live = work(reg, "Live second", ticket="ENG-22")
-    work(reg, "Live third", ticket="ENG-22")
+    later = work(reg, "Live third", ticket="ENG-22")
+    # The fixture clock is fixed, so give the live items distinct creation times.
+    for obj, created in ((retired, 1), (live, 2), (later, 3)):
+        reg.db.execute(
+            "UPDATE registry_objects SET created_at = ? WHERE id = ?", (created, obj["id"])
+        )
     assert reg.work_id_for("eng-22") == live["id"]
     # Anything that is not a ticket key is taken as the id itself.
     assert reg.work_id_for("reg_0123456789ab") == "reg_0123456789ab"
