@@ -2768,3 +2768,80 @@ def test_a_comment_linear_still_returns_by_id_is_never_deleted(reg, client, fake
     out = sync()
     assert out["comment_reconcile"]["totals"]["absence_unconfirmed"] == 1
     assert _decision_states(reg) == {"We decided to page by cursor.": ("proposed", "")}
+
+
+# ── the Work page (HAI-15353) ───────────────────────────────────────────
+
+
+def _dashboard(account_id: int):
+    """The registry API as the Work page calls it, signed in as dashboard ``account_id``."""
+    from fastapi import FastAPI, Request
+    from fastapi.testclient import TestClient
+
+    from mira.registry import install
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def user(request: Request, call_next):
+        request.state.user = type(
+            "U", (), {"id": account_id, "username": f"user-{account_id}", "is_admin": True}
+        )()
+        return await call_next(request)
+
+    install(app)
+    return TestClient(app)
+
+
+def test_synced_issues_appear_on_the_work_page_for_a_policy_reader(reg, client, fake, clock):
+    """A synced Linear issue is listed by the Work page's API for a dashboard
+    account the corpus policy names as a reader. Imported work carries the
+    corpus id, so an account the policy does not list sees none of it, even
+    as an admin: the Work page is empty until the deployment's policy names
+    the account under ``readers`` with namespace ``dashboard-account``.
+    """
+    seed(fake)
+    importer(reg, client, clock).run(apply=True)
+    # A later incremental run brings in a newly created ticket.
+    clock.now += 120
+    fake.issue("HAI-5", t=clock.now - 10, title="Synced later", state="started")
+    importer(reg, client, clock).run(apply=True)
+    synced = {"HAI-1", "HAI-2", "HAI-3", "HAI-4", "HAI-5"}
+
+    listed = _dashboard(7)  # the fixture policy's dashboard-account reader
+    page = listed.get("/api/registry/work", params={"limit": 50})
+    assert page.status_code == 200
+    assert {w["ticket"] for w in page.json()} == synced
+    assert page.headers["X-Total-Count"] == "5"
+    counts = listed.get("/api/registry/work-counts").json()
+    assert counts["total"] == 5
+    assert counts["teams"] == ["HAI"]
+    found = listed.get("/api/registry/work", params={"q": "Synced later"}).json()
+    assert [w["ticket"] for w in found] == ["HAI-5"]
+
+    unlisted = _dashboard(8)
+    assert unlisted.get("/api/registry/work").json() == []
+    assert unlisted.get("/api/registry/work-counts").json()["total"] == 0
+
+
+def test_every_signed_in_account_sees_synced_work_when_the_policy_says_so(reg, client, fake, clock):
+    """``readers_all_dashboard_accounts`` admits any signed-in dashboard account."""
+    seed(fake)
+    importer(reg, client, clock).run(apply=True)
+    clock.now += 120
+    fake.issue("HAI-5", t=clock.now - 10, title="Synced later", state="started")
+    importer(reg, client, clock).run(apply=True)
+    synced = {"HAI-1", "HAI-2", "HAI-3", "HAI-4", "HAI-5"}
+
+    with rp.policy(rp.manifest(readers_all_dashboard_accounts=True)):
+        unlisted = _dashboard(8)
+        page = unlisted.get("/api/registry/work", params={"limit": 50})
+        assert {w["ticket"] for w in page.json()} == synced
+        assert page.headers["X-Total-Count"] == "5"
+        assert unlisted.get("/api/registry/work-counts").json()["total"] == 5
+        # The listed reader keeps its access.
+        assert len(_dashboard(7).get("/api/registry/work").json()) == 5
+
+    with rp.policy(rp.manifest(readers_all_dashboard_accounts=False)):
+        assert _dashboard(8).get("/api/registry/work").json() == []
+        assert _dashboard(8).get("/api/registry/work-counts").json()["total"] == 0
