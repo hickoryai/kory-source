@@ -220,6 +220,29 @@ async def test_an_active_agent_edge_over_a_persons_record_is_never_an_agent_supe
     assert any("an agent's record and" in r for r in f["reasons"])
 
 
+@pytest.mark.parametrize(
+    "author_kind,tier,verdict",
+    [
+        ("human", "explicit_human", "confirmed_supersession"),
+        ("human", "", "insufficient_evidence"),
+        ("unknown", "inference", "insufficient_evidence"),
+    ],
+)
+async def test_an_active_non_agent_supersede_stays_a_current_verdict(
+    reg, world, author_kind, tier, verdict
+):
+    """An active link with no approval is judged, never sent to history."""
+    reg.db.execute(
+        "UPDATE registry_objects SET author_kind = ?, authority_tier = ? WHERE id = ?",
+        (author_kind, tier, world["N"]),
+    )
+    reg._add_rel(world["N"], world["D"], "supersedes", AGENT)
+    out = await _explain(reg)
+    f = _finding(out, world["D"])
+    assert f["verdict"] == verdict
+    assert f["inactive_links"] == []
+
+
 async def test_a_supersede_link_in_any_other_state_is_history(reg, world):
     """Only an active supersede link is judged; every other state is history."""
     reg.supersede(world["N"], world["D"], HUMAN, rp.reader())
