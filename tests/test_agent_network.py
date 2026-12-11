@@ -1434,17 +1434,24 @@ def test_a_paused_batch_does_not_resume_after_the_session_ends(source, monkeypat
 
     monkeypatch.setattr(WebSocket, "send_json", hooked)
     monkeypatch.setattr(WebSocket, "receive", watched)
-    messages = 0
+    # Scheduled polls and heartbeats are 30 s away, so only the lease check
+    # made when the paused batch resumes can stop the second message.
+    after_ping: list[str] = []
+    code = None
     with source.stream(tok, "paused", reg["lease"]) as ws:
         assert receive_within(ws, 5)["type"] == "ready"
         assert receive_within(ws, 5)["type"] == "message"
         time.sleep(0.5)  # a slow client: the batch still waits for its ping
         ws.send_json({"type": "ping"})
-        with pytest.raises(WebSocketDisconnect) as closed:
+        try:
             for _ in range(10):
-                if receive_within(ws, 5)["type"] == "message":
-                    messages += 1
-    assert closed.value.code == agent_stream.CLOSE_ENDED and messages == 0
+                after_ping.append(receive_within(ws, 3)["type"])
+        except WebSocketDisconnect as closed:
+            code = closed.code
+        except AssertionError:
+            pass  # no close: the stream carried on under the ended session
+    assert "message" not in after_ping, after_ping
+    assert code == agent_stream.CLOSE_ENDED, (code, after_ping)
 
 
 def test_a_binding_error_after_the_token_expires_closes_as_expired(source, monkeypatch):
