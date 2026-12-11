@@ -23,7 +23,7 @@ import { ROBOT, whoOf, type Who } from "@/lib/who"
 // every decision, with who decided each.
 
 const PAGE_SIZE = 50
-// The page never names these kinds; HAI-15372 moves them out of the API.
+// The page never names these kinds; the API still lists them for now.
 const CLAIM_KINDS = ["decision", "rule", "constraint", "requirement"]
 const ALL = "all"
 
