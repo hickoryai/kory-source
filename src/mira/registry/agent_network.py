@@ -6,15 +6,16 @@ dashboard (``agents_api.py``).
 
 Identity always comes from the verified caller, never from a request body:
 
-- A session's ``owner`` is the person the token's issuer vouches for: a human
-  token's ``sub``, or an agent token's ``owner`` claim. An agent token without
-  ``owner`` registers an unowned session. Only the organization override, or
-  the same agent ``sub``, can reach an unowned session.
+- A session's ``owner`` is the person the token's issuer vouches for: the
+  token's ``owner`` claim, or else a human token's ``sub``. An agent token
+  without ``owner`` registers an unowned session, the rare fallback. Only the
+  organization override, or the same agent ``sub``, can reach it.
 - A sender is judged as its person (the same rule), so an agent speaks with
   its owner's permissions and never more. Its own identity (kind, ``sub``,
   model, session) travels with every message it sends.
-- A dashboard username and a human token ``sub`` are the same identity (see
-  ``FORK.md``), and an agent token's ``owner`` uses that identity too.
+- A dashboard username, a human token ``sub`` and an ``owner`` claim are the
+  same identity (see ``FORK.md``), compared as ``person_key``: an email
+  address in any case matches the lowercased one Google sign-in stores.
 
 Session binding: registering returns a ``lease``. Renew, close, receive and
 acknowledge need the registering token's ``sub`` and the current lease.
@@ -44,6 +45,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from mira.registry.access import session_subject
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,8 @@ RENEW_INTERVAL_SECONDS = 30.0
 MESSAGE_TTL_SECONDS = 24 * 3600.0
 MAX_BODY = 20_000
 MAX_FIELD = 300
+# A person who never saved preferences lets every team member reach their agents.
+DEFAULT_ALLOW_TEAM = True
 MODES = ("queue", "interrupt")
 OUTCOMES = ("accepted", "rejected")
 FINAL_STATUSES = ("accepted", "rejected", "expired")
@@ -117,9 +121,26 @@ class SessionEnded(NotFound):
     """The session is closed or expired. Register the same address again."""
 
 
+def person_key(value: str) -> str:
+    """One person's key wherever people are compared: owners, senders, grants, members.
+
+    An email address is lowercased, the form Google sign-in stores as the
+    dashboard username, so an issuer that signs ``owner`` in another case still
+    names the same person. Any other identity is kept as given, trimmed.
+    """
+    value = (value or "").strip()
+    return session_subject(value) or value
+
+
 def person_of(actor: Actor) -> str:
-    """The person a caller acts for: a human's ``sub``, an agent's ``owner`` claim."""
-    return actor.sub if actor.is_human else actor.owner
+    """The person a caller acts for, as a ``person_key``.
+
+    The token's ``owner`` claim when its issuer named one, for either kind: a
+    gateway signs its own user id as ``sub`` and the person's sign-in identity
+    as ``owner``. Otherwise a human's ``sub`` (a dashboard username, or a
+    standalone human token). An agent token without ``owner`` has no person.
+    """
+    return person_key(actor.owner or (actor.sub if actor.is_human else ""))
 
 
 def lease_digest(lease: str) -> str:
@@ -134,7 +155,7 @@ def _dashboard_members() -> set[str]:
         return set()
     if _app_db is None:
         return set()
-    return {u.username for u in _app_db.list_users()}
+    return {person_key(u.username) for u in _app_db.list_users()}
 
 
 class Notifier:
@@ -488,6 +509,7 @@ class AgentNetwork:
         """Live sessions in this organization, each with whether ``sender`` may message it."""
         args = args or {}
         filters = {name: _text(args, name) for name in ("owner", "workstation", "repo", "ticket")}
+        filters["owner"] = person_key(filters["owner"])
         query = _text(args, "query").lower()
         org = self.org_allows_all()
         members = None
@@ -558,6 +580,7 @@ class AgentNetwork:
         return Decision(False, "denied")
 
     def preferences(self, person: str) -> dict:
+        person = person_key(person)
         rows = self.db.execute(
             "SELECT allow_team FROM registry_agent_comm_prefs WHERE person = ?", (person,)
         )
@@ -567,19 +590,21 @@ class AgentNetwork:
         )
         return {
             "person": person,
-            "allow_team": bool(rows and rows[0][0]),
+            # No saved row: team access is on until the person turns it off.
+            "allow_team": bool(rows[0][0]) if rows else DEFAULT_ALLOW_TEAM,
             "grants": [g[0] for g in grants],
         }
 
     def set_preferences(self, person: str, *, allow_team: bool, grants: Iterable[str]) -> dict:
         """Replace one person's own preferences. Saved even while the override is on."""
+        person = person_key(person)
         if not person:
             raise Forbidden("preferences belong to a signed-in person")
         cleaned: set[str] = set()
         for grantee in grants:
             if not isinstance(grantee, str) or not grantee.strip():
                 raise RegistryError("each grant names a team member")
-            grantee = grantee.strip()
+            grantee = person_key(grantee)
             if len(grantee) > MAX_FIELD:
                 raise RegistryError("a grant is too long")
             if grantee != person:

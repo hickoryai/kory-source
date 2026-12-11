@@ -52,11 +52,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS registry_agent_messages_client
     ON registry_agent_messages (sender_sub, client_message_id);
 CREATE INDEX IF NOT EXISTS registry_agent_messages_inbox
     ON registry_agent_messages (recipient_session, status);
--- A person's communication preferences. A missing row means team access off
--- and no grants.
+-- A person's communication preferences. A missing row means team access on
+-- and no grants; an explicit off is a row with allow_team = 0.
 CREATE TABLE IF NOT EXISTS registry_agent_comm_prefs (
     person TEXT PRIMARY KEY,
-    allow_team BIGINT NOT NULL DEFAULT 0,
+    allow_team BIGINT NOT NULL DEFAULT 1,
     updated_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS registry_agent_comm_grants (

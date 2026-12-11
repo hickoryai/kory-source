@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from mira.dashboard.auth import AuthMiddleware, create_auth_router
+from mira.dashboard.auth import SESSION_COOKIE, AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase
 from mira.registry import agent_network, agent_stream, set_registry
 from mira.registry.agent_network import (
@@ -96,6 +96,12 @@ class Source:
         browser = TestClient(self.client.app, base_url="https://testserver")
         reply = browser.post("/api/auth/login", json={"username": username, "password": password})
         assert reply.status_code == 200, reply.text
+        return browser
+
+    def login_as(self, user) -> TestClient:
+        """A browser holding a dashboard session for ``user``, however it signs in."""
+        browser = TestClient(self.client.app, base_url="https://testserver")
+        browser.cookies.set(SESSION_COOKIE, self.db.create_session(user.id))
         return browser
 
     def add_member(self, username: str, *, admin: bool = False) -> TestClient:
@@ -246,6 +252,7 @@ def test_human_composer_send_and_an_interrupt_during_a_turn(source):
     member = source.add_member("person-h@example.com")
     owner_tok = source.token("agent", "agent-o", owner="admin")
     reg = register(source, owner_tok, session_id="busy-1", task="Active turn")
+    source.net.set_preferences("admin", allow_team=False, grants=[])
     admin = source.login("admin", ADMIN_PASSWORD)
 
     listing = admin.get("/api/registry/agents").json()
@@ -302,6 +309,13 @@ def test_grants_team_access_and_the_organization_override(source, sender_kind, m
         return not result["isError"]
 
     assert attempt(owner)  # an owner always reaches their own agents
+    # No saved preferences: team access is on, for this organization's members only.
+    assert source.net.preferences(owner)["allow_team"] is True
+    assert attempt(friend) and attempt(stranger) and not attempt(outsider)
+
+    # An explicit off persists and closes team access.
+    source.net.set_preferences(owner, allow_team=False, grants=[])
+    assert source.net.preferences(owner) == {"person": owner, "allow_team": False, "grants": []}
     assert not attempt(friend) and not attempt(stranger) and not attempt(outsider)
 
     source.net.set_preferences(owner, allow_team=False, grants=[friend])
@@ -342,9 +356,9 @@ def test_members_edit_their_own_settings_and_only_admins_edit_the_override(sourc
     admin = source.login("admin", ADMIN_PASSWORD)
 
     settings = member.get("/api/registry/agent-settings").json()
-    assert settings["personal"] == {
+    assert settings["personal"] == {  # no saved row: team access starts on
         "person": "member@example.com",
-        "allow_team": False,
+        "allow_team": True,
         "grants": [],
     }
     assert settings["members"] == ["admin", "teammate@example.com"]
@@ -352,10 +366,12 @@ def test_members_edit_their_own_settings_and_only_admins_edit_the_override(sourc
 
     saved = member.put(
         "/api/registry/agent-settings/personal",
-        json={"allow_team": True, "grants": ["teammate@example.com", "member@example.com"]},
+        json={"allow_team": False, "grants": ["teammate@example.com", "member@example.com"]},
     )
     assert saved.status_code == 200
     assert saved.json()["grants"] == ["teammate@example.com"]  # no self-grant
+    # The explicit off persists across reads.
+    assert member.get("/api/registry/agent-settings").json()["personal"]["allow_team"] is False
     assert (
         member.put(
             "/api/registry/agent-settings/organization", json={"allow_all": True}
@@ -368,8 +384,8 @@ def test_members_edit_their_own_settings_and_only_admins_edit_the_override(sourc
     turned_on = admin.put("/api/registry/agent-settings/organization", json={"allow_all": True})
     assert turned_on.status_code == 200 and source.net.org_allows_all()
     # The member's own row is untouched by the override and by the admin's edits.
-    assert member.get("/api/registry/agent-settings").json()["personal"]["allow_team"] is True
-    assert source.net.preferences("admin")["allow_team"] is False
+    assert member.get("/api/registry/agent-settings").json()["personal"]["allow_team"] is False
+    assert source.net.preferences("admin")["allow_team"] is True  # still the default
 
     anonymous = TestClient(source.client.app, base_url="https://testserver")
     assert anonymous.get("/api/registry/agents").status_code == 401
@@ -679,6 +695,58 @@ def test_actor_person_rules():
     assert person_of(Actor("human", "p@example.com")) == "p@example.com"
     assert person_of(Actor("agent", "a", "m", owner="p@example.com")) == "p@example.com"
     assert person_of(Actor("agent", "a", "m")) == ""
+    # An issuer that signs its own user id as sub names the person in owner.
+    assert person_of(Actor("human", "user-id-1", owner="P@Example.com")) == "p@example.com"
+    assert person_of(Actor("agent", "user-id-1", "m", owner=" P@Example.COM ")) == "p@example.com"
+    # A non-email identity is kept as given.
+    assert person_of(Actor("human", "Jordan")) == "Jordan"
+
+
+def test_a_gateway_session_is_owned_by_the_signed_in_person(source):
+    """A gateway signs its own user id as ``sub`` and the person's sign-in email as
+    ``owner``. The session's owner is the identity the same person has in the
+    dashboard, so the owner filter, grants and team access all match it."""
+    # Google sign-in stores the verified email, lowercased, as the username.
+    signed_in = source.db.google_user("google-subject-1", "person@example.com", False)
+    assert signed_in is not None and signed_in.username == "person@example.com"
+    source.members.add(signed_in.username)
+    person = source.login_as(signed_in)
+    teammate = source.add_member("teammate@example.com")
+
+    gateway_agent = source.token(
+        "agent", "00000000-0000-4000-8000-000000000001", owner="Person@Example.com"
+    )
+    register(source, gateway_agent, session_id="cli-1", task="From the CLI")
+
+    listing = person.get("/api/registry/agents").json()
+    row = next(s for s in listing["items"] if s["id"] == "cli-1")
+    assert listing["me"] == "person@example.com"
+    assert (row["owner"], row["owner_known"], row["can_message"]) == (
+        "person@example.com",
+        True,
+        True,
+    )
+    by_owner = source.ok(gateway_agent, "find_agent_sessions", owner="person@example.com")
+    assert [s["id"] for s in by_owner["items"]] == ["cli-1"]
+
+    # The person's own dashboard send is an owner send; their settings govern others.
+    assert (
+        person.post("/api/registry/agents/cli-1/messages", json={"body": "hi"}).status_code == 200
+    )
+    assert teammate.get("/api/registry/agents/cli-1").json()["can_message"] is True  # default on
+    person.put("/api/registry/agent-settings/personal", json={"allow_team": False, "grants": []})
+    assert teammate.get("/api/registry/agents/cli-1").json()["can_message"] is False
+    person.put(
+        "/api/registry/agent-settings/personal",
+        json={"allow_team": False, "grants": ["teammate@example.com"]},
+    )
+    assert teammate.get("/api/registry/agents/cli-1").json()["can_message"] is True
+
+    # A human-kind gateway token (sub = user id) acts as the same person.
+    gateway_person = source.token(
+        "human", "00000000-0000-4000-8000-000000000001", owner="person@example.com"
+    )
+    assert source.ok(gateway_person, "send_agent_message", to="cli-1", body="x")["id"]
 
 
 # ── the same SQL on PostgreSQL and MySQL ───────────────────────────────

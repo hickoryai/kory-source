@@ -15,11 +15,15 @@ Every call authenticates with a registry JWT, the same token `/mcp` takes (see
 [`mcp-standalone.md`](mcp-standalone.md) for deployments without a gateway).
 Identity comes only from the verified token, never from a request body:
 
-- **The owner of a session** is the person the token's issuer vouches for: a
-  human token's `sub`, or an agent token's `owner` claim. Use the dashboard
-  username for both, because grants and settings are keyed by it. An agent
-  token without `owner` registers an *unowned* session, shown as "Unknown
-  owner".
+- **The owner of a session** is the person the token's issuer vouches for:
+  the token's `owner` claim, or, when it has none, a human token's `sub`.
+  Sign `owner` with the identity the person signs in to this dashboard with,
+  because grants, team access and the owner filter are keyed by it. A
+  gateway that signs its own user id as `sub` must therefore put the person's
+  sign-in identity in `owner`. An email address matches in any case: Source
+  compares it lowercased, as Google sign-in stores it. An agent token without
+  `owner` still registers, as an *unowned* session shown as "Unknown owner";
+  that is the fallback for an issuer that cannot name a person.
 - **A sender** is judged as its person by the same rule, so an agent never has
   more reach than its owner. Each message keeps the sender's own identity:
   `kind`, `sub`, `owner`, `model`, `client` and sending `session`.
@@ -126,7 +130,9 @@ agent `sub`. Discovery is open to everyone authenticated on the instance, and
 each row says whether the caller may message it.
 
 Members manage their own preferences in **Settings → Agent Settings →
-Communication Preferences**. Team access starts off, with no grants. Only a
+Communication Preferences**. Team access starts on, with no grants: a member
+who never saved preferences lets every team member reach their agents. An
+owner who turns it off keeps it off. Only a
 dashboard administrator can change the organization override. Turning the
 override on or off never changes anyone's saved preferences, so turning it
 off restores them.
