@@ -85,6 +85,24 @@ jobs:
           set -euo pipefail
           git tag "$TAG" "$COMMIT"
           git push origin "refs/tags/$TAG"
+          # A dispatch whose response was lost may still have started Release,
+          # so look for a run on the tag before retrying or deleting the tag.
+          # Prints the number of Release runs on the tag; fails if it cannot tell.
+          release_runs() {
+            gh run list --workflow release.yml --event workflow_dispatch --branch "$TAG" \
+              --limit 20 --json databaseId --jq 'length'
+          }
+          check_existing_run() {
+            local count
+            if ! count=$(release_runs); then
+              echo "::error::Could not check for a Release run on $TAG; the tag is kept. Check the Release runs for $TAG before rerunning."
+              exit 1
+            fi
+            if [ "$count" != "0" ]; then
+              echo "Tagged $COMMIT as $TAG; Release was already started for it." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          }
           for attempt in 1 2 3 4; do
             if gh workflow run release.yml --ref "$TAG"; then
               echo "Tagged $COMMIT as $TAG and started Release." >> "$GITHUB_STEP_SUMMARY"
@@ -92,6 +110,7 @@ jobs:
             fi
             echo "::warning::Starting Release for $TAG failed (attempt $attempt)."
             sleep $((attempt * 15))
+            check_existing_run
           done
           git push origin --delete "refs/tags/$TAG"
           echo "::error::Release for $TAG could not be started; the tag was removed. Rerun this workflow."
