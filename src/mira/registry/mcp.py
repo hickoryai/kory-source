@@ -32,12 +32,13 @@ from mira.registry.decision_evidence import (
     owner_approval,
     trusted_evidence,
 )
-from mira.registry.model import Actor, Forbidden, RegistryError
+from mira.registry.model import STATUSES, Actor, Forbidden, RegistryError
 from mira.registry.pair_comparisons import (
     VERDICTS,
     get_pair_comparisons,
     save_pair_comparison,
 )
+from mira.registry.service import compact_work
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +121,9 @@ TOOLS = [
         "query matches any word and ranks by how many words match, then by "
         "confidence. Live records match unless status is set; each says whether a person "
         "or an agent said it. "
-        "Every match is returned, so has_more is always false.",
+        "Every match is returned, so has_more is always false. With kind=work each "
+        "match has only id, ticket, title, status, status_name, team, updated_at and "
+        "source_url; read full work items with get_live_decisions ids.",
         {
             "query": _STR,
             "concept": _STR,
@@ -135,7 +138,10 @@ TOOLS = [
     _tool(
         "get_live_decisions",
         "Read duplicate decision groups, history, and visible supersedes links. "
-        "Pass ids to ignore search filters. A search reads every match.",
+        "Pass ids to ignore search filters. A search reads every match. A kind=work "
+        "search returns items, not groups: every match with only id, ticket, title, "
+        "status, status_name, team, updated_at and source_url. Pass ids for full "
+        "work items.",
         {
             "ids": _STRS,
             "query": _STR,
@@ -333,6 +339,22 @@ TOOLS = [
 ]
 
 
+def _work_search(reg: Any, args: dict, access: Any, *, statuses: Any) -> dict:
+    """Every work match with short fields only, so a large tracker fits one response."""
+    items, has_more = reg.search_page(
+        str(args.get("query") or ""),
+        kind="work",
+        concept=args.get("concept") or None,
+        repo=args.get("repo") or None,
+        path=args.get("path") or None,
+        symbol=args.get("symbol") or None,
+        statuses=statuses,
+        access=access,
+        match="any",
+    )
+    return {"items": [compact_work(item) for item in items], "has_more": has_more}
+
+
 async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
     from mira.registry import get_registry
 
@@ -368,6 +390,8 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
     if name == "put_decision":
         return await reg.put_object(args, actor, evidence=evidence, access=access)
     if name == "search_decisions":
+        if args.get("kind") == "work":
+            return _work_search(reg, args, access, statuses=args.get("status") or None)
         items, has_more = reg.search_page(
             str(args.get("query") or ""),
             kind=args.get("kind") or None,
@@ -388,6 +412,13 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             ):
                 raise RegistryError("ids must be a list of strings")
             return reg.live_set(ids=ids, access=access)
+        if args.get("kind") == "work":
+            # As in a live set, a search with no status reads every status.
+            return {
+                "scoped_by": "search",
+                "omitted_count": 0,
+                **_work_search(reg, args, access, statuses=args.get("status") or STATUSES),
+            }
         return reg.live_set(
             str(args.get("query") or ""),
             kind=args.get("kind") or None,
