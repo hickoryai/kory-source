@@ -29,6 +29,7 @@ OWNER = "owner@example.test"
 # Gateway person tokens carry a user id as sub and the owner's email as owner.
 OWNER_ACTOR = Actor("human", "user-0001", owner=OWNER)
 AUTHOR = Actor("human", "author@example.test")
+AGENT = Actor("agent", "writer", "model-x")
 SESSION = "child-0001"
 WORDS = "Please mark the old retry decision obsolete and use the new one."
 
@@ -117,13 +118,13 @@ def owner_messages(reg: Registry) -> int:
 # ── allow ───────────────────────────────────────────────────────────────
 
 
-async def test_supersede_on_owner_words_retires_the_proposal_and_stores_the_words(reg):
+async def test_supersede_on_owner_words_replaces_the_record_and_stores_the_words(reg):
     old = await decision(reg, "Retry three times", "b1")
     new = await decision(reg, "Retry five times", "b2")
     out = await owner_call("supersede_decision", {"new_id": new, "old_id": old})
-    assert out["applied"] is True and out["old"]["status"] == "retired"
+    assert out["applied"] is True and out["old"]["status"] == "superseded"
     status, evidence = current_version(reg, old)
-    assert status == "retired" and len(evidence) == 2
+    assert status == "superseded" and len(evidence) == 2
     assert_owner_words(reg, evidence[0], old)
     assert receipts(reg, new, "supersedes") == [("recorded active", evidence[0])]
 
@@ -146,45 +147,63 @@ async def test_owner_words_match_the_token_owner_not_its_user_id_sub(reg):
     assert_owner_words(reg, evidence[0], old)
 
 
-async def test_owner_words_supersede_an_approved_record_with_a_proposed_replacement(reg):
+async def test_owner_words_let_an_agents_record_replace_a_persons(reg):
     old = await decision(reg, "Retry three times", "b1")
-    reg.approve(old, AUTHOR)
-    new = await decision(reg, "Retry five times", "b2")
+    new = (
+        await reg.put_object(
+            {
+                "kind": "decision",
+                "title": "Retry five times",
+                "repo": REPO,
+                "session": "s",
+                "branch": "b2",
+            },
+            AGENT,
+        )
+    )["object"]["id"]
     out = await owner_call("supersede_decision", {"new_id": new, "old_id": old})
     assert out["applied"] is True
     assert out["old"]["status"] == "superseded"
-    assert out["new"]["status"] == "proposed"
+    assert out["new"]["status"] == "recorded"
     [edge] = reg.relationships(new, type="supersedes")
     assert edge["status"] == "active"
     status, evidence = current_version(reg, old)
     assert status == "superseded" and len(evidence) == 2
     assert_owner_words(reg, evidence[0], old)
     assert receipts(reg, new, "supersedes") == [("recorded active", evidence[0])]
-    # Words on the old record are not the newer side's approval.
+    # Words on the old record do not make the newer record a person's.
     assert reg._latest_approval(new) == ""
-    # The replacement is still approved the usual way, and the old record stays replaced.
-    assert reg.approve(new, AUTHOR)["status"] == "approved"
-    assert reg.get(old)["status"] == "superseded"
+    assert reg.get(new)["author_kind"] == "agent"
 
 
-async def test_without_owner_words_an_approved_record_waits_for_the_replacement(reg):
+async def test_without_owner_words_an_agent_records_a_conflict_not_a_supersession(reg):
     old = await decision(reg, "Retry three times", "b1")
-    reg.approve(old, AUTHOR)
-    new = await decision(reg, "Retry five times", "b2")
-    result = await call("supersede_decision", {"new_id": new, "old_id": old})
-    assert result["isError"] is False
+    new = (
+        await reg.put_object(
+            {
+                "kind": "decision",
+                "title": "Retry five times",
+                "repo": REPO,
+                "session": "s",
+                "branch": "b2",
+            },
+            AGENT,
+        )
+    )["object"]["id"]
+    result = await call("supersede_decision", {"new_id": new, "old_id": old}, actor=AGENT)
+    assert result["isError"] is False, result
     assert result["structuredContent"]["applied"] is False
-    assert reg.get(old)["status"] == "approved"
-    [edge] = reg.relationships(new, type="supersedes")
-    assert edge["status"] == "proposed"
+    assert reg.get(old)["status"] == "recorded"
+    assert reg.relationships(new, type="supersedes") == []
+    [edge] = reg.relationships(new, type="conflicts_with")
+    assert (edge["target_id"], edge["status"]) == (old, "active")
 
 
-@pytest.mark.parametrize(("choice", "status"), [("supersede", "approved"), ("keep", "rejected")])
+@pytest.mark.parametrize(("choice", "status"), [("supersede", "recorded"), ("keep", "retired")])
 async def test_resolve_conflict_on_owner_words(reg, choice, status):
     approved = await decision(reg, "Retry three times", "b1")
-    reg.approve(approved, AUTHOR)
     proposal = await decision(reg, "Retry five times", "b2")
-    reg._add_rel(proposal, approved, "conflicts_with", AUTHOR, status="proposed")
+    reg._add_rel(proposal, approved, "conflicts_with", AUTHOR, status="active")
     out = await owner_call("resolve_conflict", {"id": proposal, "choice": choice})
     # decided_by stays the token sub; the approver attribution names the owner.
     assert out["status"] == status and out["decided_by"] == OWNER_ACTOR.sub
@@ -221,16 +240,29 @@ def words_on_current_version(reg: Registry, oid: str) -> str:
 
 @pytest.mark.parametrize("approve", [False, True])
 async def test_link_anchor_on_owner_words_versions_the_decision(reg, approve):
-    oid = await decision(reg, "Retry five times", "b2")
     if approve:
-        reg.approve(oid, AUTHOR)
+        oid = (
+            await reg.put_object(
+                {
+                    "kind": "decision",
+                    "title": "Retry five times",
+                    "repo": REPO,
+                    "session": "s",
+                    "branch": "b2",
+                },
+                AGENT,
+            )
+        )["object"]["id"]
+        reg.confirm(oid, AUTHOR)
+    else:
+        oid = await decision(reg, "Retry five times", "b2")
     approval = reg._latest_approval(oid)
     assert bool(approval) is approve
     before = reg.get(oid)["decision_revision"]
     await owner_call("link_anchor", {"id": oid, "repo": REPO, "path": "src/retry.py"})
     assert reg.get(oid)["decision_revision"] == before + 1
     status, evidence = current_version(reg, oid)
-    assert status == ("approved" if approve else "proposed")
+    assert status == "recorded"
     # Words asking for a code link are stored, but are not the record's approval.
     assert evidence == []
     words_eid = words_on_current_version(reg, oid)
@@ -297,9 +329,8 @@ def _refusals():
 async def test_unverified_owner_words_refuse_every_tool(reg, case):
     value, claim, actor = _refusals()[case]
     approved = await decision(reg, "Retry three times", "b1")
-    reg.approve(approved, AUTHOR)
     proposal = await decision(reg, "Retry five times", "b2")
-    reg._add_rel(proposal, approved, "conflicts_with", AUTHOR, status="proposed")
+    reg._add_rel(proposal, approved, "conflicts_with", AUTHOR, status="active")
     work = await reg.put_work({"title": "Retry work", "repo": REPO}, AUTHOR)
     calls = {
         "supersede_decision": {"new_id": proposal, "old_id": approved},
@@ -311,8 +342,8 @@ async def test_unverified_owner_words_refuse_every_tool(reg, case):
         result = await call(name, args, value=value, claim=claim, actor=actor)
         assert result["isError"] is True, name
         assert "refused" in result["content"][0]["text"], name
-    assert reg.get(proposal)["status"] == "proposed"
-    assert reg.get(approved)["status"] == "approved"
+    assert reg.get(proposal)["status"] == "recorded"
+    assert reg.get(approved)["status"] == "recorded"
     assert reg.relationships(proposal, type="supersedes") == []
     assert reg.relationships(work["id"], type="records") == []
     assert reg.anchors(proposal) == []

@@ -73,19 +73,16 @@ def _versions(reg, oid):
 def test_supersession_between_corpus_decisions_is_protected_end_to_end(reg):
     d = _corpus_decision(reg, "d", "Old")
     n = _corpus_decision(reg, "n", "New")
-    reg.approve(d, HUMAN, rp.reader())
+    reg.confirm(d, HUMAN, rp.reader())
     reg.supersede(n, d, HUMAN, rp.reader())
     [edge] = reg.relationships(n, type="supersedes")
-    assert edge["corpus_id"] == rp.CORPUS
+    assert (edge["corpus_id"], edge["status"]) == (rp.CORPUS, "active")
+    assert reg.get(d)["status"] == "superseded"
     store = ProvenanceStore(reg)
     for ctx in (None, DENIED, ENGINEER):
         assert store.relationship_evidence(edge["id"], ctx) == []
     receipts = store.relationship_evidence(edge["id"], rp.reader())
-    assert [r["corpus_id"] for r in receipts] == [rp.CORPUS]
-    reg.approve(n, HUMAN, rp.reader())
-    receipts = store.relationship_evidence(edge["id"], rp.reader())
-    assert [r["stance"] for r in receipts] == ["recorded proposed", "activated by approval"]
-    assert store.relationship_evidence(edge["id"], None) == []
+    assert [(r["corpus_id"], r["stance"]) for r in receipts] == [(rp.CORPUS, "recorded active")]
     # Lifecycle events and versions of protected decisions stay protected too.
     rows = reg.db.execute(
         "SELECT DISTINCT corpus_id FROM registry_source_revisions WHERE source_system = 'registry'"
@@ -107,8 +104,8 @@ async def test_native_to_corpus_links_take_the_corpus(reg):
 async def test_conflict_resolution_edges_onto_a_corpus_decision_are_protected(reg):
     proposal = await _legacy_decision(reg, "Proposal", "b2")
     approved = _corpus_decision(reg, "a", "Approved")
-    reg.approve(approved, HUMAN, rp.reader())
-    reg._add_rel(proposal, approved, "conflicts_with", HUMAN, status="proposed", relation="narrows")
+    reg.confirm(approved, HUMAN, rp.reader())
+    reg._add_rel(proposal, approved, "conflicts_with", HUMAN, status="active", relation="narrows")
     reg.resolve_conflict(proposal, "supersede", Actor("human", "pat"), rp.reader())
     store = ProvenanceStore(reg)
     for type_ in ("conflicts_with", "supersedes"):
@@ -121,7 +118,6 @@ async def test_conflict_resolution_edges_onto_a_corpus_decision_are_protected(re
 async def test_legacy_only_receipts_stay_legacy_visible(reg):
     old = await _legacy_decision(reg, "Old", "b3")
     new = await _legacy_decision(reg, "New", "b4")
-    reg.approve(old, HUMAN)
     reg.supersede(new, old, HUMAN)
     [edge] = reg.relationships(new, type="supersedes")
     assert edge["corpus_id"] == ""
@@ -143,11 +139,10 @@ def test_links_across_two_corpora_are_refused(reg):
 # ── atomicity ───────────────────────────────────────────────────────────
 
 
-def test_a_failed_lifecycle_record_rolls_back_the_approval(reg, monkeypatch):
+def test_a_failed_lifecycle_record_rolls_back_the_supersession(reg, monkeypatch):
     d = _corpus_decision(reg, "d", "Old")
     n = _corpus_decision(reg, "n", "New")
-    reg.approve(d, HUMAN, rp.reader())
-    reg.supersede(n, d, HUMAN, rp.reader())
+    reg.confirm(d, HUMAN, rp.reader())
     before = (_versions(reg, n), _versions(reg, d))
 
     def boom(*a, **k):
@@ -155,54 +150,56 @@ def test_a_failed_lifecycle_record_rolls_back_the_approval(reg, monkeypatch):
 
     monkeypatch.setattr(reg, "_lifecycle", boom)
     with pytest.raises(RuntimeError, match="injected"):
-        reg.approve(n, HUMAN, rp.reader())
-    assert reg.get(n)["status"] == "proposed"
-    assert reg.get(d)["status"] == "approved"
+        reg.supersede(n, d, HUMAN, rp.reader())
+    assert reg.get(n)["status"] == "recorded"
+    assert reg.get(d)["status"] == "recorded"
     assert reg._latest_approval(n) == ""
-    assert reg.relationships(n, type="supersedes")[0]["status"] == "proposed"
+    assert reg.relationships(n, type="supersedes") == []
     assert (_versions(reg, n), _versions(reg, d)) == before
 
 
-def test_a_failed_receipt_rolls_back_the_whole_approval(reg, monkeypatch):
+def test_a_failed_receipt_rolls_back_the_whole_supersession(reg, monkeypatch):
     d = _corpus_decision(reg, "d", "Old")
     n = _corpus_decision(reg, "n", "New")
-    reg.approve(d, HUMAN, rp.reader())
-    reg.supersede(n, d, HUMAN, rp.reader())
-    versions = _versions(reg, n)
+    reg.confirm(d, HUMAN, rp.reader())
+    versions = (_versions(reg, n), _versions(reg, d))
 
     def boom(*a, **k):
         raise RuntimeError("receipt write failed")
 
     monkeypatch.setattr(reg, "_rel_receipt", boom)
     with pytest.raises(RuntimeError):
-        reg.approve(n, HUMAN, rp.reader())
-    assert reg.get(n)["status"] == "proposed"
-    assert _versions(reg, n) == versions  # the approval version rolled back with it
+        reg.supersede(n, d, HUMAN, rp.reader())
+    assert (reg.get(n)["status"], reg.get(d)["status"]) == ("recorded", "recorded")
+    assert reg.relationships(n, type="supersedes") == []
+    # The person's choice and its version rolled back with it.
+    assert (_versions(reg, n), _versions(reg, d)) == versions
     assert reg.db.execute(
         "SELECT COUNT(*) FROM registry_attributions WHERE object_id = ? AND role = 'approver'",
         (n,),
     ) == [(0,)]
 
 
-@pytest.mark.parametrize("method", ["reject", "retire"])
-def test_reject_and_retire_roll_back_on_failure(reg, monkeypatch, method):
+@pytest.mark.parametrize("method", ["confirm", "retire"])
+def test_confirm_and_retire_roll_back_on_failure(reg, monkeypatch, method):
     d = _corpus_decision(reg, "d", "D")
-    if method == "retire":
-        reg.approve(d, HUMAN, rp.reader())
-    status = reg.get(d)["status"]
+    before = reg.get(d)
     monkeypatch.setattr(reg, "_lifecycle", lambda *a, **k: (_ for _ in ()).throw(RuntimeError()))
     with pytest.raises(RuntimeError):
-        getattr(reg, method)(d, HUMAN, access=rp.reader()) if method == "retire" else reg.reject(
-            d, HUMAN, "x", rp.reader()
-        )
-    assert reg.get(d)["status"] == status
+        getattr(reg, method)(d, HUMAN, rp.reader())
+    after = reg.get(d)
+    assert (after["status"], after["authority_tier"], after["decided_by"]) == (
+        before["status"],
+        before["authority_tier"],
+        before["decided_by"],
+    )
 
 
 def test_denied_mutation_inside_the_lock_changes_nothing(reg):
     d = _corpus_decision(reg, "d", "D")
     with pytest.raises(NotFound):
-        reg.approve(d, HUMAN, ENGINEER)
-    assert reg.get(d)["status"] == "proposed" and _versions(reg, d) == []
+        reg.confirm(d, HUMAN, ENGINEER)
+    assert reg.get(d)["status"] == "recorded" and _versions(reg, d) == []
 
 
 # ── concurrent version allocation ───────────────────────────────────────
@@ -269,13 +266,11 @@ def _snapshot(reg) -> dict:
 
 
 async def _visible_root_protected_target(reg, edge: str) -> tuple[str, str]:
-    p = await _legacy_decision(reg, "Visible proposal", "bp")
-    d = _corpus_decision(reg, "d", "Protected approved")
-    reg.approve(d, HUMAN, rp.reader())
+    p = await _legacy_decision(reg, "Visible record", "bp")
+    d = _corpus_decision(reg, "d", "Protected person's record")
+    reg.confirm(d, HUMAN, rp.reader())
     if edge == "conflicts_with":
         reg.relate(p, d, "conflicts_with", HUMAN, access=rp.reader())
-    else:
-        reg.supersede(p, d, HUMAN, rp.reader())  # proposed: d is approved, p is not
     return p, d
 
 
@@ -289,37 +284,37 @@ async def test_resolve_conflict_cannot_reach_a_protected_target(reg, choice, ctx
     assert str(exc.value) == f"no registry object {p}"  # names only the visible root
     assert d not in str(exc.value)
     assert _snapshot(reg) == before
-    assert reg.get(d)["status"] == "approved"
+    assert reg.get(d)["status"] == "recorded"
 
 
 @pytest.mark.parametrize("ctx", [None, DENIED, ENGINEER], ids=["none", "denied", "engineer"])
-async def test_approve_cannot_apply_a_supersession_onto_a_protected_target(reg, ctx):
-    p, d = await _visible_root_protected_target(reg, "supersedes")
+async def test_a_supersession_cannot_reach_a_protected_target(reg, ctx):
+    p, d = await _visible_root_protected_target(reg, "")
     before = _snapshot(reg)
-    with pytest.raises(NotFound) as exc:
-        reg.approve(p, UNLISTED, ctx)
-    assert str(exc.value) == f"no registry object {p}"
+    with pytest.raises(NotFound):
+        reg.supersede(p, d, UNLISTED, ctx)
     assert _snapshot(reg) == before
-    assert reg.get(d)["status"] == "approved"
+    assert reg.get(d)["status"] == "recorded"
 
 
 async def test_views_of_the_visible_root_never_name_the_hidden_blocker(reg):
     p, d = await _visible_root_protected_target(reg, "conflicts_with")
-    for view in (
-        reg.detail(p, None)["unresolved"],
-        next(o for o in reg.queue(None) if o["id"] == p)["unresolved"],
-    ):
+    views = [reg.detail(p, None)["unresolved"]]
+    views += [o["unresolved"] for o in reg.queue(None) if o["id"] == p]
+    for view in views:
         assert all(d not in reason for reason in view)
     assert any(d in r for r in reg.detail(p, rp.reader())["unresolved"])
+    # A reader who can see the blocker gets it in the open-conflicts list.
+    [row] = [o for o in reg.queue(rp.reader()) if o["id"] == p]
+    assert any(d in r for r in row["unresolved"])
 
 
-async def test_an_approved_corpus_reader_can_still_resolve_and_approve(reg):
+async def test_an_approved_corpus_reader_can_still_resolve_and_supersede(reg):
     p, d = await _visible_root_protected_target(reg, "conflicts_with")
     reg.resolve_conflict(p, "supersede", Actor("human", "pat"), rp.reader())
-    assert reg.get(d)["status"] == "superseded" and reg.get(p)["status"] == "approved"
+    assert reg.get(d)["status"] == "superseded" and reg.get(p)["status"] == "recorded"
     q = await _legacy_decision(reg, "Second", "bq")
     e = _corpus_decision(reg, "e", "Another protected")
-    reg.approve(e, HUMAN, rp.reader())
+    reg.confirm(e, HUMAN, rp.reader())
     reg.supersede(q, e, HUMAN, rp.reader())
-    reg.approve(q, HUMAN, rp.reader())
     assert reg.get(e)["status"] == "superseded"

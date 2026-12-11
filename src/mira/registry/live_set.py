@@ -9,7 +9,7 @@ from collections import defaultdict
 from mira.registry.authority import authority_rank
 from mira.registry.pair_comparisons import comparison_revision
 
-_LIVE_STATUS_RANK = {"approved": 0, "proposed": 1}
+_LIVE_STATUS_RANK = {"recorded": 0}
 _MEMBER_FIELDS = (
     "id",
     "status",

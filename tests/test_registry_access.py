@@ -301,8 +301,7 @@ async def test_guessed_ids_and_mutations_disclose_nothing(reg, corpus):
     missing = "reg_000000000000"
     for oid in (corpus["decision"], missing):
         for call in (
-            lambda o: reg.approve(o, HUMAN, ctx),
-            lambda o: reg.reject(o, HUMAN, "x", ctx),
+            lambda o: reg.confirm(o, HUMAN, ctx),
             lambda o: reg.retire(o, HUMAN, ctx),
             lambda o: reg.supersede(corpus["legacy"], o, HUMAN, ctx),
             lambda o: reg.link_anchor(o, {"repo": REPO, "path": "x.py"}, HUMAN, ctx),
@@ -372,8 +371,8 @@ async def test_legacy_classification_assigns_manifest_teams_only(reg):
 # ── reviewer and prompt paths ───────────────────────────────────────────
 
 
-async def test_review_paths_show_an_approved_import_and_hide_word_search(reg, corpus):
-    """A path match of an approved import is visible. An unscoped search is not."""
+async def test_review_paths_show_a_persons_import_and_hide_word_search(reg, corpus):
+    """A path match of a person's imported record is visible. An unscoped search is not."""
     from mira.registry import set_registry
 
     assert REVIEW_ACCESS is None
@@ -384,7 +383,7 @@ async def test_review_paths_show_an_approved_import_and_hide_word_search(reg, co
         assert hidden is None or "secrets private" not in hidden["content"]
         assert reg._review_candidates(REPO, {"src/secret.py": {"text": "x", "line": 1}}) == []
 
-        reg.approve(corpus["decision"], HUMAN, rp.reader())
+        reg.confirm(corpus["decision"], HUMAN, rp.reader())
         block = registry_rule(pr, ["src/secret.py"])
         assert block is not None
         assert "secrets private" in block["content"]

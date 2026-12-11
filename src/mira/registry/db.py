@@ -39,7 +39,7 @@ SCHEMA = [
         body TEXT NOT NULL DEFAULT '',
         scope TEXT NOT NULL DEFAULT 'repo',
         repo TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'proposed',
+        status TEXT NOT NULL DEFAULT 'recorded',
         status_reason TEXT NOT NULL DEFAULT '',
         realization TEXT NOT NULL DEFAULT 'stated',
         confidence DOUBLE PRECISION NOT NULL DEFAULT 0,

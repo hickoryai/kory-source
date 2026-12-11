@@ -12,11 +12,13 @@ The central question: "Does PR #X override any prior decisions?"
    (unanchored: they are labeled so, never as a code match).
 3. Walk every decision relationship with ``history_graph.walk``.
 4. Judge each prior decision separately:
-   ``confirmed_supersession`` (an approved, active supersedes/corrects edge
-   whose newer side a person approved), ``proposed_supersession``,
-   ``conflict``, ``compatible``, ``no_supported_override_found``, or
-   ``insufficient_evidence``. "The PR changes code contrary to D" is a
-   conflict; only a human-approved edge is an override.
+   ``confirmed_supersession`` (an active supersedes/corrects edge a person
+   stands behind: a person's recorded action or words cited on the edge, or a
+   newer record that is a person's), ``agent_supersession`` (an agent's record
+   replaced a record that is not a person's), ``conflict``, ``compatible``,
+   ``no_supported_override_found``, or ``insufficient_evidence``. "The PR
+   changes code contrary to D" is a conflict; an agent never overrides a
+   person's decision.
 5. Cite the PR revision and each decision's original URL, exact quote,
    evidence revision, and every attribution role with original and normalized
    labels and unknown flags. Importer and extractor are a separate section.
@@ -41,10 +43,11 @@ from mira.registry.history_graph import walk
 from mira.registry.imports import ImportRuns
 from mira.registry.model import CLAIM_KINDS, LIVE_STATUSES, NotFound, RegistryError
 from mira.registry.provenance import ProvenanceStore
+from mira.registry.service import is_person_record
 
 VERDICTS = (
     "confirmed_supersession",
-    "proposed_supersession",
+    "agent_supersession",
     "conflict",
     "compatible",
     "no_supported_override_found",
@@ -56,7 +59,7 @@ _UNCERTAIN_ANCHORS = ("pending", "ambiguous", "dangling", "unsupported")
 _INACTIVE_LINKS = ("rejected", "withdrawn", "kept_existing", "superseded_existing")
 _RELATIONSHIP_VERDICTS = (
     "confirmed_supersession",
-    "proposed_supersession",
+    "agent_supersession",
     "conflict",
     "compatible",
 )
@@ -489,9 +492,9 @@ class QuestionService:
         }
 
     def _approval_receipt(self, object_id: str, edge_receipt: dict, access) -> dict | None:
-        """Proof a person approved ``object_id``, tied to the edge's activation.
+        """Proof a person stands behind ``object_id``'s edge, tied to its activation.
 
-        Needs a recorded approval lifecycle event with a human approver
+        Needs a person's recorded action or words with a human approver
         attribution, cited by a relationship-evidence record of this edge. A
         legacy ``decided_by`` alone is not proof.
         """
@@ -555,27 +558,61 @@ class QuestionService:
             receipt = self._relationship_receipt(e, access)
             if e["type"] in ("supersedes", "corrects") and e["target_id"] == oid:
                 newer = self.registry.get(e["source_id"])
-                approval = (
-                    self._approval_receipt(newer["id"], receipt, access)
-                    if e["status"] == "active" and newer["status"] == "approved"
-                    else None
+                approval = None
+                if e["status"] == "active":
+                    approval = self._approval_receipt(
+                        newer["id"], receipt, access
+                    ) or self._approval_receipt(oid, receipt, access)
+                by_person = newer["authority_tier"] == "explicit_human"
+                by_agent = newer["author_kind"] == "agent" or (
+                    newer["authority_tier"] == "agent_authored"
                 )
+                older_is_person = is_person_record(self.registry.get(oid))
                 if approval is not None:
                     v = "confirmed_supersession"
                     who = ", ".join(a["original_identity"] or "?" for a in approval["approvers"])
-                    reasons.append(f"{newer['id']} {e['type']} it; approval recorded for {who}")
+                    reasons.append(f"{newer['id']} {e['type']} it; recorded for {who}")
                     receipts[approval["id"]] = approval
                     cited.append(approval["id"])
-                elif e["status"] == "active" and newer["status"] == "approved":
+                elif e["status"] == "active" and by_person:
+                    v = "confirmed_supersession"
+                    reasons.append(f"{newer['id']} {e['type']} it; the newer record is a person's")
+                    person = {
+                        "kind": "person_record",
+                        "id": f"person_record:{newer['id']}",
+                        "object_id": newer["id"],
+                        "author": newer["author"],
+                        "author_kind": newer["author_kind"],
+                        "authority_tier": newer["authority_tier"],
+                        "source_url": newer["source_url"],
+                    }
+                    receipts[person["id"]] = person
+                    cited.append(person["id"])
+                elif e["status"] == "active" and by_agent and older_is_person:
+                    # An agent never overrides a person's decision.
                     v = "insufficient_evidence"
                     unproven = True
                     reasons.append(
-                        f"{newer['id']} is marked approved but no recorded approval event backs "
-                        "this edge (a legacy decided_by is not proof)"
+                        f"{newer['id']} {e['type']} it, but it is an agent's record and {oid} is "
+                        "a person's, and no person's action or words back the edge"
+                    )
+                elif e["status"] == "active" and by_agent:
+                    v = "agent_supersession"
+                    reasons.append(
+                        f"{newer['id']} {e['type']} it; an agent's record replaced an agent's record"
+                    )
+                elif e["status"] == "active":
+                    v = "insufficient_evidence"
+                    unproven = True
+                    reasons.append(
+                        f"{newer['id']} {e['type']} it, but no person's action or words back the "
+                        "edge and the newer record's author is unverified (a legacy decided_by "
+                        "is not proof)"
                     )
                 else:
-                    v = "proposed_supersession"
-                    reasons.append(f"{newer['id']} would {e['type'].rstrip('s')} it; not approved")
+                    # A link that is not active is history, never a current verdict.
+                    inactive.append(e)
+                    continue
             elif e["type"] in ("supersedes", "corrects"):
                 continue  # the PR's decision is the older side: not an override of this one
             elif e["type"] == "conflicts_with":
@@ -736,9 +773,10 @@ def _attr_view(a: dict) -> dict:
 
 
 _SENTENCES = {
-    "confirmed_supersession": "{title} ({id}) was replaced; the edge and a person's recorded "
-    "approval are cited.",
-    "proposed_supersession": "{title} ({id}) would be replaced, but no person has approved that.",
+    "confirmed_supersession": "{title} ({id}) was replaced; the edge and the person behind it "
+    "are cited.",
+    "agent_supersession": "{title} ({id}) was replaced by a later agent record; no person's "
+    "words are cited.",
     "conflict": "This PR's recorded decisions conflict with {title} ({id}); a conflict is "
     "not an authorized override.",
     "compatible": "{title} ({id}) is recorded as compatible with this PR.",
@@ -805,7 +843,7 @@ def validate_citations(
 
     Every quote and receipt id must be in the answer. A relationship verdict
     must cite a relationship receipt; a confirmed supersession must also cite
-    a human approval receipt.
+    a person's recorded action or words, or the newer record being a person's.
     """
     receipts = receipts or {}
     known = {q["evidence_id"] for c in citations.values() for q in c.get("quotes", [])}
@@ -818,5 +856,5 @@ def validate_citations(
         verdict = sentence.get("verdict")
         if verdict in _RELATIONSHIP_VERDICTS and "relationship" not in kinds:
             raise CitationError(f"a {verdict} sentence must cite the relationship it asserts")
-        if verdict == "confirmed_supersession" and "approval" not in kinds:
-            raise CitationError("a confirmed supersession must cite a recorded human approval")
+        if verdict == "confirmed_supersession" and not kinds & {"approval", "person_record"}:
+            raise CitationError("a confirmed supersession must cite the person behind it")

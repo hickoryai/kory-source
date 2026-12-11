@@ -640,12 +640,14 @@ class FakeProvider:
 
 
 class FakeRegistry:
-    def context_for_paths(self, repo, paths, include_proposals=False):
+    def context_for_paths(self, repo, paths, include_agent_records=False):
         return [
             {
                 "id": "reg_1",
                 "kind": "rule",
-                "status": "approved",
+                "status": "recorded",
+                "author_kind": "human",
+                "authority_tier": "explicit_human",
                 "title": "No nulls",
                 "summary": "",
                 "body": "x",
@@ -658,7 +660,9 @@ class FakeRegistry:
             {
                 "id": "reg_2",
                 "kind": "rule",
-                "status": "approved",
+                "status": "recorded",
+                "author_kind": "human",
+                "authority_tier": "explicit_human",
                 "title": "From the future",
                 "summary": "",
                 "body": "x",

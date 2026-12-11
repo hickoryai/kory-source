@@ -38,8 +38,8 @@ necessary to reach the tool but never sufficient for corpus data.
 
    | Verdict | Means |
    |---|---|
-   | `confirmed_supersession` | An active `supersedes`/`corrects` edge from a PR decision, plus a recorded human approval event for that decision cited by the edge's activation receipt. A legacy `decided_by` alone is not proof (→ `insufficient_evidence`). |
-   | `proposed_supersession` | Such an edge exists but nobody has approved it. Not an override. |
+   | `confirmed_supersession` | An active `supersedes`/`corrects` edge from a PR decision that a person stands behind: either a person's recorded action or words (a lifecycle event with a human approver, cited by the edge's receipt), or a newer record that is a person's (tier `explicit_human`). A legacy `decided_by` alone is not proof (→ `insufficient_evidence`). |
+   | `agent_supersession` | An active edge where an agent's newer record replaced an agent's record. No person stands behind it. Not an override of a person's decision. |
    | `conflict` | The PR's decision conflicts with it. Behavior may change contrary to it; that is not authorization. |
    | `compatible` | Recorded as compatible. |
    | `no_supported_override_found` | The PR touches its anchored code; nothing recorded overrides it. |
@@ -66,12 +66,13 @@ necessary to reach the tool but never sufficient for corpus data.
    section. Legacy rows are marked legacy with unknown quote and approval.
 7. **Receipts**: each judged edge is a `relationship` receipt (the stored edge
    plus every relationship-evidence record); a confirmed supersession adds an
-   `approval` receipt (the lifecycle event and its human approver attribution).
+   `approval` receipt (the lifecycle event and its human approver attribution)
+   or a `person_record` receipt (the newer record, its author and tier).
 8. **Narrative**: deterministic sentences over the findings, each listing the
    quotes (both endpoints) and receipts it rests on. `validate_citations`
    refuses an id not in the answer, a relationship verdict without a
-   relationship receipt, and a confirmed supersession without an approval
-   receipt. No model writes the answer.
+   relationship receipt, and a confirmed supersession without an `approval`
+   or `person_record` receipt. No model writes the answer.
 
 ## Other questions
 

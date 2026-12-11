@@ -78,7 +78,7 @@ def import_learned_rules(
                 "source_url": source_url(platform, owner, repo, rule.id),
             }
             [res] = registry.import_items(
-                SOURCE_SYSTEM, [item], actor, status="approved", basis="review_learning"
+                SOURCE_SYSTEM, [item], actor, status="recorded", basis="review_learning"
             )
             totals[res["outcome"]] = totals.get(res["outcome"], 0) + 1
             if "object_id" in res:
@@ -100,19 +100,19 @@ def import_learned_rules(
                         "source_removed",
                         "source_suppressed",
                     ):
-                        obj.update(status="approved", status_reason="", sync_status="synced")
+                        obj.update(status="recorded", status_reason="", sync_status="synced")
                     registry._write(obj)
         prefix = f"{platform}/{owner}/{repo}/"
         for obj in registry._select(
             "source_system = ? AND source_id LIKE ? AND "
-            "(status = 'approved' OR (status = 'retired' AND status_reason = 'source_suppressed'))",
+            "(status = 'recorded' OR (status = 'retired' AND status_reason = 'source_suppressed'))",
             (SOURCE_SYSTEM, prefix + "%"),
         ):
             if obj["source_id"] not in seen:
                 with registry._object_lock(obj["id"]):
                     fresh = registry.get(obj["id"])
                     if (
-                        fresh["status"] != "approved"
+                        fresh["status"] != "recorded"
                         and fresh["status_reason"] != "source_suppressed"
                     ):
                         continue

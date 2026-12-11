@@ -12,8 +12,8 @@ When the judge finds that the owner's later record reverses an earlier one:
 
 - an earlier record of the owner, or an agent-written record, is superseded
   now, with no click;
-- an earlier record a teammate wrote gets a proposed ``conflicts_with`` link
-  that a person reviews. It is never retired by the pass.
+- an earlier record a teammate wrote gets an open ``conflicts_with`` finding
+  that a person answers. It is never retired by the pass.
 
 Agent-marked text, and text from an unknown or unverified account, is never an
 owner record, so it never supersedes anything. Identity comes only from the ids
@@ -262,7 +262,7 @@ class OwnerCorrections:
         Option A: a later owner correction retires only the owner's own earlier
         records and records stored as an agent's (author_kind agent). A
         teammate's record, and one whose author is empty or unknown, gets a
-        conflict link a person reviews. A bot_proposal tier alone proves
+        conflict link a person reviews. An agent_authored tier alone proves
         nothing: classify() gives it to an unknown author too.
         """
         if verdict["relation"] == "none":

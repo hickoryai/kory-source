@@ -33,11 +33,9 @@ const KIND_LABELS: Record<string, string> = {
 }
 
 const STATUS_OPTIONS = [
-  { value: "approved", label: "In effect" },
-  { value: "proposed", label: "Proposed" },
+  { value: "recorded", label: "Live" },
   { value: "superseded", label: "Superseded" },
   { value: "retired", label: "Retired" },
-  { value: "rejected", label: "Rejected" },
   { value: ALL, label: "Any status" },
 ]
 const STATUS_LABELS: Record<string, string> = Object.fromEntries(
@@ -55,7 +53,6 @@ const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.
 const PILL_STYLES: Record<string, string> = {
   neutral: "bg-muted text-foreground",
   ok: "bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-400",
-  proposed: "bg-yellow-100 text-yellow-700 dark:bg-yellow-950 dark:text-yellow-400",
   old: "bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400",
 }
 
@@ -64,7 +61,7 @@ function Pill({ tone, children }: { tone: keyof typeof PILL_STYLES; children: Re
 }
 
 function StatusPill({ status }: { status: string }) {
-  const tone = status === "approved" ? "ok" : status === "proposed" ? "proposed" : "old"
+  const tone = status === "recorded" ? "ok" : "old"
   return <Pill tone={tone}>{STATUS_LABELS[status] ?? status}</Pill>
 }
 
@@ -174,7 +171,7 @@ export function DecisionsPage() {
   const [text, setText] = useState("")
   const [q, setQ] = useState("")
   const [kind, setKind] = useState(ALL)
-  const [status, setStatus] = useState("approved")
+  const [status, setStatus] = useState("recorded")
   const [who, setWho] = useState(ALL)
   const [repo, setRepo] = useState(ALL)
   const [offset, setOffset] = useState(0)
@@ -219,7 +216,7 @@ export function DecisionsPage() {
       const lastStart = Math.floor((result.total - 1) / PAGE_SIZE) * PAGE_SIZE
       const back = await registryApi.decisions({ ...query, offset: lastStart })
       const shownPage = { ...back, offset: lastStart }
-      // Move the offset too, so later approve, reject or retire refreshes
+      // Move the offset too, so later confirm or retire refreshes
       // fetch this page directly instead of the emptied one first.
       if (run === pageRun.current && lastStart !== offset) {
         steppedBack.current = {
@@ -268,8 +265,8 @@ export function DecisionsPage() {
       </div>
 
       <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
-        <Tile failed={Boolean(counts.error)} value={counts.data?.in_effect} label="In effect" />
-        <Tile failed={Boolean(counts.error)} value={counts.data?.proposed} label="Proposed, waiting for a person" />
+        <Tile failed={Boolean(counts.error)} value={counts.data?.recorded} label="Live" />
+        <Tile failed={Boolean(counts.error)} value={counts.data?.by_agent} label="Said by an agent" />
         <Tile failed={Boolean(counts.error)} value={counts.data?.superseded} label="Superseded" />
         <Tile failed={Boolean(counts.error)} value={counts.data?.open_conflicts} label="Open conflicts" />
       </div>
@@ -518,7 +515,7 @@ function DecisionDetail({
     }
   }
 
-  const decide = (action: "approve" | "reject") =>
+  const decide = (action: "confirm" | "retire") =>
     act(async () => {
       const outcome = await registryApi.batchDecision([objectId], action)
       const failed = outcome.results.find((r) => !r.ok)
@@ -636,28 +633,13 @@ function DecisionDetail({
       )}
 
       <div className="mt-4 flex flex-wrap gap-2">
-        {isAdmin && obj.status === "proposed" && (
-          <>
-            <Button size="sm" disabled={busy} onClick={() => decide("approve")}>
-              Approve
-            </Button>
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => decide("reject")}>
-              Reject
-            </Button>
-          </>
+        {isAdmin && obj.status === "recorded" && whoOf(obj).kind !== "person" && (
+          <Button size="sm" disabled={busy} onClick={() => decide("confirm")}>
+            Confirm as mine
+          </Button>
         )}
-        {isAdmin && obj.status === "approved" && (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() =>
-              act(async () => {
-                await registryApi.retire(objectId)
-                return null
-              })
-            }
-          >
+        {isAdmin && obj.status === "recorded" && (
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => decide("retire")}>
             Retire
           </Button>
         )}

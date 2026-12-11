@@ -25,7 +25,7 @@ def reg(tmp_path):
 
 def record(reg, title="", *, actor=HUMAN, **fields):
     obj = reg._blank("decision", actor)
-    obj.update(title=title, status="approved", authority_tier="explicit_human")
+    obj.update(title=title, status="recorded", authority_tier="explicit_human")
     obj.update(fields)
     return reg._write(obj, insert=True)
 
@@ -37,9 +37,8 @@ def test_groups_only_exact_normalized_text(reg):
         "foo",
         summary="STRASSE",
         body="SAME\ntext. ",
-        status="proposed",
         actor=AGENT,
-        authority_tier="bot_proposal",
+        authority_tier="agent_authored",
     )
     punctuated = record(reg, "foo", summary="strasse", body="same text!")
     blank = record(reg)
@@ -67,20 +66,23 @@ def test_groups_only_exact_normalized_text(reg):
 
 
 def test_representative_order(reg):
+    """A person's record first, then the newer one, then by id; an agent's record last."""
     records = [
-        record(reg, "copies", id="human-proposal", status="proposed", decided_at=10),
-        record(reg, "copies", id="bot-approved", actor=AGENT, authority_tier="bot_proposal"),
-        record(reg, "copies", id="old-human-approved", decided_at=1),
-        record(reg, "copies", id="b-human-approved", decided_at=2),
-        record(reg, "copies", id="a-human-approved", decided_at=2),
+        record(reg, "copies", id="newest-human", decided_at=10),
+        record(
+            reg, "copies", id="agent", actor=AGENT, authority_tier="agent_authored", decided_at=20
+        ),
+        record(reg, "copies", id="old-human", decided_at=1),
+        record(reg, "copies", id="b-human", decided_at=2),
+        record(reg, "copies", id="a-human", decided_at=2),
     ]
     [group] = reg.live_set(ids=[row["id"] for row in records])["groups"]
     assert [member["id"] for member in group["members"]] == [
-        "a-human-approved",
-        "b-human-approved",
-        "old-human-approved",
-        "bot-approved",
-        "human-proposal",
+        "newest-human",
+        "a-human",
+        "b-human",
+        "old-human",
+        "agent",
     ]
 
 
@@ -97,7 +99,7 @@ def test_identical_text_of_different_kinds_stays_separate(reg):
 @pytest.mark.parametrize("tier", ["", "inference"])
 def test_legacy_human_ranks_above_bot_copy(reg, tier):
     human = record(reg, "Keep the receipt", authority_tier=tier)
-    bot = record(reg, "Keep the receipt", actor=AGENT, authority_tier="bot_proposal")
+    bot = record(reg, "Keep the receipt", actor=AGENT, authority_tier="agent_authored")
     human.update(confidence=None, decided_at=None)
 
     groups, _ = group_records([bot, human], {}, {})
@@ -108,7 +110,7 @@ def test_legacy_human_ranks_above_bot_copy(reg, tier):
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_live_set_keeps_one_snapshot_during_approval(backend, tmp_path, monkeypatch):
+def test_live_set_keeps_one_snapshot_during_a_supersession(backend, tmp_path, monkeypatch):
     with ExitStack() as stack:
         connection = (
             {"path": str(tmp_path / "snapshot.db")}
@@ -117,46 +119,40 @@ def test_live_set_keeps_one_snapshot_during_approval(backend, tmp_path, monkeypa
         )
         reader = Registry(stack.enter_context(closing(RegistryDB(**connection))))
         writer = Registry(stack.enter_context(closing(RegistryDB(**connection))))
-        older = record(writer, "Snapshot policy")
-        newer = record(writer, "Snapshot replacement", actor=AGENT, status="proposed")
-        writer.supersede(newer["id"], older["id"], AGENT)
+        older = record(writer, "Snapshot policy", actor=AGENT, authority_tier="agent_authored")
+        newer = record(writer, "Snapshot replacement", actor=AGENT, authority_tier="agent_authored")
         original_links = reader._live_links
 
-        def approve_between_reads(*args):
+        def supersede_between_reads(*args):
             monkeypatch.setattr(reader, "_live_links", original_links)
-            writer.approve(newer["id"], HUMAN)
+            writer.supersede(newer["id"], older["id"], AGENT)
             return original_links(*args)
 
-        monkeypatch.setattr(reader, "_live_links", approve_between_reads)
-        before_approval = reader.live_set("Snapshot")
-        by_status = {
-            group["representative"]["status"]: group["members"][0]
-            for group in before_approval["groups"]
-        }
-        assert by_status["approved"]["superseded_by"] == [
-            {"id": newer["id"], "edge_status": "proposed"}
-        ]
-        assert by_status["proposed"]["supersedes"] == [
-            {"id": older["id"], "edge_status": "proposed"}
-        ]
+        monkeypatch.setattr(reader, "_live_links", supersede_between_reads)
+        before = reader.live_set("Snapshot")
+        by_id = {group["representative"]["id"]: group["members"][0] for group in before["groups"]}
+        # One snapshot: both records still live, and no half-written link shows.
+        assert set(by_id) == {older["id"], newer["id"]}
+        assert by_id[older["id"]]["superseded_by"] == []
+        assert by_id[newer["id"]]["supersedes"] == []
 
-        after_approval = reader.live_set(ids=[older["id"], newer["id"]])
-        [historical] = after_approval["history"]
+        after = reader.live_set(ids=[older["id"], newer["id"]])
+        [historical] = after["history"]
         assert historical["status"] == "superseded"
         assert historical["superseded_by"] == [{"id": newer["id"], "edge_status": "active"}]
 
 
-def test_supersedes_proposal_and_approval(reg):
+def test_an_agent_cannot_supersede_a_persons_record_but_a_person_can(reg):
     older = record(reg, "copies")
-    newer = record(reg, "copies", status="proposed", actor=AGENT, authority_tier="bot_proposal")
-    reg.supersede(newer["id"], older["id"], AGENT)
+    newer = record(reg, "copies", actor=AGENT, authority_tier="agent_authored")
+    assert reg.supersede(newer["id"], older["id"], AGENT)["applied"] is False
 
     [group] = reg.live_set(ids=[older["id"], newer["id"]])["groups"]
     assert group["representative"]["id"] == older["id"]
-    assert group["members"][0]["superseded_by"] == [{"id": newer["id"], "edge_status": "proposed"}]
-    assert group["members"][1]["supersedes"] == [{"id": older["id"], "edge_status": "proposed"}]
+    assert group["members"][0]["superseded_by"] == []
+    assert group["members"][1]["supersedes"] == []
 
-    reg.approve(newer["id"], HUMAN)
+    assert reg.supersede(newer["id"], older["id"], HUMAN)["applied"] is True
     out = reg.live_set(ids=[older["id"]])
     assert out["groups"] == []
     [previous] = out["history"]
@@ -165,14 +161,14 @@ def test_supersedes_proposal_and_approval(reg):
     assert "body" not in previous
 
 
-def test_retired_rejected_and_unrelated_links(reg):
+def test_retired_and_unrelated_links(reg):
     retired = record(reg, "retired", status="retired")
-    rejected = record(reg, "rejected", status="rejected")
+    rejected = record(reg, "rejected", status="retired", status_reason="rejected")
     live = record(reg, "live")
     reg._add_rel(rejected["id"], live["id"], "corrects", HUMAN)
     reg._add_rel(live["id"], retired["id"], "supersedes", HUMAN, status="rejected")
     out = reg.live_set(ids=[retired["id"], rejected["id"], live["id"]])
-    # A rejected record no longer holds: it is history, never a live group.
+    # A retired record no longer holds: it is history, never a live group.
     assert {row["id"] for row in out["history"]} == {retired["id"], rejected["id"]}
     [group] = out["groups"]
     assert group["representative"]["id"] == live["id"]
@@ -185,12 +181,11 @@ def test_retired_rejected_and_unrelated_links(reg):
 
 def test_inactive_records_never_count_as_live(reg):
     live = record(reg, "deploy chain rule live")
-    proposal = record(reg, "deploy chain rule proposed", status="proposed", actor=AGENT)
+    proposal = record(reg, "deploy chain rule by an agent", actor=AGENT)
     inactive = [
         record(reg, "deploy chain rule retired", status="retired", status_reason="source_retired"),
         record(reg, "deploy chain rule superseded", status="superseded"),
-        record(reg, "deploy chain rule expired", status="rejected", status_reason="expired"),
-        record(reg, "deploy chain rule rejected", status="rejected"),
+        record(reg, "deploy chain rule rejected", status="retired", status_reason="rejected"),
     ]
     inactive_ids = {row["id"] for row in inactive}
     found = {row["id"] for row in reg.search("deploy chain rule", match="any")}
@@ -199,6 +194,7 @@ def test_inactive_records_never_count_as_live(reg):
     assert {g["representative"]["id"] for g in grouped["groups"]} == {live["id"], proposal["id"]}
     assert not inactive_ids & {m["id"] for g in grouped["groups"] for m in g["members"]}
     # An explicit status still reads history, and the chain still shows it.
+    # "rejected" is an old name for retired, still accepted on input.
     history = reg.search("deploy chain rule", statuses=("retired", "superseded", "rejected"))
     assert {row["id"] for row in history} == inactive_ids
     newer = record(reg, "deploy chain rule newer")
@@ -207,7 +203,7 @@ def test_inactive_records_never_count_as_live(reg):
 
 
 def test_search_and_id_scope_return_every_match(reg):
-    records = [record(reg, "matching text", status="proposed") for _ in range(105)]
+    records = [record(reg, "matching text") for _ in range(105)]
     page = reg.live_set("matching absent")
     assert page["scoped_by"] == "search"
     assert page["has_more"] is False

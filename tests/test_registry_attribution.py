@@ -192,7 +192,7 @@ def test_a_bot_note_or_an_agent_authored_line_states_an_agent_author(text):
     assert author.states["actor_kind"]["state"] == "stated"
     assert attr.stated_author(account, found) == ("agent", "")
     tier, _ = classify(author=author.row())
-    assert tier == "bot_proposal"
+    assert tier == "agent_authored"
 
 
 @pytest.mark.parametrize(

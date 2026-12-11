@@ -165,7 +165,7 @@ def test_backfill_catches_arrivals_and_later_history_uses_exact_cursor(fixture):
     assert len(classifier.calls) == 2
     assert registry.db.execute(
         "SELECT DISTINCT status, basis FROM registry_objects WHERE source_system = 'slack'"
-    ) == [("proposed", "migration")]
+    ) == [("recorded", "migration")]
     counts_before = registry.db.execute("SELECT COUNT(*) FROM registry_source_revisions")
     fake.calls.clear()
     importer.run(apply=True)
@@ -354,6 +354,6 @@ def test_a_bot_note_posted_through_a_person_s_account_is_an_agent_proposal(fixtu
         )
     )
     assert {sid.rsplit(":", 1)[-1]: tier for sid, tier in tiers.items()} == {
-        FIRST: "bot_proposal",
+        FIRST: "agent_authored",
         SECOND: "explicit_human",
     }
