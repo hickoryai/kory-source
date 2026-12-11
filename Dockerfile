@@ -172,6 +172,12 @@ RUN set -eu; \
 ENV IS_SANDBOX=1 \
     KORY_CREDENTIAL_REFRESH=off
 
+# The released version, from the tag (scripts/build_reviewer_image.sh passes
+# it). The dashboard and `/api/version` report it. A plain build leaves it
+# empty and the installed package metadata answers instead.
+ARG KORY_SOURCE_VERSION=
+ENV KORY_SOURCE_VERSION=${KORY_SOURCE_VERSION}
+
 # Pull the built UI in from stage 1. webhooks.create_app() picks this up
 # automatically and serves it at / with SPA fallback.
 COPY --from=ui-builder /ui/dist /app/ui_dist
