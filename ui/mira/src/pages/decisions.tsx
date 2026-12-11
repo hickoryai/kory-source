@@ -250,8 +250,8 @@ export function DecisionsPage() {
 
   const open = (id: string) => {
     navigate(decisionPath(id), { replace: true })
-    // On a phone or tablet the panel sits below the list; bring it into view.
-    if (window.matchMedia("(max-width: 1279px)").matches) {
+    // Below xl the panel sits below the list (it is sticky only beside it); bring it into view.
+    if (detailRef.current && window.getComputedStyle(detailRef.current).position !== "sticky") {
       window.setTimeout(() => detailRef.current?.scrollIntoView({ behavior: "smooth" }), 0)
     }
   }
