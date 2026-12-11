@@ -83,11 +83,13 @@ used for permissions is resolved again against the current accounts.
   Only the server can create a new address starting with `s-` (in any letter
   case); register without `session_id` to get one. While its row exists, the
   same principal can re-register it by passing it as `session_id` or through
-  a pinned `session` claim. An issued address is deleted 90 days after its
-  session ended, whether or not a token pins it; after that nobody can
-  register it, pinned or not. Retention never deletes an address the server
-  did not issue, so a pinned or chosen address of any other form stays bound
-  to its principal. A caller holds at most 10,000 addresses at a time; past
+  a pinned `session` claim. An issued address becomes eligible for pruning
+  once its session has been ended for more than 90 days and no stored message
+  names it, even if a token pins it; the periodic prune then deletes it. Until
+  then its principal can still re-register it. Once pruned, nobody can
+  register it again, including with a pinned token. Retention never deletes
+  an address the server did not issue, so a pinned or chosen address of any
+  other form stays bound to its principal. A caller holds at most 10,000 addresses at a time; past
   that, registering a new address is refused and re-registering one it holds
   still works.
 
