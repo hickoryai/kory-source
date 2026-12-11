@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS registry_agent_sessions (
 );
 CREATE INDEX IF NOT EXISTS registry_agent_sessions_live
     ON registry_agent_sessions (status, expires_at);
+CREATE INDEX IF NOT EXISTS registry_agent_sessions_principal
+    ON registry_agent_sessions (principal);
 -- The addressed inbox. client_message_id is the sender's idempotency key and
 -- is never empty (the server id stands in when the sender gives none).
 -- sender_principal is the sending token's kind, sub, owner and session claims

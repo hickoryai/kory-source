@@ -967,6 +967,37 @@ def test_inbox_quotas_delivery_batches_and_retention(source, monkeypatch):
     assert register(source, tok, session_id="bounded")["epoch"] == kept["epoch"] + 1
 
 
+def test_retained_addresses_are_cleared_once_bounded_and_released(source, monkeypatch):
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="kept", task="t")
+    source.ok(tok, "close_agent_session", session_id="kept", lease=reg["lease"])
+    source.clock.now += agent_network.RETENTION_SECONDS + agent_network.PRUNE_INTERVAL_SECONDS + 1
+    source.net.expire_stale()
+    before = source.net.db._conn.total_changes
+    source.clock.now += agent_network.PRUNE_INTERVAL_SECONDS + 1
+    source.net.expire_stale()
+    assert source.net.db._conn.total_changes == before  # already cleared: nothing rewritten
+
+    # A caller holds a bounded number of addresses; ones it holds still re-register.
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    register(source, tok, session_id="second")
+    assert "too many session addresses" in source.err(
+        tok, "register_agent_session", session_id="third"
+    )
+    assert register(source, tok, session_id="kept")["epoch"] == 2
+    # After the reservation window an ended address is released.
+    source.ok(
+        tok,
+        "close_agent_session",
+        session_id="second",
+        lease=source.ok(tok, "register_agent_session", session_id="second")["lease"],
+    )
+    source.clock.now += agent_network.ADDRESS_RESERVATION_SECONDS + 1
+    source.net.expire_stale()
+    assert source.net._get_session("second") is None
+    assert register(source, tok, session_id="third")["epoch"] == 1
+
+
 def test_repository_scoped_credentials_cannot_use_the_agent_network(source):
     scoped = source.token("agent", "agent-k", owner="person@example.com", repos=["example/service"])
     assert "repository-scoped" in source.err(scoped, "find_agent_sessions")
@@ -1168,12 +1199,12 @@ def test_the_owner_follows_the_signed_claim_as_accounts_change(source):
     assert "not granted" in source.err(teammate, "send_agent_message", to="claimed", body="x")
 
 
-def test_a_full_frame_queue_closes_instead_of_stalling(source, monkeypatch):
+def test_a_full_frame_queue_slows_the_client_without_dropping_frames(source, monkeypatch):
     monkeypatch.setattr(agent_stream, "FRAME_QUEUE", 2)
     real = agent_stream._handle_frame
 
     async def slow(*args):
-        await anyio.sleep(0.3)  # answers lag behind the client's frames
+        await anyio.sleep(0.05)  # answers lag behind the client's frames
         await real(*args)
 
     monkeypatch.setattr(agent_stream, "_handle_frame", slow)
@@ -1183,10 +1214,10 @@ def test_a_full_frame_queue_closes_instead_of_stalling(source, monkeypatch):
         assert receive_within(ws, 5)["type"] == "ready"
         for _ in range(20):
             ws.send_json({"type": "ping"})
-        with pytest.raises(WebSocketDisconnect) as closed:
-            for _ in range(30):
-                receive_within(ws, 5)
-        assert closed.value.code == agent_stream.CLOSE_OVERLOADED
+        pongs = 0
+        while pongs < 20:
+            if receive_within(ws, 5)["type"] == "pong":
+                pongs += 1
 
 
 def test_a_peer_that_stops_reading_cannot_hold_the_stream(source, monkeypatch):
@@ -1217,6 +1248,78 @@ def test_a_peer_that_stops_reading_cannot_hold_the_stream(source, monkeypatch):
         while not subscribed and time.monotonic() < deadline:
             time.sleep(0.05)
     assert subscribed, "the stream did not end after its send timed out"
+
+
+def test_a_recipient_acks_each_message_as_it_arrives(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "FRAME_QUEUE", 4)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="acker")
+    sender = source.token("human", "person@example.com")
+    for i in range(50):
+        source.ok(sender, "send_agent_message", to="acker", body=f"m{i}")
+    acked, delivered = set(), set()
+    with source.stream(tok, "acker", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        while len(acked) < 50:
+            frame = receive_within(ws, 5)
+            if frame["type"] == "message":
+                delivered.add(frame["message"]["id"])
+                ws.send_json({"type": "ack", "message_id": frame["message"]["id"]})
+            elif frame["type"] == "ack_result":
+                acked.add(frame["message"]["id"])
+    assert acked == delivered and len(acked) == 50
+
+
+def _slow_messages(monkeypatch, seconds: float) -> None:
+    from starlette.websockets import WebSocket
+
+    real = WebSocket.send_json
+
+    async def slow(self, data, mode="text"):
+        if data.get("type") == "message":
+            await anyio.sleep(seconds)
+        await real(self, data, mode)
+
+    monkeypatch.setattr(WebSocket, "send_json", slow)
+
+
+def test_a_heartbeat_is_not_held_back_by_a_long_delivery(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 0.3)
+    _slow_messages(monkeypatch, 0.1)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="long")
+    sender = source.token("human", "person@example.com")
+    for i in range(20):
+        source.ok(sender, "send_agent_message", to="long", body=f"m{i}")
+    kinds = []
+    with source.stream(tok, "long", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        while kinds.count("message") < 20:
+            kinds.append(receive_within(ws, 5)["type"])
+    assert "heartbeat" in kinds[: kinds.index("message") + 10]
+
+
+def test_delivery_stops_when_the_token_expires(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    _slow_messages(monkeypatch, 0.4)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="expiring")
+    sender = source.token("human", "person@example.com")
+    for i in range(20):
+        source.ok(sender, "send_agent_message", to="expiring", body=f"m{i}")
+    short = source.token("agent", "agent-r", owner="person@example.com", ttl=2)
+    got = 0
+    with source.stream(short, "expiring", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            for _ in range(40):
+                if receive_within(ws, 5)["type"] == "message":
+                    got += 1
+    assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED and got < 20
 
 
 # ── the same SQL on PostgreSQL and MySQL ───────────────────────────────

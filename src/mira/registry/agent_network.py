@@ -72,6 +72,11 @@ MAX_QUEUED_PER_SENDER = 500
 DELIVERY_BATCH = 50
 RETENTION_SECONDS = 7 * 24 * 3600.0
 PRUNE_INTERVAL_SECONDS = 600.0
+# An ended session's address stays reserved for its principal this long after
+# its details are cleared, then the row is deleted. A principal holds at most
+# MAX_ADDRESSES_PER_PRINCIPAL addresses (live, ended or reserved) at a time.
+ADDRESS_RESERVATION_SECONDS = 90 * 24 * 3600.0
+MAX_ADDRESSES_PER_PRINCIPAL = 10_000
 # Serializes every agent-network write across service instances (PostgreSQL
 # advisory lock, MySQL named lock); SQLite writers already serialize.
 LOCK_KEY = 1530_9001
@@ -416,8 +421,17 @@ class AgentNetwork:
                     "UPDATE registry_agent_sessions SET model = '', client = '', "
                     "workstation = '', repo = '', task = '', ticket = '', pr = '', "
                     "parent_session = '', lease_sha256 = '' WHERE status <> 'live' "
-                    "AND ended_at > 0 AND ended_at < ?",
+                    "AND ended_at > 0 AND ended_at < ? "
+                    "AND (model <> '' OR client <> '' OR workstation <> '' OR repo <> '' "
+                    "OR task <> '' OR ticket <> '' OR pr <> '' OR parent_session <> '' "
+                    "OR lease_sha256 <> '')",
                     (cutoff,),
+                )
+                self.db.execute(
+                    "DELETE FROM registry_agent_sessions WHERE status <> 'live' "
+                    "AND ended_at > 0 AND ended_at < ? AND id NOT IN "
+                    "(SELECT recipient_session FROM registry_agent_messages)",
+                    (now - ADDRESS_RESERVATION_SECONDS,),
                 )
 
     # ── sessions ──────────────────────────────────────────────────────
@@ -448,11 +462,20 @@ class AgentNetwork:
         owner = self.person(actor)
         principal = session_principal(actor)
         lease = secrets.token_urlsafe(32)
-        now = self.clock()
-        expires = now + SESSION_TTL_SECONDS
         with self._locked():
+            now = self.clock()
+            expires = now + SESSION_TTL_SECONDS
             row = self._get_session(address)
             if row is None:
+                held = self.db.execute(
+                    "SELECT COUNT(*) FROM registry_agent_sessions WHERE principal = ?",
+                    (principal,),
+                )[0][0]
+                if int(held) >= MAX_ADDRESSES_PER_PRINCIPAL:
+                    raise RegistryError(
+                        "this caller holds too many session addresses; "
+                        "register an address it already holds"
+                    )
                 self.db.execute(
                     f"INSERT INTO registry_agent_sessions ({_S}) "
                     f"VALUES ({', '.join('?' * len(_SESSION_COLUMNS))})",

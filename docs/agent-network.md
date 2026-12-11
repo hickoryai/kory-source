@@ -78,8 +78,10 @@ used for permissions is resolved again against the current accounts.
 - **Retention.** Finished messages are deleted 7 days after they were sent.
   An ended session's details (task, repository, workstation and the other
   metadata) are cleared 7 days after it ends, but its address stays bound to
-  the principal that held it, so nobody else can take over an address that
-  senders may still have saved.
+  the principal that held it for 90 days, so nobody else can take over an
+  address that senders may still have saved. A caller holds at most 10,000
+  addresses at a time; past that, registering a new address is refused and
+  re-registering one it holds still works.
 
 ## Receive stream
 
@@ -107,13 +109,14 @@ its router has accepted or refused a message. It may also send
 non-JSON frame closes the stream with `1003`. Client frames are answered
 without waiting for the inbox check, which runs when a message is sent on
 this instance, every second, and at each heartbeat, so pings do not cause
-database work. A client more than 32 frames ahead of the answers is closed
-with `1013`; reconnect and read what the server sends. A write the client does
-not take within 10 seconds ends the stream.
+database work. Delivery pauses between messages to handle waiting client
+frames (so an `ack` for each message as it arrives is answered promptly), to
+send a due heartbeat, and to close when the token expires. While 32 client
+frames wait to be handled, the server stops reading until it catches up. A
+write the client does not take within 10 seconds ends the stream.
 
 | Close code | Meaning | Client action |
 |------------|---------|---------------|
-| `1013` | The client sent more than 32 frames without reading the answers. | Reconnect and read frames as they come. |
 | `4401` | The token expired. | Reconnect with a fresh token and the same lease. |
 | `4403` | The token cannot act for this session. | Stop; check the token's `sub`, `owner` and `session`. |
 | `4409` | A newer registration replaced this lease. | Stop. This connection is obsolete. |

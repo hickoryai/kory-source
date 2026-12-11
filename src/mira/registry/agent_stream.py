@@ -68,18 +68,17 @@ CLOSE_REPLACED = 4409
 CLOSE_ENDED = 4410
 # Client frames are read into a bounded queue. Answering them never waits for
 # the database poll, which runs on its own schedule (a send notification, the
-# poll interval or the heartbeat), so pings cannot drive database writes. A
-# client that gets FRAME_QUEUE frames ahead of the answers is closed with 1013
-# instead of being read on, and any socket write that cannot complete within
-# SEND_TIMEOUT_SECONDS ends the stream, so a peer that stops reading cannot
-# hold it open.
+# poll interval or the heartbeat), so pings cannot drive database writes.
+# Delivery pauses between messages for waiting client frames, a due heartbeat
+# and token expiry. At most FRAME_QUEUE client frames wait to be handled; past
+# that the reader stops reading (backpressure) until the loop catches up. Any
+# socket write that cannot complete within SEND_TIMEOUT_SECONDS ends the
+# stream, so a peer that stops reading cannot hold it (or a waiting reader) open.
 FRAME_QUEUE = 32
 FRAME_BATCH = 8
 SEND_TIMEOUT_SECONDS = 10.0
-CLOSE_OVERLOADED = 1013
 _DISCONNECTED = object()
 _NOT_JSON = object()
-_OVERFLOW = object()
 
 
 def _close_for(exc: Exception) -> tuple[int, str]:
@@ -161,9 +160,9 @@ async def agent_stream(ws: WebSocket) -> None:
     async def read_frames() -> None:
         """Queue client frames in arrival order and wake the loop for each.
 
-        Never waits on the queue: a full one stops reading with ``_OVERFLOW``.
-        Records why it stopped (disconnect, a non-text or non-JSON frame, an
-        overflow or any other failure), so the loop always learns of it.
+        Waits while the queue is full; the loop drains it or ends the stream.
+        Records why it stopped (disconnect, a non-text or non-JSON frame, or
+        any other failure), so the loop always learns of it.
         """
         nonlocal stopped
         end: object = _DISCONNECTED
@@ -181,11 +180,7 @@ async def agent_stream(ws: WebSocket) -> None:
                 except ValueError:
                     end = _NOT_JSON
                     break
-                try:
-                    frames.put_nowait(frame)
-                except asyncio.QueueFull:
-                    end = _OVERFLOW
-                    break
+                await frames.put(frame)
                 wake.set()
         except WebSocketDisconnect:
             pass
@@ -220,9 +215,6 @@ async def agent_stream(ws: WebSocket) -> None:
             if token_exp and time.time() >= token_exp:
                 close = (CLOSE_TOKEN_EXPIRED, "token expired")
                 break
-            if stopped is _OVERFLOW:
-                close = (CLOSE_OVERLOADED, "too many unanswered frames")
-                break
             wake.clear()
             try:
                 for _ in range(FRAME_BATCH):
@@ -249,7 +241,19 @@ async def agent_stream(ws: WebSocket) -> None:
                         await send({"type": "heartbeat", "expires_at": step["expires_at"]})
                     # Forget messages no longer queued (acknowledged anywhere, or expired).
                     sent &= set(step["queued"])
-                    for message in step["messages"]:
+                    for index, message in enumerate(step["messages"]):
+                        # Between messages, stop for a client frame (an ack for
+                        # one just sent) or a due heartbeat, after at least one
+                        # message so frames cannot starve delivery. Nothing is
+                        # sent once the token expires. What is left goes next pass.
+                        if token_exp and time.time() >= token_exp:
+                            break
+                        if index and (
+                            not frames.empty()
+                            or stopped is not None
+                            or time.monotonic() - last_beat >= HEARTBEAT_SECONDS
+                        ):
+                            break
                         await send({"type": "message", "message": message})
                         sent.add(message["id"])
                     backlog = any(message_id not in sent for message_id in step["queued"])

@@ -161,47 +161,55 @@ function AgentPanel({
   // detail so it shows even when the panel opened on an ended session.
   const [history, setHistory] = useState<AgentMessage[] | null>(null)
   const panel = useRef<HTMLElement>(null)
-  // Each load gets a number; a reply from an older load is ignored, so a late
-  // offline answer cannot overwrite a newer live one (or the reverse).
-  const generation = useRef(0)
+  // One load at a time, detail and offline history together, so replies are
+  // applied in order however slow they are. A load asked for while one runs
+  // (a refresh tick, or after a send) runs once when it finishes.
+  const loading = useRef(false)
+  const again = useRef(false)
   // The idempotency key of a send that has not succeeded yet. Retrying the same
   // text and mode reuses it, so a send whose reply was lost is not queued twice.
   const pending = useRef<{ key: string; id: string } | null>(null)
 
-  const load = useCallback(() => {
-    const current = ++generation.current
-    const latest = () => current === generation.current
-    agentsApi
-      .getAgent(sessionId)
-      .then((d) => {
-        if (!latest()) return
-        setDetail(d)
-        setHistory(null)
-        setOffline(false)
-        setError(null)
-      })
-      .catch((e: Error) => {
-        if (!latest()) return
-        if (!e.message.includes("404")) {
-          setError(e.message)
-          return
+  const load = useCallback(async () => {
+    if (loading.current) {
+      again.current = true
+      return
+    }
+    loading.current = true
+    try {
+      do {
+        again.current = false
+        try {
+          const d = await agentsApi.getAgent(sessionId)
+          setDetail(d)
+          setHistory(null)
+          setOffline(false)
+          setError(null)
+        } catch (e) {
+          const text = e instanceof Error ? e.message : String(e)
+          if (!text.includes("404")) {
+            setError(text)
+            continue
+          }
+          // Offline: sending stops, and delivery history keeps updating
+          // (queued messages turn Expired) from the history endpoint.
+          setOffline(true)
+          setError("This agent is no longer live.")
+          try {
+            setHistory(await agentsApi.getSentMessages(sessionId))
+          } catch {
+            // Keep the history already shown.
+          }
         }
-        // Offline: sending stops, and delivery history keeps updating (queued
-        // messages turn Expired) from the history endpoint.
-        setOffline(true)
-        setError("This agent is no longer live.")
-        agentsApi
-          .getSentMessages(sessionId)
-          .then((messages) => {
-            if (latest()) setHistory(messages)
-          })
-          .catch(() => undefined)
-      })
+      } while (again.current)
+    } finally {
+      loading.current = false
+    }
   }, [sessionId])
 
   // The parent keys this panel by session, so a new selection starts fresh.
   useEffect(() => {
-    load()
+    void load()
     panel.current?.focus()
   }, [load])
   useInterval(load, REFRESH_MS)
@@ -224,7 +232,7 @@ function AgentPanel({
       })
       pending.current = null
       setBody("")
-      load()
+      void load()
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err)
       setSendError(
@@ -240,7 +248,9 @@ function AgentPanel({
   }
 
   const allowed = Boolean(detail?.can_message) && !offline
-  const messages = (offline ? history : detail?.messages) ?? []
+  // Until offline history arrives, keep the messages already loaded.
+  const messages =
+    (offline ? (history ?? detail?.messages) : detail?.messages) ?? []
   return (
     <article
       ref={panel}
@@ -256,7 +266,7 @@ function AgentPanel({
               : " "}
           </p>
           <h2 className="text-lg font-semibold tracking-tight break-words">
-            {detail?.task || (detail ? detail.id : "Loading…")}
+            {detail?.task || detail?.id || (offline ? sessionId : "Loading…")}
           </h2>
         </div>
         <Button
