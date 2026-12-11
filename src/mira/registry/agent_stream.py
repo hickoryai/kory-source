@@ -40,7 +40,6 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from mira.registry.agent_network import (
-    NOTIFIER,
     RENEW_INTERVAL_SECONDS,
     SessionEnded,
     SessionFenced,
@@ -127,7 +126,8 @@ async def agent_stream(ws: WebSocket) -> None:
         return
 
     token_exp = float(claims.get("exp") or 0)
-    entry = NOTIFIER.subscribe(row["id"])
+    notifier = net.notifier
+    entry = notifier.subscribe(row["id"])
     event = entry[1]
     sent: set[str] = set()
     frames: asyncio.Queue[Any] = asyncio.Queue()
@@ -188,7 +188,7 @@ async def agent_stream(ws: WebSocket) -> None:
     except WebSocketDisconnect:
         pass
     finally:
-        NOTIFIER.unsubscribe(row["id"], entry)
+        notifier.unsubscribe(row["id"], entry)
         reader.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await reader

@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from mira.registry.agent_network import MAX_BODY, MODES, get_network, person_key
+from mira.registry.agent_network import MAX_BODY, MODES, get_network
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 
 router = APIRouter(prefix="/api/registry", tags=["agents"])
@@ -98,7 +98,7 @@ def agent_settings(request: Request) -> dict:
     net = get_network()
     return {
         "personal": net.preferences(user.username),
-        "members": [m for m in _members() if m != person_key(user.username)],
+        "members": [m for m in _members() if m != user.username],
         "organization": {"allow_all": net.org_allows_all(), "can_edit": bool(user.is_admin)},
     }
 

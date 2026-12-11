@@ -7,9 +7,11 @@ one test are isolated the way two organizations' deployments are.
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 
+import anyio
 import jwt
 import pytest
 from fastapi import FastAPI
@@ -151,9 +153,29 @@ def register(src: Source, tok: str, **meta) -> dict:
     return src.ok(tok, "register_agent_session", **meta)
 
 
-def frames_until(ws, kind: str, limit: int = 20) -> dict:
+def receive_within(ws, seconds: float) -> dict:
+    """The next frame, or a test failure once ``seconds`` pass without one."""
+
+    async def receive():
+        with anyio.fail_after(seconds):
+            return await ws._send_rx.receive()
+
+    try:
+        message = ws.portal.call(receive)
+    except TimeoutError:
+        raise AssertionError(f"no frame within {seconds} s") from None
+    ws._raise_on_close(message)
+    return json.loads(message["text"])
+
+
+def frames_until(ws, kind: str, limit: int = 20, *, seconds: float = 10.0) -> dict:
+    """The next frame of ``kind``, failing after ``limit`` frames or ``seconds``."""
+    deadline = time.monotonic() + seconds
     for _ in range(limit):
-        frame = ws.receive_json()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        frame = receive_within(ws, remaining)
         if frame["type"] == kind:
             return frame
     raise AssertionError(f"no {kind} frame")
@@ -545,11 +567,15 @@ def test_an_open_stream_keeps_the_session_live(source, monkeypatch):
         source.clock.now += SESSION_TTL_SECONDS - 1
         expected = source.clock.now + SESSION_TTL_SECONDS
         # A heartbeat sent before the clock moved may still be in flight; the next
-        # ones renew from the new time.
-        beats = [frames_until(ws, "heartbeat")["expires_at"]]
-        while beats[-1] != expected and len(beats) < 20:
-            beats.append(frames_until(ws, "heartbeat")["expires_at"])
-        assert beats[-1] == expected, beats
+        # ones renew from the new time. One deadline bounds the whole wait.
+        deadline = time.monotonic() + 10.0
+        beats: list[float] = []
+        while not beats or beats[-1] != expected:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, f"no heartbeat expiring at {expected}; got {beats}"
+            frame = receive_within(ws, remaining)
+            if frame["type"] == "heartbeat":
+                beats.append(frame["expires_at"])
     source.clock.now += SESSION_TTL_SECONDS - 1
     assert [s["id"] for s in source.net.live_sessions()] == ["streaming"]
 
@@ -697,14 +723,105 @@ def test_dashboard_detail_for_a_missing_session_is_404(source):
 def test_actor_person_rules():
     from mira.registry.agent_network import person_of
 
-    assert person_of(Actor("human", "p@example.com")) == "p@example.com"
+    accounts = {"p@example.com", "Jordan"}
+    assert person_of(Actor("human", "p@example.com"), accounts) == "p@example.com"
     assert person_of(Actor("agent", "a", "m", owner="p@example.com")) == "p@example.com"
-    assert person_of(Actor("agent", "a", "m")) == ""
-    # An issuer that signs its own user id as sub names the person in owner.
-    assert person_of(Actor("human", "user-id-1", owner="P@Example.com")) == "p@example.com"
-    assert person_of(Actor("agent", "user-id-1", "m", owner=" P@Example.COM ")) == "p@example.com"
-    # A non-email identity is kept as given.
-    assert person_of(Actor("human", "Jordan")) == "Jordan"
+    assert person_of(Actor("agent", "a", "m"), accounts) == ""
+    # An issuer that signs its own user id as sub names the person in owner,
+    # in whatever case; it resolves to the one matching account.
+    assert (
+        person_of(Actor("human", "user-id-1", owner="P@Example.com"), accounts) == "p@example.com"
+    )
+    assert (
+        person_of(Actor("agent", "user-id-1", "m", owner=" P@Example.COM "), accounts)
+        == "p@example.com"
+    )
+    assert person_of(Actor("human", "jordan"), accounts) == "Jordan"
+    # No account: kept as given, never rewritten.
+    assert person_of(Actor("agent", "a", "m", owner="Q@Example.com"), accounts) == "Q@Example.com"
+
+
+def test_case_distinct_accounts_stay_separate(source):
+    """Two dashboard accounts that differ only by case are two people."""
+    upper, lower = "Twin@example.com", "twin@example.com"
+    source.members.update({upper, lower})
+    tok = source.token("agent", "agent-l", owner=lower)
+    register(source, tok, session_id="twin-l")
+    source.net.set_preferences(lower, allow_team=False, grants=[])
+    source.net.set_preferences(upper, allow_team=True, grants=[])
+    assert source.net.preferences(lower)["allow_team"] is False  # not overwritten
+    other = source.token("human", upper)
+    assert "not granted" in source.err(other, "send_agent_message", to="twin-l", body="x")
+    # A claim in a third spelling matches neither account.
+    third = source.token("agent", "agent-t", owner="TWIN@example.com")
+    assert "not granted" in source.err(third, "send_agent_message", to="twin-l", body="x")
+    source.ok(source.token("human", lower), "send_agent_message", to="twin-l", body="mine")
+
+
+def test_team_access_by_default_needs_an_owner_with_a_dashboard_account(source):
+    source.members.update({"teammate@example.com", "member@example.com"})
+    teammate = source.token("human", "teammate@example.com")
+    standalone = source.token("agent", "agent-s", owner="no-account@example.com")
+    register(source, standalone, session_id="standalone")
+    member = source.token("agent", "agent-m", owner="member@example.com")
+    register(source, member, session_id="member-owned")
+    # The owner without an account could never turn the default off, so it does not apply.
+    assert "not granted" in source.err(teammate, "send_agent_message", to="standalone", body="x")
+    source.ok(teammate, "send_agent_message", to="member-owned", body="x")
+    # An explicit choice still counts for an owner without an account.
+    source.net.set_preferences("no-account@example.com", allow_team=True, grants=[])
+    source.ok(teammate, "send_agent_message", to="standalone", body="x")
+
+
+def test_messages_are_keyed_by_the_sender_kind_and_sub(source):
+    """An agent whose sub equals a person's username is a different sender."""
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    register(source, tok, session_id="target")
+    person = source.token("human", "person@example.com")
+    lookalike = source.token("agent", "person@example.com", owner="person@example.com")
+    mine = source.ok(person, "send_agent_message", to="target", body="private", message_id="k-1")
+    theirs = source.ok(lookalike, "send_agent_message", to="target", body="other", message_id="k-1")
+    assert theirs["id"] != mine["id"]  # separate idempotency namespaces
+    seen = source.ok(lookalike, "get_agent_message_status", message_ids=[mine["id"]])
+    assert seen["items"] == []
+    assert source.ok(person, "get_agent_message_status", message_ids=[mine["id"]])["items"]
+
+
+def test_a_concurrent_retry_returns_the_first_message(source, monkeypatch):
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    register(source, tok, session_id="target")
+    sender = Actor("human", "person@example.com")
+    first = source.net.send(sender, {"to": "target", "body": "hi", "message_id": "k-1"})
+    # The retry's lookup runs before the first request committed, so it inserts too.
+    real = source.net._sent
+    calls = []
+
+    def racing(*args):
+        calls.append(args)
+        return None if len(calls) == 1 else real(*args)
+
+    monkeypatch.setattr(source.net, "_sent", racing)
+    again = source.net.send(sender, {"to": "target", "body": "hi", "message_id": "k-1"})
+    assert again["id"] == first["id"] and len(calls) == 2
+
+
+def test_a_send_wakes_an_open_stream_without_waiting_for_the_poll(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    source.members.add("person@example.com")
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    reg = register(source, tok, session_id="woken")
+    with source.stream(tok, "woken", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        sent = source.ok(
+            source.token("human", "person@example.com"),
+            "send_agent_message",
+            to="woken",
+            body="now",
+        )
+        assert frames_until(ws, "message", seconds=5)["message"]["id"] == sent["id"]
 
 
 def test_a_gateway_session_is_owned_by_the_signed_in_person(source):

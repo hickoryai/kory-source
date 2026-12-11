@@ -20,8 +20,11 @@ Identity comes only from the verified token, never from a request body:
   Sign `owner` with the identity the person signs in to this dashboard with,
   because grants, team access and the owner filter are keyed by it. A
   gateway that signs its own user id as `sub` must therefore put the person's
-  sign-in identity in `owner`. An email address matches in any case: Source
-  compares it lowercased, as Google sign-in stores it. An agent token without
+  sign-in identity in `owner`. A claim names the dashboard account with
+  exactly that username, or else the one account it equals ignoring case (an
+  issuer may sign an email in another case than Google sign-in stored it).
+  Two accounts that differ only by case stay two people, and a claim matching
+  neither exactly is kept as given. An agent token without
   `owner` still registers, as an *unowned* session shown as "Unknown owner";
   that is the fallback for an issuer that cannot name a person.
 - **A sender** is judged as its person by the same rule, so an agent never has
@@ -107,8 +110,11 @@ second. A message on the same instance arrives at once.
 - Acknowledgement is idempotent. The first outcome is kept, and a repeated or
   contrary acknowledgement returns the stored one.
 - A sender that retries `send_agent_message` with the same `message_id` gets
-  the first message back. No second message is queued. Reusing a
-  `message_id` for a different body, mode or recipient is refused.
+  the first message back, even when the retry races the first request. No
+  second message is queued. Reusing a `message_id` for a different body, mode
+  or recipient is refused. A sender is its token's `kind` and `sub` together:
+  only that sender reads its messages' status, and its `message_id`s are its
+  own.
 - Statuses: `queued`, `accepted`, `rejected` (with the router's `reason`)
   and `expired`. A message expires when it is not acknowledged within
   24 hours or its recipient session ends.
@@ -132,7 +138,9 @@ each row says whether the caller may message it.
 Members manage their own preferences in **Settings → Agent Settings →
 Communication Preferences**. Team access starts on, with no grants: a member
 who never saved preferences lets every team member reach their agents. An
-owner who turns it off keeps it off. Only a
+owner who turns it off keeps it off. The default needs an owner with a
+dashboard account, who can turn it off; a session owned by someone without
+one gets team access only from a saved choice. Only a
 dashboard administrator can change the organization override. Turning the
 override on or off never changes anyone's saved preferences, so turning it
 off restores them.

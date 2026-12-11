@@ -14,8 +14,10 @@ Identity always comes from the verified caller, never from a request body:
   its owner's permissions and never more. Its own identity (kind, ``sub``,
   model, session) travels with every message it sends.
 - A dashboard username, a human token ``sub`` and an ``owner`` claim are the
-  same identity (see ``FORK.md``), compared as ``person_key``: an email
-  address in any case matches the lowercased one Google sign-in stores.
+  same identity (see ``FORK.md``). A claim resolves to the dashboard account
+  with exactly that username, else to the one account it matches ignoring
+  case (an issuer may sign an email in another case than Google sign-in
+  stored), else it is kept as given. Stored keys are always exact.
 
 Session binding: registering returns a ``lease``. Renew, close, receive and
 acknowledge need the registering token's ``sub`` and the current lease.
@@ -45,7 +47,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from mira.registry.access import session_subject
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 
 logger = logging.getLogger(__name__)
@@ -121,26 +122,34 @@ class SessionEnded(NotFound):
     """The session is closed or expired. Register the same address again."""
 
 
-def person_key(value: str) -> str:
-    """One person's key wherever people are compared: owners, senders, grants, members.
+def resolve_person(value: str, accounts: Iterable[str]) -> str:
+    """The dashboard account a person claim names, or the claim as given.
 
-    An email address is lowercased, the form Google sign-in stores as the
-    dashboard username, so an issuer that signs ``owner`` in another case still
-    names the same person. Any other identity is kept as given, trimmed.
+    An exact username wins. Otherwise the one account equal to the claim
+    ignoring case: an issuer may sign an email in another case than sign-in
+    stored it. Two accounts that differ only by case are never folded
+    together; such a claim stays as given and matches neither.
     """
     value = (value or "").strip()
-    return session_subject(value) or value
+    if not value:
+        return ""
+    accounts = set(accounts)
+    if value in accounts:
+        return value
+    folded = value.casefold()
+    matches = [a for a in accounts if a.casefold() == folded]
+    return matches[0] if len(matches) == 1 else value
 
 
-def person_of(actor: Actor) -> str:
-    """The person a caller acts for, as a ``person_key``.
+def person_of(actor: Actor, accounts: Iterable[str] = ()) -> str:
+    """The person a caller acts for, resolved against ``accounts``.
 
     The token's ``owner`` claim when its issuer named one, for either kind: a
     gateway signs its own user id as ``sub`` and the person's sign-in identity
     as ``owner``. Otherwise a human's ``sub`` (a dashboard username, or a
     standalone human token). An agent token without ``owner`` has no person.
     """
-    return person_key(actor.owner or (actor.sub if actor.is_human else ""))
+    return resolve_person(actor.owner or (actor.sub if actor.is_human else ""), accounts)
 
 
 def lease_digest(lease: str) -> str:
@@ -155,7 +164,7 @@ def _dashboard_members() -> set[str]:
         return set()
     if _app_db is None:
         return set()
-    return {person_key(u.username) for u in _app_db.list_users()}
+    return {u.username for u in _app_db.list_users()}
 
 
 class Notifier:
@@ -358,7 +367,7 @@ class AgentNetwork:
         if meta["parent_session"]:
             meta["parent_session"] = _address(meta["parent_session"], "parent_session")
         meta["client"] = meta["client"] or actor.client
-        owner = person_of(actor)
+        owner = self.person(actor)
         lease = secrets.token_urlsafe(32)
         now = self.clock()
         expires = now + SESSION_TTL_SECONDS
@@ -444,7 +453,7 @@ class AgentNetwork:
         if not isinstance(lease, str) or not lease:
             raise RegistryError("lease is required")
         row = self._get_session(address)
-        if row is None or row["sub"] != actor.sub or row["owner"] != person_of(actor):
+        if row is None or row["sub"] != actor.sub or row["owner"] != self.person(actor):
             raise NotFound(f"no agent session {address} for this caller")
         if not hmac.compare_digest(row["lease_sha256"], lease_digest(lease)):
             raise SessionFenced("this session was replaced by a newer registration")
@@ -509,10 +518,10 @@ class AgentNetwork:
         """Live sessions in this organization, each with whether ``sender`` may message it."""
         args = args or {}
         filters = {name: _text(args, name) for name in ("owner", "workstation", "repo", "ticket")}
-        filters["owner"] = person_key(filters["owner"])
         query = _text(args, "query").lower()
         org = self.org_allows_all()
-        members = None
+        members = self.members()
+        filters["owner"] = resolve_person(filters["owner"], members)
         items = []
         for row in self.live_sessions():
             if any(value and row[name] != value for name, value in filters.items()):
@@ -522,8 +531,6 @@ class AgentNetwork:
                 for name in ("id", "task", "repo", "ticket", "pr", "owner", "workstation")
             ):
                 continue
-            if members is None:
-                members = self.members()
             decision = self.decide(sender, row, org=org, members=members)
             items.append({**self.public_session(row), "can_message": decision.allowed})
         return {"items": items, "organization_allows_all": org}
@@ -559,7 +566,8 @@ class AgentNetwork:
     ) -> Decision:
         if org if org is not None else self.org_allows_all():
             return Decision(True, "organization")
-        person = person_of(sender)
+        team = members if members is not None else self.members()
+        person = person_of(sender, team)
         owner = recipient["owner"]
         if not owner:
             if sender.sub == recipient["sub"] and sender.kind == recipient["actor_kind"]:
@@ -569,42 +577,55 @@ class AgentNetwork:
             return Decision(True, "owner")
         if not person:
             return Decision(False, "denied")
-        prefs = self.preferences(owner)
-        if person in prefs["grants"]:
+        if person in self._grants(owner):
             return Decision(True, "grant")
-        if not prefs["allow_team"]:
+        saved = self._saved_allow_team(owner)
+        # The default applies only to an owner with a dashboard account, who can
+        # turn it off; a standalone token's owner without one gets no team access.
+        allow_team = saved if saved is not None else (DEFAULT_ALLOW_TEAM and owner in team)
+        if not allow_team:
             return Decision(False, "denied")
-        team = members if members is not None else self.members()
         if person in team:
             return Decision(True, "team")
         return Decision(False, "denied")
 
-    def preferences(self, person: str) -> dict:
-        person = person_key(person)
+    def person(self, actor: Actor) -> str:
+        """The caller's person, resolved against this instance's dashboard accounts."""
+        return person_of(actor, self.members())
+
+    def _saved_allow_team(self, person: str) -> bool | None:
         rows = self.db.execute(
             "SELECT allow_team FROM registry_agent_comm_prefs WHERE person = ?", (person,)
         )
-        grants = self.db.execute(
+        return bool(rows[0][0]) if rows else None
+
+    def _grants(self, person: str) -> list[str]:
+        rows = self.db.execute(
             "SELECT grantee FROM registry_agent_comm_grants WHERE person = ? ORDER BY grantee",
             (person,),
         )
+        return [g[0] for g in rows]
+
+    def preferences(self, person: str) -> dict:
+        """A signed-in person's own preferences, as the settings page shows them."""
+        saved = self._saved_allow_team(person)
         return {
             "person": person,
             # No saved row: team access is on until the person turns it off.
-            "allow_team": bool(rows[0][0]) if rows else DEFAULT_ALLOW_TEAM,
-            "grants": [g[0] for g in grants],
+            "allow_team": saved if saved is not None else DEFAULT_ALLOW_TEAM,
+            "grants": self._grants(person),
         }
 
     def set_preferences(self, person: str, *, allow_team: bool, grants: Iterable[str]) -> dict:
         """Replace one person's own preferences. Saved even while the override is on."""
-        person = person_key(person)
+        person = (person or "").strip()
         if not person:
             raise Forbidden("preferences belong to a signed-in person")
         cleaned: set[str] = set()
         for grantee in grants:
             if not isinstance(grantee, str) or not grantee.strip():
                 raise RegistryError("each grant names a team member")
-            grantee = person_key(grantee)
+            grantee = grantee.strip()
             if len(grantee) > MAX_FIELD:
                 raise RegistryError("a grant is too long")
             if grantee != person:
@@ -660,7 +681,7 @@ class AgentNetwork:
             return ""
         address = _address(requested, "from_session")
         row = self._get_session(address)
-        if row is None or row["sub"] != sender.sub or row["owner"] != person_of(sender):
+        if row is None or row["sub"] != sender.sub or row["owner"] != self.person(sender):
             raise Forbidden("from_session must be a session this caller registered")
         return address
 
@@ -684,22 +705,58 @@ class AgentNetwork:
         client_id = _address(client_id, "message_id") if client_id not in (None, "") else ""
         from_session = self._sender_session(sender, args.get("from_session"))
         now = self.clock()
+        sender_owner = self.person(sender)
+        try:
+            row = self._queue(sender, sender_owner, to, mode, body, client_id, from_session, now)
+        except Exception as exc:
+            from mira.registry.db import is_unique_violation
+
+            # A concurrent retry with the same message_id inserted first.
+            if not (client_id and is_unique_violation(exc)):
+                raise
+            existing = self._sent(sender, client_id, to, body, mode)
+            if existing is None:
+                raise
+            return existing
+        if row.get("_existing"):
+            return row["message"]
+        self.notifier.notify(to)
+        return self.public_message(row)
+
+    def _sent(self, sender: Actor, client_id: str, to: str, body: str, mode: str) -> dict | None:
+        """This sender's earlier message under ``client_id``, if it is the same message."""
+        rows = self.db.execute(
+            f"SELECT {_M} FROM registry_agent_messages "
+            "WHERE sender_kind = ? AND sender_sub = ? AND client_message_id = ?",
+            (sender.kind, sender.sub, client_id),
+        )
+        if not rows:
+            return None
+        existing = self._message_row(rows[0])
+        if (
+            existing["recipient_session"] != to
+            or existing["body"] != body
+            or existing["mode"] != mode
+        ):
+            raise RegistryError("message_id was already used for another message")
+        return self.public_message(existing)
+
+    def _queue(
+        self,
+        sender: Actor,
+        sender_owner: str,
+        to: str,
+        mode: str,
+        body: str,
+        client_id: str,
+        from_session: str,
+        now: float,
+    ) -> dict:
         with self.db.transaction():
             if client_id:
-                rows = self.db.execute(
-                    f"SELECT {_M} FROM registry_agent_messages "
-                    "WHERE sender_sub = ? AND client_message_id = ?",
-                    (sender.sub, client_id),
-                )
-                if rows:
-                    existing = self._message_row(rows[0])
-                    if (
-                        existing["recipient_session"] != to
-                        or existing["body"] != body
-                        or existing["mode"] != mode
-                    ):
-                        raise RegistryError("message_id was already used for another message")
-                    return self.public_message(existing)
+                existing = self._sent(sender, client_id, to, body, mode)
+                if existing is not None:
+                    return {"_existing": True, "message": existing}
             recipient = self._get_session(to)
             if recipient is None or recipient["status"] != "live" or recipient["expires_at"] <= now:
                 raise NotFound(f"no live agent session {to}")
@@ -713,7 +770,7 @@ class AgentNetwork:
                 "recipient_owner": recipient["owner"],
                 "sender_kind": sender.kind,
                 "sender_sub": sender.sub,
-                "sender_owner": person_of(sender),
+                "sender_owner": sender_owner,
                 "sender_model": sender.model,
                 "sender_session": from_session,
                 "sender_client": sender.client,
@@ -732,8 +789,7 @@ class AgentNetwork:
                 f"VALUES ({', '.join('?' * len(_MESSAGE_COLUMNS))})",
                 tuple(row[c] for c in _MESSAGE_COLUMNS),
             )
-        self.notifier.notify(to)
-        return self.public_message(row)
+        return row
 
     def deliverable(self, session_id: str, *, exclude: Iterable[str] = ()) -> list[dict]:
         """Queued messages for a session, oldest first, marked as delivered once more.
@@ -807,7 +863,11 @@ class AgentNetwork:
         items = []
         for message_id in ids:
             message = self._get_message(message_id)
-            if message is not None and message["sender_sub"] == actor.sub:
+            if (
+                message is not None
+                and message["sender_sub"] == actor.sub
+                and message["sender_kind"] == actor.kind
+            ):
                 items.append(self.public_message(message))
         return {"items": items}
 

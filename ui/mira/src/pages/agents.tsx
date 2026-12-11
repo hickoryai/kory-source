@@ -142,6 +142,9 @@ function AgentPanel({
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
   const panel = useRef<HTMLElement>(null)
+  // The idempotency key of a send that has not succeeded yet. Retrying the same
+  // text and mode reuses it, so a send whose reply was lost is not queued twice.
+  const pending = useRef<{ key: string; id: string } | null>(null)
 
   const load = useCallback(() => {
     agentsApi
@@ -171,12 +174,18 @@ function AgentPanel({
     if (!body.trim() || !detail?.can_message) return
     setSending(true)
     setSendError(null)
+    const text = body.trim()
+    const key = `${mode}\n${text}`
+    if (pending.current?.key !== key) {
+      pending.current = { key, id: newMessageId() }
+    }
     try {
       await agentsApi.sendAgentMessage(sessionId, {
-        body: body.trim(),
+        body: text,
         mode,
-        message_id: newMessageId(),
+        message_id: pending.current.id,
       })
+      pending.current = null
       setBody("")
       load()
     } catch (err) {

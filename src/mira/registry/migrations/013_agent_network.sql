@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS registry_agent_messages (
     expires_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS registry_agent_messages_client
-    ON registry_agent_messages (sender_sub, client_message_id);
+    ON registry_agent_messages (sender_kind, sender_sub, client_message_id);
 CREATE INDEX IF NOT EXISTS registry_agent_messages_inbox
     ON registry_agent_messages (recipient_session, status);
 -- A person's communication preferences. A missing row means team access on
