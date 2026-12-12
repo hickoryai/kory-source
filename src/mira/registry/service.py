@@ -376,6 +376,10 @@ class _ConcurrentInsert(Exception):
     """Another writer inserted the same source row first; retry the item."""
 
 
+# A tracker ticket key such as ``ENG-123``; registry ids never match (they hold ``_``).
+_TICKET_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9]*-[0-9]+$")
+
+
 def new_id(prefix: str = "reg_") -> str:
     return prefix + secrets.token_hex(6)
 
@@ -4403,6 +4407,25 @@ class Registry:
         if not rows:
             raise NotFound(f"no imported work for ticket {ticket}")
         return rows[0]
+
+    def work_id_for(self, key: str, access: AccessContext | None = None) -> str:
+        """The work id a Work page address names: a ticket key in any case, else the id itself.
+
+        ``/work/eng-123`` names the work for ticket ``ENG-123``. When more than one work
+        item names the ticket, the imported one wins, then live over retired, then the oldest.
+        """
+        if not _TICKET_KEY.match(key):
+            return key
+        rows = self._select_visible(
+            access,
+            "kind = 'work' AND UPPER(ticket) = ? ORDER BY "
+            "CASE WHEN source_system <> '' THEN 0 ELSE 1 END, "
+            "CASE WHEN status = 'retired' THEN 1 ELSE 0 END, created_at, id",
+            (key.upper(),),
+        )
+        if not rows:
+            raise NotFound(f"no work for ticket {key.upper()}")
+        return rows[0]["id"]
 
     def sync_status(self, source_system: str, access: AccessContext | None = None) -> dict:
         """Counts by sync status over rows the caller may see; others are not counted."""

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { useNavigate, useParams } from "react-router"
 import { Bot, CircleHelp, UserRound } from "lucide-react"
 
+import { DecisionDetail, StatusPill } from "@/components/dashboard/decision-detail"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -14,10 +15,16 @@ import {
 } from "@/components/ui/select"
 import { registryApi, type DecisionQuery, type RegistryObject } from "@/lib/api/registry"
 import { useAuth } from "@/lib/auth"
+import {
+  STATUS_LABELS,
+  decidedAt,
+  easternDate,
+  shortRepo,
+} from "@/lib/decision-format"
 import { decisionPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
-import { ROBOT, whoOf, type Who } from "@/lib/who"
+import { whoOf, type Who } from "@/lib/who"
 
 // Kory Source Decisions page (fork-owned; see FORK.md). One searchable list of
 // every decision, with who decided each.
@@ -28,15 +35,9 @@ const CLAIM_KINDS = ["decision", "rule", "constraint", "requirement"]
 const ALL = "all"
 
 const STATUS_OPTIONS = [
-  { value: "recorded", label: "Live" },
-  { value: "superseded", label: "Superseded" },
-  { value: "retired", label: "Retired" },
+  ...Object.entries(STATUS_LABELS).map(([value, label]) => ({ value, label })),
   { value: ALL, label: "Any status" },
 ]
-const STATUS_LABELS: Record<string, string> = Object.fromEntries(
-  STATUS_OPTIONS.filter((o) => o.value !== ALL).map((o) => [o.value, o.label]),
-)
-
 // The Bot filter matches the Bot column; its values are the API's `who` filter.
 const BOT_OPTIONS = [
   { value: ALL, label: "Anyone" },
@@ -44,22 +45,6 @@ const BOT_OPTIONS = [
   { value: "person", label: "No (people)" },
   { value: "unknown", label: "Unknown" },
 ]
-
-const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium"
-const PILL_STYLES: Record<string, string> = {
-  neutral: "bg-muted text-foreground",
-  ok: "bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-400",
-  old: "bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400",
-}
-
-function Pill({ tone, children }: { tone: keyof typeof PILL_STYLES; children: React.ReactNode }) {
-  return <span className={cn(PILL, PILL_STYLES[tone])}>{children}</span>
-}
-
-function StatusPill({ status }: { status: string }) {
-  const tone = status === "recorded" ? "ok" : "old"
-  return <Pill tone={tone}>{STATUS_LABELS[status] ?? status}</Pill>
-}
 
 /** Bot yes/no for the Bot column; an author nobody recorded is neither. */
 const BOT_LABELS: Record<Who["kind"], string> = { agent: "Yes", person: "No", unknown: "Unknown" }
@@ -96,26 +81,6 @@ function BotCell({ who }: { who: Who }) {
 
 function AuthorCell({ who }: { who: Who }) {
   return <span className={cn(who.kind === "unknown" && "text-muted-foreground")}>{who.name}</span>
-}
-
-const EASTERN_DATE = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York",
-  month: "short",
-  day: "numeric",
-  year: "numeric",
-})
-
-/** When the claim was made: the source's own time for imported history. */
-function decidedAt(obj: RegistryObject): number {
-  return obj.source_created_at && obj.source_created_at > 0 ? obj.source_created_at : obj.created_at
-}
-
-function easternDate(epoch: number): string {
-  return epoch > 0 ? EASTERN_DATE.format(new Date(epoch * 1000)) : "Unknown date"
-}
-
-function shortRepo(repo: string): string {
-  return repo.includes("/") ? repo.split("/").slice(1).join("/") : repo
 }
 
 function metaLine(obj: RegistryObject): string {
@@ -430,231 +395,5 @@ export function DecisionsPage() {
         </div>
       </div>
     </div>
-  )
-}
-
-function SectionTitle({ children }: { children: React.ReactNode }) {
-  return (
-    <h3 className="mt-4 mb-1.5 text-xs font-medium tracking-wide text-muted-foreground uppercase">
-      {children}
-    </h3>
-  )
-}
-
-function sourceLabel(obj: RegistryObject): string {
-  if (obj.source_system) return `${obj.source_system} source`
-  if (obj.session) return "Session"
-  return "Source"
-}
-
-function prLinks(obj: RegistryObject): { href: string; label: string }[] {
-  const raw = (obj.pr || "").trim()
-  if (!raw) return []
-  const out: { href: string; label: string }[] = []
-  for (const part of raw.split(/[\s,]+/).filter(Boolean)) {
-    const url = part.match(/^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/(\d+)/)
-    if (url) {
-      out.push({ href: part, label: `${shortRepo(url[1])} #${url[2]}` })
-      continue
-    }
-    const ref = part.match(/^(?:([\w.-]+\/[\w.-]+))?#?(\d+)$/)
-    const repo = ref?.[1] || obj.repo
-    if (ref && repo) {
-      out.push({ href: `https://github.com/${repo}/pull/${ref[2]}`, label: `${shortRepo(repo)} #${ref[2]}` })
-    }
-  }
-  return out
-}
-
-function whoSentence(obj: RegistryObject, date: string): string {
-  const who = whoOf(obj)
-  if (who.kind === "person") return `${who.name} decided this on ${date}.`
-  if (who.kind === "agent") return `${ROBOT} ${who.name} inferred this on ${date}.`
-  return `Recorded on ${date}. Who said it is not known.`
-}
-
-function historyLine(node: RegistryObject, isCurrent: boolean): string {
-  const date = easternDate(decidedAt(node))
-  const who = whoOf(node)
-  const status = STATUS_LABELS[node.status] ?? node.status
-  if (isCurrent) {
-    const verb =
-      who.kind === "person"
-        ? `${who.name} decided this`
-        : who.kind === "agent"
-          ? `${ROBOT} ${who.name} inferred this`
-          : "This was recorded"
-    return `${date} · ${verb}. ${status}.`
-  }
-  const verb =
-    who.kind === "person"
-      ? `${who.name} decided`
-      : who.kind === "agent"
-        ? `${ROBOT} ${who.name} inferred`
-        : "Someone recorded"
-  return `${date} · ${verb} “${node.title}.” ${status}.`
-}
-
-function DecisionDetail({
-  objectId,
-  isAdmin,
-  onChanged,
-}: {
-  objectId: string
-  isAdmin: boolean
-  onChanged: () => void
-}) {
-  const detail = useAsync(() => registryApi.detail(objectId), [objectId])
-  const chain = useAsync(() => registryApi.chain(objectId), [objectId])
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState<string | null>(null)
-
-  const act = async (action: () => Promise<string | null>) => {
-    setBusy(true)
-    setMessage(null)
-    try {
-      const failure = await action()
-      if (failure) setMessage(failure)
-      else onChanged()
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : "Request failed")
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const decide = (action: "confirm" | "retire") =>
-    act(async () => {
-      const outcome = await registryApi.batchDecision([objectId], action)
-      const failed = outcome.results.find((r) => !r.ok)
-      return failed ? (failed.error ?? `Could not ${action} this record`) : null
-    })
-
-  const copyLink = async () => {
-    const url = `${window.location.origin}${decisionPath(objectId)}`
-    try {
-      await navigator.clipboard.writeText(url)
-      setMessage("Link copied.")
-    } catch {
-      setMessage(url)
-    }
-  }
-
-  if (detail.loading) return <Card className="p-4 text-sm text-muted-foreground">Loading…</Card>
-  if (detail.error || !detail.data) {
-    return <Card className="p-4 text-sm text-destructive">{detail.error ?? "Not found"}</Card>
-  }
-  const obj = detail.data
-  const said = obj.summary || obj.body
-  const extra = obj.summary && obj.body && obj.body !== obj.summary ? obj.body : ""
-  const prs = prLinks(obj)
-  const nodes = chain.data ?? []
-
-  return (
-    <Card className="gap-0 p-4">
-      <div className="flex flex-wrap gap-1.5">
-        <StatusPill status={obj.status} />
-      </div>
-      <h2 className="mt-1.5 mb-1 text-[17px] font-semibold">{obj.title}</h2>
-      <div className="text-xs text-muted-foreground">
-        {obj.id} · confidence {obj.confidence.toFixed(2)}
-      </div>
-
-      <SectionTitle>What it says</SectionTitle>
-      <p className="text-sm whitespace-pre-wrap">{said || "No text recorded."}</p>
-      {extra && <p className="mt-2 text-sm whitespace-pre-wrap text-muted-foreground">{extra}</p>}
-
-      <SectionTitle>Who and when</SectionTitle>
-      <div className="rounded-md bg-muted px-2.5 py-2 text-sm">
-        {whoSentence(obj, easternDate(decidedAt(obj)))}
-        {obj.source_url ? (
-          <>
-            <br />
-            Source:{" "}
-            <a href={obj.source_url} target="_blank" rel="noreferrer" className="text-primary underline">
-              {sourceLabel(obj)}
-            </a>
-          </>
-        ) : obj.session ? (
-          <>
-            <br />
-            Session: <span className="font-mono text-xs">{obj.session}</span>
-          </>
-        ) : null}
-      </div>
-
-      <SectionTitle>History</SectionTitle>
-      {chain.loading && <p className="text-sm text-muted-foreground">Loading…</p>}
-      {chain.error && <p className="text-sm text-destructive">{chain.error}</p>}
-      {nodes.length > 0 && (
-        <ul className="m-0 list-none border-l-2 p-0">
-          {nodes.map((node) => {
-            const current = node.id === obj.id
-            return (
-              <li key={node.id} className="relative pb-3 pl-3.5 text-sm last:pb-0">
-                <span
-                  className={cn(
-                    "absolute top-1 -left-[6px] size-2.5 rounded-full border-2",
-                    current ? "border-green-600 bg-green-600" : "border-muted-foreground bg-card",
-                  )}
-                />
-                {historyLine(node, current)}
-                {!current && <span className="ml-1 font-mono text-xs text-muted-foreground">{node.id}</span>}
-              </li>
-            )
-          })}
-        </ul>
-      )}
-
-      <SectionTitle>Where it lives in code</SectionTitle>
-      {obj.anchors.length === 0 ? (
-        <p className="text-sm text-muted-foreground">Not anchored to code yet.</p>
-      ) : (
-        <div className="space-y-1">
-          {obj.anchors.map((a) => (
-            <code
-              key={a.anchor_id || `${a.path}:${a.qualified_name}`}
-              className="block rounded bg-muted px-2 py-1 text-xs break-words"
-            >
-              {a.path}
-              {a.qualified_name ? ` · ${a.qualified_name}` : ""}
-            </code>
-          ))}
-        </div>
-      )}
-
-      <SectionTitle>Pull requests that cite it</SectionTitle>
-      {prs.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No pull request cites it yet.</p>
-      ) : (
-        <div className="text-sm">
-          {prs.map((pr, i) => (
-            <span key={pr.href}>
-              {i > 0 && " · "}
-              <a href={pr.href} target="_blank" rel="noreferrer" className="text-primary underline">
-                {pr.label}
-              </a>
-            </span>
-          ))}
-        </div>
-      )}
-
-      <div className="mt-4 flex flex-wrap gap-2">
-        {isAdmin && obj.status === "recorded" && whoOf(obj).kind !== "person" && (
-          <Button size="sm" disabled={busy} onClick={() => decide("confirm")}>
-            Confirm as mine
-          </Button>
-        )}
-        {isAdmin && obj.status === "recorded" && (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => decide("retire")}>
-            Retire
-          </Button>
-        )}
-        <Button size="sm" variant="outline" onClick={copyLink}>
-          Copy link
-        </Button>
-      </div>
-      {message && <p className="mt-2 text-xs break-all text-muted-foreground">{message}</p>}
-    </Card>
   )
 }

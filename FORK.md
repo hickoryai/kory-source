@@ -336,7 +336,7 @@ Upstream files touched, and why:
   lifespan.
 - `ui/mira/src/App.tsx` (the `/registry` route) and
   `ui/mira/src/components/dashboard/layout.tsx` (nav item and breadcrumb
-  label).
+  label; a Work ticket's breadcrumb reads its ticket key in upper case).
 
 These files are new and fork-owned:
 
@@ -355,8 +355,13 @@ These files are new and fork-owned:
 - `ui/mira/src/pages/registry.tsx` and `ui/mira/src/lib/api/registry.ts`.
 - `ui/mira/src/pages/decisions.tsx` and `ui/mira/src/lib/decision-links.ts`
   (the Decisions page and its `/decisions/<id>` links).
-- `ui/mira/src/pages/work.tsx` and `ui/mira/src/lib/who.ts` (the Work page and
-  its `/work/<id>` links, and who wrote a record, shared with Decisions).
+- `ui/mira/src/components/dashboard/decision-detail.tsx` and
+  `ui/mira/src/lib/decision-format.ts` (the one decision detail panel and its
+  labels: the Decisions page shows it beside its list, and the Work page
+  slides it in over a ticket).
+- `ui/mira/src/pages/work.tsx` and `ui/mira/src/lib/who.ts` (the Work page,
+  each ticket's page at `/work/<ticket>`, and who wrote a record, shared with
+  Decisions).
 - `docs/registry-conflict-gate.md` (the client contract the hickory-ai
   push hook calls).
 - `tests/test_decision_registry.py`, `tests/test_contradiction_gate.py`, and

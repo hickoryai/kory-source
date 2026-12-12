@@ -445,10 +445,15 @@ async def create_work(body: WorkBody, request: Request) -> dict:
 
 @router.get("/work/{work_id}")
 def work_view(work_id: str, request: Request) -> dict:
-    """``WorkView``. The work, its linked records and its comments say whose agent wrote them."""
+    """``WorkView``. The work, its linked records and its comments say whose agent wrote them.
+
+    ``work_id`` is the work's id or its ticket key in any case (``eng-123``), the
+    address the Work page uses.
+    """
     from mira.registry.provenance import ProvenanceStore
 
     reg, ctx = _reg(), _access(request)
+    work_id = _call(reg.work_id_for, work_id, ctx)
     view = _call(reg.work_view, work_id, ctx)
     deps = view["dependencies"]
     records = [
