@@ -372,8 +372,14 @@ def test_rows_an_older_instance_writes_during_the_deploy_are_caught_up(migrated)
     assert db.execute(
         "SELECT source_id, target_id FROM registry_relationships WHERE id = 'rel_9'"
     ) == [("dec_00000000000e", "dec_00000000000d")]
-    # After the catch-up window the jobs stop reading the old table.
-    assert split.run_locked(db, now=3000.0 + split.CATCH_UP_SECONDS + 1) == {}
+    # After the catch-up window the jobs stop reading the old table. The window
+    # runs from the split's first pass: a takeover that demotes aliases later
+    # does not move it.
+    started = split.split_started(db)
+    assert started > 0
+    db.execute("UPDATE registry_id_aliases SET reason = 'merged_duplicate' WHERE reason = 'split'")
+    assert split.split_started(db) == started
+    assert split.run_locked(db, now=started + split.CATCH_UP_SECONDS + 1) == {}
 
 
 def test_old_ids_and_ticket_case_resolve_to_the_current_record(migrated):
@@ -484,7 +490,7 @@ def test_a_ticket_that_moves_team_keeps_its_old_key(tmp_path):
 
 
 def _split_at(db: RegistryDB) -> float:
-    return float(db.execute("SELECT MIN(created_at) FROM registry_id_aliases")[0][0])
+    return split.split_started(db)
 
 
 def test_the_registry_jobs_run_the_catch_up(migrated):
@@ -544,7 +550,8 @@ def test_a_late_linear_copy_takes_over_hand_made_work_for_its_ticket(migrated):
         source_id="lin-12",
         created_at=2500.0,
     )
-    split.run_locked(db, now=_split_at(db) + 100)
+    counts = split.run_locked(db, now=_split_at(db) + 100)
+    assert counts["merged_duplicates"] == 1  # the hand-made work it displaced
     work = migrated.get("xyz-12")
     assert (work["title"], work["source_system"], work["source_id"]) == (
         "Upload retries (Linear)",

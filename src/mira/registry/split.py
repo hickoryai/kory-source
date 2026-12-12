@@ -248,6 +248,8 @@ def _plan_ids(db: Any, now: float) -> dict[str, int]:
                 won = row[0] == keep[0]
                 aliases.append((row[0], key, "work", SPLIT if won else MERGED))
                 counts["merged_duplicates"] += 0 if won else 1
+            if keep[0] != key:
+                counts["merged_duplicates"] += 1  # the work it displaced
             continue
         keep = _work_winner(group)
         aliases.append((keep[0], key, "work", SPLIT))
@@ -534,6 +536,20 @@ def run(db: Any, *, now: float = 0.0, fresh: bool = False) -> dict[str, Any]:
 CATCH_UP_SECONDS = 2 * 86400.0
 
 
+def split_started(db: Any) -> float:
+    """When the split first ran; nothing it writes later moves this.
+
+    The ledger's time when it has one (callers may leave it 0); else the
+    first alias the migration wrote. Aliases keep their time even when a
+    later takeover changes their reason, so neither can be pushed back.
+    """
+    rows = db.execute("SELECT applied_at FROM registry_schema_migrations WHERE version = 16")
+    if rows and rows[0][0]:
+        return float(rows[0][0])
+    first = db.execute(f"SELECT MIN(created_at) FROM {tables.ALIASES}")
+    return float(first[0][0]) if first and first[0][0] else 0.0
+
+
 def run_locked(db: Any, *, now: float) -> dict[str, Any]:
     """:func:`run` under the migration lock, for startup and the hourly jobs.
 
@@ -545,8 +561,7 @@ def run_locked(db: Any, *, now: float) -> dict[str, Any]:
 
     if not _legacy_exists(db):
         return {}
-    started = db.execute(f"SELECT MIN(created_at) FROM {tables.ALIASES} WHERE reason = ?", (SPLIT,))
-    if started and started[0][0] and now - float(started[0][0]) > CATCH_UP_SECONDS:
+    if now - split_started(db) > CATCH_UP_SECONDS:
         return {}
     with db.transaction():
         if db.server:
