@@ -372,8 +372,10 @@ def test_running_the_split_again_changes_nothing(migrated):
     counts = split.run(db, now=3000.0)
     # Nothing left to copy (the work with no ticket is passed over again), and
     # no new id to rewrite references to.
-    assert counts["finish"] == {"folded": 0, "comments": 0}
-    assert {k: v for k, v in counts.items() if k != "finish"} == {
+    assert counts["finish"] == {"folded": 0}
+    # A comment whose parent is not here is looked at again, and stays waiting.
+    assert counts.get("comments", {"comments": 0}) == {"comments": 0}
+    assert {k: v for k, v in counts.items() if k not in ("finish", "comments")} == {
         "records": {
             "aliased": 0,
             "copied": 0,
@@ -929,3 +931,103 @@ def test_a_moved_ticket_takes_its_pair_keys_along(tmp_path):
     assert reg.db.execute(
         "SELECT source_object_id, pair_key FROM registry_relationship_evidence"
     ) == [("new-3", want)]
+
+
+def test_a_read_only_lookup_of_work_with_no_ticket_is_a_miss(waiting, tmp_path):
+    reader = Registry(RegistryDB(path=str(tmp_path / "r.db"), read_only=True), judge=None)
+    with pytest.raises(NotFound):
+        reader.get(WORK_NO_TICKET)
+    assert WORK_NO_TICKET in [row["id"] for row in split.unmoved(waiting.db)]
+
+
+def test_a_link_from_merged_work_moves_whole_with_the_record_it_names(waiting):
+    """One end was merged before the copy, the other is copied in a record batch."""
+    db = waiting.db
+    assert waiting.get(WORK_COPY)["id"] == "abc-7"  # WORK_COPY is now a merged alias
+    _link(db, "rel_mix", WORK_COPY, CONSTRAINT, "derived_from")
+    after_records = None
+    for step, _, _ in split.run_batches(db, now=SPLIT_AT):
+        if step != "records":
+            break
+        # Read after each record batch, before any reference pass has run.
+        after_records = db.execute(
+            "SELECT source_id, target_id FROM registry_relationships WHERE id = 'rel_mix'"
+        )
+    assert after_records == [("abc-7", "dec_0000000000c1")]
+
+
+def test_a_rewrite_leaves_a_row_another_writer_changed_after_it_was_read(migrated, monkeypatch):
+    """A ticket re-key commits between the rewrite's read and its write."""
+    db = migrated.db
+    _link(db, "rel_x", WORK_COPY, DECISION, "derived_from")
+    looked_up = split._alias_map
+
+    def then_rekeyed(db_: Any, values: Any) -> dict[str, str]:
+        found = looked_up(db_, values)
+        db_.execute(
+            "UPDATE registry_relationship_evidence SET source_object_id = 'xyz-99' "
+            "WHERE id = 'rev_rel_x'"
+        )
+        return found
+
+    monkeypatch.setattr(split, "_alias_map", then_rekeyed)
+    with db.transaction():
+        done = split._by_row(db, "registry_relationship_evidence", "id = ?", ["rev_rel_x"])
+    assert done == {"moved": 0, "folded": 0}
+    assert db.execute(
+        "SELECT source_object_id FROM registry_relationship_evidence WHERE id = 'rev_rel_x'"
+    ) == [("xyz-99",)]
+
+
+def test_late_comments_attach_one_committed_page_at_a_time(migrated, tmp_path):
+    db = migrated.db
+    for n in range(3):
+        db.execute(
+            "INSERT INTO registry_comments (id, source_system, source_id, parent_source_id, "
+            "author, body) VALUES (?, 'linear', ?, 'lin-1', 'Sam', 'Late')",
+            (f"cmt_late{n}", f"c-late{n}"),
+        )
+    other = RegistryDB(path=str(tmp_path / "r.db"))
+
+    def attached() -> int:
+        return other.execute(
+            "SELECT COUNT(*) FROM registry_comments WHERE id LIKE 'cmt_late%' AND parent_id = 'abc-7'"
+        )[0][0]
+
+    seen = []
+    for step, _, counts in split.run_batches(db, now=SPLIT_AT + 10, batch=1):
+        if step == "comments":
+            seen.append((counts["comments"], attached()))
+    assert seen == [(1, 1), (1, 2), (1, 3)]
+
+
+@pytest.mark.parametrize("server", SERVERS)
+def test_a_rewrite_leaves_a_row_another_connection_changed_on_a_server(server, monkeypatch):
+    """The re-key commits on a second connection between the rewrite's read and its write."""
+    with fresh_database(server) as url:
+        db, other = RegistryDB(url=url), RegistryDB(url=url)
+        try:
+            _fill_legacy(db)
+            split.run_locked(db, now=SPLIT_AT)
+            _link(db, "rel_x", WORK_COPY, DECISION, "derived_from")
+            looked_up = split._alias_map
+
+            def then_rekeyed(db_: Any, values: Any) -> dict[str, str]:
+                found = looked_up(db_, values)
+                other.execute(
+                    "UPDATE registry_relationship_evidence SET source_object_id = 'xyz-99' "
+                    "WHERE id = 'rev_rel_x'"
+                )
+                return found
+
+            monkeypatch.setattr(split, "_alias_map", then_rekeyed)
+            with db.transaction():
+                done = split._by_row(db, "registry_relationship_evidence", "id = ?", ["rev_rel_x"])
+            assert done == {"moved": 0, "folded": 0}
+            assert db.execute(
+                "SELECT source_object_id, target_object_id FROM registry_relationship_evidence "
+                "WHERE id = 'rev_rel_x'"
+            ) == [("xyz-99", DECISION)]
+        finally:
+            other.close()
+            db.close()

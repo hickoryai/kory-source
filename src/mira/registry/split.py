@@ -521,14 +521,19 @@ def _alias_map(db: Any, values: Iterable[str]) -> dict[str, str]:
     return out
 
 
-def _named(name: str, columns: list[str], *, one_to_one: bool = False) -> str:
-    """SQL true when any of ``columns`` holds an old id (only a ``split`` one, if asked).
+def _named(name: str, columns: list[str], *, reason: str = "") -> str:
+    """SQL true when any of ``columns`` holds an old id.
+
+    ``reason`` is ``"split"`` for one-to-one aliases only, ``"other"`` for any
+    other (merged or re-keyed), and empty for any alias.
 
     A correlated ``EXISTS`` is one primary-key lookup per value. ``IN (SELECT
     ...)`` is not: once the aliases outgrow Postgres's ``work_mem`` it scans
     them all for every row, so each batch got slower as the copy went on.
     """
-    only = f" AND a.reason = '{SPLIT}'" if one_to_one else ""
+    only = {"": "", "split": f" AND a.reason = '{SPLIT}'", "other": f" AND a.reason <> '{SPLIT}'"}[
+        reason
+    ]
     return " OR ".join(
         f"EXISTS (SELECT 1 FROM {tables.ALIASES} a WHERE a.old_id = {name}.{c}{only})"
         for c in columns
@@ -553,8 +558,13 @@ def _set_based(db: Any, name: str, scope: str, params: list) -> int:
         f"WHERE a.old_id = {name}.{c} AND a.reason = '{SPLIT}'), {c})"
         for c in columns
     )
+    # A row that also names a merged or re-keyed id is left whole for
+    # _by_row: rewriting only its one-to-one column here could take it out of
+    # ``scope`` before its other column is rewritten.
     return db.execute_rowcount(
-        f"UPDATE {name} SET {sets} WHERE ({scope}) AND ({_named(name, columns, one_to_one=True)})",
+        f"UPDATE {name} SET {sets} WHERE ({scope}) "
+        f"AND ({_named(name, columns, reason='split')}) "
+        f"AND NOT ({_named(name, columns, reason='other')})",
         params,
     )
 
@@ -563,7 +573,10 @@ def _by_row(db: Any, name: str, scope: str, params: list) -> dict[str, int]:
     """Rewrite the rows in ``scope`` one at a time, folding a row that would duplicate another.
 
     The rows are read once up front and then addressed by primary key, so a
-    rewrite that changes a key column cannot hide a row from the rest.
+    rewrite that changes a key column cannot hide a row from the rest. Each
+    row is first claimed with an update that matches only while it still holds
+    the values read (which also locks it on a server), so a row another writer
+    changed meanwhile, for example by re-keying a ticket, is left as it wrote it.
     """
     out = {"moved": 0, "folded": 0}
     columns = _ref_columns(name)
@@ -583,8 +596,10 @@ def _by_row(db: Any, name: str, scope: str, params: list) -> dict[str, int]:
         changed = {c: current[row[c]] for c in columns if row[c] in current}
         if not changed:
             continue
-        target = {**row, **changed}
         where = [row[c] for c in pk]
+        if not _claim(db, name, pk, row, [c for c in read if c not in pk]):
+            continue
+        target = {**row, **changed}
         if name == "registry_relationships" and target["source_id"] == target["target_id"]:
             # Two merged work items linked to each other: the link would name one
             # item twice. Its evidence stays, as history of the link.
@@ -609,6 +624,24 @@ def _by_row(db: Any, name: str, scope: str, params: list) -> dict[str, int]:
         db.execute(f"UPDATE {name} SET {sets} WHERE {at_pk}", [*changed.values(), *where])
         out["moved"] += 1
     return out
+
+
+def _claim(db: Any, name: str, pk: tuple[str, ...], row: dict, seen: list[str]) -> bool:
+    """Lock ``row`` by primary key if it still holds the values read for ``seen``."""
+    parts = [f"{c} = ?" for c in pk]
+    values = [row[c] for c in pk]
+    for c in seen:
+        if row[c] is None:
+            parts.append(f"{c} IS NULL")
+        else:
+            parts.append(f"{c} = ?")
+            values.append(row[c])
+    return (
+        db.execute_rowcount(
+            f"UPDATE {name} SET {pk[0]} = {pk[0]} WHERE {' AND '.join(parts)}", values
+        )
+        == 1
+    )
 
 
 def _rewrite(db: Any, name: str, scope: str, params: list, *, by_row: bool) -> dict[str, int]:
@@ -1006,13 +1039,34 @@ def run_batches(
         if _pending(db, name):
             for seconds, counts in _reference_pages(db, name, batch):
                 yield f"references:{name}", seconds, counts
+    # Comments an older instance mirrored after their record moved.
+    yield from _late_comments(db, batch)
     started = time.monotonic()
     with db.transaction():
         folded = _merged_self_links(db)
-        # Comments an older instance mirrored after their record moved.
-        filled = fill_comment_parents(db)
-    yield "finish", time.monotonic() - started, {"folded": folded, "comments": filled}
+    yield "finish", time.monotonic() - started, {"folded": folded}
     _set_state(db, COMPLETED, now + (time.monotonic() - pass_started), only_unset=True)
+
+
+def _late_comments(db: Any, batch: int) -> Iterator[tuple[str, float, dict]]:
+    """Attach comments still waiting for a parent, one committed page of comment ids at a time."""
+    after = ""
+    while True:
+        started = time.monotonic()
+        with db.transaction():
+            ids = [
+                r[0]
+                for r in db.execute(
+                    "SELECT id FROM registry_comments WHERE parent_id = '' "
+                    "AND source_system <> '' AND id > ? ORDER BY id LIMIT ?",
+                    (after, batch),
+                )
+            ]
+            if not ids:
+                return
+            filled = fill_comment_parents(db, f"id IN ({_marks(len(ids))})", ids)
+        yield "comments", time.monotonic() - started, {"comments": filled}
+        after = ids[-1]
 
 
 def run(db: Any, *, now: float = 0.0, batch: int = BATCH) -> dict[str, Any]:
@@ -1174,7 +1228,8 @@ def legacy_view(db: Any, object_id: str) -> tuple[str, tuple] | None:
     else:
         old, legacy, *_ = found[0]
         kind = legacy_kind(str(legacy))
-        if kind not in tables.TABLES:
+        if kind not in tables.TABLES or kind == "work":
+            # Work with no ticket key stays in registry_objects: nothing to read.
             return None
         new_id = new_record_id(old, kind)
     if asked is not None and asked != kind:
