@@ -912,39 +912,51 @@ _CHUNK = 500
 
 
 def _fill_scoped(db: Any, scope: str, params: list) -> int:
-    waiting: dict[tuple[str, str], list[str]] = {}
-    for comment_id, system, parent in db.execute(
-        "SELECT id, source_system, parent_source_id FROM registry_comments "
-        f"WHERE ({scope}) AND parent_id = '' AND source_system <> ''",
-        params,
-    ):
-        waiting.setdefault((system, parent), []).append(comment_id)
-    systems: dict[str, list[str]] = {}
-    for system, parent in waiting:
-        systems.setdefault(system, []).append(parent)
-    found: dict[tuple[str, str], str] = {}
-    # Tables in the order the full fill tries them, so both pick the same parent.
-    for name in tables.TABLES.values():
-        for system, parents in systems.items():
-            todo = [p for p in parents if (system, p) not in found]
-            for at in range(0, len(todo), _CHUNK):
-                chunk = todo[at : at + _CHUNK]
-                for source_id, new_id in db.execute(
-                    f"SELECT source_id, id FROM {name} WHERE source_system = ? "
-                    f"AND source_system <> '' AND source_id IN ({_marks(len(chunk))})",
-                    [system, *chunk],
-                ):
-                    found.setdefault((system, source_id), new_id)
-    filled = 0
-    for key, parent_id in found.items():
-        ids = waiting[key]
-        for at in range(0, len(ids), _CHUNK):
-            chunk = ids[at : at + _CHUNK]
-            filled += db.execute_rowcount(
-                f"UPDATE registry_comments SET parent_id = ? "
-                f"WHERE id IN ({_marks(len(chunk))}) AND parent_id = ''",
-                [parent_id, *chunk],
-            )
+    """Attach the waiting comments in ``scope``, in one transaction.
+
+    The parent rows found are locked until the comments are written. A ticket
+    re-key deletes its work row before rewriting comments, so the two run one
+    after the other: either the re-key waits and then rewrites the comment
+    attached here, or it went first and the comment finds the current row (or,
+    on Postgres, waits for a later pass). SQLite write transactions are
+    already serialized.
+    """
+    lock = " FOR UPDATE" if db.server else ""
+    with db.transaction():
+        waiting: dict[tuple[str, str], list[str]] = {}
+        for comment_id, system, parent in db.execute(
+            "SELECT id, source_system, parent_source_id FROM registry_comments "
+            f"WHERE ({scope}) AND parent_id = '' AND source_system <> ''",
+            params,
+        ):
+            waiting.setdefault((system, parent), []).append(comment_id)
+        systems: dict[str, list[str]] = {}
+        for system, parent in waiting:
+            systems.setdefault(system, []).append(parent)
+        found: dict[tuple[str, str], str] = {}
+        # Tables in the order the full fill tries them, so both pick the same parent.
+        for name in tables.TABLES.values():
+            for system, parents in systems.items():
+                todo = [p for p in parents if (system, p) not in found]
+                for at in range(0, len(todo), _CHUNK):
+                    chunk = todo[at : at + _CHUNK]
+                    for source_id, new_id in db.execute(
+                        f"SELECT source_id, id FROM {name} WHERE source_system = ? "
+                        f"AND source_system <> '' AND source_id IN ({_marks(len(chunk))})"
+                        f"{lock}",
+                        [system, *chunk],
+                    ):
+                        found.setdefault((system, source_id), new_id)
+        filled = 0
+        for key, parent_id in found.items():
+            ids = waiting[key]
+            for at in range(0, len(ids), _CHUNK):
+                chunk = ids[at : at + _CHUNK]
+                filled += db.execute_rowcount(
+                    f"UPDATE registry_comments SET parent_id = ? "
+                    f"WHERE id IN ({_marks(len(chunk))}) AND parent_id = ''",
+                    [parent_id, *chunk],
+                )
     return filled
 
 

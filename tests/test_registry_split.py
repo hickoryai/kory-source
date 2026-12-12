@@ -1031,3 +1031,52 @@ def test_a_rewrite_leaves_a_row_another_connection_changed_on_a_server(server, m
         finally:
             other.close()
             db.close()
+
+
+@pytest.mark.parametrize("server", SERVERS)
+def test_a_late_comment_and_a_ticket_rekey_run_one_after_the_other(server, monkeypatch):
+    """The re-key waits for the comment's parent lock, then rewrites the comment."""
+    import threading
+    import time
+
+    with fresh_database(server) as url:
+        db, other = RegistryDB(url=url), RegistryDB(url=url)
+        try:
+            _fill_legacy(db)
+            split.run_locked(db, now=SPLIT_AT)
+            db.execute(
+                "INSERT INTO registry_comments (id, source_system, source_id, parent_source_id, "
+                "author, body) VALUES ('cmt_late', 'linear', 'c-late', 'lin-1', 'Sam', 'Late')"
+            )
+            rekeyed: list[BaseException | None] = []
+
+            def rekey() -> None:
+                try:
+                    with other.transaction():
+                        split.rekey_work(other, "abc-7", "new-3", now=SPLIT_AT + 20)
+                    rekeyed.append(None)
+                except BaseException as exc:  # noqa: BLE001 - reported below
+                    rekeyed.append(exc)
+
+            write = db.execute_rowcount
+            waited = []
+
+            def attach_once_rekey_waits(sql: str, params: Any = ()) -> int:
+                if sql.startswith("UPDATE registry_comments SET parent_id") and not waited:
+                    thread = threading.Thread(target=rekey)
+                    thread.start()
+                    time.sleep(0.5)
+                    waited.append(thread)
+                    assert thread.is_alive()  # blocked on the parent row's lock
+                return write(sql, params)
+
+            monkeypatch.setattr(db, "execute_rowcount", attach_once_rekey_waits)
+            assert split.fill_comment_parents(db, "id = ?", ["cmt_late"]) == 1
+            waited[0].join(timeout=30)
+            assert rekeyed == [None]
+            assert db.execute("SELECT parent_id FROM registry_comments WHERE id = 'cmt_late'") == [
+                ("new-3",)
+            ]
+        finally:
+            other.close()
+            db.close()
