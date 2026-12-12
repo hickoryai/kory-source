@@ -228,9 +228,16 @@ def _plan_ids(db: Any, now: float) -> dict[str, int]:
             continue
         aliases.append((oid, new_record_id(oid, kind), kind, SPLIT))
     for key, group in work.items():
-        existing = db.execute("SELECT id FROM registry_work WHERE id = ?", (key,))
+        existing = db.execute(
+            "SELECT id, ticket, source_system, created_at FROM registry_work WHERE id = ?", (key,)
+        )
         if existing:
-            # Already moved (an earlier pass, or written since): these join it.
+            # Already moved (an earlier pass, or written since): these join it. If
+            # one of them wins over the row there (Linear's copy over a hand-made
+            # one), its fields take over that row; the key stays.
+            keep = _work_winner([*group, existing[0]])
+            if keep[0] != key:
+                _take_over(db, key, keep[0])
             for row in group:
                 aliases.append((row[0], key, "work", MERGED))
                 counts["merged_duplicates"] += 1
@@ -243,6 +250,18 @@ def _plan_ids(db: Any, now: float) -> dict[str, int]:
                 counts["merged_duplicates"] += 1
     counts["aliased"] = _add_aliases(db, aliases, now)
     return counts
+
+
+def _take_over(db: Any, key: str, old_id: str) -> None:
+    """Write legacy work ``old_id``'s fields over the work keyed ``key``."""
+    cols = tables.columns("work")
+    row = db.execute(
+        f"SELECT {', '.join(_legacy_columns('work')[1:])} FROM {LEGACY} o WHERE o.id = ?",
+        (old_id,),
+    )
+    if row:
+        sets = ", ".join(f"{c} = ?" for c in cols[1:])
+        db.execute(f"UPDATE registry_work SET {sets} WHERE id = ?", [*row[0], key])
 
 
 # ── step 2: rows ─────────────────────────────────────────────────────────
@@ -269,18 +288,43 @@ def _copy_rows(db: Any) -> dict[str, int]:
     return copied
 
 
+# What a person or the registry decided about a record, rather than what it says.
+# A row both releases changed during the deploy keeps the new table's.
+_LIFECYCLE = frozenset(
+    {
+        "status",
+        "status_reason",
+        "confidence",
+        "decided_by",
+        "decided_at",
+        "authority_tier",
+        "decision_revision",
+        "restored_at",
+        "corpus_id",
+        "policy_version",
+    }
+)
+
+
 def _refresh_rows(db: Any) -> int:
-    """Take a newer ``registry_objects`` row into its table (an older instance wrote it)."""
+    """Take a newer ``registry_objects`` row into its table (an older instance wrote it).
+
+    A row only the older release changed since the copy is taken whole. If the
+    new table's row changed after the copy too, the newer release has acted on
+    it (an approval, a retirement, a revision): the older release's edit
+    updates what the record says and leaves those decisions in place.
+    """
     refreshed = 0
     for kind, name in tables.TABLES.items():
         cols = tables.columns(kind)
         stale = db.execute(
-            f"SELECT a.old_id FROM {LEGACY} o JOIN {tables.ALIASES} a ON a.old_id = o.id "
+            f"SELECT a.old_id, CASE WHEN n.updated_at > a.created_at THEN 1 ELSE 0 END "
+            f"FROM {LEGACY} o JOIN {tables.ALIASES} a ON a.old_id = o.id "
             f"JOIN {name} n ON n.id = a.new_id "
             "WHERE a.kind = ? AND a.reason = ? AND o.updated_at > n.updated_at",
             (kind, SPLIT),
         )
-        for (old,) in stale:
+        for old, both in stale:
             row = db.execute(
                 f"SELECT {', '.join(_legacy_columns(kind))} FROM {LEGACY} o "
                 f"JOIN {tables.ALIASES} a ON a.old_id = o.id WHERE o.id = ?",
@@ -288,9 +332,13 @@ def _refresh_rows(db: Any) -> int:
             )
             if not row:
                 continue
-            values = list(row[0])
-            sets = ", ".join(f"{c} = ?" for c in cols[1:])
-            db.execute(f"UPDATE {name} SET {sets} WHERE id = ?", [*values[1:], values[0]])
+            values = dict(zip(cols, row[0], strict=True))
+            keep = [c for c in cols[1:] if not (int(both) and c in _LIFECYCLE)]
+            sets = ", ".join(f"{c} = ?" for c in keep)
+            db.execute(
+                f"UPDATE {name} SET {sets} WHERE id = ?",
+                [*(values[c] for c in keep), values["id"]],
+            )
             refreshed += 1
     return refreshed
 

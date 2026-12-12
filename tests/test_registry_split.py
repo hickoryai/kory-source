@@ -481,3 +481,79 @@ def test_a_ticket_that_moves_team_keeps_its_old_key(tmp_path):
     assert reg.db.execute("SELECT reason FROM registry_id_aliases WHERE old_id = 'abc-9'") == [
         ("ticket_moved",)
     ]
+
+
+def _split_at(db: RegistryDB) -> float:
+    return float(db.execute("SELECT MIN(created_at) FROM registry_id_aliases")[0][0])
+
+
+def test_the_registry_jobs_run_the_catch_up(migrated):
+    from mira.registry import _split_catch_up
+
+    _legacy(migrated.db, "reg_00000000000e", "decision", title="Late", created_at=2500.0)
+    asyncio.run(asyncio.to_thread(_split_catch_up, migrated))
+    assert migrated.get("reg_00000000000e")["id"] == "dec_00000000000e"
+
+
+def test_an_older_instance_edit_takes_the_row_whole_when_only_it_changed(migrated):
+    db = migrated.db
+    later = _split_at(db) + 100
+    db.execute(
+        "UPDATE registry_objects SET title = 'Retry twice', status = 'retired', updated_at = ? "
+        "WHERE id = ?",
+        (later, DECISION),
+    )
+    split.run_locked(db, now=later)
+    got = migrated.get(DECISION)
+    assert (got["title"], got["status"]) == ("Retry twice", "retired")
+
+
+def test_an_older_instance_edit_keeps_what_the_new_release_decided(migrated):
+    """Both releases changed the record during the deploy: the newer one's approval stands."""
+    db = migrated.db
+    split_at = _split_at(db)
+    db.execute(
+        "UPDATE registry_decisions SET status = 'retired', status_reason = 'replaced', "
+        "authority_tier = 'explicit_human', updated_at = ? WHERE id = 'dec_00000000000d'",
+        (split_at + 50,),
+    )
+    db.execute(
+        "UPDATE registry_objects SET title = 'Retry twice', status = 'recorded', "
+        "authority_tier = 'inference', updated_at = ? WHERE id = ?",
+        (split_at + 100, DECISION),
+    )
+    assert split.run_locked(db, now=split_at + 200)["refreshed"] == 1
+    got = migrated.get(DECISION)
+    assert (got["title"], got["status"], got["status_reason"], got["authority_tier"]) == (
+        "Retry twice",
+        "retired",
+        "replaced",
+        "explicit_human",
+    )
+
+
+def test_a_late_linear_copy_takes_over_hand_made_work_for_its_ticket(migrated):
+    db = migrated.db
+    _legacy(
+        db,
+        "reg_000000000105",
+        "work",
+        title="Upload retries (Linear)",
+        ticket="XYZ-12",
+        source_system="linear",
+        source_id="lin-12",
+        created_at=2500.0,
+    )
+    split.run_locked(db, now=_split_at(db) + 100)
+    work = migrated.get("xyz-12")
+    assert (work["title"], work["source_system"], work["source_id"]) == (
+        "Upload retries (Linear)",
+        "linear",
+        "lin-12",
+    )
+    assert migrated.get("reg_000000000105")["id"] == "xyz-12"
+    assert migrated.get(WORK_OTHER)["id"] == "xyz-12"
+    # Its links are where they were.
+    assert db.execute("SELECT source_id FROM registry_relationships WHERE id = 'rel_6'") == [
+        ("xyz-12",)
+    ]

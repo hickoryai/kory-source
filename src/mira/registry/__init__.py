@@ -138,7 +138,7 @@ def _settle_approved_tiers(registry: Any) -> None:
         logger.info("Approved-row tiers settled: %s", done)
 
 
-async def _split_catch_up(registry: Any) -> None:
+def _split_catch_up(registry: Any) -> None:
     """Copy records an older instance wrote to the pre-split table during a deploy."""
     if registry is None:
         return
