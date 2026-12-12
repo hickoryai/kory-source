@@ -1058,9 +1058,10 @@ def test_a_late_comment_holds_its_parent_lock_until_written(server, monkeypatch)
                             )
                         probes.append("free")
                     except Exception as exc:  # noqa: BLE001 - the lock error differs per server
-                        # Postgres: lock_not_available (55P03); MySQL: ER_LOCK_NOWAIT (3572).
-                        code = getattr(exc, "sqlstate", None) or (exc.args or [None])[0]
-                        probes.append(str(code))
+                        # Postgres: lock_not_available (55P03). MySQL: ER_LOCK_NOWAIT
+                        # (3572), whose SQLSTATE is the generic HY000, so its number.
+                        number = exc.args[0] if exc.args and isinstance(exc.args[0], int) else None
+                        probes.append(str(number or getattr(exc, "sqlstate", None)))
                 return write(sql, params)
 
             monkeypatch.setattr(db, "execute_rowcount", probe_then_attach)
