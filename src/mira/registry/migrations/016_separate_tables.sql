@@ -233,8 +233,7 @@ CREATE TABLE IF NOT EXISTS registry_id_aliases (
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS registry_id_aliases_new ON registry_id_aliases (new_id);
--- The batched copy's progress: when its first complete pass committed, and how
--- many aliases its last reference pass covered.
+-- The batched copy's progress: when its first complete pass committed.
 CREATE TABLE IF NOT EXISTS registry_split_state (
     name TEXT PRIMARY KEY,
     value DOUBLE PRECISION NOT NULL DEFAULT 0

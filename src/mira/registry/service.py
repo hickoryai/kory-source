@@ -513,7 +513,18 @@ class Registry:
                 view = _split.legacy_view(self.db, object_id)
                 if view is not None:
                     return self._row(*view)
-            elif _split.move_one(self.db, object_id, now=self.clock()):
+            else:
+                from mira.registry.db import is_unique_violation
+
+                try:
+                    _split.move_one(self.db, object_id, now=self.clock())
+                except Exception as exc:
+                    # Another copy (the background pass, another request) won the
+                    # race and moved it; inside a caller's transaction that
+                    # aborted it, so only a move in its own transaction recovers.
+                    if self.db.in_transaction or not is_unique_violation(exc):
+                        raise
+                # Look again either way: whoever moved it, it is in its table now.
                 obj = self._resolved(object_id)
         if obj is None:
             raise NotFound(f"no registry object {object_id}")

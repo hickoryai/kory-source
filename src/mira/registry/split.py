@@ -43,7 +43,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from mira.registry import tables
@@ -335,8 +335,16 @@ def _copy_rows(db: Any, ids: list[str]) -> int:
 _PAGE_COLUMNS = "o.id, o.kind, o.ticket, o.source_system, o.source_id, o.created_at"
 
 
-def _records_page(db: Any, after: str, now: float, limit: int) -> tuple[str | None, dict]:
-    """Ids and rows for the next ``limit`` unmoved legacy rows after ``after``."""
+def _records_page(
+    db: Any, after: str, now: float, limit: int, *, by_row: bool
+) -> tuple[str | None, dict]:
+    """Ids, rows and indexed references for the next ``limit`` unmoved legacy rows.
+
+    The rows and the references to them in indexed tables commit together, so
+    a copied record is never listed without its links. ``by_row`` rewrites
+    those references one at a time, folding duplicates (after a set-based try
+    collided).
+    """
     # The next ids by key, then the moved ones dropped by key: an anti-join here
     # would read the alias table from its start on every page.
     rows = db.execute(
@@ -349,8 +357,12 @@ def _records_page(db: Any, after: str, now: float, limit: int) -> tuple[str | No
     todo = [tuple(r) for r in rows if r[0] not in moved]
     counts: dict[str, int] = {"aliased": 0, "copied": 0}
     if todo:
+        ids = [r[0] for r in todo]
         counts = _plan_rows(db, todo, now)
-        counts["copied"] = _copy_rows(db, [r[0] for r in todo])
+        counts["copied"] = _copy_rows(db, ids)
+        counts["references"] = _rewrite_ids(db, ids, indexed_only=True, by_row=by_row)["moved"]
+        current = _alias_map(db, ids)
+        _after_ids(db, sorted(set(current.values())), by_row=by_row, evidence=False)
     return rows[-1][0], counts
 
 
@@ -372,15 +384,14 @@ _LIFECYCLE = frozenset(
 )
 
 
-def _stale_rows(db: Any) -> list[tuple[str, str, int]]:
-    """``(kind, old_id, both_changed)`` for copied rows an older instance changed since."""
+def _stale_rows(db: Any) -> list[tuple[str, str]]:
+    """``(kind, old_id)`` for copied rows an older instance changed since (a first look)."""
     out = []
     for kind, name in tables.TABLES.items():
         out += [
-            (kind, old, int(both))
-            for old, both in db.execute(
-                f"SELECT a.old_id, CASE WHEN n.updated_at > a.created_at THEN 1 ELSE 0 END "
-                f"FROM {LEGACY} o JOIN {tables.ALIASES} a ON a.old_id = o.id "
+            (kind, old)
+            for (old,) in db.execute(
+                f"SELECT a.old_id FROM {LEGACY} o JOIN {tables.ALIASES} a ON a.old_id = o.id "
                 f"JOIN {name} n ON n.id = a.new_id "
                 "WHERE a.kind = ? AND a.reason = ? AND o.updated_at > n.updated_at",
                 (kind, SPLIT),
@@ -389,30 +400,39 @@ def _stale_rows(db: Any) -> list[tuple[str, str, int]]:
     return out
 
 
-def _refresh_row(db: Any, kind: str, old: str, both: int) -> int:
+def _refresh_row(db: Any, kind: str, old: str) -> int:
     """Take a newer ``registry_objects`` row into its table (an older instance wrote it).
 
     A row only the older release changed since the copy is taken whole. If the
     new table's row changed after the copy too, the newer release has acted on
     it (an approval, a retirement, a revision): the older release's edit
     updates what the record says and leaves those decisions in place.
+
+    Both are decided in the caller's transaction from a fresh read, and the
+    update applies only if the new row is still the one read: a decision made
+    in between makes it a no-op, and the next pass looks again.
     """
     cols = tables.columns(kind)
+    name = tables.table(kind)
     row = db.execute(
-        f"SELECT {', '.join(_legacy_columns(kind))} FROM {LEGACY} o "
-        f"JOIN {tables.ALIASES} a ON a.old_id = o.id WHERE o.id = ?",
-        (old,),
+        f"SELECT {', '.join(_legacy_columns(kind))}, o.updated_at, n.updated_at, a.created_at "
+        f"FROM {LEGACY} o JOIN {tables.ALIASES} a ON a.old_id = o.id "
+        f"JOIN {name} n ON n.id = a.new_id WHERE o.id = ? AND a.reason = ?",
+        (old, SPLIT),
     )
     if not row:
         return 0
-    values = dict(zip(cols, row[0], strict=True))
+    *legacy, legacy_at, new_at, copied_at = row[0]
+    if not float(legacy_at or 0) > float(new_at or 0):
+        return 0
+    both = float(new_at or 0) > float(copied_at or 0)
+    values = dict(zip(cols, legacy, strict=True))
     keep = [c for c in cols[1:] if not (both and c in _LIFECYCLE)]
     sets = ", ".join(f"{c} = ?" for c in keep)
-    db.execute(
-        f"UPDATE {tables.table(kind)} SET {sets} WHERE id = ?",
-        [*(values[c] for c in keep), values["id"]],
+    return db.execute_rowcount(
+        f"UPDATE {name} SET {sets} WHERE id = ? AND updated_at = ?",
+        [*(values[c] for c in keep), values["id"], new_at],
     )
-    return 1
 
 
 # ── step 3: references ───────────────────────────────────────────────────
@@ -476,67 +496,130 @@ def _fold_relationship(db: Any, gone: str, kept: str) -> None:
     db.execute("DELETE FROM registry_relationships WHERE id = ?", (gone,))
 
 
-def _one_by_one(
-    db: Any, name: str, column: str, key: tuple[str, ...], scope: str, params: list
-) -> dict[str, int]:
-    """Move each row in ``scope`` naming an old id, folding a duplicate into the row there."""
-    out = {"moved": 0, "folded": 0}
-    extra = ", id" if name == "registry_relationships" else ""
-    while True:
-        rows = db.execute(
-            f"SELECT {', '.join(key)}{extra} FROM {name} WHERE {scope} "
-            f"AND {column} IN (SELECT old_id FROM {tables.ALIASES}) LIMIT {_BATCH}",
-            params,
-        )
-        if not rows:
-            return out
-        for row in rows:
-            current = dict(zip(key, row, strict=False))
-            new = resolve(db, current[column])
-            target = {**current, column: new}
-            where = " AND ".join(f"{c} = ?" for c in key)
-            if name == "registry_relationships" and target["source_id"] == target["target_id"]:
-                # Two merged work items linked to each other: the link would name one
-                # item twice. Its evidence stays, as history of the link.
-                db.execute("DELETE FROM registry_relationships WHERE id = ?", (row[-1],))
-                out["folded"] += 1
-                continue
-            dup = db.execute(
-                f"SELECT {key[0]}{extra} FROM {name} WHERE {where}", [target[c] for c in key]
-            )
-            if dup:
-                if name == "registry_relationships":
-                    _fold_relationship(db, row[-1], dup[0][-1])
-                else:
-                    db.execute(f"DELETE FROM {name} WHERE {where}", [current[c] for c in key])
-                out["folded"] += 1
-                continue
+def _ref_columns(name: str) -> list[str]:
+    return [column for table, column, _ in REFERENCES if table == name]
+
+
+def _unique_key(name: str) -> tuple[str, ...]:
+    """The unique key a rewrite of ``name`` can collide on (empty when none)."""
+    return next((key for table, _, key in REFERENCES if table == name and key), ())
+
+
+def _alias_map(db: Any, values: Iterable[str]) -> dict[str, str]:
+    """``{old_id: current id}`` for those of ``values`` that are old ids."""
+    wanted = sorted({v for v in values if v})
+    out: dict[str, str] = {}
+    for start in range(0, len(wanted), _BATCH):
+        chunk = wanted[start : start + _BATCH]
+        out.update(
             db.execute(
-                f"UPDATE {name} SET {column} = ? WHERE {where}", [new, *[current[c] for c in key]]
+                f"SELECT old_id, new_id FROM {tables.ALIASES} "
+                f"WHERE old_id IN ({_marks(len(chunk))})",
+                chunk,
             )
-            out["moved"] += 1
+        )
+    return out
 
 
-def _set_based(db: Any, name: str, column: str, scope: str, params: list) -> int:
-    """Move every row in ``scope`` naming an old id in one statement."""
+def _named(name: str, columns: list[str], *, one_to_one: bool = False) -> str:
+    """SQL true when any of ``columns`` holds an old id (only a ``split`` one, if asked).
+
+    A correlated ``EXISTS`` is one primary-key lookup per value. ``IN (SELECT
+    ...)`` is not: once the aliases outgrow Postgres's ``work_mem`` it scans
+    them all for every row, so each batch got slower as the copy went on.
+    """
+    only = f" AND a.reason = '{SPLIT}'" if one_to_one else ""
+    return " OR ".join(
+        f"EXISTS (SELECT 1 FROM {tables.ALIASES} a WHERE a.old_id = {name}.{c}{only})"
+        for c in columns
+    )
+
+
+def _set_based(db: Any, name: str, scope: str, params: list) -> int:
+    """Rewrite the rows in ``scope`` through one-to-one (``split``) aliases, in one statement.
+
+    One-to-one renames cannot make two of these rows equal, so this collides
+    only with a row the newer release already wrote at a new id; the caller
+    then redoes the page row by row. Merged and re-keyed ids (many to one) are
+    left for :func:`_by_row`, which folds duplicates.
+
+    One statement for all columns: ``scope`` is read once, so rewriting a
+    column that is part of the page's key cannot drop the row from the page
+    before its other columns are rewritten.
+    """
+    columns = _ref_columns(name)
+    sets = ", ".join(
+        f"{c} = COALESCE((SELECT a.new_id FROM {tables.ALIASES} a "
+        f"WHERE a.old_id = {name}.{c} AND a.reason = '{SPLIT}'), {c})"
+        for c in columns
+    )
     return db.execute_rowcount(
-        f"UPDATE {name} SET {column} = (SELECT a.new_id FROM {tables.ALIASES} a "
-        f"WHERE a.old_id = {name}.{column}) "
-        f"WHERE {scope} AND {column} IN (SELECT a.old_id FROM {tables.ALIASES} a)",
+        f"UPDATE {name} SET {sets} WHERE ({scope}) AND ({_named(name, columns, one_to_one=True)})",
         params,
     )
+
+
+def _by_row(db: Any, name: str, scope: str, params: list) -> dict[str, int]:
+    """Rewrite the rows in ``scope`` one at a time, folding a row that would duplicate another.
+
+    The rows are read once up front and then addressed by primary key, so a
+    rewrite that changes a key column cannot hide a row from the rest.
+    """
+    out = {"moved": 0, "folded": 0}
+    columns = _ref_columns(name)
+    key = _unique_key(name)
+    pk = PRIMARY_KEYS[name]
+    read = list(dict.fromkeys([*pk, *columns, *key]))
+    rows = [
+        dict(zip(read, row, strict=True))
+        for row in db.execute(
+            f"SELECT {', '.join(read)} FROM {name} WHERE ({scope}) AND ({_named(name, columns)})",
+            params,
+        )
+    ]
+    current = _alias_map(db, (row[c] for row in rows for c in columns))
+    at_pk = " AND ".join(f"{c} = ?" for c in pk)
+    for row in rows:
+        changed = {c: current[row[c]] for c in columns if row[c] in current}
+        if not changed:
+            continue
+        target = {**row, **changed}
+        where = [row[c] for c in pk]
+        if name == "registry_relationships" and target["source_id"] == target["target_id"]:
+            # Two merged work items linked to each other: the link would name one
+            # item twice. Its evidence stays, as history of the link.
+            db.execute(f"DELETE FROM {name} WHERE {at_pk}", where)
+            out["folded"] += 1
+            continue
+        if key and any(c in changed for c in key):
+            dup = db.execute(
+                f"SELECT {', '.join(pk)} FROM {name} WHERE "
+                + " AND ".join(f"{c} = ?" for c in key),
+                [target[c] for c in key],
+            )
+            dup = [d for d in dup if list(d) != where]
+            if dup:
+                if name == "registry_relationships":
+                    _fold_relationship(db, row["id"], dup[0][0])
+                else:
+                    db.execute(f"DELETE FROM {name} WHERE {at_pk}", where)
+                out["folded"] += 1
+                continue
+        sets = ", ".join(f"{c} = ?" for c in changed)
+        db.execute(f"UPDATE {name} SET {sets} WHERE {at_pk}", [*changed.values(), *where])
+        out["moved"] += 1
+    return out
 
 
 def _rewrite(db: Any, name: str, scope: str, params: list, *, by_row: bool) -> dict[str, int]:
     """Rewrite ``name``'s references in ``scope``, then what is built from them."""
     out = {"moved": 0, "folded": 0, "pair_keys": 0, "links_renamed": 0, "comments": 0}
-    for column, key in _columns_of(name):
-        if by_row and key:
-            done = _one_by_one(db, name, column, key, scope, params)
-            out["moved"] += done["moved"]
-            out["folded"] += done["folded"]
-        else:
-            out["moved"] += _set_based(db, name, column, scope, params)
+    if not by_row:
+        out["moved"] = _set_based(db, name, scope, params)
+    # What one-to-one renames left: merged and re-keyed ids, one row at a time.
+    done = _by_row(db, name, scope, params)
+    out["moved"] += done["moved"]
+    out["folded"] = done["folded"]
     if name == "registry_relationships":
         out["links_renamed"] = _legacy_links(db, scope, params, by_row=by_row)
         out["pair_keys"] = _pair_keys(db, name, scope, params)
@@ -574,13 +657,33 @@ def _next_bound(
     return tuple(rows[0]) if rows else None
 
 
+def _pending(db: Any, name: str) -> bool:
+    """Whether ``name`` still has a row naming an old id (or an ``addresses`` link).
+
+    Checked on every pass, not only when aliases were added: an older instance
+    may write a reference to an already-moved record during the deploy.
+    """
+    for column in _ref_columns(name):
+        if db.execute(
+            f"SELECT 1 FROM {name} WHERE {column} IN "
+            f"(SELECT a.old_id FROM {tables.ALIASES} a) LIMIT 1"
+        ):
+            return True
+    if name == "registry_relationships":
+        olds = list(LEGACY_LINK_TYPES)
+        return bool(
+            db.execute(f"SELECT 1 FROM {name} WHERE type IN ({_marks(len(olds))}) LIMIT 1", olds)
+        )
+    return False
+
+
 def _reference_pages(db: Any, name: str, limit: int) -> Iterator[tuple[float, dict]]:
     """Rewrite ``name``'s references one committed page of primary keys at a time.
 
-    A page is one statement per column. If moving a page would duplicate a row
-    already at the new id, the page is split into smaller committed pages, down
-    to single rows done one by one, folding the duplicate in (relationship
-    evidence moves to the link that stays). No transaction grows past a page.
+    A page is one statement. If moving a page would duplicate a row already at
+    the new id, the page is split into smaller committed pages, down to single
+    rows done one by one, folding the duplicate in (relationship evidence moves
+    to the link that stays). No transaction grows past a page.
     """
     pk = PRIMARY_KEYS[name]
     lo: tuple | None = None
@@ -624,30 +727,65 @@ def _rewrite_range(
         sub = bound
 
 
-def _rewrite_ids(db: Any, ids: list[str], *, indexed_only: bool) -> dict[str, int]:
-    """Rewrite the references to these old ids now, row by row (the caller's transaction)."""
-    out: dict[str, int] = {}
+def _rewrite_ids(db: Any, ids: list[str], *, indexed_only: bool, by_row: bool) -> dict[str, int]:
+    """Rewrite the references to these old ids now, in the caller's transaction.
+
+    With ``indexed_only`` only tables whose columns are indexed are read, so it
+    costs a lookup per column, not a scan; the background pass does the rest.
+    """
+    out = {"moved": 0, "folded": 0}
+    if not ids:
+        return out
     marks = _marks(len(ids))
-    for name, column, key in REFERENCES:
-        if indexed_only and (name, column) not in _INDEXED:
+    for name in PRIMARY_KEYS:
+        columns = [c for c in _ref_columns(name) if not indexed_only or (name, c) in _INDEXED]
+        if not columns:
             continue
-        scope = f"{column} IN ({marks})"
-        if key:
-            done = _one_by_one(db, name, column, key, scope, list(ids))
-        else:
-            done = {"moved": _set_based(db, name, column, scope, list(ids))}
-        for k, v in done.items():
-            out[k] = out.get(k, 0) + v
+        scope = " OR ".join(f"{c} IN ({marks})" for c in columns)
+        params = [i for _ in columns for i in ids]
+        if not by_row:
+            out["moved"] += _set_based(db, name, scope, params)
+        done = _by_row(db, name, scope, params)
+        out["moved"] += done["moved"]
+        out["folded"] += done["folded"]
     return out
 
 
-def _after_ids(db: Any, new_ids: list[str]) -> None:
-    """What is built from a moved record's references: link names, pair keys, comments."""
+def _after_ids(db: Any, new_ids: list[str], *, by_row: bool, evidence: bool) -> None:
+    """What is built from moved records' references: link names, pair keys, comments.
+
+    ``evidence`` also recomputes relationship evidence pair keys, which means
+    scanning that table (its endpoint columns have no index).
+    """
+    if not new_ids:
+        return
     marks = _marks(len(new_ids))
-    scope = f"(source_id IN ({marks}) OR target_id IN ({marks}))"
-    _legacy_links(db, scope, [*new_ids, *new_ids], by_row=True)
-    _pair_keys(db, "registry_relationships", scope, [*new_ids, *new_ids])
-    fill_comment_parents(db, "parent_id = ''", [])
+    both = [*new_ids, *new_ids]
+    links = f"(source_id IN ({marks}) OR target_id IN ({marks}))"
+    _legacy_links(db, links, both, by_row=by_row)
+    _pair_keys(db, "registry_relationships", links, both)
+    if evidence:
+        _pair_keys(
+            db,
+            "registry_relationship_evidence",
+            f"(source_object_id IN ({marks}) OR target_object_id IN ({marks}))",
+            both,
+        )
+    # Only the comments these records' sources carry.
+    sources: dict[str, list[str]] = {}
+    for name in tables.TABLES.values():
+        for system, source_id in db.execute(
+            f"SELECT source_system, source_id FROM {name} WHERE id IN ({marks}) "
+            "AND source_system <> ''",
+            new_ids,
+        ):
+            sources.setdefault(system, []).append(source_id)
+    for system, source_ids in sources.items():
+        fill_comment_parents(
+            db,
+            f"source_system = ? AND parent_source_id IN ({_marks(len(source_ids))})",
+            [system, *source_ids],
+        )
 
 
 def _merged_self_links(db: Any) -> int:
@@ -710,8 +848,18 @@ def _legacy_links(db: Any, scope: str, params: list, *, by_row: bool) -> int:
     return renamed
 
 
-def fill_comment_parents(db: Any, scope: str = "1 = 1", params: list | None = None) -> int:
-    """Name the record each mirrored comment sits on, once that record is here."""
+def fill_comment_parents(db: Any, scope: str | None = None, params: list | None = None) -> int:
+    """Name the record each mirrored comment sits on, once that record is here.
+
+    With ``scope`` (a condition on ``registry_comments``) only those comments
+    are filled, and the work is driven from them: they are read by the caller's
+    indexed condition, their parents looked up by source, and each updated by
+    id. One statement per table would leave the join order to the planner,
+    which, with statistics taken while the new tables were still empty, walks
+    the whole comment index instead.
+    """
+    if scope is not None:
+        return _fill_scoped(db, scope, list(params or []))
     filled = 0
     for name in tables.TABLES.values():
         # ``n.source_system <> ''`` lets the lookup use the partial source index.
@@ -719,12 +867,51 @@ def fill_comment_parents(db: Any, scope: str = "1 = 1", params: list | None = No
             f"UPDATE registry_comments SET parent_id = (SELECT n.id FROM {name} n "
             "WHERE n.source_system = registry_comments.source_system "
             "AND n.source_id = registry_comments.parent_source_id AND n.source_system <> '') "
-            f"WHERE {scope} AND parent_id = '' AND source_system <> '' "
+            "WHERE parent_id = '' AND source_system <> '' "
             f"AND EXISTS (SELECT 1 FROM {name} n "
             "WHERE n.source_system = registry_comments.source_system "
             "AND n.source_id = registry_comments.parent_source_id AND n.source_system <> '')",
-            list(params or []),
         )
+    return filled
+
+
+_CHUNK = 500
+
+
+def _fill_scoped(db: Any, scope: str, params: list) -> int:
+    waiting: dict[tuple[str, str], list[str]] = {}
+    for comment_id, system, parent in db.execute(
+        "SELECT id, source_system, parent_source_id FROM registry_comments "
+        f"WHERE ({scope}) AND parent_id = '' AND source_system <> ''",
+        params,
+    ):
+        waiting.setdefault((system, parent), []).append(comment_id)
+    systems: dict[str, list[str]] = {}
+    for system, parent in waiting:
+        systems.setdefault(system, []).append(parent)
+    found: dict[tuple[str, str], str] = {}
+    # Tables in the order the full fill tries them, so both pick the same parent.
+    for name in tables.TABLES.values():
+        for system, parents in systems.items():
+            todo = [p for p in parents if (system, p) not in found]
+            for at in range(0, len(todo), _CHUNK):
+                chunk = todo[at : at + _CHUNK]
+                for source_id, new_id in db.execute(
+                    f"SELECT source_id, id FROM {name} WHERE source_system = ? "
+                    f"AND source_system <> '' AND source_id IN ({_marks(len(chunk))})",
+                    [system, *chunk],
+                ):
+                    found.setdefault((system, source_id), new_id)
+    filled = 0
+    for key, parent_id in found.items():
+        ids = waiting[key]
+        for at in range(0, len(ids), _CHUNK):
+            chunk = ids[at : at + _CHUNK]
+            filled += db.execute_rowcount(
+                f"UPDATE registry_comments SET parent_id = ? "
+                f"WHERE id IN ({_marks(len(chunk))}) AND parent_id = ''",
+                [parent_id, *chunk],
+            )
     return filled
 
 
@@ -733,8 +920,6 @@ def fill_comment_parents(db: Any, scope: str = "1 = 1", params: list | None = No
 STATE = "registry_split_state"
 # Set once the first complete pass commits; the catch-up window runs from it.
 COMPLETED = "completed_at"
-# The alias count the last complete reference pass covered.
-REFERENCES_COVER = "references_aliases"
 
 
 def _state(db: Any, name: str) -> float:
@@ -751,19 +936,28 @@ def _set_state(db: Any, name: str, value: float, *, only_unset: bool = False) ->
             db.execute(f"INSERT INTO {STATE} (name, value) VALUES (?, ?)", (name, value))
 
 
+def catching_up(db: Any) -> bool:
+    """Whether old releases may still write ``registry_objects``: before the first complete
+    pass, and for :data:`CATCH_UP_SECONDS` after it."""
+    if not _legacy_exists(db):
+        return False
+    started = split_started(db)
+    return not started or time.time() - started <= CATCH_UP_SECONDS
+
+
 def split_started(db: Any) -> float:
     """When the first complete copy committed (0 before): the catch-up window's start."""
     return _state(db, COMPLETED)
-
-
-def _alias_count(db: Any) -> int:
-    return int(db.execute(f"SELECT COUNT(*) FROM {tables.ALIASES}")[0][0])
 
 
 # ── entry points ─────────────────────────────────────────────────────────
 
 # Rows per committed batch.
 BATCH = 1000
+# Records per committed batch. Each carries its references in indexed tables
+# (about twenty rows per record on a busy registry), and keeping it to about
+# two thousand row updates keeps each batch, and the row locks it holds, short.
+RECORD_BATCH = 100
 
 
 def run_batches(
@@ -780,16 +974,20 @@ def run_batches(
 
     if not _legacy_exists(db):
         return
+    pass_started = time.monotonic()
     after = ""
     while True:
         started = time.monotonic()
         for attempt in range(3):
             try:
                 with db.transaction():
-                    last, counts = _records_page(db, after, now, batch)
+                    # Set-based first; if that collides (a merged duplicate, or a
+                    # record moved on demand at the same moment) row by row.
+                    last, counts = _records_page(
+                        db, after, now, min(batch, RECORD_BATCH), by_row=attempt > 0
+                    )
                 break
             except Exception as exc:
-                # A record moved on demand by a request at the same moment.
                 if attempt == 2 or not is_unique_violation(exc):
                     raise
         if last is None:
@@ -804,17 +1002,17 @@ def run_batches(
             done = sum(_refresh_row(db, *row) for row in stale[start : start + batch])
         yield "refresh", time.monotonic() - started, {"refreshed": done}
 
-    covered = _alias_count(db)
-    if covered != int(_state(db, REFERENCES_COVER)):
-        for name in PRIMARY_KEYS:
+    for name in PRIMARY_KEYS:
+        if _pending(db, name):
             for seconds, counts in _reference_pages(db, name, batch):
                 yield f"references:{name}", seconds, counts
-        started = time.monotonic()
-        with db.transaction():
-            folded = _merged_self_links(db)
-        yield "self_links", time.monotonic() - started, {"folded": folded}
-        _set_state(db, REFERENCES_COVER, covered)
-    _set_state(db, COMPLETED, now, only_unset=True)
+    started = time.monotonic()
+    with db.transaction():
+        folded = _merged_self_links(db)
+        # Comments an older instance mirrored after their record moved.
+        filled = fill_comment_parents(db)
+    yield "finish", time.monotonic() - started, {"folded": folded, "comments": filled}
+    _set_state(db, COMPLETED, now + (time.monotonic() - pass_started), only_unset=True)
 
 
 def run(db: Any, *, now: float = 0.0, batch: int = BATCH) -> dict[str, Any]:
@@ -861,8 +1059,8 @@ def _legacy_ids_for(db: Any, object_id: str) -> list[str]:
         ids = [object_id]
     elif kind in tables.PREFIXES:
         ids = [tables.LEGACY_PREFIX + object_id[len(tables.PREFIXES[kind]) :]]
-    elif kind == "work" and not split_started(db):
-        # Until the first pass completes, work may still wait under its ticket.
+    elif kind == "work" and catching_up(db):
+        # While old releases may still write, work may wait under its ticket.
         ids = [
             r[0]
             for r in db.execute(
@@ -923,9 +1121,9 @@ def move_one(db: Any, object_id: str, *, now: float) -> bool:
                 )
                 _plan_rows(db, [tuple(r) for r in rows], now)
                 _copy_rows(db, ids)
-                _rewrite_ids(db, ids, indexed_only=True)
+                _rewrite_ids(db, ids, indexed_only=True, by_row=True)
                 new_ids = sorted({resolve(db, i) for i in ids})
-                _after_ids(db, new_ids)
+                _after_ids(db, new_ids, by_row=True, evidence=False)
             return True
         except Exception as exc:
             # The background pass moved it at the same moment.
@@ -936,7 +1134,7 @@ def move_one(db: Any, object_id: str, *, now: float) -> bool:
 
 def move_sources(db: Any, source_system: str, source_ids: list[str], *, now: float) -> int:
     """Move the unmoved legacy records mirroring these source items. Returns how many."""
-    if not source_ids or not _legacy_exists(db) or split_started(db):
+    if not source_ids or not catching_up(db):
         return 0
     moved = 0
     for start in range(0, len(source_ids), _BATCH):
@@ -952,25 +1150,41 @@ def move_sources(db: Any, source_system: str, source_ids: list[str], *, now: flo
 
 
 def legacy_view(db: Any, object_id: str) -> tuple[str, tuple] | None:
-    """``(kind, row)`` (``tables.columns(kind)`` order) of the unmoved legacy record ``object_id`` names, under its new id.
+    """``(kind, row)`` (``tables.columns(kind)`` order) of the unmoved legacy record ``object_id`` names.
 
     For a read-only connection, which cannot move it: the record reads as it
-    will once copied.
+    will once copied, under the id it will have. An id with another kind's
+    prefix names nothing; a ticket's work is the copy that will win.
     """
     if not _legacy_exists(db):
         return None
     ids = _legacy_ids_for(db, object_id)
     if not ids:
         return None
-    row = db.execute(f"SELECT kind, ticket FROM {LEGACY} WHERE id = ?", (ids[0],))
-    kind = legacy_kind(str(row[0][0]))
-    if kind not in tables.TABLES:
+    marks = _marks(len(ids))
+    found = db.execute(
+        f"SELECT id, kind, ticket, source_system, created_at FROM {LEGACY} WHERE id IN ({marks})",
+        ids,
+    )
+    asked = tables.kind_of_id(object_id)
+    work = [(i, t, sys, c) for i, k, t, sys, c in found if k == "work" and tables.work_key(t)]
+    if work:
+        keep = _work_winner(work)
+        old, kind, new_id = keep[0], "work", tables.work_key(keep[1])
+    else:
+        old, legacy, *_ = found[0]
+        kind = legacy_kind(str(legacy))
+        if kind not in tables.TABLES:
+            return None
+        new_id = new_record_id(old, kind)
+    if asked is not None and asked != kind:
+        return None
+    if kind == "work" and asked == "work" and new_id != tables.work_key(object_id):
         return None
     cols = tables.columns(kind)
     values = db.execute(
-        f"SELECT {', '.join('o.' + c for c in cols)} FROM {LEGACY} o WHERE o.id = ?", (ids[0],)
+        f"SELECT {', '.join('o.' + c for c in cols)} FROM {LEGACY} o WHERE o.id = ?", (old,)
     )
-    new_id = tables.work_key(row[0][1]) if kind == "work" else new_record_id(ids[0], kind)
     return kind, (new_id, *values[0][1:])
 
 
@@ -1026,8 +1240,8 @@ def rekey_work(db: Any, old: str, new: str, *, now: float, reason: str = TICKET_
     db.execute(f"UPDATE {tables.ALIASES} SET new_id = ? WHERE new_id = ?", (new, old))
     db.execute(f"DELETE FROM {tables.ALIASES} WHERE old_id = ?", (new,))
     _add_aliases(db, [(old, new, "work", reason)], now)
-    _rewrite_ids(db, [old, *old_ids(db, new)], indexed_only=False)
-    _after_ids(db, [new])
+    _rewrite_ids(db, [old, *old_ids(db, new)], indexed_only=False, by_row=True)
+    _after_ids(db, [new], by_row=True, evidence=True)
 
 
 def summary(counts: Any) -> str:

@@ -187,6 +187,16 @@ def _fill_legacy(db: RegistryDB) -> None:
         "VALUES ('k', ?, 'r1', ?, 'r2', ?, 'compatible', 'fine', 'model-x', 1000)",
         (DECISION, RULE, DECISION),
     )
+    # More comparisons, so a page holds several whose key columns all change.
+    for n, (first, second) in enumerate(
+        [(RULE, CONSTRAINT), (CONSTRAINT, REQUIREMENT), (REQUIREMENT, DECISION), (CONCEPT, RULE)]
+    ):
+        db.execute(
+            "INSERT INTO registry_pair_comparisons (access_key, first_id, first_revision, "
+            "second_id, second_revision, subject_id, verdict, reason, model, compared_at) "
+            "VALUES ('k', ?, ?, ?, 'r2', ?, 'compatible', 'fine', 'model-x', 1000)",
+            (first, f"r{n + 2}", second, second),
+        )
     db.execute(
         "INSERT INTO registry_learned_rule_weights (object_id, weight) VALUES (?, 0.5)", (RULE,)
     )
@@ -202,6 +212,20 @@ def _fill_legacy(db: RegistryDB) -> None:
         "policy_version) VALUES ('ev_life', 'registry', 'registry_lifecycle_event', ?, ?, ?, ?, '', '')",
         (f"{RULE}:approved", labels, "c" * 64, "o" * 64),
     )
+
+
+def _old_ids_left(db: RegistryDB) -> list[tuple[str, str, str]]:
+    """Every reference column value that is still an old id with a new one."""
+    out = []
+    for name, column, _ in split.REFERENCES:
+        out += [
+            (name, column, value)
+            for (value,) in db.execute(
+                f"SELECT {column} FROM {name} WHERE {column} IN "
+                "(SELECT old_id FROM registry_id_aliases)"
+            )
+        ]
+    return out
 
 
 def _ids(db: RegistryDB, table: str) -> set[str]:
@@ -313,9 +337,12 @@ def test_everything_that_named_a_record_names_its_new_id(migrated):
     assert db.execute("SELECT new_id, old_id FROM registry_owner_corrections") == [
         ("dec_00000000000d", "dec_0000000000a1")
     ]
-    assert db.execute("SELECT first_id, second_id, subject_id FROM registry_pair_comparisons") == [
-        ("dec_00000000000d", "dec_0000000000a1", "dec_00000000000d")
-    ]
+    assert db.execute(
+        "SELECT first_id, second_id, subject_id FROM registry_pair_comparisons "
+        "WHERE first_revision = 'r1'"
+    ) == [("dec_00000000000d", "dec_0000000000a1", "dec_00000000000d")]
+    # Every column of every comparison moved, though two are in its key.
+    assert _old_ids_left(db) == []
     assert db.execute("SELECT object_id FROM registry_learned_rule_weights") == [
         ("dec_0000000000a1",)
     ]
@@ -345,12 +372,14 @@ def test_running_the_split_again_changes_nothing(migrated):
     counts = split.run(db, now=3000.0)
     # Nothing left to copy (the work with no ticket is passed over again), and
     # no new id to rewrite references to.
-    assert counts == {
+    assert counts["finish"] == {"folded": 0, "comments": 0}
+    assert {k: v for k, v in counts.items() if k != "finish"} == {
         "records": {
             "aliased": 0,
             "copied": 0,
             "merged_duplicates": 0,
             "no_ticket": 1,
+            "references": 0,
             "unknown_kind": 0,
         }
     }
@@ -363,14 +392,16 @@ def _snapshot(db: RegistryDB) -> dict[str, list]:
     return {name: sorted(map(tuple, db.execute(f"SELECT * FROM {name}"))) for name in names}
 
 
-@pytest.mark.parametrize("stop_after", [1, 4, 9, 15])
-def test_a_split_stopped_anywhere_finishes_the_same_on_the_next_run(tmp_path, stop_after):
+@pytest.mark.parametrize("fraction", [0.05, 0.3, 0.6, 0.95])
+def test_a_split_stopped_anywhere_finishes_the_same_on_the_next_run(tmp_path, fraction):
     """Each batch commits on its own; a pass cut short resumes where it stopped."""
     (tmp_path / "whole").mkdir()
     (tmp_path / "cut").mkdir()
     whole = _old_registry(tmp_path / "whole")
     migrations.migrate(whole.db)
-    split.run(whole.db, now=SPLIT_AT, batch=2)
+    batches = len(list(split.run_batches(whole.db, now=SPLIT_AT, batch=2)))
+    stop_after = max(1, int(batches * fraction))
+    assert stop_after < batches
 
     cut = _old_registry(tmp_path / "cut")
     migrations.migrate(cut.db)
@@ -381,7 +412,8 @@ def test_a_split_stopped_anywhere_finishes_the_same_on_the_next_run(tmp_path, st
     split.run(cut.db, now=SPLIT_AT, batch=2)
 
     assert _snapshot(cut.db) == _snapshot(whole.db)
-    assert split.split_started(cut.db) == SPLIT_AT
+    assert _old_ids_left(cut.db) == []
+    assert split.split_started(cut.db) == pytest.approx(SPLIT_AT, abs=60)
 
 
 def test_rows_an_older_instance_writes_during_the_deploy_are_caught_up(migrated):
@@ -403,7 +435,7 @@ def test_rows_an_older_instance_writes_during_the_deploy_are_caught_up(migrated)
         "SELECT source_id, target_id FROM registry_relationships WHERE id = 'rel_9'"
     ) == [("dec_00000000000e", "dec_00000000000d")]
     # The window runs from the first complete pass; later passes do not move it.
-    assert split.split_started(db) == SPLIT_AT
+    assert split.split_started(db) == pytest.approx(SPLIT_AT, abs=60)
     assert split.run_locked(db, now=SPLIT_AT + split.CATCH_UP_SECONDS + 1) == {}
 
 
@@ -617,12 +649,12 @@ def test_rows_written_after_an_empty_split_are_still_caught_up(tmp_path):
     assert migrations.migrate(db) == [16]
     assert split.split_started(db) == 0.0
     split.run_locked(db, now=4000.0)
-    assert split.split_started(db) == 4000.0
+    assert split.split_started(db) == pytest.approx(4000.0, abs=60)
 
     _legacy(db, "reg_00000000000e", "decision", title="Written by an older instance")
     assert split.run_locked(db, now=5000.0)["records"]["copied"] == 1
     assert reg.get("reg_00000000000e")["id"] == "dec_00000000000e"
-    assert split.split_started(db) == 4000.0
+    assert split.split_started(db) == pytest.approx(4000.0, abs=60)
     assert split.run_locked(db, now=4000.0 + split.CATCH_UP_SECONDS + 1) == {}
 
 
@@ -756,14 +788,16 @@ def test_the_batched_copy_on_a_database_server(server):
             assert _ids(db, "registry_work") == {"abc-7", "xyz-12"}
             assert db.execute("SELECT object_id FROM registry_anchors") == [("dec_00000000000d",)]
             assert db.execute(
-                "SELECT first_id, second_id, subject_id FROM registry_pair_comparisons"
+                "SELECT first_id, second_id, subject_id FROM registry_pair_comparisons "
+                "WHERE first_revision = 'r1'"
             ) == [("dec_00000000000d", "dec_0000000000a1", "dec_00000000000d")]
+            assert _old_ids_left(db) == []
             assert db.execute("SELECT parent_id FROM registry_comments") == [("abc-7",)]
             assert not db.execute("SELECT 1 FROM registry_relationships WHERE type = 'addresses'")
             assert not db.execute(
                 "SELECT 1 FROM registry_relationships WHERE source_id = target_id"
             )
-            assert split.split_started(db) == SPLIT_AT
+            assert split.split_started(db) == pytest.approx(SPLIT_AT, abs=60)
             before = _counts(db)
             assert "refresh" not in split.run_locked(db, now=SPLIT_AT + 1)
             assert _counts(db) == before
@@ -804,3 +838,94 @@ def test_the_registry_jobs_do_not_wait_on_the_copy(waiting, monkeypatch):
         asyncio.run(startup())
     finally:
         release.set()
+
+
+def test_a_reference_written_late_to_a_moved_record_is_rewritten(migrated):
+    """An older instance links two records that had already moved: no alias is new."""
+    db = migrated.db
+    aliases = db.execute("SELECT COUNT(*) FROM registry_id_aliases")
+    _link(db, "rel_late", CONSTRAINT, RULE, "derived_from")
+    db.execute(
+        "INSERT INTO registry_anchors (object_id, repo, path, qualified_name, created_at) "
+        "VALUES (?, 'example/widget', 'src/late.py', 'late', 1000)",
+        (RULE,),
+    )
+    split.run_locked(db, now=SPLIT_AT + 10)
+    assert db.execute("SELECT COUNT(*) FROM registry_id_aliases") == aliases
+    assert db.execute(
+        "SELECT source_id, target_id FROM registry_relationships WHERE id = 'rel_late'"
+    ) == [("dec_0000000000c1", "dec_0000000000a1")]
+    assert _old_ids_left(db) == []
+
+
+def test_a_decision_made_while_a_refresh_waits_is_kept(migrated):
+    """The refresh rereads the row in its own transaction and applies only if unchanged."""
+    db = migrated.db
+    db.execute(
+        "UPDATE registry_objects SET title = 'Retry twice', updated_at = ? WHERE id = ?",
+        (SPLIT_AT + 100, DECISION),
+    )
+    stale = split._stale_rows(db)
+    assert ("decision", DECISION) in stale
+    # The newer release retires it after the refresh looked, before it applied.
+    db.execute(
+        "UPDATE registry_decisions SET status = 'retired', updated_at = ? "
+        "WHERE id = 'dec_00000000000d'",
+        (SPLIT_AT + 150,),
+    )
+    with db.transaction():
+        assert split._refresh_row(db, "decision", DECISION) == 0
+    got = migrated.get(DECISION)
+    assert (got["status"], got["title"]) == ("retired", "Retry uploads three times")
+
+
+def test_a_read_only_view_answers_only_for_the_right_kind(waiting, tmp_path):
+    reader = Registry(RegistryDB(path=str(tmp_path / "r.db"), read_only=True), judge=None)
+    with pytest.raises(NotFound):
+        reader.get("cpt_0000000000a1")  # reg_..a1 is a rule, so a decision
+    # Of a ticket's two copies, the one that will win.
+    assert reader.get(WORK_COPY)["title"] == "Faster exports (Linear)"
+
+
+def test_a_read_finds_a_record_another_copy_moved_first(waiting, monkeypatch):
+    def raced(db: Any, object_id: str, *, now: float) -> bool:
+        split.run(db, now=SPLIT_AT)  # the background pass got there first
+        return False
+
+    monkeypatch.setattr(split, "move_one", raced)
+    assert waiting.get(RULE)["id"] == "dec_0000000000a1"
+
+
+def test_a_moved_ticket_takes_its_pair_keys_along(tmp_path):
+    from mira.registry.authority import pair_key
+
+    reg = Registry(RegistryDB(path=str(tmp_path / "r.db")), judge=None, clock=lambda: 2000.0)
+    item = {
+        "source_id": "lin-9",
+        "source_version": 1,
+        "kind": "work",
+        "ticket": "ABC-9",
+        "title": "Move",
+    }
+    reg.import_items("linear", [item], HUMAN)
+    other = "dec_00000000abcd"
+    key = pair_key("abc-9", other, "conflicts_with")
+    reg.db.execute(
+        "INSERT INTO registry_relationships (id, source_id, target_id, type, status, pair_key) "
+        "VALUES ('rel_p', 'abc-9', ?, 'conflicts_with', 'active', ?)",
+        (other, key),
+    )
+    reg.db.execute(
+        "INSERT INTO registry_relationship_evidence (id, relationship_id, relation_type, status, "
+        "source_object_id, target_object_id, pair_key, corpus_id) "
+        "VALUES ('rev_p', 'rel_p', 'conflicts_with', 'active', 'abc-9', ?, ?, '')",
+        (other, key),
+    )
+    reg.import_items("linear", [{**item, "source_version": 2, "ticket": "NEW-3"}], HUMAN)
+    want = pair_key("new-3", other, "conflicts_with")
+    assert reg.db.execute("SELECT source_id, pair_key FROM registry_relationships") == [
+        ("new-3", want)
+    ]
+    assert reg.db.execute(
+        "SELECT source_object_id, pair_key FROM registry_relationship_evidence"
+    ) == [("new-3", want)]

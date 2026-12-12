@@ -39,13 +39,15 @@ _NEW = (
 
 def _before_016(url: str) -> None:
     db = RegistryDB(url=url)
-    with db.transaction():
-        db.execute("DELETE FROM registry_schema_migrations WHERE version >= 16")
-        db.execute("DROP INDEX IF EXISTS registry_comments_parent_id")
-        db.execute("ALTER TABLE registry_comments DROP COLUMN IF EXISTS parent_id")
-        for name in _NEW:
-            db.execute(f"DROP TABLE IF EXISTS {name}")
-    db.close()
+    try:
+        with db.transaction():
+            db.execute("DELETE FROM registry_schema_migrations WHERE version >= 16")
+            db.execute("DROP INDEX IF EXISTS registry_comments_parent_id")
+            db.execute("ALTER TABLE registry_comments DROP COLUMN IF EXISTS parent_id")
+            for name in _NEW:
+                db.execute(f"DROP TABLE IF EXISTS {name}")
+    finally:
+        db.close()
 
 
 def _fill(url: str, n: int) -> dict[str, int]:
@@ -157,14 +159,25 @@ def main() -> None:
     started = time.monotonic()
     db = RegistryDB(url=args.url)
     print(f"startup (opening the registry, applying 016): {time.monotonic() - started:.2f}s")
+    try:
+        _time_copy(db, args.objects)
+    finally:
+        db.close()
 
+
+def _time_copy(db: RegistryDB, objects: int) -> None:
+    from mira.registry.model import NotFound
     from mira.registry.service import Registry
 
     reg = Registry(db, judge=None)
     waits = []
-    for i in range(7, 7 + 20 * 101, 101):
+    # Twenty records spread over the ids this run generated.
+    for i in range(1, objects + 1, max(objects // 20, 1)):
         started = time.monotonic()
-        reg.get("reg_" + format(i, "012x"))
+        try:
+            reg.get("reg_" + format(i, "012x"))
+        except NotFound:
+            continue  # work with no ticket is not moved
         waits.append(time.monotonic() - started)
     print(
         f"read by id before the copy (moves the record): median "
@@ -198,7 +211,14 @@ def main() -> None:
     started = time.monotonic()
     split.run(db, now=time.time())
     print(f"repeat pass (the hourly catch-up, nothing new): {time.monotonic() - started:.1f}s")
-    db.close()
+    left = sum(
+        db.execute(
+            f"SELECT COUNT(*) FROM {name} WHERE {column} IN "
+            "(SELECT old_id FROM registry_id_aliases)"
+        )[0][0]
+        for name, column, _ in split.REFERENCES
+    )
+    print(f"reference values still naming an old id: {left}")
 
 
 if __name__ == "__main__":
