@@ -562,21 +562,22 @@ def run_locked(db: Any, *, now: float) -> dict[str, Any]:
     if not _legacy_exists(db):
         return {}
     started = split_started(db)
-    if not started:
-        # Nothing moved and no time recorded (an empty table): the window
-        # starts now, at the first catch-up after the deploy.
-        db.execute(
-            "UPDATE registry_schema_migrations SET applied_at = ? WHERE version = 16 "
-            "AND applied_at = 0",
-            (now,),
-        )
-        started = now
-    if now - started > CATCH_UP_SECONDS:
+    if started and now - started > CATCH_UP_SECONDS:
         return {}
     with db.transaction():
         if db.server:
             db.execute("SELECT pg_advisory_xact_lock(?)", (ADVISORY_LOCK_KEY,))
-        return run(db, now=now)
+        counts = run(db, now=now)
+        if not started:
+            # Nothing moved and no time recorded (an empty table): the window
+            # starts at the first catch-up that succeeds. Written in its
+            # transaction, so a failed pass leaves the window unstarted.
+            db.execute(
+                "UPDATE registry_schema_migrations SET applied_at = ? WHERE version = 16 "
+                "AND applied_at = 0",
+                (now,),
+            )
+        return counts
 
 
 def unmoved(db: Any) -> list[dict]:

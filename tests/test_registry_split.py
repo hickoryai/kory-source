@@ -597,3 +597,18 @@ def test_catch_up_runs_after_a_split_that_found_nothing(tmp_path):
     assert reg.get("reg_00000000000e")["id"] == "dec_00000000000e"
     assert split.split_started(db) == 5000.0
     assert split.run_locked(db, now=5000.0 + split.CATCH_UP_SECONDS + 1) == {}
+
+
+def test_a_failed_first_catch_up_does_not_start_the_window(tmp_path, monkeypatch):
+    reg = Registry(RegistryDB(path=str(tmp_path / "r.db")), judge=None, clock=lambda: 2000.0)
+    db = reg.db
+    _undo_016(db)
+    migrations.migrate(db)
+
+    def fail(*args: Any, **kwargs: Any) -> dict:
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(split, "run", fail)
+    with pytest.raises(RuntimeError):
+        split.run_locked(db, now=5000.0)
+    assert split.split_started(db) == 0.0
