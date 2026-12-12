@@ -16,8 +16,21 @@ A PR approval review is evidence that a person approved the PR revision, not
 that they stand behind any decision in it, so it never makes an agent's
 record a person's. Reviews are stored with their state and commit for a human to cite.
 
-Run: ``python -m mira.registry.github_history import --repo owner/name [--apply]``
-with ``GITHUB_HISTORY_TOKEN`` (read-only) and ``REGISTRY_IMPORT_OPERATOR``.
+Incremental mode (``--incremental``) reads only pull requests updated since
+the last completed run for the same repository. The watermark is the start
+time of the newest ``complete`` row in ``registry_import_runs`` for the
+repository's stream, less ``WATERMARK_OVERLAP_SECONDS`` for clock skew. The
+pulls list is read sorted by ``updated`` descending and stops at the first
+pull request older than the watermark. A run that stops partway (rate limit,
+error, ``--max-pulls``) finishes ``incomplete``, so the watermark does not move
+and the next run resumes the same window. With no completed run the mode is
+the full walk. Anything updated after a run started, including a pull request
+that moved up the list while it was being read, is newer than the next
+watermark and is read again.
+
+Run: ``python -m mira.registry.github_history import --repo owner/name
+[--incremental] [--apply]`` with ``GITHUB_HISTORY_TOKEN`` (read-only) and
+``REGISTRY_IMPORT_OPERATOR``.
 """
 
 from __future__ import annotations
@@ -54,6 +67,10 @@ IMPORTER_VERSION = "1"
 API = "https://api.github.com"
 PER_PAGE = 50
 MAX_ATTEMPTS = 4
+# Re-read this much before the last completed run started, so a clock
+# difference between this host and GitHub cannot skip an update. Re-reading
+# an unchanged pull request stores nothing new.
+WATERMARK_OVERLAP_SECONDS = 600.0
 
 
 class GitHubError(RuntimeError):
@@ -141,6 +158,17 @@ class GitHubReadClient:
         raise GitHubError("GraphQL is not enabled for the history import; REST GET only")
 
 
+def _updated(pr: dict) -> float | None:
+    """A pull request's ``updated_at`` as an epoch; None when missing or unparseable."""
+    value = pr.get("updated_at")
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return to_epoch(value)
+    except ValueError:
+        return None
+
+
 def _labels(user: dict | None) -> dict:
     user = user or {}
     return {k: user.get(k) for k in ("login", "id", "node_id", "type")}
@@ -157,12 +185,14 @@ class GitHubHistoryImporter:
         access: AccessContext,
         repos: list[str] | None = None,
         max_pulls: int | None = None,
+        incremental: bool = False,
     ) -> None:
         self.registry = registry
         self.client = client
         self.access = access
         self.requested = repos
         self.max_pulls = max_pulls
+        self.incremental = incremental
         self.store = ProvenanceStore(registry)
         self.runs = ImportRuns(registry)
 
@@ -174,8 +204,102 @@ class GitHubHistoryImporter:
             raise AccessDenied("a requested repository is not in the approved corpus manifest")
         out: dict[str, Any] = {"apply": apply, "corpus_id": policy.corpus_id, "repos": {}}
         for repo in repos:
-            out["repos"][repo] = self._repo(repo, apply)
+            since = self.watermark(repo, policy.corpus_id) if self.incremental else None
+            if since is None:
+                out["repos"][repo] = self._repo(repo, apply)
+            else:
+                out["repos"][repo] = self._repo_since(repo, apply, since)
         return out
+
+    def watermark(self, repo: str, corpus_id: str) -> float | None:
+        """Start of the newest completed run for ``repo`` less the overlap; None if none."""
+        rows = self.registry.db.execute(
+            "SELECT MAX(started_at) FROM registry_import_runs WHERE source_system = ? "
+            "AND stream = ? AND corpus_id = ? AND status = 'complete'",
+            (SOURCE_SYSTEM, f"pulls:{repo}", corpus_id),
+        )
+        if not rows or rows[0][0] is None:
+            return None
+        return float(rows[0][0]) - WATERMARK_OVERLAP_SECONDS
+
+    def _repo_since(self, repo: str, apply: bool, since: float) -> dict:
+        """Pull requests updated at or after ``since``, newest first."""
+        listing = {"state": "all", "sort": "updated", "direction": "desc"}
+        path = f"/repos/{repo}/pulls"
+        if not apply:
+            pulls = 0
+            for _, items in self.client.pages(path, listing):
+                ended = False
+                for pr in items:
+                    updated = _updated(pr)
+                    # A row without a usable time is counted, never the end.
+                    if updated is not None and updated < since:
+                        ended = True
+                        break
+                    pulls += 1
+                if ended or (self.max_pulls and pulls >= self.max_pulls):
+                    break
+            return {"apply": False, "since": since, "pulls_discovered": pulls}
+        scope = {
+            "repo": repo,
+            "streams": ["pulls", "comments", "reviews", "review_comments"],
+            "since": since,
+        }
+        run = self.runs.start(
+            self.access,
+            source_system=SOURCE_SYSTEM,
+            stream=f"pulls:{repo}",
+            importer=IMPORTER,
+            importer_version=IMPORTER_VERSION,
+            scope=scope,
+        )
+        # The list shifts as pull requests are updated, so a resumed run reads
+        # it again from the top and skips only versions it already stored.
+        done: dict[str, str] = dict((run["checkpoint"] or {}).get("done") or {})
+        seen = 0
+        errors: list[str] = []
+        complete = True
+        try:
+            for _, items in self.client.pages(path, listing):
+                for pr in items:
+                    updated = _updated(pr)
+                    if updated is None:
+                        # Only a known time older than the watermark ends the
+                        # window; stop incomplete so nothing after it is skipped.
+                        complete = False
+                        errors.append(f"pull {pr.get('number')} has no usable updated_at")
+                        break
+                    if updated < since:
+                        break
+                    key, version = str(pr["number"]), pr.get("updated_at") or ""
+                    if done.get(key) == version:
+                        continue
+                    done[key] = version
+                    run["next_checkpoint"] = {"since": since, "done": dict(done)}
+                    with self.runs.page(run, self.access) as counts:
+                        self._pull(repo, pr, run, counts)
+                    # Counts only pull requests read in this call, so a resumed
+                    # run always moves past the ones it already stored.
+                    seen += 1
+                    if self.max_pulls and seen >= self.max_pulls:
+                        complete = False
+                        errors.append(f"stopped at max_pulls={self.max_pulls}; resumable")
+                        break
+                else:
+                    continue
+                break
+        except (RateLimited, GitHubError) as exc:
+            complete = False
+            errors.append(str(exc))
+        final = self.runs.finish(
+            run, complete=complete, errors=errors, unknown_totals=["edit_history"]
+        )
+        return {
+            "run_id": final["run_id"],
+            "status": final["status"],
+            "since": since,
+            "coverage": final["coverage"],
+        }
 
     def _repo(self, repo: str, apply: bool) -> dict:
         scope = {"repo": repo, "streams": ["pulls", "comments", "reviews", "review_comments"]}
@@ -487,6 +611,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("import",))
     parser.add_argument("--repo", action="append", help="owner/name in the manifest (default: all)")
     parser.add_argument("--max-pulls", type=int, default=None)
+    parser.add_argument(
+        "--incremental",
+        action="store_true",
+        help="read only pull requests updated since the last completed run (full walk if none)",
+    )
     parser.add_argument("--apply", action="store_true", help="write to the registry")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
@@ -499,7 +628,12 @@ def main(argv: list[str] | None = None) -> int:
     registry = get_registry()
     assert registry is not None
     out = GitHubHistoryImporter(
-        registry, client, access=access, repos=args.repo, max_pulls=args.max_pulls
+        registry,
+        client,
+        access=access,
+        repos=args.repo,
+        max_pulls=args.max_pulls,
+        incremental=args.incremental,
     ).run(apply=args.apply)
     json.dump(out, sys.stdout, indent=2, default=str)
     sys.stdout.write("\n")

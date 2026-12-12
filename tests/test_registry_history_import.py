@@ -13,7 +13,12 @@ import pytest
 from mira.registry import anchor_resolution
 from mira.registry.access import AccessContext
 from mira.registry.db import RegistryDB
-from mira.registry.github_history import GitHubHistoryImporter, GitHubReadClient
+from mira.registry.github_history import (
+    WATERMARK_OVERLAP_SECONDS,
+    GitHubHistoryImporter,
+    GitHubReadClient,
+    to_epoch,
+)
 from mira.registry.imports import (
     ImportRuns,
     ReadOnlyViolation,
@@ -50,6 +55,7 @@ class FakeGitHub:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.rate_limit_after: int | None = None
+        self.sort_updated = True
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -61,6 +67,9 @@ class FakeGitHub:
             return httpx.Response(200, json=[])
         parts = path.split("/")
         if path.endswith("/pulls"):
+            if request.url.params.get("sort") == "updated" and self.sort_updated:
+                desc = sorted(GH["pulls"], key=lambda p: p["updated_at"], reverse=True)
+                return httpx.Response(200, json=desc)
             return httpx.Response(200, json=GH["pulls"])
         number = parts[-2]
         kind = {"comments": "comments", "reviews": "reviews"}.get(parts[-1])
@@ -280,6 +289,216 @@ def test_unlisted_reader_sees_no_imported_history(reg, client):
     stranger = AccessContext("registry-jwt:x", "read", frozenset({"another"}))
     assert reg.search("", access=stranger) == []
     assert reg.search("", access=rp.reader())
+
+
+# ── incremental GitHub import ───────────────────────────────────────────
+
+
+class Clock:
+    def __init__(self, iso: str) -> None:
+        self.now = to_epoch(iso)
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _since_import(tmp_path) -> tuple[Registry, Clock]:
+    clock = Clock("2026-11-03T00:00:00Z")
+    reg = Registry(RegistryDB(path=str(tmp_path / "since.db")), clock=clock)
+    return reg, clock
+
+
+def _run(reg, client, **kwargs) -> dict:
+    imp = GitHubHistoryImporter(
+        reg, client, access=rp.operator(), repos=[REPO], incremental=True, **kwargs
+    )
+    return imp.run(apply=True)["repos"][REPO]
+
+
+def _read_pulls(fake) -> set[int]:
+    """Pull numbers whose conversation was fetched."""
+    out = set()
+    for req in fake.requests:
+        parts = urlparse(str(req.url)).path.split("/")
+        if "issues" in parts:
+            out.add(int(parts[parts.index("issues") + 1]))
+    return out
+
+
+def _listings(fake) -> list[str]:
+    return [
+        req.url.params.get("sort", "")
+        for req in fake.requests
+        if urlparse(str(req.url)).path.endswith("/pulls")
+    ]
+
+
+def _pr(number: int, updated: str) -> dict:
+    base = GH["pulls"][-1]
+    return base | {
+        "number": number,
+        "created_at": updated,
+        "updated_at": updated,
+        "html_url": f"https://github.com/{REPO}/pull/{number}",
+        "body": f"Pull request {number}.",
+    }
+
+
+def test_first_incremental_run_without_a_completed_run_is_the_full_walk(tmp_path, client, fake):
+    reg, _ = _since_import(tmp_path)
+    first = _run(reg, client)
+    assert first["status"] == "complete"
+    assert "since" not in first
+    assert _listings(fake) == ["created"]
+    assert _read_pulls(fake) == {11, 13}
+
+
+def test_incremental_run_reads_only_pulls_updated_since_the_last_completed_run(
+    tmp_path, client, fake, monkeypatch
+):
+    reg, clock = _since_import(tmp_path)
+    _run(reg, client)
+    started = clock.now
+    # Later: a new pull request, and an older one (11, created first) updated.
+    clock.now = to_epoch("2026-11-06T00:00:00Z")
+    pulls = [
+        p | {"updated_at": "2026-11-05T00:00:00Z"} if p["number"] == 11 else p for p in GH["pulls"]
+    ]
+    monkeypatch.setitem(GH, "pulls", [*pulls, _pr(15, "2026-11-04T00:00:00Z")])
+    fake.requests.clear()
+    second = _run(reg, client)
+    assert second["status"] == "complete"
+    assert second["since"] == started - WATERMARK_OVERLAP_SECONDS
+    assert _listings(fake) == ["updated"]
+    assert _read_pulls(fake) == {11, 15}  # 13 is unchanged since the watermark
+    assert reg.db.execute(
+        "SELECT COUNT(*) FROM registry_source_revisions WHERE source_id = ?",
+        (f"{REPO}#15",),
+    ) == [(1,)]
+    # The watermark moved to this run's start: a third run reads nothing.
+    fake.requests.clear()
+    third = _run(reg, client)
+    assert third["status"] == "complete"
+    assert third["since"] == clock.now - WATERMARK_OVERLAP_SECONDS
+    assert _read_pulls(fake) == set()
+
+
+@pytest.mark.parametrize("stop", ["rate_limit", "max_pulls"])
+def test_a_partial_incremental_run_leaves_the_watermark_and_resumes(
+    tmp_path, client, fake, monkeypatch, stop
+):
+    reg, clock = _since_import(tmp_path)
+    _run(reg, client)
+    imp = GitHubHistoryImporter(reg, client, access=rp.operator(), repos=[REPO], incremental=True)
+    corpus_id = rp.CORPUS
+    watermark = imp.watermark(REPO, corpus_id)
+    clock.now = to_epoch("2026-11-06T00:00:00Z")
+    monkeypatch.setitem(
+        GH,
+        "pulls",
+        [*GH["pulls"], _pr(15, "2026-11-04T00:00:00Z"), _pr(17, "2026-11-05T00:00:00Z")],
+    )
+    fake.requests.clear()
+    if stop == "rate_limit":
+        fake.rate_limit_after = 5  # the listing and part of the newest pull request
+        partial = _run(reg, client)
+    else:
+        partial = _run(reg, client, max_pulls=1)
+    assert partial["status"] == "incomplete"
+    assert imp.watermark(REPO, corpus_id) == watermark
+    fake.rate_limit_after = None
+    fake.requests.clear()
+    clock.now = to_epoch("2026-11-07T00:00:00Z")
+    resumed = _run(reg, client)
+    assert resumed["status"] == "complete"
+    assert resumed["run_id"] == partial["run_id"]
+    assert resumed["since"] == partial["since"] == watermark
+    # 17 was stored before the stop and is not read again; 15 was not.
+    assert _read_pulls(fake) == {15}
+    # Only now does the watermark advance, to the start of the resumed run.
+    assert imp.watermark(REPO, corpus_id) == to_epoch("2026-11-06T00:00:00Z") - (
+        WATERMARK_OVERLAP_SECONDS
+    )
+    for number in (15, 17):
+        assert reg.db.execute(
+            "SELECT COUNT(*) FROM registry_source_revisions WHERE source_id = ?",
+            (f"{REPO}#{number}",),
+        ) == [(1,)]
+
+
+def test_a_resumed_incremental_run_with_max_pulls_moves_past_stored_pulls(
+    tmp_path, client, fake, monkeypatch
+):
+    reg, clock = _since_import(tmp_path)
+    _run(reg, client)
+    clock.now = to_epoch("2026-11-06T00:00:00Z")
+    monkeypatch.setitem(
+        GH,
+        "pulls",
+        [*GH["pulls"], _pr(15, "2026-11-04T00:00:00Z"), _pr(17, "2026-11-05T00:00:00Z")],
+    )
+    fake.requests.clear()
+    assert _run(reg, client, max_pulls=1)["status"] == "incomplete"
+    assert _read_pulls(fake) == {17}
+    fake.requests.clear()
+    _run(reg, client, max_pulls=1)
+    assert _read_pulls(fake) == {15}
+
+
+@pytest.mark.parametrize("bad", [None, "", "not a time"])
+def test_a_pull_without_a_usable_updated_at_stops_the_run_incomplete(
+    tmp_path, client, fake, monkeypatch, bad
+):
+    reg, clock = _since_import(tmp_path)
+    _run(reg, client)
+    imp = GitHubHistoryImporter(reg, client, access=rp.operator(), repos=[REPO], incremental=True)
+    watermark = imp.watermark(REPO, rp.CORPUS)
+    clock.now = to_epoch("2026-11-06T00:00:00Z")
+    broken = _pr(15, "2026-11-05T00:00:00Z") | {"updated_at": bad}
+    # The list is served as given: the broken row first, a newer pull second.
+    monkeypatch.setitem(GH, "pulls", [broken, _pr(17, "2026-11-04T00:00:00Z")])
+    fake.sort_updated = False
+    partial = _run(reg, client)
+    assert partial["status"] == "incomplete"
+    assert imp.watermark(REPO, rp.CORPUS) == watermark
+    # Once the row has a time, the resumed run stores both and completes.
+    monkeypatch.setitem(GH, "pulls", [_pr(15, "2026-11-05T00:00:00Z"), GH["pulls"][1]])
+    resumed = _run(reg, client)
+    assert resumed["run_id"] == partial["run_id"]
+    assert resumed["status"] == "complete"
+    for number in (15, 17):
+        assert reg.db.execute(
+            "SELECT COUNT(*) FROM registry_source_revisions WHERE source_id = ?",
+            (f"{REPO}#{number}",),
+        ) == [(1,)]
+
+
+def test_an_incremental_run_never_reads_a_pull_without_a_completed_watermark(
+    tmp_path, client, fake
+):
+    """A failed first walk leaves no watermark; the next run resumes the full walk."""
+    reg, _ = _since_import(tmp_path)
+    fake.rate_limit_after = 3
+    first = _run(reg, client)
+    assert first["status"] == "incomplete"
+    fake.rate_limit_after = None
+    fake.requests.clear()
+    second = _run(reg, client)
+    assert second["run_id"] == first["run_id"]
+    assert second["status"] == "complete"
+    assert _listings(fake) == ["created"]
+
+
+def test_incremental_dry_run_counts_only_updated_pulls(tmp_path, client, monkeypatch):
+    reg, clock = _since_import(tmp_path)
+    _run(reg, client)
+    clock.now = to_epoch("2026-11-06T00:00:00Z")
+    monkeypatch.setitem(GH, "pulls", [*GH["pulls"], _pr(15, "2026-11-04T00:00:00Z")])
+    out = GitHubHistoryImporter(
+        reg, client, access=rp.operator(), repos=[REPO], incremental=True
+    ).run()["repos"][REPO]
+    assert out["pulls_discovered"] == 1
+    assert out["apply"] is False
 
 
 # ── extraction ──────────────────────────────────────────────────────────
