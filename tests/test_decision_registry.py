@@ -716,7 +716,8 @@ async def test_work_context_order_and_view(reg):
     ]
     assert ctx["documents"] == []
     assert ctx["work"]["plan"] == "1. schema"
-    assert [o["id"] for o in ctx["decisions"]] == [req["id"], dec["id"]]
+    # Linked in the same clock tick: the order between them is not defined.
+    assert sorted(o["id"] for o in ctx["decisions"]) == sorted([req["id"], dec["id"]])
     assert [o["id"] for o in ctx["children"]] == [child["id"]]
     assert [o["id"] for o in ctx["dependencies"]["blocked_by"]] == [dep["id"]]
     assert [o["id"] for o in ctx["evidence"]] == [ev["id"]]
