@@ -582,3 +582,18 @@ def test_a_late_linear_copy_takes_over_hand_made_work_for_its_ticket(migrated):
     assert db.execute("SELECT source_id FROM registry_relationships WHERE id = 'rel_6'") == [
         ("xyz-12",)
     ]
+
+
+def test_catch_up_runs_after_a_split_that_found_nothing(tmp_path):
+    """An empty old table leaves no alias to time the window by; the window starts at the first catch-up."""
+    reg = Registry(RegistryDB(path=str(tmp_path / "r.db")), judge=None, clock=lambda: 2000.0)
+    db = reg.db
+    _undo_016(db)
+    assert migrations.migrate(db) == [16]
+    assert split.split_started(db) == 0.0
+
+    _legacy(db, "reg_00000000000e", "decision", title="Written by an older instance")
+    assert split.run_locked(db, now=5000.0)["copied"]["decision"] == 1
+    assert reg.get("reg_00000000000e")["id"] == "dec_00000000000e"
+    assert split.split_started(db) == 5000.0
+    assert split.run_locked(db, now=5000.0 + split.CATCH_UP_SECONDS + 1) == {}

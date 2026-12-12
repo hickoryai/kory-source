@@ -561,7 +561,17 @@ def run_locked(db: Any, *, now: float) -> dict[str, Any]:
 
     if not _legacy_exists(db):
         return {}
-    if now - split_started(db) > CATCH_UP_SECONDS:
+    started = split_started(db)
+    if not started:
+        # Nothing moved and no time recorded (an empty table): the window
+        # starts now, at the first catch-up after the deploy.
+        db.execute(
+            "UPDATE registry_schema_migrations SET applied_at = ? WHERE version = 16 "
+            "AND applied_at = 0",
+            (now,),
+        )
+        started = now
+    if now - started > CATCH_UP_SECONDS:
         return {}
     with db.transaction():
         if db.server:
