@@ -22,14 +22,23 @@ file's SHA-256.
   current file to its released checksum, and the ledger keeps recording the
   released value, so databases stamped by either release start and roll back
   cleanly. Any other byte change still stops startup.
-- Nothing here drops or rewrites data. Rollback is disabling the features that
-  read the new tables, not deleting provenance.
+- A migration may name a data step (``STEPS``) that runs after its statements
+  and before its ledger row, in the same transaction. Migration 016's step
+  (``mira.registry.split``) copies ``registry_objects`` into one table per kind
+  and moves every reference to the new ids. It deletes nothing from
+  ``registry_objects`` and is safe to resume: on MySQL the schema statements
+  commit first, so an interrupted step is finished by the next startup.
+- Otherwise nothing here drops or rewrites data. Rollback is disabling the
+  features that read the new tables, not deleting provenance.
 """
 
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import resources
 from typing import Any
@@ -53,6 +62,26 @@ LEDGER_CHECKSUMS: dict[tuple[int, str], str] = {
         "b5fb28a0e97ea1a944831b571fe558fdd9faa2efbfa4e053745c986be57f7cfd",
     ): "0fcb1bff083ff2355aa5ee0e40d6162cf98bce2fe89b4235ee5aead63a9798c6",  # v0.11.0
 }
+logger = logging.getLogger(__name__)
+
+
+def _split_tables(db: Any) -> None:
+    from mira.registry import split
+
+    counts = split.run(db, now=time.time(), fresh=True)
+    logger.info("Registry tables split: %s", split.summary(counts))
+    left = split.unmoved(db)
+    if left:
+        logger.warning(
+            "Registry split left %d work items with no ticket in registry_objects for a "
+            "person to decide on: %s",
+            len(left),
+            split.summary(left),
+        )
+
+
+# Data steps run after a migration's statements, before its ledger row.
+STEPS: dict[int, Callable[[Any], None]] = {16: _split_tables}
 _FILE = re.compile(r"^(?P<version>\d{3})_(?P<name>[a-z0-9_]+)\.sql$")
 
 
@@ -135,6 +164,9 @@ def migrate(db: Any, *, now: float = 0.0, known: list[Migration] | None = None) 
                 continue
             for stmt in mig.statements():
                 db.execute(stmt)
+            step = STEPS.get(mig.version)
+            if step is not None:
+                step(db)
             db.execute(
                 "INSERT INTO registry_schema_migrations (version, name, sha256, applied_at) "
                 "VALUES (?, ?, ?, ?)",

@@ -568,6 +568,7 @@ class ProvenanceStore:
     def evidence_for(self, object_id: str, access: AccessContext | None) -> dict:
         """Everything recorded about one decision, for a caller allowed to see it."""
         obj = self.registry.get_visible(object_id, access)
+        object_id = obj["id"]
         quotes = self._rows(
             "SELECT id, decision_revision, evidence_id, evidence_role, quote, quote_start, "
             "quote_end, section, stated_or_inferred, confidence, confidence_reason, "
@@ -865,23 +866,32 @@ class ProvenanceStore:
         when ``apply``.
         """
         keys = set(policy.team_keys)
-        rows = self.db.execute(
-            "SELECT id, ticket, source_id FROM registry_objects "
-            "WHERE source_system = 'linear' AND corpus_id = ''"
-        )
+        from mira.registry import tables
+
+        rows: list[tuple[str, str, str, str]] = []
+        for kind, name in tables.TABLES.items():
+            # Documents carry their ticket in source_refs; only work names it in a column.
+            ticket = "ticket" if "ticket" in tables.columns(kind) else "''"
+            rows += [
+                (name, *row)
+                for row in self.db.execute(
+                    f"SELECT id, {ticket}, source_id FROM {name} "
+                    "WHERE source_system = 'linear' AND corpus_id = ''"
+                )
+            ]
         matched, unmatched = [], 0
-        for oid, ticket, source_id in rows:
+        for name, oid, ticket, source_id in rows:
             team = (ticket or "").split("-", 1)[0]
             if team in keys:
-                matched.append((oid, source_id))
+                matched.append((name, oid, source_id))
             else:
                 unmatched += 1
         comments = 0
         if apply:
             with self.db.transaction():
-                for oid, source_id in matched:
+                for name, oid, source_id in matched:
                     self.db.execute(
-                        "UPDATE registry_objects SET corpus_id = ?, policy_version = ? "
+                        f"UPDATE {name} SET corpus_id = ?, policy_version = ? "
                         "WHERE id = ? AND corpus_id = ''",
                         (policy.corpus_id, policy.policy_version, oid),
                     )
@@ -903,7 +913,7 @@ class ProvenanceStore:
                         (policy.corpus_id, source_id),
                     )
                     comments += len(got)
-                ids = [m[0] for m in matched]
+                ids = [m[1] for m in matched]
                 for i in range(0, len(ids), 200):
                     chunk = ids[i : i + 200]
                     marks = ", ".join("?" for _ in chunk)

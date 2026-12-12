@@ -250,7 +250,8 @@ async def test_concurrent_lifecycle_writers_on_a_server_never_collide(server):
 # ── mutations that reach past the visible root (re-review) ──────────────
 
 TABLES = (
-    "registry_objects",
+    "registry_decisions",
+    "registry_work",
     "registry_relationships",
     "registry_source_revisions",
     "registry_decision_versions",

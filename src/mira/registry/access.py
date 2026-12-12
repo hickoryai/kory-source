@@ -480,7 +480,7 @@ def require_import(ctx: AccessContext) -> CorpusPolicy:
 
 
 def visible_sql(ctx: AccessContext | None, alias: str = "") -> tuple[str, list[Any]]:
-    """A WHERE fragment over ``registry_objects`` columns for ``ctx``.
+    """A WHERE fragment over a record table's ``corpus_id`` and ``source_system`` for ``ctx``.
 
     Not a database boundary: it keeps every service read path from returning
     protected rows to a caller without corpus access. Unclassified imported rows

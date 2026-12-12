@@ -92,10 +92,10 @@ def test_new_sources_history_provenance_skips_and_dry_run(tmp_path):
         assert dry["data_files"] == 5
         assert dry["template_files"] == 5
         assert dry["skipped"]["binary"] == 1
-        assert not reg._select("kind = 'decision'")
+        assert not reg._select(kind="decision")
         result = importer.run(apply=True)
         assert result["status"] == "complete"
-        rows = reg._select("kind = 'decision'")
+        rows = reg._select(kind="decision")
         # The value the file no longer holds keeps its evidence but is not live.
         gone = [d for d in rows if "Historical rationale" in d["body"]]
         assert [(d["status"], d["status_reason"]) for d in gone] == [("retired", "source_retired")]
@@ -112,7 +112,7 @@ def test_new_sources_history_provenance_skips_and_dry_run(tmp_path):
         assert result["coverage"]["skipped_binary"] == 1
         before = len(rows)
         importer.run(apply=True)
-        assert len(reg._select("kind = 'decision'")) == before
+        assert len(reg._select(kind="decision")) == before
 
 
 def test_nested_toml_values_keep_distinct_paths_and_multiline_offsets():
@@ -158,7 +158,7 @@ def test_declared_decision_date_and_distinct_data_paths(tmp_path):
             reg, GitReader(repo), repo=REPO, access=rp.operator(), max_commits=0
         ).run(apply=True)
         assert result["status"] == "complete"
-        rows = reg._select("kind = 'decision'")
+        rows = reg._select(kind="decision")
         assert len(rows) == 2
         expected = datetime(2026, 1, 3, tzinfo=UTC).timestamp()
         assert all(row["decided_at"] == expected for row in rows)

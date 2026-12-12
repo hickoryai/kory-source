@@ -62,9 +62,6 @@ const DECISION_STATUS: Record<string, string> = {
 
 const KIND_SHORT: Record<string, string> = {
   decision: "Decision",
-  rule: "Rule",
-  constraint: "Constraint",
-  requirement: "Req.",
   work: "Work",
   document: "Document",
 }
@@ -540,7 +537,7 @@ export function WorkPage() {
 // ── one ticket's page ─────────────────────────────────────────────────
 
 /**
- * One work item's full page. A decision or requirement on it slides in the
+ * One work item's full page. A decision on it slides in the
  * Decisions page's own panel from the right; closing it shows the ticket again.
  * An old ``/work/<id>`` link, or a ticket key in another case, is replaced by
  * the canonical ``/work/eng-123`` address once the work loads.
@@ -757,7 +754,7 @@ function feed(view: WorkView): FeedEntry[] {
   }
   for (const ev of view.evidence) {
     const who = whoOf(ev)
-    const req = view.requirements.find((r) => r.id === ev.requirement_id)
+    const decision = view.decisions.find((d) => d.id === ev.decision_id)
     entries.push({
       key: `e:${ev.id}`,
       at: ev.created_at,
@@ -765,7 +762,7 @@ function feed(view: WorkView): FeedEntry[] {
       text: (
         <>
           {who.kind === "unknown" ? "Someone" : who.name} recorded a <b>{ev.result}</b> for{" "}
-          {req ? req.title : "a requirement"}: {ev.method} at{" "}
+          {decision ? decision.title : "a decision"}: {ev.method} at{" "}
           <span className="font-mono text-xs">{ev.tested_revision.slice(0, 12)}</span>.
         </>
       ),
@@ -774,7 +771,7 @@ function feed(view: WorkView): FeedEntry[] {
   return entries.sort((a, b) => a.at - b.at)
 }
 
-/** A ticket's page body; ``onOpenDecision`` slides in a decision or requirement. */
+/** A ticket's page body; ``onOpenDecision`` slides in a decision. */
 function WorkDetail({ view, onOpenDecision }: { view: WorkView; onOpenDecision: (id: string) => void }) {
   const work = view.work
   const parent = view.dependencies.parent
@@ -871,15 +868,15 @@ function WorkDetail({ view, onOpenDecision }: { view: WorkView; onOpenDecision: 
           )}
         </Section>
 
-        <Section title="Requirements">
+        <Section title="Verification">
           {view.verification.length === 0 ? (
-            <p className="text-[13px] text-muted-foreground">No requirements linked.</p>
+            <p className="text-[13px] text-muted-foreground">No decision has verification evidence yet.</p>
           ) : (
             view.verification.map((v) => (
               <RecordLink
-                key={v.requirement.id}
-                obj={v.requirement}
-                label="Req."
+                key={v.decision.id}
+                obj={v.decision}
+                label="Decision"
                 onOpen={onOpenDecision}
                 tone={
                   <Pill tone={v.latest_result === "pass" ? "ok" : v.latest_result === "fail" ? "bad" : "neutral"}>

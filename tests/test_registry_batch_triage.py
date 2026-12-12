@@ -139,7 +139,7 @@ def test_one_call_decides_more_than_five_hundred_records(reg):
     assert len(results) == 520
     assert all(r["ok"] for r in results)
     rejected = reg.db.execute(
-        "SELECT COUNT(*) FROM registry_objects WHERE status = 'retired' "
+        "SELECT COUNT(*) FROM registry_decisions WHERE status = 'retired' "
         "AND status_reason = 'bulk triage'"
     )
     assert rejected[0][0] == 520

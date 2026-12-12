@@ -68,7 +68,8 @@ export interface RegistryObject {
   unresolved?: string[]
   conflicts?: RegistryRelationship[]
   member_count?: number
-  requirement_id?: string
+  /** On verification evidence: the decision it verifies. */
+  decision_id?: string
   /** Concept titles; the Decisions list and the detail view include them. */
   concepts?: string[]
   /** Whose agent wrote it, which agent, and where it ran. ``null`` when unrecorded. */
@@ -143,7 +144,6 @@ export interface AnchorGroup extends RegistryAnchor {
 
 export interface WorkView {
   work: WorkItem
-  requirements: RegistryObject[]
   decisions: RegistryObject[]
   children: RegistryObject[]
   dependencies: {
@@ -162,7 +162,7 @@ export interface WorkView {
     merge_commits: string[]
   }
   verification: {
-    requirement: RegistryObject
+    decision: RegistryObject
     evidence: RegistryObject[]
     latest_result: string
     latest_revision: string
@@ -326,7 +326,6 @@ export interface DecisionCounts {
 
 export interface DecisionQuery {
   q?: string
-  kinds: string[]
   status?: string
   who?: "person" | "agent" | "unknown"
   repo?: string
@@ -366,7 +365,6 @@ export const registryApi = {
   decisions: (query: DecisionQuery) => {
     const params = new URLSearchParams()
     if (query.q) params.set("q", query.q)
-    for (const kind of query.kinds) params.append("kind", kind)
     if (query.status) params.set("status", query.status)
     if (query.who) params.set("who", query.who)
     if (query.repo) params.set("repo", query.repo)

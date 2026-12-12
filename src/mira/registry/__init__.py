@@ -138,6 +138,18 @@ def _settle_approved_tiers(registry: Any) -> None:
         logger.info("Approved-row tiers settled: %s", done)
 
 
+async def _split_catch_up(registry: Any) -> None:
+    """Copy records an older instance wrote to the pre-split table during a deploy."""
+    if registry is None:
+        return
+    from mira.registry import split
+
+    counts = split.run_locked(registry.db, now=time.time())
+    moved = {k: v for k, v in counts.items() if v}
+    if moved:
+        logger.info("Registry split catch-up: %s", moved)
+
+
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:
     """Create the registry at startup; then hourly: recover records the former
     expiry rejected, mirror learned rules and AGENTS.md rules."""
@@ -151,6 +163,10 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
         registry = await asyncio.to_thread(get_registry)
     except Exception as exc:
         logger.warning("Registry schema creation at startup failed: %s", exc)
+    try:
+        await asyncio.to_thread(_split_catch_up, registry)
+    except Exception as exc:
+        logger.warning("Registry split catch-up at startup failed: %s", exc)
     try:
         # Right after migration 015, before its marks are read anywhere.
         await asyncio.to_thread(_settle_approved_tiers, registry)
@@ -169,6 +185,7 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
         try:
             registry = get_registry()
             assert registry is not None
+            await asyncio.to_thread(_split_catch_up, registry)
             await asyncio.to_thread(_settle_approved_tiers, registry)
             revived = await asyncio.to_thread(_recover_expired, registry)
             await asyncio.to_thread(registry.settle_waiting_links)

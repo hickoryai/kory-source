@@ -44,11 +44,11 @@ def put(
 def label(reg: Registry, object_id: str, *, author_kind: str, tier: str, status: str = "") -> None:
     """Set who wrote a record directly, so each who-rule case is exact."""
     reg.db.execute(
-        "UPDATE registry_objects SET author_kind = ?, authority_tier = ? WHERE id = ?",
+        "UPDATE registry_decisions SET author_kind = ?, authority_tier = ? WHERE id = ?",
         (author_kind, tier, object_id),
     )
     if status:
-        reg.db.execute("UPDATE registry_objects SET status = ? WHERE id = ?", (status, object_id))
+        reg.db.execute("UPDATE registry_decisions SET status = ? WHERE id = ?", (status, object_id))
 
 
 def _client():
@@ -117,13 +117,15 @@ def test_who_filter_follows_the_who_rules(reg):
         reg.search(who="robot")
 
 
-def test_several_kinds_match_any_of_them(reg):
+def test_rules_constraints_and_requirements_are_decisions(reg):
     put(reg, "A decision")
     put(reg, "A rule", kind="rule")
     put(reg, "A requirement", kind="requirement")
-    found = {o["kind"] for o in reg.search(kinds=["decision", "rule"])}
-    assert found == {"decision", "rule"}
+    found = reg.search(kinds=["decision", "rule"])
+    assert {o["kind"] for o in found} == {"decision"}
+    assert all(o["id"].startswith("dec_") for o in found)
     assert reg.search_count(kinds=["decision", "rule", "constraint", "requirement"]) == 3
+    assert reg.search_count(kind="rule") == 3
 
 
 def test_decision_counts_feed_the_tiles(reg):
@@ -136,7 +138,7 @@ def test_decision_counts_feed_the_tiles(reg):
     put(reg, "Agent one")
     pending = put(reg, "Agent with a conflict check pending")
     reg.db.execute(
-        "UPDATE registry_objects SET conflict_check = 'pending' WHERE id = ?", (pending["id"],)
+        "UPDATE registry_decisions SET conflict_check = 'pending' WHERE id = ?", (pending["id"],)
     )
     counts = reg.decision_counts()
     assert counts["recorded"] == 4  # every live record
@@ -182,9 +184,9 @@ def test_route_pages_with_a_total_header_and_keeps_a_list_body(reg):
     res = client.get("/api/registry/objects", params=[("kind", "rule"), ("kind", "decision")])
     assert res.headers["X-Total-Count"] == "6"
 
-    # The old single-kind call still works.
+    # An old call naming a kind still works: every decision matches it.
     res = client.get("/api/registry/objects", params={"kind": "rule"})
-    assert [o["id"] for o in res.json()] == [rule["id"]]
+    assert res.headers["X-Total-Count"] == "6"
 
     assert client.get("/api/registry/objects", params={"who": "robot"}).status_code == 400
     assert client.get("/api/registry/objects", params={"offset": -1}).status_code == 422

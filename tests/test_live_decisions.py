@@ -68,31 +68,38 @@ def test_groups_only_exact_normalized_text(reg):
 def test_representative_order(reg):
     """A person's record first, then the newer one, then by id; an agent's record last."""
     records = [
-        record(reg, "copies", id="newest-human", decided_at=10),
+        record(reg, "copies", id="dec_newest-human", decided_at=10),
         record(
-            reg, "copies", id="agent", actor=AGENT, authority_tier="agent_authored", decided_at=20
+            reg,
+            "copies",
+            id="dec_agent",
+            actor=AGENT,
+            authority_tier="agent_authored",
+            decided_at=20,
         ),
-        record(reg, "copies", id="old-human", decided_at=1),
-        record(reg, "copies", id="b-human", decided_at=2),
-        record(reg, "copies", id="a-human", decided_at=2),
+        record(reg, "copies", id="dec_old-human", decided_at=1),
+        record(reg, "copies", id="dec_b-human", decided_at=2),
+        record(reg, "copies", id="dec_a-human", decided_at=2),
     ]
     [group] = reg.live_set(ids=[row["id"] for row in records])["groups"]
     assert [member["id"] for member in group["members"]] == [
-        "newest-human",
-        "a-human",
-        "b-human",
-        "old-human",
-        "agent",
+        "dec_newest-human",
+        "dec_a-human",
+        "dec_b-human",
+        "dec_old-human",
+        "dec_agent",
     ]
 
 
 def test_identical_text_of_different_kinds_stays_separate(reg):
     decision = record(reg, "Keep the receipt")
-    rule = record(reg, "Keep the receipt", kind="rule")
+    concept = reg._blank("concept", HUMAN)
+    concept.update(title="Keep the receipt", scope="org")
+    concept = reg._write(concept, insert=True)
 
-    out = reg.live_set(ids=[decision["id"], rule["id"]])
+    out = reg.live_set(ids=[decision["id"], concept["id"]])
 
-    assert {group["representative"]["kind"] for group in out["groups"]} == {"decision", "rule"}
+    assert {group["representative"]["kind"] for group in out["groups"]} == {"decision", "concept"}
     assert all(group["count"] == 1 for group in out["groups"])
 
 

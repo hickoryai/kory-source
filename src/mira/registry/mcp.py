@@ -49,6 +49,7 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
+_BOOL = {"type": "boolean"}
 _PAIR_ID = {"type": "string", "minLength": 1}
 _PAIR_REVISION = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
 _PAIR_PROPERTIES = {
@@ -80,8 +81,7 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
 TOOLS = [
     _tool(
         "put_decision",
-        "Record a decision, rule, constraint, requirement, or concept. Needs the session "
-        "and branch so PR events can realize it. Confidence, status, author, decided_by, "
+        "Record a decision. Needs the session and branch so PR events can realize it. Confidence, status, author, decided_by, "
         "pr, and merge_commit are derived; values you send for them are ignored. The "
         "server labels the record as a person's or as yours. Without source, it searches "
         "every quoted span in the title, summary, body, and rationale against what a "
@@ -89,10 +89,6 @@ TOOLS = [
         "quote and source, it checks only that pair. Returns any conflict with a live "
         "object, with the quoted clause on each side.",
         {
-            "kind": {
-                "type": "string",
-                "enum": ["decision", "rule", "constraint", "requirement", "concept"],
-            },
             "title": _STR,
             "summary": _STR,
             "body": {"type": "string", "description": "The full statement."},
@@ -121,16 +117,17 @@ TOOLS = [
         "query matches any word and ranks by how many words match, then by "
         "confidence. Live records match unless status is set; each says whether a person "
         "or an agent said it. "
-        "Every match is returned, so has_more is always false. With kind=work each "
-        "match has only id, ticket, title, status, status_name, team, updated_at and "
-        "source_url; read full work items with get_live_decisions ids.",
+        "Every match is returned, so has_more is always false. With work=true it "
+        "searches work instead: each match has only id (the ticket key), ticket, title, "
+        "status, status_name, team, updated_at and source_url; read full work items with "
+        "get_live_decisions ids.",
         {
             "query": _STR,
             "concept": _STR,
             "repo": _STR,
             "path": _STR,
             "symbol": _STR,
-            "kind": _STR,
+            "work": _BOOL,
             "status": {"type": "array", "items": {"type": "string"}},
         },
         [],
@@ -138,7 +135,7 @@ TOOLS = [
     _tool(
         "get_live_decisions",
         "Read duplicate decision groups, history, and visible supersedes links. "
-        "Pass ids to ignore search filters. A search reads every match. A kind=work "
+        "Pass ids to ignore search filters. A search reads every match. A work=true "
         "search returns items, not groups: every match with only id, ticket, title, "
         "status, status_name, team, updated_at and source_url. Pass ids for full "
         "work items.",
@@ -149,7 +146,7 @@ TOOLS = [
             "repo": _STR,
             "path": _STR,
             "symbol": _STR,
-            "kind": _STR,
+            "work": _BOOL,
             "status": _STRS,
         },
         [],
@@ -209,7 +206,7 @@ TOOLS = [
     _tool(
         "get_context",
         "Call before the first source edit. With work_id, or ticket (a Linear key such as "
-        "ENG-123): the plan, then requirements, decisions, children, dependencies, "
+        "ENG-123): the plan, then decisions, children, dependencies, "
         "evidence, and the ticket's comments. With repo plus paths, symbols, or concepts: "
         "live claims in play with who said each (a person or an agent), realization, and "
         "confidence. Every answer adds stale and stale_sources: stale is true when an in-scope "
@@ -286,7 +283,9 @@ TOOLS = [
     ),
     _tool(
         "put_work",
-        "Create a work object (goal, scope, plan, owner, delivery_state), or update one by id.",
+        "Create the work for a ticket (goal, scope, plan, owner, delivery_state), or update "
+        "one by id. The ticket key (such as ENG-123) is required and is the work's id; "
+        "putting a ticket that already has work returns that work unchanged.",
         {
             "id": _STR,
             "title": _STR,
@@ -307,24 +306,24 @@ TOOLS = [
     ),
     _tool(
         "link_work",
-        "Link work: addresses (requirement), records (decision), parent_of (child work, one "
-        "parent), blocks (dependency, no cycles), or relates.",
+        "Link work: records (decision), parent_of (child work, one parent), blocks "
+        "(dependency, no cycles), or relates.",
         {
             "work_id": _STR,
             "target_id": _STR,
             "type": {
                 "type": "string",
-                "enum": ["addresses", "records", "parent_of", "blocks", "relates"],
+                "enum": ["records", "parent_of", "blocks", "relates"],
             },
         },
         ["work_id", "target_id", "type"],
     ),
     _tool(
         "put_evidence",
-        "Record verification evidence for requirements at a tested revision. A merged PR "
+        "Record verification evidence for decisions at a tested revision. A merged PR "
         "is not evidence.",
         {
-            "requirement_ids": _STRS,
+            "decision_ids": _STRS,
             "tested_revision": _STR,
             "method": _STR,
             "result": {"type": "string", "enum": ["pass", "fail", "inconclusive"]},
@@ -333,10 +332,15 @@ TOOLS = [
             "repo": _STR,
             "session": _STR,
         },
-        ["requirement_ids", "tested_revision", "method", "result"],
+        ["decision_ids", "tested_revision", "method", "result"],
     ),
     *agent_network.TOOLS,
 ]
+
+
+def _wants_work(args: dict) -> bool:
+    """A work search: ``work=true``, or ``kind=work`` as callers sent it before."""
+    return args.get("work") is True or args.get("kind") == "work"
 
 
 def _work_search(reg: Any, args: dict, access: Any, *, statuses: Any) -> dict:
@@ -390,11 +394,10 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
     if name == "put_decision":
         return await reg.put_object(args, actor, evidence=evidence, access=access)
     if name == "search_decisions":
-        if args.get("kind") == "work":
+        if _wants_work(args):
             return _work_search(reg, args, access, statuses=args.get("status") or None)
         items, has_more = reg.search_page(
             str(args.get("query") or ""),
-            kind=args.get("kind") or None,
             concept=args.get("concept") or None,
             repo=args.get("repo") or None,
             path=args.get("path") or None,
@@ -412,7 +415,7 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             ):
                 raise RegistryError("ids must be a list of strings")
             return reg.live_set(ids=ids, access=access)
-        if args.get("kind") == "work":
+        if _wants_work(args):
             # As in a live set, a search with no status reads every status.
             return {
                 "scoped_by": "search",
@@ -421,7 +424,6 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             }
         return reg.live_set(
             str(args.get("query") or ""),
-            kind=args.get("kind") or None,
             concept=args.get("concept") or None,
             repo=args.get("repo") or None,
             path=args.get("path") or None,

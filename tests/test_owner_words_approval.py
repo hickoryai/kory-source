@@ -80,7 +80,7 @@ async def decision(reg: Registry, title: str, branch: str) -> str:
 def current_version(reg: Registry, oid: str) -> tuple[str, list[str]]:
     [(status, ev)] = reg.db.execute(
         "SELECT v.approval_status, v.approval_evidence FROM registry_decision_versions v "
-        "JOIN registry_objects o ON o.id = v.object_id AND o.decision_revision = v.revision "
+        "JOIN registry_decisions o ON o.id = v.object_id AND o.decision_revision = v.revision "
         "WHERE v.object_id = ?",
         (oid,),
     )
@@ -219,7 +219,7 @@ async def test_resolve_conflict_on_owner_words(reg, choice, status):
 
 async def test_link_work_on_owner_words(reg):
     target = await decision(reg, "Retry five times", "b2")
-    work = await reg.put_work({"title": "Retry work", "repo": REPO}, AUTHOR)
+    work = await reg.put_work({"title": "Retry work", "repo": REPO, "ticket": "ABC-1"}, AUTHOR)
     await owner_call("link_work", {"work_id": work["id"], "target_id": target, "type": "records"})
     [(stance, eid)] = receipts(reg, work["id"], "records")
     assert stance == "linked on owner's words"
@@ -230,7 +230,7 @@ def words_on_current_version(reg: Registry, oid: str) -> str:
     [(eid,)] = reg.db.execute(
         "SELECT a.evidence_id FROM registry_attributions a "
         "JOIN registry_source_revisions r ON r.evidence_id = a.evidence_id "
-        "JOIN registry_objects o ON o.id = a.object_id "
+        "JOIN registry_decisions o ON o.id = a.object_id "
         "AND o.decision_revision = a.decision_revision "
         "WHERE a.object_id = ? AND r.source_type = 'owner_message'",
         (oid,),
@@ -331,7 +331,7 @@ async def test_unverified_owner_words_refuse_every_tool(reg, case):
     approved = await decision(reg, "Retry three times", "b1")
     proposal = await decision(reg, "Retry five times", "b2")
     reg._add_rel(proposal, approved, "conflicts_with", AUTHOR, status="active")
-    work = await reg.put_work({"title": "Retry work", "repo": REPO}, AUTHOR)
+    work = await reg.put_work({"title": "Retry work", "repo": REPO, "ticket": "ABC-1"}, AUTHOR)
     calls = {
         "supersede_decision": {"new_id": proposal, "old_id": approved},
         "resolve_conflict": {"id": proposal, "choice": "supersede"},

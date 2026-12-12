@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -125,7 +126,27 @@ def _stamp(path: Path, sha: str) -> None:
         for column in ("priority", "priority_label", "due_date", "status_name"):
             conn.execute(f"ALTER TABLE registry_objects DROP COLUMN {column}")
         conn.execute("ALTER TABLE registry_comments DROP COLUMN author_kind")
+        _undo_016(conn)
         conn.execute("UPDATE registry_schema_migrations SET sha256 = ? WHERE version = 1", (sha,))
+
+
+_TABLES_016 = (
+    "registry_decisions",
+    "registry_work",
+    "registry_concepts",
+    "registry_evidence",
+    "registry_documents",
+    "registry_id_aliases",
+)
+
+
+def _undo_016(conn: Any) -> None:
+    """A SQLite registry as it was before migration 016 split the tables."""
+    conn.execute("DELETE FROM registry_schema_migrations WHERE version >= 16")
+    conn.execute("DROP INDEX IF EXISTS registry_comments_parent_id")
+    conn.execute("ALTER TABLE registry_comments DROP COLUMN parent_id")
+    for table in _TABLES_016:
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
 
 
 def test_released_v0_11_0_checksum_is_reproduced_and_statements_are_unchanged():
@@ -389,67 +410,97 @@ def test_015_turns_proposals_and_approvals_into_records(tmp_path):
     db.close()
 
 
+def _legacy_lifecycle_event(db: RegistryDB, object_id: str, event: str, actor: str) -> None:
+    """A lifecycle event as releases before 016 stored it: named by the record's reg_ id."""
+    import json
+
+    labels = json.dumps({"event": event, "object_id": object_id, "actor": actor})
+    db.execute(
+        "INSERT INTO registry_source_revisions (evidence_id, source_system, source_type, "
+        "source_id, source_labels, content_sha256, observation_sha256, corpus_id, "
+        "policy_version) VALUES (?, 'registry', 'registry_lifecycle_event', ?, ?, ?, ?, '', '')",
+        (f"ev_{object_id}_{event}", f"{object_id}:{event}", labels, "c" * 64, object_id + event),
+    )
+
+
 def test_015_keeps_provenance_and_only_a_persons_approval_gives_explicit_human(tmp_path):
-    """Approved alone never meant a person: only an approve() by a person upgrades the tier."""
-    from mira.registry import Actor
+    """Approved alone never meant a person: only an approve() by a person upgrades the tier.
+
+    The rows and events are as an older release left them, named by reg_ ids;
+    015 and the table split (016) then run in order, as on a real upgrade.
+    """
     from mira.registry.service import Registry
 
     reg = Registry(RegistryDB(path=str(tmp_path / "r.db")))
     db = reg.db
     db.execute("DELETE FROM registry_schema_migrations WHERE version = 15")
+    _undo_016(db)
     rows = [
         # (id, kind, author_kind, tier, basis)
-        ("reg_learned", "rule", "agent", "inference", "review_learning"),
-        ("reg_merged", "decision", "agent", "bot_proposal", "merged_pr"),
-        ("reg_work", "work", "agent", "", "statement"),
-        ("reg_restored", "decision", "agent", "bot_proposal", "statement"),
-        ("reg_person", "decision", "agent", "bot_proposal", "statement"),
-        ("reg_resolved", "decision", "agent", "bot_proposal", "statement"),
-        ("reg_by_agent", "decision", "agent", "bot_proposal", "statement"),
+        ("reg_0000000000a1", "rule", "agent", "inference", "review_learning"),
+        ("reg_0000000000a2", "decision", "agent", "bot_proposal", "merged_pr"),
+        ("reg_0000000000a3", "work", "agent", "", "statement"),
+        ("reg_0000000000a4", "decision", "agent", "bot_proposal", "statement"),
+        ("reg_0000000000a5", "decision", "agent", "bot_proposal", "statement"),
+        ("reg_0000000000a6", "decision", "agent", "bot_proposal", "statement"),
+        ("reg_0000000000a7", "decision", "agent", "bot_proposal", "statement"),
     ]
     for oid, kind, author_kind, tier, basis in rows:
         db.execute(
             "INSERT INTO registry_objects (id, kind, title, status, author_kind, "
-            "authority_tier, basis, decided_by) VALUES (?, ?, ?, 'approved', ?, ?, ?, ?)",
-            (oid, kind, oid, author_kind, tier, basis, "session-123"),
+            "authority_tier, basis, decided_by, ticket) "
+            "VALUES (?, ?, ?, 'approved', ?, ?, ?, ?, ?)",
+            (
+                oid,
+                kind,
+                oid,
+                author_kind,
+                tier,
+                basis,
+                "session-123",
+                "ABC-1" if kind == "work" else "",
+            ),
         )
     # What the old routes wrote: approve() and resolve_conflict(supersede) by a
     # person; a source restore by the registry's automation; an "approved"
     # event whose actor is an agent proves the actor, not the event, counts.
-    reg._lifecycle(reg.get("reg_person"), "approved", Actor("human", "pat"))
-    reg._lifecycle(reg.get("reg_resolved"), "approved_supersede", Actor("human", "sam"))
-    reg._lifecycle(reg.get("reg_restored"), "restored", None)
-    reg._lifecycle(reg.get("reg_by_agent"), "approved", Actor("agent", "importer"))
+    _legacy_lifecycle_event(db, "reg_0000000000a5", "approved", "human:pat")
+    _legacy_lifecycle_event(db, "reg_0000000000a6", "approved_supersede", "human:sam")
+    _legacy_lifecycle_event(db, "reg_0000000000a4", "restored", "automation:registry")
+    _legacy_lifecycle_event(db, "reg_0000000000a7", "approved", "agent:importer")
 
-    assert migrations.migrate(db) == [15]
+    assert migrations.migrate(db) == [15, 16]
     tiers = dict(db.execute("SELECT id, authority_tier FROM registry_objects"))
     # The migration itself upgrades nothing; only the bot_proposal rename.
     assert tiers == {
-        "reg_learned": "inference",
-        "reg_merged": "agent_authored",
-        "reg_work": "",
-        "reg_restored": "agent_authored",
-        "reg_person": "agent_authored",
-        "reg_resolved": "agent_authored",
-        "reg_by_agent": "agent_authored",
+        "reg_0000000000a1": "inference",
+        "reg_0000000000a2": "agent_authored",
+        "reg_0000000000a3": "",
+        "reg_0000000000a4": "agent_authored",
+        "reg_0000000000a5": "agent_authored",
+        "reg_0000000000a6": "agent_authored",
+        "reg_0000000000a7": "agent_authored",
     }
 
     assert reg.settle_approved_tiers() == {"explicit_human": 2, "unchanged": 4}
     after = {
         r[0]: r[1:]
         for r in db.execute(
-            "SELECT id, status, status_reason, author_kind, authority_tier FROM registry_objects"
+            "SELECT id, status, status_reason, author_kind, authority_tier FROM registry_decisions"
         )
     }
+    # The rule is a decision; the work moved to its ticket key.
     assert after == {
-        "reg_learned": ("recorded", "", "agent", "inference"),
-        "reg_merged": ("recorded", "", "agent", "agent_authored"),
-        "reg_work": ("recorded", "", "agent", ""),
-        "reg_restored": ("recorded", "", "agent", "agent_authored"),
-        "reg_person": ("recorded", "", "agent", "explicit_human"),
-        "reg_resolved": ("recorded", "", "agent", "explicit_human"),
-        "reg_by_agent": ("recorded", "", "agent", "agent_authored"),
+        "dec_0000000000a1": ("recorded", "", "agent", "inference"),
+        "dec_0000000000a2": ("recorded", "", "agent", "agent_authored"),
+        "dec_0000000000a4": ("recorded", "", "agent", "agent_authored"),
+        "dec_0000000000a5": ("recorded", "", "agent", "explicit_human"),
+        "dec_0000000000a6": ("recorded", "", "agent", "explicit_human"),
+        "dec_0000000000a7": ("recorded", "", "agent", "agent_authored"),
     }
+    assert db.execute("SELECT id, status, authority_tier FROM registry_work") == [
+        ("abc-1", "recorded", "")
+    ]
     events = [
         r[0]
         for r in db.execute(
@@ -459,8 +510,8 @@ def test_015_keeps_provenance_and_only_a_persons_approval_gives_explicit_human(t
         )
     ]
     assert sorted(events) == [
-        "reg_person:tier_from_person_approval",
-        "reg_resolved:tier_from_person_approval",
+        "dec_0000000000a5:tier_from_person_approval",
+        "dec_0000000000a6:tier_from_person_approval",
     ]
     # Repeat-safe.
     assert reg.settle_approved_tiers() == {"explicit_human": 0, "unchanged": 0}

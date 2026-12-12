@@ -157,8 +157,8 @@ class CoverageReport:
         # A stored record Linear no longer lists is ``extra``, never proof of deletion.
         records = dict(
             self.registry.db.execute(
-                "SELECT source_id, source_version FROM registry_objects WHERE corpus_id = ? "
-                "AND source_system = 'linear' AND kind = 'document'",
+                "SELECT source_id, source_version FROM registry_documents WHERE corpus_id = ? "
+                "AND source_system = 'linear'",
                 (self.policy.corpus_id,),
             )
         )

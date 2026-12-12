@@ -26,10 +26,10 @@ SEARCH_DECISIONS_TOOL: dict[str, Any] = {
     "function": {
         "name": "search_decisions",
         "description": (
-            "Search the Kory Source registry for live decisions, rules, constraints, "
-            "and requirements. Each result says whether a person or an agent said it. "
-            "Filter by concept, file path, or symbol in this repository, or by words in "
-            "the statement. If a finding rests on a result, cite it as `(registry: reg_…)`."
+            "Search the Kory Source registry for live decisions. Each result says whether "
+            "a person or an agent said it. Filter by concept, file path, or symbol in this "
+            "repository, or by words in the statement. If a finding rests on a result, "
+            "cite it as `(registry: dec_…)`."
         ),
         "parameters": {
             "type": "object",
@@ -40,10 +40,6 @@ SEARCH_DECISIONS_TOOL: dict[str, Any] = {
                 "symbol": {
                     "type": ["string", "null"],
                     "description": "Qualified symbol name, e.g. `AuthService.login`.",
-                },
-                "kind": {
-                    "type": ["string", "null"],
-                    "description": "decision, rule, constraint, or requirement.",
                 },
             },
         },
@@ -58,10 +54,7 @@ def _line(obj: dict) -> str:
     )
     text = obj["summary"] or obj["body"]
     said = "a person" if _by_person(obj) else "an agent"
-    head = (
-        f"- (registry: {obj['id']}) [{obj['kind']}, said by {said}, "
-        f"confidence {obj['confidence']:.2f}]"
-    )
+    head = f"- (registry: {obj['id']}) [said by {said}, confidence {obj['confidence']:.2f}]"
     out = f"{head} **{obj['title']}**"
     if text and text != obj["title"]:
         out += f" — {text.strip()}"
@@ -87,7 +80,7 @@ def render_block(objects: Iterable[dict]) -> dict[str, str] | None:
     lines = [
         "Live records: people's first, then agents', each ranked by confidence. Each says "
         "whether a person or an agent said it. Treat decision conflicts as information. A finding that cites an entry must "
-        "quote its id as `(registry: reg_…)`.",
+        "quote its id as `(registry: dec_…)`.",
         "",
         *(_line(o) for o in live),
     ]
@@ -118,12 +111,8 @@ def registry_rule(pr_info: Any, paths: Iterable[str]) -> dict[str, str] | None:
 
 
 def search_approved(registry: Any, repo: str, args: dict) -> str:
-    kind = args.get("kind") or None
-    if kind not in (None, "decision", "rule", "constraint", "requirement"):
-        return f"[error: unknown kind `{kind}`]"
     hits = registry.search(
         str(args.get("query") or ""),
-        kind=kind,
         concept=args.get("concept") or None,
         repo=repo,
         path=args.get("path") or None,
@@ -131,7 +120,7 @@ def search_approved(registry: Any, repo: str, args: dict) -> str:
         statuses=("recorded",),
         access=REVIEW_ACCESS,
     )
-    hits = [h for h in hits if h["kind"] in ("decision", "rule", "constraint", "requirement")]
+    hits = [h for h in hits if h["kind"] == "decision"]
     if not hits:
         return "[no registry entries match]"
     for h in hits:

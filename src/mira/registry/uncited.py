@@ -11,8 +11,9 @@ linked tickets, only the Linear work the registry has already mirrored. A
 missing, retired, or unreadable mirror yields no finding. Mirrors are as fresh
 as the last Linear import.
 
-A citation is syntax only: ``reg_`` followed by twelve hex digits, next to the
-decision. This module does not check that the id exists or is approved.
+A citation is syntax only: ``dec_`` (or, from before decisions had their own
+table, ``reg_``) followed by twelve hex digits, next to the decision. This
+module does not check that the id exists or is approved.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ MAX_TICKETS = 5
 MAX_FINDINGS = 10
 _MAX_QUOTE = 300
 
-_CITATION = re.compile(r"(?<![A-Za-z0-9_])reg_[0-9a-f]{12}(?![A-Za-z0-9_])")
+_CITATION = re.compile(r"(?<![A-Za-z0-9_])(?:dec|reg)_[0-9a-f]{12}(?![A-Za-z0-9_])")
 _TICKET = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
 _COMMENT = re.compile(r"<!--.*?-->", re.S)
 _FENCE = re.compile(r"^\s*(```|~~~)")
@@ -144,7 +145,7 @@ def _prose(line: str) -> list[str]:
             continue
         if _CITATION.search(sentence):
             continue
-        # "We chose X. Recorded as reg_..." cites X; a second decision does not.
+        # "We chose X. Recorded as dec_..." cites X; a second decision does not.
         nxt = sentences[i + 1] if i + 1 < len(sentences) else ""
         if nxt and _CITATION.search(nxt) and not _COMMIT.search(_mask(nxt)):
             continue
@@ -258,7 +259,7 @@ def finding(source: str, decision: Decision) -> ReviewComment:
             f"{source}, line {decision.line}, states a decision without a registry ID:",
             f'"{decision.quote}"',
             "If this is a durable decision, record it in the registry and cite its "
-            "`reg_` ID next to it. This is advisory. It does not block the merge, "
+            "`dec_` ID next to it. This is advisory. It does not block the merge, "
             "and nothing was written to the registry.",
         ]
     )
@@ -329,7 +330,7 @@ def general_comment(items: list[tuple[str, Decision]]) -> str:
         return "\n".join(lines) + "\n"
     lines.append(
         "These decisions have no registry ID next to them. If one is durable, record it "
-        "in the registry and cite its `reg_` ID. This is advisory: it does not block the "
+        "in the registry and cite its `dec_` ID. This is advisory: it does not block the "
         "merge, and nothing was written to the registry."
     )
     lines.append("")

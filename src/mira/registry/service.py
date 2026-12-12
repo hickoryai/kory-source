@@ -27,6 +27,8 @@ from typing import Any
 
 from mira.registry import access as _access
 from mira.registry import decision_evidence
+from mira.registry import split as _split
+from mira.registry import tables as _tables
 from mira.registry.access import AccessContext
 from mira.registry.authority import (
     CycleError,
@@ -47,6 +49,8 @@ from mira.registry.model import (
     IMPORT_ONLY_KINDS,
     INACTIVE_REL_STATUSES,
     KINDS,
+    LEGACY_CLAIM_KINDS,
+    LEGACY_LINK_TYPES,
     LIVE_STATUSES,
     RELATIONSHIP_TYPES,
     STATUSES,
@@ -67,69 +71,13 @@ BATCH_ACTIONS = ("confirm", "retire")
 # Action names from before records replaced proposals, accepted for one release.
 _LEGACY_BATCH_ACTIONS = {"approve": "confirm", "reject": "retire"}
 
-COLUMNS = (
-    "id",
-    "kind",
-    "title",
-    "summary",
-    "body",
-    "scope",
-    "repo",
-    "status",
-    "status_reason",
-    "realization",
-    "confidence",
-    "author_kind",
-    "author",
-    "model",
-    "decided_by",
-    "decided_at",
-    "ticket",
-    "session",
-    "branch",
-    "pr",
-    "merge_commit",
-    "source_url",
-    "basis",
-    "rationale",
-    "alternatives",
-    "conflict_check",
-    "goal",
-    "work_scope",
-    "plan",
-    "owner",
-    "delivery_state",
-    "tested_revision",
-    "method",
-    "result",
-    "artifact_url",
-    "source_system",
-    "source_id",
-    "source_version",
-    "sync_status",
-    "synced_at",
-    "created_at",
-    "updated_at",
-    "restored_at",
-    "corpus_id",
-    "policy_version",
-    "authority_tier",
-    "decision_revision",
-    "source_created_at",
-    "source_updated_at",
-    "source_archived_at",
-    "source_refs",
-    "priority",
-    "priority_label",
-    "due_date",
-    "status_name",
-)
+# Every field of a record in memory; each table stores its own subset (``tables``).
+COLUMNS = _tables.COLUMNS
 # Source-side fields an importer may set on its rows (migration 007).
 _SOURCE_FIELDS = ("source_created_at", "source_updated_at", "source_archived_at", "source_refs")
 # A source ticket's planning fields on its imported work (migration 008). Only an
 # importer sets them; no caller field or work update writes them.
 SOURCE_WORK_FIELDS = ("priority", "priority_label", "due_date", "status_name")
-_COLS = ", ".join(COLUMNS)
 _REL_COLS = (
     "id",
     "source_id",
@@ -215,10 +163,8 @@ _LIVE = "status = 'recorded'"
 # ``author_kind = 'human'`` is not enough here: an importer may run as a person.
 _EXPLICIT_HUMAN = "authority_tier = 'explicit_human'"
 _SCOPED_CLAIM = f"({_LIVE} AND {_EXPLICIT_HUMAN})"
-_TOUCH_LIVE = (
-    "kind IN ('decision', 'rule', 'constraint', 'requirement') AND "
-    f"{_LIVE} AND ({_LEGACY_ONLY} OR {_EXPLICIT_HUMAN})"
-)
+# A live decision a review or conflict check may read across corpora.
+_TOUCH_LIVE = f"{_LIVE} AND ({_LEGACY_ONLY} OR {_EXPLICIT_HUMAN})"
 # ``_linked`` without filtering: internal callers that never return rows.
 _UNFILTERED: Any = object()
 
@@ -262,8 +208,7 @@ _STATUS_LABELS = {
     "done": "Done",
     "canceled": "Canceled",
 }
-# Claims a work item records. Requirements have their own section.
-_WORK_DECISION_KINDS = ("decision", "rule", "constraint")
+# Decisions a work item records.
 _WORK_DECISION_STATUSES = LIVE_STATUSES
 _WHO_T = (
     "CASE WHEN t.author_kind = 'human' AND t.authority_tier = 'explicit_human' THEN 'person' "
@@ -376,11 +321,7 @@ class _ConcurrentInsert(Exception):
     """Another writer inserted the same source row first; retry the item."""
 
 
-# A tracker ticket key such as ``ENG-123``; registry ids never match (they hold ``_``).
-_TICKET_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9]*-[0-9]+$")
-
-
-def new_id(prefix: str = "reg_") -> str:
+def new_id(prefix: str) -> str:
     return prefix + secrets.token_hex(6)
 
 
@@ -500,6 +441,21 @@ def _chunks(values: list[str], size: int = 500) -> Iterator[list[str]]:
         yield values[start : start + size]
 
 
+def search_kind(kind: str | None = None, kinds: Iterable[str] | None = None) -> str:
+    """The one table a search reads, from the kinds a caller names.
+
+    Decisions unless every named kind is another table's. A rule, constraint
+    or requirement names a decision.
+    """
+    named = [*([kind] if kind else []), *(kinds or [])]
+    found = list(dict.fromkeys("decision" if k in LEGACY_CLAIM_KINDS else k for k in named))
+    if not found or "decision" in found:
+        return "decision"
+    if found[0] not in KINDS:
+        raise RegistryError(f"unknown kind {found[0]!r}")
+    return found[0]
+
+
 class Registry:
     def __init__(
         self,
@@ -516,8 +472,10 @@ class Registry:
 
     # ── rows ──────────────────────────────────────────────────────────
 
-    def _row(self, row: tuple) -> dict:
-        obj = dict(zip(COLUMNS, row, strict=True))
+    def _row(self, kind: str, row: tuple) -> dict:
+        obj = dict(_tables.DEFAULTS)
+        obj.update(zip(_tables.columns(kind), row, strict=True))
+        obj["kind"] = kind
         try:
             obj["alternatives"] = json.loads(obj["alternatives"]) if obj["alternatives"] else []
         except ValueError:
@@ -531,11 +489,40 @@ class Registry:
     def _rel(self, row: tuple) -> dict:
         return dict(zip(_REL_COLS, row, strict=True))
 
+    def _get_direct(self, object_id: str) -> dict | None:
+        kind = _tables.kind_of_id(object_id)
+        if kind is None:
+            return None
+        key = _tables.work_key(object_id) if kind == "work" else object_id
+        rows = self.db.execute(
+            f"SELECT {_tables.select_list(kind)} FROM {_tables.table(kind)} WHERE id = ?", (key,)
+        )
+        return self._row(kind, rows[0]) if rows else None
+
     def get(self, object_id: str) -> dict:
-        rows = self.db.execute(f"SELECT {_COLS} FROM registry_objects WHERE id = ?", (object_id,))
-        if not rows:
+        """The record with this id, or with an id it had before (a ``reg_`` id, an old ticket)."""
+        object_id = str(object_id or "")
+        obj = self._get_direct(object_id)
+        if obj is None:
+            current = _split.resolve(self.db, object_id)
+            if current == object_id and _tables.kind_of_id(object_id) == "work":
+                current = _split.resolve(self.db, _tables.work_key(object_id))
+            if current != object_id:
+                obj = self._get_direct(current)
+        if obj is None:
             raise NotFound(f"no registry object {object_id}")
-        return self._row(rows[0])
+        return obj
+
+    def current_id(self, object_id: str) -> str:
+        """The id a record has now. Unknown ids come back unchanged."""
+        try:
+            return self.get(object_id)["id"]
+        except NotFound:
+            return object_id
+
+    def earlier_ids(self, object_id: str) -> list[str]:
+        """Ids this record had before; stored source revisions may name it by one of them."""
+        return _split.old_ids(self.db, object_id)
 
     def get_visible(self, object_id: str, access: AccessContext | None) -> dict:
         """``get`` for a caller. An invisible object is ``NotFound``, same words as absent."""
@@ -574,57 +561,80 @@ class Registry:
         record's history. Safe to repeat. Returns the number of rows changed.
         """
         changed = 0
-        after = ""
-        while True:
-            rows = self._select("id > ? ORDER BY id LIMIT ?", (after, batch))
-            if not rows:
-                return changed
-            after = rows[-1]["id"]
-            for obj in rows:
-                score = self._confidence(obj)
-                if abs(score - float(obj["confidence"] or 0.0)) > 1e-9:
-                    # A write since the read already stored a current score.
-                    changed += self.db.execute_rowcount(
-                        "UPDATE registry_objects SET confidence = ? WHERE id = ? AND updated_at = ?",
-                        (score, obj["id"], obj["updated_at"]),
-                    )
+        for kind in KINDS:
+            after = ""
+            while True:
+                rows = self._select("id > ? ORDER BY id LIMIT ?", (after, batch), kind=kind)
+                if not rows:
+                    break
+                after = rows[-1]["id"]
+                for obj in rows:
+                    score = self._confidence(obj)
+                    if abs(score - float(obj["confidence"] or 0.0)) > 1e-9:
+                        # A write since the read already stored a current score.
+                        changed += self.db.execute_rowcount(
+                            f"UPDATE {_tables.table(kind)} SET confidence = ? "
+                            "WHERE id = ? AND updated_at = ?",
+                            (score, obj["id"], obj["updated_at"]),
+                        )
+        return changed
 
     def _select_visible(
-        self, access: AccessContext | None, where: str = "1=1", params: Iterable = ()
+        self,
+        access: AccessContext | None,
+        where: str = "1=1",
+        params: Iterable = (),
+        *,
+        kind: str = "decision",
     ) -> list[dict]:
         pred, pparams = _access.visible_sql(access)
-        return self._select(f"{pred} AND {where}", [*pparams, *params])
+        return self._select(f"{pred} AND {where}", [*pparams, *params], kind=kind)
 
-    def _select(self, where: str = "1=1", params: Iterable = ()) -> list[dict]:
-        rows = self.db.execute(f"SELECT {_COLS} FROM registry_objects WHERE {where}", tuple(params))
-        return [self._row(r) for r in rows]
+    def _select(
+        self, where: str = "1=1", params: Iterable = (), *, kind: str = "decision"
+    ) -> list[dict]:
+        """Rows of one kind's table. ``where`` may name only that table's columns."""
+        rows = self.db.execute(
+            f"SELECT {_tables.select_list(kind)} FROM {_tables.table(kind)} WHERE {where}",
+            tuple(params),
+        )
+        return [self._row(kind, r) for r in rows]
+
+    def _select_all(self, where: str = "1=1", params: Iterable = ()) -> list[dict]:
+        """Rows of every kind. ``where`` may name only the columns every table stores."""
+        return [row for kind in KINDS for row in self._select(where, params, kind=kind)]
 
     def _write(self, obj: dict, *, insert: bool = False) -> dict:
-        """Persist ``obj`` with a freshly computed confidence."""
+        """Persist ``obj`` with a freshly computed confidence, in its kind's table."""
         now = self.clock()
         obj["updated_at"] = now
         obj["confidence"] = self._confidence(obj)
-        values = [obj[c] for c in COLUMNS]
-        values[COLUMNS.index("alternatives")] = (
-            json.dumps(obj["alternatives"]) if obj["alternatives"] else ""
-        )
-        refs = obj.get("source_refs") or {}
-        values[COLUMNS.index("source_refs")] = json.dumps(refs, sort_keys=True) if refs else ""
+        cols = _tables.columns(obj["kind"])
+        values = []
+        for c in cols:
+            value = obj[c]
+            if c == "alternatives":
+                value = json.dumps(value) if value else ""
+            elif c == "source_refs":
+                value = json.dumps(value, sort_keys=True) if value else ""
+            values.append(value)
+        name = _tables.table(obj["kind"])
         if insert:
-            marks = ", ".join("?" for _ in COLUMNS)
-            self.db.execute(f"INSERT INTO registry_objects ({_COLS}) VALUES ({marks})", values)
+            marks = ", ".join("?" for _ in cols)
+            self.db.execute(f"INSERT INTO {name} ({', '.join(cols)}) VALUES ({marks})", values)
         else:
-            sets = ", ".join(f"{c} = ?" for c in COLUMNS[1:])
-            self.db.execute(
-                f"UPDATE registry_objects SET {sets} WHERE id = ?", [*values[1:], obj["id"]]
-            )
+            sets = ", ".join(f"{c} = ?" for c in cols[1:])
+            self.db.execute(f"UPDATE {name} SET {sets} WHERE id = ?", [*values[1:], obj["id"]])
         return obj
 
-    def _blank(self, kind: str, actor: Actor) -> dict:
+    def _blank(self, kind: str, actor: Actor, *, object_id: str = "") -> dict:
+        """A new record of ``kind``. Work needs ``object_id``: its ticket key."""
+        if kind == "work" and not object_id:
+            raise RegistryError("work needs a ticket (such as ABC-123); its ticket is its id")
         now = self.clock()
-        obj: dict[str, Any] = dict.fromkeys(COLUMNS, "")
+        obj: dict[str, Any] = dict(_tables.DEFAULTS)
         obj.update(
-            id=new_id(),
+            id=object_id or new_id(_tables.PREFIXES[kind]),
             kind=kind,
             scope="repo",
             status="recorded",
@@ -638,20 +648,9 @@ class Registry:
             basis="statement",
             alternatives=[],
             conflict_check="none",
-            source_version=0,
-            synced_at=0.0,
             created_at=now,
             updated_at=now,
-            restored_at=0.0,
-            corpus_id="",
-            policy_version="",
-            authority_tier="",
-            decision_revision=0,
-            source_created_at=0.0,
-            source_updated_at=0.0,
-            source_archived_at=0.0,
             source_refs={},
-            priority=0,
         )
         if kind == "work":
             obj["delivery_state"] = "planned"
@@ -858,7 +857,7 @@ class Registry:
         """
         self.get_visible(source_id, access)
         self.get_visible(target_id, access)
-        if type in ("parent_of", "blocks", "addresses", "records", "verifies", "belongs_to"):
+        if type in ("parent_of", "blocks", "records", "verifies", "belongs_to", *LEGACY_LINK_TYPES):
             raise RegistryError(f"{type} is a work or concept link; use link_work")
         try:
             check_symmetric(source_id, target_id, type)
@@ -899,7 +898,7 @@ class Registry:
         name = name.strip()
         if not name:
             raise RegistryError("concept name is empty")
-        found = self._select("kind = 'concept' AND LOWER(title) = ?", (name.lower(),))
+        found = self._select("LOWER(title) = ?", (name.lower(),), kind="concept")
         if found:
             return found[0]
         obj = self._blank("concept", actor)
@@ -925,6 +924,7 @@ class Registry:
         With ``owner``, the owner's matched message is stored as the approval.
         """
         obj = self.get_visible(object_id, access)
+        object_id = obj["id"]
         repo = str(anchor.get("repo") or obj["repo"] or "").strip()
         path = str(anchor.get("path") or "").strip()
         qname = str(anchor.get("qualified_name") or "").strip()
@@ -1055,9 +1055,7 @@ class Registry:
                 evidence_id=evidence_id,
                 resolution_status="pending",
             )
-        rows = self.db.execute(
-            "SELECT id, title, corpus_id FROM registry_objects WHERE kind = 'concept'"  # noqa: S608
-        )
+        rows = self.db.execute("SELECT id, title, corpus_id FROM registry_concepts")
         for concept_id, title, concept_corpus in rows:
             if concept_corpus and concept_corpus != corpus_id:
                 continue
@@ -1067,8 +1065,8 @@ class Registry:
 
     def concept_members(self, concept: str) -> list[str]:
         rows = self.db.execute(
-            "SELECT r.source_id FROM registry_relationships r JOIN registry_objects c "
-            "ON c.id = r.target_id WHERE r.type = 'belongs_to' AND c.kind = 'concept' "
+            "SELECT r.source_id FROM registry_relationships r JOIN registry_concepts c "
+            "ON c.id = r.target_id WHERE r.type = 'belongs_to' "
             "AND (c.id = ? OR LOWER(c.title) = ?)",
             (concept, concept.lower()),
         )
@@ -1085,8 +1083,8 @@ class Registry:
         pred, params = _access.visible_sql(access, "c")
         marks = ", ".join("?" for _ in ids)
         for source_id, title in self.db.execute(
-            "SELECT r.source_id, c.title FROM registry_relationships r JOIN registry_objects c "
-            f"ON c.id = r.target_id WHERE r.type = 'belongs_to' AND c.kind = 'concept' "
+            "SELECT r.source_id, c.title FROM registry_relationships r JOIN registry_concepts c "
+            "ON c.id = r.target_id WHERE r.type = 'belongs_to' "
             f"AND r.source_id IN ({marks}) AND {pred} ORDER BY LOWER(c.title)",
             [*ids, *params],
         ):
@@ -1111,9 +1109,7 @@ class Registry:
         blob = "\n".join([str(title or ""), str(body or ""), *path_list])
         found: list[str] = []
         seen: set[str] = set()
-        rows = self.db.execute(
-            "SELECT id, title FROM registry_objects WHERE kind = 'concept'"  # noqa: S608
-        )
+        rows = self.db.execute("SELECT id, title FROM registry_concepts")
         for concept_id, concept_title in rows:
             if concept_id in seen:
                 continue
@@ -1150,13 +1146,37 @@ class Registry:
         the agent's. The label never comes from the body.
         """
         kind = str(fields.get("kind") or "decision")
+        kind = "decision" if kind in LEGACY_CLAIM_KINDS else kind
         if kind not in KINDS or kind in IMPORT_ONLY_KINDS:
             raise RegistryError(
                 f"kind must be one of {', '.join(k for k in KINDS if k not in IMPORT_ONLY_KINDS)}"
             )
-        ignored = sorted(k for k in fields if k not in _CALLER_FIELDS | _INPUT_ONLY)
-        obj = self._blank(kind, actor)
-        for key in _CALLER_FIELDS:
+        stored = set(_tables.columns(kind))
+        ignored = sorted(
+            k
+            for k in fields
+            if k not in _CALLER_FIELDS | _INPUT_ONLY
+            or (k in _CALLER_FIELDS and k not in stored and fields[k] not in (None, ""))
+        )
+        if kind == "work":
+            key = _tables.work_key(str(fields.get("ticket") or ""))
+            if not key:
+                raise RegistryError("work needs a ticket (such as ABC-123); its ticket is its id")
+            existing = self._get_direct(key)
+            if existing is not None:
+                # One work item per ticket: putting it again returns the one there.
+                return {
+                    "object": existing,
+                    "conflict_check": existing["conflict_check"],
+                    "conflicts": [],
+                    "judgments": [],
+                    "ignored_fields": sorted(k for k in fields if k != "kind"),
+                    "existing": True,
+                }
+            obj = self._blank(kind, actor, object_id=key)
+        else:
+            obj = self._blank(kind, actor)
+        for key in _CALLER_FIELDS & stored:
             if fields.get(key) not in (None, ""):
                 obj[key] = fields[key]
         if isinstance(obj["alternatives"], str):
@@ -1218,6 +1238,7 @@ class Registry:
     def update_work(
         self, work_id: str, fields: dict, actor: Actor, access: AccessContext | None = None
     ) -> dict:
+        work_id = self.current_id(work_id)
         with self._object_lock(work_id):
             return self._update_work_locked(work_id, fields, access)
 
@@ -1252,11 +1273,13 @@ class Registry:
         *,
         owner: Evidence | None = None,
     ) -> dict:
-        """Link work to a requirement, decision, child work, or dependency.
+        """Link work to a decision, child work, or dependency.
 
         With ``owner``, the owner's matched message is stored as the approval.
         """
         work, target = self.get_visible(work_id, access), self.get_visible(target_id, access)
+        work_id, target_id = work["id"], target["id"]
+        type = LEGACY_LINK_TYPES.get(type, type)
         if type not in WORK_LINKS:
             raise RegistryError(f"work link type must be one of {', '.join(WORK_LINKS)}")
         source_kind, target_kinds = WORK_LINKS[type]
@@ -1309,13 +1332,19 @@ class Registry:
         return False
 
     def put_evidence(self, fields: dict, actor: Actor, access: AccessContext | None = None) -> dict:
-        """Record a verification result for one or more requirements at a revision."""
-        requirement_ids = list(fields.get("requirement_ids") or [])
-        if not requirement_ids:
-            raise RegistryError("evidence must name at least one requirement")
-        for rid in requirement_ids:
-            if self.get_visible(rid, access)["kind"] != "requirement":
-                raise RegistryError(f"{rid} is not a requirement")
+        """Record a verification result for one or more decisions at a revision.
+
+        ``requirement_ids`` is the name from before requirements were decisions.
+        """
+        named = list(fields.get("decision_ids") or fields.get("requirement_ids") or [])
+        if not named:
+            raise RegistryError("evidence must name at least one decision")
+        decision_ids = []
+        for rid in named:
+            target = self.get_visible(rid, access)
+            if target["kind"] != "decision":
+                raise RegistryError(f"{rid} is not a decision")
+            decision_ids.append(target["id"])
         result = str(fields.get("result") or "")
         if result not in EVIDENCE_RESULTS:
             raise RegistryError(f"result must be one of {', '.join(EVIDENCE_RESULTS)}")
@@ -1339,7 +1368,7 @@ class Registry:
         self._validate(obj)
         self._write(obj, insert=True)
         self._record_writer(obj, actor)
-        for rid in requirement_ids:
+        for rid in decision_ids:
             self._add_rel(obj["id"], rid, "verifies", actor)
         return obj
 
@@ -1445,10 +1474,7 @@ class Registry:
         """
         # Org-wide word overlap stays on legacy rows. A shared anchor or concept
         # can surface a live human decision, including an imported one.
-        legacy_live = (
-            f"{_LIVE} AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
-            f"AND {_LEGACY_ONLY}"
-        )
+        legacy_live = f"{_LIVE} AND {_LEGACY_ONLY}"
         own = self.anchors(obj["id"])
         anchor_ids: list[str] = []
         for a in own:
@@ -1499,10 +1525,7 @@ class Registry:
         yielded once: only the live ids already yielded are remembered, and
         every one of them is judged anyway.
         """
-        live = (
-            "status = 'recorded' "
-            "AND kind IN ('decision', 'rule', 'constraint', 'requirement') AND corpus_id = ?"
-        )
+        live = "status = 'recorded' AND corpus_id = ?"
         seen = {obj["id"]}
 
         def rows(ids: Iterable[str]) -> Iterator[list[dict]]:
@@ -1539,23 +1562,20 @@ class Registry:
                     a["repo"], [a["path"]], [a["qualified_name"]] if a["qualified_name"] else []
                 )
             )
-        live_o = (
-            "o.status = 'recorded' "
-            "AND o.kind IN ('decision', 'rule', 'constraint', 'requirement') AND o.corpus_id = ?"
-        )
+        live_o = "o.status = 'recorded' AND o.corpus_id = ?"
         if obj.get("ticket"):
             # A ticket's live claims, never the corpus, read one page at a time.
             yield from paged(
-                f"SELECT o.id FROM registry_objects o WHERE o.ticket = ? AND {live_o}",
+                f"SELECT o.id FROM registry_decisions o WHERE o.ticket = ? AND {live_o}",
                 (obj["ticket"], obj["corpus_id"]),
             )
         for c in self._linked(obj["id"], "belongs_to"):
             # Same membership rule as concept_members, paged and live-filtered in SQL.
             yield from paged(
                 "SELECT o.id FROM registry_relationships r "
-                "JOIN registry_objects c ON c.id = r.target_id "
-                "JOIN registry_objects o ON o.id = r.source_id "
-                "WHERE r.type = 'belongs_to' AND c.kind = 'concept' "
+                "JOIN registry_concepts c ON c.id = r.target_id "
+                "JOIN registry_decisions o ON o.id = r.source_id "
+                "WHERE r.type = 'belongs_to' "
                 f"AND (c.id = ? OR LOWER(c.title) = ?) AND {live_o}",
                 (c["id"], c["id"].lower(), obj["corpus_id"]),
             )
@@ -1813,8 +1833,7 @@ class Registry:
         conflicts = []
         rows = self._select_visible(
             access,
-            f"session = ? AND {_LIVE} "
-            "AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
+            f"session = ? AND {_LIVE}",
             (session,),
         )
         for obj in rows:
@@ -1939,7 +1958,7 @@ class Registry:
         )
         synthetic = {
             "id": "",
-            "kind": "rule",
+            "kind": "decision",
             "title": pr_title or "Pull request",
             "summary": "",
             "body": statement,
@@ -2038,7 +2057,7 @@ class Registry:
         Writes a ``registry_lifecycle_event`` source revision, a new
         ``registry_decision_versions`` row citing it, and, for a person's
         action, an ``approver`` or ``reviewer`` attribution. The mutable
-        ``registry_objects`` row stays the current projection. Returns the event
+        ``registry_decisions`` row stays the current projection. Returns the event
         evidence id. Claims only; ``actor=None`` is the registry's own automation.
 
         With ``owner`` (the owner's own message, bound by the gateway token), the
@@ -2144,7 +2163,8 @@ class Registry:
             att.set("occurred_at", now, "stated", pointer="/source_labels/at")
             store.record_attributions([att], corpus_id=corpus[0])
         self.db.execute(
-            "UPDATE registry_objects SET decision_revision = ? WHERE id = ?", (revision, obj["id"])
+            "UPDATE registry_decisions SET decision_revision = ? WHERE id = ?",
+            (revision, obj["id"]),
         )
         obj["decision_revision"] = revision
         return eid
@@ -2213,7 +2233,7 @@ class Registry:
         """The owner's message on the object's current version, or ``''``."""
         rows = self.db.execute(
             "SELECT v.approval_evidence FROM registry_decision_versions v "
-            "JOIN registry_objects o ON o.id = v.object_id AND o.decision_revision = v.revision "
+            "JOIN registry_decisions o ON o.id = v.object_id AND o.decision_revision = v.revision "
             "WHERE v.object_id = ?",
             (object_id,),
         )
@@ -2262,6 +2282,7 @@ class Registry:
         links and open conflicts are unchanged.
         """
         self._require_human(actor, "confirm")
+        object_id = self.current_id(object_id)
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
             if obj["status"] not in LIVE_STATUSES:
@@ -2327,6 +2348,7 @@ class Registry:
     ) -> dict:
         """A person withdraws a live record. It stays stored, with the reason."""
         self._require_human(actor, "retire")
+        object_id = self.current_id(object_id)
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
             if obj["status"] not in LIVE_STATUSES:
@@ -2378,6 +2400,7 @@ class Registry:
         access: AccessContext | None,
         owner: Evidence | None = None,
     ) -> dict:
+        new_id, old_id = self.current_id(new_id), self.current_id(old_id)
         with self._object_lock(new_id):
             new, old = self.get_visible(new_id, access), self.get_visible(old_id, access)
             for o in (new, old):
@@ -2481,6 +2504,7 @@ class Registry:
         """
         if not actor.is_human:
             raise Forbidden("resolve_conflict needs a person; an agent token cannot answer")
+        object_id = self.current_id(object_id)
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
             if actor.sub == obj["author"]:
@@ -2550,10 +2574,7 @@ class Registry:
                         self._lifecycle(old, "superseded", actor, owner)
             return self.get(object_id)
 
-    _EXPIRED = (
-        "status IN ('rejected', 'retired') AND status_reason = 'expired' "
-        "AND kind IN ('decision', 'rule', 'constraint', 'requirement')"
-    )
+    _EXPIRED = "status IN ('rejected', 'retired') AND status_reason = 'expired'"
     _RECOVERED_EVENT = "recovered_from_expiry"
 
     def recover_expired(self, batch: int = 500) -> dict:
@@ -2610,12 +2631,12 @@ class Registry:
             return False
         identity = _like_escape(match["identity"])
         later = self.db.execute(
-            "SELECT 1 FROM registry_objects WHERE source_system = ? AND source_id LIKE ? "
-            "ESCAPE '!' AND source_id <> ? AND id <> ? AND created_at > ? AND kind = ? "
+            f"SELECT 1 FROM {_tables.table(obj['kind'])} WHERE source_system = ? "
+            "AND source_id LIKE ? ESCAPE '!' AND source_id <> ? AND id <> ? AND created_at > ? "
             # A later row the expiry also caught counts: recovery brings it back too.
             f"AND ({_LIVE} OR (status IN ('rejected', 'retired') AND status_reason = 'expired')) "
             "LIMIT 1",
-            (system, f"{identity}:%", source_id, obj["id"], obj["created_at"], obj["kind"]),
+            (system, f"{identity}:%", source_id, obj["id"], obj["created_at"]),
         )
         return bool(later)
 
@@ -2623,7 +2644,7 @@ class Registry:
         """Rows the former expiry still holds, and rows recovered, by source system and state."""
         remaining: dict[str, int] = {}
         for system, count in self.db.execute(
-            f"SELECT source_system, COUNT(*) FROM registry_objects WHERE {self._EXPIRED} "
+            f"SELECT source_system, COUNT(*) FROM registry_decisions WHERE {self._EXPIRED} "
             "GROUP BY source_system"
         ):
             remaining[system or "registry"] = int(count)
@@ -2637,12 +2658,14 @@ class Registry:
                 (f"%{suffix}",),
             )
         ]
+        # Events written before the split name the record by its reg_ id.
+        ids = [self.current_id(i) if i.startswith(_tables.LEGACY_PREFIX) else i for i in ids]
         recovered: dict[str, dict[str, int]] = {}
         for start in range(0, len(ids), _IN_BATCH):
             chunk = ids[start : start + _IN_BATCH]
             marks = ", ".join("?" for _ in chunk)
             for system, status, count in self.db.execute(
-                "SELECT source_system, status, COUNT(*) FROM registry_objects "
+                "SELECT source_system, status, COUNT(*) FROM registry_decisions "
                 f"WHERE id IN ({marks}) GROUP BY source_system, status",
                 chunk,
             ):
@@ -2698,12 +2721,14 @@ class Registry:
 
     def _person_approved(self, object_id: str) -> bool:
         """Whether a person approved ``object_id`` through the registry's approve routes."""
+        # Events written before the split name the record by an earlier id.
+        names = [object_id, *self.earlier_ids(object_id)]
         for event in self._PERSON_APPROVAL_EVENTS:
             for (labels,) in self.db.execute(
                 "SELECT source_labels FROM registry_source_revisions "
                 "WHERE source_system = 'registry' AND source_type = 'registry_lifecycle_event' "
-                "AND source_id = ?",
-                (f"{object_id}:{event}",),
+                f"AND source_id IN ({', '.join('?' for _ in names)})",
+                [f"{name}:{event}" for name in names],
             ):
                 try:
                     stated = json.loads(labels or "{}")
@@ -2774,9 +2799,7 @@ class Registry:
 
     def _on_branch(self, repo: str, branch: str) -> list[dict]:
         return self._select(
-            "LOWER(repo) = ? AND branch = ? AND status = 'recorded' "
-            "AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
-            (repo.lower(), branch),
+            "LOWER(repo) = ? AND branch = ? AND status = 'recorded'", (repo.lower(), branch)
         )
 
     def on_push(self, repo: str, branch: str) -> list[str]:
@@ -2850,8 +2873,8 @@ class Registry:
             for chunk in _chunks(revisions):
                 marks = ", ".join("?" for _ in chunk)
                 rows = self.db.execute(
-                    "SELECT DISTINCT session FROM registry_objects "  # noqa: S608
-                    "WHERE kind = 'verification_evidence' AND LOWER(repo) = ? "
+                    "SELECT DISTINCT session FROM registry_evidence "  # noqa: S608
+                    "WHERE LOWER(repo) = ? "
                     f"AND session != '' AND LOWER(tested_revision) IN ({marks})",
                     (repo.lower(), *chunk),
                 )
@@ -2866,7 +2889,6 @@ class Registry:
             listed_rows += self._select(
                 f"LOWER(repo) = ? AND session IN ({marks}) "  # noqa: S608
                 "AND status = 'recorded' "
-                "AND kind IN ('decision', 'rule', 'constraint', 'requirement') "
                 "AND realization NOT IN ('merged', 'merged_with_conflict')",
                 (repo.lower(), *chunk),
             )
@@ -2889,9 +2911,9 @@ class Registry:
         for chunk in _chunks(sorted(sessions)):
             marks = ", ".join("?" for _ in chunk)
             listed_rows = self._select(
-                f"kind = 'work' AND LOWER(repo) = ? AND session IN ({marks}) "  # noqa: S608
-                "AND merge_commit = ''",
+                f"LOWER(repo) = ? AND session IN ({marks}) AND merge_commit = ''",  # noqa: S608
                 (repo.lower(), *chunk),
+                kind="work",
             )
             for listed in listed_rows:
                 with self._object_lock(listed["id"]):
@@ -2954,6 +2976,7 @@ class Registry:
 
     def detail(self, object_id: str, access: AccessContext | None = None) -> dict:
         obj = self.get_visible(object_id, access)
+        object_id = obj["id"]
         rels = self.visible_relationships(object_id, access)
         visible_ids = {r["source_id"] for r in rels} | {r["target_id"] for r in rels}
         return {
@@ -3044,15 +3067,16 @@ class Registry:
         )
         if built is None:
             return [], False
-        where, params, order, order_params = built
+        where, params, order, order_params, table_kind = built
         skip = max(0, int(offset or 0))
         if limit is None:
-            rows = self._select(f"{where} {order}", [*params, *order_params])
+            rows = self._select(f"{where} {order}", [*params, *order_params], kind=table_kind)
             return rows[skip:], False
         limit_n = max(1, int(limit))
         rows = self._select(
             f"{where} {order} LIMIT ? OFFSET ?",
             [*params, *order_params, limit_n + 1, skip],
+            kind=table_kind,
         )
         return rows[:limit_n], len(rows) > limit_n
 
@@ -3087,8 +3111,10 @@ class Registry:
         )
         if built is None:
             return 0
-        where, params, _, _ = built
-        rows = self.db.execute(f"SELECT COUNT(*) FROM registry_objects WHERE {where}", params)
+        where, params, _, _, table_kind = built
+        rows = self.db.execute(
+            f"SELECT COUNT(*) FROM {_tables.table(table_kind)} WHERE {where}", params
+        )
         return int(rows[0][0]) if rows else 0
 
     def _search_where(
@@ -3105,8 +3131,13 @@ class Registry:
         who: str | None,
         access: AccessContext | None,
         match: str,
-    ) -> tuple[str, list, str, list] | None:
-        """WHERE, its params, ORDER BY and its params; ``None`` when nothing can match."""
+    ) -> tuple[str, list, str, list, str] | None:
+        """WHERE, its params, ORDER BY, its params and the kind whose table is read.
+
+        ``None`` when nothing can match. Decisions are searched unless ``kind``
+        (or every one of ``kinds``) names another table's kind; a rule,
+        constraint or requirement is a decision.
+        """
         if match not in ("all", "any"):
             raise RegistryError("match must be all or any")
         if who and who not in WHO_FILTERS:
@@ -3120,19 +3151,14 @@ class Registry:
                 words.append(word)
         pred, pparams = _access.visible_sql(access)
         where, params = [pred], list(pparams)
-        kind_list = list(dict.fromkeys([*([kind] if kind else []), *(kinds or [])]))
-        if kind_list:
-            where.append(f"kind IN ({', '.join('?' for _ in kind_list)})")
-            params += kind_list
-        else:
-            where.append("kind NOT IN ('concept', 'verification_evidence')")
+        table_kind = search_kind(kind, kinds)
         # Without an explicit status only records that can still hold match.
         st = list(dict.fromkeys(normalize_status(s) for s in (statuses or LIVE_STATUSES)))
         where.append(f"status IN ({', '.join('?' for _ in st)})")
         params += st
         if who:
             where.append(WHO_FILTERS[who])
-        if repo and not (path or symbol):
+        if repo and not (path or symbol) and table_kind != "concept":
             where.append("(LOWER(repo) = ? OR scope = 'org')")
             params.append(repo.lower())
         order = "ORDER BY confidence DESC, created_at DESC, id"
@@ -3166,63 +3192,58 @@ class Registry:
             # unscoped search still requires corpus access.
             id_list = sorted(ids)
             marks = ", ".join("?" for _ in id_list)
-            claim_marks = ", ".join("?" for _ in CLAIM_KINDS)
-            where[0] = (
-                f"({pred} OR ({_SCOPED_CLAIM} AND kind IN ({claim_marks}) AND id IN ({marks})))"
-            )
-            params = [*pparams, *CLAIM_KINDS, *id_list, *params[len(pparams) :]]
+            if table_kind == "decision":
+                where[0] = f"({pred} OR ({_SCOPED_CLAIM} AND id IN ({marks})))"
+                params = [*pparams, *id_list, *params[len(pparams) :]]
             where.append(f"id IN ({marks})")
             params += id_list
-        return " AND ".join(where), params, order, order_params
+        return " AND ".join(where), params, order, order_params, table_kind
 
     def decision_counts(self, access: AccessContext | None = None) -> dict:
         """Tile counts and repository choices for the dashboard Decisions page.
 
-        Counts cover decisions, rules, constraints and requirements the caller
-        can see. ``recorded`` counts every live record, split into
+        Counts cover the decisions the caller can see. ``recorded`` counts every live record, split into
         ``by_person`` and ``by_agent``. ``open_conflicts`` counts visible live
         records with an open conflict check or an active conflict finding
         against a visible live person's record, the same test ``unresolved``
         applies to one record.
         """
         pred, pparams = _access.visible_sql(access)
-        claim_marks = ", ".join("?" for _ in CLAIM_KINDS)
         by_status = dict.fromkeys(STATUSES, 0)
         for status, count in self.db.execute(
-            f"SELECT status, COUNT(*) FROM registry_objects WHERE {pred} "
-            f"AND kind IN ({claim_marks}) GROUP BY status",
-            [*pparams, *CLAIM_KINDS],
+            f"SELECT status, COUNT(*) FROM registry_decisions WHERE {pred} GROUP BY status",
+            pparams,
         ):
             by_status[status] = int(count)
         o_pred, o_params = _access.visible_sql(access, "o")
         t_pred, t_params = _access.visible_sql(access, "t")
         check_marks = ", ".join("?" for _ in _OPEN_CHECKS)
         conflict_rows = self.db.execute(
-            f"SELECT COUNT(*) FROM registry_objects o WHERE {o_pred} "
-            f"AND o.kind IN ({claim_marks}) AND o.status = 'recorded' "
+            f"SELECT COUNT(*) FROM registry_decisions o WHERE {o_pred} "
+            "AND o.status = 'recorded' "
             f"AND (o.conflict_check IN ({check_marks}) OR EXISTS ("
             "SELECT 1 FROM registry_relationships r "
-            "JOIN registry_objects t ON t.id = r.target_id "
+            "JOIN registry_decisions t ON t.id = r.target_id "
             "WHERE r.source_id = o.id AND r.status = 'active' "
             "AND r.type = 'conflicts_with' AND t.status = 'recorded' "
             "AND (t.author_kind = 'human' OR t.authority_tier = 'explicit_human') "
             f"AND {t_pred}))",
-            [*o_params, *CLAIM_KINDS, *_OPEN_CHECKS, *t_params],
+            [*o_params, *_OPEN_CHECKS, *t_params],
         )
         repos = [
             row[0]
             for row in self.db.execute(
-                f"SELECT DISTINCT repo FROM registry_objects WHERE {pred} "
-                f"AND kind IN ({claim_marks}) AND repo <> '' ORDER BY repo",
-                [*pparams, *CLAIM_KINDS],
+                f"SELECT DISTINCT repo FROM registry_decisions WHERE {pred} "
+                "AND repo <> '' ORDER BY repo",
+                pparams,
             )
         ]
         who_counts = {}
         for who in ("person", "agent"):
             rows = self.db.execute(
-                f"SELECT COUNT(*) FROM registry_objects WHERE {pred} "
-                f"AND kind IN ({claim_marks}) AND {_LIVE} AND {WHO_FILTERS[who]}",
-                [*pparams, *CLAIM_KINDS],
+                f"SELECT COUNT(*) FROM registry_decisions WHERE {pred} "
+                f"AND {_LIVE} AND {WHO_FILTERS[who]}",
+                pparams,
             )
             who_counts[who] = int(rows[0][0]) if rows else 0
         return {
@@ -3269,10 +3290,7 @@ class Registry:
                 )
             else:
                 requested = list(dict.fromkeys(ids))
-                marks = ", ".join("?" for _ in requested)
-                records = (
-                    self._select_visible(access, f"id IN ({marks})", requested) if requested else []
-                )
+                records = self.visible_by_ids(requested, access)
                 omitted_count = len(requested) - len(records)
                 has_more = False
 
@@ -3305,7 +3323,7 @@ class Registry:
             "FROM registry_relationships rel "
             f"WHERE rel.{local_endpoint} IN ({marks}) AND rel.type = 'supersedes' "
             "AND rel.status = 'active' "
-            "AND EXISTS (SELECT 1 FROM registry_objects other "
+            "AND EXISTS (SELECT 1 FROM registry_decisions other "
             f"WHERE other.id = rel.{other_endpoint} AND {visible}) "
             "ORDER BY rel.created_at, rel.id",
             [*ids, *params],
@@ -3321,7 +3339,7 @@ class Registry:
         Legacy view: it follows the first edge each way. ``history_graph`` walks
         every ancestry and cross-link edge for completeness claims.
         """
-        self.get_visible(object_id, access)
+        object_id = self.get_visible(object_id, access)["id"]
         older, newer = [], []
         node = object_id
         seen = {object_id}
@@ -3355,6 +3373,21 @@ class Registry:
             ]
         return nodes
 
+    def visible_by_ids(self, ids: Iterable[str], access: AccessContext | None) -> list[dict]:
+        """The visible records with these ids (current or earlier), in the order asked, once each."""
+        out: list[dict] = []
+        seen: set[str] = set()
+        for object_id in ids:
+            try:
+                obj = self.get(object_id)
+            except NotFound:
+                continue
+            if obj["id"] in seen or not _access.visible(obj, access):
+                continue
+            seen.add(obj["id"])
+            out.append(obj)
+        return out
+
     def _visible_id(self, object_id: str, access: AccessContext | None) -> bool:
         try:
             return _access.visible(self.get(object_id), access)
@@ -3371,7 +3404,10 @@ class Registry:
         include_agent_records: bool = True,
         access: AccessContext | None = None,
     ) -> list[dict]:
-        """Live claims on these files, symbols, or concepts, plus org-scope rules, by confidence.
+        """Live claims on these files, symbols, or concepts, plus org-wide decisions, by confidence.
+
+        An org-wide decision is one written to the registry directly with org
+        scope; imported records are org-scoped only for want of a repository.
 
         Scoped lookups can include live people's claims from protected
         corpora. Unscoped reads still use normal corpus access. With
@@ -3394,10 +3430,10 @@ class Registry:
                 and (include_agent_records or is_person_record(obj))
                 and (_access.visible(obj, access) or touched)
             ):
-                found[oid] = obj
+                found[obj["id"]] = obj
         marks = ", ".join("?" for _ in statuses)
         for obj in self._select_visible(
-            access, f"scope = 'org' AND kind = 'rule' AND status IN ({marks})", statuses
+            access, f"scope = 'org' AND source_system = '' AND status IN ({marks})", statuses
         ):
             if include_agent_records or is_person_record(obj):
                 found.setdefault(obj["id"], obj)
@@ -3408,22 +3444,17 @@ class Registry:
         return out
 
     def work_context(self, work_id: str, access: AccessContext | None = None) -> dict:
-        """Plan, requirements, decisions, children, dependencies, then evidence."""
+        """Plan, decisions, children, dependencies, then evidence."""
         work = self.get_visible(work_id, access)
         if work["kind"] != "work":
             raise RegistryError(f"{work_id} is not a work object")
+        work_id = work["id"]
         a = access
-        requirements = self._linked(work_id, "addresses", access=a)
-        evidence: list[dict] = []
-        for req in requirements:
-            for ev in self._linked(req["id"], "verifies", direction="in", access=a):
-                ev["requirement_id"] = req["id"]
-                evidence.append(ev)
+        decisions = self._linked(work_id, "records", access=a)
         parent = self._linked(work_id, "parent_of", direction="in", access=a)
         return {
             "work": work,
-            "requirements": requirements,
-            "decisions": self._linked(work_id, "records", access=a),
+            "decisions": decisions,
             "children": self._linked(work_id, "parent_of", access=a),
             "dependencies": {
                 "parent": parent[0] if parent else None,
@@ -3431,7 +3462,7 @@ class Registry:
                 "blocked_by": self._linked(work_id, "blocks", direction="in", access=a),
                 "relates": self._linked(work_id, "relates", access=a),
             },
-            "evidence": evidence,
+            "evidence": self._evidence_for(decisions, a),
             "comments": self.comments_for(work),
             # Imported documents attached to this ticket. Each document owns its link.
             "documents": [
@@ -3441,21 +3472,33 @@ class Registry:
             ],
         }
 
+    def _evidence_for(self, decisions: list[dict], access: AccessContext | None) -> list[dict]:
+        """Verification evidence for these decisions, each naming the decision it verifies."""
+        evidence: list[dict] = []
+        for decision in decisions:
+            for ev in self._linked(decision["id"], "verifies", direction="in", access=access):
+                ev["decision_id"] = decision["id"]
+                evidence.append(ev)
+        return evidence
+
     def work_view(self, work_id: str, access: AccessContext | None = None) -> dict:
         """Implementation (derived from PR events), verification (evidence only), delivery."""
         ctx = self.work_context(work_id, access)
         # Live claims that name this work's ticket belong to it too, after the linked ones.
         linked = {d["id"] for d in ctx["decisions"]}
         if ctx["work"]["ticket"]:
-            kinds = ", ".join("?" for _ in _WORK_DECISION_KINDS)
-            for claim in self._select_visible(
-                access,
-                f"ticket = ? AND kind IN ({kinds}) AND status IN "
-                f"({', '.join('?' for _ in _WORK_DECISION_STATUSES)}) ORDER BY created_at, id",
-                (ctx["work"]["ticket"], *_WORK_DECISION_KINDS, *_WORK_DECISION_STATUSES),
-            ):
-                if claim["id"] not in linked:
-                    ctx["decisions"].append(claim)
+            named = [
+                claim
+                for claim in self._select_visible(
+                    access,
+                    "ticket = ? AND status IN "
+                    f"({', '.join('?' for _ in _WORK_DECISION_STATUSES)}) ORDER BY created_at, id",
+                    (ctx["work"]["ticket"], *_WORK_DECISION_STATUSES),
+                )
+                if claim["id"] not in linked
+            ]
+            ctx["decisions"] += named
+            ctx["evidence"] += self._evidence_for(named, access)
         self._work_rows([ctx["work"]], access)
         deps = ctx["dependencies"]
         related = [*ctx["children"], *deps["blocks"], *deps["blocked_by"], *deps["relates"]]
@@ -3464,22 +3507,25 @@ class Registry:
                 item["team"] = work_team(item)
                 item["status_group"] = work_status(item)
                 item["status_label"] = work_status_label(item)
-        records = [*ctx["requirements"], *ctx["decisions"]]
+        records = ctx["decisions"]
         counts: dict[str, int] = {}
         for rec in records:
             counts[rec["realization"]] = counts.get(rec["realization"], 0) + 1
+        # Only decisions something verified: a decision with no evidence is not listed.
         verification = []
-        for req in ctx["requirements"]:
+        for decision in records:
             evs = sorted(
-                (e for e in ctx["evidence"] if e["requirement_id"] == req["id"]),
+                (e for e in ctx["evidence"] if e["decision_id"] == decision["id"]),
                 key=lambda e: e["created_at"],
             )
+            if not evs:
+                continue
             verification.append(
                 {
-                    "requirement": req,
+                    "decision": decision,
                     "evidence": evs,
-                    "latest_result": evs[-1]["result"] if evs else "unverified",
-                    "latest_revision": evs[-1]["tested_revision"] if evs else "",
+                    "latest_result": evs[-1]["result"],
+                    "latest_revision": evs[-1]["tested_revision"],
                 }
             )
         return {
@@ -3495,10 +3541,7 @@ class Registry:
 
     def queue(self, access: AccessContext | None = None) -> list[dict]:
         """Live records with an open conflict a person can answer, merged ones first, then age."""
-        rows = self._select_visible(
-            access,
-            f"{_LIVE} AND kind IN ('decision', 'rule', 'constraint', 'requirement')",
-        )
+        rows = self._select_visible(access, _LIVE)
         open_rows = []
         for obj in rows:
             obj["unresolved"] = self.unresolved(obj, access)
@@ -3520,7 +3563,7 @@ class Registry:
 
     def concepts(self, access: AccessContext | None = None) -> list[dict]:
         out = []
-        for c in self._select_visible(access, "kind = 'concept' ORDER BY LOWER(title)"):
+        for c in self._select_visible(access, "1=1 ORDER BY LOWER(title)", kind="concept"):
             members = [m for m in self.concept_members(c["id"]) if self._visible_id(m, access)]
             c["member_count"] = len(members)
             out.append(c)
@@ -3528,12 +3571,18 @@ class Registry:
 
     def anchor_index(self, access: AccessContext | None = None) -> list[dict]:
         pred, params = _access.visible_sql(access, "o")
-        rows = self.db.execute(
-            "SELECT a.repo, a.path, a.qualified_name, a.symbol_kind, a.anchor_id, a.object_id, "
-            "o.title, o.status, o.kind FROM registry_anchors a JOIN registry_objects o "
-            f"ON o.id = a.object_id WHERE {pred} ORDER BY a.repo, a.path, a.qualified_name",
-            params,
-        )
+        rows = []
+        for kind in KINDS:
+            rows += [
+                (*row, kind)
+                for row in self.db.execute(
+                    "SELECT a.repo, a.path, a.qualified_name, a.symbol_kind, a.anchor_id, "
+                    f"a.object_id, o.title, o.status FROM registry_anchors a "
+                    f"JOIN {_tables.table(kind)} o ON o.id = a.object_id WHERE {pred}",
+                    params,
+                )
+            ]
+        rows.sort(key=lambda r: (r[0], r[1], r[2], r[5]))
         grouped: dict[tuple, dict] = {}
         for row in rows:
             anchor = self._current_anchor(row[:5])
@@ -3545,7 +3594,7 @@ class Registry:
         return list(grouped.values())
 
     def works(self, access: AccessContext | None = None) -> list[dict]:
-        return self._select_visible(access, "kind = 'work' ORDER BY updated_at DESC")
+        return self._select_visible(access, "1=1 ORDER BY updated_at DESC", kind="work")
 
     # ── the dashboard Work page ───────────────────────────────────────
 
@@ -3573,7 +3622,7 @@ class Registry:
         if status and status not in WORK_STATUSES:
             raise RegistryError(f"status must be one of {', '.join(WORK_STATUSES)}")
         pred, pparams = _access.visible_sql(access)
-        where, params = [pred, "kind = 'work'", "status <> 'retired'"], list(pparams)
+        where, params = [pred, "status <> 'retired'"], list(pparams)
         groups = _WORK_VIEW_STATUSES.get(view)
         if groups:
             where.append(f"{_WORK_STATUS_SQL} IN ({', '.join('?' for _ in groups)})")
@@ -3599,22 +3648,20 @@ class Registry:
             params.append(repo.lower())
         if has_decisions is not None:
             t_pred, t_params = _access.visible_sql(access, "t")
-            kinds = ", ".join("?" for _ in _WORK_DECISION_KINDS)
             statuses = ", ".join("?" for _ in _WORK_DECISION_STATUSES)
             recorded = (
-                "(EXISTS (SELECT 1 FROM registry_relationships r JOIN registry_objects t "
-                "ON t.id = r.target_id WHERE r.source_id = registry_objects.id "
+                "(EXISTS (SELECT 1 FROM registry_relationships r JOIN registry_decisions t "
+                "ON t.id = r.target_id WHERE r.source_id = registry_work.id "
                 f"AND r.type = 'records' AND {_OPERATIVE_REL} "
                 f"AND t.status IN ({statuses}) AND {t_pred}) "
-                "OR (registry_objects.ticket <> '' AND EXISTS (SELECT 1 FROM registry_objects t "
-                f"WHERE t.ticket = registry_objects.ticket AND t.kind IN ({kinds}) "
+                "OR (registry_work.ticket <> '' AND EXISTS (SELECT 1 FROM registry_decisions t "
+                "WHERE t.ticket = registry_work.ticket "
                 f"AND t.status IN ({statuses}) AND {t_pred})))"
             )
             where.append(recorded if has_decisions else f"NOT {recorded}")
             params += [
                 *_WORK_DECISION_STATUSES,
                 *t_params,
-                *_WORK_DECISION_KINDS,
                 *_WORK_DECISION_STATUSES,
                 *t_params,
             ]
@@ -3643,8 +3690,9 @@ class Registry:
             "CASE WHEN priority BETWEEN 1 AND 4 THEN priority ELSE 5 END, "
             "updated_at DESC, id LIMIT ? OFFSET ?",
             [*params, max(1, int(limit)), max(0, int(offset))],
+            kind="work",
         )
-        count = self.db.execute(f"SELECT COUNT(*) FROM registry_objects WHERE {where}", params)
+        count = self.db.execute(f"SELECT COUNT(*) FROM registry_work WHERE {where}", params)
         return self._work_rows(rows, filters.get("access")), int(count[0][0]) if count else 0
 
     def work_counts(self, **filters: Any) -> dict:
@@ -3658,7 +3706,7 @@ class Registry:
         where, params = self._work_where(**filters)
         by_status = dict.fromkeys(WORK_STATUSES, 0)
         for group, n in self.db.execute(
-            f"SELECT {_WORK_STATUS_SQL}, COUNT(*) FROM registry_objects WHERE {where} "
+            f"SELECT {_WORK_STATUS_SQL}, COUNT(*) FROM registry_work WHERE {where} "
             f"GROUP BY {_WORK_STATUS_SQL}",
             params,
         ):
@@ -3668,7 +3716,7 @@ class Registry:
         owners: set[str] = set()
         repos: set[str] = set()
         for ticket, owner, repo in self.db.execute(
-            f"SELECT DISTINCT ticket, owner, repo FROM registry_objects WHERE {all_where}",
+            f"SELECT DISTINCT ticket, owner, repo FROM registry_work WHERE {all_where}",
             all_params,
         ):
             if team := work_team({"ticket": ticket}):
@@ -3715,14 +3763,13 @@ class Registry:
             return out
         t_pred, t_params = _access.visible_sql(access, "t")
         statuses = ", ".join("?" for _ in _WORK_DECISION_STATUSES)
-        kinds = ", ".join("?" for _ in _WORK_DECISION_KINDS)
         ids = [w["id"] for w in works]
         for start in range(0, len(ids), _IN_BATCH):
             batch = ids[start : start + _IN_BATCH]
             marks = ", ".join("?" for _ in batch)
             for source, target, status in self.db.execute(
                 f"SELECT r.source_id, t.id, {_WHO_T} FROM registry_relationships r "
-                "JOIN registry_objects t ON t.id = r.target_id "
+                "JOIN registry_decisions t ON t.id = r.target_id "
                 f"WHERE r.type = 'records' AND {_OPERATIVE_REL} AND r.source_id IN ({marks}) "
                 f"AND t.status IN ({statuses}) AND {t_pred}",
                 [*batch, *_WORK_DECISION_STATUSES, *t_params],
@@ -3737,10 +3784,10 @@ class Registry:
             batch = tickets[start : start + _IN_BATCH]
             marks = ", ".join("?" for _ in batch)
             for ticket, target, status in self.db.execute(
-                f"SELECT t.ticket, t.id, {_WHO_T} FROM registry_objects t "
-                f"WHERE t.ticket IN ({marks}) AND t.kind IN ({kinds}) "
+                f"SELECT t.ticket, t.id, {_WHO_T} FROM registry_decisions t "
+                f"WHERE t.ticket IN ({marks}) "
                 f"AND t.status IN ({statuses}) AND {t_pred}",
-                [*batch, *_WORK_DECISION_KINDS, *_WORK_DECISION_STATUSES, *t_params],
+                [*batch, *_WORK_DECISION_STATUSES, *t_params],
             ):
                 for work_id in by_ticket[ticket]:
                     out[work_id][target] = status
@@ -3758,9 +3805,8 @@ class Registry:
             marks = ", ".join("?" for _ in batch)
             for target, n in self.db.execute(
                 "SELECT r.target_id, COUNT(*) FROM registry_relationships r "
-                "JOIN registry_objects b ON b.id = r.source_id "
+                "JOIN registry_work b ON b.id = r.source_id "
                 f"WHERE r.type = 'blocks' AND {_OPERATIVE_REL} AND r.target_id IN ({marks}) "
-                "AND b.kind = 'work' "
                 f"AND b.status <> 'retired' AND {status} NOT IN ('done', 'canceled') "
                 f"AND {b_pred} GROUP BY r.target_id",
                 [*batch, *b_params],
@@ -3834,11 +3880,20 @@ class Registry:
         for res in results:
             if "object_id" in res and "sync_status" not in res:
                 res["sync_status"] = self.get(res["object_id"])["sync_status"]
+        if any(r.get("outcome") == "created" for r in results):
+            # Comments that arrived before their parent attach to it now.
+            _split.fill_comment_parents(self.db)
         return results
 
-    def by_source(self, source_system: str, source_id: str) -> dict | None:
-        rows = self._select("source_system = ? AND source_id = ?", (source_system, source_id))
-        return rows[0] if rows else None
+    def by_source(self, source_system: str, source_id: str, kind: str | None = None) -> dict | None:
+        """The record imported from this source item, in ``kind``'s table or any table."""
+        for each in [kind] if kind else KINDS:
+            rows = self._select(
+                "source_system = ? AND source_id = ?", (source_system, source_id), kind=each
+            )
+            if rows:
+                return rows[0]
+        return None
 
     def _upsert_import(
         self,
@@ -3857,6 +3912,7 @@ class Registry:
         except (TypeError, ValueError):
             raise RegistryError("source_version must be an integer") from None
         kind = str(item.get("kind") or "work")
+        kind = "decision" if kind in LEGACY_CLAIM_KINDS else kind
         if kind not in KINDS:
             raise RegistryError(f"unknown kind {kind!r}")
         existing = self.by_source(system, source_id)
@@ -3869,6 +3925,11 @@ class Registry:
                 raise RegistryError("source row belongs to another corpus")
             existing.update(corpus_id=corpus[0], policy_version=corpus[1])
             self._write(existing)
+        if existing is not None and kind == "work" and existing["kind"] == "work":
+            key = _tables.work_key(str(item.get("ticket") or ""))
+            if key and key != existing["id"]:
+                # The ticket moved (another team): the work takes its new key.
+                existing = self._move_work(existing, key, system)
         if existing is not None:
             if version == existing["source_version"]:
                 refs = item.get("source_refs")
@@ -3888,18 +3949,24 @@ class Registry:
             obj = existing
             outcome = "updated"
         else:
-            obj = self._blank(kind, actor)
+            obj = self._new_import(kind, item, actor, system)
+            if obj.get("_takes_over"):
+                # Work already recorded for this ticket by hand: the source's copy wins
+                # and keeps its id, links and comments.
+                obj.pop("_takes_over")
+                outcome = "updated"
+            else:
+                outcome = "created"
             obj.update(
                 source_system=system,
                 source_id=source_id,
                 scope="org",
                 basis=basis,
-                corpus_id=corpus[0],
-                policy_version=corpus[1],
+                corpus_id=corpus[0] or obj["corpus_id"],
+                policy_version=corpus[1] or obj["policy_version"],
             )
             if status:
                 obj["status"] = normalize_status(status)
-            outcome = "created"
         if obj["kind"] != kind:
             raise RegistryError(f"{source_id} changed kind from {obj['kind']} to {kind}")
         for key in _CALLER_FIELDS - {"basis"}:
@@ -3948,6 +4015,53 @@ class Registry:
         if item.get("concepts"):
             self._attach_concepts(obj["id"], item["concepts"], actor)
         return outcome, obj
+
+    def _new_import(self, kind: str, item: dict, actor: Actor, system: str) -> dict:
+        """A new record for an import item. Work is keyed by the item's ticket."""
+        if kind != "work":
+            return self._blank(kind, actor)
+        key = _tables.work_key(str(item.get("ticket") or ""))
+        if not key:
+            raise RegistryError("imported work needs a ticket key (such as ABC-123)")
+        held = self._get_direct(key)
+        if held is None:
+            return self._blank(kind, actor, object_id=key)
+        if (held["source_system"], held["source_id"]) == (system, str(item.get("source_id"))):
+            # Another importer wrote this item between our read and now; retry it.
+            raise _ConcurrentInsert(key)
+        if held["source_system"]:
+            raise RegistryError(
+                f"ticket {item.get('ticket')} is already imported from "
+                f"{held['source_system']} {held['source_id']}"
+            )
+        self._lock_row(key)
+        held["_takes_over"] = True
+        return held
+
+    def _move_work(self, work: dict, key: str, system: str) -> dict:
+        """Give imported ``work`` its new ticket key. The old key keeps resolving to it.
+
+        Work recorded by hand under the new key joins it: links to that key name
+        this work from now on, and the source's copy wins.
+        """
+        self._lock_row(work["id"])
+        held = self._get_direct(key)
+        if held is not None:
+            if held["source_system"]:
+                raise RegistryError(
+                    f"ticket key {key} is already imported from {held['source_system']} "
+                    f"{held['source_id']}"
+                )
+            logger.warning(
+                "Work %s moved to %s, which work recorded by hand held; the %s copy wins: %s",
+                work["id"],
+                key,
+                system,
+                _split.summary({k: held[k] for k in ("id", "title", "author", "created_at")}),
+            )
+            self.db.execute("DELETE FROM registry_work WHERE id = ?", (key,))
+        _split.rekey_work(self.db, work["id"], key, now=self.clock())
+        return self.get(key)
 
     @staticmethod
     def _apply_source_author(obj: dict, stated: dict | None, actor: Actor) -> None:
@@ -4020,12 +4134,13 @@ class Registry:
         for start in range(0, len(wanted), _IN_BATCH):
             chunk = wanted[start : start + _IN_BATCH]
             marks = ", ".join("?" for _ in chunk)
-            for sid, oid in self.db.execute(
-                "SELECT source_id, id FROM registry_objects WHERE source_system = ? "
-                f"AND source_id IN ({marks})",
-                (system, *chunk),
-            ):
-                found[sid] = oid
+            for name in _tables.TABLES.values():
+                for sid, oid in self.db.execute(
+                    f"SELECT source_id, id FROM {name} WHERE source_system = ? "
+                    f"AND source_id IN ({marks})",
+                    (system, *chunk),
+                ):
+                    found[sid] = oid
         return found
 
     def reconcile_import_links(
@@ -4112,8 +4227,8 @@ class Registry:
         for item in items:
             sid = str(item.get("source_id") or "")
             with self.db.transaction():
-                obj = self.by_source(source_system, sid)
-                if obj is None or obj["kind"] != "work":
+                obj = self.by_source(source_system, sid, "work")
+                if obj is None:
                     results.append({"source_id": sid, "outcome": "missing"})
                     continue
                 self._lock_row(obj["id"])
@@ -4134,10 +4249,10 @@ class Registry:
                 results.append(res | {"outcome": "updated"})
         return results
 
-    def _write_fields(self, object_id: str, fields: dict) -> None:
+    def _write_fields(self, object_id: str, fields: dict, kind: str = "work") -> None:
         sets = ", ".join(f"{k} = ?" for k in fields)
         self.db.execute(
-            f"UPDATE registry_objects SET {sets} WHERE id = ?", [*fields.values(), object_id]
+            f"UPDATE {_tables.table(kind)} SET {sets} WHERE id = ?", [*fields.values(), object_id]
         )
 
     def retire_source_deleted(self, source_system: str, source_id: str) -> bool:
@@ -4276,7 +4391,10 @@ class Registry:
         for start in range(0, len(wanted), _IN_BATCH):
             chunk = wanted[start : start + _IN_BATCH]
             marks = ", ".join("?" for _ in chunk)
-            out += self._select(f"source_system = ? AND source_id IN ({marks})", (system, *chunk))
+            for kind in KINDS:
+                out += self._select(
+                    f"source_system = ? AND source_id IN ({marks})", (system, *chunk), kind=kind
+                )
         return out
 
     def _owned_links(
@@ -4343,6 +4461,7 @@ class Registry:
             with self.db.transaction():
                 outcome = self._upsert_comment(source_system, source_id, parent, version, values)
             results.append({"source_id": source_id, "outcome": outcome})
+        _split.fill_comment_parents(self.db)
         return results
 
     def _upsert_comment(
@@ -4380,9 +4499,10 @@ class Registry:
         self.db.execute(
             "UPDATE registry_comments SET parent_source_id = ?, author = ?, author_kind = ?, "
             "body = ?, source_url = ?, source_version = ?, source_created_at = ?, "
-            "archived = ?, synced_at = ?, corpus_id = ? "
+            "archived = ?, synced_at = ?, corpus_id = ?, "
+            "parent_id = CASE WHEN parent_source_id = ? THEN parent_id ELSE '' END "
             "WHERE source_system = ? AND source_id = ?",
-            (parent, *values, source_system, source_id),
+            (parent, *values, parent, source_system, source_id),
         )
         return "updated"
 
@@ -4390,11 +4510,12 @@ class Registry:
         """Mirrored comments on ``obj``, oldest first. Archived ones are left out."""
         if not obj.get("source_system"):
             return []
+        # By the source's parent id too: a comment named its parent before ``parent_id``.
         rows = self.db.execute(
             "SELECT id, source_id, author, author_kind, body, source_url, source_created_at "
-            "FROM registry_comments WHERE source_system = ? AND parent_source_id = ? "
-            "AND archived = 0 ORDER BY source_created_at, source_id",
-            (obj["source_system"], obj["source_id"]),
+            "FROM registry_comments WHERE (parent_id = ? OR (source_system = ? "
+            "AND parent_source_id = ?)) AND archived = 0 ORDER BY source_created_at, source_id",
+            (obj["id"], obj["source_system"], obj["source_id"]),
         )
         keys = ("id", "source_id", "author", "author_kind", "body", "source_url", "created_at")
         return [dict(zip(keys, r, strict=True)) for r in rows]
@@ -4402,45 +4523,45 @@ class Registry:
     def work_by_ticket(self, ticket: str, access: AccessContext | None = None) -> dict:
         """The work object mirrored for a ticket key such as ``ENG-123``."""
         rows = self._select_visible(
-            access, "kind = 'work' AND ticket = ? AND source_system <> ''", (ticket,)
+            access, "ticket = ? AND source_system <> ''", (ticket,), kind="work"
         )
         if not rows:
             raise NotFound(f"no imported work for ticket {ticket}")
         return rows[0]
 
     def work_id_for(self, key: str, access: AccessContext | None = None) -> str:
-        """The work id a Work page address names: a ticket key in any case, else the id itself.
+        """The work id a Work page address names: a ticket key in any case, or an earlier id.
 
-        ``/work/eng-123`` names the work for ticket ``ENG-123``. When more than one work
-        item names the ticket, the imported one wins, then live over retired, then the oldest.
+        ``/work/eng-123`` names the work for ticket ``ENG-123``; so does the
+        ``reg_`` id it had before work was keyed by ticket, or the key of a
+        ticket that has since moved.
         """
-        if not _TICKET_KEY.match(key):
-            return key
-        rows = self._select_visible(
-            access,
-            "kind = 'work' AND UPPER(ticket) = ? ORDER BY "
-            "CASE WHEN source_system <> '' THEN 0 ELSE 1 END, "
-            "CASE WHEN status = 'retired' THEN 1 ELSE 0 END, created_at, id",
-            (key.upper(),),
-        )
-        if not rows:
-            raise NotFound(f"no work for ticket {key.upper()}")
-        return rows[0]["id"]
+        missing = f"no work for ticket {key.upper()}" if _tables.work_key(key) else f"no work {key}"
+        try:
+            work = self.get_visible(key, access)
+        except NotFound:
+            raise NotFound(missing) from None
+        if work["kind"] != "work":
+            raise NotFound(missing)
+        return work["id"]
 
     def sync_status(self, source_system: str, access: AccessContext | None = None) -> dict:
         """Counts by sync status over rows the caller may see; others are not counted."""
         pred, params = _access.visible_sql(access)
-        rows = self.db.execute(
-            f"SELECT sync_status, COUNT(*) FROM registry_objects WHERE {pred} "
-            "AND source_system = ? GROUP BY sync_status",
-            (*params, source_system),
-        )
-        return {r[0]: r[1] for r in rows}
+        out: dict[str, int] = {}
+        for name in _tables.TABLES.values():
+            for status, count in self.db.execute(
+                f"SELECT sync_status, COUNT(*) FROM {name} WHERE {pred} "
+                "AND source_system = ? GROUP BY sync_status",
+                (*params, source_system),
+            ):
+                out[status] = out.get(status, 0) + int(count)
+        return out
 
     def pending_link_sources(self, source_system: str) -> list[str]:
         """Source ids of imported work still waiting on a link target."""
         rows = self.db.execute(
-            "SELECT source_id FROM registry_objects WHERE source_system = ? AND kind = 'work' "
+            "SELECT source_id FROM registry_work WHERE source_system = ? "
             "AND sync_status = 'pending_links' ORDER BY source_id",
             (source_system,),
         )

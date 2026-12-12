@@ -269,9 +269,9 @@ async def test_refresh_confidence_rescores_rows_written_under_an_older_formula(r
     person = await approved(reg, title="Person record")
     agent = (await reg.put_object(claim(title="Agent record"), AGENT))["object"]
     # Scores an older formula stored, and an agent row at the explicit_human tier.
-    reg.db.execute("UPDATE registry_objects SET confidence = 0.2 WHERE id = ?", (person["id"],))
+    reg.db.execute("UPDATE registry_decisions SET confidence = 0.2 WHERE id = ?", (person["id"],))
     reg.db.execute(
-        "UPDATE registry_objects SET authority_tier = 'explicit_human', confidence = 0.9 "
+        "UPDATE registry_decisions SET authority_tier = 'explicit_human', confidence = 0.9 "
         "WHERE id = ?",
         (agent["id"],),
     )
@@ -334,11 +334,18 @@ def test_a_long_record_reaches_the_block_in_full():
 
 async def test_import_replay_is_idempotent_and_versioned(reg):
     items = [
-        {"source_id": "HAI-1", "source_version": 1, "kind": "work", "title": "Parent"},
+        {
+            "source_id": "HAI-1",
+            "source_version": 1,
+            "kind": "work",
+            "ticket": "HAI-1",
+            "title": "Parent",
+        },
         {
             "source_id": "HAI-2",
             "source_version": 1,
             "kind": "work",
+            "ticket": "HAI-2",
             "title": "Child",
             "links": [{"type": "blocks", "target_source_id": "HAI-3"}],
         },
@@ -348,7 +355,15 @@ async def test_import_replay_is_idempotent_and_versioned(reg):
     assert first[1]["sync_status"] == "pending_links"
 
     # Replay with the missing target: same versions no-op but the pending link resolves.
-    items.append({"source_id": "HAI-3", "source_version": 1, "kind": "work", "title": "Dep"})
+    items.append(
+        {
+            "source_id": "HAI-3",
+            "source_version": 1,
+            "kind": "work",
+            "ticket": "HAI-3",
+            "title": "Dep",
+        }
+    )
     second = reg.import_items("linear", items, HUMAN)
     assert [r["outcome"] for r in second] == ["unchanged", "unchanged", "created"]
     assert second[1]["sync_status"] == "synced"
@@ -360,7 +375,7 @@ async def test_import_replay_is_idempotent_and_versioned(reg):
     assert {r["outcome"] for r in third} == {"unchanged"}
     # Unclassified imported rows are denied to every caller (HAI-12825).
     assert reg.works() == []
-    assert len(reg._select("kind = 'work'")) == 3
+    assert len(reg._select(kind="work")) == 3
     assert len(reg.relationships(child["id"], direction="out", type="blocks")) == 1
 
     # Older version ignored; newer updates the row and replaces its links.
@@ -638,16 +653,25 @@ async def test_a_person_supersedes_and_confirm_moves_ownership(reg):
 
 async def test_work_context_order_and_view(reg):
     work = await reg.put_work(
-        {"title": "Registry", "goal": "One record", "plan": "1. schema", "scope": "org"}, HUMAN
+        {
+            "title": "Registry",
+            "goal": "One record",
+            "plan": "1. schema",
+            "scope": "org",
+            "ticket": "ABC-1",
+        },
+        HUMAN,
     )
-    child = await reg.put_work({"title": "Child", "scope": "org"}, HUMAN)
-    dep = await reg.put_work({"title": "Dep", "scope": "org"}, HUMAN)
+    child = await reg.put_work({"title": "Child", "scope": "org", "ticket": "ABC-2"}, HUMAN)
+    dep = await reg.put_work({"title": "Dep", "scope": "org", "ticket": "ABC-3"}, HUMAN)
     req = (
         await reg.put_object(claim(kind="requirement", title="Edits are logged", body="log"), AGENT)
     )["object"]
     dec = (await reg.put_object(claim(title="Use JSON", body="json", branch="feat/json"), AGENT))[
         "object"
     ]
+    # A requirement is a decision; the old addresses link records it.
+    assert req["kind"] == "decision"
     reg.link_work(work["id"], req["id"], "addresses", HUMAN)
     reg.link_work(work["id"], dec["id"], "records", HUMAN)
     reg.link_work(work["id"], child["id"], "parent_of", HUMAN)
@@ -658,11 +682,15 @@ async def test_work_context_order_and_view(reg):
     with pytest.raises(RegistryError, match="cycle"):
         reg.link_work(work["id"], dep["id"], "blocks", HUMAN)
     with pytest.raises(RegistryError):
-        reg.link_work(work["id"], dec["id"], "addresses", HUMAN)
+        reg.link_work(work["id"], dep["id"], "records", HUMAN)
+    assert {r["type"] for r in reg.relationships(work["id"], direction="out")} == {
+        "records",
+        "parent_of",
+    }
 
     observe_github("pull_request", merge_event("feat/apps"), reg)
     view = reg.work_view(work["id"])
-    assert view["verification"][0]["latest_result"] == "unverified"  # a merge is not evidence
+    assert view["verification"] == []  # a merge is not evidence
     assert view["evidence"] == []
     assert view["delivery_state"] == "planned"
     assert view["implementation"]["realization_counts"] == {"merged": 1, "stated": 1}
@@ -679,7 +707,6 @@ async def test_work_context_order_and_view(reg):
     ctx = reg.work_context(work["id"])
     assert list(ctx) == [
         "work",
-        "requirements",
         "decisions",
         "children",
         "dependencies",
@@ -689,12 +716,13 @@ async def test_work_context_order_and_view(reg):
     ]
     assert ctx["documents"] == []
     assert ctx["work"]["plan"] == "1. schema"
-    assert [o["id"] for o in ctx["requirements"]] == [req["id"]]
-    assert [o["id"] for o in ctx["decisions"]] == [dec["id"]]
+    assert [o["id"] for o in ctx["decisions"]] == [req["id"], dec["id"]]
     assert [o["id"] for o in ctx["children"]] == [child["id"]]
     assert [o["id"] for o in ctx["dependencies"]["blocked_by"]] == [dep["id"]]
     assert [o["id"] for o in ctx["evidence"]] == [ev["id"]]
-    assert reg.work_view(work["id"])["verification"][0]["latest_revision"] == "abc123"
+    [verified] = reg.work_view(work["id"])["verification"]
+    assert verified["decision"]["id"] == req["id"]
+    assert verified["latest_revision"] == "abc123"
 
 
 async def test_get_context_ranks_a_persons_record_above_an_agents(reg):
@@ -922,7 +950,11 @@ def test_learned_rule_import_is_read_only_and_idempotent(reg, tmp_path, monkeypa
     assert import_learned_rules(reg, repos)["unchanged"] == 1
 
     [rule] = reg._select("source_system = ?", (SOURCE_SYSTEM,))
-    assert (rule["kind"], rule["basis"], rule["status"]) == ("rule", "review_learning", "recorded")
+    assert (rule["kind"], rule["basis"], rule["status"]) == (
+        "decision",
+        "review_learning",
+        "recorded",
+    )
     assert rule["source_url"].startswith("mira://github/hickoryai/hickory-ai/learned-rules/")
     assert rule["body"] == "Prefer early returns"
 

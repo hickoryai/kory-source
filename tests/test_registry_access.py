@@ -319,11 +319,9 @@ async def test_approved_reader_sees_the_corpus(reg, corpus):
     ctx = rp.reader()
     assert reg.detail(corpus["decision"], ctx)["title"] == "Keep secrets private"
     assert reg.work_context(corpus["work"], ctx)["comments"][0]["body"] == "private comment"
-    assert {o["id"] for o in reg.search("", access=ctx)} == {
-        corpus["legacy"],
-        corpus["decision"],
-        corpus["work"],
-    }
+    # A search reads decisions; work has its own search.
+    assert {o["id"] for o in reg.search("", access=ctx)} == {corpus["legacy"], corpus["decision"]}
+    assert {o["id"] for o in reg.search("", kind="work", access=ctx)} == {corpus["work"]}
     ev = ProvenanceStore(reg).evidence_for(corpus["decision"], ctx)
     assert ev["quotes"][0]["quote"] == "We decided to keep secrets private."
     assert [r["evidence_id"] for r in ev["revisions"]] == [corpus["evidence"]]
@@ -335,7 +333,17 @@ async def test_approved_reader_sees_the_corpus(reg, corpus):
 
 async def test_unclassified_imported_rows_are_denied_even_to_readers(reg):
     [res] = reg.import_items(
-        "linear", [{"source_id": "u", "source_version": 1, "kind": "work", "title": "Old"}], HUMAN
+        "linear",
+        [
+            {
+                "source_id": "u",
+                "source_version": 1,
+                "kind": "work",
+                "ticket": "OLD-1",
+                "title": "Old",
+            }
+        ],
+        HUMAN,
     )
     with pytest.raises(NotFound):
         reg.detail(res["object_id"], rp.reader())

@@ -174,7 +174,7 @@ class OwnerCorrections:
             last = after.get(source, "")
             while True:
                 rows = self.db.execute(
-                    "SELECT id FROM registry_objects WHERE corpus_id = ? AND source_system = ? "
+                    "SELECT id FROM registry_decisions WHERE corpus_id = ? AND source_system = ? "
                     "AND id > ? ORDER BY id LIMIT ?",
                     (corpus_id, source, last, self.page_size),
                 )

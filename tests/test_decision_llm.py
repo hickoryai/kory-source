@@ -433,9 +433,9 @@ def test_real_importer_dry_run_has_no_calls_and_cache_prevents_duplicate_rows(tm
         assert plan["candidate_passages"] == 3 and plan["estimated_llm_calls"] == 1
         assert not provider.calls
         assert reg.db.execute("SELECT COUNT(*) FROM registry_decision_classifications") == [(0,)]
-        assert not reg._select("kind = 'decision'")
+        assert not reg._select(kind="decision")
         assert importer.run(apply=True)["status"] == "complete"
-        rows = reg._select("kind = 'decision'")
+        rows = reg._select(kind="decision")
         assert len(rows) == 3
         for row in rows:
             assert row["status"] == "recorded" and row["model"] == "test/pinned"
@@ -451,7 +451,7 @@ def test_real_importer_dry_run_has_no_calls_and_cache_prevents_duplicate_rows(tm
         tables = (
             "registry_import_runs",
             "registry_decision_classifications",
-            "registry_objects",
+            "registry_decisions",
             "registry_source_revisions",
             "registry_decision_evidence",
             "registry_attributions",
@@ -632,7 +632,7 @@ def test_blame_is_batched_and_bounded_paths_and_history_are_applied(tmp_path):
     assert reader.calls["blame"] == 1  # the repeated revision reuses the cached line origins
     assert any("--follow" in args and "--max-count=2" in args for args in reader.logs)
     assert result["coverage"]["skipped_excluded_path_filter"] == 1
-    assert len(reg._select("kind = 'decision'")) == 3
+    assert len(reg._select(kind="decision")) == 3
 
 
 def test_expired_runtime_budget_stops_before_spending_a_seat(tmp_path):
@@ -676,7 +676,7 @@ def test_small_files_pack_together_and_shared_passages_are_classified_once(tmp_p
     assert len(provider.calls) == 1 and len(provider.calls[0]) == 5
     assert result["coverage"]["candidate_passages"] == 10
     assert result["coverage"]["uncached_passages"] == 5
-    assert len(reg._select("kind = 'decision'")) == 10  # provenance remains per source file
+    assert len(reg._select(kind="decision")) == 10  # provenance remains per source file
 
 
 class FakeStandardProvider:
