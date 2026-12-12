@@ -1034,11 +1034,9 @@ def test_a_rewrite_leaves_a_row_another_connection_changed_on_a_server(server, m
 
 
 @pytest.mark.parametrize("server", SERVERS)
-def test_a_late_comment_and_a_ticket_rekey_run_one_after_the_other(server, monkeypatch):
-    """The re-key waits for the comment's parent lock, then rewrites the comment."""
-    import threading
-    import time
-
+def test_a_late_comment_holds_its_parent_lock_until_written(server, monkeypatch):
+    """Another connection cannot lock the parent until the comment is written; a re-key after
+    that rewrites the comment."""
     with fresh_database(server) as url:
         db, other = RegistryDB(url=url), RegistryDB(url=url)
         try:
@@ -1048,32 +1046,30 @@ def test_a_late_comment_and_a_ticket_rekey_run_one_after_the_other(server, monke
                 "INSERT INTO registry_comments (id, source_system, source_id, parent_source_id, "
                 "author, body) VALUES ('cmt_late', 'linear', 'c-late', 'lin-1', 'Sam', 'Late')"
             )
-            rekeyed: list[BaseException | None] = []
-
-            def rekey() -> None:
-                try:
-                    with other.transaction():
-                        split.rekey_work(other, "abc-7", "new-3", now=SPLIT_AT + 20)
-                    rekeyed.append(None)
-                except BaseException as exc:  # noqa: BLE001 - reported below
-                    rekeyed.append(exc)
-
             write = db.execute_rowcount
-            waited = []
+            probes: list[str] = []
 
-            def attach_once_rekey_waits(sql: str, params: Any = ()) -> int:
-                if sql.startswith("UPDATE registry_comments SET parent_id") and not waited:
-                    thread = threading.Thread(target=rekey)
-                    thread.start()
-                    time.sleep(0.5)
-                    waited.append(thread)
-                    assert thread.is_alive()  # blocked on the parent row's lock
+            def probe_then_attach(sql: str, params: Any = ()) -> int:
+                if sql.startswith("UPDATE registry_comments SET parent_id") and not probes:
+                    try:
+                        with other.transaction():
+                            other.execute(
+                                "SELECT id FROM registry_work WHERE id = 'abc-7' FOR UPDATE NOWAIT"
+                            )
+                        probes.append("free")
+                    except Exception as exc:  # noqa: BLE001 - the lock error differs per server
+                        # Postgres: lock_not_available (55P03); MySQL: ER_LOCK_NOWAIT (3572).
+                        code = getattr(exc, "sqlstate", None) or (exc.args or [None])[0]
+                        probes.append(str(code))
                 return write(sql, params)
 
-            monkeypatch.setattr(db, "execute_rowcount", attach_once_rekey_waits)
+            monkeypatch.setattr(db, "execute_rowcount", probe_then_attach)
             assert split.fill_comment_parents(db, "id = ?", ["cmt_late"]) == 1
-            waited[0].join(timeout=30)
-            assert rekeyed == [None]
+            # The parent row was locked when the comment was written.
+            assert probes == ["55P03" if server == "postgres" else "3572"]
+            # Once committed, a re-key takes the comment along.
+            with other.transaction():
+                split.rekey_work(other, "abc-7", "new-3", now=SPLIT_AT + 20)
             assert db.execute("SELECT parent_id FROM registry_comments WHERE id = 'cmt_late'") == [
                 ("new-3",)
             ]
