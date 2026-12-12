@@ -21,7 +21,7 @@ import {
   easternDate,
   shortRepo,
 } from "@/lib/decision-format"
-import { decisionPath } from "@/lib/decision-links"
+import { decisionPath, workPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
 import { whoOf, type Who } from "@/lib/who"
@@ -30,8 +30,6 @@ import { whoOf, type Who } from "@/lib/who"
 // every decision, with who decided each.
 
 const PAGE_SIZE = 50
-// The page never names these kinds; the API still lists them for now.
-const CLAIM_KINDS = ["decision", "rule", "constraint", "requirement"]
 const ALL = "all"
 
 const STATUS_OPTIONS = [
@@ -150,6 +148,24 @@ export function DecisionsPage() {
   const [refreshKey, setRefreshKey] = useState(0)
   // /decisions/<id> opens the page with that record in the detail panel.
   const selectedId = routeId ?? null
+
+  // A link from before records had their own tables names an old ``reg_`` id;
+  // move to the record's current address (work has its own page).
+  useEffect(() => {
+    if (!routeId?.startsWith("reg_")) return
+    let live = true
+    registryApi
+      .detail(routeId)
+      .then((obj) => {
+        if (!live) return
+        if (obj.kind === "work") navigate(workPath(obj), { replace: true })
+        else if (obj.id !== routeId) navigate(decisionPath(obj.id), { replace: true })
+      })
+      .catch(() => undefined)
+    return () => {
+      live = false
+    }
+  }, [routeId, navigate])
   const detailRef = useRef<HTMLDivElement>(null)
 
   // Search as the person types, without a request per keystroke.
@@ -163,7 +179,6 @@ export function DecisionsPage() {
 
   const query: DecisionQuery = {
     q,
-    kinds: CLAIM_KINDS,
     status: status === ALL ? undefined : status,
     who: who === ALL ? undefined : (who as DecisionQuery["who"]),
     repo: repo === ALL ? undefined : repo,

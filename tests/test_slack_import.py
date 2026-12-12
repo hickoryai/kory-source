@@ -164,7 +164,7 @@ def test_backfill_catches_arrivals_and_later_history_uses_exact_cursor(fixture):
     assert [name for name, _ in fake.calls].count("users.info") == 1
     assert len(classifier.calls) == 2
     assert registry.db.execute(
-        "SELECT DISTINCT status, basis FROM registry_objects WHERE source_system = 'slack'"
+        "SELECT DISTINCT status, basis FROM registry_decisions WHERE source_system = 'slack'"
     ) == [("recorded", "migration")]
     counts_before = registry.db.execute("SELECT COUNT(*) FROM registry_source_revisions")
     fake.calls.clear()
@@ -325,7 +325,7 @@ def test_signed_inbox_replays_replies_edits_and_deletes(fixture, monkeypatch):
     ) == [("available", 2), ("deleted", 1)]
     # The message is gone, so nothing extracted from it is still served as live.
     statuses = registry.db.execute(
-        "SELECT status, status_reason FROM registry_objects WHERE source_system = 'slack'"
+        "SELECT status, status_reason FROM registry_decisions WHERE source_system = 'slack'"
     )
     assert statuses and set(statuses) == {("retired", "source_retired")}
     assert registry.db.execute("SELECT DISTINCT processed, payload FROM registry_slack_events") == [
@@ -347,7 +347,7 @@ def test_a_bot_note_posted_through_a_person_s_account_is_an_agent_proposal(fixtu
     assert kinds == {FIRST: "bot", SECOND: "human"}
     tiers = dict(
         registry.db.execute(
-            "SELECT r.source_id, o.authority_tier FROM registry_objects o "
+            "SELECT r.source_id, o.authority_tier FROM registry_decisions o "
             "JOIN registry_decision_evidence e ON e.object_id = o.id "
             "JOIN registry_source_revisions r ON r.evidence_id = e.evidence_id "
             "WHERE o.source_system = 'slack'"

@@ -237,7 +237,9 @@ def test_path_answer_keeps_items_and_adds_stale(mcp, reg):
 def test_ticket_answer_keeps_work_fields_and_adds_stale(mcp, reg):
     fresh_corpus(reg)
     # A ticket key resolves to imported work, then answers through the same work context.
-    work = mcp("put_work", {"title": "Ship it", "repo": REPOS[1]})["structuredContent"]
+    work = mcp("put_work", {"title": "Ship it", "repo": REPOS[1], "ticket": "ABC-1"})[
+        "structuredContent"
+    ]
     out = mcp("get_context", {"work_id": work["id"]})["structuredContent"]
     assert out["work"]["title"] == "Ship it"
     assert (out["stale"], out["stale_sources"]) == (False, [])

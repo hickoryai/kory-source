@@ -31,7 +31,7 @@ AGENT = Actor("agent", "assistant")
 REPO = "hickoryai/kory-source"
 PR = 7
 TABLES = (
-    "registry_objects",
+    "registry_decisions",
     "registry_relationships",
     "registry_source_revisions",
     "registry_decision_evidence",
@@ -193,7 +193,7 @@ async def test_confirmed_supersession_cites_the_person_who_made_the_call(reg, wo
 async def test_an_agent_record_replacing_an_agent_record_is_an_agent_supersession(reg, world):
     for oid in (world["D"], world["N"]):
         reg.db.execute(
-            "UPDATE registry_objects SET author_kind = 'agent', authority_tier = "
+            "UPDATE registry_decisions SET author_kind = 'agent', authority_tier = "
             "'agent_authored' WHERE id = ?",
             (oid,),
         )
@@ -208,7 +208,7 @@ async def test_an_active_agent_edge_over_a_persons_record_is_never_an_agent_supe
 ):
     """An agent never overrides a person: an unbacked agent edge over D is unproven."""
     reg.db.execute(
-        "UPDATE registry_objects SET author_kind = 'agent', authority_tier = 'agent_authored' "
+        "UPDATE registry_decisions SET author_kind = 'agent', authority_tier = 'agent_authored' "
         "WHERE id = ?",
         (world["N"],),
     )
@@ -233,7 +233,7 @@ async def test_an_active_non_agent_supersede_stays_a_current_verdict(
 ):
     """An active link with no approval is judged, never sent to history."""
     reg.db.execute(
-        "UPDATE registry_objects SET author_kind = ?, authority_tier = ? WHERE id = ?",
+        "UPDATE registry_decisions SET author_kind = ?, authority_tier = ? WHERE id = ?",
         (author_kind, tier, world["N"]),
     )
     reg._add_rel(world["N"], world["D"], "supersedes", AGENT)
@@ -639,7 +639,9 @@ async def test_confirmed_supersession_cites_edge_and_approval_receipts(reg, worl
 async def test_legacy_decided_by_alone_is_not_approval_proof(reg, world):
     # A pre-provenance link: active, decided_by set, no lifecycle event or receipt.
     reg._add_rel(world["N"], world["D"], "supersedes", HUMAN, status="active")
-    reg.db.execute("UPDATE registry_objects SET decided_by = 'someone' WHERE id = ?", (world["N"],))
+    reg.db.execute(
+        "UPDATE registry_decisions SET decided_by = 'someone' WHERE id = ?", (world["N"],)
+    )
     out = await _explain(reg)
     f = _finding(out, world["D"])
     assert f["verdict"] == "insufficient_evidence"

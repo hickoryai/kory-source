@@ -117,7 +117,7 @@ def test_dry_run_does_not_write_or_classify(setup):
     dry_db = RegistryDB(path=str(path), read_only=True)
     try:
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
-            dry_db.execute("DELETE FROM registry_objects")
+            dry_db.execute("DELETE FROM registry_decisions")
         report = _importer(Registry(dry_db), bundle, classifier).run()
     finally:
         dry_db.close()
@@ -401,9 +401,7 @@ def test_distinct_memory_roots_and_markdown_only(setup):
     assert export_bundle(bundle, user=USER, sources=sources, unavailable=[])["files_read"] == 2
     report = _importer(registry, bundle, classifier).run(apply=True)
     assert report["counts"]["stored_evidence"] == 2
-    assert {row["source_system"] for row in registry._select("kind = 'decision'")} == {
-        "agent_memory"
-    }
+    assert {row["source_system"] for row in registry._select(kind="decision")} == {"agent_memory"}
 
 
 def test_unavailable_source_revisions_are_empty_and_replay_is_a_noop(setup):

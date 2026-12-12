@@ -97,7 +97,7 @@ def client(fake) -> GitHubReadClient:
 
 
 def _decisions(reg) -> list[dict]:
-    return reg._select("kind = 'decision' AND source_system = 'github' ORDER BY title")
+    return reg._select("source_system = 'github' ORDER BY title", kind="decision")
 
 
 def test_a_bot_note_pr_comment_from_a_person_s_account_is_an_agent_proposal(
@@ -247,7 +247,7 @@ def test_replay_duplicates_nothing(reg, client):
         reg.db.execute(f"SELECT COUNT(*) FROM {t}")[0][0]
         for t in (
             "registry_source_revisions",
-            "registry_objects",
+            "registry_decisions",
             "registry_decision_evidence",
             "registry_attributions",
         )
@@ -257,7 +257,7 @@ def test_replay_duplicates_nothing(reg, client):
         reg.db.execute(f"SELECT COUNT(*) FROM {t}")[0][0]
         for t in (
             "registry_source_revisions",
-            "registry_objects",
+            "registry_decisions",
             "registry_decision_evidence",
             "registry_attributions",
         )
@@ -556,7 +556,7 @@ def test_repository_history_keeps_markdown_revisions_and_code_comment_anchors(re
     ).run(apply=True)
     assert out["status"] == "incomplete"  # bounded history is never claimed complete
     store = ProvenanceStore(reg)
-    git = reg._select("source_system = 'git' AND kind = 'decision'")
+    git = reg._select("source_system = 'git'")
     bodies = {d["body"] for d in git}
     for quote in EXPECTED["git"]["markdown_decisions"]:
         assert quote in bodies

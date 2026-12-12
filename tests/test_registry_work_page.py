@@ -11,11 +11,12 @@ Every person, session, ticket and repository here is synthetic.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 
 import pytest
 
-from mira.registry import Actor, RegistryError, set_registry
+from mira.registry import Actor, NotFound, RegistryError, set_registry
 from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import Event, Evidence
 from mira.registry.provenance import ProvenanceStore
@@ -50,14 +51,19 @@ def reg(tmp_path):
     set_registry(None)
 
 
+_TICKETS = itertools.count(1000)
+
+
 def work(reg: Registry, title: str, *, actor: Actor = PERSON, **fields) -> dict:
-    """Work written by ``actor``; Linear-style planning fields are set directly."""
-    planning = {k: fields.pop(k) for k in ("status_name", "priority", "ticket") if k in fields}
+    """Work written by ``actor`` for its ticket (a fresh one unless named); Linear-style
+    planning fields are set directly."""
+    planning = {k: fields.pop(k) for k in ("status_name", "priority") if k in fields}
+    fields.setdefault("ticket", f"TST-{next(_TICKETS)}")
     obj = asyncio.run(reg.put_work({"title": title, "scope": "org", **fields}, actor))
     if planning:
         sets = ", ".join(f"{k} = ?" for k in planning)
         reg.db.execute(
-            f"UPDATE registry_objects SET {sets} WHERE id = ?", (*planning.values(), obj["id"])
+            f"UPDATE registry_work SET {sets} WHERE id = ?", (*planning.values(), obj["id"])
         )
     return reg.get(obj["id"])
 
@@ -78,7 +84,7 @@ def decision(reg: Registry, title: str, *, actor: Actor = BARE_AGENT, **fields) 
 def make_persons(reg: Registry, object_id: str) -> None:
     """Make a record a verified person's, as a confirmation does."""
     reg.db.execute(
-        "UPDATE registry_objects SET author_kind = 'human', authority_tier = 'explicit_human' "
+        "UPDATE registry_decisions SET author_kind = 'human', authority_tier = 'explicit_human' "
         "WHERE id = ?",
         (object_id,),
     )
@@ -132,11 +138,11 @@ def _client(username: str = "pat@example.com"):
 def test_the_sql_status_group_matches_the_python_rule(reg, status_name, delivery, group):
     obj = work(reg, f"Item {status_name or delivery}", status_name=status_name)
     reg.db.execute(
-        "UPDATE registry_objects SET delivery_state = ? WHERE id = ?", (delivery, obj["id"])
+        "UPDATE registry_work SET delivery_state = ? WHERE id = ?", (delivery, obj["id"])
     )
     obj = reg.get(obj["id"])
     [(sql_group,)] = reg.db.execute(
-        f"SELECT {_work_status_sql()} FROM registry_objects WHERE id = ?", (obj["id"],)
+        f"SELECT {_work_status_sql()} FROM registry_work WHERE id = ?", (obj["id"],)
     )
     assert work_status(obj) == sql_group == group
 
@@ -184,7 +190,7 @@ def test_pages_are_grouped_by_status_then_priority_and_never_overlap(reg):
 def test_retired_work_is_left_out(reg):
     kept = work(reg, "Kept")
     gone = work(reg, "Deleted at its source")
-    reg.db.execute("UPDATE registry_objects SET status = 'retired' WHERE id = ?", (gone["id"],))
+    reg.db.execute("UPDATE registry_work SET status = 'retired' WHERE id = ?", (gone["id"],))
     assert ids(reg.work_page()[0]) == [kept["id"]]
 
 
@@ -251,7 +257,9 @@ def test_has_decisions_counts_linked_and_ticket_named_live_claims(reg):
     reg.link_work(linked["id"], d1["id"], "records", PERSON)
     decision(reg, "Cache for a week", ticket="ENG-11")
     rejected = decision(reg, "Drop the cache", ticket="ENG-13")
-    reg.db.execute("UPDATE registry_objects SET status = 'retired' WHERE id = ?", (rejected["id"],))
+    reg.db.execute(
+        "UPDATE registry_decisions SET status = 'retired' WHERE id = ?", (rejected["id"],)
+    )
 
     with_decisions = set(ids(reg.work_page(has_decisions=True)[0]))
     without = set(ids(reg.work_page(has_decisions=False)[0]))
@@ -347,8 +355,8 @@ def test_work_view_lists_ticket_decisions_and_who_wrote_each(reg):
     linked = decision(reg, "Paging shows a total", actor=OWNED_AGENT)
     reg.link_work(item["id"], linked["id"], "records", PERSON)
     named = decision(reg, "Agents show a robot", ticket="ENG-20")
-    # A work item or requirement that names the ticket is not one of its decisions.
-    work(reg, "Another ticket item", ticket="ENG-20")
+    # Putting work for the same ticket again returns the one there.
+    assert work(reg, "Another ticket item", ticket="ENG-20")["id"] == item["id"]
 
     view = _client().get(f"/api/registry/work/{item['id']}").json()
     assert [d["id"] for d in view["decisions"]] == [linked["id"], named["id"]]
@@ -368,7 +376,9 @@ def test_work_view_lists_ticket_decisions_and_who_wrote_each(reg):
 def test_work_view_leaves_out_ticket_claims_that_are_no_longer_live(reg):
     item = work(reg, "Only a retired decision", ticket="ENG-13")
     rejected = decision(reg, "Drop the cache", ticket="ENG-13")
-    reg.db.execute("UPDATE registry_objects SET status = 'retired' WHERE id = ?", (rejected["id"],))
+    reg.db.execute(
+        "UPDATE registry_decisions SET status = 'retired' WHERE id = ?", (rejected["id"],)
+    )
     view = _client().get(f"/api/registry/work/{item['id']}").json()
     assert view["decisions"] == []
     assert view["work"]["decision_counts"] == {"by_person": 0, "by_agent": 0}
@@ -387,19 +397,19 @@ def test_work_view_is_addressed_by_its_ticket_key_in_any_case(reg):
     assert "ENG-404" in missing.json()["detail"]
 
 
-def test_a_ticket_key_prefers_live_work_then_the_oldest(reg):
-    retired = work(reg, "Retired first", ticket="ENG-22")
-    reg.db.execute("UPDATE registry_objects SET status = 'retired' WHERE id = ?", (retired["id"],))
-    live = work(reg, "Live second", ticket="ENG-22")
-    later = work(reg, "Live third", ticket="ENG-22")
-    # The fixture clock is fixed, so give the live items distinct creation times.
-    for obj, created in ((retired, 1), (live, 2), (later, 3)):
-        reg.db.execute(
-            "UPDATE registry_objects SET created_at = ? WHERE id = ?", (created, obj["id"])
-        )
-    assert reg.work_id_for("eng-22") == live["id"]
-    # Anything that is not a ticket key is taken as the id itself.
-    assert reg.work_id_for("reg_0123456789ab") == "reg_0123456789ab"
+def test_a_ticket_has_one_work_item_and_its_key_is_its_id(reg):
+    first = work(reg, "First", ticket="ENG-22")
+    again = asyncio.run(reg.put_work({"title": "Second", "ticket": "eng-22"}, PERSON))
+    assert first["id"] == again["id"] == "eng-22"
+    assert reg.get("eng-22")["title"] == "First"
+    assert reg.work_id_for("ENG-22") == "eng-22"
+    with pytest.raises(NotFound):
+        reg.work_id_for("reg_0123456789ab")
+
+
+def test_work_needs_a_ticket(reg):
+    with pytest.raises(RegistryError, match="ticket"):
+        asyncio.run(reg.put_work({"title": "No ticket", "scope": "org"}, PERSON))
 
 
 # ── whose agent wrote it: every write path ────────────────────────────

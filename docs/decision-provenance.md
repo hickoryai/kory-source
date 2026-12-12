@@ -26,8 +26,10 @@ PostgreSQL advisory lock).
 
 `registry_objects`, `registry_relationships`, `registry_comments` and
 `registry_anchors` gain `corpus_id` (and objects `policy_version`,
-`authority_tier`, `decision_revision`). `registry_objects` stays the current
-projection.
+`authority_tier`, `decision_revision`). The current projection is one table
+per kind of record (`registry_decisions`, `registry_work`, `registry_concepts`,
+`registry_evidence`, `registry_documents`, from migration `016`);
+`registry_id_aliases` maps each record's earlier `reg_` id to its id now.
 
 ## Attribution roles
 
@@ -100,8 +102,8 @@ attributions.
   it, plus an `approver` (a person's confirmation or supersession choice) or
   `reviewer` attribution for a person. A supersedes/corrects edge a person
   chose records relationship evidence whose `approving_evidence_id` is that
-  event. `registry_objects` stays the
-  mutable current projection.
+  event. The per-kind record tables stay
+  the mutable current projection.
 - Legacy rows keep their status; `evidence_for` returns a legacy projection
   that marks quote, invoker and approval evidence unknown.
 

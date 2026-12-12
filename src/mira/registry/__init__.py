@@ -138,6 +138,46 @@ def _settle_approved_tiers(registry: Any) -> None:
         logger.info("Approved-row tiers settled: %s", done)
 
 
+def _split_catch_up(registry: Any) -> None:
+    """Copy ``registry_objects`` into the per-kind tables, in short committed batches.
+
+    Runs after startup and hourly, never under the startup lock, so instances
+    start and serve while it copies. It logs what each pass moved, and, when the
+    first complete pass commits, the work items left behind with no ticket.
+    """
+    if registry is None:
+        return
+    from mira.registry import split
+
+    db = registry.db
+    first = not split.split_started(db)
+    started = time.monotonic()
+    counts = split.run_locked(db, now=time.time())
+    if counts:
+        logger.info(
+            "Registry split pass in %.1fs: %s", time.monotonic() - started, split.summary(counts)
+        )
+    if first and split.split_started(db):
+        left = split.unmoved(db)
+        logger.warning(
+            "Registry split complete. %d work items with no ticket stay in registry_objects "
+            "for a person to decide on: %s",
+            len(left),
+            split.summary(left),
+        )
+
+
+async def _split_after_startup(registry: Any) -> None:
+    """The split's first pass, then the startup jobs again over the rows it copied."""
+    if registry is None:
+        return
+    await asyncio.to_thread(_split_catch_up, registry)
+    await asyncio.to_thread(_settle_approved_tiers, registry)
+    fixed = await asyncio.to_thread(registry.refresh_confidence)
+    if fixed:
+        logger.info("Registry confidence refreshed on %d copied rows", fixed)
+
+
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:
     """Create the registry at startup; then hourly: recover records the former
     expiry rejected, mirror learned rules and AGENTS.md rules."""
@@ -151,6 +191,15 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
         registry = await asyncio.to_thread(get_registry)
     except Exception as exc:
         logger.warning("Registry schema creation at startup failed: %s", exc)
+    # The table split copies in the background; nothing here waits on it.
+    split_task = asyncio.create_task(_split_after_startup(registry))
+    split_task.add_done_callback(
+        lambda t: (
+            logger.warning("Registry split at startup failed: %s", t.exception())
+            if not t.cancelled() and t.exception()
+            else None
+        )
+    )
     try:
         # Right after migration 015, before its marks are read anywhere.
         await asyncio.to_thread(_settle_approved_tiers, registry)
@@ -169,6 +218,7 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
         try:
             registry = get_registry()
             assert registry is not None
+            await asyncio.to_thread(_split_catch_up, registry)
             await asyncio.to_thread(_settle_approved_tiers, registry)
             revived = await asyncio.to_thread(_recover_expired, registry)
             await asyncio.to_thread(registry.settle_waiting_links)

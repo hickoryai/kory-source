@@ -99,7 +99,6 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
                     "repo": {"type": "string"},
                     "path": {"type": "string"},
                     "symbol": {"type": "string"},
-                    "kind": {"type": "string"},
                     "status": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": [],
@@ -468,7 +467,6 @@ class _DecisionReads:
     def _search(self, args: dict[str, Any]) -> dict[str, Any]:
         items, has_more = self.registry.search_page(
             str(args.get("query") or ""),
-            kind=args.get("kind") or None,
             concept=args.get("concept") or None,
             repo=args.get("repo") or None,
             path=args.get("path") or None,
@@ -652,7 +650,7 @@ _VERDICT_WORDS = re.compile(
     r"\b(?:contradicted-without-approval|extrapolated-without-approval|"
     r"changed-with-approval|implicitly-superseded)\b"
 )
-_REGISTRY_ID = re.compile(r"\breg_[A-Za-z0-9_]+")
+_REGISTRY_ID = re.compile(r"\b(?:reg|dec|cpt|evd|doc)_[A-Za-z0-9_]+")
 _SPACES = re.compile(r"[ \t]{2,}")
 _ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])")
 _MONTHS = (

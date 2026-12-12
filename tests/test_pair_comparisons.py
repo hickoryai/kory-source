@@ -79,7 +79,9 @@ def test_concurrent_and_reversed_saves_keep_one_verdict(backend, tmp_path):
         ]
         stale = pair(reader, a, b)
         assert save_pair_comparison(reader, verdict(stale), ACTOR, ACCESS) == {"saved": True}
-        reader.db.execute("UPDATE registry_objects SET body = ? WHERE id = ?", ("edited", a["id"]))
+        reader.db.execute(
+            "UPDATE registry_decisions SET body = ? WHERE id = ?", ("edited", a["id"])
+        )
         forward = pair(reader, a, b)
         backward = pair(reader, b, a)
         assert forward != stale
@@ -136,7 +138,7 @@ def test_saving_a_newer_revision_deletes_only_that_pairs_older_rows(reg):
         assert save_pair_comparison(reg, verdict(args), ACTOR, ACCESS) == {"saved": True}
     assert save_pair_comparison(reg, verdict(old), ACTOR, other_access) == {"saved": True}
 
-    reg.db.execute("UPDATE registry_objects SET body = ? WHERE id = ?", ("edited", b["id"]))
+    reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", ("edited", b["id"]))
     new = pair(reg, a, b)
     assert new != old
     assert save_pair_comparison(reg, verdict(new), ACTOR, ACCESS) == {"saved": True}
@@ -165,7 +167,7 @@ def test_timestamp_only_touch_keeps_saved_pair(reg):
     [saved] = get_pair_comparisons(reg, [before], ACCESS)["items"]
 
     reg.db.execute(
-        "UPDATE registry_objects SET updated_at = ? WHERE id = ?",
+        "UPDATE registry_decisions SET updated_at = ? WHERE id = ?",
         (a["updated_at"] + 60, a["id"]),
     )
     after = pair(reg, a, b)
@@ -214,7 +216,7 @@ def test_lookup_reads_only_current_revision_rows(reg, monkeypatch):
     for edit in range(4):
         if edit:
             reg.db.execute(
-                "UPDATE registry_objects SET body = ? WHERE id = ?", (f"edit {edit}", a["id"])
+                "UPDATE registry_decisions SET body = ? WHERE id = ?", (f"edit {edit}", a["id"])
             )
         current = pair(reg, a, b)
         assert save_pair_comparison(reg, verdict(current), ACTOR, ACCESS) == {"saved": True}
@@ -242,7 +244,7 @@ def test_edit_invalidates_only_pairs_with_that_record(reg, column, value):
         assert save_pair_comparison(reg, verdict(args), ACTOR, ACCESS) == {"saved": True}
 
     # A legacy record can change without bumping decision_revision or the clock.
-    reg.db.execute(f"UPDATE registry_objects SET {column} = ? WHERE id = ?", (value, a["id"]))
+    reg.db.execute(f"UPDATE registry_decisions SET {column} = ? WHERE id = ?", (value, a["id"]))
     after = [pair(reg, a, b), pair(reg, a, c), pair(reg, b, c)]
     assert before[2] == after[2]
     assert before[:2] != after[:2]

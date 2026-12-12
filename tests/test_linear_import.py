@@ -341,7 +341,7 @@ def importer(reg, client, clock, teams=("HAI",)) -> LinearImporter:
 
 def snapshot(reg: Registry) -> dict:
     """Everything the import owns, with generated ids replaced by source ids."""
-    by_id = {o["id"]: o["source_id"] for o in reg._select()}
+    by_id = {o["id"]: o["source_id"] for o in reg._select_all()}
     objects = sorted(
         (
             o["source_id"],
@@ -352,7 +352,7 @@ def snapshot(reg: Registry) -> dict:
             o["source_version"],
             o["sync_status"],
         )
-        for o in reg._select()
+        for o in reg._select_all()
     )
     rels = sorted(
         (by_id[r[0]], by_id[r[1]], r[2])
@@ -594,7 +594,7 @@ def test_dry_run_writes_nothing(reg, client, fake, clock):
     seed(fake)
     out = importer(reg, client, clock).run(apply=False)
     assert out["issues"]["totals"]["read"] == 4
-    assert reg._select() == []
+    assert reg._select_all() == []
     assert reg.db.execute("SELECT COUNT(*) FROM registry_sync_state") == [(0,)]
 
 
@@ -884,15 +884,21 @@ def test_child_read_before_its_parent_gets_its_parent_link(reg, client, fake, cl
 
 
 def test_concurrent_insert_of_the_same_ticket_keeps_one_row(reg, monkeypatch):
-    item = {"source_id": "uuid-HAI-1", "source_version": 5, "kind": "work", "title": "A"}
+    item = {
+        "source_id": "uuid-HAI-1",
+        "source_version": 5,
+        "kind": "work",
+        "ticket": "HAI-1",
+        "title": "A",
+    }
     reg.import_items("linear", [item], HUMAN, corpus=rp.CORPUS_TAG)
     real = Registry.by_source
     calls = {"n": 0}
 
-    def racing(self, system, source_id):
+    def racing(self, system, source_id, kind=None):
         # The first lookup misses, as if another importer inserted just after it.
         calls["n"] += 1
-        return None if calls["n"] == 1 else real(self, system, source_id)
+        return None if calls["n"] == 1 else real(self, system, source_id, kind)
 
     monkeypatch.setattr(Registry, "by_source", racing)
     [res] = reg.import_items("linear", [item], HUMAN, corpus=rp.CORPUS_TAG)
@@ -926,7 +932,13 @@ def test_comment_insert_lost_to_a_concurrent_importer_reports_the_winner(reg, mo
 
 
 def test_duplicate_deliveries_of_an_issue_in_one_batch(reg):
-    item = {"source_id": "uuid-HAI-1", "source_version": 5, "kind": "work", "title": "A"}
+    item = {
+        "source_id": "uuid-HAI-1",
+        "source_version": 5,
+        "kind": "work",
+        "ticket": "HAI-1",
+        "title": "A",
+    }
     out = reg.import_items(
         "linear", [item, dict(item), {**item, "source_version": 4}], HUMAN, corpus=rp.CORPUS_TAG
     )
@@ -963,7 +975,13 @@ def test_archive_and_trash_round_trip(reg, client, fake, clock):
 
 
 def test_a_person_retiring_work_is_not_undone_by_import(reg):
-    item = {"source_id": "uuid-HAI-1", "source_version": 1, "kind": "work", "title": "A"}
+    item = {
+        "source_id": "uuid-HAI-1",
+        "source_version": 1,
+        "kind": "work",
+        "ticket": "HAI-1",
+        "title": "A",
+    }
     [res] = reg.import_items("linear", [item], HUMAN, corpus=rp.CORPUS_TAG)
     reg.retire(res["object_id"], HUMAN, rp.reader())
     reg.import_items(
@@ -1274,7 +1292,13 @@ def pg_regs(clock, request):
 
 
 def test_server_concurrent_importers_keep_one_row(pg_regs):
-    item = {"source_id": "uuid-HAI-1", "source_version": 5, "kind": "work", "title": "A"}
+    item = {
+        "source_id": "uuid-HAI-1",
+        "source_version": 5,
+        "kind": "work",
+        "ticket": "HAI-1",
+        "title": "A",
+    }
     barrier = threading.Barrier(2)
     outcomes: list[str] = []
 
@@ -1387,7 +1411,7 @@ def test_a_node_whose_team_id_mismatches_its_key_is_dropped(reg, client, fake, c
 
 
 def _decisions(reg) -> list[tuple]:
-    return sorted((o["body"], o["status"]) for o in reg._select() if o["kind"] == "decision")
+    return sorted((o["body"], o["status"]) for o in reg._select_all() if o["kind"] == "decision")
 
 
 def test_documents_import_as_revisions_and_propose_cited_decisions(reg, client, fake, clock):
@@ -1918,7 +1942,7 @@ def test_sweep_writes_stay_inside_the_per_run_budget(reg, client, fake, clock, m
 def forget_document_records(reg) -> None:
     """The state an importer before version 5 left: document evidence, no records."""
     reg.db.execute("DELETE FROM registry_relationships WHERE origin LIKE 'import:linear#doc-%'")
-    reg.db.execute("DELETE FROM registry_objects WHERE kind = 'document'")
+    reg.db.execute("DELETE FROM registry_documents")
     marks = ", ".join("?" for _ in lin.SWEEPS)
     reg.db.execute(f"DELETE FROM registry_sync_state WHERE stream IN ({marks})", lin.SWEEPS)
 
@@ -2176,7 +2200,7 @@ def test_a_status_only_repair_counts_as_a_relink(reg, client, fake, clock):
     imp.run(apply=True)
     hai3 = reg.by_source("linear", "uuid-HAI-3")
     # Links already right, status stale (as a refused target later removed leaves it).
-    reg.db.execute("UPDATE registry_objects SET sync_status = 'error' WHERE id = ?", (hai3["id"],))
+    reg.db.execute("UPDATE registry_work SET sync_status = 'error' WHERE id = ?", (hai3["id"],))
 
     due(clock)
     out = imp.run(apply=True, incremental_only=True)["relation_reconcile"]
@@ -2253,7 +2277,14 @@ async def test_registry_edits_of_linear_planning_fields_are_refused(reg, client,
 
 async def test_planning_fields_are_not_caller_fields(reg):
     work = await reg.put_work(
-        {"title": "Local", "scope": "org", "priority": 1, "status_name": "In Review"}, HUMAN
+        {
+            "title": "Local",
+            "scope": "org",
+            "priority": 1,
+            "status_name": "In Review",
+            "ticket": "LOC-1",
+        },
+        HUMAN,
     )
     assert (work["priority"], work["status_name"]) == (0, "")
     updated = reg.update_work(work["id"], {"priority": 2, "due_date": "2027-01-01"}, HUMAN)
@@ -2263,7 +2294,7 @@ async def test_planning_fields_are_not_caller_fields(reg):
 def blank_plan_fields(reg: Registry) -> None:
     """Rows as importer 5 left them: imported before migration 008 existed."""
     reg.db.execute(
-        "UPDATE registry_objects SET priority = 0, priority_label = '', due_date = '', "
+        "UPDATE registry_work SET priority = 0, priority_label = '', due_date = '', "
         "status_name = ''"
     )
 
@@ -2286,7 +2317,7 @@ def test_fill_writes_only_the_planning_fields_once(reg, client, fake, clock, mon
     imp = importer(reg, client, clock, teams=None)
     imp.run(apply=True)
     blank_plan_fields(reg)
-    before = {o["id"]: o for o in reg._select()}
+    before = {o["id"]: o for o in reg._select_all()}
     decisions = _decisions(reg)
     fake.requests.clear()
 
@@ -2310,7 +2341,7 @@ def test_fill_writes_only_the_planning_fields_once(reg, client, fake, clock, mon
     assert plan_fields(reg, "OPS-1") == (0, "", "", "Todo")
     assert _decisions(reg) == decisions
     plan = ("priority", "priority_label", "due_date", "status_name")
-    for obj in reg._select():
+    for obj in reg._select_all():
         old = before[obj["id"]]
         assert {k: v for k, v in obj.items() if k not in plan} == {
             k: v for k, v in old.items() if k not in plan
@@ -2520,7 +2551,7 @@ def test_a_bot_note_comment_is_served_as_agent_and_its_decision_is_a_agent_autho
     assert authors == {"cm-bot": ("agent", ""), "cm-own": ("human", "zane@example.com")}
     decisions = {
         d["body"]: (d["status"], d["author_kind"], d["authority_tier"])
-        for d in reg._select("kind = 'decision' AND source_system = 'linear'")
+        for d in reg._select("source_system = 'linear'", kind="decision")
     }
     assert decisions["We decided the import blocks the proof."] == (
         "recorded",
@@ -2582,7 +2613,7 @@ def test_an_agent_authored_document_is_a_proposal(reg, client, fake, clock):
     importer(reg, client, clock).run(apply=True)
     docs = {
         d["source_id"]: (d["status"], d["author_kind"])
-        for d in reg._select("kind = 'document' AND source_system = 'linear'")
+        for d in reg._select("source_system = 'linear'", kind="document")
     }
     assert docs == {"doc-agent": ("recorded", "agent"), "doc-own": ("recorded", "human")}
 
@@ -2593,7 +2624,7 @@ def test_an_agent_authored_document_is_a_proposal(reg, client, fake, clock):
 def _decision_states(reg) -> dict[str, tuple[str, str]]:
     return {
         o["body"]: (o["status"], o["status_reason"])
-        for o in reg._select()
+        for o in reg._select_all()
         if o["kind"] == "decision"
     }
 
@@ -2622,7 +2653,7 @@ def test_a_passage_edited_out_is_retired_and_a_kept_passage_is_not(reg, client, 
 def test_a_passage_that_returns_gets_back_the_status_it_held(reg, client, fake, clock):
     fake.issue("HAI-1", t=T0 - 50, description="We decided v1.\n\nWe decided to keep the cap.")
     importer(reg, client, clock).run(apply=True)
-    ids = {o["body"]: o["id"] for o in reg._select() if o["kind"] == "decision"}
+    ids = {o["body"]: o["id"] for o in reg._select_all() if o["kind"] == "decision"}
     clock.now = T0 + 100
     fake.issue("HAI-1", t=T0 + 90, description="Rewritten.")
     importer(reg, client, clock).run(apply=True)
@@ -2651,7 +2682,7 @@ def test_a_still_present_passage_survives_without_new_extraction(
 def test_a_record_a_person_rejected_keeps_its_state_through_edits(reg, client, fake, clock):
     fake.issue("HAI-1", t=T0 - 50, description="We decided v1.")
     importer(reg, client, clock).run(apply=True)
-    [decision] = [o for o in reg._select() if o["kind"] == "decision"]
+    [decision] = [o for o in reg._select_all() if o["kind"] == "decision"]
     reg.retire(decision["id"], HUMAN, rp.reader(), reason="wrong")
     clock.now = T0 + 100
     fake.issue("HAI-1", t=T0 + 90, description="Rewritten.")
@@ -2852,9 +2883,12 @@ def test_the_work_page_opens_a_synced_issue_by_its_ticket_key(reg, client, fake,
     """HAI-15374: ``/work/hai-1`` opens the synced issue, even when an agent filed
     work naming the same ticket first."""
     agent_copy = asyncio.run(
-        reg.put_work({"title": "Agent copy", "scope": "org"}, Actor("agent", "example-agent"))
+        reg.put_work(
+            {"title": "Agent copy", "scope": "org", "ticket": "HAI-1"},
+            Actor("agent", "example-agent"),
+        )
     )
-    reg.db.execute("UPDATE registry_objects SET ticket = 'HAI-1' WHERE id = ?", (agent_copy["id"],))
+    assert agent_copy["id"] == "hai-1"
     seed(fake)
     importer(reg, client, clock).run(apply=True)
 

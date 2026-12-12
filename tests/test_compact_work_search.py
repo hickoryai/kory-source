@@ -88,7 +88,7 @@ def seed_work(reg: Registry, count: int) -> None:
     with reg.db.transaction():
         for index in range(count):
             item = work(index)
-            obj = reg._blank("work", HUMAN)
+            obj = reg._blank("work", HUMAN, object_id=item["ticket"].lower())
             obj.update(
                 source_system="linear",
                 source_id=item["source_id"],

@@ -4,22 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-KINDS = (
-    "work",
-    "decision",
-    "rule",
-    "constraint",
-    "requirement",
-    "concept",
-    "verification_evidence",
-    "document",
-)
+# What a record is follows from the table it lives in (``mira.registry.tables``):
+# decisions, work, concepts, verification evidence and mirrored documents. A
+# decision is one thing; there are no rule, constraint or requirement subtypes.
+KINDS = ("work", "decision", "concept", "verification_evidence", "document")
 # Kinds only an importer or the evidence tool writes; ``put_object`` refuses them.
 # A ``document`` mirrors a Linear document and Linear stays authoritative for it.
 IMPORT_ONLY_KINDS = ("verification_evidence", "document")
-# Kinds that make a claim about how code should behave. They carry session and
+# Records that make a claim about how code should behave. They carry session and
 # branch, run the conflict check, and follow the realization tracker.
-CLAIM_KINDS = ("decision", "rule", "constraint", "requirement")
+CLAIM_KINDS = ("decision",)
+# Subtypes from before decisions had their own table. Accepted on input and
+# recorded as decisions, so callers still sending them keep working.
+LEGACY_CLAIM_KINDS = ("rule", "constraint", "requirement")
 
 # A record is what happened, with its provenance: who said it (``author_kind``
 # and ``authority_tier``) and where (the source quote). Nothing is proposed and
@@ -53,18 +50,19 @@ RELATIONSHIP_TYPES = (
     "parent_of",
     "blocks",
     "relates",
-    "addresses",
     "records",
     "verifies",
 )
 # Work links: (relationship, required source kind, allowed target kinds).
 WORK_LINKS = {
-    "addresses": ("work", ("requirement",)),
     "records": ("work", ("decision",)),
     "parent_of": ("work", ("work",)),
     "blocks": ("work", ("work",)),
     "relates": ("work", KINDS),
 }
+
+# Link types from before decisions had their own table, and what they are now.
+LEGACY_LINK_TYPES = {"addresses": "records"}
 
 CONFLICT_RELATIONS = ("narrows", "widens", "reverses")
 

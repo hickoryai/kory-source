@@ -8,7 +8,7 @@ Have CI report the merge instead.
 
 ## How a merge is matched
 
-A decision, rule, constraint or requirement records its repository, branch and
+A decision records its repository, branch and
 agent session. It records no commit. The report carries no source branch, so a
 claim in the reported `repo` matches when:
 

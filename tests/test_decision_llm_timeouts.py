@@ -401,7 +401,7 @@ def test_singleton_timeout_is_auditable_in_import_coverage(tmp_path):
         [skipped] = run["checkpoint"]["classification_skips"]
         assert skipped["path"] == "README.md"
         assert skipped["reason"] == "single_passage_timeout"
-        assert not subject.registry._select("kind = 'decision'")
+        assert not subject.registry._select(kind="decision")
         before = len(router.calls)
         importer.run(apply=True)
         assert len(router.calls) == before

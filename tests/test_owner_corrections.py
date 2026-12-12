@@ -624,7 +624,7 @@ def test_a_record_that_changes_author_while_judged_is_not_retired(reg):
     async def becomes_human(new, existing):
         # A re-import while the judge runs says a person wrote it after all.
         reg.db.execute(
-            "UPDATE registry_objects SET author_kind = 'human' WHERE id = ?", (existing["id"],)
+            "UPDATE registry_decisions SET author_kind = 'human' WHERE id = ?", (existing["id"],)
         )
         return await judge(new, existing)
 
@@ -716,7 +716,7 @@ def test_a_conflict_link_waits_for_records_edited_while_judged(reg):
 
     async def edits(new, existing):
         reg.db.execute(
-            "UPDATE registry_objects SET body = 'Use queue A for jobs.', "
+            "UPDATE registry_decisions SET body = 'Use queue A for jobs.', "
             "decision_revision = decision_revision + 1 WHERE id = ?",
             (existing["id"],),
         )
@@ -738,7 +738,7 @@ def test_a_conflict_link_is_not_proposed_against_a_record_that_stopped_holding(r
 
     async def rejects(new, existing):
         reg.db.execute(
-            "UPDATE registry_objects SET status = 'rejected' WHERE id = ?", (mate["id"],)
+            "UPDATE registry_decisions SET status = 'rejected' WHERE id = ?", (mate["id"],)
         )
         return await judge(new, existing)
 
@@ -815,7 +815,7 @@ def test_a_changed_pair_is_rejudged_after_a_later_page_raises(reg, monkeypatch):
         if not edited:
             edited.append(existing["id"])
             reg.db.execute(
-                "UPDATE registry_objects SET decision_revision = decision_revision + 1 "
+                "UPDATE registry_decisions SET decision_revision = decision_revision + 1 "
                 "WHERE id = ?",
                 (existing["id"],),
             )
@@ -900,7 +900,7 @@ def test_candidates_from_overlapping_sources_are_yielded_once_and_live_only(reg)
     gone = imported(
         reg, "Tokens live forever.", source="linear", who=MATE_LINEAR, at=100, ticket="HAI-9"
     )
-    reg.db.execute("UPDATE registry_objects SET status = 'rejected' WHERE id = ?", (gone["id"],))
+    reg.db.execute("UPDATE registry_decisions SET status = 'rejected' WHERE id = ?", (gone["id"],))
     for oid in (new["id"], same_ticket["id"], other["id"], gone["id"]):
         reg._add_rel(oid, concept["id"], "belongs_to", IMPORTER, status="active")
     ids = [o["id"] for chunk in reg.live_candidate_chunks(new) for o in chunk]

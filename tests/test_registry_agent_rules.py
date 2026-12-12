@@ -235,7 +235,7 @@ def test_apply_creates_proposed_rules_anchored_to_hooks(reg, reader):
     assert len(objs) == 5
     for obj in objs:
         assert (obj["kind"], obj["status"], obj["scope"], obj["repo"]) == (
-            "rule",
+            "decision",
             "recorded",
             "repo",
             REPO,

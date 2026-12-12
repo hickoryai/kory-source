@@ -125,7 +125,7 @@ export function RegistryPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Registry</h1>
         <p className="text-sm text-muted-foreground">
-          Decisions, rules, constraints, and requirements. Each record says whether a person
+          Decisions, work, concepts, and evidence. Each record says whether a person
           or an agent said it, decided when it is written. A merge records realization. Every live
           record reaches a review. Imported history is visible only to approved corpus
           readers.

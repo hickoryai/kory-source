@@ -60,7 +60,9 @@ class LinkBody(BaseModel):
 
 
 class EvidenceBody(BaseModel):
-    requirement_ids: list[str]
+    # ``requirement_ids`` is the name from before requirements were decisions.
+    decision_ids: list[str] = []
+    requirement_ids: list[str] = []
     tested_revision: str
     method: str
     result: str
@@ -206,7 +208,7 @@ def history(object_id: str, request: Request) -> dict:
 
     ctx = _access(request)
     reg = _reg()
-    _call(reg.get_visible, object_id, ctx)
+    object_id = _call(reg.get_visible, object_id, ctx)["id"]
     return walk(reg, [object_id], ctx)
 
 
@@ -458,7 +460,6 @@ def work_view(work_id: str, request: Request) -> dict:
     deps = view["dependencies"]
     records = [
         view["work"],
-        *view["requirements"],
         *view["decisions"],
         *view["children"],
         *view["evidence"],

@@ -1128,8 +1128,8 @@ class LinearImporter:
             return {}
         marks = ", ".join("?" for _ in ids)
         rows = self.registry.db.execute(
-            "SELECT source_id, source_version, source_refs FROM registry_objects "
-            f"WHERE source_system = ? AND kind = 'document' AND source_id IN ({marks})",
+            "SELECT source_id, source_version, source_refs FROM registry_documents "
+            f"WHERE source_system = ? AND source_id IN ({marks})",
             (SOURCE_SYSTEM, *ids),
         )
         out: dict[str, tuple[int, str]] = {}
@@ -1350,16 +1350,15 @@ class LinearImporter:
 
     def _stored_document_count(self) -> int:
         rows = self.registry.db.execute(
-            "SELECT COUNT(*) FROM registry_objects WHERE source_system = ? AND kind = 'document' "
-            "AND corpus_id = ?",
+            "SELECT COUNT(*) FROM registry_documents WHERE source_system = ? AND corpus_id = ?",
             (SOURCE_SYSTEM, self.corpus[0]),
         )
         return int(rows[0][0])
 
     def _absent_documents(self) -> list[str]:
         rows = self.registry.db.execute(
-            "SELECT o.source_id FROM registry_objects o WHERE o.source_system = ? "
-            "AND o.kind = 'document' AND o.status = 'recorded' AND o.corpus_id = ? "
+            "SELECT o.source_id FROM registry_documents o WHERE o.source_system = ? "
+            "AND o.status = 'recorded' AND o.corpus_id = ? "
             "AND NOT EXISTS (SELECT 1 FROM registry_sync_seen s WHERE s.source_system = ? "
             "AND s.stream = ? AND s.source_id = o.source_id) ORDER BY o.source_id",
             (SOURCE_SYSTEM, self.corpus[0], SOURCE_SYSTEM, "document_reconcile"),
