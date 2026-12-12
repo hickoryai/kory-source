@@ -238,9 +238,16 @@ def _plan_ids(db: Any, now: float) -> dict[str, int]:
             keep = _work_winner([*group, existing[0]])
             if keep[0] != key:
                 _take_over(db, key, keep[0])
+                # The winner's legacy row is now the one a later edit refreshes
+                # from; the row it displaced must never be copied back over it.
+                db.execute(
+                    f"UPDATE {tables.ALIASES} SET reason = ? WHERE new_id = ? AND reason = ?",
+                    (MERGED, key, SPLIT),
+                )
             for row in group:
-                aliases.append((row[0], key, "work", MERGED))
-                counts["merged_duplicates"] += 1
+                won = row[0] == keep[0]
+                aliases.append((row[0], key, "work", SPLIT if won else MERGED))
+                counts["merged_duplicates"] += 0 if won else 1
             continue
         keep = _work_winner(group)
         aliases.append((keep[0], key, "work", SPLIT))

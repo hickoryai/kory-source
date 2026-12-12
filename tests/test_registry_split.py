@@ -553,6 +553,24 @@ def test_a_late_linear_copy_takes_over_hand_made_work_for_its_ticket(migrated):
     )
     assert migrated.get("reg_000000000105")["id"] == "xyz-12"
     assert migrated.get(WORK_OTHER)["id"] == "xyz-12"
+    reasons = dict(
+        db.execute("SELECT old_id, reason FROM registry_id_aliases WHERE new_id = 'xyz-12'")
+    )
+    assert reasons == {WORK_OTHER: "merged_duplicate", "reg_000000000105": "split"}
+    # A later edit to the displaced row is not copied over the winner; one to the winner is.
+    later = _split_at(db) + 200
+    db.execute(
+        "UPDATE registry_objects SET title = 'Stale', updated_at = ? WHERE id = ?",
+        (later, WORK_OTHER),
+    )
+    split.run_locked(db, now=later)
+    assert migrated.get("xyz-12")["title"] == "Upload retries (Linear)"
+    db.execute(
+        "UPDATE registry_objects SET title = 'Upload retries v2', updated_at = ? WHERE id = 'reg_000000000105'",
+        (later + 1,),
+    )
+    split.run_locked(db, now=later + 1)
+    assert migrated.get("xyz-12")["title"] == "Upload retries v2"
     # Its links are where they were.
     assert db.execute("SELECT source_id FROM registry_relationships WHERE id = 'rel_6'") == [
         ("xyz-12",)
