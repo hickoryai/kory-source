@@ -18,13 +18,18 @@ KINDS = (
 # A ``document`` mirrors a Linear document and Linear stays authoritative for it.
 IMPORT_ONLY_KINDS = ("verification_evidence", "document")
 # Kinds that make a claim about how code should behave. They carry session and
-# branch, run the conflict check, follow the realization tracker, and expire.
+# branch, run the conflict check, and follow the realization tracker.
 CLAIM_KINDS = ("decision", "rule", "constraint", "requirement")
 
-STATUSES = ("proposed", "approved", "rejected", "superseded", "retired")
-# Statuses that can still hold. Rejected (expired included), superseded and
-# retired records stay stored for chains and history, never as live decisions.
-LIVE_STATUSES = ("proposed", "approved")
+# A record is what happened, with its provenance: who said it (``author_kind``
+# and ``authority_tier``) and where (the source quote). Nothing is proposed and
+# nothing waits for approval. Superseded and retired records stay stored for
+# chains and history, never as live decisions.
+STATUSES = ("recorded", "superseded", "retired")
+LIVE_STATUSES = ("recorded",)
+# Status names from before records replaced proposals. Accepted on input for
+# one release so hooks and agents still sending them keep working; never output.
+LEGACY_STATUSES = {"proposed": "recorded", "approved": "recorded", "rejected": "retired"}
 REALIZATIONS = (
     "stated",
     "in_progress",
@@ -72,15 +77,10 @@ ANCESTRY_TYPES = ("supersedes", "corrects")
 SYMMETRIC_TYPES = ("compatible_with", "conflicts_with")
 # Relationship states that are audit records only, outside the operative DAG.
 INACTIVE_REL_STATUSES = ("rejected", "withdrawn", "kept_existing")
-EXPIRY_DAYS = 14
 
-_APPROVAL_WEIGHT = {
-    "approved": 0.70,
-    "proposed": 0.40,
-    "rejected": 0.05,
-    "superseded": 0.20,
-    "retired": 0.05,
-}
+_STATUS_WEIGHT = {"recorded": 0.40, "superseded": 0.20, "retired": 0.05}
+# Who said it, on top of a live record's base weight.
+_AUTHORITY_WEIGHT = {"explicit_human": 0.45, "human_directed_agent": 0.15}
 _REALIZATION_WEIGHT = {
     "merged": 0.12,
     "merged_with_conflict": 0.12,
@@ -89,7 +89,6 @@ _REALIZATION_WEIGHT = {
     "stated": 0.0,
     "abandoned": -0.10,
 }
-_DAY = 86400.0
 
 
 class RegistryError(ValueError):
@@ -123,24 +122,27 @@ class Actor:
         return self.kind == "human"
 
 
+def normalize_status(status: str) -> str:
+    """A status a caller sent, with a pre-records name mapped to today's."""
+    return LEGACY_STATUSES.get(status, status)
+
+
 def compute_confidence(
     *,
     status: str,
     author_kind: str,
     realization: str,
-    created_at: float,
-    restored_at: float,
-    now: float,
+    authority_tier: str = "",
 ) -> float:
-    """``clamp(approval + author + realization + age, 0.01, 0.99)``.
+    """``clamp(status + who said it + realization, 0.01, 0.99)``.
 
-    Any merged, approved object (>= 0.82) outranks any stated proposal (<= 0.55).
+    A person's live record (a human author at the explicit_human tier, >= 0.85)
+    outranks any other live record (<= 0.67).
     """
-    score = _APPROVAL_WEIGHT.get(status, 0.0)
-    if author_kind == "human":
-        score += 0.15
+    score = _STATUS_WEIGHT.get(status, 0.0)
+    # Only a person's record (a human author at the explicit_human tier) gets the
+    # person weight; any other pairing scores on its tier, never as a person.
+    if authority_tier != "explicit_human" or author_kind == "human":
+        score += _AUTHORITY_WEIGHT.get(authority_tier, 0.0)
     score += _REALIZATION_WEIGHT.get(realization, 0.0)
-    age_days = (now - max(created_at, restored_at)) / _DAY
-    if status == "proposed" and 7 <= age_days <= EXPIRY_DAYS:
-        score -= 0.05
     return round(min(0.99, max(0.01, score)), 4)

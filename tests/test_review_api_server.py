@@ -51,7 +51,7 @@ HIT = {
     "approved_id": "reg_aaaaaaaaaaaa",
     "existing_clause": "handlers stay sync",
     "new_clause": "divide before returning",
-    "proposal_id": "",
+    "conflicting_id": "",
     "path": "app/handler.py",
     "line": 2,
 }
@@ -149,7 +149,7 @@ def test_server_job_runs_on_the_service_seat_with_a_contradiction_note(server, m
     # The contradiction is a note with exactly the documented fields.
     assert done["decision_check"] == {
         "status": "ran",
-        "hits": [{k: v for k, v in HIT.items() if k != "proposal_id"}],
+        "hits": [{k: v for k, v in HIT.items() if k != "conflicting_id"}],
     }
     assert all(c["state"] == "ok" for c in done["model_calls"])
     assert done["models"]["actual"] == ["grok/grok-4.6"]

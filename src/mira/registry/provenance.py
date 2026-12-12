@@ -1,7 +1,7 @@
 """Immutable decision evidence: source revisions, quotes, attributions, anchors.
 
-Flow: source reads -> immutable revisions -> proposed claims,
-attributions and anchors -> human approval events -> cited read-only answers.
+Flow: source reads -> immutable revisions -> recorded claims,
+attributions and anchors -> people's lifecycle events -> cited read-only answers.
 
 - A source revision is keyed by source system, type, id, and an observation
   hash: the text plus the revision context that can change without it (base,
@@ -420,7 +420,7 @@ class ProvenanceStore:
         corpus_id: str,
         authority_tier: str,
         authority_reasons: list[str],
-        approval_status: str = "proposed",
+        approval_status: str = "recorded",
         approval_evidence: list[str] | None = None,
         realization: str = "stated",
         realization_evidence: list[str] | None = None,

@@ -30,9 +30,9 @@ acceptance does.
 - [ ] Follow a code anchor across a rename; inspect older locations and any
       `pending` / `dangling` anchors.
 - [ ] Ask "Does PR #X override any prior decisions?" for a confirmed, a
-      proposed/conflicting, a compatible and an insufficient-evidence example;
+      agent-superseded/conflicting, a compatible and an insufficient-evidence example;
       check every cited evidence id and the base/head SHAs.
-- [ ] Replay an import: no new source revisions, no altered approvals.
+- [ ] Replay an import: no new source revisions, no altered authors or statuses.
 - [ ] Inspect `/api/registry/coverage`: incomplete runs, unknown totals and
       excluded scope are stated.
 

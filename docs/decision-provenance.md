@@ -51,12 +51,12 @@ Rules:
 - Two more opening markers name an agent author: `🤖 Bot note:` and the relay
   stamp `Kory Code provenance: agent-authored, not human-approved.`
   Text that carries either is agent-authored whichever account posted it, so it
-  is a `bot_proposal`. A person quoting such a line inside their own text is
+  is `agent_authored`. A person quoting such a line inside their own text is
   still the author of that text.
 - An imported ticket, document or mirrored comment takes its author the same
   way: its own markers first, then its posting account. One a person wrote is
-  theirs. One an agent wrote, or one with no person's account behind it, is a
-  proposal (`status_reason` `agent_authored`). The importer is never the author.
+  theirs. One an agent wrote, or one with no person's account behind it, is an
+  agent's record (tier `agent_authored`). The importer is never the author.
 - Git author and committer are source accounts with `actor_kind` unknown.
 - Importer and extractor identities are their own roles and never fill source
   model fields.
@@ -67,29 +67,40 @@ attributions.
 
 ## Authority policy `authority/1` (ratified 2026-11-05)
 
-1. `explicit_human`: a person's attributable statement, or a scoped human
-   approval naming the decision.
+1. `explicit_human`: a person's attributable statement, or a person's
+   confirmation naming the decision.
 2. `human_directed_agent`: agent author with source-backed bounded human
    direction.
-3. `bot_proposal`: autonomous suggestions, automated reviews, summaries, and
-   unknown authors.
-4. `inference`: code-derived or similarity. Never approval or supersession.
+3. `agent_authored`: autonomous suggestions, automated reviews, summaries,
+   and unknown authors. (The old name `bot_proposal` is still accepted on
+   input for one release.)
+4. `inference`: code-derived or similarity. Never confirmation or supersession.
 
-- A merge is realization only. A clean merge no longer approves an agent
-  proposal and never applies a proposed supersession; a person must approve.
-  (This changes `Registry._merge`; see `test_clean_merge_records_realization...`.)
+- Every decision is a record of what happened, with its provenance. Statuses
+  are `recorded` (live), `superseded` and `retired`. There is no proposed,
+  pending or expired state, and records do not expire with age. The old names
+  `proposed` and `approved` are read as `recorded`, and `rejected` as
+  `retired`, on input for one release.
+- Confirm (`POST /api/registry/objects/{id}/confirm`, admins only) moves an
+  agent's record to the person confirming it: `author_kind` `human`, tier
+  `explicit_human`. Nothing else changes.
+- A merge is realization only. It never makes an agent's record a person's.
+  (See `test_clean_merge_records_realization...`.)
 - A PR approval review is approval of that PR revision, not of decisions in it.
-- Newer, repeated, merged or more confident statements never silently override
-  an approved decision. Only an approved `supersedes` or `corrects` edge does,
-  and the older decision and evidence stay visible.
+- A `supersedes` or `corrects` link is active when it is written, and the
+  older record and its evidence stay visible. A person may supersede any
+  record. An agent's record never supersedes a person's decision: unless the
+  owner's verified words authorise it, the attempt writes an active
+  `conflicts_with` link for a person to answer instead.
 - Confidence is evidence certainty (high/medium/low/unknown with reasons),
   not authority, and does not decay with age.
-- Every lifecycle change to a claim (approve, reject, retire, restore, a
-  conflict answer, supersession, expiry, push/PR realization) appends a
+- Every lifecycle change to a claim (confirm, retire, a conflict answer,
+  supersession, expiry recovery, push/PR realization) appends a
   `registry_lifecycle_event` source revision and a new decision version citing
-  it, plus an `approver` (approvals) or `reviewer` attribution for a person.
-  Activating a supersedes/corrects edge records relationship evidence whose
-  `approving_evidence_id` is that approval event. `registry_objects` stays the
+  it, plus an `approver` (a person's confirmation or supersession choice) or
+  `reviewer` attribution for a person. A supersedes/corrects edge a person
+  chose records relationship evidence whose `approving_evidence_id` is that
+  event. `registry_objects` stays the
   mutable current projection.
 - Legacy rows keep their status; `evidence_for` returns a legacy projection
   that marks quote, invoker and approval evidence unknown.
@@ -97,7 +108,7 @@ attributions.
 ### Relation-specific cycles
 
 - `supersedes` and `corrects` are directed ancestry (newer -> older). Their
-  union must be a DAG. Proposed edges count; rejected, withdrawn and
+  union must be a DAG. Active edges count; rejected, withdrawn and
   kept-existing edges are audit-only. Reactivating one re-validates.
   Validation and write are serialized (advisory lock / `BEGIN IMMEDIATE`), so
   concurrent inverse inserts admit exactly one.
@@ -163,7 +174,7 @@ header grant nothing.
 - The PR reviewer (prompt block, `search_decisions`, contradiction findings,
   uncited advisories) reads with no corpus context. Linear ticket mirrors reach
   an uncited advisory only if `legacy_reviewer_sources` lists `linear`.
-- The proposal-time conflict judge compares only legacy-visible claims, so a
+- The write-time conflict judge compares only legacy-visible claims, so a
   judgment returned to an agent never quotes corpus text.
 
 ### Owner corrections
@@ -194,14 +205,14 @@ statements comes from an owner identity. Each live owner record is judged
 against every earlier live claim that shares an anchor, ticket or concept, with
 no cap: ticket and concept members are keyset-paged in the database with the
 live filter applied, 200 ids per query. "Earlier" is the time the source said
-the text, never when a person approved it. An imported record with no source
+the text, never when a person acted on it. An imported record with no source
 time has no known order, so a pair that needs it is never judged; it is counted
 as `pairs_undated`. A record written in the registry itself is dated by when it
-was stored. The judge is the proposal-time judge, on a worker-answered seat of
+was stored. The judge is the write-time judge, on a worker-answered seat of
 an admitted `owner_corrections:<corpus>` run. A run resumes only under the same
 manifest, operator and judge model. A reversal at confidence 0.8 or more
 supersedes the owner's own earlier record or an agent record (`apply` only). A
-teammate's record gets a proposed `conflicts_with` link for a person to review.
+teammate's record gets an active `conflicts_with` link for a person to answer.
 Narrowing, widening and low-confidence verdicts change nothing. Before writing a
 judged batch, the pass checks that the policy's mode and owner ids are those the
 run started with, and stops if not. A supersede or conflict link rechecks both

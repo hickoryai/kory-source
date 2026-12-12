@@ -260,9 +260,10 @@ Errors use one shape:
   file filter), or `size_or_priority_cap` (cut by the diff size budget).
 - `execution_mode` is `requester` or `server`.
 - `decision_check` is `null` until the job succeeds. `status` is `ran` or
-  `not_run`; `not_run` is not a pass. `hits` lists approved decisions this
+  `not_run`; `not_run` is not a pass. `hits` lists people's decisions this
   change contradicts, each as `{relation, approved_id, existing_clause,
-  new_clause, path, line}`. Hits are notes, never findings, and never block.
+  new_clause, path, line}`. `approved_id` keeps its name for compatibility;
+  it is the id of the person's record. Hits are notes, never findings, and never block.
 - `pending_work` lists model calls waiting for the submitting client. A
   server job's list is always empty. It is always an array, oldest first, and empty when nothing is waiting, on
   submit, and once the job is terminal. See [Requester work](#requester-work).

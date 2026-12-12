@@ -438,7 +438,7 @@ def test_real_importer_dry_run_has_no_calls_and_cache_prevents_duplicate_rows(tm
         rows = reg._select("kind = 'decision'")
         assert len(rows) == 3
         for row in rows:
-            assert row["status"] == "proposed" and row["model"] == "test/pinned"
+            assert row["status"] == "recorded" and row["model"] == "test/pinned"
             assert row["decided_by"] == "Original Author <original@example.test>"
             assert row["decided_at"] > 0 and "#L" in row["source_url"]
             assert row["rationale"]

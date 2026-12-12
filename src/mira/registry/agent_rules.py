@@ -1,7 +1,7 @@
 """Mirror AGENTS.md hard rules into the registry as rules anchored to hook files.
 
 A bullet in any ``AGENTS.md`` of a configured repository that names an existing
-file under the configured hook directory becomes one proposed ``rule``, with
+file under the configured hook directory becomes one recorded ``rule``, with
 one path anchor per named hook file. Every other bullet is listed in the run
 report as an exception and is not written. AGENTS.md is the source of truth.
 
@@ -45,7 +45,7 @@ from typing import Any, Protocol
 import httpx
 
 from mira.registry.access import AccessContext, AccessDenied, require_import
-from mira.registry.model import Actor, NotFound
+from mira.registry.model import LIVE_STATUSES, Actor, NotFound, normalize_status
 
 logger = logging.getLogger(__name__)
 
@@ -736,7 +736,7 @@ def _apply_match(
         "source_url": f"https://github.com/{repo}/blob/{head}/{b.agents_path}",
     }
     [res] = registry.import_items(
-        SOURCE_SYSTEM, [item], ACTOR, status="proposed", basis="statement", corpus=corpus
+        SOURCE_SYSTEM, [item], ACTOR, status="recorded", basis="statement", corpus=corpus
     )
     if "object_id" not in res:
         raise RuntimeError(f"registry import failed: {res.get('error', '')}")
@@ -750,7 +750,9 @@ def _apply_match(
             and (obj["status_reason"] == "source_removed")
         ):
             obj.update(
-                status=ident.prior_status or "proposed", status_reason="", sync_status="synced"
+                status=normalize_status(ident.prior_status or "recorded"),
+                status_reason="",
+                sync_status="synced",
             )
             registry._write(obj)
         registry.db.execute(
@@ -813,14 +815,14 @@ def _store_identity(
 
 
 def _retire(registry: Any, ident: Identity, clock: Callable[[], float]) -> None:
-    """The bullet or its hook file is gone. A human rejection stays a rejection."""
+    """The bullet or its hook file is gone. A person's retirement stays as it is."""
     with registry._object_lock(ident.object_id):
         try:
             obj = registry.get(ident.object_id)
         except NotFound:
             obj = {"status": ""}
         prior = ident.prior_status
-        if obj["status"] in ("proposed", "approved"):
+        if obj["status"] in LIVE_STATUSES:
             prior = obj["status"]
             obj.update(
                 status="retired", status_reason="source_removed", sync_status="source_removed"

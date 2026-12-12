@@ -2,7 +2,7 @@
 
 Each record becomes an immutable source revision with its posting
 account, any self-stated agent/model/invoker markers, and (for decision-like
-passages) a proposed decision citing the exact quote.
+passages) a recorded decision citing the exact quote, labelled with who said it.
 
 Read-only by construction: ``GitHubReadClient`` sends only GET requests, and
 its GraphQL helper parses every document and refuses mutations. Nothing here
@@ -13,8 +13,8 @@ PR in another repository is left unresolved; its title or body is never
 fetched or copied.
 
 A PR approval review is evidence that a person approved the PR revision, not
-that they approved any decision in it, so it never approves a registry
-object. Reviews are stored with their state and commit for a human to cite.
+that they stand behind any decision in it, so it never makes an agent's
+record a person's. Reviews are stored with their state and commit for a human to cite.
 
 Incremental mode (``--incremental``) reads only pull requests updated since
 the last completed run for the same repository. The watermark is the start

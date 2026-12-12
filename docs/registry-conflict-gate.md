@@ -2,21 +2,27 @@
 
 The hickory-ai push hook (out of this repository) calls this contract before
 `git push` and `gh pr create`. It asks whether the current agent session still
-holds a conflict with an approved decision. This service does not install that
+holds a conflict with a person's decision. This service does not install that
 hook.
 
-An answer is stored on the proposal's session. A second session does not
-inherit it. `defer` lets the session continue editing and leaves the
-proposal `proposed`. A merge never approves a proposal (HAI-12825). Push
-and PR creation stay blocked until someone answers `keep` or `supersede`.
+Every decision is a record of what was said, labelled with who said it. When
+an agent writes a record, it is checked against people's decisions at write
+time. A conflict is an active `conflicts_with` link from the new record to the
+person's record. An agent's record never replaces a person's decision on its
+own.
+
+An answer is stored on the new record's session. A second session does not
+inherit it. `defer` lets the session continue editing and leaves the record
+as it is. A merge never resolves a conflict (HAI-12825). Push and PR creation
+stay blocked until someone answers `keep` or `supersede`.
 
 ## Assumption
 
 A review-time hit does not write a registry object. The review finding is the
-whole output of that path. Writing a reviewer-generated proposal would add
-agent-authored churn to the approval queue. The finding quotes both registry
-ids when a proposal already exists, and otherwise the approved id plus the PR
-clause. It always quotes both clauses, at blocker severity.
+whole output of that path. Writing a reviewer-generated record would add
+agent-authored churn to the registry. The finding quotes both registry ids
+when a conflicting record already exists, and otherwise the person's record id
+plus the PR clause. It always quotes both clauses, at blocker severity.
 
 ## Does this session hold an unresolved conflict?
 
@@ -49,7 +55,7 @@ Response `structuredContent`:
 
 `unresolved` is the bit the hook blocks on. It stays true after `defer`:
 the conflict remains in the list with `answer` set to `defer`. It becomes
-false only after this session's proposal is answered `keep` or `supersede`.
+false only after this session's record is answered `keep` or `supersede`.
 Another session's answer does not clear it.
 
 HTTP, same body, dashboard session required by `/api/*` like the other
@@ -64,19 +70,20 @@ session id may contain `/`.
 
 ## Answering
 
-MCP tool `resolve_conflict`, human JWT only. The author of the proposal
-cannot answer. HTTP is admin-only, same as approve and reject:
+MCP tool `resolve_conflict`, human JWT only. The author of the new record
+cannot answer. HTTP is admin-only, same as confirm and retire:
 
 ```
 POST /api/registry/objects/{id}/resolve
 { "choice": "keep" | "supersede" | "defer" }
 ```
 
-- `keep`: the new object becomes `rejected` with reason
-  `conflicts_with_approved`. The approved object stays approved.
-- `supersede`: the new object becomes `approved` and the old one
-  `superseded`. `decided_by` is the person who answered.
-- `defer`: the new object stays `proposed` and the session can continue
+- `keep`: the new record becomes `retired` with reason
+  `conflicts_with_existing`. The person's record stays live.
+- `supersede`: the new record stays `recorded`, an active `supersedes` link
+  is added, and the old one becomes `superseded`. `decided_by` is the person
+  who answered.
+- `defer`: the new record stays `recorded` and the session can continue
   editing. Push and PR creation stay blocked until someone answers `keep`
   or `supersede`. The conflict stays open for merge.
 
@@ -98,4 +105,4 @@ MCP tool `conflict_prompt_counts` returns the same object:
 
 `prompts` counts seat judge calls, including review-time calls. Review-time
 calls are keyed `review:{owner}/{repo}#{pr}`. `answers` is the current
-keep / supersede / defer split, one row per proposal session.
+keep / supersede / defer split, one row per answering session.

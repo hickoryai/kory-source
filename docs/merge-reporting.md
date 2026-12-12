@@ -28,8 +28,9 @@ merge commit, whichever branch they were recorded on.
 Each matching claim moves exactly as a webhook merge moves it:
 
 - `merged`, with `merge_commit` set to `merge_sha`;
-- `merged_with_conflict` when it is a proposal with an unresolved conflict.
-  A merge never resolves a conflict and never approves a proposal.
+- `merged_with_conflict` when it is a live record with an unresolved
+  conflict. A merge never resolves a conflict and never makes an agent's
+  record a person's.
 
 A work object in the reported `repo` whose session matched gets
 `merge_commit` set to `merge_sha`. Its `delivery_state` does not change: no

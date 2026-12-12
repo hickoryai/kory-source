@@ -1,12 +1,12 @@
 """The review prompt block and the ``search_decisions`` agentic tool.
 
-Every live record (approved, then proposed) reaches a review in full, and
-``search_decisions`` returns every match. Each line says whether a person or
-an agent said it. Superseded, retired, and rejected rows stay out.
+Every live record (people's first, then agents') reaches a review in full,
+and ``search_decisions`` returns every match. Each line says whether a person
+or an agent said it. Superseded and retired rows stay out.
 
 ``REVIEW_ACCESS`` stays empty. An unscoped word search therefore does not
-return an imported corpus row. A path, symbol, or concept can surface
-an approved claim or a live claim with verified human attribution.
+return an imported corpus row. A path, symbol, or concept can surface a live
+person's claim.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def _line(obj: dict) -> str:
         for a in obj.get("anchors") or []
     )
     text = obj["summary"] or obj["body"]
-    said = "a person" if obj.get("author_kind") == "human" else "an agent"
+    said = "a person" if _by_person(obj) else "an agent"
     head = (
         f"- (registry: {obj['id']}) [{obj['kind']}, said by {said}, "
         f"confidence {obj['confidence']:.2f}]"
@@ -72,15 +72,21 @@ def _line(obj: dict) -> str:
     return out
 
 
+def _by_person(obj: dict) -> bool:
+    from mira.registry.service import is_person_record
+
+    return is_person_record(obj)
+
+
 def render_block(objects: Iterable[dict]) -> dict[str, str] | None:
     rows = list(objects)
-    live = [o for o in rows if o["status"] == "approved"]
-    live += [o for o in rows if o["status"] == "proposed"]
+    live = [o for o in rows if o["status"] == "recorded" and _by_person(o)]
+    live += [o for o in rows if o["status"] == "recorded" and not _by_person(o)]
     if not live:
         return None
     lines = [
-        "Live records: approved first, then proposed, each ranked by confidence. Each says whether a person or an agent "
-        "said it. Treat decision conflicts as information. A finding that cites an entry must "
+        "Live records: people's first, then agents', each ranked by confidence. Each says "
+        "whether a person or an agent said it. Treat decision conflicts as information. A finding that cites an entry must "
         "quote its id as `(registry: reg_…)`.",
         "",
         *(_line(o) for o in live),
@@ -105,7 +111,7 @@ def registry_rule(pr_info: Any, paths: Iterable[str]) -> dict[str, str] | None:
             repo,
             path_list,
             concepts=concepts,
-            include_proposals=True,
+            include_agent_records=True,
             access=REVIEW_ACCESS,
         )
     )
@@ -122,7 +128,7 @@ def search_approved(registry: Any, repo: str, args: dict) -> str:
         repo=repo,
         path=args.get("path") or None,
         symbol=args.get("symbol") or None,
-        statuses=("approved", "proposed"),
+        statuses=("recorded",),
         access=REVIEW_ACCESS,
     )
     hits = [h for h in hits if h["kind"] in ("decision", "rule", "constraint", "requirement")]

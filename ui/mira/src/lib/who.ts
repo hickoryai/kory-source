@@ -20,13 +20,13 @@ export type Who = { kind: "person" | "agent" | "unknown"; name: string }
 
 /**
  * Who made a record. A person is a human author at the explicit_human tier.
- * An agent author or a bot_proposal tier is an agent. Anything else is
+ * An agent author or an agent_authored tier is an agent. Anything else is
  * unknown. An agent's record never reads as a person's.
  */
 export function whoOf(
   obj: Pick<RegistryObject, "author_kind" | "author" | "authority_tier" | "agent_attribution">,
 ): Who {
-  if (obj.author_kind === "agent" || obj.authority_tier === "bot_proposal") {
+  if (obj.author_kind === "agent" || obj.authority_tier === "agent_authored") {
     return { kind: "agent", name: agentName(obj.agent_attribution) }
   }
   if (obj.author_kind === "human" && obj.authority_tier === "explicit_human") {

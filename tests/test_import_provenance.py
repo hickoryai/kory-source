@@ -99,7 +99,7 @@ def test_materialized_decision_retains_source_provenance_without_approval(tmp_pa
     )
 
     decision = registry.get(ids[0])
-    assert decision["status"] == "proposed"
+    assert decision["status"] == "recorded"
     assert decision["author"] == "author@example.test"
     assert decision["decided_by"] == "author@example.test"
     assert decision["decided_at"] == 1234.0
@@ -126,7 +126,7 @@ def test_materialized_decision_retains_source_provenance_without_approval(tmp_pa
     )
     replayed = registry.get(ids[0])
     assert (replayed["status"], replayed["author"], replayed["decided_by"]) == (
-        "proposed",
+        "recorded",
         "author@example.test",
         "author@example.test",
     )
@@ -157,7 +157,7 @@ def test_materialized_decision_retains_source_provenance_without_approval(tmp_pa
 
     # A later human lifecycle decision and revision remain authoritative on replay.
     replayed.update(
-        status="approved",
+        status="recorded",
         decided_by="reviewer@example.test",
         decided_at=5678.0,
         decision_revision=3,
@@ -185,7 +185,7 @@ def test_materialized_decision_retains_source_provenance_without_approval(tmp_pa
         reviewed["decided_at"],
         reviewed["decision_revision"],
         reviewed["authority_tier"],
-    ) == ("approved", "reviewer@example.test", 5678.0, 3, "human_approved")
+    ) == ("recorded", "reviewer@example.test", 5678.0, 3, "human_approved")
 
 
 SKILL = ".claude/skills/review-pr/SKILL.md"
@@ -315,7 +315,7 @@ def test_imported_skill_quotes_are_found_by_path_and_by_concept(tmp_path):
     }
     for oid in (row[0] for row in stored):
         decision = registry.get(oid)
-        assert decision["status"] == "approved"
+        assert decision["status"] == "recorded"
         assert decision["authority_tier"] == "explicit_human"
         assert decision["author"] == PERSON
         assert decision["decided_by"] == PERSON
@@ -327,10 +327,10 @@ def test_imported_skill_quotes_are_found_by_path_and_by_concept(tmp_path):
         assert registry.get(belongs[0]["target_id"])["title"] == CONCEPT
 
     path_hits = registry.context_for_paths(
-        "example/widget", [SKILL], include_proposals=False, access=None
+        "example/widget", [SKILL], include_agent_records=False, access=None
     )
     concept_hits = registry.context_for_paths(
-        "", concepts=[CONCEPT], include_proposals=False, access=None
+        "", concepts=[CONCEPT], include_agent_records=False, access=None
     )
     assert {row["body"] for row in path_hits} == {Q4, Q8, NAMING}
     assert {row["body"] for row in concept_hits} == {Q4, Q8, NAMING}
@@ -341,7 +341,7 @@ def test_imported_skill_quotes_are_found_by_path_and_by_concept(tmp_path):
     assert missed == "[no registry entries match]"
 
 
-def test_agent_summary_stays_proposed_and_linked_to_the_quote(tmp_path):
+def test_agent_summary_stays_an_agents_record_linked_to_the_quote(tmp_path):
     registry = _fixed_registry(tmp_path)
     run = _session_run(registry)
     quote = "Keep the gate closed."
@@ -356,17 +356,17 @@ def test_agent_summary_stays_proposed_and_linked_to_the_quote(tmp_path):
         counts=counts,
     )
     quote_id, summary_id = ids
-    assert registry.get(quote_id)["status"] == "approved"
+    assert registry.get(quote_id)["status"] == "recorded"
     assert registry.get(quote_id)["body"] == quote
     summary = registry.get(summary_id)
-    assert summary["status"] == "proposed"
+    assert summary["status"] == "recorded"
     assert summary["body"] == statement
     link = registry.relationships(summary_id, direction="out", type="derived_from")
     assert link[0]["target_id"] == quote_id
-    assert counts["approved"] == 1
-    assert counts["proposed"] == 1
+    assert counts["by_person"] == 1
+    assert counts["by_agent"] == 1
     visible = registry.context_for_paths(
-        "example/widget", [SKILL], include_proposals=True, access=None
+        "example/widget", [SKILL], include_agent_records=True, access=None
     )
     assert [row["id"] for row in visible] == [quote_id]
 
@@ -380,13 +380,13 @@ def test_agent_summary_stays_proposed_and_linked_to_the_quote(tmp_path):
         counts=again,
     )
     assert replayed == [quote_id]
-    assert registry.get(quote_id)["status"] == "approved"
-    assert again["approved"] == 0
+    assert registry.get(quote_id)["status"] == "recorded"
+    assert again["by_person"] == 0
     summaries = registry._select("source_id LIKE '%agent-summary'")
     assert [row["id"] for row in summaries] == [summary_id]
 
 
-def test_bot_session_quote_stays_proposed(tmp_path):
+def test_bot_session_quote_stays_an_agents_record(tmp_path):
     registry = _fixed_registry(tmp_path)
     counts: Counter[str] = Counter()
     [oid] = _store_quote(
@@ -397,10 +397,10 @@ def test_bot_session_quote_stays_proposed(tmp_path):
         counts=counts,
     )
     decision = registry.get(oid)
-    assert decision["status"] == "proposed"
+    assert decision["status"] == "recorded"
     assert decision["model"] == "example/extractor"
-    assert counts["proposed"] == 1
-    assert counts["approved"] == 0
+    assert counts["by_agent"] == 1
+    assert counts["by_person"] == 0
 
 
 def test_directory_prefix_matches_a_file_that_did_not_need_to_exist(tmp_path):
@@ -421,7 +421,7 @@ def test_directory_prefix_matches_a_file_that_did_not_need_to_exist(tmp_path):
 
 def test_explicit_human_outranks_a_more_confident_agent_decision():
     person = {"authority_tier": "explicit_human", "author_kind": "human", "confidence": 0.1}
-    agent = {"authority_tier": "bot_proposal", "author_kind": "agent", "confidence": 0.99}
+    agent = {"authority_tier": "agent_authored", "author_kind": "agent", "confidence": 0.99}
     assert _candidate_rank(person) < _candidate_rank(agent)
 
 
@@ -447,8 +447,8 @@ async def test_conflict_check_reads_the_imported_quote_before_an_agent_decision(
         },
         Actor("agent", "writer", "example/model"),
     )
-    approved = registry.approve(proposed["object"]["id"], Actor("human", "reviewer"))
-    ranked, _left_out = registry.conflict_candidates(approved)
+    confirmed = registry.confirm(proposed["object"]["id"], Actor("human", "reviewer"))
+    ranked, _left_out = registry.conflict_candidates(confirmed)
     assert ranked[0]["id"] == human_id
     assert ranked[0]["authority_tier"] == "explicit_human"
 
@@ -477,7 +477,7 @@ async def test_agent_cannot_resolve_or_replace_an_approved_human_quote(tmp_path)
     )
     result = registry.supersede(proposed["object"]["id"], human_id, agent, rp.reader())
     assert result["applied"] is False
-    assert registry.get(human_id)["status"] == "approved"
+    assert registry.get(human_id)["status"] == "recorded"
 
 
 async def test_review_quotes_a_contradiction_the_agent_never_wrote(tmp_path):
@@ -512,7 +512,7 @@ async def test_review_quotes_a_contradiction_the_agent_never_wrote(tmp_path):
     )
     assert len(hits) == 1
     assert hits[0]["approved_id"] == human_id
-    assert hits[0]["proposal_id"] == ""
+    assert hits[0]["conflicting_id"] == ""
     assert hits[0]["relation"] == "reverses"
     assert hits[0]["path"] == SKILL
 

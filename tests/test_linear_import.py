@@ -448,7 +448,7 @@ def test_issue_mapping(fake):
     assert item["ticket"] == "HAI-7"
     assert item["owner"] == "pat@example.com"
     assert item["delivery_state"] == "active"
-    assert item["status"] == "approved"
+    assert item["status"] == "recorded"
     assert item["links"] == [
         {"type": "parent_of", "target_source_id": "uuid-HAI-1", "reverse": True},
         {"type": "relates", "target_source_id": "uuid-HAI-2"},
@@ -958,7 +958,7 @@ def test_archive_and_trash_round_trip(reg, client, fake, clock):
     fake.issue("HAI-4", t=T0 + 390, state="completed")
     imp.run(apply=True)
     work = reg.work_by_ticket("HAI-4", rp.reader())
-    assert (work["status"], work["status_reason"]) == ("approved", "")
+    assert (work["status"], work["status_reason"]) == ("recorded", "")
 
 
 def test_a_person_retiring_work_is_not_undone_by_import(reg):
@@ -966,7 +966,7 @@ def test_a_person_retiring_work_is_not_undone_by_import(reg):
     [res] = reg.import_items("linear", [item], HUMAN, corpus=rp.CORPUS_TAG)
     reg.retire(res["object_id"], HUMAN, rp.reader())
     reg.import_items(
-        "linear", [{**item, "source_version": 2, "status": "approved"}], HUMAN, corpus=rp.CORPUS_TAG
+        "linear", [{**item, "source_version": 2, "status": "recorded"}], HUMAN, corpus=rp.CORPUS_TAG
     )
     assert reg.get(res["object_id"])["status"] == "retired"
 
@@ -1401,8 +1401,8 @@ def test_documents_import_as_revisions_and_propose_cited_decisions(reg, client, 
     texts = json.dumps(reg.db.execute("SELECT original_text FROM registry_source_revisions"))
     assert "private" in texts
     decisions = _decisions(reg)
-    assert ("Keep Linear authoritative.", "proposed") in decisions
-    assert all(status == "proposed" for _, status in decisions)
+    assert ("Keep Linear authoritative.", "recorded") in decisions
+    assert all(status == "recorded" for _, status in decisions)
     quotes = [
         q
         for (q,) in reg.db.execute(
@@ -1423,7 +1423,7 @@ def test_issue_and_comment_decisions_are_proposed_not_approved(reg, client, fake
     importer(reg, client, clock).run(apply=True)
     decisions = _decisions(reg)
     assert len(decisions) == 2
-    assert {status for _, status in decisions} == {"proposed"}
+    assert {status for _, status in decisions} == {"recorded"}
 
 
 def test_every_stream_records_its_cursor_and_the_next_run_reads_only_changes(
@@ -1474,7 +1474,7 @@ def test_upgrade_revisits_old_unchanged_evidence_to_extract_decisions(
     assert _decisions(reg) == []
     clock.now += 7200
     importer(reg, client, clock).run(apply=True)
-    assert _decisions(reg) == [("Decision: retain history.", "proposed")]
+    assert _decisions(reg) == [("Decision: retain history.", "recorded")]
 
 
 @pytest.mark.parametrize("apply", [False, True])
@@ -1692,7 +1692,7 @@ def test_a_document_is_a_linked_record_through_its_lifecycle(reg, client, fake, 
     assert (rec["title"], rec["body"], rec["status"], rec["sync_status"]) == (
         "Spec",
         "Spec v1",
-        "approved",
+        "recorded",
         "synced",
     )
     assert rec["source_refs"] == {
@@ -1727,13 +1727,13 @@ def test_a_document_is_a_linked_record_through_its_lifecycle(reg, client, fake, 
     )
     assert "issue_id" not in rec["source_refs"]
     rec = edit(T0 + 400, archivedAt=iso(T0 + 400))
-    assert (rec["status"], rec["source_archived_at"]) == ("approved", T0 + 400)
+    assert (rec["status"], rec["source_archived_at"]) == ("recorded", T0 + 400)
     rec = edit(T0 + 500, archivedAt=None)
-    assert (rec["status"], rec["source_archived_at"]) == ("approved", 0.0)
+    assert (rec["status"], rec["source_archived_at"]) == ("recorded", 0.0)
     rec = edit(T0 + 600, trashed=True)
     assert (rec["status"], rec["status_reason"]) == ("retired", "source_deleted")
     rec = edit(T0 + 700, trashed=False)
-    assert (rec["status"], rec["status_reason"]) == ("approved", "")
+    assert (rec["status"], rec["status_reason"]) == ("recorded", "")
     assert tombstones(reg) == []
 
 
@@ -1748,7 +1748,7 @@ def test_a_hard_deleted_document_is_retired_with_a_tombstone(reg, client, fake, 
     clock.now = T0 + 600
     out = imp.run(apply=True, incremental_only=True)
     assert out["document_reconcile"]["status"] == "not_due"
-    assert doc(reg, "doc-2")["status"] == "approved"
+    assert doc(reg, "doc-2")["status"] == "recorded"
 
     due(clock)
     out = imp.run(apply=True, incremental_only=True)
@@ -1759,7 +1759,7 @@ def test_a_hard_deleted_document_is_retired_with_a_tombstone(reg, client, fake, 
         "retired",
         "source_deleted",
     )
-    assert doc(reg, "doc-1")["status"] == "approved"
+    assert doc(reg, "doc-1")["status"] == "recorded"
     assert tombstones(reg) == ["doc-2"]
 
 
@@ -1773,7 +1773,7 @@ def test_a_document_absent_from_the_list_but_readable_by_id_is_not_deleted(
     fake.document("doc-1", None, t=T0 + 50, trashed=True)  # gone from every list query
     clock.now = T0 + 100
     imp.run(apply=True, incremental_only=True)
-    assert doc(reg, "doc-1")["status"] == "approved"
+    assert doc(reg, "doc-1")["status"] == "recorded"
 
     due(clock)
     out = imp.run(apply=True, incremental_only=True)
@@ -1801,7 +1801,7 @@ def test_an_unconfirmed_absence_retires_nothing(reg, client, fake, clock, monkey
     out = imp.run(apply=True, incremental_only=True)
 
     assert out["document_reconcile"]["totals"]["absence_unconfirmed"] == 1
-    assert doc(reg, "doc-1")["status"] == "approved"
+    assert doc(reg, "doc-1")["status"] == "recorded"
     assert tombstones(reg) == []
 
 
@@ -1819,7 +1819,7 @@ def test_a_mass_absence_retires_nothing_and_errors(reg, client, fake, clock, mon
     sweep = out["document_reconcile"]
     assert sweep["status"] == "complete_with_errors"
     assert "none retired" in sweep["errors"][0]
-    assert {doc(reg, f"doc-{i}")["status"] for i in range(3)} == {"approved"}
+    assert {doc(reg, f"doc-{i}")["status"] for i in range(3)} == {"recorded"}
     assert tombstones(reg) == []
 
 
@@ -1852,7 +1852,7 @@ def test_a_sweep_interrupted_mid_pass_resumes_from_its_page(reg, client, fake, c
         out = imp.run(apply=True, incremental_only=True)
     assert out["document_reconcile"]["status"] == "incomplete"
     assert json.loads(imp.state("document_reconcile")["after_cursor"])["after"] == "c2"
-    assert doc(reg, "doc-0")["status"] == "approved"
+    assert doc(reg, "doc-0")["status"] == "recorded"
     del fake.documents["doc-0"]  # after this pass already saw it on its first page
 
     fake.requests.clear()
@@ -1865,7 +1865,7 @@ def test_a_sweep_interrupted_mid_pass_resumes_from_its_page(reg, client, fake, c
     assert sweeps[0] == "c2"
     assert out["document_reconcile"]["status"] == "complete"
     # doc-0 was seen on the first page before it was deleted: this pass cannot prove it gone.
-    assert doc(reg, "doc-0")["status"] == "approved"
+    assert doc(reg, "doc-0")["status"] == "recorded"
     due(clock)
     imp.run(apply=True, incremental_only=True)
     assert doc(reg, "doc-0")["status"] == "retired"
@@ -1888,7 +1888,7 @@ def test_a_rejected_sweep_cursor_restarts_without_retiring(reg, client, fake, cl
     totals = out["document_reconcile"]["totals"]
     assert totals["walk_restarted"] == 1
     assert totals["retirement_skipped_restarted"] == 1
-    assert doc(reg, "doc-2")["status"] == "approved"
+    assert doc(reg, "doc-2")["status"] == "recorded"
     due(clock)
     imp.run(apply=True, incremental_only=True)
     assert doc(reg, "doc-2")["status"] == "retired"
@@ -1911,7 +1911,7 @@ def test_sweep_writes_stay_inside_the_per_run_budget(reg, client, fake, clock, m
         clock.now += 900
 
     assert statuses == ["in_progress", "in_progress", "complete"]
-    assert {doc(reg, f"doc-{i}")["status"] for i in range(5)} == {"approved"}
+    assert {doc(reg, f"doc-{i}")["status"] for i in range(5)} == {"recorded"}
 
 
 def forget_document_records(reg) -> None:
@@ -2003,7 +2003,7 @@ def test_an_empty_document_answer_does_not_confirm_a_deletion(
 
     assert out["document_reconcile"]["status"] == "complete"
     assert out["document_reconcile"]["totals"]["absence_unconfirmed"] == 1
-    assert doc(reg, "doc-1")["status"] == "approved"
+    assert doc(reg, "doc-1")["status"] == "recorded"
     assert tombstones(reg) == []
 
 
@@ -2031,7 +2031,7 @@ def test_confirming_absences_stops_at_the_time_budget_and_resumes(
     assert out["document_reconcile"]["status"] == "in_progress"
     asked = [r["variables"]["id"] for r in fake.requests if operation(r) == "RegistryDocument"]
     assert asked == ["doc-0"]
-    assert {doc(reg, f"doc-{i}")["status"] for i in range(3)} == {"approved"}
+    assert {doc(reg, f"doc-{i}")["status"] for i in range(3)} == {"recorded"}
 
     statuses = []
     for _ in range(4):
@@ -2433,13 +2433,13 @@ def test_an_agent_stamped_ticket_is_an_agent_proposal_and_a_person_s_ticket_is_t
     fake.issue("HAI-2", t=T0 - 40, description="Fix the scorecard header.")
     fake.issue("HAI-3", t=T0 - 30, description="Synced from an integration.", creator=None)
     importer(reg, client, clock).run(apply=True)
-    assert _author(_work(reg, "HAI-1")) == ("proposed", "agent_authored", "agent", "bot_proposal")
+    assert _author(_work(reg, "HAI-1")) == ("recorded", "", "agent", "agent_authored")
     assert _work(reg, "HAI-1")["author"] == ""
     assert _work(reg, "HAI-1")["decided_by"] == lin.IMPORT_ACTOR.sub
-    assert _author(_work(reg, "HAI-2")) == ("approved", "", "human", "explicit_human")
+    assert _author(_work(reg, "HAI-2")) == ("recorded", "", "human", "explicit_human")
     assert _work(reg, "HAI-2")["author"] == "zane@example.com"
     # No person's account behind it: never a human record.
-    assert _author(_work(reg, "HAI-3")) == ("proposed", "agent_authored", "agent", "bot_proposal")
+    assert _author(_work(reg, "HAI-3")) == ("recorded", "", "agent", "agent_authored")
     assert _work(reg, "HAI-3")["author"] == ""
 
 
@@ -2456,7 +2456,7 @@ def test_a_proposed_agent_ticket_is_still_readable_with_its_comments_and_links(
     fake.comment("cm-1", "HAI-2", "Looks right.", t=T0 - 40)
     importer(reg, client, clock).run(apply=True)
     work = _work(reg, "HAI-2")
-    assert work["status"] == "proposed" and work["proposal"] is True
+    assert (work["status"], work["author_kind"]) == ("recorded", "agent")
     ctx = reg.work_context(work["id"], rp.reader())
     assert ctx["work"]["body"].startswith(AGENT_STAMP)
     assert ctx["dependencies"]["parent"]["ticket"] == "HAI-1"
@@ -2466,17 +2466,17 @@ def test_a_proposed_agent_ticket_is_still_readable_with_its_comments_and_links(
 def test_the_label_follows_the_ticket_when_the_stamp_is_added_or_removed(reg, client, fake, clock):
     fake.issue("HAI-1", t=T0 - 50, description="Fix the scorecard header.")
     importer(reg, client, clock).run(apply=True)
-    assert _author(_work(reg, "HAI-1"))[:3] == ("approved", "", "human")
+    assert _author(_work(reg, "HAI-1"))[:3] == ("recorded", "", "human")
 
     clock.now = T0 + 100
     fake.issue("HAI-1", t=T0 + 90, description=AGENT_STAMP + "\n\nRewritten by an agent.")
     importer(reg, client, clock).run(apply=True)
-    assert _author(_work(reg, "HAI-1"))[:3] == ("proposed", "agent_authored", "agent")
+    assert _author(_work(reg, "HAI-1"))[:3] == ("recorded", "", "agent")
 
     clock.now = T0 + 200
     fake.issue("HAI-1", t=T0 + 190, description="The owner rewrote it by hand.")
     importer(reg, client, clock).run(apply=True)
-    assert _author(_work(reg, "HAI-1"))[:3] == ("approved", "", "human")
+    assert _author(_work(reg, "HAI-1"))[:3] == ("recorded", "", "human")
 
 
 def test_a_trashed_agent_ticket_retires_and_comes_back_as_a_proposal(reg, client, fake, clock):
@@ -2489,22 +2489,23 @@ def test_a_trashed_agent_ticket_retires_and_comes_back_as_a_proposal(reg, client
     clock.now = T0 + 200
     fake.issue("HAI-1", t=T0 + 190, description=AGENT_STAMP)
     importer(reg, client, clock).run(apply=True)
-    assert _author(_work(reg, "HAI-1"))[:3] == ("proposed", "agent_authored", "agent")
+    assert _author(_work(reg, "HAI-1"))[:3] == ("recorded", "", "agent")
 
 
 def test_a_status_a_person_set_on_an_agent_ticket_is_not_undone_by_import(reg, client, fake, clock):
     fake.issue("HAI-1", t=T0 - 50, description=AGENT_STAMP)
     importer(reg, client, clock).run(apply=True)
     work = _work(reg, "HAI-1")
-    reg.approve(work["id"], HUMAN, rp.reader())
+    reg.confirm(work["id"], HUMAN, rp.reader())
     clock.now = T0 + 100
     fake.issue("HAI-1", t=T0 + 90, description=AGENT_STAMP + "\n\nEdited.")
     importer(reg, client, clock).run(apply=True)
     work = _work(reg, "HAI-1")
-    assert (work["status"], work["author_kind"]) == ("approved", "agent")
+    # A person made it theirs; a later agent edit does not take it back.
+    assert (work["status"], work["author_kind"]) == ("recorded", "human")
 
 
-def test_a_bot_note_comment_is_served_as_agent_and_its_decision_is_a_bot_proposal(
+def test_a_bot_note_comment_is_served_as_agent_and_its_decision_is_a_agent_authored(
     reg, client, fake, clock
 ):
     fake.issue("HAI-1", t=T0 - 50, description="Ticket.")
@@ -2521,12 +2522,12 @@ def test_a_bot_note_comment_is_served_as_agent_and_its_decision_is_a_bot_proposa
         for d in reg._select("kind = 'decision' AND source_system = 'linear'")
     }
     assert decisions["We decided the import blocks the proof."] == (
-        "proposed",
+        "recorded",
         "agent",
-        "bot_proposal",
+        "agent_authored",
     )
     assert decisions["We decided the refresher works from demand rows."] == (
-        "proposed",
+        "recorded",
         "human",
         "explicit_human",
     )
@@ -2582,7 +2583,7 @@ def test_an_agent_authored_document_is_a_proposal(reg, client, fake, clock):
         d["source_id"]: (d["status"], d["author_kind"])
         for d in reg._select("kind = 'document' AND source_system = 'linear'")
     }
-    assert docs == {"doc-agent": ("proposed", "agent"), "doc-own": ("approved", "human")}
+    assert docs == {"doc-agent": ("recorded", "agent"), "doc-own": ("recorded", "human")}
 
 
 # ── extracted records follow the latest text ────────────────────────────
@@ -2606,8 +2607,8 @@ def test_a_passage_edited_out_is_retired_and_a_kept_passage_is_not(reg, client, 
     importer(reg, client, clock).run(apply=True)
     assert _decision_states(reg) == {
         "We decided v1.": ("retired", "source_retired"),
-        "We decided v2.": ("proposed", ""),
-        "We decided to keep the cap.": ("proposed", ""),
+        "We decided v2.": ("recorded", ""),
+        "We decided to keep the cap.": ("recorded", ""),
         "We decided the refresher reads demand rows.": ("retired", "source_retired"),
     }
     # The retired text is not served as a live decision.
@@ -2621,7 +2622,6 @@ def test_a_passage_that_returns_gets_back_the_status_it_held(reg, client, fake, 
     fake.issue("HAI-1", t=T0 - 50, description="We decided v1.\n\nWe decided to keep the cap.")
     importer(reg, client, clock).run(apply=True)
     ids = {o["body"]: o["id"] for o in reg._select() if o["kind"] == "decision"}
-    reg.approve(ids["We decided v1."], HUMAN, rp.reader())
     clock.now = T0 + 100
     fake.issue("HAI-1", t=T0 + 90, description="Rewritten.")
     importer(reg, client, clock).run(apply=True)
@@ -2630,8 +2630,8 @@ def test_a_passage_that_returns_gets_back_the_status_it_held(reg, client, fake, 
     fake.issue("HAI-1", t=T0 + 190, description="We decided v1.\n\nWe decided to keep the cap.")
     importer(reg, client, clock).run(apply=True)
     assert _decision_states(reg) == {
-        "We decided v1.": ("approved", ""),
-        "We decided to keep the cap.": ("proposed", ""),
+        "We decided v1.": ("recorded", ""),
+        "We decided to keep the cap.": ("recorded", ""),
     }
 
 
@@ -2644,28 +2644,28 @@ def test_a_still_present_passage_survives_without_new_extraction(
     clock.now = T0 + 100
     fake.issue("HAI-1", t=T0 + 90, description="Updated header.\n\nWe decided to keep the cap.")
     importer(reg, client, clock).run(apply=True)
-    assert _decision_states(reg) == {"We decided to keep the cap.": ("proposed", "")}
+    assert _decision_states(reg) == {"We decided to keep the cap.": ("recorded", "")}
 
 
 def test_a_record_a_person_rejected_keeps_its_state_through_edits(reg, client, fake, clock):
     fake.issue("HAI-1", t=T0 - 50, description="We decided v1.")
     importer(reg, client, clock).run(apply=True)
     [decision] = [o for o in reg._select() if o["kind"] == "decision"]
-    reg.reject(decision["id"], HUMAN, "wrong", rp.reader())
+    reg.retire(decision["id"], HUMAN, rp.reader(), reason="wrong")
     clock.now = T0 + 100
     fake.issue("HAI-1", t=T0 + 90, description="Rewritten.")
     importer(reg, client, clock).run(apply=True)
     clock.now = T0 + 200
     fake.issue("HAI-1", t=T0 + 190, description="We decided v1.")
     importer(reg, client, clock).run(apply=True)
-    assert _decision_states(reg) == {"We decided v1.": ("rejected", "wrong")}
+    assert _decision_states(reg) == {"We decided v1.": ("retired", "wrong")}
 
 
 def test_a_canceled_ticket_withdraws_its_text_and_reopening_restores_it(reg, client, fake, clock):
     fake.issue("HAI-1", t=T0 - 50, description="We decided to build the importer.")
     fake.comment("cm-1", "HAI-1", "We decided to page by cursor.", t=T0 - 40)
     importer(reg, client, clock).run(apply=True)
-    assert set(_decision_states(reg).values()) == {("proposed", "")}
+    assert set(_decision_states(reg).values()) == {("recorded", "")}
     # Only the ticket changes: Linear does not touch its comments.
     clock.now = T0 + 100
     fake.issue(
@@ -2683,7 +2683,7 @@ def test_a_canceled_ticket_withdraws_its_text_and_reopening_restores_it(reg, cli
         "HAI-1", t=T0 + 290, description="We decided to build the importer.", state="started"
     )
     importer(reg, client, clock).run(apply=True)
-    assert set(_decision_states(reg).values()) == {("proposed", "")}
+    assert set(_decision_states(reg).values()) == {("recorded", "")}
 
 
 def test_an_archived_ticket_withdraws_its_text_until_unarchived(reg, client, fake, clock):
@@ -2707,7 +2707,7 @@ def test_an_archived_ticket_withdraws_its_text_until_unarchived(reg, client, fak
         "HAI-1", t=T0 + 290, description="We decided to build the importer.", state="completed"
     )
     importer(reg, client, clock).run(apply=True)
-    assert set(_decision_states(reg).values()) == {("proposed", "")}
+    assert set(_decision_states(reg).values()) == {("recorded", "")}
 
 
 def test_a_deleted_comment_gets_a_deletion_record_and_its_decision_is_retired(
@@ -2730,7 +2730,7 @@ def test_a_deleted_comment_gets_a_deletion_record_and_its_decision_is_retired(
     assert out["comment_reconcile"]["totals"]["retired"] == 1
     assert _decision_states(reg) == {
         "We decided to page by cursor.": ("retired", "source_retired"),
-        "We decided to keep revisions.": ("proposed", ""),
+        "We decided to keep revisions.": ("recorded", ""),
     }
     assert [c["source_id"] for c in reg.comments_for(work)] == ["cm-2"]
     assert reg.db.execute(
@@ -2767,7 +2767,7 @@ def test_a_comment_linear_still_returns_by_id_is_never_deleted(reg, client, fake
     clock.now += lin.SWEEP_INTERVAL_SECONDS
     out = sync()
     assert out["comment_reconcile"]["totals"]["absence_unconfirmed"] == 1
-    assert _decision_states(reg) == {"We decided to page by cursor.": ("proposed", "")}
+    assert _decision_states(reg) == {"We decided to page by cursor.": ("recorded", "")}
 
 
 # ── the Work page (HAI-15353) ───────────────────────────────────────────

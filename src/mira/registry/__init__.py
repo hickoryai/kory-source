@@ -118,29 +118,64 @@ def set_registry(registry: Registry | None) -> None:
     _registry = registry
 
 
+def _recover_expired(registry: Any) -> int:
+    """Recover what the former expiry rejected, logging counts by source before and after."""
+    before = registry.expiry_recovery_counts()
+    if not before["still_expired"]:
+        return 0
+    logger.info("Expiry recovery: before %s", before)
+    done = registry.recover_expired()
+    logger.info("Expiry recovery: recovered %s; after %s", done, registry.expiry_recovery_counts())
+    return done["recorded"] + done["superseded"]
+
+
+def _settle_approved_tiers(registry: Any) -> None:
+    """Give explicit_human only to rows a person approved before records; log the counts."""
+    if registry is None:
+        return
+    done = registry.settle_approved_tiers()
+    if any(done.values()):
+        logger.info("Approved-row tiers settled: %s", done)
+
+
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:
-    """Create the registry at startup; then hourly: expire stale agent proposals,
-    age confidence, mirror learned rules and AGENTS.md rules."""
+    """Create the registry at startup; then hourly: recover records the former
+    expiry rejected, mirror learned rules and AGENTS.md rules."""
     from mira.registry.agent_rules import sync_configured
     from mira.registry.learned import import_learned_rules
 
     # Create the registry schema at startup, not on first use, so a deploy's
     # post-service read-only probe finds real registry tables.
+    registry = None
     try:
-        await asyncio.to_thread(get_registry)
+        registry = await asyncio.to_thread(get_registry)
     except Exception as exc:
         logger.warning("Registry schema creation at startup failed: %s", exc)
+    try:
+        # Right after migration 015, before its marks are read anywhere.
+        await asyncio.to_thread(_settle_approved_tiers, registry)
+    except Exception as exc:
+        logger.warning("Settling approved tiers at startup failed: %s", exc)
+    try:
+        # Rows written under an earlier confidence formula; writes keep it current after.
+        if registry is not None:
+            fixed = await asyncio.to_thread(registry.refresh_confidence)
+            if fixed:
+                logger.info("Registry confidence refreshed on %d rows", fixed)
+    except Exception as exc:
+        logger.warning("Refreshing registry confidence at startup failed: %s", exc)
     await asyncio.sleep(initial_delay)
     while True:
         try:
             registry = get_registry()
             assert registry is not None
-            expired = await asyncio.to_thread(registry.expire)
-            await asyncio.to_thread(registry.refresh_confidence)
+            await asyncio.to_thread(_settle_approved_tiers, registry)
+            revived = await asyncio.to_thread(_recover_expired, registry)
+            await asyncio.to_thread(registry.settle_waiting_links)
             repos = await asyncio.to_thread(_known_repos)
             totals = await asyncio.to_thread(import_learned_rules, registry, repos)
-            if expired or totals.get("created") or totals.get("retired"):
-                logger.info("Registry jobs: expired %d, learned rules %s", len(expired), totals)
+            if revived or totals.get("created") or totals.get("retired"):
+                logger.info("Registry jobs: revived %d, learned rules %s", revived, totals)
             agent_rules = await asyncio.to_thread(sync_configured, registry, trigger="hourly")
             for run in agent_rules:
                 if run.get("status") not in ("unchanged", None):

@@ -96,10 +96,10 @@ def test_who_filter_follows_the_who_rules(reg):
     person = put(reg, "Person choice")
     label(reg, person["id"], author_kind="human", tier="explicit_human")
     agent = put(reg, "Agent choice")
-    label(reg, agent["id"], author_kind="agent", tier="bot_proposal")
-    # A human author at the bot_proposal tier is an agent, never a person.
-    bot_human = put(reg, "Human-labelled bot proposal")
-    label(reg, bot_human["id"], author_kind="human", tier="bot_proposal")
+    label(reg, agent["id"], author_kind="agent", tier="agent_authored")
+    # A human author at the agent_authored tier is an agent, never a person.
+    bot_human = put(reg, "Human-labelled agent record")
+    label(reg, bot_human["id"], author_kind="human", tier="agent_authored")
     # An agent author at the explicit_human tier is still an agent.
     agent_explicit = put(reg, "Agent at explicit tier")
     label(reg, agent_explicit["id"], author_kind="agent", tier="explicit_human")
@@ -127,33 +127,35 @@ def test_several_kinds_match_any_of_them(reg):
 
 
 def test_decision_counts_feed_the_tiles(reg):
-    a = put(reg, "In effect one")
-    label(reg, a["id"], author_kind="human", tier="explicit_human", status="approved")
-    b = put(reg, "In effect two", repo=OTHER_REPO)
-    label(reg, b["id"], author_kind="human", tier="explicit_human", status="approved")
+    a = put(reg, "Person one")
+    label(reg, a["id"], author_kind="human", tier="explicit_human")
+    b = put(reg, "Person two", repo=OTHER_REPO)
+    label(reg, b["id"], author_kind="human", tier="explicit_human")
     c = put(reg, "Old one")
-    label(reg, c["id"], author_kind="agent", tier="bot_proposal", status="superseded")
-    put(reg, "Waiting one")
-    pending = put(reg, "Waiting with a conflict")
+    label(reg, c["id"], author_kind="agent", tier="agent_authored", status="superseded")
+    put(reg, "Agent one")
+    pending = put(reg, "Agent with a conflict check pending")
     reg.db.execute(
         "UPDATE registry_objects SET conflict_check = 'pending' WHERE id = ?", (pending["id"],)
     )
     counts = reg.decision_counts()
-    assert counts["in_effect"] == 2
+    assert counts["recorded"] == 4  # every live record
+    assert (counts["by_person"], counts["by_agent"]) == (2, 2)
     assert counts["superseded"] == 1
-    assert counts["proposed"] == 2
+    assert counts["by_status"]["recorded"] == 4
+    assert "proposed" not in counts and "in_effect" not in counts
     assert counts["open_conflicts"] == 1
     assert counts["repos"] == [OTHER_REPO, REPO]
 
 
-def test_open_conflicts_count_a_proposal_against_an_approved_record(reg):
+def test_open_conflicts_count_an_agent_record_against_a_persons_record(reg):
     held = put(reg, "Held decision")
-    label(reg, held["id"], author_kind="human", tier="explicit_human", status="approved")
+    label(reg, held["id"], author_kind="human", tier="explicit_human")
     challenger = put(reg, "Challenger")
     reg.db.execute(
         "INSERT INTO registry_relationships (id, source_id, target_id, type, status, "
         "relation, new_clause, existing_clause, origin, created_by, created_at) "
-        "VALUES ('rel_t1', ?, ?, 'conflicts_with', 'proposed', 'reverses', '', '', '', "
+        "VALUES ('rel_t1', ?, ?, 'conflicts_with', 'active', 'reverses', '', '', '', "
         "'agent', 0)",
         (challenger["id"], held["id"]),
     )
@@ -188,7 +190,7 @@ def test_route_pages_with_a_total_header_and_keeps_a_list_body(reg):
     assert client.get("/api/registry/objects", params={"offset": -1}).status_code == 422
 
     counts = client.get("/api/registry/decision-counts").json()
-    assert counts["proposed"] == 6
+    assert (counts["recorded"], counts["by_person"], counts["by_agent"]) == (6, 1, 5)
     assert counts["repos"] == [REPO]
 
 

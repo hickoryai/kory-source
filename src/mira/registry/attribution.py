@@ -491,7 +491,7 @@ def stated_author(account: Attribution, found: list[Marker]) -> tuple[str, str]:
 
     ``kind`` is ``human`` only when no marker states an agent author and the
     posting account is a person's. Anything else, an unknown account included,
-    is ``agent``: it is a proposal until a person approves it.
+    is ``agent``: the agent's own record unless a person confirms it as theirs.
     """
     if not agent_authored(found):
         kind = account.values.get("actor_kind")

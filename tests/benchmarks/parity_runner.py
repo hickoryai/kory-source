@@ -437,7 +437,7 @@ def _epoch(stamp: str) -> float | None:
 
 
 def _registry_rule_as_of(pr_info: Any, paths: Any) -> dict[str, str] | None:
-    """The registry-on arm: the shipped block, limited to what was approved at snapshot time."""
+    """The registry-on arm: the shipped block, limited to people's records at snapshot time."""
     from mira.registry import get_registry
     from mira.registry.prompt import render_block
 
@@ -445,7 +445,7 @@ def _registry_rule_as_of(pr_info: Any, paths: Any) -> dict[str, str] | None:
     block = None
     if registry is not None:
         objects = registry.context_for_paths(
-            f"{pr_info.owner}/{pr_info.repo}", list(paths), include_proposals=False
+            f"{pr_info.owner}/{pr_info.repo}", list(paths), include_agent_records=False
         )
         as_of = _as_of.get()
         if as_of is not None:
