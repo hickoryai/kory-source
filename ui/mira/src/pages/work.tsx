@@ -583,19 +583,22 @@ function WorkTicketPage({ routeKey }: { routeKey: string }) {
           onInteractOutside={(e) => {
             if (e.target instanceof Element && e.target.closest("[data-decision-link]")) e.preventDefault()
           }}
-          className="gap-0 overflow-y-auto bg-card p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[440px]"
+          className="gap-0 bg-card p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[440px]"
         >
-          <SheetHeader className="border-b px-4 py-3.5">
+          <SheetHeader className="shrink-0 border-b px-4 py-3.5">
             <SheetTitle>Decision</SheetTitle>
           </SheetHeader>
+          {/* The body scrolls, so the header and its close button stay on screen. */}
           {decisionId && (
-            <DecisionDetail
-              key={`${decisionId}:${refreshKey}`}
-              objectId={decisionId}
-              isAdmin={Boolean(user?.is_admin)}
-              onChanged={() => setRefreshKey((key) => key + 1)}
-              className="rounded-none ring-0"
-            />
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <DecisionDetail
+                key={`${decisionId}:${refreshKey}`}
+                objectId={decisionId}
+                isAdmin={Boolean(user?.is_admin)}
+                onChanged={() => setRefreshKey((key) => key + 1)}
+                className="rounded-none ring-0"
+              />
+            </div>
           )}
         </SheetContent>
       </Sheet>

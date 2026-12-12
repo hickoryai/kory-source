@@ -5,9 +5,12 @@ export function decisionPath(id: string): string {
   return `/decisions/${encodeURIComponent(id)}`
 }
 
-/** The key a work item's page is addressed by: its ticket in lower case (``eng-123``), else its id. */
+/**
+ * The key a work item's page is addressed by: its ticket in lower case
+ * (``eng-123``) when the ticket is a ticket key, else its id.
+ */
 export function workKey(work: { id: string; ticket?: string }): string {
-  return work.ticket ? work.ticket.toLowerCase() : work.id
+  return work.ticket && isTicketKey(work.ticket) ? work.ticket.toLowerCase() : work.id
 }
 
 /** The page URL of one work item, e.g. ``/work/eng-123``. */
