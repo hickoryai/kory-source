@@ -23,11 +23,10 @@ file's SHA-256.
   released value, so databases stamped by either release start and roll back
   cleanly. Any other byte change still stops startup.
 - A migration may name a data step (``STEPS``) that runs after its statements
-  and before its ledger row, in the same transaction. Migration 016's step
-  (``mira.registry.split``) copies ``registry_objects`` into one table per kind
-  and moves every reference to the new ids. It deletes nothing from
-  ``registry_objects`` and is safe to resume: on MySQL the schema statements
-  commit first, so an interrupted step is finished by the next startup.
+  and before its ledger row, in the same transaction, under the startup lock.
+  Keep such steps small: a long one holds every starting instance. Migration
+  016 has none. Its data (``mira.registry.split``) is copied by the registry
+  jobs in short committed batches after startup.
 - Otherwise nothing here drops or rewrites data. Rollback is disabling the
   features that read the new tables, not deleting provenance.
 """
@@ -37,7 +36,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import resources
@@ -65,23 +63,7 @@ LEDGER_CHECKSUMS: dict[tuple[int, str], str] = {
 logger = logging.getLogger(__name__)
 
 
-def _split_tables(db: Any) -> None:
-    from mira.registry import split
-
-    counts = split.run(db, now=time.time(), fresh=True)
-    logger.info("Registry tables split: %s", split.summary(counts))
-    left = split.unmoved(db)
-    if left:
-        logger.warning(
-            "Registry split left %d work items with no ticket in registry_objects for a "
-            "person to decide on: %s",
-            len(left),
-            split.summary(left),
-        )
-
-
-# Data steps run after a migration's statements, before its ledger row.
-STEPS: dict[int, Callable[[Any], None]] = {16: _split_tables}
+STEPS: dict[int, Callable[[Any], None]] = {}
 _FILE = re.compile(r"^(?P<version>\d{3})_(?P<name>[a-z0-9_]+)\.sql$")
 
 

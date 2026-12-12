@@ -193,6 +193,7 @@ class RegistryDB:
     postgres = False
     mysql = False
     _read_only = False
+    _snapshot = False
 
     def __init__(
         self, *, url: str | None = None, path: str | None = None, read_only: bool = False
@@ -256,6 +257,20 @@ class RegistryDB:
                 time.sleep(0.05)
 
     @property
+    def read_only(self) -> bool:
+        """True for a connection opened read-only (no writes, no migrations)."""
+        return self._read_only
+
+    @property
+    def can_write(self) -> bool:
+        """Whether a statement may write now: not read-only, not in a snapshot read."""
+        return not self._read_only and not self._snapshot
+
+    @property
+    def in_transaction(self) -> bool:
+        return bool(self._depth)
+
+    @property
     def server(self) -> bool:
         """True on a shared database server (Postgres or MySQL), not SQLite."""
         return self.postgres or self.mysql
@@ -315,14 +330,14 @@ class RegistryDB:
                 return
             if self.server:
                 with self._server_transaction(snapshot=snapshot):
-                    self._depth = 1
+                    self._depth, self._snapshot = 1, snapshot
                     try:
                         yield
                     finally:
-                        self._depth = 0
+                        self._depth, self._snapshot = 0, False
                 return
             self._conn.execute("BEGIN" if snapshot else "BEGIN IMMEDIATE")
-            self._depth = 1
+            self._depth, self._snapshot = 1, snapshot
             try:
                 yield
             except BaseException:
@@ -331,7 +346,7 @@ class RegistryDB:
             else:
                 self._conn.execute("COMMIT")
             finally:
-                self._depth = 0
+                self._depth, self._snapshot = 0, False
 
     @contextmanager
     def _server_transaction(self, *, snapshot: bool = False) -> Iterator[None]:

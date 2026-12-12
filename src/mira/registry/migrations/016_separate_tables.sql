@@ -3,11 +3,12 @@
 -- dec_ ids; a work item's id is its ticket key in lower case. Concepts, evidence
 -- and documents use cpt_, evd_ and doc_ ids.
 --
--- This file creates the tables. The registry's split step (mira.registry.split)
--- then copies every registry_objects row into its table under its new id,
--- moves every table that names an object to the new ids, and records each old
--- id in registry_id_aliases, in the same transaction as this migration's ledger
--- row. registry_objects itself is left as it was: nothing is deleted.
+-- This file only creates the tables, so startup does not wait on the data. The
+-- registry jobs (mira.registry.split) then copy every registry_objects row into
+-- its table under its new id in short committed batches, outside the migration
+-- lock, move every table that names an object to the new ids, and record each
+-- old id in registry_id_aliases. registry_objects itself is left as it was:
+-- nothing is deleted.
 
 -- Decisions: the live set, branch and session realization, ticket and corpus reads.
 CREATE TABLE IF NOT EXISTS registry_decisions (
@@ -232,6 +233,12 @@ CREATE TABLE IF NOT EXISTS registry_id_aliases (
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS registry_id_aliases_new ON registry_id_aliases (new_id);
+-- The batched copy's progress: when its first complete pass committed, and how
+-- many aliases its last reference pass covered.
+CREATE TABLE IF NOT EXISTS registry_split_state (
+    name TEXT PRIMARY KEY,
+    value DOUBLE PRECISION NOT NULL DEFAULT 0
+);
 -- A mirrored comment names the record it sits on. parent_source_id stays, so a
 -- comment that arrives before its parent still attaches when the parent does.
 ALTER TABLE registry_comments ADD COLUMN parent_id TEXT NOT NULL DEFAULT '';

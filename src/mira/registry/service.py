@@ -500,8 +500,26 @@ class Registry:
         return self._row(kind, rows[0]) if rows else None
 
     def get(self, object_id: str) -> dict:
-        """The record with this id, or with an id it had before (a ``reg_`` id, an old ticket)."""
+        """The record with this id, or with an id it had before (a ``reg_`` id, an old ticket).
+
+        While the table split is still copying, a record not copied yet is moved
+        now, so a read finds it and a write lands in its table. A read-only
+        connection cannot move it and reads it from ``registry_objects``.
+        """
         object_id = str(object_id or "")
+        obj = self._resolved(object_id)
+        if obj is None:
+            if not self.db.can_write:
+                view = _split.legacy_view(self.db, object_id)
+                if view is not None:
+                    return self._row(*view)
+            elif _split.move_one(self.db, object_id, now=self.clock()):
+                obj = self._resolved(object_id)
+        if obj is None:
+            raise NotFound(f"no registry object {object_id}")
+        return obj
+
+    def _resolved(self, object_id: str) -> dict | None:
         obj = self._get_direct(object_id)
         if obj is None:
             current = _split.resolve(self.db, object_id)
@@ -509,9 +527,14 @@ class Registry:
                 current = _split.resolve(self.db, _tables.work_key(object_id))
             if current != object_id:
                 obj = self._get_direct(current)
-        if obj is None:
-            raise NotFound(f"no registry object {object_id}")
         return obj
+
+    def _move_sources(self, system: str, source_ids: Iterable[str]) -> None:
+        """Move records still waiting in ``registry_objects`` for these source items."""
+        if self.db.can_write:
+            _split.move_sources(
+                self.db, system, sorted({s for s in source_ids if s}), now=self.clock()
+            )
 
     def current_id(self, object_id: str) -> str:
         """The id a record has now. Unknown ids come back unchanged."""
@@ -3887,6 +3910,7 @@ class Registry:
 
     def by_source(self, source_system: str, source_id: str, kind: str | None = None) -> dict | None:
         """The record imported from this source item, in ``kind``'s table or any table."""
+        self._move_sources(source_system, [source_id])
         for each in [kind] if kind else KINDS:
             rows = self._select(
                 "source_system = ? AND source_id = ?", (source_system, source_id), kind=each
@@ -4130,6 +4154,7 @@ class Registry:
     def _ids_by_source(self, system: str, source_ids: Iterable[str]) -> dict[str, str]:
         """``{source_id: object_id}`` for imported rows, read in batches."""
         wanted = sorted({s for s in source_ids if s})
+        self._move_sources(system, wanted)
         found: dict[str, str] = {}
         for start in range(0, len(wanted), _IN_BATCH):
             chunk = wanted[start : start + _IN_BATCH]
@@ -4387,6 +4412,7 @@ class Registry:
 
     def _by_sources(self, system: str, items: list[dict]) -> list[dict]:
         wanted = sorted({str(i.get("source_id") or "") for i in items} - {""})
+        self._move_sources(system, wanted)
         out: list[dict] = []
         for start in range(0, len(wanted), _IN_BATCH):
             chunk = wanted[start : start + _IN_BATCH]

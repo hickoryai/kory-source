@@ -137,6 +137,7 @@ _TABLES_016 = (
     "registry_evidence",
     "registry_documents",
     "registry_id_aliases",
+    "registry_split_state",
 )
 
 
@@ -470,6 +471,10 @@ def test_015_keeps_provenance_and_only_a_persons_approval_gives_explicit_human(t
     _legacy_lifecycle_event(db, "reg_0000000000a7", "approved", "agent:importer")
 
     assert migrations.migrate(db) == [15, 16]
+    # Startup creates 016's tables; the registry jobs copy the rows into them.
+    from mira.registry import split
+
+    split.run(db, now=1.0)
     tiers = dict(db.execute("SELECT id, authority_tier FROM registry_objects"))
     # The migration itself upgrades nothing; only the bot_proposal rename.
     assert tiers == {

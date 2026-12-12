@@ -17,6 +17,7 @@ import pytest
 from mira.registry import Actor, NotFound, migrations, set_registry, split
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
+from tests.server_db import SERVERS, fresh_database
 
 HUMAN = Actor("human", "pat")
 
@@ -27,6 +28,7 @@ _NEW_TABLES = (
     "registry_evidence",
     "registry_documents",
     "registry_id_aliases",
+    "registry_split_state",
 )
 
 # Old ids are 12 hex digits, as releases before the split made them.
@@ -91,8 +93,13 @@ def _link(db: RegistryDB, rid: str, source: str, target: str, kind: str) -> None
 
 def _old_registry(tmp_path) -> Registry:
     reg = Registry(RegistryDB(path=str(tmp_path / "r.db")), judge=None, clock=lambda: 2000.0)
-    db = reg.db
-    _undo_016(db)
+    _undo_016(reg.db)
+    _fill_legacy(reg.db)
+    return reg
+
+
+def _fill_legacy(db: RegistryDB) -> None:
+    """Records and everything naming them, as releases before 016 stored them."""
     _legacy(db, DECISION, "decision", title="Retry uploads three times")
     _legacy(db, RULE, "rule", title="Never log tokens", scope="org", repo="")
     _legacy(db, CONSTRAINT, "constraint", title="Responses stay under 1 MB")
@@ -195,7 +202,6 @@ def _old_registry(tmp_path) -> Registry:
         "policy_version) VALUES ('ev_life', 'registry', 'registry_lifecycle_event', ?, ?, ?, ?, '', '')",
         (f"{RULE}:approved", labels, "c" * 64, "o" * 64),
     )
-    return reg
 
 
 def _ids(db: RegistryDB, table: str) -> set[str]:
@@ -203,14 +209,20 @@ def _ids(db: RegistryDB, table: str) -> set[str]:
 
 
 def _counts(db: RegistryDB) -> dict[str, int]:
-    names = _NEW_TABLES + ("registry_relationships", "registry_relationship_evidence")
+    names = _NEW_TABLES[:-1] + ("registry_relationships", "registry_relationship_evidence")
     return {name: db.execute(f"SELECT COUNT(*) FROM {name}")[0][0] for name in names}
+
+
+SPLIT_AT = 2000.0
 
 
 @pytest.fixture
 def migrated(tmp_path):
     reg = _old_registry(tmp_path)
+    # Startup creates the tables only; the jobs then copy in batches.
     assert migrations.migrate(reg.db) == [16]
+    assert not _ids(reg.db, "registry_decisions")
+    split.run(reg.db, now=SPLIT_AT, batch=3)
     set_registry(reg)
     yield reg
     set_registry(None)
@@ -331,27 +343,45 @@ def test_running_the_split_again_changes_nothing(migrated):
     relationships = db.execute("SELECT * FROM registry_relationships ORDER BY id")
     assert migrations.migrate(db) == []
     counts = split.run(db, now=3000.0)
-    assert not any(counts["copied"].values())
-    assert counts["refreshed"] == 0
+    # Nothing left to copy (the work with no ticket is passed over again), and
+    # no new id to rewrite references to.
+    assert counts == {
+        "records": {
+            "aliased": 0,
+            "copied": 0,
+            "merged_duplicates": 0,
+            "no_ticket": 1,
+            "unknown_kind": 0,
+        }
+    }
     assert _counts(db) == before
     assert db.execute("SELECT * FROM registry_relationships ORDER BY id") == relationships
 
 
-def test_an_interrupted_split_finishes_on_the_next_run(migrated):
-    """MySQL commits each schema statement, so a crash can leave the copy half done."""
-    db = migrated.db
-    done = _counts(db)
-    db.execute(
-        "DELETE FROM registry_decisions WHERE id IN ('dec_0000000000a1', 'dec_0000000000c1')"
-    )
-    db.execute("UPDATE registry_anchors SET object_id = ?", (DECISION,))
-    db.execute("UPDATE registry_relationships SET target_id = ? WHERE id = 'rel_8'", (CONSTRAINT,))
-    split.run(db, now=3000.0)
-    assert _counts(db) == done
-    assert db.execute("SELECT object_id FROM registry_anchors") == [("dec_00000000000d",)]
-    assert db.execute("SELECT target_id FROM registry_relationships WHERE id = 'rel_8'") == [
-        ("dec_0000000000c1",)
-    ]
+def _snapshot(db: RegistryDB) -> dict[str, list]:
+    names = (*_NEW_TABLES[:-1], *sorted({t for t, _, _ in split.REFERENCES}))
+    return {name: sorted(map(tuple, db.execute(f"SELECT * FROM {name}"))) for name in names}
+
+
+@pytest.mark.parametrize("stop_after", [1, 4, 9, 15])
+def test_a_split_stopped_anywhere_finishes_the_same_on_the_next_run(tmp_path, stop_after):
+    """Each batch commits on its own; a pass cut short resumes where it stopped."""
+    (tmp_path / "whole").mkdir()
+    (tmp_path / "cut").mkdir()
+    whole = _old_registry(tmp_path / "whole")
+    migrations.migrate(whole.db)
+    split.run(whole.db, now=SPLIT_AT, batch=2)
+
+    cut = _old_registry(tmp_path / "cut")
+    migrations.migrate(cut.db)
+    for done, _ in enumerate(split.run_batches(cut.db, now=SPLIT_AT, batch=2), start=1):
+        if done == stop_after:
+            break
+    assert split.split_started(cut.db) == 0.0
+    split.run(cut.db, now=SPLIT_AT, batch=2)
+
+    assert _snapshot(cut.db) == _snapshot(whole.db)
+    assert split.split_started(cut.db) == SPLIT_AT
 
 
 def test_rows_an_older_instance_writes_during_the_deploy_are_caught_up(migrated):
@@ -366,20 +396,15 @@ def test_rows_an_older_instance_writes_during_the_deploy_are_caught_up(migrated)
 
     counts = split.run_locked(db, now=3000.0)
 
-    assert counts["refreshed"] == 1
+    assert counts["refresh"]["refreshed"] == 1
     assert migrated.get(DECISION)["title"] == "Retry uploads five times"
     assert migrated.get("reg_00000000000e")["id"] == "dec_00000000000e"
     assert db.execute(
         "SELECT source_id, target_id FROM registry_relationships WHERE id = 'rel_9'"
     ) == [("dec_00000000000e", "dec_00000000000d")]
-    # After the catch-up window the jobs stop reading the old table. The window
-    # runs from the split's first pass: a takeover that demotes aliases later
-    # does not move it.
-    started = split.split_started(db)
-    assert started > 0
-    db.execute("UPDATE registry_id_aliases SET reason = 'merged_duplicate' WHERE reason = 'split'")
-    assert split.split_started(db) == started
-    assert split.run_locked(db, now=started + split.CATCH_UP_SECONDS + 1) == {}
+    # The window runs from the first complete pass; later passes do not move it.
+    assert split.split_started(db) == SPLIT_AT
+    assert split.run_locked(db, now=SPLIT_AT + split.CATCH_UP_SECONDS + 1) == {}
 
 
 def test_old_ids_and_ticket_case_resolve_to_the_current_record(migrated):
@@ -528,7 +553,7 @@ def test_an_older_instance_edit_keeps_what_the_new_release_decided(migrated):
         "authority_tier = 'inference', updated_at = ? WHERE id = ?",
         (split_at + 100, DECISION),
     )
-    assert split.run_locked(db, now=split_at + 200)["refreshed"] == 1
+    assert split.run_locked(db, now=split_at + 200)["refresh"]["refreshed"] == 1
     got = migrated.get(DECISION)
     assert (got["title"], got["status"], got["status_reason"], got["authority_tier"]) == (
         "Retry twice",
@@ -551,7 +576,7 @@ def test_a_late_linear_copy_takes_over_hand_made_work_for_its_ticket(migrated):
         created_at=2500.0,
     )
     counts = split.run_locked(db, now=_split_at(db) + 100)
-    assert counts["merged_duplicates"] == 1  # the hand-made work it displaced
+    assert counts["records"]["merged_duplicates"] == 1  # the hand-made work it displaced
     work = migrated.get("xyz-12")
     assert (work["title"], work["source_system"], work["source_id"]) == (
         "Upload retries (Linear)",
@@ -584,19 +609,21 @@ def test_a_late_linear_copy_takes_over_hand_made_work_for_its_ticket(migrated):
     ]
 
 
-def test_catch_up_runs_after_a_split_that_found_nothing(tmp_path):
-    """An empty old table leaves no alias to time the window by; the window starts at the first catch-up."""
+def test_rows_written_after_an_empty_split_are_still_caught_up(tmp_path):
+    """A pass over an empty old table completes at once; the window runs from it."""
     reg = Registry(RegistryDB(path=str(tmp_path / "r.db")), judge=None, clock=lambda: 2000.0)
     db = reg.db
     _undo_016(db)
     assert migrations.migrate(db) == [16]
     assert split.split_started(db) == 0.0
+    split.run_locked(db, now=4000.0)
+    assert split.split_started(db) == 4000.0
 
     _legacy(db, "reg_00000000000e", "decision", title="Written by an older instance")
-    assert split.run_locked(db, now=5000.0)["copied"]["decision"] == 1
+    assert split.run_locked(db, now=5000.0)["records"]["copied"] == 1
     assert reg.get("reg_00000000000e")["id"] == "dec_00000000000e"
-    assert split.split_started(db) == 5000.0
-    assert split.run_locked(db, now=5000.0 + split.CATCH_UP_SECONDS + 1) == {}
+    assert split.split_started(db) == 4000.0
+    assert split.run_locked(db, now=4000.0 + split.CATCH_UP_SECONDS + 1) == {}
 
 
 def test_a_failed_first_catch_up_does_not_start_the_window(tmp_path, monkeypatch):
@@ -612,3 +639,168 @@ def test_a_failed_first_catch_up_does_not_start_the_window(tmp_path, monkeypatch
     with pytest.raises(RuntimeError):
         split.run_locked(db, now=5000.0)
     assert split.split_started(db) == 0.0
+
+
+# ── before and during the copy ───────────────────────────────────────────
+
+
+@pytest.fixture
+def waiting(tmp_path):
+    """A registry right after startup: the tables exist, nothing is copied yet."""
+    reg = _old_registry(tmp_path)
+    assert migrations.migrate(reg.db) == [16]
+    set_registry(reg)
+    yield reg
+    set_registry(None)
+
+
+def test_startup_creates_the_tables_and_copies_nothing(waiting):
+    db = waiting.db
+    for name in _NEW_TABLES:
+        assert db.execute(f"SELECT COUNT(*) FROM {name}")[0][0] == 0, name
+    assert db.execute("SELECT COUNT(*) FROM registry_objects")[0][0] == 11
+
+
+def test_a_record_read_by_id_before_the_copy_is_moved_then(waiting):
+    db = waiting.db
+    for asked, current in [
+        (RULE, "dec_0000000000a1"),
+        ("dec_00000000000d", "dec_00000000000d"),
+        ("ABC-7", "abc-7"),
+        (WORK_COPY, "abc-7"),
+    ]:
+        assert waiting.get(asked)["id"] == current, asked
+    # Linear's copy won, as it would in the batched copy.
+    assert waiting.get("abc-7")["source_system"] == "linear"
+    assert _ids(db, "registry_decisions") == {"dec_0000000000a1", "dec_00000000000d"}
+    # Its links in indexed tables moved with it.
+    assert db.execute(
+        "SELECT source_id, target_id FROM registry_relationships WHERE id = 'rel_4'"
+    ) == [("dec_00000000000d", "dec_0000000000a1")]
+    with pytest.raises(NotFound):
+        waiting.get("dec_ffffffffffff")
+
+
+def test_a_write_before_the_copy_lands_and_the_copy_keeps_it(waiting):
+    waiting.retire(CONSTRAINT, HUMAN, reason="replaced")
+    split.run(waiting.db, now=SPLIT_AT)
+    got = waiting.get("dec_0000000000c1")
+    assert (got["status"], got["status_reason"]) == ("retired", "replaced")
+    assert waiting.db.execute(
+        "SELECT COUNT(*) FROM registry_decisions WHERE id = 'dec_0000000000c1'"
+    ) == [(1,)]
+
+
+def test_a_read_only_connection_reads_a_waiting_record_from_the_old_table(waiting, tmp_path):
+    reader = Registry(RegistryDB(path=str(tmp_path / "r.db"), read_only=True), judge=None)
+    got = reader.get(RULE)
+    assert (got["id"], got["kind"], got["title"]) == (
+        "dec_0000000000a1",
+        "decision",
+        "Never log tokens",
+    )
+    assert reader.get("abc-7")["title"] == "Faster exports (Linear)"
+    # Nothing was written.
+    assert not _ids(waiting.db, "registry_decisions")
+
+
+def test_an_import_before_the_copy_updates_the_waiting_record(waiting):
+    item = {
+        "source_id": "doc-1",
+        "source_version": 5,
+        "kind": "document",
+        "title": "Export spec v2",
+    }
+    waiting.import_items("linear", [item], HUMAN)
+    split.run(waiting.db, now=SPLIT_AT)
+    assert waiting.db.execute("SELECT id, title FROM registry_documents") == [
+        ("doc_0000000000f1", "Export spec v2")
+    ]
+
+
+def test_a_source_item_already_in_its_table_is_not_copied_twice(waiting):
+    """If the newer release holds the item under another id, the old row joins it."""
+    db = waiting.db
+    db.execute(
+        "INSERT INTO registry_documents (id, title, source_system, source_id) "
+        "VALUES ('doc_aaaaaaaaaaaa', 'Export spec (new)', 'linear', 'doc-1')"
+    )
+    split.run(db, now=SPLIT_AT)
+    assert _ids(db, "registry_documents") == {"doc_aaaaaaaaaaaa"}
+    assert waiting.get(DOCUMENT)["id"] == "doc_aaaaaaaaaaaa"
+    assert db.execute("SELECT target_id FROM registry_relationships WHERE id = 'rel_5'") == [
+        ("doc_aaaaaaaaaaaa",)
+    ]
+
+
+@pytest.mark.parametrize("server", SERVERS)
+def test_the_batched_copy_on_a_database_server(server):
+    """Keyset pages over composite keys, the copy lock and moves on demand, on a server."""
+    with fresh_database(server) as url:
+        db = RegistryDB(url=url)
+        try:
+            reg = Registry(db, judge=None, clock=lambda: SPLIT_AT)
+            # The tables exist and are empty; an older instance writes the old table.
+            _fill_legacy(db)
+            assert reg.get(RULE)["id"] == "dec_0000000000a1"
+            assert reg.get("ABC-7")["source_system"] == "linear"
+
+            counts = split.run_locked(db, now=SPLIT_AT)
+            assert counts["records"]["no_ticket"] == 1
+            assert _ids(db, "registry_decisions") == {
+                "dec_00000000000d",
+                "dec_0000000000a1",
+                "dec_0000000000c1",
+                "dec_0000000000b1",
+            }
+            assert _ids(db, "registry_work") == {"abc-7", "xyz-12"}
+            assert db.execute("SELECT object_id FROM registry_anchors") == [("dec_00000000000d",)]
+            assert db.execute(
+                "SELECT first_id, second_id, subject_id FROM registry_pair_comparisons"
+            ) == [("dec_00000000000d", "dec_0000000000a1", "dec_00000000000d")]
+            assert db.execute("SELECT parent_id FROM registry_comments") == [("abc-7",)]
+            assert not db.execute("SELECT 1 FROM registry_relationships WHERE type = 'addresses'")
+            assert not db.execute(
+                "SELECT 1 FROM registry_relationships WHERE source_id = target_id"
+            )
+            assert split.split_started(db) == SPLIT_AT
+            before = _counts(db)
+            assert "refresh" not in split.run_locked(db, now=SPLIT_AT + 1)
+            assert _counts(db) == before
+        finally:
+            db.close()
+
+
+def test_the_registry_jobs_do_not_wait_on_the_copy(waiting, monkeypatch):
+    """Startup work goes on while the first copy is still running."""
+    import threading
+
+    import mira.registry as registry_module
+
+    release = threading.Event()
+    copying = threading.Event()
+    settled: list[bool] = []
+
+    def slow_copy(registry: Any) -> None:
+        copying.set()
+        release.wait(10)
+
+    monkeypatch.setattr(registry_module, "get_registry", lambda: waiting)
+    monkeypatch.setattr(registry_module, "_split_catch_up", slow_copy)
+    monkeypatch.setattr(registry_module, "_settle_approved_tiers", lambda r: settled.append(True))
+
+    async def startup() -> None:
+        jobs = asyncio.create_task(registry_module.run_jobs(initial_delay=3600))
+        for _ in range(200):
+            if copying.is_set() and settled:
+                break
+            await asyncio.sleep(0.01)
+        done = copying.is_set() and bool(settled)
+        release.set()
+        jobs.cancel()
+        assert done
+
+    try:
+        asyncio.run(startup())
+    finally:
+        release.set()
