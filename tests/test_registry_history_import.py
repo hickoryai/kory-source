@@ -55,6 +55,7 @@ class FakeGitHub:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.rate_limit_after: int | None = None
+        self.sort_updated = True
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -66,7 +67,7 @@ class FakeGitHub:
             return httpx.Response(200, json=[])
         parts = path.split("/")
         if path.endswith("/pulls"):
-            if request.url.params.get("sort") == "updated":
+            if request.url.params.get("sort") == "updated" and self.sort_updated:
                 desc = sorted(GH["pulls"], key=lambda p: p["updated_at"], reverse=True)
                 return httpx.Response(200, json=desc)
             return httpx.Response(200, json=GH["pulls"])
@@ -442,6 +443,34 @@ def test_a_resumed_incremental_run_with_max_pulls_moves_past_stored_pulls(
     fake.requests.clear()
     _run(reg, client, max_pulls=1)
     assert _read_pulls(fake) == {15}
+
+
+@pytest.mark.parametrize("bad", [None, "", "not a time"])
+def test_a_pull_without_a_usable_updated_at_stops_the_run_incomplete(
+    tmp_path, client, fake, monkeypatch, bad
+):
+    reg, clock = _since_import(tmp_path)
+    _run(reg, client)
+    imp = GitHubHistoryImporter(reg, client, access=rp.operator(), repos=[REPO], incremental=True)
+    watermark = imp.watermark(REPO, rp.CORPUS)
+    clock.now = to_epoch("2026-11-06T00:00:00Z")
+    broken = _pr(15, "2026-11-05T00:00:00Z") | {"updated_at": bad}
+    # The list is served as given: the broken row first, a newer pull second.
+    monkeypatch.setitem(GH, "pulls", [broken, _pr(17, "2026-11-04T00:00:00Z")])
+    fake.sort_updated = False
+    partial = _run(reg, client)
+    assert partial["status"] == "incomplete"
+    assert imp.watermark(REPO, rp.CORPUS) == watermark
+    # Once the row has a time, the resumed run stores both and completes.
+    monkeypatch.setitem(GH, "pulls", [_pr(15, "2026-11-05T00:00:00Z"), GH["pulls"][1]])
+    resumed = _run(reg, client)
+    assert resumed["run_id"] == partial["run_id"]
+    assert resumed["status"] == "complete"
+    for number in (15, 17):
+        assert reg.db.execute(
+            "SELECT COUNT(*) FROM registry_source_revisions WHERE source_id = ?",
+            (f"{REPO}#{number}",),
+        ) == [(1,)]
 
 
 def test_an_incremental_run_never_reads_a_pull_without_a_completed_watermark(

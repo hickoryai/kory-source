@@ -158,6 +158,17 @@ class GitHubReadClient:
         raise GitHubError("GraphQL is not enabled for the history import; REST GET only")
 
 
+def _updated(pr: dict) -> float | None:
+    """A pull request's ``updated_at`` as an epoch; None when missing or unparseable."""
+    value = pr.get("updated_at")
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return to_epoch(value)
+    except ValueError:
+        return None
+
+
 def _labels(user: dict | None) -> dict:
     user = user or {}
     return {k: user.get(k) for k in ("login", "id", "node_id", "type")}
@@ -218,9 +229,15 @@ class GitHubHistoryImporter:
         if not apply:
             pulls = 0
             for _, items in self.client.pages(path, listing):
-                fresh = [p for p in items if to_epoch(p.get("updated_at")) >= since]
-                pulls += len(fresh)
-                if len(fresh) < len(items) or (self.max_pulls and pulls >= self.max_pulls):
+                ended = False
+                for pr in items:
+                    updated = _updated(pr)
+                    # A row without a usable time is counted, never the end.
+                    if updated is not None and updated < since:
+                        ended = True
+                        break
+                    pulls += 1
+                if ended or (self.max_pulls and pulls >= self.max_pulls):
                     break
             return {"apply": False, "since": since, "pulls_discovered": pulls}
         scope = {
@@ -245,7 +262,14 @@ class GitHubHistoryImporter:
         try:
             for _, items in self.client.pages(path, listing):
                 for pr in items:
-                    if to_epoch(pr.get("updated_at")) < since:
+                    updated = _updated(pr)
+                    if updated is None:
+                        # Only a known time older than the watermark ends the
+                        # window; stop incomplete so nothing after it is skipped.
+                        complete = False
+                        errors.append(f"pull {pr.get('number')} has no usable updated_at")
+                        break
+                    if updated < since:
                         break
                     key, version = str(pr["number"]), pr.get("updated_at") or ""
                     if done.get(key) == version:
