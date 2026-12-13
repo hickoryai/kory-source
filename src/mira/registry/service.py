@@ -116,8 +116,6 @@ _CALLER_FIELDS = {
     "plan",
     "owner",
     "delivery_state",
-    "plain_title",
-    "plain_summary",
 }
 _INPUT_ONLY = {"kind", "concepts", "anchors", "quote", "source"}
 _CALLER_BASES = ("statement", "repository_analysis")
@@ -3129,17 +3127,29 @@ class Registry:
             return [], False
         where, params, order, order_params, table_kind = built
         skip = max(0, int(offset or 0))
+        if self._filters_readable(query, viewer, table_kind):
+            # Which rows still match once hidden words are gone is known only
+            # after presenting them, so the page is cut from the filtered set.
+            rows = self._select(f"{where} {order}", [*params, *order_params], kind=table_kind)
+            kept = self._readable_matches(rows, query, match, viewer, table_kind)
+            if limit is None:
+                return kept[skip:], False
+            limit_n = max(1, int(limit))
+            return kept[skip : skip + limit_n], len(kept) > skip + limit_n
         if limit is None:
             rows = self._select(f"{where} {order}", [*params, *order_params], kind=table_kind)
-            return self._readable_matches(rows[skip:], query, match, viewer, table_kind), False
+            return rows[skip:], False
         limit_n = max(1, int(limit))
         rows = self._select(
             f"{where} {order} LIMIT ? OFFSET ?",
             [*params, *order_params, limit_n + 1, skip],
             kind=table_kind,
         )
-        page = self._readable_matches(rows[:limit_n], query, match, viewer, table_kind)
-        return page, len(rows) > limit_n
+        return rows[:limit_n], len(rows) > limit_n
+
+    @staticmethod
+    def _filters_readable(query: str, viewer: _wording.Viewer | None, table_kind: str) -> bool:
+        return viewer is not None and table_kind == "decision" and bool(query.split())
 
     def _readable_matches(
         self,
@@ -3199,6 +3209,10 @@ class Registry:
         if built is None:
             return 0
         where, params, _, _, table_kind = built
+        if self._filters_readable(query, viewer, table_kind):
+            # Count only what the reader can see match (``search_page``).
+            rows = self._select(where, params, kind=table_kind)
+            return len(self._readable_matches(rows, query, match, viewer, table_kind))
         rows = self.db.execute(
             f"SELECT COUNT(*) FROM {_tables.table(table_kind)} WHERE {where}", params
         )

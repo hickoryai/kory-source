@@ -19,7 +19,7 @@ Migration `017_decision_wording.sql` adds four columns to `registry_decisions`:
 
 | Column | Meaning |
 | --- | --- |
-| `plain_title`, `plain_summary` | What the decision is, in plain words. Empty until written. `put_decision` and imports may set them. |
+| `plain_title`, `plain_summary` | What the decision is, in plain words. Empty until a server-side writer fills them; callers of `put_decision` and imports cannot set them. Written plain text is still scrubbed of people's words. |
 | `wording_source` | `hand_typed`, `prompt_answer` or `bot_steering`. Empty means not classified yet. An empty value reads as `hand_typed` with no typist, which nobody may read. |
 | `typed_by` | The typist of a `hand_typed` record, in lower case. Returned only to that person. |
 
@@ -39,6 +39,15 @@ The reader is identified the way each surface already identifies it:
     sessions act for that person.
   - An agent token with no `owner` reads nobody's words.
 
+Bot text and plain text are scrubbed of three kinds of passage:
+
+- any quotation (it may wrap across lines) or `>` block of at least three
+  words;
+- copies of the hand-typed words linked to the record, including quotes, owner
+  words and related records;
+- any run of six words copied from any person's hand-typed decision, linked or
+  not, including its alternatives.
+
 Hand-typed text includes:
 
 - a `hand_typed` record's title, summary, body, rationale and alternatives;
@@ -56,7 +65,8 @@ Hand-typed text includes:
   through `wording.present` for the signed-in account.
 - **MCP:** every tool result passes through `wording.present` for the caller.
 - **Search:** a person's hand-typed wording matches only for that person, so a
-  search never confirms someone else's exact words.
+  search never confirms someone else's exact words. A word search is matched,
+  counted and paged on the text the reader is shown.
 - **Text that leaves the service:**
   - the review prompt's registry block;
   - the review's `search_decisions` tool;

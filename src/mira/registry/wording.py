@@ -33,6 +33,8 @@ import hashlib
 import json
 import logging
 import re
+import threading
+import time
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -59,8 +61,9 @@ MIN_WORDS = 3
 ANSWER_LABEL = "answer"
 ANSWER_OPTION = "option"
 
-_QUOTED = re.compile(r'"([^"\n]+)"|“([^”]+)”|(?<!\w)\x27([^\x27\n]+)\x27(?!\w)|‘([^’]+)’')
-_BLOCKQUOTE = re.compile(r"^[ \t]*>[^\n]*$", re.M)
+# One quotation, line breaks included, and one run of ``>`` lines are each one passage.
+_QUOTED = re.compile(r'"([^"]+?)"|“([^”]+?)”|(?<!\w)\x27([^\x27]+?)\x27(?!\w)|‘([^’]+?)’')
+_BLOCKQUOTE = re.compile(r"(?:^[ \t]*>[^\n]*(?:\n|$))+", re.M)
 _WORD = re.compile(r"\S+")
 _PUNCT = re.compile(r"[^\w]+")
 _BATCH = 500
@@ -131,13 +134,32 @@ def _tokens(text: str) -> list[tuple[int, int, str]]:
     return out
 
 
-def scrub(text: str, hidden: Iterable[str] = ()) -> str:
-    """``text`` with quoted passages and copies of ``hidden`` replaced by ``HIDDEN``.
+Grams = dict[int, set[tuple[str, ...]]]
+
+
+def grams_of(texts: Iterable[str], *, short: bool = True) -> Grams:
+    """Word runs of ``texts`` that ``scrub`` hides: ``COPIED_RUN`` long, or the
+    whole text when it is shorter (at least ``MIN_WORDS``) and ``short``."""
+    grams: Grams = {}
+    for source in texts:
+        words = [t[2] for t in _tokens(source or "")]
+        if len(words) < (MIN_WORDS if short else COPIED_RUN):
+            continue
+        n = min(COPIED_RUN, len(words))
+        grams.setdefault(n, set()).update(
+            tuple(words[i : i + n]) for i in range(len(words) - n + 1)
+        )
+    return grams
+
+
+def scrub(text: str, hidden: Iterable[str] = (), index: Grams | None = None) -> str:
+    """``text`` with quoted passages and copies of people's words replaced by ``HIDDEN``.
 
     A quoted passage (in quotation marks, or a ``>`` block quote) of at least
     ``MIN_WORDS`` words may be a person's words, so it goes. So does every run
     of ``COPIED_RUN`` words copied from one of ``hidden`` (the whole text when
-    shorter), compared word by word without case or punctuation.
+    shorter) or found in ``index``, compared word by word without case or
+    punctuation.
     """
     if not isinstance(text, str) or not text.strip():
         return text
@@ -149,15 +171,9 @@ def scrub(text: str, hidden: Iterable[str] = ()) -> str:
     for match in _BLOCKQUOTE.finditer(text):
         if len(_tokens(match.group())) >= MIN_WORDS:
             spans.append(match.span())
-    grams: dict[int, set[tuple[str, ...]]] = {}
-    for source in hidden:
-        words = [t[2] for t in _tokens(source or "")]
-        if len(words) < MIN_WORDS:
-            continue
-        n = min(COPIED_RUN, len(words))
-        grams.setdefault(n, set()).update(
-            tuple(words[i : i + n]) for i in range(len(words) - n + 1)
-        )
+    grams = grams_of(hidden)
+    for n, known in (index or {}).items():
+        grams[n] = grams[n] | known if n in grams else known
     if grams:
         tokens = _tokens(text)
         words = [t[2] for t in tokens]
@@ -207,6 +223,66 @@ def _chunks(values: list[str], size: int = _BATCH) -> Iterator[list[str]]:
         yield values[start : start + size]
 
 
+def _strings(raw: Any) -> list[str]:
+    """A stored ``alternatives`` value as its strings."""
+    try:
+        value = json.loads(raw) if isinstance(raw, str) and raw else raw
+    except ValueError:
+        value = [raw]
+    if isinstance(value, str):
+        value = [value]
+    return [v for v in value or [] if isinstance(v, str) and v]
+
+
+# Every person's hand-typed wording, as word runs, for hiding unlinked copies
+# of it. Rebuilt when the hand-typed rows change; one merged index per reader.
+_INDEX_LOCK = threading.Lock()
+_INDEX: dict[int, tuple[tuple, dict[str, Grams], dict[frozenset[str], Grams]]] = {}
+_HAND_ROWS = "wording_source NOT IN ('bot_steering', 'prompt_answer')"
+# Rebuilt at least this often, whatever the stamp says.
+_INDEX_TTL = 300.0
+
+
+def hand_index(db: Any, viewer: Viewer) -> Grams:
+    """Word runs of every hand-typed (or unclassified) decision ``viewer`` did not type.
+
+    Only runs of ``COPIED_RUN`` words: a short title copied anywhere else is
+    too likely to be a common phrase. Linked records and quotes also hide
+    shorter texts (``Store.hidden_texts``).
+    """
+    stamp = (
+        *db.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(LENGTH(typed_by)), 0) "
+            f"FROM registry_decisions WHERE {_HAND_ROWS}"
+        )[0],
+        int(time.monotonic() // _INDEX_TTL),
+    )
+    with _INDEX_LOCK:
+        cached = _INDEX.get(id(db))
+        if cached is None or cached[0] != stamp:
+            by_typist: dict[str, Grams] = {}
+            for typed_by, source, *texts in db.execute(
+                "SELECT typed_by, wording_source, title, summary, body, rationale, alternatives "
+                f"FROM registry_decisions WHERE {_HAND_ROWS}"
+            ):
+                who = identity(typed_by) if source in WORDING_SOURCES else ""
+                words = [*texts[:4], *_strings(texts[4])]
+                for n, runs in grams_of([w for w in words if w], short=False).items():
+                    by_typist.setdefault(who, {}).setdefault(n, set()).update(runs)
+            cached = (stamp, by_typist, {})
+            _INDEX[id(db)] = cached
+        merged = cached[2].get(viewer.identities)
+        if merged is None:
+            merged = {}
+            for who, grams in cached[1].items():
+                if viewer.typed(who):
+                    continue
+                for n, runs in grams.items():
+                    merged.setdefault(n, set()).update(runs)
+            cached[2][viewer.identities] = merged
+        return merged
+
+
 def _labels(raw: Any) -> dict:
     if isinstance(raw, dict):
         return raw
@@ -243,6 +319,7 @@ class _Info:
     summary: str = ""
     body: str = ""
     rationale: str = ""
+    alternatives: list[str] = field(default_factory=list)
     decided_at: float = 0.0
     created_at: float = 0.0
     hidden: list[tuple[str, str]] = field(default_factory=list)
@@ -255,6 +332,15 @@ class _Info:
     @property
     def text(self) -> str:
         return self.body or self.summary or self.title
+
+    @property
+    def words(self) -> list[str]:
+        """Every wording field, for hiding copies of it."""
+        return [
+            t
+            for t in (self.title, self.summary, self.body, self.rationale, *self.alternatives)
+            if t
+        ]
 
 
 @dataclass(frozen=True)
@@ -291,7 +377,7 @@ class Store:
         for chunk in _chunks(lookup):
             for row in self.db.execute(
                 "SELECT id, wording_source, typed_by, plain_title, plain_summary, title, "
-                "summary, body, rationale, decided_at, created_at FROM registry_decisions "
+                "summary, body, rationale, decided_at, created_at, alternatives FROM registry_decisions "
                 f"WHERE id IN ({_marks(len(chunk))})",
                 chunk,
             ):
@@ -306,6 +392,7 @@ class Store:
                     summary=row[6] or "",
                     body=row[7] or "",
                     rationale=row[8] or "",
+                    alternatives=_strings(row[11]),
                     decided_at=float(row[9] or 0),
                     created_at=float(row[10] or 0),
                 )
@@ -444,9 +531,8 @@ class Store:
         for a, b in pairs:
             other = others.get(b)
             if other is not None and other.wording_source == HAND_TYPED:
-                for text in (other.title, other.summary, other.body, other.rationale):
-                    if text:
-                        by_id[a].hidden.append((text, other.typed_by))
+                for text in other.words:
+                    by_id[a].hidden.append((text, other.typed_by))
 
 
 # ── presenting a payload to a viewer ────────────────────────────────────
@@ -474,6 +560,14 @@ class Redactor:
         self.infos: dict[str, _Info] = {}
         self.revs: dict[str, dict] = {}
         self.sections: dict[tuple[str, int, int], str] = {}
+        self._index: Grams | None = None
+
+    @property
+    def index(self) -> Grams:
+        """Every hand-typed wording this reader may not read (``hand_index``), read once."""
+        if self._index is None:
+            self._index = hand_index(self.store.db, self.viewer)
+        return self._index
 
     # Collect every decision and evidence id first, so each is read once.
     def _collect(self, value: Any, ids: set[str], evidence: set[str], spans: set) -> None:
@@ -550,7 +644,7 @@ class Redactor:
     def _scrub(self, info: _Info, text: Any) -> Any:
         if isinstance(text, list):
             return [self._scrub(info, t) for t in text]
-        return scrub(text, self._hidden(info)) if isinstance(text, str) else text
+        return scrub(text, self._hidden(info), self.index) if isinstance(text, str) else text
 
     def _plain(self, info: _Info, text: str) -> str:
         """Written plain text, with any of a person's exact words it repeats hidden.
@@ -562,8 +656,8 @@ class Redactor:
             return text
         hidden = self._hidden(info)
         if info.wording_source == HAND_TYPED:
-            hidden += [t for t in (info.title, info.summary, info.body, info.rationale) if t]
-        return scrub(text, hidden)
+            hidden += info.words
+        return scrub(text, hidden, self.index)
 
     def plain_title(self, info: _Info) -> str:
         if info.plain_title:
@@ -668,8 +762,8 @@ class Redactor:
                     info = self._info(str(value[key]))
                     hidden += self._hidden(info)
                     if info.wording_source == HAND_TYPED and not self._own(info):
-                        hidden += [t for t in (info.title, info.summary, info.body) if t]
-            value["reason"] = scrub(value["reason"], hidden)
+                        hidden += info.words
+            value["reason"] = scrub(value["reason"], hidden, self.index)
         if "source_clause" in value:
             value["source_clause"] = self._clause(
                 value.get("source_object_id"), value["source_clause"]

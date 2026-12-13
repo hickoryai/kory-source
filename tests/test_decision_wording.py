@@ -584,3 +584,77 @@ def test_written_plain_text_never_repeats_a_persons_words(world):
     )
     [seen] = present(reg.db, [reg.get(world["hand"])], Viewer(frozenset({OTHER})))
     assert not leaks(seen) and HIDDEN in seen["plain_summary"]
+
+
+def test_scrub_hides_quotations_that_wrap_and_short_line_block_quotes():
+    assert HIDDEN in scrub('She said "one two\nthree four five".', [])
+    assert "three" not in scrub('She said "one two\nthree four five".', [])
+    block = scrub("Notes:\n> one\n> two\n> three\nDone.", [])
+    assert HIDDEN in block and "two" not in block and block.endswith("Done.")
+
+
+def test_callers_cannot_write_plain_text(world):
+    reg = world["reg"]
+    out = asyncio.run(
+        reg.put_object(
+            {
+                "kind": "decision",
+                "title": "Internal note",
+                "body": "Internal note.",
+                "plain_summary": f"Secret {CANARY}",
+                "repo": REPO,
+                "session": "sess-2",
+                "branch": "feat/note",
+            },
+            PERSON,
+        )
+    )
+    assert out["object"]["plain_summary"] == ""
+    assert "plain_summary" in out["ignored_fields"]
+
+
+def test_an_unlinked_copy_of_a_persons_words_is_hidden(world):
+    reg = world["reg"]
+    other = Viewer(frozenset({OTHER}))
+    copy = asyncio.run(
+        reg.put_object(
+            {
+                "kind": "decision",
+                "title": "Unlinked copy",
+                "body": f"Rule: keep the {CANARY} for every release cycle.",
+                "repo": REPO,
+                "session": "sess-3",
+                "branch": "feat/copy",
+            },
+            Actor("agent", "a", "m", owner=TYPIST),
+        )
+    )["object"]
+    [seen] = present(reg.db, [reg.get(copy["id"])], other)
+    assert HIDDEN in seen["body"] and not leaks(seen)
+    [mine] = present(reg.db, [reg.get(copy["id"])], Viewer(frozenset({TYPIST})))
+    assert CANARY in mine["body"]
+    # Words found only in a hand-typed record's alternatives, copied into plain text.
+    alt = "ship the amber gauge rollout on fridays only"
+    reg.db.execute(
+        "UPDATE registry_decisions SET alternatives = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (json.dumps([alt]), world["spare"]),
+    )
+    reg.db.execute(
+        "UPDATE registry_decisions SET plain_summary = ? WHERE id = ?",
+        (f"Option: {alt}.", copy["id"]),
+    )
+    [seen] = present(reg.db, [reg.get(copy["id"])], other)
+    assert "amber gauge" not in json.dumps(seen) and HIDDEN in seen["plain_summary"]
+
+
+def test_search_counts_and_pages_only_what_the_reader_can_see(world):
+    reg = world["reg"]
+    other = Viewer(frozenset({OTHER}))
+    # "harbor" appears only in the person's words and the bot's copies of them.
+    assert reg.search_count("harbor", viewer=other) == 0
+    assert reg.search_page("harbor", viewer=other, limit=1) == ([], False)
+    assert reg.search_count("harbor", viewer=Viewer(frozenset({TYPIST}))) >= 2
+    # The bot record is still found by its own public words.
+    page, more = reg.search_page("stays fixed", viewer=other, limit=1)
+    assert [row["id"] for row in page] == [world["bot"]] and more is False
+    assert reg.search_count("stays fixed", viewer=other) == 1
