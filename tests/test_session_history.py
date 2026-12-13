@@ -506,6 +506,8 @@ def test_apply_defers_only_unresolved_transcript_and_resumes(setup, monkeypatch,
         assert "private model reply" not in output.out + output.err
     [decision] = registry._select("source_system = 'kory_code_session'")
     assert decision["model"] == "test/available"
+    assert decision["plain_title"] == "Keep the format people can use"
+    assert decision["plain_summary"] == "Use a layout that works with the older format."
     run_id = classifier.import_run_id
     run = ImportRuns(registry).get(run_id)
     assert run["status"] == "incomplete"

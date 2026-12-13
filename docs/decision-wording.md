@@ -19,43 +19,35 @@ Migration `017_decision_wording.sql` adds four columns to `registry_decisions`:
 
 | Column | Meaning |
 | --- | --- |
-| `plain_title`, `plain_summary` | What the decision is, in plain words. The import job fills them. Callers of `put_decision` and source imports cannot set them directly. Written plain text is still scrubbed of people's words. |
+| `plain_title`, `plain_summary` | What the decision is, in plain words. The creating session sends both with `put_decision`. LLM extractors return both with the extracted decision. Written plain text is still scrubbed of people's words. |
 | `wording_source` | `hand_typed`, `prompt_answer` or `bot_steering`. Empty means not classified yet. An empty value reads as `hand_typed` with no typist, which nobody may read. |
 | `typed_by` | The typist of a `hand_typed` record, in lower case. Returned only to that person. |
 
-Until a plain title and summary are written, the plain wording shows
-`A decision recorded on <date>` (or `A recorded decision` if undated) and
-`A plain summary has not been written yet.` Editing the original title, summary,
-or body clears both plain fields in the same write.
+Until a plain title and summary are written, others see
+`A decision recorded on <date>` and `A plain summary has not been written yet.`
+They never see the hand-typed wording instead.
 
-## Generating plain summaries
+## Writing and filling plain wording
 
-Run `python -m mira.registry.plain_summaries run --apply` as the last step of
-the registry import job, after owner corrections. In grouped source imports,
-select `plain_summaries` for the import operator. It runs after the other
-selected sources. Live decisions are picked up by the next import pass.
+Send `plain_title` and `plain_summary` alongside the existing decision fields.
+Use one line and at most 70 characters for the title and at most 320 characters
+for the summary. Paraphrase the decision without copying four consecutive words
+of its hand-typed wording. A supplied pair must pass validation for the write
+to succeed. Older clients can omit the pair.
 
-| Import job setting | Behavior |
-| --- | --- |
-| `REGISTRY_PLAIN_SUMMARIES` | Enables the pass. Defaults to off. |
-| `REGISTRY_PLAIN_SUMMARIES_HAND_TYPED` | Includes classified hand-typed decisions, in separate batches. Defaults to off and requires the main switch. |
-| `REGISTRY_PLAIN_SUMMARY_MODEL` | Selects the seat model using the router's advertised model ID. Falls back to `REGISTRY_EXTRACTION_MODEL`, then the indexing model, then the configured model. |
-| `REGISTRY_PLAIN_SUMMARY_MAX_CALLS` | Limits each pass to 40 calls by default. |
-| `REGISTRY_PLAIN_SUMMARY_BUDGET_SECONDS` | Limits each pass to 900 seconds by default. |
+Registry import operators can fill missing summaries through two MCP tools.
+The registry JWT issuer must sign a subject that the deployment lists under
+`import_operators`. Repository-scoped tokens cannot call these tools.
 
-The admitted import worker answers one batch at a time. Recent edits go first,
-followed by the oldest decisions without summaries. A failed item gets one
-retry. After two failures for the same wording and prompt version, it waits
-24 hours before it is eligible again. An incomplete pass exits with status 1.
-Run `python -m mira.registry.plain_summaries report` to see the latest coverage
-counts and most common error codes.
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `list_missing_plain_summaries` | Optional `after` cursor and integer `limit` from 1 to 50 (default 50) | Items in decision ID order with `id`, `wording_source`, `original_wording`, `plain_title` and `plain_summary`. Pass back `next_cursor` as `after` to continue. A null cursor ends the walk. |
+| `set_decision_plain_summary` | `decision_id`, `plain_title` and `plain_summary` | Fills the pair against the current original wording. An identical retry succeeds. |
 
-When hand-typed generation is enabled, its input is sent to the configured
-import worker. Those traces carry the instructions, item ids, text hashes and
-lengths, model, token usage, and outcome counts. Bot and prompt-answer traces
-also carry their prompts. None of the traces record model replies. The import
-job deletes the work row when it reads the reply or failure. At the start of
-each pass it also removes failed and expired rows left behind by earlier runs.
+These tools cover the admitted corpus and decisions created directly in the
+registry on the same deployment. Only the operator list returns the original
+hand-typed wording for this backfill. The setter leaves the original fields and
+their visibility unchanged.
 
 ## Who reads a person's words
 

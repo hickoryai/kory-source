@@ -266,11 +266,6 @@ async def _process_item(
         error = await _complete_item(http, source, complete, item, worker)
         if outages is not None:
             outages.note(error)
-    except Exception:
-        if not item.get("plain_summary"):
-            raise
-        # An exception from a seat adapter can contain its input or output.
-        await _answer(http, source, item["work_id"], {"error": "workstation_outage"}, worker)
     finally:
         logger.info(
             "auto review relay request=%s work=%s close=%s seconds=%.3f",
@@ -291,7 +286,6 @@ async def _complete_item(
     """Run one call and answer it. Returns the error code sent, or ""."""
     body = item.get("body") or {}
     timeout = float(item.get("timeout_seconds") or 30) + 30
-    plain_summary = item.get("plain_summary") is True
     try:
         status_code, payload = await complete(body, timeout)
     except httpx.TimeoutException:
@@ -307,7 +301,7 @@ async def _complete_item(
             {
                 "error": "workstation_outage",
                 "actual_model": "unknown",
-                "detail": "" if plain_summary else _failure_detail(type(exc).__name__, str(exc)),
+                "detail": _failure_detail(type(exc).__name__, str(exc)),
             },
             worker,
         )
@@ -332,7 +326,7 @@ async def _complete_item(
             {
                 "error": error,
                 "actual_model": str(payload.get("actual_model") or "unknown"),
-                "detail": "" if plain_summary else _failure_detail(f"http {status_code}", specific),
+                "detail": _failure_detail(f"http {status_code}", specific),
             },
             worker,
         )
@@ -351,18 +345,15 @@ async def _complete_item(
             worker,
         )
         return ""
-    result = {
-        "text": str(payload.get("text") or ""),
-        "actual_model": str(payload.get("actual_model") or "unknown"),
-        "conversation": payload.get("conversation"),
-    }
-    if plain_summary:
-        result["usage"] = payload.get("usage")
     await _answer(
         http,
         source,
         item["work_id"],
-        result,
+        {
+            "text": str(payload.get("text") or ""),
+            "actual_model": str(payload.get("actual_model") or "unknown"),
+            "conversation": payload.get("conversation"),
+        },
         worker,
     )
     return ""

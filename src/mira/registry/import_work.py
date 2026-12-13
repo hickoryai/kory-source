@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 import uuid
 from typing import Any
@@ -22,25 +21,10 @@ _DETAIL_CHARS = 500
 EXTRACTOR = "kory-source.decision-llm"
 CORRECTION_EXTRACTOR = "kory-source.owner-corrections"
 CORRECTION_SYSTEM = "owner_corrections"
-PLAIN_SUMMARY_SYSTEM = "plain_summaries"
-PLAIN_SUMMARY_EXTRACTOR = "kory-source.plain-summaries"
-_SUMMARY_RUNS = "SELECT run_id FROM registry_import_runs WHERE source_system = 'plain_summaries'"
-_ENABLED = {"1", "true", "yes", "on"}
 
 
 def correction_stream(corpus_id: str) -> str:
     return f"{CORRECTION_SYSTEM}:{corpus_id}"
-
-
-def plain_summary_stream(corpus_id: str) -> str:
-    return f"{PLAIN_SUMMARY_SYSTEM}:{corpus_id}"
-
-
-def plain_summaries_enabled(*, hand_typed: bool = False) -> bool:
-    return os.environ.get("REGISTRY_PLAIN_SUMMARIES", "").strip().lower() in _ENABLED and (
-        not hand_typed
-        or os.environ.get("REGISTRY_PLAIN_SUMMARIES_HAND_TYPED", "").strip().lower() in _ENABLED
-    )
 
 
 def _worker_detail(raw: str | None) -> str:
@@ -77,11 +61,9 @@ class ImportWorkStore:
         self.registry = registry
         self.db = registry.db
 
-    def get(self, work_id: str, *, lock: bool = False) -> dict | None:
-        suffix = " FOR UPDATE" if lock and self.db.server else ""
+    def get(self, work_id: str) -> dict | None:
         rows = self.db.execute(
-            f"SELECT {', '.join(_COLUMNS)} FROM registry_import_work WHERE id = ?{suffix}",
-            (work_id,),
+            f"SELECT {', '.join(_COLUMNS)} FROM registry_import_work WHERE id = ?", (work_id,)
         )
         return dict(zip(_COLUMNS, rows[0], strict=True)) if rows else None
 
@@ -102,7 +84,6 @@ class ImportWorkStore:
         if not runs:
             return False
         corpus, version, status, stream, principal, extractor, model, source = runs[0]
-        body = json.loads(row["body_json"])
         if source == "slack":
             channel_scope = stream.rsplit(":", 2)
             in_scope = (
@@ -112,10 +93,6 @@ class ImportWorkStore:
             )
         elif source == CORRECTION_SYSTEM:
             in_scope = stream == correction_stream(corpus) and policy.owner_corrections != "off"
-        elif source == PLAIN_SUMMARY_SYSTEM:
-            # Enablement is on the import job. The worker checks its admitted
-            # stream, just as it does for the other import sources.
-            in_scope = stream == plain_summary_stream(corpus)
         elif source == "session_history":
             in_scope = (
                 stream.startswith("session:")
@@ -125,6 +102,7 @@ class ImportWorkStore:
             in_scope = stream.startswith("repository:") and policy.admits_repository(
                 stream.removeprefix("repository:")
             )
+        body = json.loads(row["body_json"])
         allow_model_fallback = body.get("allow_model_fallback") is True
         model_matches = body.get("model") == model or (
             allow_model_fallback
@@ -140,11 +118,7 @@ class ImportWorkStore:
                 m.key == principal and (not m.expires_at or m.expires_at > time.time())
                 for m in policy.import_operators
             )
-            and extractor
-            == {
-                CORRECTION_SYSTEM: CORRECTION_EXTRACTOR,
-                PLAIN_SUMMARY_SYSTEM: PLAIN_SUMMARY_EXTRACTOR,
-            }.get(source, EXTRACTOR)
+            and extractor == (CORRECTION_EXTRACTOR if source == CORRECTION_SYSTEM else EXTRACTOR)
             and (not allow_model_fallback or source == "session_history")
             and model_matches
         )
@@ -188,11 +162,11 @@ class ImportWorkStore:
         )
         return work_id
 
-    def expire(self, row: dict, now: float, *, retry: bool = True) -> None:
+    def expire(self, row: dict, now: float) -> None:
         if row["deadline_at"] <= now:
             code = "no_worker_before_deadline" if not row["attempt"] else "import_deadline"
         elif row["state"] == "leased" and row["lease_until"] <= now:
-            if retry and row["attempt"] < 2:
+            if row["attempt"] < 2:
                 self.db.execute(
                     "UPDATE registry_import_work SET state = 'pending' WHERE id = ? AND state = 'leased' AND attempt = ?",
                     (row["id"], row["attempt"]),
@@ -220,8 +194,7 @@ class ImportWorkStore:
             )
             self.db.execute(
                 "UPDATE registry_import_work SET state = 'failed', error_code = 'timeout' "
-                "WHERE state = 'leased' AND lease_until <= ? "
-                f"AND (attempt >= 2 OR run_id IN ({_SUMMARY_RUNS}))",
+                "WHERE state = 'leased' AND lease_until <= ? AND attempt >= 2",
                 (now,),
             )
             self.db.execute(
@@ -244,7 +217,6 @@ class ImportWorkStore:
             streams += tuple("session:" + subject for subject in policy.session_subjects)
             if policy.owner_corrections != "off":
                 streams += (correction_stream(policy.corpus_id),)
-            streams += (plain_summary_stream(policy.corpus_id),)
             if not operators or not streams:
                 return None
 
@@ -257,7 +229,7 @@ class ImportWorkStore:
                 + " FROM registry_import_work w JOIN registry_import_runs r ON r.run_id = w.run_id "
                 "WHERE w.state = 'pending' AND w.corpus_id = ? AND w.policy_sha256 = ? "
                 "AND r.corpus_id = w.corpus_id AND r.policy_version = ? AND r.status = 'running' "
-                "AND r.extractor IN (?, ?, ?) "
+                "AND r.extractor IN (?, ?) "
                 f"AND r.operator_principal IN ({marks(operators)}) AND r.stream IN ({marks(streams)}) "
                 "ORDER BY w.created_at, w.id LIMIT 1",
                 (
@@ -266,7 +238,6 @@ class ImportWorkStore:
                     policy.policy_version,
                     EXTRACTOR,
                     CORRECTION_EXTRACTOR,
-                    PLAIN_SUMMARY_EXTRACTOR,
                     *operators,
                     *streams,
                 ),
@@ -290,24 +261,22 @@ class ImportWorkStore:
                 "run_id": row["run_id"],
                 "body": body,
                 "timeout_seconds": max(1, lease - now - 30),
-                "plain_summary": self._is_summary(row),
             }
         return None
 
     def answer(self, wire_id: str, payload: dict) -> bool:
         work_id, _, attempt = wire_id.partition(":")
         with self.db.transaction():
-            row = self.get(work_id, lock=True)
+            row = self.get(work_id)
             if row is None or not self.admitted(row):
                 return False
-            summary = self._is_summary(row)
-            self.expire(row, time.time(), retry=not summary)
+            self.expire(row, time.time())
             row = self.get(work_id)
             if row is None or row["state"] != "leased" or str(row["attempt"]) != attempt:
                 return False
             error = payload.get("error", "")
             state = "failed" if error else "answered"
-            if error == "timeout" and row["attempt"] < 2 and not summary:
+            if error == "timeout" and row["attempt"] < 2:
                 state = "pending"
             params = (state, json.dumps(payload), error, work_id, row["attempt"])
             if self.db.mysql:
@@ -323,36 +292,7 @@ class ImportWorkStore:
             )
             return bool(rows)
 
-    def _is_summary(self, row: dict) -> bool:
-        return bool(self.db.execute(_SUMMARY_RUNS + " AND run_id = ?", (row["run_id"],)))
-
-    def sweep_plain_summaries(self, corpus_id: str) -> None:
-        self.db.execute(
-            "DELETE FROM registry_import_work WHERE corpus_id = ? "
-            f"AND run_id IN ({_SUMMARY_RUNS}) AND (state = 'failed' OR deadline_at <= ?)",
-            (corpus_id, time.time()),
-        )
-
-    def _summary_result(self, work_id: str) -> dict | None:
-        from mira.llm.kory import RouterTransportError
-
-        with self.db.transaction():
-            row = self.get(work_id, lock=True)
-            if row is not None and self.admitted(row):
-                self.expire(row, time.time(), retry=False)
-                row = self.get(work_id)
-                if row is not None and row["state"] not in {"answered", "failed"}:
-                    return None
-            else:
-                row = None
-            # Consume the terminal row atomically with reading it. Delivery
-            # errors leave no prompt or reply for a later import to inspect.
-            self.db.execute("DELETE FROM registry_import_work WHERE id = ?", (work_id,))
-        if row is None or row["state"] == "failed":
-            raise RouterTransportError("plain summary work failed", kind="router_failed")
-        return json.loads(row["result_json"])
-
-    def transport(self, run_id: str, corpus_id: str, deadline, *, plain_summary: bool = False):
+    def transport(self, run_id: str, corpus_id: str, deadline):
         async def complete(request: dict) -> dict:
             from mira.llm.kory import RouterTransportError
 
@@ -366,19 +306,11 @@ class ImportWorkStore:
             )
             try:
                 while True:
-                    if plain_summary:
-                        result = self._summary_result(work_id)
-                        if result is not None:
-                            return result
-                        await asyncio.sleep(POLL_SECONDS)
-                        continue
                     row = self.get(work_id)
                     if row is None or not self.admitted(row):
                         raise RouterTransportError("import admission revoked", kind="router_failed")
                     self.expire(row, time.time())
                     row = self.get(work_id)
-                    if row is None:
-                        raise RouterTransportError("import work disappeared", kind="router_failed")
                     if row["state"] == "answered":
                         return json.loads(row["result_json"])
                     if row["state"] == "failed":
@@ -396,12 +328,9 @@ class ImportWorkStore:
                         raise RouterTransportError(message, kind=kind)
                     await asyncio.sleep(POLL_SECONDS)
             finally:
-                if plain_summary:
-                    self.db.execute("DELETE FROM registry_import_work WHERE id = ?", (work_id,))
-                else:
-                    self.db.execute(
-                        "UPDATE registry_import_work SET state = 'failed', error_code = 'waiter_ended' WHERE id = ? AND state IN ('pending', 'leased')",
-                        (work_id,),
-                    )
+                self.db.execute(
+                    "UPDATE registry_import_work SET state = 'failed', error_code = 'waiter_ended' WHERE id = ? AND state IN ('pending', 'leased')",
+                    (work_id,),
+                )
 
         return complete

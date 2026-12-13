@@ -19,8 +19,9 @@ or usernames:
   signs the server-resolved owner UUID there; a direct caller's ``sub`` is its
   own issued identity.
 - ``dashboard-account``: the dashboard's numeric account id.
-- ``operator``: an import job's configured identity
-  (``REGISTRY_IMPORT_OPERATOR``, set by the deployment, never by a request).
+- ``operator``: an import job's configured identity (``REGISTRY_IMPORT_OPERATOR``)
+  or the verified JWT subject calling a decision backfill tool. Both must be
+  listed by the deployment.
 
 A deployment that admits every signed-in dashboard account as a reader sets
 ``readers_all_dashboard_accounts: true`` in the policy (default ``false``).

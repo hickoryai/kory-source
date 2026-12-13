@@ -442,6 +442,8 @@ class Candidate:
     extractor_model: str = ""
     extractor_name: str = ""
     extractor_version: str = ""
+    plain_title: str = ""
+    plain_summary: str = ""
 
 
 def extract_decisions(text: str) -> list[Candidate]:
@@ -598,6 +600,7 @@ def materialize(
     ``touch_text`` names paths and concepts to attach. It does not replace
     the stored quote.
     """
+    from mira.registry import plain_text, wording
     from mira.registry.attribution import tool_attribution
     from mira.registry.authority import classify
     from mira.registry.model import Actor
@@ -611,6 +614,8 @@ def materialize(
     tier, reasons = classify(author=author_row, director=director.row() if director else None)
     values = author.values if author else {}
     source_author = values.get("original_identity") or ""
+    wording_store = wording.Store(registry.db)
+    revision = wording_store.revisions([evidence_id]).get(evidence_id)
 
     def retain_source_provenance(obj: dict, decision_time: float) -> None:
         """Backfill source facts without changing lifecycle decisions.
@@ -694,6 +699,18 @@ def materialize(
             "scope": "repo" if item_repo else "org",
             "source_url": link,
         }
+        plain = {}
+        if cand.plain_title or cand.plain_summary:
+            private = (cand.quote,) if wording_store.words(revision, cand.section).human else ()
+            try:
+                plain = plain_text.validate(
+                    {"plain_title": cand.plain_title, "plain_summary": cand.plain_summary},
+                    private=private,
+                )
+            except RegistryError:
+                counts["extraction_errors"] += 1
+                continue
+            item.update(plain)
         if ticket:
             item["ticket"] = ticket
         extractor = cand.extractor_name or EXTRACTOR
@@ -863,6 +880,7 @@ def materialize(
                         "repo": item_repo,
                         "scope": "repo" if item_repo else "org",
                         "source_url": link,
+                        **plain,
                     }
                 ],
                 actor,

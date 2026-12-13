@@ -412,8 +412,14 @@ def test_the_typist_reads_their_own_words_in_the_api(world):
     assert other["original_text"] == "" and other["original_text_hidden"] is True
 
 
-def _token(owner: str = "") -> str:
-    claims = {"kind": "agent", "sub": "agent-x", "model": "model-x", "exp": int(time.time() + 600)}
+def _token(owner: str = "", **extra) -> str:
+    claims = {
+        "kind": "agent",
+        "sub": "agent-x",
+        "model": "model-x",
+        "exp": int(time.time() + 600),
+        **extra,
+    }
     if owner:
         claims["owner"] = owner
     return jwt.encode(claims, SECRET, algorithm="HS256")
@@ -466,6 +472,14 @@ def _tool_cases(w) -> dict[str, list[dict]]:
             }
         ],
         "search_decisions": [{"query": CANARY}, {"query": "release cycle"}, {}],
+        "list_missing_plain_summaries": [{}],
+        "set_decision_plain_summary": [
+            {
+                "decision_id": h,
+                "plain_title": "Regular releases",
+                "plain_summary": "Keep the schedule.",
+            }
+        ],
         "get_live_decisions": [{"query": "release"}, {"ids": [h, b]}],
         "save_pair_comparison": [
             {**pair, "subject_id": h, "verdict": "same", "reason": f'Both say "{TYPED}"'}
@@ -593,24 +607,94 @@ def test_scrub_hides_quotations_that_wrap_and_short_line_block_quotes():
     assert block == f"Notes:\n{HIDDEN}\nDone."
 
 
-def test_callers_cannot_write_plain_text(world):
+def test_creating_session_writes_plain_text_and_keeps_original_private(world):
     reg = world["reg"]
-    out = asyncio.run(
-        reg.put_object(
-            {
-                "kind": "decision",
-                "title": "Internal note",
-                "body": "Internal note.",
-                "plain_summary": f"Secret {CANARY}",
-                "repo": REPO,
-                "session": "sess-2",
-                "branch": "feat/note",
-            },
-            PERSON,
-        )
+    _, client = _client(reg)
+    tok = _token(sub=TYPIST, kind="human")
+    args = {
+        "title": TYPED,
+        "body": TYPED,
+        "repo": REPO,
+        "session": "sess-2",
+        "branch": "feat/note",
+    }
+    ids = reg.db.execute("SELECT id FROM registry_decisions")
+    for bad in (
+        {"plain_summary": "Only one field."},
+        {"plain_title": "Two\nlines", "plain_summary": "Keep the current schedule."},
+        {"plain_title": "a" * 71, "plain_summary": "Keep the current schedule."},
+        {"plain_title": "Release schedule", "plain_summary": "a" * 321},
+        {"plain_title": "VIOLET—harbor lantern", "plain_summary": "Protocol. Keep the schedule."},
+    ):
+        error = _tool(client, tok, "put_decision", args | bad)
+        assert error["isError"] and "plain_" in error["content"][0]["text"]
+        assert not leaks(error)
+        assert reg.db.execute("SELECT id FROM registry_decisions") == ids
+    result = _tool(
+        client,
+        tok,
+        "put_decision",
+        args
+        | {
+            "plain_title": "Release schedule",
+            "plain_summary": "Keep releasing on the same schedule.",
+        },
     )
-    assert out["object"]["plain_summary"] == ""
-    assert "plain_summary" in out["ignored_fields"]
+    assert not result["isError"]
+    row = result["structuredContent"]["object"]
+    assert row["plain_title"] == "Release schedule"
+    assert row["plain_summary"] == "Keep releasing on the same schedule."
+    assert reg.get(row["id"])["body"] == TYPED
+    assert not leaks(present(reg.db, reg.get(row["id"]), NOBODY))
+
+
+def test_only_the_verified_operator_can_page_and_fill_missing_plain_text(world, monkeypatch):
+    from tests import registry_policy as rp
+
+    reg = world["reg"]
+    _, client = _client(reg)
+    operator = _token(sub=rp.OPERATOR)
+    args = {
+        "decision_id": world["hand"],
+        "plain_title": "Schedule for releases",
+        "plain_summary": "Keep the same timing each time.",
+    }
+    before = reg.get(world["hand"])
+    with rp.policy():
+        monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
+        for outsider in (_token(rp.OPERATOR), _token(sub=rp.OPERATOR, repos=[REPO])):
+            assert _tool(client, outsider, "list_missing_plain_summaries", {})["isError"]
+            assert _tool(client, outsider, "set_decision_plain_summary", args)["isError"]
+        cursor = ""
+        items = []
+        while cursor is not None:
+            result = _tool(
+                client, operator, "list_missing_plain_summaries", {"limit": 1, "after": cursor}
+            )
+            assert not result["isError"]
+            page = result["structuredContent"]
+            assert len(page["items"]) <= 1
+            items.extend(page["items"])
+            cursor = page["next_cursor"]
+        assert [row["id"] for row in items] == sorted({row["id"] for row in items})
+        row = next(row for row in items if row["id"] == world["hand"])
+        assert row["wording_source"] == HAND_TYPED
+        assert row["original_wording"]["body"] == before["body"]
+        invalid = args | {"plain_summary": CANARY}
+        assert _tool(client, operator, "set_decision_plain_summary", invalid)["isError"]
+        assert not _tool(client, operator, "set_decision_plain_summary", args)["isError"]
+        assert not _tool(client, operator, "set_decision_plain_summary", args)["isError"]
+        assert _tool(
+            client,
+            operator,
+            "set_decision_plain_summary",
+            args | {"plain_title": "Different title"},
+        )["isError"]
+    after = reg.get(world["hand"])
+    assert after == before | {
+        "plain_title": args["plain_title"],
+        "plain_summary": args["plain_summary"],
+    }
 
 
 def test_an_unlinked_copy_of_a_persons_words_is_hidden(world):

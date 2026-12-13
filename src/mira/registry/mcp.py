@@ -23,7 +23,7 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
 from mira.registry import agent_network
-from mira.registry.access import AccessDenied, context_for_actor
+from mira.registry.access import AccessDenied, context_for_actor, operator_context
 from mira.registry.auth import AuthError, verify_header
 from mira.registry.decision_evidence import (
     CLAIM,
@@ -51,6 +51,7 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
 _BOOL = {"type": "boolean"}
+_BACKFILL_TOOLS = {"list_missing_plain_summaries", "set_decision_plain_summary"}
 _PAIR_ID = {"type": "string", "minLength": 1}
 _PAIR_REVISION = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
 _PAIR_PROPERTIES = {
@@ -93,6 +94,16 @@ TOOLS = [
             "title": _STR,
             "summary": _STR,
             "body": {"type": "string", "description": "The full statement."},
+            "plain_title": {
+                "type": "string",
+                "maxLength": 70,
+                "description": "One-line plain title.",
+            },
+            "plain_summary": {
+                "type": "string",
+                "maxLength": 320,
+                "description": "What it says, in plain words.",
+            },
             "scope": {"type": "string", "enum": ["repo", "org"]},
             "repo": {"type": "string", "description": "owner/name of the branch's repository."},
             "session": _STR,
@@ -111,6 +122,22 @@ TOOLS = [
             },
         },
         ["title", "session", "branch", "repo"],
+    ),
+    _tool(
+        "list_missing_plain_summaries",
+        "Import operators only. Page through decisions missing a plain summary, with their original wording.",
+        {"after": _STR, "limit": {"type": "integer", "minimum": 1, "maximum": 50}},
+        [],
+    ),
+    _tool(
+        "set_decision_plain_summary",
+        "Import operators only. Fill a decision's plain wording while preserving its original wording.",
+        {
+            "decision_id": _STR,
+            "plain_title": {"type": "string", "maxLength": 70},
+            "plain_summary": {"type": "string", "maxLength": 320},
+        },
+        ["decision_id", "plain_title", "plain_summary"],
     ),
     _tool(
         "search_decisions",
@@ -369,6 +396,22 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
         return await asyncio.to_thread(agent_network.call_tool, name, args, actor)
     reg = get_registry()
     assert reg is not None
+    if name in _BACKFILL_TOOLS:
+        from mira.registry import decision_backfill
+
+        # The signed token's subject must be named by the live operator policy.
+        operator = operator_context(actor.sub)
+        if name == "list_missing_plain_summaries":
+            return await asyncio.to_thread(
+                decision_backfill.list_missing,
+                reg,
+                operator,
+                after=args.get("after", ""),
+                limit=args.get("limit", decision_backfill.MAX_PAGE),
+            )
+        return await asyncio.to_thread(
+            decision_backfill.set_plain, reg, operator, args["decision_id"], args
+        )
     # Re-derived per call from current policy, so a removed member's old token stops working.
     access = context_for_actor(actor)
     if name == "ask_source_question":
@@ -548,6 +591,9 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name in agent_network.TOOL_NAMES and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot use the agent network"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+        if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
+            text = "a repository-scoped credential cannot backfill decision wording"
+            return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         try:
             evidence = _tool_evidence(name, params, actor, claims)
             value = await call_tool(name, params.get("arguments") or {}, actor, evidence)
@@ -564,7 +610,8 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
             from mira.registry import freshness, get_registry
 
             payload.update(freshness.for_context(get_registry(), context_for_actor(actor)))
-        payload = await asyncio.to_thread(_present, payload, actor)
+        if name != "list_missing_plain_summaries":
+            payload = await asyncio.to_thread(_present, payload, actor)
         return _result(
             msg_id,
             {

@@ -177,8 +177,9 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
     store = _store()
     worker = worker_id(request)
     imports = _import_store() if work_id.startswith("iw_") else None
-    work = None if imports is not None else store.get_work(work_id)
-    if work is None and imports is None:
+    is_import = imports is not None
+    work = None if is_import else store.get_work(work_id)
+    if work is None and not is_import:
         return _error(404, "work_not_found", "No such work item.")
     try:
         raw = await request.json()
@@ -196,7 +197,7 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
             failure["detail"] = raw["detail"]
         accepted = (
             imports.answer(work_id, failure)
-            if imports is not None
+            if is_import
             else store.answer_work(
                 work_id,
                 actual_model=str(raw.get("actual_model") or "unknown"),
@@ -205,7 +206,7 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
             )
         )
         content: dict[str, Any] = {"work_id": work_id, "state": "failed", "error": code}
-    elif work is not None and (work.is_close or raw.get("state") == "closed"):
+    elif not is_import and (work.is_close or raw.get("state") == "closed"):
         accepted = store.answer_work(
             work_id, state=str(raw.get("state") or "closed"), worker=worker
         )
@@ -228,25 +229,9 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
         conversation = raw.get("conversation")
         if conversation is not None and not isinstance(conversation, dict):
             return _error(422, "invalid_request", "conversation must be an object.")
-        reply: dict[str, Any] = {"text": text, "actual_model": actual}
-        if isinstance(raw.get("usage"), dict):
-            reply["usage"] = {
-                key: value
-                for key, value in raw["usage"].items()
-                if key
-                in {
-                    "input_tokens",
-                    "output_tokens",
-                    "prompt_tokens",
-                    "completion_tokens",
-                    "total_tokens",
-                }
-                and type(value) is int
-                and value >= 0
-            }
         accepted = (
-            imports.answer(work_id, reply)
-            if imports is not None
+            imports.answer(work_id, {"text": text, "actual_model": actual})
+            if is_import
             else store.answer_work(
                 work_id, text=text, actual_model=actual, conversation=conversation, worker=worker
             )
@@ -254,8 +239,6 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
         content = {"work_id": work_id, "state": "answered"}
     if not accepted:
         return _error(409, "work_not_pending", "This work item is no longer waiting for an answer.")
-    if imports is not None:
-        row = imports.get(work_id.partition(":")[0])
-        if row is not None:
-            content["state"] = row["state"]
+    if is_import:
+        content["state"] = imports.get(work_id.partition(":")[0])["state"]
     return JSONResponse(content)

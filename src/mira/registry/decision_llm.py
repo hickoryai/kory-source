@@ -31,7 +31,8 @@ from mira.registry.decision_passages import Passage
 from mira.registry.imports import Candidate
 
 EXTRACTOR = "kory-source.decision-llm"
-EXTRACTOR_VERSION = "3"
+EXTRACTOR_VERSION = "4"
+_LEGACY_WORDING_VERSION = "3"
 # Keep a call large enough to amortize a seat, while retaining a firm prompt
 # bound.  The character bound is deliberately independent of JSON escaping;
 # passages themselves are the untrusted, bounded unit here.
@@ -56,7 +57,11 @@ must contain: id (copied exactly), is_decision (boolean), statement (string), qu
 summarizes the choice, quote is a nonempty VERBATIM substring of that passage
 including original whitespace/escaping, and rationale explains its support.
 For a non-decision use empty statement and quote. Do not normalize quotes,
-invent provenance, or combine evidence across passages. Return JSON only."""
+invent provenance, or combine evidence across passages. For each decision include
+plain_title (one line, at most 70 characters) and plain_summary (at most 320 characters).
+Explain the choice in everyday words. Never copy four consecutive words from the
+passage into those fields. For a non-decision leave the plain fields empty.
+Return JSON only."""
 
 
 def passage_hash(text: str) -> str:
@@ -235,14 +240,24 @@ class DecisionClassifier:
         return EXTRACTOR_VERSION
 
     def _cached(self, text: str) -> dict | None:
+        digest = passage_hash(text)
+        current = self._cache_version
+        # Existing classifications can still materialize their original
+        # decisions. A cache hit never triggers a wording backfill call.
+        prior = (
+            current.replace("4", _LEGACY_WORDING_VERSION, 1)
+            if EXTRACTOR_VERSION == "4"
+            else current
+        )
         rows = self.registry.db.execute(
             "SELECT result_json FROM registry_decision_classifications WHERE corpus_id = ? "
-            "AND passage_sha256 = ? AND extractor_version = ? AND model = ?",
-            (self.corpus_id, passage_hash(text), self._cache_version, self.model),
+            "AND passage_sha256 = ? AND extractor_version IN (?, ?) AND model = ? "
+            "ORDER BY CASE WHEN extractor_version = ? THEN 0 ELSE 1 END LIMIT 1",
+            (self.corpus_id, digest, current, prior, self.model, current),
         )
         result = json.loads(rows[0][0]) if rows else None
         if result is not None:
-            self.classification_outcomes[passage_hash(text)] = result
+            self.classification_outcomes[digest] = result
         return result
 
     def pending(
@@ -628,6 +643,8 @@ class DecisionClassifier:
                     else self.model,
                     extractor_name=EXTRACTOR,
                     extractor_version=EXTRACTOR_VERSION,
+                    plain_title=result.get("plain_title", ""),
+                    plain_summary=result.get("plain_summary", ""),
                 )
             )
         return out
@@ -659,7 +676,16 @@ class DecisionClassifier:
                 "confidence": 0.0,
                 "rejection": "non_verbatim_or_empty_support",
             }
-        return {
+        from mira.registry import plain_text
+        from mira.registry.model import RegistryError
+
+        plain = {}
+        if result["is_decision"]:
+            try:
+                plain = plain_text.validate(result, private=(result["quote"],), required=True)
+            except RegistryError as exc:
+                raise ValueError(str(exc)) from None
+        return plain | {
             key: result[key]
             for key in ("is_decision", "statement", "quote", "rationale", "confidence")
         }

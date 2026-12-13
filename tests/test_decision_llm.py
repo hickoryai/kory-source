@@ -52,6 +52,8 @@ class FakeProvider(KoryProvider):
                     {
                         "id": p["id"],
                         "is_decision": "Ordinary" not in p["text"],
+                        "plain_title": "Keep the format people can use",
+                        "plain_summary": "Use a layout that works with the older format.",
                         "statement": "Use the compatible layout."
                         if "Ordinary" not in p["text"]
                         else "",
@@ -143,7 +145,7 @@ def test_fallback_rows_record_the_serving_model_and_keep_the_requested_key(tmp_p
         (
             "sample",
             decision_llm.passage_hash(legacy.text),
-            classifier._cache_version,
+            "3+model-fallback",
             "test/pinned",
             json.dumps(
                 {
@@ -158,6 +160,7 @@ def test_fallback_rows_record_the_serving_model_and_keep_the_requested_key(tmp_p
         ),
     )
     assert [c.statement for c in classifier.classify([legacy])] == ["Use Z."]
+    assert classifier.classify([legacy])[0].plain_summary == ""
     assert len(provider.calls) == 1
 
 
@@ -694,6 +697,8 @@ class FakeStandardProvider:
                 "id": p["id"],
                 "is_decision": True,
                 "statement": "Use the compatible layout.",
+                "plain_title": "Keep the format people can use",
+                "plain_summary": "Use a layout that works with the older format.",
                 "quote": p["text"],
                 "rationale": "The passage records an adopted trade-off.",
                 "confidence": 0.9,
