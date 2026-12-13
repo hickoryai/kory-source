@@ -675,16 +675,12 @@ class Redactor:
     def plain_title(self, info: _Info) -> str:
         if info.plain_title:
             return self._plain(info, info.plain_title)
-        if info.wording_source != HAND_TYPED:
-            return self._scrub(info, info.title)
-        return info.title if self._own(info) else placeholder_title(vars(info))
+        return placeholder_title(vars(info))
 
     def plain_summary(self, info: _Info) -> str:
         if info.plain_summary:
             return self._plain(info, info.plain_summary)
-        if info.wording_source != HAND_TYPED:
-            return self._scrub(info, info.summary or info.body)
-        return (info.summary or info.body) if self._own(info) else PLACEHOLDER_SUMMARY
+        return PLACEHOLDER_SUMMARY
 
     def wording(self, info: _Info) -> dict:
         source = info.wording_source

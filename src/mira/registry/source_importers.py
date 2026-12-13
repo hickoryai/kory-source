@@ -138,6 +138,7 @@ class SourceImporterRegistry:
             config = _copy_config(selected.config)
             config.setdefault("repo", repo)
             importers.append((selected.source, self.create(selected.source, registry, config)))
+        importers.sort(key=lambda entry: entry[0] == "plain_summaries")
         return {name: importer.run(apply=apply) for name, importer in importers}
 
     def _factory(self, source: str) -> SourceImporterFactory:
@@ -274,7 +275,22 @@ def default_source_importers() -> SourceImporterRegistry:
     sources.register("repository-history", repository_history_factory)
     sources.register("session_history", session_history_factory)
     sources.register("owner_corrections", owner_corrections_factory)
+    sources.register("plain_summaries", plain_summaries_factory)
     return sources
+
+
+def plain_summaries_factory(registry: Any, config: Mapping[str, Any]) -> SourceImporter:
+    """Lazy adapter for the import job's final decision wording pass."""
+    from mira.registry.plain_summaries import PlainSummaries
+
+    values = dict(config)
+    values.pop("repo", None)
+    try:
+        access = values.pop("access")
+    except KeyError:
+        raise SourceImporterError("plain_summaries source importer requires 'access'") from None
+    _reject_options("plain_summaries", values)
+    return PlainSummaries(registry, access=access)
 
 
 def _source_name(source: str) -> str:

@@ -58,10 +58,20 @@ async def traced_llm_call(
     model_id: str | None = None,
     app_surface: str | None = None,
     metadata: dict[str, Any] | None = None,
+    record_prompt: bool = True,
+    record_response: bool = True,
 ) -> Any:
     """Trace one sync or async router call and preserve its result/exception."""
     tracer = _provider.get_tracer(__name__) if _provider else trace.get_tracer(__name__)
-    with tracer.start_as_current_span(name, kind=trace.SpanKind.CLIENT) as span:
+    # OpenTelemetry's automatic exception event and status include the
+    # exception message, which may contain the withheld text.
+    record_exceptions = record_prompt and record_response
+    with tracer.start_as_current_span(
+        name,
+        kind=trace.SpanKind.CLIENT,
+        record_exception=record_exceptions,
+        set_status_on_exception=record_exceptions,
+    ) as span:
         span.set_attribute("gen_ai.operation.name", "chat")
         if provider:
             span.set_attribute("gen_ai.system", provider)
@@ -70,9 +80,7 @@ async def traced_llm_call(
             span.set_attribute("gen_ai.request.model", model_id)
         if app_surface:
             span.set_attribute("mira.app.surface", app_surface)
-        if metadata:
-            span.set_attribute("mira.metadata", json.dumps(metadata, default=str))
-        if prompt is not None:
+        if record_prompt and prompt is not None:
             text = prompt if isinstance(prompt, str) else json.dumps(prompt, default=str)
             span.set_attribute("mira.prompt_text", text)
         try:
@@ -81,12 +89,17 @@ async def traced_llm_call(
                 result = await result
         except BaseException as exc:
             span.set_attribute("error.type", type(exc).__name__)
+            if not record_exceptions:
+                span.set_status(trace.StatusCode.ERROR)
             raise
+        finally:
+            if metadata:
+                span.set_attribute("mira.metadata", json.dumps(metadata, default=str))
         # Router responses have a normalized model/text/usage dictionary.
         if isinstance(result, dict):
             if model := result.get("model"):
                 span.set_attribute("gen_ai.response.model", str(model))
-            if isinstance(result.get("text"), str):
+            if record_response and isinstance(result.get("text"), str):
                 span.set_attribute("mira.response_text", result["text"])
             usage = result.get("usage")
             if isinstance(usage, dict):

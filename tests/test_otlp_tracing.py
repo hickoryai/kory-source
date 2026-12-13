@@ -104,6 +104,26 @@ async def test_sync_result_and_error_are_preserved(tracing):
     assert failed.status.status_code is trace.StatusCode.ERROR
 
 
+async def test_private_call_keeps_exception_details_out_of_span(tracing):
+    exporter, _ = tracing
+    private = "sensitive synthetic text"
+
+    def fail():
+        raise ValueError(private)
+
+    with pytest.raises(ValueError, match=private):
+        await otlp.traced_llm_call(
+            fail, name="private", prompt=private, record_prompt=False, record_response=False
+        )
+    assert otlp._provider.force_flush()
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["error.type"] == "ValueError"
+    assert span.status.status_code is trace.StatusCode.ERROR
+    assert not span.status.description
+    assert not span.events
+    assert "mira.prompt_text" not in span.attributes
+
+
 def test_exporter_setup_failure_keeps_router_closed(monkeypatch):
     from mira.exceptions import LLMError
     from mira.llm import kory as router

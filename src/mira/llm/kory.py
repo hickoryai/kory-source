@@ -296,6 +296,11 @@ class KoryProvider:
         relay: bool = True,
         allow_model_fallback: bool = False,
         use_unpinned_model: bool = False,
+        record_prompt: bool = True,
+        record_response: bool = True,
+        trace_metadata: dict[str, Any] | None = None,
+        response_counts: Callable[[str], dict[str, int]] | None = None,
+        repair_turns: int | None = None,
     ) -> None:
         self.config = config
         self._allow_model_fallback = allow_model_fallback
@@ -309,6 +314,11 @@ class KoryProvider:
         self._conversations: list[_Conversation] = []
         self._tracer = tracer
         self._sleep = sleep or asyncio.sleep
+        self._record_prompt = record_prompt
+        self._record_response = record_response
+        self._trace_metadata = trace_metadata
+        self._response_counts = response_counts
+        self._repair_turns = repair_turns
 
     @property
     def usage(self) -> dict[str, int]:
@@ -424,7 +434,8 @@ class KoryProvider:
         Every unusable reply is logged as ``bad_response``. The last one raises.
         """
         current = prompt
-        for turn in range(self.repair_turns + 1):
+        repairs = self.repair_turns if self._repair_turns is None else self._repair_turns
+        for turn in range(repairs + 1):
             token = _turn.set("repair") if turn else None
             try:
                 raw, usage = await self._generate(current)
@@ -433,7 +444,7 @@ class KoryProvider:
                     return self._final_answer(raw, schema)
                 except LLMError as exc:
                     self._record_bad_response()
-                    if turn >= self.repair_turns:
+                    if turn >= repairs:
                         raise
                     logger.info("router final answer unusable, asking once more: %s", exc)
                     current = self._repair_prompt(prompt, raw, exc)
@@ -601,12 +612,13 @@ class KoryProvider:
             self._record(
                 state="ok", requested=requested, actual=actual, attempts=attempts, wall_s=wall()
             )
-            logger.info(
-                "router completion state=ok requested=%s actual=%s attempts=%s",
-                requested,
-                actual,
-                attempts,
-            )
+            if self._record_response:
+                logger.info(
+                    "router completion state=ok requested=%s actual=%s attempts=%s",
+                    requested,
+                    actual,
+                    attempts,
+                )
             return payload
 
     def _resolve_tracer(self) -> Callable[..., Awaitable[Any]] | None:
@@ -619,29 +631,51 @@ class KoryProvider:
     async def _generate(self, prompt: str) -> tuple[str, dict[str, Any] | None]:
         requested = self._requested_model()
         tracer = self._resolve_tracer()
+        metadata = {
+            "requested_model": requested,
+            "provider": "kory",
+            **(self._trace_metadata or {}),
+        }
 
         async def call() -> dict[str, Any]:
-            _note_span(requested)
-            payload = await self._complete_raw(prompt, requested)
+            if self._record_prompt and self._record_response:
+                _note_span(requested)
+            try:
+                payload = await self._complete_raw(prompt, requested)
+            except (Exception, asyncio.CancelledError):
+                if self._response_counts is not None:
+                    metadata["outcomes"] = {"failed": len(metadata.get("items", ()))}
+                raise
             actual = str(payload.get("model") or payload.get("actual_model") or "unknown")
-            _note_span(requested, actual)
+            if self._record_prompt and self._record_response:
+                _note_span(requested, actual)
+            metadata["actual_model"] = actual
+            raw = str(payload.get("text") or "")
+            if self._response_counts is not None:
+                metadata["outcomes"] = self._response_counts(raw)
             return {
                 "model": actual,
-                "text": str(payload.get("text") or ""),
+                "text": raw,
                 "usage": payload.get("usage") if isinstance(payload.get("usage"), dict) else None,
             }
 
         if tracer is None:
             traced = await call()
         else:
+            recording = {}
+            if not self._record_prompt:
+                recording["record_prompt"] = False
+            if not self._record_response:
+                recording["record_response"] = False
             traced = await tracer(
                 call,
                 name="kory_source.kory.complete",
-                prompt=prompt,
+                prompt=prompt if self._record_prompt else None,
                 provider="kory",
-                model_id=None,
+                model_id=None if self._record_prompt and self._record_response else requested,
                 app_surface="kory-source",
-                metadata={"requested_model": requested, "provider": "kory"},
+                metadata=metadata,
+                **recording,
             )
         usage = traced.get("usage") if isinstance(traced, dict) else None
         text = str(traced.get("text") or "") if isinstance(traced, dict) else str(traced)

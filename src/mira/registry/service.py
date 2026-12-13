@@ -645,6 +645,9 @@ class Registry:
         obj["updated_at"] = now
         obj["confidence"] = self._confidence(obj)
         cols = _tables.columns(obj["kind"])
+        preserve_plain = not insert and obj["kind"] == "decision"
+        if preserve_plain:
+            cols = tuple(c for c in cols if c not in ("plain_title", "plain_summary"))
         values = []
         for c in cols:
             value = obj[c]
@@ -659,7 +662,25 @@ class Registry:
             self.db.execute(f"INSERT INTO {name} ({', '.join(cols)}) VALUES ({marks})", values)
         else:
             sets = ", ".join(f"{c} = ?" for c in cols[1:])
-            self.db.execute(f"UPDATE {name} SET {sets} WHERE id = ?", [*values[1:], obj["id"]])
+            params = [*values[1:], obj["id"]]
+            if preserve_plain:
+                # MySQL evaluates assignments in order. Compare the stored
+                # wording before assigning the new title, summary and body.
+                unchanged = "title = ? AND summary = ? AND body = ?"
+                sets = (
+                    f"plain_title = CASE WHEN {unchanged} THEN plain_title ELSE '' END, "
+                    f"plain_summary = CASE WHEN {unchanged} THEN plain_summary ELSE '' END, " + sets
+                )
+                wording = [obj["title"], obj["summary"], obj["body"]]
+                params = [*wording, *wording, *params]
+            self.db.execute(f"UPDATE {name} SET {sets} WHERE id = ?", params)
+            if preserve_plain:
+                rows = self.db.execute(
+                    "SELECT plain_title, plain_summary FROM registry_decisions WHERE id = ?",
+                    (obj["id"],),
+                )
+                if rows:
+                    obj["plain_title"], obj["plain_summary"] = rows[0]
         return obj
 
     def _blank(self, kind: str, actor: Actor, *, object_id: str = "") -> dict:

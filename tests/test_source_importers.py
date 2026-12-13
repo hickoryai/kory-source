@@ -79,6 +79,7 @@ def test_builtin_adapters_are_registered_without_importing_connectors():
     assert sources.sources() == (
         "linear",
         "owner_corrections",
+        "plain_summaries",
         "repository-history",
         "session_history",
         "slack",

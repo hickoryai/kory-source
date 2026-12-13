@@ -19,13 +19,43 @@ Migration `017_decision_wording.sql` adds four columns to `registry_decisions`:
 
 | Column | Meaning |
 | --- | --- |
-| `plain_title`, `plain_summary` | What the decision is, in plain words. Empty until a server-side writer fills them; callers of `put_decision` and imports cannot set them. Written plain text is still scrubbed of people's words. |
+| `plain_title`, `plain_summary` | What the decision is, in plain words. The import job fills them. Callers of `put_decision` and source imports cannot set them directly. Written plain text is still scrubbed of people's words. |
 | `wording_source` | `hand_typed`, `prompt_answer` or `bot_steering`. Empty means not classified yet. An empty value reads as `hand_typed` with no typist, which nobody may read. |
 | `typed_by` | The typist of a `hand_typed` record, in lower case. Returned only to that person. |
 
-Until a plain title and summary are written, others see
-`A decision recorded on <date>` and `A plain summary has not been written yet.`
-They never see the hand-typed wording instead.
+Until a plain title and summary are written, the plain wording shows
+`A decision recorded on <date>` (or `A recorded decision` if undated) and
+`A plain summary has not been written yet.` Editing the original title, summary,
+or body clears both plain fields in the same write.
+
+## Generating plain summaries
+
+Run `python -m mira.registry.plain_summaries run --apply` as the last step of
+the registry import job, after owner corrections. In grouped source imports,
+select `plain_summaries` for the import operator. It runs after the other
+selected sources. Live decisions are picked up by the next import pass.
+
+| Import job setting | Behavior |
+| --- | --- |
+| `REGISTRY_PLAIN_SUMMARIES` | Enables the pass. Defaults to off. |
+| `REGISTRY_PLAIN_SUMMARIES_HAND_TYPED` | Includes classified hand-typed decisions, in separate batches. Defaults to off and requires the main switch. |
+| `REGISTRY_PLAIN_SUMMARY_MODEL` | Selects the seat model using the router's advertised model ID. Falls back to `REGISTRY_EXTRACTION_MODEL`, then the indexing model, then the configured model. |
+| `REGISTRY_PLAIN_SUMMARY_MAX_CALLS` | Limits each pass to 40 calls by default. |
+| `REGISTRY_PLAIN_SUMMARY_BUDGET_SECONDS` | Limits each pass to 900 seconds by default. |
+
+The admitted import worker answers one batch at a time. Recent edits go first,
+followed by the oldest decisions without summaries. A failed item gets one
+retry. After two failures for the same wording and prompt version, it waits
+24 hours before it is eligible again. An incomplete pass exits with status 1.
+Run `python -m mira.registry.plain_summaries report` to see the latest coverage
+counts and most common error codes.
+
+When hand-typed generation is enabled, its input is sent to the configured
+import worker. Those traces carry the instructions, item ids, text hashes and
+lengths, model, token usage, and outcome counts. Bot and prompt-answer traces
+also carry their prompts. None of the traces record model replies. The import
+job deletes the work row when it reads the reply or failure. At the start of
+each pass it also removes failed and expired rows left behind by earlier runs.
 
 ## Who reads a person's words
 
