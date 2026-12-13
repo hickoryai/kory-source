@@ -313,7 +313,10 @@ def _take_over(db: Any, key: str, old_id: str) -> None:
 
 def _legacy_columns(kind: str) -> list[str]:
     """The ``registry_objects`` expression feeding each of ``kind``'s columns."""
-    return ["a.new_id" if c == "id" else f"o.{c}" for c in tables.columns(kind)]
+    return [
+        "a.new_id" if c == "id" else "''" if c in tables.WORDING_COLUMNS else f"o.{c}"
+        for c in tables.columns(kind)
+    ]
 
 
 def _copy_rows(db: Any, ids: list[str]) -> int:
@@ -427,7 +430,13 @@ def _refresh_row(db: Any, kind: str, old: str) -> int:
         return 0
     both = float(new_at or 0) > float(copied_at or 0)
     values = dict(zip(cols, legacy, strict=True))
-    keep = [c for c in cols[1:] if not (both and c in _LIFECYCLE)]
+    # The older release's edit changed what the record says, so its wording is
+    # classified again (an empty wording_source); its plain text stays until rewritten.
+    keep = [
+        c
+        for c in cols[1:]
+        if not (both and c in _LIFECYCLE) and c not in ("plain_title", "plain_summary")
+    ]
     sets = ", ".join(f"{c} = ?" for c in keep)
     return db.execute_rowcount(
         f"UPDATE {name} SET {sets} WHERE id = ? AND updated_at = ?",
@@ -1248,11 +1257,10 @@ def legacy_view(db: Any, object_id: str) -> tuple[str, tuple] | None:
         return None
     if kind == "work" and asked == "work" and new_id != tables.work_key(object_id):
         return None
-    cols = tables.columns(kind)
     values = db.execute(
-        f"SELECT {', '.join('o.' + c for c in cols)} FROM {LEGACY} o WHERE o.id = ?", (old,)
+        f"SELECT {', '.join(_legacy_columns(kind)[1:])} FROM {LEGACY} o WHERE o.id = ?", (old,)
     )
-    return kind, (new_id, *values[0][1:])
+    return kind, (new_id, *values[0])
 
 
 def unmoved(db: Any) -> list[dict]:

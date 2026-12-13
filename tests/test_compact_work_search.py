@@ -141,6 +141,10 @@ async def test_decision_search_keeps_full_records(reg, client):
             HUMAN,
         )
     )["object"]
+    # An agent's wording of the person's decision, so this agent reads it (``wording``).
+    reg.db.execute(
+        "UPDATE registry_decisions SET wording_source = 'bot_steering' WHERE id = ?", (obj["id"],)
+    )
     reg.import_items("linear", [work(0)], HUMAN, corpus=rp.CORPUS_TAG)
 
     _, found = call(client, "search_decisions", {"kind": "decision", "query": "garden"})

@@ -878,4 +878,8 @@ def materialize(
                 )
                 counts["by_agent"] += 1
                 ids.append(summary_res["object_id"])
+    # Whose words each stored text is, now that its author and evidence are written.
+    from mira.registry.wording import classify_ids
+
+    classify_ids(registry.db, ids, force=True)
     return ids

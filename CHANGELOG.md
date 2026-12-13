@@ -8,6 +8,26 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A decision's hand-typed wording reaches only the person who typed it.**
+  - **Page:** every decision shows a plain title and "What it says", then
+    exactly one of "Exact wording (visible only to you)", "Prompt answer" or
+    "Bot steering".
+  - **Schema:** migration 017 adds `plain_title`, `plain_summary`,
+    `wording_source` and `typed_by` to `registry_decisions`.
+  - **Classification:** the registry jobs classify existing records in short
+    batches. An unclassified record reads as nobody's to see.
+  - **Every output is redacted:** the REST API, the MCP tools, search, review
+    prompts, judge prompts that leave the service, review hits and question
+    narratives. This covers a hand-typed record's wording, owner approval
+    words and a person's quoted evidence.
+  - **Who reads it:** the typist, signed in to the dashboard or through an
+    agent token whose `owner` claim names them. Everyone else sees the plain
+    text, or a neutral placeholder until it is written.
+  - **Bot text:** quoted passages, and copies of a person's words, are hidden.
+  - **Prompt answers:** only an answer that picked an offered option is a
+    prompt answer. Typed answers are hand-typed.
+
+  See `docs/decision-wording.md`.
 - **The GitHub history import can read only pull requests changed since its last run.** `python -m mira.registry.github_history import --incremental` takes its watermark from the newest completed `github` run for the same repository in `registry_import_runs`: that run's start time, less ten minutes for clock skew. It lists pull requests sorted by `updated` newest first and stops at the first one older than the watermark, so a scheduled run no longer walks every pull request in the repository. An older pull request that was edited, commented on or reviewed since then is read again. The watermark moves only when a run completes. A run stopped by a rate limit, an error or `--max-pulls` finishes `incomplete` and the next run resumes the same window, reading the list again from the top and skipping only the pull request versions it already stored. A listed pull request without a usable `updated_at` stops the run `incomplete` instead of ending the window. With no completed run, `--incremental` is the full walk. Without the flag the import works as before.
 - **A corpus policy can let every signed-in dashboard account read imported history.** The corpus access policy accepts `readers_all_dashboard_accounts`, default `false`. When it is `true`, any account with a valid dashboard session reads the corpus, so the Work and Decisions pages list imported Linear tickets and decisions for everyone who can sign in. Without it, an account sees imported history only when `readers` lists it with namespace `dashboard-account`, so a policy that lists only `registry-jwt` readers shows no imported work on the Work page. Listed `dashboard-account` readers keep working either way. The setting does not change `registry-jwt` readers, import operators or the PR reviewer, and an admin flag still grants nothing by itself. A value that is not `true` or `false` makes the policy invalid, which denies every protected read. See `docs/decision-provenance.md`.
 - **People and agents can find a running agent session and message it.** The dashboard has an Agents page between Users and Settings: one live list of the organization's agent sessions with owner and workstation filters. Each row shows the task, repository, owner, workstation, ticket and pull request. A row opens the agent's details and a composer that sends as the signed-in person, as a queued message or an interrupt of an active turn, and shows each message's delivery status. Settings → Agent Settings → Communication Preferences, open to every member, holds a person's explicit grants, which start empty, and an "Allow all team members to talk to my agents" setting, which starts on for a member with a dashboard account until they turn it off. An administrator's "Allow all agents to communicate" overrides them without changing anyone's saved choices. One permission covers queueing and interrupting, and dashboard and MCP sends follow the same rule. New MCP tools register, renew, close and find sessions, and send, receive and acknowledge messages. A session's owner comes from the token: its `owner` claim, else a person's `sub`, resolved to the dashboard account with that username, or to the one account it equals ignoring case. A token that names no person registers as "Unknown owner". Re-registering an address keeps one row and fences older connections with a new lease. A session not renewed for 90 seconds leaves the list. A CLI keeps an authenticated WebSocket open at `/mcp/agent-stream` to receive messages while idle. A message stays queued until the recipient's router acknowledges it, is delivered again under the same id after a reconnect, and expires after 24 hours or when its session ends. Migration `013` adds five tables. See `docs/agent-network.md`.

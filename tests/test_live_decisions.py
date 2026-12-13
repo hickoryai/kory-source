@@ -269,5 +269,7 @@ async def test_mcp_discovery_and_read_only_response(reg, monkeypatch):
     payload = reply["result"]["structuredContent"]
     assert payload["groups"][0]["representative"]["id"] == visible["id"]
     assert json.loads(reply["result"]["content"][0]["text"]) == payload
-    assert len(queries) == 3
+    # Three reads for the live set, then a fixed number of batched reads that
+    # present the result to its reader (``wording``); all of them read only.
+    assert len(queries) <= 12
     assert all(query.startswith("SELECT ") for query in queries)

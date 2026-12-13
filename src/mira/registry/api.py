@@ -7,13 +7,22 @@ Every route derives an access context from the session's immutable account id.
 Admin rights grant no corpus access: imported history is visible
 only to accounts the deployment's corpus policy lists. Everyone else gets the
 same 404 for a protected object as for a missing one.
+
+Every JSON response passes through ``wording.present`` for the signed-in
+account (``PresentedRoute``), so a decision's hand-typed wording reaches only
+the person who typed it, whichever route returns it.
 """
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable, Coroutine
 from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from mira.registry.access import (
@@ -23,8 +32,51 @@ from mira.registry.access import (
     context_for_dashboard_user,
 )
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
+from mira.registry.wording import viewer_for_user
 
-router = APIRouter(prefix="/api/registry", tags=["registry"])
+
+def present_response(request: Request, response: Response) -> Response:
+    """``response`` as the signed-in account may read it (``wording``)."""
+    from mira.registry import get_registry
+    from mira.registry.wording import NOBODY, present, viewer_for_user
+
+    body = getattr(response, "body", None)
+    if (
+        response.status_code >= 400
+        or not isinstance(body, bytes | bytearray | memoryview)
+        or "application/json" not in (response.headers.get("content-type") or "")
+    ):
+        return response
+    reg = get_registry()
+    if reg is None:
+        return response
+    user = getattr(request.state, "user", None)
+    viewer = viewer_for_user(user) if user is not None else NOBODY
+    payload = present(reg.db, json.loads(bytes(body)), viewer)
+    headers = {
+        k: v
+        for k, v in response.headers.items()
+        if k.lower() not in ("content-length", "content-type")
+    }
+    return JSONResponse(
+        payload, status_code=response.status_code, headers=headers, background=response.background
+    )
+
+
+class PresentedRoute(APIRoute):
+    """A route whose JSON response is presented to its reader by ``wording``."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def route(request: Request) -> Response:
+            response = await handler(request)
+            return await run_in_threadpool(present_response, request, response)
+
+        return route
+
+
+router = APIRouter(prefix="/api/registry", tags=["registry"], route_class=PresentedRoute)
 
 
 class RetireBody(BaseModel):
@@ -173,6 +225,7 @@ def search(
         "statuses": [status] if status else None,
         "who": who,
         "access": ctx,
+        "viewer": viewer_for_user(request.state.user),
     }
     items, _ = _call(reg.search_page, q, limit=limit, offset=offset, **filters)
     total = _call(reg.search_count, q, **filters)

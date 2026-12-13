@@ -25,12 +25,32 @@ export interface RegistryRelationship {
   answered_by?: string
 }
 
+/** Whose words a decision's original wording is (Kory Source ``wording``). */
+export type WordingSource = "hand_typed" | "prompt_answer" | "bot_steering"
+
+/** A decision's original wording as the signed-in reader may see it. */
+export interface DecisionWording {
+  source: WordingSource
+  /** False for a person's hand-typed words when the reader is not that person. */
+  visible: boolean
+  text: string
+}
+
 export interface RegistryObject {
   id: string
   kind: string
+  /** For a reader other than its typist, a hand-typed decision's title and
+   *  summary already come back as its plain text (or a placeholder). */
   title: string
   summary: string
   body: string
+  /** Decisions: what it is in plain words, for every reader. */
+  plain_title?: string
+  plain_summary?: string
+  wording_source?: WordingSource
+  /** Set only for the person who typed it. */
+  typed_by?: string
+  wording?: DecisionWording
   scope: string
   repo: string
   status: string

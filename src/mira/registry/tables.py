@@ -75,6 +75,10 @@ COLUMNS = (
     "priority_label",
     "due_date",
     "status_name",
+    "plain_title",
+    "plain_summary",
+    "wording_source",
+    "typed_by",
 )
 
 # Stored by every table: what the record says, who said it, where it came from,
@@ -112,6 +116,11 @@ _CORE = (
     "restored_at",
 )
 
+# Decisions only (migration 017): plain-language text, and whose words the
+# stored text is (``mira.registry.wording``). ``registry_objects`` has none of
+# them, so the split copies empty values and the wording job classifies the row.
+WORDING_COLUMNS = ("plain_title", "plain_summary", "wording_source", "typed_by")
+
 TABLES = {
     "decision": "registry_decisions",
     "work": "registry_work",
@@ -133,6 +142,7 @@ TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
         "realization",
         "conflict_check",
         "decision_revision",
+        *WORDING_COLUMNS,
     ),
     "work": (
         *_CORE,

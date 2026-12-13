@@ -173,6 +173,49 @@ def _answer(event: dict) -> str:
     return "\n".join(value for value in values if isinstance(value, str) and value.strip())
 
 
+def _allowed(schema: Any) -> list[str] | None:
+    """The values a requested-schema property offers, or None when it takes free text."""
+    if not isinstance(schema, dict):
+        return None
+    if isinstance(schema.get("items"), dict):
+        return _allowed(schema["items"])
+    if isinstance(schema.get("enum"), list):
+        return [v for v in schema["enum"] if isinstance(v, str)]
+    for key in ("oneOf", "anyOf"):
+        if isinstance(schema.get(key), list):
+            options = [o.get("const") for o in schema[key] if isinstance(o, dict)]
+            values = [v for v in options if isinstance(v, str)]
+            if values and len(values) == len(options):
+                return values
+    return None
+
+
+def _picked_options(event: dict) -> bool:
+    """Whether every answer is one of the options its question offered.
+
+    Only an event that carries the MCP ``requestedSchema`` can show that; an
+    answer without it, or any free-text answer, was typed by a person.
+    """
+    schema = event.get("requestedSchema")
+    answers = event.get("answers")
+    if not isinstance(schema, dict) or not isinstance(answers, dict):
+        return False
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return False
+    picked = False
+    for key, value in answers.items():
+        values = value if isinstance(value, list) else [value]
+        texts = [v for v in values if isinstance(v, str) and v.strip()]
+        if not texts:
+            continue
+        allowed = _allowed(props.get(key))
+        if allowed is None or any(text not in allowed for text in texts):
+            return False
+        picked = True
+    return picked
+
+
 def _events(data: bytes, answers: dict[str, dict] | None = None) -> tuple[list[dict], int]:
     events = []
     excluded = 0
@@ -206,6 +249,9 @@ def _events(data: bytes, answers: dict[str, dict] | None = None) -> tuple[list[d
         if request:
             if content:
                 assert answers is not None
+                if _picked_options(event):
+                    # Read back as the revision's ``answer`` label (``wording``).
+                    filtered["choice"] = "option"
                 answers[request] = filtered
             else:
                 assert answers is not None
@@ -389,6 +435,17 @@ def _write_file(
     }
 
 
+def _answer_choice(entry: Any, raw: bytes) -> str:
+    """``"option"`` when a structured answer's file says it was an offered option."""
+    if not _is_answer(entry.source_id):
+        return ""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return ""
+    return "option" if isinstance(data, dict) and data.get("choice") == "option" else ""
+
+
 @dataclass(frozen=True)
 class EventSpan:
     start: int
@@ -510,6 +567,7 @@ class BundleFile:
                 "branch": meta.get("branch"),
                 "branch_state": "stated" if meta.get("branch") else "unknown",
                 **({"spawned_by": meta["spawned_by"]} if meta.get("spawned_by") else {}),
+                **({"answer": "option"} if _answer_choice(entry, raw) == "option" else {}),
             },
             source_created_at=next((span.timestamp for span in spans if span.timestamp), 0.0),
         )

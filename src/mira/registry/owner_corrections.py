@@ -39,7 +39,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from mira.registry.access import AccessContext, AccessDenied, CorpusPolicy, require_import
-from mira.registry.conflicts import Judge, seat_judge
+from mira.registry.conflicts import Judge, public_judge, seat_judge
 from mira.registry.import_work import (
     CORRECTION_EXTRACTOR,
     CORRECTION_SYSTEM,
@@ -382,7 +382,8 @@ class OwnerCorrections:
             )
             return await seat_judge(provider)(new, existing)
 
-        return _judge
+        # An import worker answers this seat: its prompt leaves the service.
+        return public_judge(_judge, self.registry.db)
 
     def estimate(self) -> dict:
         """Dry run: owner records and unjudged pairs. No judge call, no write."""

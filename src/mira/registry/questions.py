@@ -263,7 +263,7 @@ class QuestionService:
             "receipts": receipts,
             "read_only": True,
         }
-        answer["narrative"] = render_narrative(answer)
+        answer["narrative"] = render_narrative(answer, self._public_titles(answer))
         return answer
 
     def decision_history(
@@ -307,7 +307,7 @@ class QuestionService:
             "citations": self._citations(ids, access),
             "read_only": True,
         }
-        answer["narrative"] = render_narrative(answer)
+        answer["narrative"] = render_narrative(answer, self._public_titles(answer))
         return answer
 
     # ── helpers ───────────────────────────────────────────────────────
@@ -337,7 +337,7 @@ class QuestionService:
             "citations": {},
             "read_only": True,
         }
-        answer["narrative"] = render_narrative(answer)
+        answer["narrative"] = render_narrative(answer, self._public_titles(answer))
         return answer
 
     def _anchored(
@@ -691,6 +691,14 @@ class QuestionService:
             return "insufficient_evidence"
         return best
 
+    def _public_titles(self, answer: dict) -> dict[str, str]:
+        """Every decision the narrative names, titled as anyone may read it."""
+        from mira.registry.wording import public_titles
+
+        ids = [f["decision"]["id"] for f in answer.get("findings") or []]
+        ids += list((answer.get("graph") or {}).get("nodes") or {})
+        return public_titles(self.registry.db, ids)
+
     def _citations(self, ids: Iterable[str], access) -> dict[str, dict]:
         out: dict[str, dict] = {}
         for oid in dict.fromkeys(ids):
@@ -790,8 +798,13 @@ def _quote_ids(cited: dict, oid: str) -> list[str]:
     return [q["evidence_id"] for q in (cited.get(oid) or {}).get("quotes", [])]
 
 
-def render_narrative(answer: dict) -> list[dict]:
-    """Deterministic sentences with the quotes and receipts they rest on. Validated."""
+def render_narrative(answer: dict, titles: dict[str, str] | None = None) -> list[dict]:
+    """Deterministic sentences with the quotes and receipts they rest on. Validated.
+
+    ``titles`` names each decision as anyone may read it (``wording``): the
+    sentences are plain text, so no reader-specific redaction reaches them.
+    """
+    titles = titles or {}
     cited = answer.get("citations") or {}
     receipts = answer.get("receipts") or {}
     out: list[dict] = []
@@ -814,7 +827,9 @@ def render_narrative(answer: dict) -> list[dict]:
                 ev += [x for x in _quote_ids(cited, other) if x not in ev]
             out.append(
                 {
-                    "text": _SENTENCES[f["verdict"]].format(title=d["title"], id=d["id"]),
+                    "text": _SENTENCES[f["verdict"]].format(
+                        title=titles.get(d["id"], d["title"]), id=d["id"]
+                    ),
                     "evidence": ev,
                     "receipts": list(f.get("receipts") or []),
                     "verdict": f["verdict"],
@@ -825,7 +840,7 @@ def render_narrative(answer: dict) -> list[dict]:
             node = answer["graph"]["nodes"][oid]
             out.append(
                 {
-                    "text": f"{node['title']} ({oid}), {node['status']}.",
+                    "text": f"{titles.get(oid, node['title'])} ({oid}), {node['status']}.",
                     "evidence": _quote_ids(cited, oid),
                     "receipts": [],
                 }

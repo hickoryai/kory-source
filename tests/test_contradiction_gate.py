@@ -23,6 +23,7 @@ from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
 from mira.registry.realization import observe_github
 from mira.registry.service import Registry
+from mira.registry.wording import HIDDEN
 
 REPO = "hickoryai/hickory-ai"
 PATH = "src/apps/perm.py"
@@ -259,7 +260,8 @@ async def test_unanswered_merge_is_flagged_and_review_names_both_ids(gate: Regis
     assert hits[0]["approved_id"] == approved["id"]
     assert hits[0]["conflicting_id"] == proposal_id
     assert hits[0]["new_clause"] == NEW_CLAUSE
-    assert hits[0]["existing_clause"] == OLD_CLAUSE
+    # A review hit is public: a quote of a person's hand-typed record never reaches it.
+    assert hits[0]["existing_clause"] == HIDDEN
 
     result = await _quiet_engine().review_snapshot(_pr(), DIFF)
     registry_comments = [c for c in result.comments if c.source_pass == "registry"]

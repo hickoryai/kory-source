@@ -1,5 +1,6 @@
 import { useState } from "react"
 
+import { WordingSection } from "@/components/dashboard/decision-detail"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -23,6 +24,7 @@ import {
   type RegistryRelationship,
 } from "@/lib/api/registry"
 import { useAuth } from "@/lib/auth"
+import { plainTitle } from "@/lib/decision-format"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 
 function ago(epoch: number): string {
@@ -259,7 +261,7 @@ function ObjectPanel({ objectId, onOpen }: { objectId: string; onOpen: (id: stri
   return (
     <Card>
       <CardHeader>
-        <CardTitle>{obj?.title ?? objectId}</CardTitle>
+        <CardTitle>{obj ? plainTitle(obj) : objectId}</CardTitle>
         <CardDescription className="font-mono">{objectId}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
@@ -267,8 +269,17 @@ function ObjectPanel({ objectId, onOpen }: { objectId: string; onOpen: (id: stri
         {obj && (
           <>
             <StatusBadges obj={obj} />
-            {obj.summary && <p>{obj.summary}</p>}
-            {obj.body && <p className="whitespace-pre-wrap text-muted-foreground">{obj.body}</p>}
+            {obj.wording ? (
+              <>
+                {obj.plain_summary && <p>{obj.plain_summary}</p>}
+                <WordingSection obj={obj} />
+              </>
+            ) : (
+              <>
+                {obj.summary && <p>{obj.summary}</p>}
+                {obj.body && <p className="whitespace-pre-wrap text-muted-foreground">{obj.body}</p>}
+              </>
+            )}
             <p className="text-xs text-muted-foreground">
               Decided by {obj.decided_by} · basis {obj.basis} · conflict check {obj.conflict_check}
               {obj.status_reason ? ` · ${obj.status_reason}` : ""}
