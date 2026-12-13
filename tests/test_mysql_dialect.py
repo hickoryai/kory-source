@@ -212,6 +212,17 @@ def test_unsupported_servers(version, message):
 # ── DML ───────────────────────────────────────────────────────────────────
 
 
+def test_ranked_decision_search_preserves_limit_and_offset_parameters():
+    sql = one(
+        "SELECT id FROM registry_decisions WHERE LOWER(title || ' ' || body) LIKE %s "
+        "ORDER BY (CASE WHEN LOWER(title || ' ' || body) LIKE %s THEN 1 ELSE 0 END) DESC, "
+        "confidence DESC, created_at DESC, id LIMIT %s OFFSET %s"
+    ).sql
+    assert sql.count("%s") == 4
+    assert "LOWER(title || ' ' || body)" in sql
+    assert sql.endswith("confidence DESC, created_at DESC, id LIMIT %s OFFSET %s")
+
+
 def test_upsert_uses_row_alias():
     step = one(
         "INSERT INTO t (a, b) VALUES (%s, %s) ON CONFLICT (a) DO UPDATE SET "

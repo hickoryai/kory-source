@@ -272,18 +272,24 @@ def hand_index(db: Any, viewer: Viewer) -> Grams:
     )
     with _INDEX_LOCK:
         cached = _INDEX.get(db)
-        if cached is None or cached[0] != stamp:
-            by_typist: dict[str, Grams] = {}
-            for typed_by, source, *texts in db.execute(
-                "SELECT typed_by, wording_source, title, summary, body, rationale, alternatives "
-                f"FROM registry_decisions WHERE {_HAND_ROWS}"
-            ):
-                who = identity(typed_by) if source in WORDING_SOURCES else ""
-                words = [*texts[:4], *_strings(texts[4])]
-                for n, runs in grams_of([w for w in words if w], short=False).items():
-                    by_typist.setdefault(who, {}).setdefault(n, set()).update(runs)
-            cached = (stamp, by_typist, {})
-            _INDEX[db] = cached
+    if cached is None or cached[0] != stamp:
+        # A paged reader can already hold the connection lock. Do not take
+        # that lock while holding the index lock in another thread.
+        by_typist: dict[str, Grams] = {}
+        for typed_by, source, *texts in db.execute(
+            "SELECT typed_by, wording_source, title, summary, body, rationale, alternatives "
+            f"FROM registry_decisions WHERE {_HAND_ROWS}"
+        ):
+            who = identity(typed_by) if source in WORDING_SOURCES else ""
+            words = [*texts[:4], *_strings(texts[4])]
+            for n, runs in grams_of([w for w in words if w], short=False).items():
+                by_typist.setdefault(who, {}).setdefault(n, set()).update(runs)
+        with _INDEX_LOCK:
+            cached = _INDEX.get(db)
+            if cached is None or cached[0] != stamp:
+                cached = (stamp, by_typist, {})
+                _INDEX[db] = cached
+    with _INDEX_LOCK:
         merged = cached[2].get(viewer.identities)
         if merged is None:
             merged = {}

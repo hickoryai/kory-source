@@ -744,6 +744,60 @@ def test_search_counts_and_pages_only_what_the_reader_can_see(world):
     assert reg.search_count("stays fixed", viewer=other) == 1
 
 
+def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypatch):
+    reg = world["reg"]
+    with reg.db.transaction():
+        for index in range(205):
+            row = reg._blank("decision", AGENT)
+            row.update(
+                title=f"Release note {index}",
+                body=f'Pat said "{TYPED}".',
+                wording_source=BOT_STEERING,
+            )
+            reg._write(row, insert=True)
+        for index in range(3):
+            row = reg._blank("decision", AGENT)
+            row.update(
+                title=f"Public release note {index}",
+                body="The schedule stays fixed.",
+                wording_source=BOT_STEERING,
+                created_at=1,
+            )
+            reg._write(row, insert=True)
+
+    query = "harbor fixed"
+    viewer = Viewer(frozenset({OTHER}))
+    expected, _ = reg.search_page(query, match="any", viewer=viewer)
+    assert len(expected) == 4
+    selects = []
+    select = reg._select
+
+    def track(where, params, *, kind):
+        selects.append((where, params))
+        return select(where, params, kind=kind)
+
+    monkeypatch.setattr(reg, "_select", track)
+    _, client = _client(reg)
+    arguments = {"query": query, "limit": 2}
+    first = _tool(client, _token(OTHER), "search_decisions", arguments)
+    second = _tool(
+        client,
+        _token(OTHER),
+        "search_decisions",
+        {**arguments, "cursor": first["structuredContent"]["next_cursor"]},
+    )
+    for result in (first, second):
+        assert result["isError"] is False and not leaks(result)
+    first_page, last_page = (result["structuredContent"] for result in (first, second))
+    assert [row["id"] for page in (first_page, last_page) for row in page["items"]] == [
+        row["id"] for row in expected
+    ]
+    assert first_page["has_more"] is True
+    assert last_page["has_more"] is False and last_page["next_cursor"] is None
+    assert selects and all(where.endswith("LIMIT ? OFFSET ?") for where, _ in selects)
+    assert [(params[-2], params[-1]) for _, params in selects] == [(200, 0), (200, 200)] * 2
+
+
 def test_odd_stored_alternatives_never_break_presentation(world):
     reg = world["reg"]
     for raw in ("5", "true", '{"a": "b"}', "plain text"):

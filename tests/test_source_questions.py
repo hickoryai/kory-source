@@ -440,7 +440,14 @@ async def test_non_members_are_denied_before_any_lookup_or_snapshot(reg, world):
 # ── natural language routing ────────────────────────────────────────────
 
 
-async def test_ask_routes_pr_questions_and_asks_for_missing_context(reg, world):
+async def test_ask_routes_pr_questions_and_asks_for_missing_context(reg, world, monkeypatch):
+    search_page = reg.search_page
+
+    def bounded_search(*args, **kwargs):
+        assert kwargs.get("limit") is not None
+        return search_page(*args, **kwargs)
+
+    monkeypatch.setattr(reg, "search_page", bounded_search)
     svc = QuestionService(reg, snapshot=snapshot())
     out = await svc.ask(f"Does {REPO}#{PR} override any prior decisions?", rp.reader())
     assert out["kind"] == "pr_decisions" and out["pr"]["number"] == PR

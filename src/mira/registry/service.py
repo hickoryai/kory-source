@@ -15,6 +15,7 @@ invisible and indistinguishable from absent ones.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import re
@@ -3113,7 +3114,7 @@ class Registry:
         appears and ranks by how many distinct words match, then confidence.
         Every match is returned unless the caller passes a ``limit``; there is
         no default or ceiling. ``offset`` skips that many matches first; the
-        order ends on ``id`` so pages never overlap.
+        order ends on ``id`` to break ties consistently.
 
         With a ``viewer`` the query matches only the text that reader may
         read (``wording``): a person's hand-typed wording matches only for
@@ -3140,12 +3141,25 @@ class Registry:
         if self._filters_readable(query, viewer, table_kind):
             # Which rows still match once hidden words are gone is known only
             # after presenting them, so the page is cut from the filtered set.
-            rows = self._select(f"{where} {order}", [*params, *order_params], kind=table_kind)
-            kept = self._readable_matches(rows, query, match, viewer, table_kind)
             if limit is None:
-                return kept[skip:], False
+                rows = self._select(f"{where} {order}", [*params, *order_params], kind=table_kind)
+                return self._readable_matches(rows, query, match, viewer, table_kind)[skip:], False
             limit_n = max(1, int(limit))
-            return kept[skip : skip + limit_n], len(kept) > skip + limit_n
+            batch_size = 200
+            page = []
+            with self.db.transaction(snapshot=True):
+                for raw_offset in itertools.count(0, batch_size):
+                    rows = self._select(
+                        f"{where} {order} LIMIT ? OFFSET ?",
+                        [*params, *order_params, batch_size, raw_offset],
+                        kind=table_kind,
+                    )
+                    kept = self._readable_matches(rows, query, match, viewer, table_kind)
+                    page.extend(kept[skip : skip + limit_n + 1 - len(page)])
+                    skip = max(0, skip - len(kept))
+                    if len(page) > limit_n or len(rows) < batch_size:
+                        break
+            return page[:limit_n], len(page) > limit_n
         if limit is None:
             rows = self._select(f"{where} {order}", [*params, *order_params], kind=table_kind)
             return rows[skip:], False
@@ -3392,10 +3406,11 @@ class Registry:
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
         limit: int | None = None,
+        offset: int = 0,
         access: AccessContext | None = None,
         viewer: _wording.Viewer | None = None,
     ) -> dict:
-        """Read and group every search match, or an explicit set of visible ids."""
+        """Group a page of search matches, or an explicit set of visible ids."""
         with self.db.transaction(snapshot=True):
             omitted_count = 0
             if ids is None:
@@ -3410,6 +3425,7 @@ class Registry:
                     # status, inactive matches are read and go to history.
                     statuses=statuses or STATUSES,
                     limit=limit,
+                    offset=offset,
                     access=access,
                     match="any",
                     viewer=viewer,
