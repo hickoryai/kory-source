@@ -28,3 +28,8 @@ export function easternDate(epoch: number): string {
 export function shortRepo(repo: string): string {
   return repo.includes("/") ? repo.split("/").slice(1).join("/") : repo
 }
+
+/** A decision's title in plain words (Kory Source ``wording``); other kinds keep their own title. */
+export function plainTitle(obj: { title: string; plain_title?: string }): string {
+  return obj.plain_title || obj.title
+}

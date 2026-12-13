@@ -1,0 +1,586 @@
+"""HAI-15390: a decision's hand-typed wording reaches only the person who typed it.
+
+Every person, session, repository and phrase here is synthetic.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import jwt
+import pytest
+
+from mira.registry import Actor, set_registry
+from mira.registry.db import RegistryDB
+from mira.registry.pair_comparisons import comparison_revision
+from mira.registry.provenance import ProvenanceStore, SourceRevision
+from mira.registry.service import Registry
+from mira.registry.wording import (
+    BOT_STEERING,
+    HAND_TYPED,
+    HIDDEN,
+    NOBODY,
+    PLACEHOLDER_SUMMARY,
+    PROMPT_ANSWER,
+    Viewer,
+    classify,
+    classify_pending,
+    placeholder_title,
+    present,
+    public_records,
+    scrub,
+    viewer_for_actor,
+    viewer_for_user,
+)
+
+REPO = "example/widget"
+SECRET = "test-secret-of-adequate-length-123"
+TYPIST = "pat@example.com"
+OTHER = "sam@example.com"
+# The canary: a person's exact words. No reader but the typist may ever see it.
+CANARY = "violet harbor lantern protocol"
+KEY = "harbor lantern"
+TYPED = f"Keep the {CANARY} for every release cycle from now on."
+AGENT = Actor("agent", "agent-session-1", "model-x")
+PERSON = Actor("human", TYPIST)
+
+
+class Clock:
+    now = 1_800_000_000.0
+
+    def __call__(self) -> float:
+        self.now += 1
+        return self.now
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", SECRET)
+    reg = Registry(RegistryDB(path=str(tmp_path / "r.db")), judge=None, clock=Clock())
+    set_registry(reg)
+
+    def put(fields: dict, actor: Actor) -> dict:
+        base = {
+            "kind": "decision",
+            "repo": REPO,
+            "session": "sess-1",
+            "branch": "feat/cycle",
+            "anchors": [{"path": "src/app.py", "qualified_name": "run"}],
+        }
+        return asyncio.run(reg.put_object({**base, **fields}, actor))["object"]
+
+    hand = put({"title": TYPED, "body": TYPED}, PERSON)
+    spare = put({"title": f"Retire the {CANARY} later", "body": TYPED}, PERSON)
+    bot = put(
+        {
+            "title": "Release cycle policy",
+            "body": f'Pat asked us to "{TYPED}" so the cycle stays fixed. We will '
+            f"keep the {CANARY} for every release cycle.",
+            "rationale": f"Because {TYPED}",
+        },
+        AGENT,
+    )
+    reg._add_rel(bot["id"], hand["id"], "derived_from", AGENT)
+    reg._add_rel(
+        bot["id"],
+        hand["id"],
+        "conflicts_with",
+        AGENT,
+        relation="narrows",
+        new_clause="the cycle stays fixed",
+        existing_clause=f"Keep the {CANARY}",
+    )
+    store = ProvenanceStore(reg)
+    owner_words, _ = store.record_revision(
+        SourceRevision(
+            "registry",
+            "owner_message",
+            "sess-1#7",
+            f"Yes. {TYPED}",
+            source_labels={"subject": TYPIST, "session": "sess-1", "event": "7"},
+        ),
+        corpus=("", ""),
+    )
+    store.add_decision_version(
+        bot["id"],
+        revision=50,
+        claim_text=bot["body"],
+        corpus_id="",
+        authority_tier="explicit_human",
+        authority_reasons=["owner approved"],
+        approval_evidence=[owner_words],
+    )
+    asyncio.run(reg.put_work({"ticket": "ABC-1", "title": "Ship the cycle", "repo": REPO}, PERSON))
+    reg.link_work("abc-1", hand["id"], "records", PERSON)
+    reg.link_work("abc-1", bot["id"], "records", PERSON)
+    yield {
+        "reg": reg,
+        "hand": hand["id"],
+        "spare": spare["id"],
+        "bot": bot["id"],
+        "owner_words": owner_words,
+    }
+    set_registry(None)
+
+
+def leaks(value) -> bool:
+    return KEY in json.dumps(value, default=str).lower()
+
+
+# ── units ───────────────────────────────────────────────────────────────
+
+
+def test_scrub_hides_quotes_and_copied_runs_but_keeps_the_rest():
+    text = f'Pat said "{TYPED}" and we will keep the {CANARY} for every release.'
+    out = scrub(text, [TYPED])
+    assert KEY not in out.lower()
+    assert out.startswith("Pat said ") and HIDDEN in out
+    assert scrub("Use the 'COMMENT' event only.", []) == "Use the 'COMMENT' event only."
+    assert scrub("Nothing to hide here at all", ["Something else entirely, said once"]) == (
+        "Nothing to hide here at all"
+    )
+    # A short answer is still found, word for word.
+    assert HIDDEN in scrub("We will use the short title now", ["Use the short title"])
+
+
+def test_viewers_come_from_the_session_or_the_verified_token():
+    assert viewer_for_user(type("U", (), {"username": "Pat@Example.com"})()).typed(TYPIST)
+    assert viewer_for_actor(Actor("agent", "a", "m", owner=TYPIST)).typed(TYPIST)
+    assert viewer_for_actor(Actor("agent", TYPIST, "m")).identities == frozenset()
+    assert viewer_for_actor(Actor("human", TYPIST)).typed(TYPIST)
+    assert not NOBODY.typed("")
+    assert not Viewer(frozenset({""})).typed("")
+
+
+def test_placeholder_title_names_only_the_date():
+    assert placeholder_title({"decided_at": 1_800_000_000}) == (
+        "A decision recorded on January 15, 2027"
+    )
+    assert placeholder_title({}) == "A recorded decision"
+
+
+@pytest.mark.parametrize(
+    ("row", "kw", "expected"),
+    [
+        # An agent's record is the agent's words, even when it quotes a person.
+        ({"author_kind": "agent", "model": "m"}, {}, (BOT_STEERING, "")),
+        (
+            {"author_kind": "human", "model": "m", "body": "Paraphrase."},
+            {"quotes": ["What she said."]},
+            (BOT_STEERING, ""),
+        ),
+        # A person's own session quote, stored word for word.
+        (
+            {"author_kind": "human", "model": "", "body": "x"},
+            {"typist": TYPIST},
+            (HAND_TYPED, TYPIST),
+        ),
+        # An importer's verbatim quote of a person's source text.
+        (
+            {"author_kind": "human", "model": "importer/1", "body": "Keep  it."},
+            {"quotes": ["Keep it."], "typist": "Pat@Example.com"},
+            (HAND_TYPED, TYPIST),
+        ),
+        # The extractor's restatement, and its linked summary record.
+        ({"author_kind": "human", "model": "", "basis": "migration"}, {}, (BOT_STEERING, "")),
+        (
+            {"author_kind": "human", "model": "", "source_id": "x:agent-summary"},
+            {},
+            (BOT_STEERING, ""),
+        ),
+        # A structured answer: an offered option, a typed one, an automated one.
+        ({"author_kind": "human"}, {"answer": "option"}, (PROMPT_ANSWER, "")),
+        ({"author_kind": "human"}, {"answer": "typed", "typist": TYPIST}, (HAND_TYPED, TYPIST)),
+        ({"author_kind": "agent"}, {"answer": "option"}, (BOT_STEERING, "")),
+        # No known typist: hidden from everyone.
+        ({"author_kind": "human", "model": ""}, {}, (HAND_TYPED, "")),
+    ],
+)
+def test_classify(row, kw, expected):
+    assert classify(row, **kw) == expected
+
+
+def test_writes_say_whose_words_and_unclassified_rows_are_classified(world):
+    reg = world["reg"]
+    assert reg.get(world["hand"])["wording_source"] == HAND_TYPED
+    assert reg.get(world["hand"])["typed_by"] == TYPIST
+    assert reg.get(world["bot"])["wording_source"] == BOT_STEERING
+    reg.db.execute("UPDATE registry_decisions SET wording_source = '', typed_by = ''")
+    counts = classify_pending(reg.db, batch=1)
+    assert counts == {HAND_TYPED: 2, PROMPT_ANSWER: 0, BOT_STEERING: 1}
+    assert reg.get(world["hand"])["typed_by"] == TYPIST
+    assert reg.get(world["bot"])["wording_source"] == BOT_STEERING
+
+
+def test_an_unclassified_record_is_nobodys_to_read(world):
+    reg = world["reg"]
+    reg.db.execute(
+        "UPDATE registry_decisions SET wording_source = '' WHERE id = ?", (world["hand"],)
+    )
+    [row] = present(
+        reg.db, [reg.get(world["hand"])], viewer_for_user(type("U", (), {"username": TYPIST})())
+    )
+    assert row["wording"] == {"source": HAND_TYPED, "visible": False, "text": ""}
+    assert not leaks(row)
+
+
+def test_each_record_shows_a_plain_title_summary_and_one_wording(world):
+    reg = world["reg"]
+    other = Viewer(frozenset({OTHER}))
+    mine = Viewer(frozenset({TYPIST}))
+    hand, bot = reg.get(world["hand"]), reg.get(world["bot"])
+    [seen] = present(reg.db, [dict(hand)], other)
+    assert seen["plain_title"].startswith("A decision recorded on ")
+    assert seen["plain_summary"] == seen["summary"] == PLACEHOLDER_SUMMARY
+    assert seen["wording"] == {"source": HAND_TYPED, "visible": False, "text": ""}
+    assert seen["body"] == "" and seen["typed_by"] == ""
+    [own] = present(reg.db, [dict(hand)], mine)
+    assert own["wording"] == {"source": HAND_TYPED, "visible": True, "text": TYPED}
+    assert own["body"] == TYPED and own["typed_by"] == TYPIST
+    [steer] = present(reg.db, [dict(bot)], other)
+    assert steer["wording"]["source"] == BOT_STEERING and steer["wording"]["visible"]
+    assert "the cycle stays fixed" in steer["wording"]["text"] and not leaks(steer)
+    # The typist reads a bot's quote of their own words.
+    [steer_mine] = present(reg.db, [dict(bot)], mine)
+    assert CANARY in steer_mine["body"]
+    # Written plain text replaces the placeholder for everyone.
+    reg.db.execute(
+        "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
+        ("Fixed release cycle", "Releases keep one fixed cycle.", world["hand"]),
+    )
+    [seen] = present(reg.db, [reg.get(world["hand"])], other)
+    assert (seen["title"], seen["summary"]) == (
+        "Fixed release cycle",
+        "Releases keep one fixed cycle.",
+    )
+
+
+# ── every output ────────────────────────────────────────────────────────
+
+
+def _client(reg):
+    from fastapi import FastAPI, Request
+    from fastapi.testclient import TestClient
+
+    from mira.registry import install
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def user(request: Request, call_next):
+        name = request.headers.get("x-test-user", OTHER)
+        request.state.user = type("U", (), {"id": 1, "username": name, "is_admin": True})()
+        return await call_next(request)
+
+    install(app)
+    return app, TestClient(app)
+
+
+# Routes that return no decision text: agent network, settings, tokens, hooks.
+NO_DECISION_TEXT = {
+    ("POST", "/api/registry/token"),
+    ("POST", "/api/registry/observe-merge"),
+    ("GET", "/api/registry/agents"),
+    ("GET", "/api/registry/agents/{session_id}"),
+    ("POST", "/api/registry/agents/{session_id}/messages"),
+    ("GET", "/api/registry/agents/{session_id}/messages"),
+    ("GET", "/api/registry/agent-settings"),
+    ("PUT", "/api/registry/agent-settings/personal"),
+    ("PUT", "/api/registry/agent-settings/organization"),
+    ("POST", "/api/registry/learned-rules/sync"),
+    ("POST", "/api/registry/agent-rules/sync"),
+    ("POST", "/api/registry/slack/events"),
+}
+
+
+def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
+    h, b, s = w["hand"], w["bot"], w["spare"]
+    obj = "/api/registry/objects"
+    return {
+        ("GET", "/api/registry/queue"): [("/api/registry/queue", None)],
+        ("GET", obj): [(f"{obj}?q={CANARY}", None), (f"{obj}?q=release", None), (obj, None)],
+        ("GET", "/api/registry/decision-counts"): [("/api/registry/decision-counts", None)],
+        ("GET", obj + "/{object_id}"): [(f"{obj}/{h}", None), (f"{obj}/{b}", None)],
+        ("GET", obj + "/{object_id}/chain"): [
+            (f"{obj}/{h}/chain", None),
+            (f"{obj}/{b}/chain", None),
+        ],
+        ("GET", obj + "/{object_id}/history"): [(f"{obj}/{b}/history", None)],
+        ("GET", obj + "/{object_id}/evidence"): [
+            (f"{obj}/{h}/evidence", None),
+            (f"{obj}/{b}/evidence", None),
+        ],
+        ("GET", "/api/registry/evidence/{evidence_id}"): [
+            (f"/api/registry/evidence/{w['owner_words']}", None)
+        ],
+        ("GET", "/api/registry/coverage"): [("/api/registry/coverage", None)],
+        ("POST", "/api/registry/questions"): [
+            (
+                "/api/registry/questions",
+                {"question": "release cycle", "repo": REPO, "paths": ["src/app.py"]},
+            )
+        ],
+        ("GET", "/api/registry/prs/{owner}/{repo}/{number}/decisions"): [
+            ("/api/registry/prs/example/widget/7/decisions", None)
+        ],
+        ("POST", obj + "/{object_id}/approve"): [
+            (f"{obj}/{h}/approve", {}),
+            (f"{obj}/{b}/approve", {}),
+        ],
+        ("POST", obj + "/{object_id}/reject"): [(f"{obj}/{h}/reject", {})],
+        ("POST", obj + "/{object_id}/confirm"): [(f"{obj}/{b}/confirm", {})],
+        ("POST", obj + "/{object_id}/resolve"): [(f"{obj}/{b}/resolve", {"choice": "defer"})],
+        ("POST", obj + "/batch-decision"): [
+            (f"{obj}/batch-decision", {"ids": [s], "action": "confirm"})
+        ],
+        ("POST", obj + "/{object_id}/retire"): [(f"{obj}/{s}/retire", {"reason": "done"})],
+        ("GET", "/api/registry/session-conflicts"): [
+            ("/api/registry/session-conflicts?session=sess-1", None)
+        ],
+        ("GET", "/api/registry/conflict-prompts"): [("/api/registry/conflict-prompts", None)],
+        ("GET", "/api/registry/expiry-recovery"): [("/api/registry/expiry-recovery", None)],
+        ("GET", "/api/registry/concepts"): [("/api/registry/concepts", None)],
+        ("GET", "/api/registry/anchors"): [("/api/registry/anchors", None)],
+        ("GET", "/api/registry/work"): [("/api/registry/work", None)],
+        ("GET", "/api/registry/work-counts"): [("/api/registry/work-counts", None)],
+        ("POST", "/api/registry/work"): [
+            ("/api/registry/work", {"ticket": "ABC-3", "title": "More", "repo": REPO})
+        ],
+        ("GET", "/api/registry/work/{work_id}"): [("/api/registry/work/abc-1", None)],
+        ("PATCH", "/api/registry/work/{work_id}"): [("/api/registry/work/abc-1", {"plan": "Ship"})],
+        ("POST", "/api/registry/work/{work_id}/links"): [
+            ("/api/registry/work/abc-1/links", {"target_id": h, "type": "records"})
+        ],
+        ("POST", "/api/registry/evidence"): [
+            (
+                "/api/registry/evidence",
+                {"decision_ids": [h], "tested_revision": "abc", "method": "unit", "result": "pass"},
+            )
+        ],
+        ("POST", "/api/registry/import"): [
+            ("/api/registry/import", {"source_system": "manual", "items": []})
+        ],
+        ("GET", "/api/registry/import/{source_system}"): [("/api/registry/import/manual", None)],
+        ("GET", "/api/registry/agent-rules/report"): [("/api/registry/agent-rules/report", None)],
+    }
+
+
+def _call(client, method: str, url: str, body: dict | None, user: str):
+    headers = {"x-test-user": user}
+    if method == "GET":
+        return client.get(url, headers=headers)
+    return client.request(method, url, json=body, headers=headers)
+
+
+def test_no_rest_route_shows_a_persons_words_to_anyone_else(world):
+    app, client = _client(world["reg"])
+    cases = _rest_cases(world)
+    routes = {
+        (method, route.path)
+        for route in app.routes
+        if route.path.startswith("/api/registry")
+        for method in getattr(route, "methods", ()) or ()
+        if method != "HEAD"
+    }
+    missing = routes - set(cases) - NO_DECISION_TEXT
+    assert not missing, f"add a privacy case for each new route: {sorted(missing)}"
+    answered = 0
+    for (method, _), calls in cases.items():
+        for url, body in calls:
+            res = _call(client, method, url, body, OTHER)
+            assert not leaks(res.text), f"{method} {url} showed a person's words: {res.text[:400]}"
+            answered += res.status_code < 400
+    assert answered >= 25
+
+
+def test_the_typist_reads_their_own_words_in_the_api(world):
+    _, client = _client(world["reg"])
+    h = world["hand"]
+    seen = client.get(f"/api/registry/objects/{h}", headers={"x-test-user": TYPIST}).json()
+    assert seen["wording"] == {"source": HAND_TYPED, "visible": True, "text": TYPED}
+    found = client.get(f"/api/registry/objects?q={CANARY}", headers={"x-test-user": TYPIST}).json()
+    assert h in {row["id"] for row in found}
+    owner = client.get(
+        f"/api/registry/evidence/{world['owner_words']}", headers={"x-test-user": TYPIST}
+    ).json()
+    assert CANARY in owner["original_text"]
+    other = client.get(
+        f"/api/registry/evidence/{world['owner_words']}", headers={"x-test-user": OTHER}
+    ).json()
+    assert other["original_text"] == "" and other["original_text_hidden"] is True
+
+
+def _token(owner: str = "") -> str:
+    claims = {"kind": "agent", "sub": "agent-x", "model": "model-x", "exp": int(time.time() + 600)}
+    if owner:
+        claims["owner"] = owner
+    return jwt.encode(claims, SECRET, algorithm="HS256")
+
+
+def _tool(client, tok: str, name: str, args: dict) -> dict:
+    res = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        },
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert res.status_code == 200, res.text
+    return res.json()["result"]
+
+
+AGENT_NETWORK = {
+    "register_agent_session",
+    "renew_agent_session",
+    "close_agent_session",
+    "find_agent_sessions",
+    "send_agent_message",
+    "receive_agent_messages",
+    "ack_agent_message",
+    "get_agent_message_status",
+}
+
+
+def _tool_cases(w) -> dict[str, list[dict]]:
+    reg, h, b = w["reg"], w["hand"], w["bot"]
+    pair = {
+        "first_id": h,
+        "first_revision": comparison_revision(reg.get(h)),
+        "second_id": b,
+        "second_revision": comparison_revision(reg.get(b)),
+    }
+    return {
+        "put_decision": [
+            {
+                "kind": "decision",
+                "title": "Release monthly",
+                "body": "Release once a month.",
+                "repo": REPO,
+                "session": "sess-9",
+                "branch": "feat/monthly",
+            }
+        ],
+        "search_decisions": [{"query": CANARY}, {"query": "release cycle"}, {}],
+        "get_live_decisions": [{"query": "release"}, {"ids": [h, b]}],
+        "save_pair_comparison": [
+            {**pair, "subject_id": h, "verdict": "same", "reason": f'Both say "{TYPED}"'}
+        ],
+        "get_pair_comparisons": [{"pairs": [pair]}],
+        "supersede_decision": [{"new_id": b, "old_id": w["spare"]}],
+        "get_decision_chain": [{"id": h}, {"id": b}],
+        "link_anchor": [{"id": b, "path": "src/other.py"}],
+        "get_context": [{"repo": REPO, "paths": ["src/app.py"]}, {"ticket": "ABC-1"}],
+        "ask_source_question": [
+            {"question": "release cycle", "repo": REPO, "paths": ["src/app.py"]}
+        ],
+        "explain_pr_decisions": [{"repo": REPO, "pr_number": 7}],
+        "resolve_conflict": [{"id": b, "choice": "defer"}],
+        "session_conflicts": [{"session": "sess-1"}],
+        "conflict_prompt_counts": [{}],
+        "put_work": [{"ticket": "ABC-2", "title": "Other work", "repo": REPO}],
+        "link_work": [{"work_id": "abc-1", "target_id": b, "type": "records"}],
+        "put_evidence": [
+            {"decision_ids": [h], "tested_revision": "abc", "method": "unit", "result": "pass"}
+        ],
+    }
+
+
+def test_no_mcp_tool_shows_a_persons_words_to_anyone_else(world):
+    from mira.registry.mcp import TOOLS
+
+    _, client = _client(world["reg"])
+    cases = _tool_cases(world)
+    missing = {t["name"] for t in TOOLS} - set(cases) - AGENT_NETWORK
+    assert not missing, f"add a privacy case for each new tool: {sorted(missing)}"
+    answered = 0
+    for tok in (_token(OTHER), _token()):
+        for name, calls in cases.items():
+            for args in calls:
+                result = _tool(client, tok, name, args)
+                assert not leaks(result), (
+                    f"{name} showed a person's words: {json.dumps(result)[:400]}"
+                )
+                answered += not result["isError"]
+    assert answered >= 25
+
+
+def test_a_persons_own_agent_reads_their_words(world):
+    _, client = _client(world["reg"])
+    mine = _tool(client, _token(TYPIST), "get_decision_chain", {"id": world["hand"]})
+    assert leaks(mine)
+    found = _tool(client, _token(TYPIST), "search_decisions", {"query": CANARY})
+    assert world["hand"] in {row["id"] for row in found["structuredContent"]["items"]}
+    other = _tool(client, _token(OTHER), "search_decisions", {"query": CANARY})
+    assert other["structuredContent"]["items"] == []
+
+
+# ── text that leaves the service ────────────────────────────────────────
+
+
+def test_the_review_prompt_and_its_search_tool_carry_only_public_text(world):
+    from mira.registry.prompt import registry_rule, search_approved
+
+    reg = world["reg"]
+    pr = type(
+        "PR", (), {"owner": "example", "repo": "widget", "title": "Cycle", "description": ""}
+    )()
+    block = registry_rule(pr, ["src/app.py"])
+    assert block is not None and "Release cycle policy" in block["content"]
+    assert not leaks(block)
+    assert not leaks(search_approved(reg, REPO, {"query": "release"}))
+    assert search_approved(reg, REPO, {"query": CANARY}) == "[no registry entries match]"
+
+
+def test_judges_outside_the_service_see_only_public_text(world):
+    from mira.registry.conflicts import public_judge
+
+    reg = world["reg"]
+    seen: list[dict] = []
+
+    async def judge(new: dict, existing: dict) -> dict:
+        seen.extend([new, existing])
+        return {"relation": "none", "new_clause": "", "existing_clause": ""}
+
+    asyncio.run(public_judge(judge, reg.db)(reg.get(world["bot"]), reg.get(world["hand"])))
+    assert seen and not leaks(seen)
+    assert seen[1]["title"].startswith("A decision recorded on ")
+
+
+def test_a_review_hit_never_quotes_a_persons_words(world):
+    reg = world["reg"]
+
+    async def judge(new: dict, existing: dict) -> dict:
+        return {
+            "relation": "reverses",
+            "new_clause": "drop it",
+            "existing_clause": f"Keep the {CANARY}",
+        }
+
+    reg.judge = judge
+    hunks = {"src/app.py": {"text": "def run():\n    return None\n", "line": 1}}
+    out = asyncio.run(reg.decision_check(repo=REPO, hunks=hunks, pr_title="Drop the cycle"))
+    hit = next(h for h in out["hits"] if h["approved_id"] == world["hand"])
+    assert hit["existing_clause"] == HIDDEN
+    assert not leaks(out)
+
+
+def test_public_records_keep_the_originals_untouched(world):
+    reg = world["reg"]
+    row = reg.get(world["hand"])
+    [public] = public_records(reg.db, [row])
+    assert row["body"] == TYPED and not leaks(public)
+
+
+def test_written_plain_text_never_repeats_a_persons_words(world):
+    reg = world["reg"]
+    reg.db.execute(
+        "UPDATE registry_decisions SET plain_summary = ? WHERE id = ?",
+        (f"They want to keep the {CANARY} for every release cycle.", world["hand"]),
+    )
+    [seen] = present(reg.db, [reg.get(world["hand"])], Viewer(frozenset({OTHER})))
+    assert not leaks(seen) and HIDDEN in seen["plain_summary"]

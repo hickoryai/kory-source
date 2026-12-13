@@ -39,6 +39,7 @@ from mira.registry.pair_comparisons import (
     save_pair_comparison,
 )
 from mira.registry.service import compact_work
+from mira.registry.wording import viewer_for_actor
 
 logger = logging.getLogger(__name__)
 
@@ -405,6 +406,7 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             statuses=args.get("status") or None,
             access=access,
             match="any",
+            viewer=viewer_for_actor(actor),
         )
         return {"items": items, "has_more": has_more}
     if name == "get_live_decisions":
@@ -430,6 +432,7 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             symbol=args.get("symbol") or None,
             statuses=args.get("status") or None,
             access=access,
+            viewer=viewer_for_actor(actor),
         )
     if name == "get_pair_comparisons":
         return get_pair_comparisons(reg, args.get("pairs"), access)
@@ -473,6 +476,18 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
     if name == "put_evidence":
         return reg.put_evidence(args, actor, access)
     raise RegistryError(f"unknown tool {name}")
+
+
+def _present(payload: dict, actor: Actor) -> dict:
+    """Every tool's output as the caller may read it: a person's hand-typed wording
+    only for that person, or an agent whose token names them as its owner."""
+    from mira.registry import get_registry
+    from mira.registry.wording import present, viewer_for_actor
+
+    reg = get_registry()
+    if reg is None:
+        return payload
+    return present(reg.db, json.loads(json.dumps(payload, default=str)), viewer_for_actor(actor))
 
 
 def _result(msg_id: Any, result: Any) -> dict:
@@ -549,6 +564,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
             from mira.registry import freshness, get_registry
 
             payload.update(freshness.for_context(get_registry(), context_for_actor(actor)))
+        payload = await asyncio.to_thread(_present, payload, actor)
         return _result(
             msg_id,
             {

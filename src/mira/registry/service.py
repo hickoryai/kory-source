@@ -29,6 +29,7 @@ from mira.registry import access as _access
 from mira.registry import decision_evidence
 from mira.registry import split as _split
 from mira.registry import tables as _tables
+from mira.registry import wording as _wording
 from mira.registry.access import AccessContext
 from mira.registry.authority import (
     CycleError,
@@ -115,6 +116,8 @@ _CALLER_FIELDS = {
     "plan",
     "owner",
     "delivery_state",
+    "plain_title",
+    "plain_summary",
 }
 _INPUT_ONLY = {"kind", "concepts", "anchors", "quote", "source"}
 _CALLER_BASES = ("statement", "repository_analysis")
@@ -1234,6 +1237,17 @@ class Registry:
                         decided_by=said.author,
                         source_url=said.source_url,
                     )
+        if kind == "decision":
+            # Whose words the stored text is (``wording``): a person's own call
+            # stores what they typed; an agent's text is the agent's, even when
+            # it quotes a person.
+            if actor.is_human:
+                obj.update(
+                    wording_source=_wording.HAND_TYPED,
+                    typed_by=_wording.identity(actor.owner or actor.sub),
+                )
+            else:
+                obj.update(wording_source=_wording.BOT_STEERING, typed_by="")
         self._write(obj, insert=True)
         self._record_writer(obj, actor, evidence)
         self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
@@ -2012,7 +2026,11 @@ class Registry:
             return {
                 "relation": verdict["relation"],
                 "new_clause": verdict["new_clause"],
-                "existing_clause": verdict["existing_clause"],
+                # Review reports, the gate CLI and PR comments are public: a
+                # quote of a person's hand-typed wording never reaches them.
+                "existing_clause": _wording.public_clause(
+                    self.db, cand["id"], verdict["existing_clause"]
+                ),
                 "approved_id": cand["id"],
                 "conflicting_id": self._open_conflicting(cand["id"], repo, branch) or "",
                 "path": path,
@@ -3038,6 +3056,7 @@ class Registry:
         kinds: Iterable[str] | None = None,
         who: str | None = None,
         offset: int = 0,
+        viewer: _wording.Viewer | None = None,
     ) -> list[dict]:
         """Return the matching registry items."""
         items, _ = self.search_page(
@@ -3054,6 +3073,7 @@ class Registry:
             offset=offset,
             access=access,
             match=match,
+            viewer=viewer,
         )
         return items
 
@@ -3073,6 +3093,7 @@ class Registry:
         offset: int = 0,
         access: AccessContext | None = None,
         match: str = "all",
+        viewer: _wording.Viewer | None = None,
     ) -> tuple[list[dict], bool]:
         """Return matching registry items and whether more matches exist.
 
@@ -3085,6 +3106,10 @@ class Registry:
         Every match is returned unless the caller passes a ``limit``; there is
         no default or ceiling. ``offset`` skips that many matches first; the
         order ends on ``id`` so pages never overlap.
+
+        With a ``viewer`` the query matches only the text that reader may
+        read (``wording``): a person's hand-typed wording matches only for
+        that person, so a search never confirms someone else's exact words.
         """
         built = self._search_where(
             query,
@@ -3098,6 +3123,7 @@ class Registry:
             who=who,
             access=access,
             match=match,
+            viewer=viewer,
         )
         if built is None:
             return [], False
@@ -3105,14 +3131,39 @@ class Registry:
         skip = max(0, int(offset or 0))
         if limit is None:
             rows = self._select(f"{where} {order}", [*params, *order_params], kind=table_kind)
-            return rows[skip:], False
+            return self._readable_matches(rows[skip:], query, match, viewer, table_kind), False
         limit_n = max(1, int(limit))
         rows = self._select(
             f"{where} {order} LIMIT ? OFFSET ?",
             [*params, *order_params, limit_n + 1, skip],
             kind=table_kind,
         )
-        return rows[:limit_n], len(rows) > limit_n
+        page = self._readable_matches(rows[:limit_n], query, match, viewer, table_kind)
+        return page, len(rows) > limit_n
+
+    def _readable_matches(
+        self,
+        rows: list[dict],
+        query: str,
+        match: str,
+        viewer: _wording.Viewer | None,
+        table_kind: str,
+    ) -> list[dict]:
+        """Drop matches found only in words the viewer may not read (a bot's quote of a person)."""
+        words = list(dict.fromkeys(query.lower().split()))
+        if viewer is None or table_kind != "decision" or not words or not rows:
+            return rows
+        shown = _wording.Redactor(self.db, viewer).present([dict(r) for r in rows])
+        kept = []
+        for row, view in zip(rows, shown, strict=True):
+            text = " ".join(
+                str(view.get(k) or "")
+                for k in ("title", "summary", "body", "plain_title", "plain_summary")
+            ).lower()
+            hits = [w in text for w in words]
+            if all(hits) if match == "all" else any(hits):
+                kept.append(row)
+        return kept
 
     def search_count(
         self,
@@ -3128,6 +3179,7 @@ class Registry:
         who: str | None = None,
         access: AccessContext | None = None,
         match: str = "all",
+        viewer: _wording.Viewer | None = None,
     ) -> int:
         """How many items ``search_page`` would return with no limit or offset."""
         built = self._search_where(
@@ -3142,6 +3194,7 @@ class Registry:
             who=who,
             access=access,
             match=match,
+            viewer=viewer,
         )
         if built is None:
             return 0
@@ -3165,6 +3218,7 @@ class Registry:
         who: str | None,
         access: AccessContext | None,
         match: str,
+        viewer: _wording.Viewer | None = None,
     ) -> tuple[str, list, str, list, str] | None:
         """WHERE, its params, ORDER BY, its params and the kind whose table is read.
 
@@ -3176,7 +3230,20 @@ class Registry:
             raise RegistryError("match must be all or any")
         if who and who not in WHO_FILTERS:
             raise RegistryError(f"who must be one of {', '.join(WHO_FILTERS)}")
+        table_kind = search_kind(kind, kinds)
         statement = "LOWER(title || ' ' || summary || ' ' || body)"
+        stmt_params: list[str] = []
+        if viewer is not None and table_kind == "decision":
+            # Only the text this reader may read matches (``wording``).
+            mine = sorted(viewer.identities)
+            typist = f"typed_by IN ({', '.join('?' for _ in mine)})" if mine else "1 = 0"
+            statement = (
+                "LOWER(CASE WHEN wording_source IN ('bot_steering', 'prompt_answer') "
+                f"OR (wording_source = 'hand_typed' AND {typist}) "
+                "THEN title || ' ' || summary || ' ' || body ELSE '' END "
+                "|| ' ' || plain_title || ' ' || plain_summary)"
+            )
+            stmt_params = mine
         words: list[str] = []
         seen: set[str] = set()
         for word in query.lower().split():
@@ -3185,7 +3252,6 @@ class Registry:
                 words.append(word)
         pred, pparams = _access.visible_sql(access)
         where, params = [pred], list(pparams)
-        table_kind = search_kind(kind, kinds)
         # Without an explicit status only records that can still hold match.
         st = list(dict.fromkeys(normalize_status(s) for s in (statuses or LIVE_STATUSES)))
         where.append(f"status IN ({', '.join('?' for _ in st)})")
@@ -3199,7 +3265,7 @@ class Registry:
         order_params: list[str] = []
         if words and match == "any":
             where.append("(" + " OR ".join(f"{statement} LIKE ?" for _ in words) + ")")
-            word_params = [f"%{word}%" for word in words]
+            word_params = [p for word in words for p in (*stmt_params, f"%{word}%")]
             params.extend(word_params)
             score = " + ".join(f"(CASE WHEN {statement} LIKE ? THEN 1 ELSE 0 END)" for _ in words)
             order = f"ORDER BY ({score}) DESC, confidence DESC, created_at DESC, id"
@@ -3207,7 +3273,7 @@ class Registry:
         else:
             for word in words:
                 where.append(f"{statement} LIKE ?")
-                params.append(f"%{word}%")
+                params.extend([*stmt_params, f"%{word}%"])
         ids: set[str] | None = None
         if concept:
             ids = set(self.concept_members(concept))
@@ -3303,6 +3369,7 @@ class Registry:
         statuses: Iterable[str] | None = None,
         limit: int | None = None,
         access: AccessContext | None = None,
+        viewer: _wording.Viewer | None = None,
     ) -> dict:
         """Read and group every search match, or an explicit set of visible ids."""
         with self.db.transaction(snapshot=True):
@@ -3321,6 +3388,7 @@ class Registry:
                     limit=limit,
                     access=access,
                     match="any",
+                    viewer=viewer,
                 )
             else:
                 requested = list(dict.fromkeys(ids))
@@ -3885,11 +3953,13 @@ class Registry:
                         outcome, obj = self._upsert_import(
                             source_system, item, actor, status, basis, corpus
                         )
+                        self._classify_import(obj, outcome)
                 except _ConcurrentInsert:
                     with self.db.transaction():
                         outcome, obj = self._upsert_import(
                             source_system, item, actor, status, basis, corpus
                         )
+                        self._classify_import(obj, outcome)
             except RegistryError as exc:
                 results.append(
                     {"source_id": item.get("source_id"), "outcome": "error", "error": str(exc)}
@@ -3918,6 +3988,11 @@ class Registry:
             # Comments that arrived before their parent attach to it now.
             _split.fill_comment_parents(self.db)
         return results
+
+    def _classify_import(self, obj: dict, outcome: str) -> None:
+        """Say again whose words an imported decision is: its text or author may have changed."""
+        if obj["kind"] == "decision" and outcome in ("created", "updated"):
+            _wording.classify_ids(self.db, [obj["id"]], force=True)
 
     def by_source(self, source_system: str, source_id: str, kind: str | None = None) -> dict | None:
         """The record imported from this source item, in ``kind``'s table or any table."""

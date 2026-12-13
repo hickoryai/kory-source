@@ -1,0 +1,861 @@
+"""Whose words a decision's text is, and who may read them.
+
+Every decision says what it is in plain words (``plain_title`` and
+``plain_summary``) and keeps its original wording, which is exactly one of:
+
+- ``hand_typed``: a person typed it. Only that person (``typed_by``) reads it,
+  in every output: the dashboard, the REST API, the MCP tools, review prompts
+  and comments, and the Work page. A person's own agent sessions act as that
+  person (the token's ``owner`` claim) and read it too. Nobody else does.
+- ``prompt_answer``: a person picked one of the options a bot's question
+  offered. Everyone may read it. An answer typed into a free-text field is
+  ``hand_typed``, and so is any answer whose stored form cannot show it was an
+  offered option.
+- ``bot_steering``: an LLM wrote it. Everyone may read it, with any of a
+  person's own words it quotes or copies replaced by ``HIDDEN``.
+
+Owner words a session forwarded as approval (``owner_message`` source
+revisions), a person's quoted messages kept as decision evidence, and the
+stored source text around them are hand-typed too, and are hidden the same way.
+
+Until a plain title and summary are written, others see a neutral placeholder,
+never the hand-typed wording.
+
+``Redactor.present`` applies this to any response payload, by the shape of the
+records in it. ``classify_ids`` and ``classify_pending`` sort stored records
+into the three kinds; an unclassified record reads as hand-typed with no typist,
+which nobody may read.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from mira.registry import tables as _tables
+
+logger = logging.getLogger(__name__)
+
+HAND_TYPED = "hand_typed"
+PROMPT_ANSWER = "prompt_answer"
+BOT_STEERING = "bot_steering"
+WORDING_SOURCES = (HAND_TYPED, PROMPT_ANSWER, BOT_STEERING)
+
+HIDDEN = "[their exact words are hidden]"
+PLACEHOLDER_SUMMARY = "A plain summary has not been written yet."
+# The record fields that carry its original wording.
+WORDING_FIELDS = ("title", "summary", "body", "rationale", "alternatives")
+# A run of this many words copied from a person's text, or the whole text when
+# it is shorter (but at least MIN_WORDS), counts as their exact words.
+COPIED_RUN = 6
+MIN_WORDS = 3
+# The session-history source label on a structured answer that was an offered option.
+ANSWER_LABEL = "answer"
+ANSWER_OPTION = "option"
+
+_QUOTED = re.compile(r'"([^"\n]+)"|“([^”]+)”|(?<!\w)\x27([^\x27\n]+)\x27(?!\w)|‘([^’]+)’')
+_BLOCKQUOTE = re.compile(r"^[ \t]*>[^\n]*$", re.M)
+_WORD = re.compile(r"\S+")
+_PUNCT = re.compile(r"[^\w]+")
+_BATCH = 500
+
+
+def identity(value: Any) -> str:
+    """A person's identity as ``typed_by`` stores it: trimmed, lower case."""
+    text = str(value or "").strip().lower()
+    if text.startswith("registry-actor:"):
+        text = text[len("registry-actor:") :]
+    return text
+
+
+@dataclass(frozen=True)
+class Viewer:
+    """Who reads a response. Only ever derived from the session or a verified token."""
+
+    identities: frozenset[str] = frozenset()
+
+    def typed(self, typed_by: str) -> bool:
+        who = identity(typed_by)
+        return bool(who) and who in self.identities
+
+
+NOBODY = Viewer()
+
+
+def viewer_for_user(user: Any) -> Viewer:
+    """A signed-in dashboard account: its username (the email for Google sign-in)."""
+    names = {identity(getattr(user, "username", "")), identity(getattr(user, "email", ""))}
+    return Viewer(frozenset(n for n in names if n))
+
+
+def viewer_for_actor(actor: Any) -> Viewer:
+    """A verified registry token.
+
+    An agent acts for the person its token's ``owner`` names, so it reads that
+    person's words. An agent token with no owner reads nobody's. A person's
+    token is that person (``sub``) and its ``owner``.
+    """
+    names = {identity(getattr(actor, "owner", ""))}
+    if getattr(actor, "is_human", False):
+        names.add(identity(getattr(actor, "sub", "")))
+    return Viewer(frozenset(n for n in names if n))
+
+
+def placeholder_title(row: Mapping[str, Any]) -> str:
+    at = float(row.get("decided_at") or row.get("created_at") or 0)
+    if at <= 0:
+        return "A recorded decision"
+    day = datetime.fromtimestamp(at, UTC)
+    return f"A decision recorded on {day:%B} {day.day}, {day.year}"
+
+
+# ── scrubbing a bot's text ───────────────────────────────────────────────
+
+
+def _norm(word: str) -> str:
+    return _PUNCT.sub("", word.casefold())
+
+
+def _tokens(text: str) -> list[tuple[int, int, str]]:
+    out = []
+    for match in _WORD.finditer(text):
+        norm = _norm(match.group())
+        if norm:
+            out.append((match.start(), match.end(), norm))
+    return out
+
+
+def scrub(text: str, hidden: Iterable[str] = ()) -> str:
+    """``text`` with quoted passages and copies of ``hidden`` replaced by ``HIDDEN``.
+
+    A quoted passage (in quotation marks, or a ``>`` block quote) of at least
+    ``MIN_WORDS`` words may be a person's words, so it goes. So does every run
+    of ``COPIED_RUN`` words copied from one of ``hidden`` (the whole text when
+    shorter), compared word by word without case or punctuation.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return text
+    spans: list[tuple[int, int]] = []
+    for match in _QUOTED.finditer(text):
+        inner = next(g for g in match.groups() if g is not None)
+        if len(_tokens(inner)) >= MIN_WORDS:
+            spans.append(match.span())
+    for match in _BLOCKQUOTE.finditer(text):
+        if len(_tokens(match.group())) >= MIN_WORDS:
+            spans.append(match.span())
+    grams: dict[int, set[tuple[str, ...]]] = {}
+    for source in hidden:
+        words = [t[2] for t in _tokens(source or "")]
+        if len(words) < MIN_WORDS:
+            continue
+        n = min(COPIED_RUN, len(words))
+        grams.setdefault(n, set()).update(
+            tuple(words[i : i + n]) for i in range(len(words) - n + 1)
+        )
+    if grams:
+        tokens = _tokens(text)
+        words = [t[2] for t in tokens]
+        covered = [False] * len(tokens)
+        for n, known in grams.items():
+            for i in range(len(tokens) - n + 1):
+                if tuple(words[i : i + n]) in known:
+                    for j in range(i, i + n):
+                        covered[j] = True
+        i = 0
+        while i < len(tokens):
+            if covered[i]:
+                j = i
+                while j + 1 < len(tokens) and covered[j + 1]:
+                    j += 1
+                spans.append((tokens[i][0], tokens[j][1]))
+                i = j + 1
+            else:
+                i += 1
+    if not spans:
+        return text
+    spans.sort()
+    merged = [list(spans[0])]
+    for start, end in spans[1:]:
+        if start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    out, last = [], 0
+    for start, end in merged:
+        out.append(text[last:start])
+        out.append(HIDDEN)
+        last = end
+    out.append(text[last:])
+    return "".join(out)
+
+
+# ── what is stored ───────────────────────────────────────────────────────
+
+
+def _marks(n: int) -> str:
+    return ", ".join("?" for _ in range(n))
+
+
+def _chunks(values: list[str], size: int = _BATCH) -> Iterator[list[str]]:
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
+
+
+def _labels(raw: Any) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        value = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _session_systems() -> tuple[str, ...]:
+    from mira.registry.session_history import SYSTEMS
+
+    return SYSTEMS
+
+
+def _is_answer(source_id: str) -> bool:
+    """A structured answer's revision (``<namespace>/<transcript>.jsonl/answers/<digest>``)."""
+    from mira.registry.session_history import _is_answer as is_answer
+
+    return is_answer(source_id)
+
+
+@dataclass
+class _Info:
+    """A decision's stored text and wording, read once per response."""
+
+    id: str
+    source: str = ""
+    typed_by: str = ""
+    plain_title: str = ""
+    plain_summary: str = ""
+    title: str = ""
+    summary: str = ""
+    body: str = ""
+    rationale: str = ""
+    decided_at: float = 0.0
+    created_at: float = 0.0
+    hidden: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def wording_source(self) -> str:
+        # Not classified yet: a person's words with no known typist.
+        return self.source if self.source in WORDING_SOURCES else HAND_TYPED
+
+    @property
+    def text(self) -> str:
+        return self.body or self.summary or self.title
+
+
+@dataclass(frozen=True)
+class _Words:
+    """Whether a stored source text (or a quote of it) is a person's, and whose."""
+
+    human: bool
+    typist: str = ""
+
+
+_BOT_WORDS = _Words(False)
+
+
+class Store:
+    """Reads the facts the redactor and the classifier need, in batches."""
+
+    def __init__(self, db: Any) -> None:
+        self.db = db
+        self._subjects: dict[tuple[str, str], str] = {}
+
+    def infos(self, ids: Iterable[str]) -> dict[str, _Info]:
+        wanted = sorted({i for i in ids if i})
+        out: dict[str, _Info] = {}
+        aliases: dict[str, str] = {}
+        legacy = [i for i in wanted if i.startswith(_tables.LEGACY_PREFIX)]
+        for chunk in _chunks(legacy):
+            for old, new in self.db.execute(
+                f"SELECT old_id, new_id FROM {_tables.ALIASES} WHERE old_id IN ({_marks(len(chunk))})",
+                chunk,
+            ):
+                aliases[old] = new
+        lookup = sorted({aliases.get(i, i) for i in wanted})
+        rows: dict[str, _Info] = {}
+        for chunk in _chunks(lookup):
+            for row in self.db.execute(
+                "SELECT id, wording_source, typed_by, plain_title, plain_summary, title, "
+                "summary, body, rationale, decided_at, created_at FROM registry_decisions "
+                f"WHERE id IN ({_marks(len(chunk))})",
+                chunk,
+            ):
+                info = _Info(
+                    id=row[0],
+                    source=row[1] or "",
+                    # Not classified yet: nobody is its typist.
+                    typed_by=(row[2] or "") if row[1] in WORDING_SOURCES else "",
+                    plain_title=row[3] or "",
+                    plain_summary=row[4] or "",
+                    title=row[5] or "",
+                    summary=row[6] or "",
+                    body=row[7] or "",
+                    rationale=row[8] or "",
+                    decided_at=float(row[9] or 0),
+                    created_at=float(row[10] or 0),
+                )
+                rows[info.id] = info
+        for i in wanted:
+            found = rows.get(aliases.get(i, i))
+            if found is not None:
+                out[i] = found
+        return out
+
+    def subject(self, corpus_id: str, source_id: str) -> str:
+        """The admitted person whose session history a revision came from, or ``''``.
+
+        Session-history revisions are filed under a hash of the corpus and the
+        subject (``session_history``), never the address itself.
+        """
+        namespace = source_id.split("/", 1)[0]
+        key = (corpus_id, namespace)
+        if key not in self._subjects:
+            from mira.registry.access import current_policy
+
+            policy = current_policy()
+            found = ""
+            for subject in policy.session_subjects if policy else ():
+                data = json.dumps([corpus_id, subject], sort_keys=True, ensure_ascii=True) + "\n"
+                if hashlib.sha256(data.encode()).hexdigest() == namespace:
+                    found = subject
+                    break
+            self._subjects[key] = found
+        return self._subjects[key]
+
+    def revisions(self, evidence_ids: Iterable[str]) -> dict[str, dict]:
+        wanted = sorted({e for e in evidence_ids if e})
+        out: dict[str, dict] = {}
+        for chunk in _chunks(wanted):
+            for eid, system, kind, source_id, labels, text, corpus in self.db.execute(
+                "SELECT evidence_id, source_system, source_type, source_id, source_labels, "
+                "original_text, corpus_id FROM registry_source_revisions "
+                f"WHERE evidence_id IN ({_marks(len(chunk))})",
+                chunk,
+            ):
+                out[eid] = {
+                    "source_system": system,
+                    "source_type": kind,
+                    "source_id": source_id,
+                    "source_labels": _labels(labels),
+                    "original_text": text or "",
+                    "corpus_id": corpus,
+                }
+        humans: dict[str, str] = {}
+        for chunk in _chunks(sorted(out)):
+            for eid, kind, normalized, original in self.db.execute(
+                "SELECT evidence_id, actor_kind, normalized_identity, original_identity "
+                "FROM registry_attributions WHERE role IN ('decision_author', 'source_account') "
+                f"AND evidence_id IN ({_marks(len(chunk))})",
+                chunk,
+            ):
+                if kind == "human":
+                    humans.setdefault(eid, identity(normalized or original))
+        for eid, rev in out.items():
+            rev["human_author"] = humans.get(eid)
+        return out
+
+    def words(self, rev: dict | None, section: str | None = None) -> _Words:
+        """Whether this source text, or the quote of it in ``section``, is a person's.
+
+        A revision this code cannot place is a person's (fail closed only for
+        sources that hold people's words: sessions, owner messages and
+        human-authored sources).
+        """
+        if rev is None:
+            return _BOT_WORDS
+        labels = rev["source_labels"]
+        if rev["source_type"] == "owner_message":
+            return _Words(True, identity(labels.get("subject")))
+        if rev["source_system"] in _session_systems():
+            if _is_answer(rev["source_id"]) and labels.get(ANSWER_LABEL) == ANSWER_OPTION:
+                return _BOT_WORDS
+            if section == "text":
+                return _BOT_WORDS
+            return _Words(True, identity(self.subject(rev["corpus_id"], rev["source_id"])))
+        if rev.get("human_author") is not None:
+            return _Words(True, rev["human_author"])
+        return _BOT_WORDS
+
+    def hidden_texts(self, infos: dict[str, _Info]) -> None:
+        """Fill each record's ``hidden``: the people's words its text may quote or copy."""
+        ids = sorted({i.id for i in infos.values()})
+        if not ids:
+            return
+        by_id = {i.id: i for i in infos.values()}
+        quotes: list[tuple[str, str, str, str]] = []
+        approvals: list[tuple[str, str]] = []
+        related: list[tuple[str, str]] = []
+        for chunk in _chunks(ids):
+            m = _marks(len(chunk))
+            quotes += self.db.execute(
+                "SELECT object_id, evidence_id, quote, section FROM registry_decision_evidence "
+                f"WHERE object_id IN ({m})",
+                chunk,
+            )
+            for oid, raw in self.db.execute(
+                f"SELECT object_id, approval_evidence FROM registry_decision_versions WHERE object_id IN ({m})",
+                chunk,
+            ):
+                try:
+                    approvals += [(oid, e) for e in json.loads(raw or "[]") if isinstance(e, str)]
+                except ValueError:
+                    continue
+            for src, dst, eid in self.db.execute(
+                "SELECT source_object_id, target_object_id, approving_evidence_id "
+                "FROM registry_relationship_evidence WHERE approving_evidence_id <> '' AND "
+                f"(source_object_id IN ({m}) OR target_object_id IN ({m}))",
+                [*chunk, *chunk],
+            ):
+                approvals += [(src, eid), (dst, eid)]
+            related += self.db.execute(
+                "SELECT source_id, target_id FROM registry_relationships "
+                f"WHERE source_id IN ({m}) OR target_id IN ({m})",
+                [*chunk, *chunk],
+            )
+        revs = self.revisions([q[1] for q in quotes] + [a[1] for a in approvals])
+        for oid, eid, quote, section in quotes:
+            words = self.words(revs.get(eid), section)
+            if words.human and oid in by_id:
+                by_id[oid].hidden.append((quote, words.typist))
+        for oid, eid in approvals:
+            rev = revs.get(eid)
+            if rev is not None and rev["source_type"] == "owner_message" and oid in by_id:
+                words = self.words(rev)
+                by_id[oid].hidden.append((rev["original_text"], words.typist))
+        pairs = [(a, b) for a, b in related if a in by_id] + [
+            (b, a) for a, b in related if b in by_id
+        ]
+        others = self.infos({b for _, b in pairs})
+        for a, b in pairs:
+            other = others.get(b)
+            if other is not None and other.wording_source == HAND_TYPED:
+                for text in (other.title, other.summary, other.body, other.rationale):
+                    if text:
+                        by_id[a].hidden.append((text, other.typed_by))
+
+
+# ── presenting a payload to a viewer ────────────────────────────────────
+
+
+def _is_decision_id(value: Any, kind: Any = None) -> bool:
+    text = str(value or "")
+    if _tables.kind_of_id(text) == "decision":
+        return True
+    return text.startswith(_tables.LEGACY_PREFIX) and kind in (
+        None,
+        "decision",
+        "rule",
+        "constraint",
+        "requirement",
+    )
+
+
+class Redactor:
+    """Present any registry payload to one viewer. Mutates and returns it."""
+
+    def __init__(self, db: Any, viewer: Viewer = NOBODY) -> None:
+        self.store = Store(db)
+        self.viewer = viewer
+        self.infos: dict[str, _Info] = {}
+        self.revs: dict[str, dict] = {}
+        self.sections: dict[tuple[str, int, int], str] = {}
+
+    # Collect every decision and evidence id first, so each is read once.
+    def _collect(self, value: Any, ids: set[str], evidence: set[str], spans: set) -> None:
+        if isinstance(value, dict):
+            for key in (
+                "id",
+                "existing_id",
+                "object_id",
+                "approved_id",
+                "source_id",
+                "target_id",
+                "first_id",
+                "second_id",
+            ):
+                if _is_decision_id(value.get(key), value.get("kind")):
+                    ids.add(str(value[key]))
+            for key in ("source_object_id", "target_object_id"):
+                if _is_decision_id(value.get(key)):
+                    ids.add(str(value[key]))
+            if "evidence_id" in value and ("quote" in value or "original_text" in value):
+                evidence.add(str(value["evidence_id"]))
+                if "quote" in value and "section" not in value:
+                    start = value.get("quote_start", value.get("start"))
+                    end = value.get("quote_end", value.get("end"))
+                    if isinstance(start, int) and isinstance(end, int):
+                        spans.add((str(value["evidence_id"]), start, end))
+            for item in value.values():
+                self._collect(item, ids, evidence, spans)
+        elif isinstance(value, list | tuple):
+            for item in value:
+                self._collect(item, ids, evidence, spans)
+
+    def present(self, payload: Any) -> Any:
+        ids: set[str] = set()
+        evidence: set[str] = set()
+        spans: set[tuple[str, int, int]] = set()
+        self._collect(payload, ids, evidence, spans)
+        if not ids and not evidence:
+            return payload
+        self.infos = self.store.infos(ids)
+        self.store.hidden_texts(self.infos)
+        self.revs = self.store.revisions(evidence)
+        for eid, start, end in spans:
+            rows = self.store.db.execute(
+                "SELECT section FROM registry_decision_evidence WHERE evidence_id = ? "
+                "AND quote_start = ? AND quote_end = ? LIMIT 1",
+                (eid, start, end),
+            )
+            if rows:
+                self.sections[(eid, start, end)] = rows[0][0] or ""
+        self._walk(payload, "")
+        return payload
+
+    # The public view of one record: what anyone may read.
+    def _info(self, object_id: str, row: Mapping[str, Any] | None = None) -> _Info:
+        info = self.infos.get(object_id)
+        if info is None:
+            # A record this code cannot read (not copied yet): nobody's to read.
+            row = row or {}
+            info = _Info(
+                id=object_id,
+                decided_at=float(row.get("decided_at") or 0),
+                created_at=float(row.get("created_at") or 0),
+            )
+            self.infos[object_id] = info
+        return info
+
+    def _own(self, info: _Info) -> bool:
+        return info.wording_source == HAND_TYPED and self.viewer.typed(info.typed_by)
+
+    def _hidden(self, info: _Info) -> list[str]:
+        return [text for text, who in info.hidden if not self.viewer.typed(who)]
+
+    def _scrub(self, info: _Info, text: Any) -> Any:
+        if isinstance(text, list):
+            return [self._scrub(info, t) for t in text]
+        return scrub(text, self._hidden(info)) if isinstance(text, str) else text
+
+    def _plain(self, info: _Info, text: str) -> str:
+        """Written plain text, with any of a person's exact words it repeats hidden.
+
+        Plain text is for every reader, so it may not carry the record's own
+        hand-typed wording (or words it quotes) to anyone but their typist.
+        """
+        if self._own(info):
+            return text
+        hidden = self._hidden(info)
+        if info.wording_source == HAND_TYPED:
+            hidden += [t for t in (info.title, info.summary, info.body, info.rationale) if t]
+        return scrub(text, hidden)
+
+    def plain_title(self, info: _Info) -> str:
+        if info.plain_title:
+            return self._plain(info, info.plain_title)
+        if info.wording_source != HAND_TYPED:
+            return self._scrub(info, info.title)
+        return info.title if self._own(info) else placeholder_title(vars(info))
+
+    def plain_summary(self, info: _Info) -> str:
+        if info.plain_summary:
+            return self._plain(info, info.plain_summary)
+        if info.wording_source != HAND_TYPED:
+            return self._scrub(info, info.summary or info.body)
+        return (info.summary or info.body) if self._own(info) else PLACEHOLDER_SUMMARY
+
+    def wording(self, info: _Info) -> dict:
+        source = info.wording_source
+        if source == HAND_TYPED:
+            own = self._own(info)
+            return {"source": source, "visible": own, "text": info.text if own else ""}
+        text = info.text if source == PROMPT_ANSWER else self._scrub(info, info.text)
+        return {"source": source, "visible": True, "text": text}
+
+    def _field(self, info: _Info, key: str, value: Any) -> Any:
+        """One wording field of a record as this viewer may read it."""
+        if self._own(info) or info.wording_source == PROMPT_ANSWER:
+            return value
+        if info.wording_source == BOT_STEERING:
+            return self._scrub(info, value)
+        if key == "title":
+            return self.plain_title(info)
+        if key == "summary":
+            return self.plain_summary(info)
+        return [] if isinstance(value, list) else ""
+
+    def _clause(self, object_id: Any, clause: Any) -> Any:
+        if not clause or not isinstance(clause, str) or not _is_decision_id(object_id):
+            return clause
+        info = self._info(str(object_id))
+        if info.wording_source == HAND_TYPED and not self._own(info):
+            return HIDDEN
+        if info.wording_source == PROMPT_ANSWER:
+            return clause
+        return self._scrub(info, clause)
+
+    def _record(self, row: dict) -> None:
+        info = self._info(str(row["id"]), row)
+        for key in WORDING_FIELDS:
+            if key in row:
+                row[key] = self._field(info, key, row[key])
+        if "title" in row:
+            row["plain_title"] = self.plain_title(info)
+            row["plain_summary"] = self.plain_summary(info)
+            row["wording_source"] = info.wording_source
+            row["wording"] = self.wording(info)
+        if "typed_by" in row and not self._own(info):
+            row["typed_by"] = ""
+
+    def _words_hidden(self, words: _Words) -> bool:
+        return words.human and not self.viewer.typed(words.typist)
+
+    def _walk(self, value: Any, context: str) -> None:
+        if isinstance(value, list):
+            for item in value:
+                self._walk(item, context)
+            return
+        if not isinstance(value, dict):
+            return
+        if isinstance(value.get("object"), dict) and _is_decision_id(value["object"].get("id")):
+            context = str(value["object"]["id"])
+        elif _is_decision_id(value.get("object_id")):
+            context = str(value["object_id"])
+        if _is_decision_id(value.get("id"), value.get("kind")) and any(
+            k in value for k in WORDING_FIELDS
+        ):
+            self._record(value)
+        if "existing_id" in value:
+            if "existing_title" in value and _is_decision_id(value["existing_id"]):
+                value["existing_title"] = self.plain_title(self._info(str(value["existing_id"])))
+            if "existing_clause" in value:
+                value["existing_clause"] = self._clause(
+                    value["existing_id"], value["existing_clause"]
+                )
+            if "new_clause" in value:
+                value["new_clause"] = self._clause(
+                    value.get("object_id") or context, value["new_clause"]
+                )
+        elif "source_id" in value and "target_id" in value:
+            if "new_clause" in value:
+                value["new_clause"] = self._clause(value["source_id"], value["new_clause"])
+            if "existing_clause" in value:
+                value["existing_clause"] = self._clause(
+                    value["target_id"], value["existing_clause"]
+                )
+        elif "approved_id" in value and "existing_clause" in value:
+            value["existing_clause"] = self._clause(value["approved_id"], value["existing_clause"])
+        if "first_id" in value and "second_id" in value and isinstance(value.get("reason"), str):
+            # An agent's comparison of two records may quote either of them.
+            hidden: list[str] = []
+            for key in ("first_id", "second_id"):
+                if _is_decision_id(value[key]):
+                    info = self._info(str(value[key]))
+                    hidden += self._hidden(info)
+                    if info.wording_source == HAND_TYPED and not self._own(info):
+                        hidden += [t for t in (info.title, info.summary, info.body) if t]
+            value["reason"] = scrub(value["reason"], hidden)
+        if "source_clause" in value:
+            value["source_clause"] = self._clause(
+                value.get("source_object_id"), value["source_clause"]
+            )
+        if "target_clause" in value:
+            value["target_clause"] = self._clause(
+                value.get("target_object_id"), value["target_clause"]
+            )
+        if "evidence_id" in value and "quote" in value and isinstance(value["quote"], str):
+            eid = str(value["evidence_id"])
+            section = value.get("section")
+            if section is None:
+                start = value.get("quote_start", value.get("start"))
+                end = value.get("quote_end", value.get("end"))
+                section = self.sections.get((eid, start, end))  # type: ignore[arg-type]
+            if self._words_hidden(self.store.words(self.revs.get(eid), section)):
+                value["quote"] = HIDDEN
+        if "evidence_id" in value and "original_text" in value:
+            rev = self.revs.get(str(value["evidence_id"]))
+            if self._words_hidden(self.store.words(rev)):
+                value["original_text"] = ""
+                if "payload" in value:
+                    value["payload"] = {}
+                value["original_text_hidden"] = True
+        if "claim_text" in value and _is_decision_id(context):
+            value["claim_text"] = self._field(self._info(context), "summary", value["claim_text"])
+        for item in value.values():
+            if isinstance(item, dict | list):
+                self._walk(item, context)
+
+
+def present(db: Any, payload: Any, viewer: Viewer = NOBODY) -> Any:
+    """``payload`` with every decision's wording as ``viewer`` may read it."""
+    return Redactor(db, viewer).present(payload)
+
+
+def public_records(db: Any, rows: list[dict]) -> list[dict]:
+    """Copies of ``rows`` as anyone may read them: for text that leaves the service."""
+    copies = [dict(r) for r in rows]
+    Redactor(db, NOBODY).present(copies)
+    return copies
+
+
+def public_titles(db: Any, ids: Iterable[str]) -> dict[str, str]:
+    """Each decision's title as anyone may read it."""
+    redactor = Redactor(db, NOBODY)
+    redactor.infos = redactor.store.infos(ids)
+    redactor.store.hidden_texts(redactor.infos)
+    return {i: redactor.plain_title(info) for i, info in redactor.infos.items()}
+
+
+def public_clause(db: Any, object_id: str, clause: str) -> str:
+    """A judge's quoted clause of ``object_id`` as anyone may read it."""
+    redactor = Redactor(db, NOBODY)
+    redactor.infos = redactor.store.infos([object_id])
+    redactor.store.hidden_texts(redactor.infos)
+    return redactor._clause(object_id, clause)
+
+
+# ── classifying stored records ───────────────────────────────────────────
+
+
+def classify(
+    row: Mapping[str, Any],
+    *,
+    answer: str | None = None,
+    quotes: Iterable[str] = (),
+    typist: str = "",
+) -> tuple[str, str]:
+    """``(wording_source, typed_by)`` for a decision row, from what is stored.
+
+    ``answer`` is ``"option"`` or ``"typed"`` when the record came from a
+    structured answer, else None. ``quotes`` are its stored evidence quotes.
+    ``typist`` is the person whose words they would be.
+    """
+    human = row.get("author_kind") == "human"
+    if answer is not None:
+        if not human:
+            return BOT_STEERING, ""
+        if answer == ANSWER_OPTION:
+            return PROMPT_ANSWER, ""
+        return HAND_TYPED, identity(typist)
+    if (
+        not human
+        or row.get("basis") == "migration"
+        or str(row.get("source_id") or "").endswith(":agent-summary")
+    ):
+        return BOT_STEERING, ""
+    # A person's record: their words unless an LLM wrote the stored text (an
+    # agent's paraphrase of what they said, or a record they confirmed).
+    if not row.get("model"):
+        return HAND_TYPED, identity(typist)
+    body = " ".join(str(row.get("body") or row.get("title") or "").split()).casefold()
+    if body and body in {" ".join(q.split()).casefold() for q in quotes}:
+        return HAND_TYPED, identity(typist)
+    return BOT_STEERING, ""
+
+
+def classify_ids(db: Any, ids: Iterable[str], *, force: bool = False) -> dict[str, int]:
+    """Classify these decisions from their stored signals. Returns counts by kind.
+
+    Without ``force`` only unclassified rows change, so a classification made
+    when the record was written stands.
+    """
+    store = Store(db)
+    counts = dict.fromkeys(WORDING_SOURCES, 0)
+    wanted = sorted({i for i in ids if i})
+    for chunk in _chunks(wanted):
+        m = _marks(len(chunk))
+        rows = db.execute(
+            "SELECT id, author_kind, author, model, basis, source_id, title, body, wording_source "
+            f"FROM registry_decisions WHERE id IN ({m})",
+            chunk,
+        )
+        evidence: dict[str, list[tuple[str, str, str]]] = {}
+        for oid, eid, quote, section in db.execute(
+            "SELECT object_id, evidence_id, quote, section FROM registry_decision_evidence "
+            f"WHERE object_id IN ({m})",
+            chunk,
+        ):
+            evidence.setdefault(oid, []).append((eid, quote, section))
+        humans: dict[str, str] = {}
+        for oid, normalized, original in db.execute(
+            "SELECT object_id, normalized_identity, original_identity FROM registry_attributions "
+            "WHERE role IN ('decision_author', 'invoking_actor') AND actor_kind = 'human' "
+            f"AND object_id IN ({m}) ORDER BY created_at",
+            chunk,
+        ):
+            who = identity(normalized or original)
+            if who:
+                humans.setdefault(oid, who)
+        revs = store.revisions(e[0] for found in evidence.values() for e in found)
+        for row in rows:
+            oid, author_kind, author, model, basis, source_id, title, body, current = row
+            if current and not force:
+                continue
+            answer = None
+            typist = ""
+            for eid, _, _ in evidence.get(oid, []):
+                rev = revs.get(eid)
+                if rev is None or rev["source_system"] not in _session_systems():
+                    continue
+                typist = typist or store.subject(rev["corpus_id"], rev["source_id"])
+                if _is_answer(rev["source_id"]):
+                    labels = rev["source_labels"]
+                    answer = "option" if labels.get(ANSWER_LABEL) == ANSWER_OPTION else "typed"
+            typist = typist or humans.get(oid, "") or (author if "@" in str(author) else "")
+            source, typed_by = classify(
+                {
+                    "author_kind": author_kind,
+                    "model": model,
+                    "basis": basis,
+                    "source_id": source_id,
+                    "title": title,
+                    "body": body,
+                },
+                answer=answer,
+                quotes=[e[1] for e in evidence.get(oid, [])],
+                typist=typist,
+            )
+            db.execute(
+                "UPDATE registry_decisions SET wording_source = ?, typed_by = ? WHERE id = ?",
+                (source, typed_by, oid),
+            )
+            counts[source] += 1
+    return counts
+
+
+def classify_pending(db: Any, *, batch: int = _BATCH, max_batches: int | None = None) -> dict:
+    """Classify every unclassified decision, one short committed batch at a time."""
+    totals = dict.fromkeys(WORDING_SOURCES, 0)
+    done = 0
+    after = ""
+    while max_batches is None or done < max_batches:
+        rows = db.execute(
+            "SELECT id FROM registry_decisions WHERE wording_source = '' AND id > ? "
+            f"ORDER BY id LIMIT {int(batch)}",
+            (after,),
+        )
+        if not rows:
+            break
+        ids = [r[0] for r in rows]
+        with db.transaction():
+            counts = classify_ids(db, ids)
+        for key, value in counts.items():
+            totals[key] += value
+        after = ids[-1]
+        done += 1
+    return totals

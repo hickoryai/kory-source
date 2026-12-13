@@ -15,6 +15,8 @@ import logging
 from collections.abc import Iterable
 from typing import Any
 
+from mira.registry.wording import NOBODY, public_records
+
 logger = logging.getLogger(__name__)
 
 BLOCK_TITLE = "Kory Source registry (decisions and rules)"
@@ -99,15 +101,16 @@ def registry_rule(pr_info: Any, paths: Iterable[str]) -> dict[str, str] | None:
     title = str(getattr(pr_info, "title", "") or "")
     body = str(getattr(pr_info, "description", "") or getattr(pr_info, "body", "") or "")
     concepts = registry.concepts_touched(title=title, body=body, paths=path_list, repo=repo)
-    return render_block(
-        registry.context_for_paths(
-            repo,
-            path_list,
-            concepts=concepts,
-            include_agent_records=True,
-            access=REVIEW_ACCESS,
-        )
+    rows = registry.context_for_paths(
+        repo,
+        path_list,
+        concepts=concepts,
+        include_agent_records=True,
+        access=REVIEW_ACCESS,
     )
+    # The prompt can go to a requester's seat and its findings are posted on the
+    # PR, so it carries only what anyone may read (``wording``).
+    return render_block(public_records(registry.db, rows))
 
 
 def search_approved(registry: Any, repo: str, args: dict) -> str:
@@ -119,8 +122,9 @@ def search_approved(registry: Any, repo: str, args: dict) -> str:
         symbol=args.get("symbol") or None,
         statuses=("recorded",),
         access=REVIEW_ACCESS,
+        viewer=NOBODY,
     )
-    hits = [h for h in hits if h["kind"] == "decision"]
+    hits = public_records(registry.db, [h for h in hits if h["kind"] == "decision"])
     if not hits:
         return "[no registry entries match]"
     for h in hits:

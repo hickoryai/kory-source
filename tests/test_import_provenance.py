@@ -336,7 +336,10 @@ def test_imported_skill_quotes_are_found_by_path_and_by_concept(tmp_path):
     assert {row["body"] for row in concept_hits} == {Q4, Q8, NAMING}
     assert registry.context_for_paths("example/widget", ["src/other.py"], access=None) == []
     assert registry.search("Grok", access=None) == []
-    assert "one skill" in search_approved(registry, "example/widget", {"path": SKILL})
+    # A person's quoted words never reach the review: until plain text is
+    # written, the review reads a placeholder (``wording``).
+    found = search_approved(registry, "example/widget", {"path": SKILL})
+    assert "one skill" not in found and "A plain summary has not been written yet." in found
     missed = search_approved(registry, "example/widget", {"query": "Grok"})
     assert missed == "[no registry entries match]"
 
@@ -654,9 +657,11 @@ async def test_review_title_names_the_concept_without_a_touched_anchor(tmp_path)
         line for line in block["content"].splitlines() if line.startswith("- (registry:")
     ]
     assert len(decision_lines) == 3
-    assert "one skill" in block["content"]
-    assert "should be called `review-pr`" in block["content"]
-    assert "only valid name" in block["content"]
+    # The people's quoted words stay out of the review prompt (``wording``).
+    assert "one skill" not in block["content"]
+    assert "should be called `review-pr`" not in block["content"]
+    assert "only valid name" not in block["content"]
+    assert block["content"].count("A plain summary has not been written yet.") == 3
 
     seen: list[str] = []
 

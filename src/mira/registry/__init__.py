@@ -167,12 +167,27 @@ def _split_catch_up(registry: Any) -> None:
         )
 
 
+def _classify_wording(registry: Any) -> None:
+    """Say whose words each unclassified decision is (``wording``), in short batches.
+
+    Until a row is classified it reads as a person's words that nobody may read.
+    """
+    if registry is None or not registry.db.can_write:
+        return
+    from mira.registry.wording import classify_pending
+
+    counts = classify_pending(registry.db)
+    if any(counts.values()):
+        logger.info("Decision wording classified: %s", counts)
+
+
 async def _split_after_startup(registry: Any) -> None:
     """The split's first pass, then the startup jobs again over the rows it copied."""
     if registry is None:
         return
     await asyncio.to_thread(_split_catch_up, registry)
     await asyncio.to_thread(_settle_approved_tiers, registry)
+    await asyncio.to_thread(_classify_wording, registry)
     fixed = await asyncio.to_thread(registry.refresh_confidence)
     if fixed:
         logger.info("Registry confidence refreshed on %d copied rows", fixed)
@@ -220,6 +235,7 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
             assert registry is not None
             await asyncio.to_thread(_split_catch_up, registry)
             await asyncio.to_thread(_settle_approved_tiers, registry)
+            await asyncio.to_thread(_classify_wording, registry)
             revived = await asyncio.to_thread(_recover_expired, registry)
             await asyncio.to_thread(registry.settle_waiting_links)
             repos = await asyncio.to_thread(_known_repos)

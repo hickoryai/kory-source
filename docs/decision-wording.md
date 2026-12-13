@@ -1,0 +1,106 @@
+# Decision wording: plain text for everyone, a person's words only for them
+
+Every decision in the registry shows, in this order:
+
+1. a **plain title**;
+2. **What it says**, a plain summary;
+3. exactly one original wording:
+   - **Exact wording (visible only to you)**: a person typed it. Only that
+     person reads it. Everyone else sees one muted line saying so.
+   - **Prompt answer**: a person picked one of the options a bot's question
+     offered. Everyone reads it.
+   - **Bot steering**: an LLM wrote it. Everyone reads it, with any of a
+     person's words it quotes or copies replaced by
+     `[their exact words are hidden]`.
+
+## Fields
+
+Migration `017_decision_wording.sql` adds four columns to `registry_decisions`:
+
+| Column | Meaning |
+| --- | --- |
+| `plain_title`, `plain_summary` | What the decision is, in plain words. Empty until written. `put_decision` and imports may set them. |
+| `wording_source` | `hand_typed`, `prompt_answer` or `bot_steering`. Empty means not classified yet. An empty value reads as `hand_typed` with no typist, which nobody may read. |
+| `typed_by` | The typist of a `hand_typed` record, in lower case. Returned only to that person. |
+
+Until a plain title and summary are written, others see
+`A decision recorded on <date>` and `A plain summary has not been written yet.`
+They never see the hand-typed wording instead.
+
+## Who reads a person's words
+
+The reader is identified the way each surface already identifies it:
+
+- **Dashboard and REST API:** the signed-in account's username. With Google
+  sign-in, that is the account's email.
+- **MCP:**
+  - A person's token: its `sub` and its `owner` claim.
+  - An agent's token: only its `owner` claim, because a person's own agent
+    sessions act for that person.
+  - An agent token with no `owner` reads nobody's words.
+
+Hand-typed text includes:
+
+- a `hand_typed` record's title, summary, body, rationale and alternatives;
+- the owner words a session forwards to approve `supersede_decision`,
+  `resolve_conflict`, `link_work` or `link_anchor` (`owner_message` source
+  revisions);
+- quotes of a person's messages kept as decision evidence;
+- a judge's quoted clause of a `hand_typed` record;
+- the stored source text around these: session transcripts, owner messages,
+  and sources a person authored.
+
+## Every output
+
+- **REST API:** every route under `/api/registry` that returns JSON passes
+  through `wording.present` for the signed-in account.
+- **MCP:** every tool result passes through `wording.present` for the caller.
+- **Search:** a person's hand-typed wording matches only for that person, so a
+  search never confirms someone else's exact words.
+- **Text that leaves the service:**
+  - the review prompt's registry block;
+  - the review's `search_decisions` tool;
+  - the secondary review's decision reads;
+  - the contradiction judge, when a requester's or an import worker's seat runs
+    it;
+  - review hits in `/api/reviews`, the report and the gate CLI;
+  - question narratives.
+
+  All of these carry only what anyone may read. A judge that runs inside the
+  service reads the full text, and its stored clauses are hidden on the way out.
+
+Until plain summaries exist, a judge that runs on a seat compares a
+hand-typed record by its placeholder, so it can miss a contradiction with that
+record.
+
+## Classifying stored records
+
+A record is classified when it is written:
+
+- a person's own call stores `hand_typed`;
+- an agent's call stores `bot_steering`;
+- imports classify each record from what they store.
+
+The registry jobs classify older and copied rows (`wording_source = ''`) in
+short committed batches after startup and hourly. The rules, first match wins:
+
+1. **A structured answer from session history** is a `prompt_answer` only when
+   its file shows the answer was an offered option. The answered event must
+   carry the MCP `requestedSchema`, and every value must be one of its `enum`
+   or `oneOf` options. An answer typed into a free-text or "Other" field is
+   `hand_typed`, and so is any answer stored without the schema. An answer the
+   relay gave is `bot_steering`.
+2. **An LLM wrote the stored text** (`bot_steering`) when any of these holds:
+   - an agent authored it;
+   - the extractor restated it (`basis = migration`);
+   - it is a `:agent-summary` record;
+   - a person is its author, but its text is a model's paraphrase. This covers
+     an agent's record that quotes a person, and a record a person confirmed
+     as theirs.
+3. **Otherwise a person typed it** (`hand_typed`). The typist is taken from the
+   first of these that exists:
+   - the session history's admitted subject;
+   - the human author attribution;
+   - an author column that holds an email.
+
+   With none of them, nobody reads it.

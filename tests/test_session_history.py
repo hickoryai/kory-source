@@ -796,3 +796,47 @@ def test_unspawned_first_human_event_stays_a_human_decision(setup):
     _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
     [row] = _decisions(registry).values()
     assert (row["author_kind"], row["status"]) == ("human", "recorded")
+
+
+def test_an_offered_option_is_a_prompt_answer_and_typed_text_is_the_persons_own(setup):
+    """HAI-15390: only a picked option is readable by all; a typed answer is hand-typed."""
+    from mira.registry.wording import HAND_TYPED, PROMPT_ANSWER
+
+    tmp_path, _, registry, sources, transcript, classifier = setup
+    schema = {
+        "type": "object",
+        "properties": {
+            "plan": {"type": "string", "enum": ["Ship it", "Wait a week"]},
+            "notes": {"type": "string"},
+        },
+    }
+    answered = {"type": "elicitation_answered", "action": "accept", "origin": "human"}
+    events = [
+        # An offered option, picked.
+        {**answered, "id": "pick", "requestedSchema": schema, "answers": {"plan": "Ship it"}},
+        # Free text typed into the "Other" field of the same question.
+        {
+            **answered,
+            "id": "other",
+            "requestedSchema": schema,
+            "answers": {"plan": "Ship it after the audit"},
+        },
+        # A free-text field.
+        {**answered, "id": "notes", "requestedSchema": schema, "answers": {"notes": "Audit first"}},
+        # No schema stored: nothing shows it was an offered option.
+        {**answered, "id": "bare", "answers": {"plan": "Wait a week"}},
+    ]
+    transcript.write_text("\n".join(map(json.dumps, events)) + "\n")
+    transcript.with_suffix(".meta.json").write_text(json.dumps({"id": "session-id"}))
+    bundle = _bundle(tmp_path / "options", sources)
+    _importer(registry, bundle, classifier).run(apply=True)
+    found = {
+        d["body"]: (d["wording_source"], d["typed_by"])
+        for d in registry._select("source_system = 'kory_code_session'")
+    }
+    assert found == {
+        "Ship it": (PROMPT_ANSWER, ""),
+        "Ship it after the audit": (HAND_TYPED, USER),
+        "Audit first": (HAND_TYPED, USER),
+        "Wait a week": (HAND_TYPED, USER),
+    }

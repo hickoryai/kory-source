@@ -19,6 +19,7 @@ import {
   STATUS_LABELS,
   decidedAt,
   easternDate,
+  plainTitle,
   shortRepo,
 } from "@/lib/decision-format"
 import { decisionPath, workPath } from "@/lib/decision-links"
@@ -315,7 +316,7 @@ export function DecisionsPage() {
                               open(obj.id)
                             }}
                           >
-                            {obj.title}
+                            {plainTitle(obj)}
                           </button>
                           <div className="mt-0.5 text-xs text-muted-foreground">{metaLine(obj)}</div>
                         </td>
@@ -346,7 +347,7 @@ export function DecisionsPage() {
                       obj.id === activeId && "bg-blue-50 dark:bg-blue-950/40",
                     )}
                   >
-                    <div className="font-semibold">{obj.title}</div>
+                    <div className="font-semibold">{plainTitle(obj)}</div>
                     <div className="mt-1 flex items-center gap-1.5 text-xs">
                       <ProfileIcon who={whoOf(obj)} />
                       <span className="min-w-0">

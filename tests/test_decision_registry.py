@@ -108,8 +108,17 @@ def claim(**extra) -> dict:
 
 
 async def approved(reg: Registry, **extra) -> dict:
-    """A person's own record: live as soon as it is written."""
+    """A person's own record: live as soon as it is written.
+
+    Its stored text reads as an agent's wording of what the person decided
+    (``wording``), so every reader in these tests reads and finds it. A
+    person's hand-typed wording is covered in ``test_decision_wording``.
+    """
     out = await reg.put_object(claim(**extra), HUMAN)
+    reg.db.execute(
+        "UPDATE registry_decisions SET wording_source = 'bot_steering', typed_by = '' WHERE id = ?",
+        (out["object"]["id"],),
+    )
     return reg.get(out["object"]["id"])
 
 

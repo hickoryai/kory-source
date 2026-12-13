@@ -93,6 +93,31 @@ def seat_judge(llm: Any) -> Judge:
     return _judge
 
 
+def public_judge(judge: Judge, db: Any = None) -> Judge:
+    """``judge`` fed only what anyone may read of both statements (``wording``).
+
+    For a judge whose prompt leaves the service (a requester's or an import
+    worker's seat): a person's hand-typed wording reaches only that person, so
+    such a judge sees the plain summary, or a placeholder until one is written.
+    """
+
+    async def _judge(new: dict, existing: dict) -> dict:
+        from mira.registry.wording import public_records
+
+        source = db
+        if source is None:
+            from mira.registry import get_registry
+
+            registry = get_registry(create=False)
+            source = registry.db if registry is not None else None
+        if source is None:
+            raise ValueError("no registry to read the statements' wording from")
+        new, existing = public_records(source, [new, existing])
+        return await judge(new, existing)
+
+    return _judge
+
+
 def requester_judge() -> Judge:
     """Judge on the running review job's requester seats.
 
@@ -110,7 +135,8 @@ def requester_judge() -> Judge:
             raise LLMError("seat_provider_unconfigured", detail="judge ran outside a review job")
         return await seat_judge(llm)(new, existing)
 
-    return _judge
+    # The requester's client runs this prompt: it is outside the service.
+    return public_judge(_judge)
 
 
 def default_judge() -> Judge | None:

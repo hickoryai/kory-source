@@ -26,6 +26,7 @@ from typing import Any
 from mira.models import ReviewComment, ReviewResult
 from mira.registry import get_registry
 from mira.registry.access import reviewer_context
+from mira.registry.wording import NOBODY, present
 
 logger = logging.getLogger(__name__)
 
@@ -439,6 +440,8 @@ class _DecisionReads:
                 payload = self._context(args)
             else:
                 payload = {"error": "UnknownTool"}
+            # The seat's answer is posted on the PR: it reads only what anyone may.
+            payload = present(self.registry.db, json.loads(json.dumps(payload, default=str)))
             return json.dumps(payload, default=str)
         except Exception as exc:
             return json.dumps({"error": type(exc).__name__})
@@ -475,6 +478,7 @@ class _DecisionReads:
             statuses=None,
             access=self.access,
             match="any",
+            viewer=NOBODY,
         )
         return {"items": items, "has_more": has_more}
 

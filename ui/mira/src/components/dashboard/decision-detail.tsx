@@ -7,6 +7,7 @@ import {
   STATUS_LABELS,
   decidedAt,
   easternDate,
+  plainTitle,
   shortRepo,
 } from "@/lib/decision-format"
 import { decisionPath } from "@/lib/decision-links"
@@ -32,6 +33,33 @@ function Pill({ tone, children }: { tone: keyof typeof PILL_STYLES; children: Re
 export function StatusPill({ status }: { status: string }) {
   const tone = status === "recorded" ? "ok" : "old"
   return <Pill tone={tone}>{STATUS_LABELS[status] ?? status}</Pill>
+}
+
+const WORDING_TITLES: Record<string, string> = {
+  hand_typed: "Exact wording (visible only to you)",
+  prompt_answer: "Prompt answer",
+  bot_steering: "Bot steering",
+}
+
+/** Exactly one original-wording section: a person's own words, a picked answer, or a bot's text. */
+export function WordingSection({ obj }: { obj: RegistryObject }) {
+  const wording = obj.wording
+  if (!wording) return null
+  if (wording.source === "hand_typed" && !wording.visible) {
+    return (
+      <p className="mt-3 text-xs text-muted-foreground">
+        Exact wording is visible only to the person who typed it.
+      </p>
+    )
+  }
+  return (
+    <>
+      <SectionTitle>{WORDING_TITLES[wording.source] ?? "Original wording"}</SectionTitle>
+      <p className="rounded-md border px-2.5 py-2 text-sm whitespace-pre-wrap">
+        {wording.text || "No text recorded."}
+      </p>
+    </>
+  )
 }
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
@@ -93,7 +121,7 @@ function historyLine(node: RegistryObject, isCurrent: boolean): string {
       : who.kind === "agent"
         ? `${ROBOT} ${who.name} inferred`
         : "Someone recorded"
-  return `${date} · ${verb} “${node.title}.” ${status}.`
+  return `${date} · ${verb} “${plainTitle(node)}.” ${status}.`
 }
 
 /** One record: what it says, who decided it and when, its history, code and PRs, and its actions. */
@@ -150,8 +178,11 @@ export function DecisionDetail({
     return <Card className={cn("p-4 text-sm text-destructive", className)}>{detail.error ?? "Not found"}</Card>
   }
   const obj = detail.data
-  const said = obj.summary || obj.body
-  const extra = obj.summary && obj.body && obj.body !== obj.summary ? obj.body : ""
+  // A decision says what it is in plain words, then shows one original wording.
+  // Other kinds (and a server without plain text) keep their summary and body.
+  const plain = obj.wording !== undefined
+  const said = plain ? obj.plain_summary : obj.summary || obj.body
+  const extra = !plain && obj.summary && obj.body && obj.body !== obj.summary ? obj.body : ""
   const prs = prLinks(obj)
   const nodes = chain.data ?? []
 
@@ -160,7 +191,7 @@ export function DecisionDetail({
       <div className="flex flex-wrap gap-1.5">
         <StatusPill status={obj.status} />
       </div>
-      <h2 className="mt-1.5 mb-1 text-[17px] font-semibold">{obj.title}</h2>
+      <h2 className="mt-1.5 mb-1 text-[17px] font-semibold">{plainTitle(obj)}</h2>
       <div className="text-xs text-muted-foreground">
         {obj.id} · confidence {obj.confidence.toFixed(2)}
       </div>
@@ -168,6 +199,7 @@ export function DecisionDetail({
       <SectionTitle>What it says</SectionTitle>
       <p className="text-sm whitespace-pre-wrap">{said || "No text recorded."}</p>
       {extra && <p className="mt-2 text-sm whitespace-pre-wrap text-muted-foreground">{extra}</p>}
+      <WordingSection obj={obj} />
 
       <SectionTitle>Who and when</SectionTitle>
       <div className="rounded-md bg-muted px-2.5 py-2 text-sm">

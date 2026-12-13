@@ -728,3 +728,38 @@ dashboard pages. No upstream file is edited.
 `src/mira/dashboard/auth.py` are unchanged. The stream lives under `/mcp`, so
 the dashboard middleware does not see it, and it authenticates the registry
 JWT itself.
+
+## Decision wording privacy (HAI-15390)
+
+A decision's hand-typed wording reaches only the person who typed it. Each
+decision shows a plain title and summary, then one original wording. The
+contract is in `docs/decision-wording.md`. The change stays inside the
+fork-owned `registry` package, one migration, and fork-owned dashboard files.
+No upstream file is edited.
+
+- `src/mira/registry/wording.py` (new):
+  - classification;
+  - who reads what;
+  - scrubbing a bot's quotes of a person;
+  - `Redactor`, which presents any registry payload to one reader.
+- `src/mira/registry/migrations/017_decision_wording.sql` (new): four additive
+  columns.
+- `src/mira/registry/tables.py`: the columns.
+- `src/mira/registry/split.py`: copied rows start unclassified.
+- `src/mira/registry/__init__.py`: the jobs classify in batches.
+- `src/mira/registry/api.py`: `PresentedRoute`.
+- `src/mira/registry/mcp.py`: every tool result.
+- `src/mira/registry/service.py`:
+  - writes are classified;
+  - search matches only readable text;
+  - review hits quote no hand-typed words.
+- `src/mira/registry/imports.py` and `session_history.py`: classification, and
+  offered-option answers.
+- `src/mira/registry/prompt.py`, `conflicts.py`, `owner_corrections.py`,
+  `review_decisions.py` and `questions.py`: text that leaves the service.
+- `ui/mira/src/components/dashboard/decision-detail.tsx`,
+  `ui/mira/src/lib/decision-format.ts`, `ui/mira/src/lib/api/registry.ts`,
+  `ui/mira/src/pages/decisions.tsx`, `ui/mira/src/pages/work.tsx` and
+  `ui/mira/src/pages/registry.tsx`: the page sections.
+- `tests/test_decision_wording.py` (new) and the existing tests that read a
+  person's record as someone else.

@@ -500,7 +500,9 @@ async def test_http_routes_serve_members_and_404_everyone_else(reg, world, monke
     assert ok.status_code == 200 and ok.json()["verdict"] == "no_supported_override_found"
     assert member.get(f"/api/registry/objects/{world['D']}/evidence").json()["quotes"]
     assert member.get(f"/api/registry/objects/{world['D']}/history").status_code == 200
-    assert member.get(f"/api/registry/evidence/{world['D_ev']}").json()["original_text"]
+    # The source a person wrote is their words: only they read it (``wording``).
+    source = member.get(f"/api/registry/evidence/{world['D_ev']}").json()
+    assert source["original_text"] == "" and source["original_text_hidden"] is True
     assert member.get("/api/registry/coverage").json()
     q = member.post(
         "/api/registry/questions",
