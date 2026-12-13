@@ -590,7 +590,7 @@ def test_scrub_hides_quotations_that_wrap_and_short_line_block_quotes():
     assert HIDDEN in scrub('She said "one two\nthree four five".', [])
     assert "three" not in scrub('She said "one two\nthree four five".', [])
     block = scrub("Notes:\n> one\n> two\n> three\nDone.", [])
-    assert HIDDEN in block and "two" not in block and block.endswith("Done.")
+    assert block == f"Notes:\n{HIDDEN}\nDone."
 
 
 def test_callers_cannot_write_plain_text(world):
@@ -658,3 +658,31 @@ def test_search_counts_and_pages_only_what_the_reader_can_see(world):
     page, more = reg.search_page("stays fixed", viewer=other, limit=1)
     assert [row["id"] for row in page] == [world["bot"]] and more is False
     assert reg.search_count("stays fixed", viewer=other) == 1
+
+
+def test_odd_stored_alternatives_never_break_presentation(world):
+    reg = world["reg"]
+    for raw in ("5", "true", '{"a": "b"}', "plain text"):
+        reg.db.execute(
+            "UPDATE registry_decisions SET alternatives = ?, updated_at = updated_at + 1 "
+            "WHERE id = ?",
+            (raw, world["spare"]),
+        )
+        [seen] = present(reg.db, [dict(reg.get(world["bot"]))], Viewer(frozenset({OTHER})))
+        assert not leaks(seen)
+
+
+def test_the_index_sees_a_change_that_keeps_count_and_time(world):
+    reg = world["reg"]
+    other = Viewer(frozenset({OTHER}))
+    present(reg.db, [reg.get(world["bot"])], other)  # builds the index
+    words = "the copper kettle schedule runs every tuesday night"
+    reg.db.execute(
+        "UPDATE registry_decisions SET rationale = ? WHERE id = ?", (words, world["spare"])
+    )
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ? WHERE id = ?",
+        (f"We noted {words}.", world["bot"]),
+    )
+    [seen] = present(reg.db, [reg.get(world["bot"])], other)
+    assert "copper kettle" not in seen["body"]

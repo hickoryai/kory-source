@@ -35,6 +35,7 @@ import logging
 import re
 import threading
 import time
+import weakref
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -63,7 +64,7 @@ ANSWER_OPTION = "option"
 
 # One quotation, line breaks included, and one run of ``>`` lines are each one passage.
 _QUOTED = re.compile(r'"([^"]+?)"|“([^”]+?)”|(?<!\w)\x27([^\x27]+?)\x27(?!\w)|‘([^’]+?)’')
-_BLOCKQUOTE = re.compile(r"(?:^[ \t]*>[^\n]*(?:\n|$))+", re.M)
+_BLOCKQUOTE = re.compile(r"^[ \t]*>[^\n]*(?:\n[ \t]*>[^\n]*)*", re.M)
 _WORD = re.compile(r"\S+")
 _PUNCT = re.compile(r"[^\w]+")
 _BATCH = 500
@@ -224,20 +225,28 @@ def _chunks(values: list[str], size: int = _BATCH) -> Iterator[list[str]]:
 
 
 def _strings(raw: Any) -> list[str]:
-    """A stored ``alternatives`` value as its strings."""
+    """A stored ``alternatives`` value as its strings, whatever JSON it holds."""
+    if not raw:
+        return []
     try:
-        value = json.loads(raw) if isinstance(raw, str) and raw else raw
+        value = json.loads(raw) if isinstance(raw, str) else raw
     except ValueError:
-        value = [raw]
+        value = raw
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, str) and v]
     if isinstance(value, str):
-        value = [value]
-    return [v for v in value or [] if isinstance(v, str) and v]
+        return [value] if value else []
+    # A number, a boolean or an object: keep the stored text itself.
+    return [raw] if isinstance(raw, str) else []
 
 
 # Every person's hand-typed wording, as word runs, for hiding unlinked copies
 # of it. Rebuilt when the hand-typed rows change; one merged index per reader.
 _INDEX_LOCK = threading.Lock()
-_INDEX: dict[int, tuple[tuple, dict[str, Grams], dict[frozenset[str], Grams]]] = {}
+# Keyed by the database object itself, so a closed database's index goes with it.
+_INDEX: weakref.WeakKeyDictionary[
+    Any, tuple[tuple, dict[str, Grams], dict[frozenset[str], Grams]]
+] = weakref.WeakKeyDictionary()
 _HAND_ROWS = "wording_source NOT IN ('bot_steering', 'prompt_answer')"
 # Rebuilt at least this often, whatever the stamp says.
 _INDEX_TTL = 300.0
@@ -250,15 +259,19 @@ def hand_index(db: Any, viewer: Viewer) -> Grams:
     too likely to be a common phrase. Linked records and quotes also hide
     shorter texts (``Store.hidden_texts``).
     """
+    # Any write moves updated_at to the newest; any change of text, typist or
+    # classification (which does not touch updated_at) changes the lengths.
     stamp = (
         *db.execute(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(LENGTH(typed_by)), 0) "
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(LENGTH(typed_by) "
+            "+ LENGTH(wording_source) + LENGTH(title) + LENGTH(summary) + LENGTH(body) "
+            "+ LENGTH(rationale) + LENGTH(alternatives)), 0) "
             f"FROM registry_decisions WHERE {_HAND_ROWS}"
         )[0],
         int(time.monotonic() // _INDEX_TTL),
     )
     with _INDEX_LOCK:
-        cached = _INDEX.get(id(db))
+        cached = _INDEX.get(db)
         if cached is None or cached[0] != stamp:
             by_typist: dict[str, Grams] = {}
             for typed_by, source, *texts in db.execute(
@@ -270,7 +283,7 @@ def hand_index(db: Any, viewer: Viewer) -> Grams:
                 for n, runs in grams_of([w for w in words if w], short=False).items():
                     by_typist.setdefault(who, {}).setdefault(n, set()).update(runs)
             cached = (stamp, by_typist, {})
-            _INDEX[id(db)] = cached
+            _INDEX[db] = cached
         merged = cached[2].get(viewer.identities)
         if merged is None:
             merged = {}
