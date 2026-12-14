@@ -2,7 +2,12 @@ import { useEffect, useRef, useState } from "react"
 import { useNavigate, useParams } from "react-router"
 import { Bot, CircleHelp, UserRound } from "lucide-react"
 
-import { DecisionDetail, StatusPill } from "@/components/dashboard/decision-detail"
+import {
+  DecisionDetail,
+  DecisionTitle,
+  StatusPill,
+} from "@/components/dashboard/decision-detail"
+import { rememberDecisions } from "@/lib/decision-seen"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -19,7 +24,6 @@ import {
   STATUS_LABELS,
   decidedAt,
   easternDate,
-  plainTitle,
   shortRepo,
 } from "@/lib/decision-format"
 import { decisionPath, workPath } from "@/lib/decision-links"
@@ -219,6 +223,8 @@ export function DecisionsPage() {
   }, [q, status, who, repo, offset, refreshKey])
 
   const items = page.data?.items ?? []
+  // A row's title and summary show the moment it is clicked.
+  rememberDecisions(items)
   const total = page.data?.total ?? 0
   // The offset of the rows on screen, which can trail `offset` after a step back.
   const shown = page.data?.offset ?? offset
@@ -316,7 +322,7 @@ export function DecisionsPage() {
                               open(obj.id)
                             }}
                           >
-                            {plainTitle(obj)}
+                            <DecisionTitle obj={obj} />
                           </button>
                           <div className="mt-0.5 text-xs text-muted-foreground">{metaLine(obj)}</div>
                         </td>
@@ -347,7 +353,9 @@ export function DecisionsPage() {
                       obj.id === activeId && "bg-blue-50 dark:bg-blue-950/40",
                     )}
                   >
-                    <div className="font-semibold">{plainTitle(obj)}</div>
+                    <div className="font-semibold">
+                      <DecisionTitle obj={obj} />
+                    </div>
                     <div className="mt-1 flex items-center gap-1.5 text-xs">
                       <ProfileIcon who={whoOf(obj)} />
                       <span className="min-w-0">

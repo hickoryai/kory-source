@@ -29,7 +29,21 @@ export function shortRepo(repo: string): string {
   return repo.includes("/") ? repo.split("/").slice(1).join("/") : repo
 }
 
-/** A decision's title in plain words (Kory Source ``wording``); other kinds keep their own title. */
-export function plainTitle(obj: { title: string; plain_title?: string }): string {
+/** Shown, marked as a placeholder, where no plain title has been written yet. */
+export const PENDING_TITLE = "Plain summary not written yet"
+export const PENDING_SUMMARY = "A plain summary has not been written for this decision yet."
+
+type Titled = { title: string; plain_title?: string; plain_title_written?: boolean }
+
+/** Whether a decision has no written plain title, so its title is a placeholder. */
+export function titlePending(obj: Titled): boolean {
+  return obj.plain_title_written === false
+}
+
+/** A decision's title in plain words (Kory Source ``wording``); other kinds keep their own title.
+ *  A decision with no written plain title says so instead of showing a placeholder
+ *  or its original wording as if it were a summary. */
+export function plainTitle(obj: Titled): string {
+  if (titlePending(obj)) return PENDING_TITLE
   return obj.plain_title || obj.title
 }

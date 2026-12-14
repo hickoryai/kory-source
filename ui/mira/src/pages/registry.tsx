@@ -271,7 +271,7 @@ function ObjectPanel({ objectId, onOpen }: { objectId: string; onOpen: (id: stri
             <StatusBadges obj={obj} />
             {obj.wording ? (
               <>
-                {obj.plain_summary && <p>{obj.plain_summary}</p>}
+                {obj.plain_summary && obj.plain_summary_written !== false && <p>{obj.plain_summary}</p>}
                 <WordingSection obj={obj} />
               </>
             ) : (

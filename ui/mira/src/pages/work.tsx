@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 
-import { DecisionDetail } from "@/components/dashboard/decision-detail"
+import { DecisionDetail, DecisionTitle } from "@/components/dashboard/decision-detail"
+import { rememberDecisions } from "@/lib/decision-seen"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -21,7 +22,7 @@ import {
   type WorkView,
 } from "@/lib/api/registry"
 import { useAuth } from "@/lib/auth"
-import { plainTitle } from "@/lib/decision-format"
+import { plainTitle, titlePending } from "@/lib/decision-format"
 import { isTicketKey, workKey, workKeyLabel, workPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
@@ -635,11 +636,14 @@ function RecordLink({
     <button
       type="button"
       data-decision-link
-      onClick={() => onOpen(obj.id)}
+      onClick={() => {
+        if (obj.kind === "decision") rememberDecisions([obj])
+        onOpen(obj.id)
+      }}
       className={cn(LINK_ROW, "w-full text-left")}
     >
       <span className="min-w-[58px] text-xs text-muted-foreground">{label ?? KIND_SHORT[obj.kind] ?? obj.kind}</span>
-      <span className="min-w-0 flex-1 truncate">{plainTitle(obj)}</span>
+      <DecisionTitle obj={obj} className="min-w-0 flex-1 truncate" />
       {tone ?? <Pill tone={decisionTone(obj.status)}>{DECISION_STATUS[obj.status] ?? obj.status}</Pill>}
       <span className="text-xs text-primary">Open →</span>
     </button>
@@ -763,7 +767,7 @@ function feed(view: WorkView): FeedEntry[] {
       text: (
         <>
           {who.kind === "unknown" ? "Someone" : who.name} recorded a <b>{ev.result}</b> for{" "}
-          {decision ? plainTitle(decision) : "a decision"}: {ev.method} at{" "}
+          {decision && !titlePending(decision) ? plainTitle(decision) : "a decision"}: {ev.method} at{" "}
           <span className="font-mono text-xs">{ev.tested_revision.slice(0, 12)}</span>.
         </>
       ),

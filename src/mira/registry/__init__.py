@@ -215,6 +215,19 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
             else None
         )
     )
+    if registry is not None:
+        # The wording index every decision read scrubs against; built once now
+        # so the first person to open a decision does not wait for it.
+        from mira.registry.wording import warm_index
+
+        warm_task = asyncio.create_task(asyncio.to_thread(warm_index, registry.db))
+        warm_task.add_done_callback(
+            lambda t: (
+                logger.warning("Building the wording index at startup failed: %s", t.exception())
+                if not t.cancelled() and t.exception()
+                else None
+            )
+        )
     try:
         # Right after migration 015, before its marks are read anywhere.
         await asyncio.to_thread(_settle_approved_tiers, registry)

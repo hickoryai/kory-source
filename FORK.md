@@ -763,3 +763,14 @@ No upstream file is edited.
   `ui/mira/src/pages/registry.tsx`: the page sections.
 - `tests/test_decision_wording.py` (new) and the existing tests that read a
   person's record as someone else.
+
+HAI-15470 keeps opening a decision fast at registry scale, with the same
+privacy rules:
+
+- `wording.py`: the six-word index updates row by row, and `scrub` looks runs
+  up without copying the index.
+- `__init__.py`: the index is built at startup.
+- `ui/mira/src/lib/decision-seen.ts` (new): the decision panel shows a clicked
+  row's title and summary while the full record loads.
+- The UI files above mark an unwritten plain title or summary as a
+  placeholder.
