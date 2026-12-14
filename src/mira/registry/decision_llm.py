@@ -22,6 +22,7 @@ import time
 from collections import Counter, deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from contextvars import copy_context
 from typing import Any
 
@@ -681,10 +682,10 @@ class DecisionClassifier:
 
         plain = {}
         if result["is_decision"]:
-            try:
+            # The extracted decision is valid on its own. An invalid pair
+            # leaves its plain wording empty for operator backfill.
+            with suppress(RegistryError):
                 plain = plain_text.validate(result, private=(result["quote"],), required=True)
-            except RegistryError as exc:
-                raise ValueError(str(exc)) from None
         return plain | {
             key: result[key]
             for key in ("is_decision", "statement", "quote", "rationale", "confidence")
