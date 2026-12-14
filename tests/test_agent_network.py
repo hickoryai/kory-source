@@ -1601,7 +1601,15 @@ def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(source
         # Malformed ids are refused the same way and the stream stays open.
         for bad in ([unseen["id"]], {"id": unseen["id"]}, None, 7):
             ws.send_json({"type": "ack", "message_id": bad, "outcome": "accepted"})
-            assert receive_within(ws, 5)["type"] == "error"
+            assert receive_within(ws, 5) == {
+                "type": "error",
+                "message_id": None,
+                "error": "a receive-only token acknowledges only messages this stream delivered",
+            }
+        # A number too large for a float is not echoed back as Infinity.
+        ws.send_text('{"type": "ack", "message_id": [1e400], "outcome": "accepted"}')
+        raw = ws.receive_text()
+        assert "Infinity" not in raw and json.loads(raw)["message_id"] is None
         ws.send_json({"type": "ping"})
         assert receive_within(ws, 5)["type"] == "pong"
     status = source.ok(sender, "get_agent_message_status", message_ids=[unseen["id"]])
@@ -1615,13 +1623,41 @@ def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(source
             assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
 
 
-def test_a_receive_only_stream_forgets_settled_deliveries_past_the_limit(monkeypatch):
+def test_a_receive_only_stream_keeps_the_latest_settled_deliveries(monkeypatch):
     monkeypatch.setattr(agent_stream, "SETTLED_KEPT", 2)
-    delivered = dict.fromkeys(["s1", "q1", "s2", "s3", "q2", "s4"])
-    agent_stream._trim_delivered(delivered, {"q1", "q2"})
-    assert list(delivered) == ["q1", "s3", "q2", "s4"]  # every queued, the 2 latest settled
-    agent_stream._trim_delivered(delivered, set())
-    assert list(delivered) == ["q2", "s4"]
+    record = agent_stream._Deliveries()
+    for message_id in ("early", "m1", "m2", "m3"):
+        record.delivered(message_id)
+    record.settle("m1")
+    record.settle("m2")
+    record.settle("m3")  # the oldest settled one is forgotten
+    assert "m1" not in record and {"m2", "m3", "early"} <= set(record.settled) | record.outstanding
+    # The early delivery settles last: it is kept, in the order it settled.
+    record.settle("early")
+    record.reconcile(set())
+    assert "early" in record and "m3" in record and "m2" not in record
+    # A poll that finds a delivered message gone settles it the same way.
+    record.delivered("late")
+    record.reconcile({"other"})
+    assert list(record.settled) == ["early", "late"] and record.outstanding == set()
+    assert [1] not in record and None not in record
+
+
+def test_a_malformed_ack_id_is_never_echoed_as_invalid_json(source):
+    tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    reg = register(source, tok, session_id="bad-ack")
+    with source.stream(tok, "bad-ack", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        ws.send_text('{"type": "ack", "message_id": [1e400]}')
+        raw = ws.receive_text()
+        assert "Infinity" not in raw
+        assert json.loads(raw) == {
+            "type": "error",
+            "message_id": None,
+            "error": "message_id must be a string",
+        }
+        ws.send_json({"type": "ping"})
+        assert frames_until(ws, "pong")["type"] == "pong"
 
 
 def test_a_receive_only_stream_renews_its_session_with_heartbeats(source, monkeypatch):

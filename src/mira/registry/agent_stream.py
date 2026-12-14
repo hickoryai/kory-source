@@ -92,11 +92,42 @@ class _TokenExpired(Exception):
     """The token expired before or during a write."""
 
 
-def _trim_delivered(delivered: dict[str, None], queued: set[str]) -> None:
-    """Keep delivered ids still queued and the ``SETTLED_KEPT`` latest settled ones."""
-    settled = [message_id for message_id in delivered if message_id not in queued]
-    for message_id in settled[: max(0, len(settled) - SETTLED_KEPT)]:
-        del delivered[message_id]
+class _Deliveries:
+    """What a receive-only stream delivered, so it acknowledges only that.
+
+    ``outstanding`` holds delivered messages not yet known to be settled; a poll
+    drops those no longer queued. ``settled`` keeps the ``SETTLED_KEPT`` most
+    recently settled ones, in the order this stream learned of it, so a
+    repeated ack gets the stored outcome.
+    """
+
+    def __init__(self) -> None:
+        self.outstanding: set[str] = set()
+        self.settled: dict[str, None] = {}
+
+    def __contains__(self, message_id: object) -> bool:
+        return isinstance(message_id, str) and (
+            message_id in self.outstanding or message_id in self.settled
+        )
+
+    def delivered(self, message_id: str) -> None:
+        self.outstanding.add(message_id)
+
+    def settle(self, message_id: str) -> None:
+        self.outstanding.discard(message_id)
+        self.settled.pop(message_id, None)
+        self.settled[message_id] = None
+        while len(self.settled) > SETTLED_KEPT:
+            del self.settled[next(iter(self.settled))]
+
+    def reconcile(self, queued: set[str]) -> None:
+        for message_id in sorted(self.outstanding - queued):
+            self.settle(message_id)
+
+
+def _frame_id(value: Any) -> str | None:
+    """A client-sent id safe to echo: a string, or ``None`` for anything else."""
+    return value if isinstance(value, str) else None
 
 
 def _close_for(exc: Exception) -> tuple[int, str]:
@@ -113,7 +144,7 @@ async def _handle_frame(
     session_id: str,
     lease: str,
     raw: Any,
-    delivered: dict[str, None] | None = None,
+    delivered: _Deliveries | None = None,
 ) -> dict | None:
     """Answer one client frame. Returns the message an ``ack`` settled, if any.
 
@@ -131,11 +162,11 @@ async def _handle_frame(
         await send({"type": "error", "error": f"unknown frame type {kind!r}"})
         return None
     message_id = raw.get("message_id")
-    if delivered is not None and not (isinstance(message_id, str) and message_id in delivered):
+    if delivered is not None and message_id not in delivered:
         await send(
             {
                 "type": "error",
-                "message_id": message_id,
+                "message_id": _frame_id(message_id),
                 "error": "a receive-only token acknowledges only messages this stream delivered",
             }
         )
@@ -152,8 +183,10 @@ async def _handle_frame(
     except (SessionFenced, SessionEnded):
         raise
     except RegistryError as exc:
-        await send({"type": "error", "message_id": raw.get("message_id"), "error": str(exc)})
+        await send({"type": "error", "message_id": _frame_id(message_id), "error": str(exc)})
         return None
+    if delivered is not None and message.get("status") != "queued":
+        delivered.settle(message["id"])
     await send({"type": "ack_result", "message": message})
     return message
 
@@ -170,7 +203,7 @@ async def agent_stream(ws: WebSocket) -> None:
         await ws.close(code=1008)
         return
     # A receive-only token acknowledges only what this connection delivered.
-    stream_delivered: dict[str, None] | None = {} if is_receive_only(claims) else None
+    stream_delivered = _Deliveries() if is_receive_only(claims) else None
     session_id = ws.headers.get(SESSION_HEADER, "").strip()
     lease = ws.headers.get(LEASE_HEADER, "").strip()
     net = get_network()
@@ -310,7 +343,7 @@ async def agent_stream(ws: WebSocket) -> None:
                     queued = set(step["queued"])
                     sent &= queued
                     if stream_delivered is not None:
-                        _trim_delivered(stream_delivered, queued)
+                        stream_delivered.reconcile(queued)
                     pending = list(step["messages"])
                 elif pending:
                     # Resuming a batch selected earlier: the lease and the session
@@ -331,7 +364,7 @@ async def agent_stream(ws: WebSocket) -> None:
                     await send({"type": "message", "message": message})
                     sent.add(message["id"])
                     if stream_delivered is not None:
-                        stream_delivered[message["id"]] = None
+                        stream_delivered.delivered(message["id"])
                     delivered += 1
             except RegistryError as exc:  # fenced, ended, or no longer this caller's
                 close = _close_for(exc)
