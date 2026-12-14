@@ -3,7 +3,9 @@
 The CLI opens this WebSocket from its own side, so Kory Source can push
 messages and interrupts to a session that is idle. The handshake carries:
 
-- ``Authorization: Bearer <registry JWT>`` (the same token ``/mcp`` takes);
+- ``Authorization: Bearer <registry JWT>`` (the token ``/mcp`` takes, or a
+  receive-only token whose ``aud`` is ``auth.STREAM_AUDIENCE``, which works
+  here and nowhere else);
 - ``X-Kory-Agent-Session``: the session address;
 - ``X-Kory-Agent-Lease``: the lease from ``register_agent_session``.
 
@@ -20,7 +22,8 @@ is accepted, the server sends JSON frames:
 
 The client sends ``{"type": "ack", "message_id", "outcome": "accepted" |
 "rejected", "reason"}`` once its router has taken (or refused) a message, and
-may send ``{"type": "ping"}``. ``ack_agent_message`` over ``/mcp`` does the
+may send ``{"type": "ping"}``. Over a receive-only token, an ``ack`` settles
+only a message this connection has sent. ``ack_agent_message`` over ``/mcp`` does the
 same.
 
 The server closes with 4401 when the token expires (reconnect with a fresh
@@ -47,7 +50,7 @@ from mira.registry.agent_network import (
     SessionFenced,
     get_network,
 )
-from mira.registry.auth import AuthError, verify_header
+from mira.registry.auth import AuthError, is_receive_only, verify_header
 from mira.registry.model import Actor, RegistryError
 
 logger = logging.getLogger(__name__)
@@ -77,12 +80,57 @@ CLOSE_ENDED = 4410
 FRAME_QUEUE = 32
 FRAME_BATCH = 8
 SEND_TIMEOUT_SECONDS = 10.0
+# A receive-only stream remembers what it delivered so it acknowledges only
+# that: every delivered message still queued, plus this many settled ones so a
+# repeated ack still gets the stored outcome. Trimmed at each poll.
+SETTLED_KEPT = 1000
 _DISCONNECTED = object()
 _NOT_JSON = object()
 
 
 class _TokenExpired(Exception):
     """The token expired before or during a write."""
+
+
+class _Deliveries:
+    """What a receive-only stream delivered, so it acknowledges only that.
+
+    ``outstanding`` holds delivered messages not yet known to be settled; a poll
+    drops those no longer queued. ``settled`` keeps the ``SETTLED_KEPT`` most
+    recently settled ones, in the order this stream learned of it, so a
+    repeated ack gets the stored outcome.
+    """
+
+    def __init__(self) -> None:
+        self.outstanding: set[str] = set()
+        self.settled: dict[str, None] = {}
+
+    def __contains__(self, message_id: object) -> bool:
+        return isinstance(message_id, str) and (
+            message_id in self.outstanding or message_id in self.settled
+        )
+
+    def delivered(self, message_id: str) -> None:
+        self.outstanding.add(message_id)
+
+    def settle(self, message_id: str) -> None:
+        self.outstanding.discard(message_id)
+        if message_id in self.settled:
+            # A repeated ack keeps its original place, so it cannot evict
+            # deliveries settled after it.
+            return
+        self.settled[message_id] = None
+        while len(self.settled) > SETTLED_KEPT:
+            del self.settled[next(iter(self.settled))]
+
+    def reconcile(self, queued: set[str]) -> None:
+        for message_id in sorted(self.outstanding - queued):
+            self.settle(message_id)
+
+
+def _frame_id(value: Any) -> str | None:
+    """A client-sent id safe to echo: a string, or ``None`` for anything else."""
+    return value if isinstance(value, str) else None
 
 
 def _close_for(exc: Exception) -> tuple[int, str]:
@@ -94,9 +142,18 @@ def _close_for(exc: Exception) -> tuple[int, str]:
 
 
 async def _handle_frame(
-    send: Callable[[dict], Awaitable[None]], actor: Actor, session_id: str, lease: str, raw: Any
+    send: Callable[[dict], Awaitable[None]],
+    actor: Actor,
+    session_id: str,
+    lease: str,
+    raw: Any,
+    delivered: _Deliveries | None = None,
 ) -> dict | None:
-    """Answer one client frame. Returns the message an ``ack`` settled, if any."""
+    """Answer one client frame. Returns the message an ``ack`` settled, if any.
+
+    With ``delivered`` (a receive-only token), an ``ack`` settles only a message
+    this connection has sent.
+    """
     if not isinstance(raw, dict):
         await send({"type": "error", "error": "frames are JSON objects"})
         return None
@@ -106,6 +163,16 @@ async def _handle_frame(
         return None
     if kind != "ack":
         await send({"type": "error", "error": f"unknown frame type {kind!r}"})
+        return None
+    message_id = raw.get("message_id")
+    if delivered is not None and message_id not in delivered:
+        await send(
+            {
+                "type": "error",
+                "message_id": _frame_id(message_id),
+                "error": "a receive-only token acknowledges only messages this stream delivered",
+            }
+        )
         return None
     args = {
         "session_id": session_id,
@@ -119,8 +186,10 @@ async def _handle_frame(
     except (SessionFenced, SessionEnded):
         raise
     except RegistryError as exc:
-        await send({"type": "error", "message_id": raw.get("message_id"), "error": str(exc)})
+        await send({"type": "error", "message_id": _frame_id(message_id), "error": str(exc)})
         return None
+    if delivered is not None and message.get("status") != "queued":
+        delivered.settle(message["id"])
     await send({"type": "ack_result", "message": message})
     return message
 
@@ -128,7 +197,7 @@ async def _handle_frame(
 @router.websocket(STREAM_PATH)
 async def agent_stream(ws: WebSocket) -> None:
     try:
-        actor, claims = verify_header(ws.headers.get("authorization", ""))
+        actor, claims = verify_header(ws.headers.get("authorization", ""), allow_receive_only=True)
     except AuthError:
         await ws.close(code=1008)  # refused before accept: the handshake gets 403
         return
@@ -136,6 +205,8 @@ async def agent_stream(ws: WebSocket) -> None:
         # A repository-scoped credential is for its repositories, not the organization.
         await ws.close(code=1008)
         return
+    # A receive-only token acknowledges only what this connection delivered.
+    stream_delivered = _Deliveries() if is_receive_only(claims) else None
     session_id = ws.headers.get(SESSION_HEADER, "").strip()
     lease = ws.headers.get(LEASE_HEADER, "").strip()
     net = get_network()
@@ -247,7 +318,7 @@ async def agent_stream(ws: WebSocket) -> None:
                     if frames.empty():
                         break
                     settled = await _handle_frame(
-                        send, actor, row["id"], lease, frames.get_nowait()
+                        send, actor, row["id"], lease, frames.get_nowait(), stream_delivered
                     )
                     if settled is not None and settled.get("status") != "queued":
                         queued.discard(settled["id"])
@@ -274,6 +345,8 @@ async def agent_stream(ws: WebSocket) -> None:
                     # Forget messages no longer queued (acknowledged anywhere, or expired).
                     queued = set(step["queued"])
                     sent &= queued
+                    if stream_delivered is not None:
+                        stream_delivered.reconcile(queued)
                     pending = list(step["messages"])
                 elif pending:
                     # Resuming a batch selected earlier: the lease and the session
@@ -293,6 +366,8 @@ async def agent_stream(ws: WebSocket) -> None:
                     message = pending.pop(0)
                     await send({"type": "message", "message": message})
                     sent.add(message["id"])
+                    if stream_delivered is not None:
+                        stream_delivered.delivered(message["id"])
                     delivered += 1
             except RegistryError as exc:  # fenced, ended, or no longer this caller's
                 close = _close_for(exc)

@@ -441,9 +441,9 @@ class AgentNetwork:
                 )
                 self.db.execute(
                     "DELETE FROM registry_agent_sessions WHERE status <> 'live' "
-                    "AND server_issued = 1 AND ended_at > 0 AND ended_at < ? "
-                    "AND id NOT IN (SELECT recipient_session FROM registry_agent_messages) "
-                    "AND id NOT IN (SELECT sender_session FROM registry_agent_messages)",
+                    "AND server_issued = 1 AND ended_at > 0 AND ended_at < ? AND id NOT IN "
+                    "(SELECT recipient_session FROM registry_agent_messages) AND id NOT IN "
+                    "(SELECT sender_session FROM registry_agent_messages)",
                     (now - ADDRESS_RESERVATION_SECONDS,),
                 )
 
@@ -927,6 +927,7 @@ class AgentNetwork:
     ) -> dict:
         with self._locked():
             now = self.clock()  # after the lock: a deadline passed while waiting counts
+            # Pruning cannot remove an explicit sender address between validation and insert.
             from_session = self._sender_session(sender, requested_sender_session)
             if client_id:
                 existing = self._sent(sender, client_id, to, body, mode)

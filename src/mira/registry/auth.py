@@ -7,6 +7,14 @@ issuer vouches for them as it vouches for ``sub``; each write records them.
 HS256 verifies with ``REGISTRY_JWT_SECRET``; RS256 with ``REGISTRY_JWT_PUBLIC_KEY``
 (PEM). The token header picks the algorithm, and only a configured key is used.
 
+A token whose ``aud`` is exactly ``STREAM_AUDIENCE`` is receive-only: it opens
+the agent receive stream (``agent_stream.py``) and nothing else. Verification
+refuses it unless the caller passes ``allow_receive_only=True``, so an endpoint
+accepts it only by opting in. Ordinary tokens omit ``aud``. A present ``aud``
+with any other value is refused, including the empty values (``""``, ``[]``)
+that earlier versions accepted. Earlier versions refuse the receive-only
+audience too.
+
 ``mint_token`` signs a token that ``verify_token`` accepts, for deployments
 without a gateway that issues them (see ``docs/mcp-standalone.md``).
 """
@@ -23,12 +31,29 @@ class AuthError(Exception):
     pass
 
 
+class ReceiveOnlyToken(AuthError):
+    """A receive-only token was presented somewhere other than the receive stream."""
+
+
+# The ``aud`` of a token that may only receive on ``/mcp/agent-stream``.
+STREAM_AUDIENCE = "kory-source:agent-stream"
+RECEIVE_ONLY_REFUSED = "this token can only receive messages on the agent stream"
+
+
+def is_receive_only(claims: dict) -> bool:
+    """Whether verified ``claims`` belong to a receive-only stream token."""
+    return claims.get("aud") in (STREAM_AUDIENCE, [STREAM_AUDIENCE])
+
+
 def actor_from_token(token: str) -> Actor:
     return verify_token(token)[0]
 
 
-def verify_token(token: str) -> tuple[Actor, dict]:
-    """The caller and the token's verified claims."""
+def verify_token(token: str, *, allow_receive_only: bool = False) -> tuple[Actor, dict]:
+    """The caller and the token's verified claims.
+
+    A receive-only token raises ``ReceiveOnlyToken`` unless ``allow_receive_only``.
+    """
     import jwt
 
     secret = os.environ.get("REGISTRY_JWT_SECRET", "")
@@ -46,11 +71,17 @@ def verify_token(token: str) -> tuple[Actor, dict]:
     else:
         raise AuthError(f"token algorithm {alg!r} is not accepted")
     try:
+        # ``aud`` is checked below: only the stream audience is known.
         claims = jwt.decode(
-            token, key, algorithms=[alg], options={"require": ["exp", "sub", "kind"]}
+            token,
+            key,
+            algorithms=[alg],
+            options={"require": ["exp", "sub", "kind"], "verify_aud": False},
         )
     except jwt.PyJWTError as exc:
         raise AuthError(f"invalid token: {exc}") from None
+    if "aud" in claims and not is_receive_only(claims):
+        raise AuthError("invalid token: Invalid audience")
     kind = claims.get("kind")
     if kind not in ("human", "agent"):
         raise AuthError("token kind must be human or agent")
@@ -61,6 +92,8 @@ def verify_token(token: str) -> tuple[Actor, dict]:
     if not sub:
         raise AuthError("token sub is empty")
     facts = {name: _optional_claim(claims, name) for name in AGENT_FACT_CLAIMS}
+    if is_receive_only(claims) and not allow_receive_only:
+        raise ReceiveOnlyToken(RECEIVE_ONLY_REFUSED)
     return Actor(kind=kind, sub=sub, model=model, **facts), claims
 
 
@@ -82,11 +115,11 @@ def actor_from_header(authorization: str) -> Actor:
     return verify_header(authorization)[0]
 
 
-def verify_header(authorization: str) -> tuple[Actor, dict]:
+def verify_header(authorization: str, *, allow_receive_only: bool = False) -> tuple[Actor, dict]:
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
         raise AuthError("missing bearer token")
-    return verify_token(token.strip())
+    return verify_token(token.strip(), allow_receive_only=allow_receive_only)
 
 
 def mint_token(
@@ -101,11 +134,13 @@ def mint_token(
     repos: tuple[str, ...] | None = None,
     owner: str = "",
     client: str = "",
+    receive_only: bool = False,
 ) -> str:
     """Sign a registry JWT under the same rules ``verify_token`` enforces.
 
     ``key`` is the shared secret for HS256 or a PEM private key for RS256.
     ``owner`` and ``client`` become the optional claims of the same name.
+    ``receive_only`` sets ``aud`` to ``STREAM_AUDIENCE``.
     """
     import jwt
 
@@ -129,6 +164,10 @@ def mint_token(
         claims["model"] = model
     if repos is not None:
         claims["repos"] = list(repos)
+    if receive_only:
+        if repos is not None:
+            raise AuthError("receive-only tokens cannot be scoped to repositories")
+        claims["aud"] = STREAM_AUDIENCE
     for name, value in (("owner", owner.strip()), ("client", client.strip())):
         if len(value) > _MAX_FACT:
             raise AuthError(f"{name} is longer than {_MAX_FACT} characters")

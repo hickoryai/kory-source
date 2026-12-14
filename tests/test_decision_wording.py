@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import jwt
 import pytest
@@ -27,6 +29,7 @@ from mira.registry.wording import (
     Viewer,
     classify,
     classify_pending,
+    hand_index,
     placeholder_title,
     present,
     public_records,
@@ -744,6 +747,61 @@ def test_search_counts_and_pages_only_what_the_reader_can_see(world):
     assert reg.search_count("stays fixed", viewer=other) == 1
 
 
+def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypatch):
+    reg = world["reg"]
+    with reg.db.transaction():
+        for index in range(405):
+            row = reg._blank("decision", AGENT)
+            row.update(
+                title=f"Release note {index}",
+                body=f'Pat said "{TYPED}".',
+                wording_source=BOT_STEERING,
+            )
+            reg._write(row, insert=True)
+        for index in range(3):
+            row = reg._blank("decision", AGENT)
+            row.update(
+                title=f"Public release note {index}",
+                body="The schedule stays fixed.",
+                wording_source=BOT_STEERING,
+                created_at=1,
+            )
+            reg._write(row, insert=True)
+
+    query = "harbor fixed"
+    viewer = Viewer(frozenset({OTHER}))
+    expected, _ = reg.search_page(query, match="any", viewer=viewer)
+    assert len(expected) == 4
+    selections = []
+    select = reg._select
+
+    def track(where, params, *, kind):
+        selections.append(list(params))
+        return select(where, params, kind=kind)
+
+    monkeypatch.setattr(reg, "_select", track)
+    _, client = _client(reg)
+    arguments = {"query": query, "limit": 2}
+    seen = []
+    for page_number, expected_count in enumerate((1, 2, 1)):
+        selections.clear()
+        result = _tool(client, _token(OTHER), "search_decisions", arguments)
+        assert result["isError"] is False and not leaks(result)
+        page = result["structuredContent"]
+        assert len(page["items"]) == expected_count
+        seen.extend(row["id"] for row in page["items"])
+        assert page["has_more"] is (page_number < 2)
+        assert bool(page["next_cursor"]) is page["has_more"]
+        arguments["cursor"] = page["next_cursor"]
+        if page_number == 0:
+            assert [len(batch) for batch in selections] == [200, 200]
+            discarded = set().union(*selections)
+        else:
+            assert len(selections) == 1
+            assert not discarded.intersection(selections[0])
+    assert seen == [row["id"] for row in expected]
+
+
 def test_odd_stored_alternatives_never_break_presentation(world):
     reg = world["reg"]
     for raw in ("5", "true", '{"a": "b"}', "plain text"):
@@ -770,3 +828,32 @@ def test_the_index_sees_a_change_that_keeps_count_and_time(world):
     )
     [seen] = present(reg.db, [reg.get(world["bot"])], other)
     assert "copper kettle" not in seen["body"]
+
+
+def test_a_slow_wording_index_refresh_keeps_the_newer_cached_index(world, monkeypatch):
+    reg = world["reg"]
+    viewer = Viewer(frozenset({OTHER}))
+    started, resume = threading.Event(), threading.Event()
+    execute = reg.db.execute
+
+    def delay_first_wording_scan(sql, params=()):
+        rows = execute(sql, params)
+        if sql.startswith("SELECT typed_by, wording_source, title") and not started.is_set():
+            started.set()
+            assert resume.wait(timeout=5)
+        return rows
+
+    monkeypatch.setattr(reg.db, "execute", delay_first_wording_scan)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        older = pool.submit(hand_index, reg.db, viewer)
+        try:
+            assert started.wait(timeout=5)
+            reg.db.execute(
+                "UPDATE registry_decisions SET rationale = ? WHERE id = ?",
+                ("The copper kettle schedule runs every Tuesday night.", world["spare"]),
+            )
+            newer = hand_index(reg.db, viewer)
+        finally:
+            resume.set()
+        assert older.result(timeout=5) is not newer
+    assert hand_index(reg.db, viewer) is newer

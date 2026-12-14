@@ -8,6 +8,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Receive-only agent-stream tokens.** A registry JWT whose `aud` is
+  `kory-source:agent-stream` opens `/mcp/agent-stream` for its own session,
+  and can acknowledge what that stream delivers. `/mcp` and every other route
+  that takes a registry JWT refuse it with HTTP 403. Caller, owner, pinned
+  session and lease checks are unchanged, and the token acknowledges only
+  messages its own connection delivered. `mint_token(..., receive_only=True)`
+  signs one; it refuses to combine it with `repos`. See
+  `docs/agent-network.md`.
+
 - **A decision's hand-typed wording reaches only the person who typed it.**
   - **Page:** every decision shows a plain title and "What it says", then
     exactly one of "Exact wording (visible only to you)", "Prompt answer" or
@@ -39,6 +48,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Registry JWTs with an empty `aud` are refused.** A token whose `aud` is
+  `""` or `[]` used to verify as an ordinary token; now any present `aud`
+  other than the stream audience is refused. Issuers omit `aud` on ordinary
+  tokens.
+
+- **MCP decision searches return ranked pages.** `search_decisions` and filtered `get_live_decisions` return 20 decisions by default, up to 200 per page. When `has_more` is true, use `next_cursor` with the same filters to continue, even when a page is underfilled. If ranked candidates change between calls, restart the search. Production searches timed out at about 1,800 decisions and 3.8 million characters, keeping decision checks from finding the owner's instructions. Work searches still return every match, and explicit ID reads still return every visible record requested. Both tools reject retired search kinds on searches.
 - **Each kind of registry record has its own table, and work is keyed by its ticket.** Migration `016` moves every record out of `registry_objects` into `registry_decisions` (`dec_` ids), `registry_work`, `registry_concepts` (`cpt_`), `registry_evidence` (`evd_`) and `registry_documents` (`doc_`). Each table keeps only the columns its kind uses. A work item's id is its ticket in lower case (`abc-123`). Everything that names a record moves with it: relationships and their evidence, anchors and anchor evidence, conflict answers and prompts, decision evidence and versions, attributions, owner corrections, pair comparisons, agent and learned rule state, and comments, which now point at their work through a new `registry_comments.parent_id`. Lifecycle events keep the id they were written under. Rules, constraints and requirements are now decisions, and kind is no longer part of the API, the MCP tools or the dashboard. `put_decision` takes no kind, `search_decisions` and `get_live_decisions` take `work: true` instead of `kind: "work"`, and `put_evidence` takes `decision_ids`. Evidence can verify any decision, and the Work page's Verification section lists the decisions with evidence. The org-wide entries in a review's context are the org-scoped decisions recorded directly (not imported). The work link `addresses` is now `records`.
 - **Every old id keeps working.** `registry_id_aliases` maps each `reg_` id to the id the record has now, and the API, the MCP tools, the dashboard and stored citations all resolve it. An old `/decisions/reg_…` link opens the record at its new address, and an old link to work opens `/work/<ticket>`. The legacy names are still accepted: a `kind` of `rule`, `constraint` or `requirement`, a search with `kind: "work"`, `requirement_ids` and the `addresses` link.
 - **One ticket, one work item.** `put_work` now needs a ticket, and writing work for a ticket that already has it returns the existing item. The migration merges two work items for one ticket into one. A Linear import's copy wins, and the links and comments of both are kept. Work with no ticket stays in `registry_objects`, and the migration logs it, with its link counts, for a person to decide on. When a Linear issue moves to another team, its work takes the new key, and the old key keeps resolving.
@@ -108,6 +123,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Agent addresses named in stored messages stay available for reconnect.** Periodic cleanup preserves ended server-issued addresses that a stored message names as either sender or recipient.
 - **A failed session-history import records why.** A run that stopped on an error used to keep only "session history import interrupted". `registry_import_runs.errors` now holds the exception class and message, each wrapped cause, the transcript number, stage (load, classify or record) and source id it stopped on, with credentials redacted as on the CLI.
 - **The dashboard shows the version the image was released as.** The label next to the logo, `GET /api/version`, the dashboard API's OpenAPI version and `mira --version` read `v0.10.0` on every release because they used a source literal. They now report the release tag's version: the release workflows pass it to the image build as the `KORY_SOURCE_VERSION` build argument (`scripts/build_reviewer_image.sh` forwards the variable of the same name), and the image sets it in its environment. A build without it reports the installed package's version, and a checkout without an installed package reports `0.0.0+dev`. The `version` in `pyproject.toml` no longer sets the version a release reports.
 - **A catch-all router failure raised from an outage counts as an outage.** An automatic review that fails with the catch-all `kory_failed` or `router_failed` error now follows the error it was explicitly raised from (`raise ... from cause`). When that cause is a busy seat, a workstation outage or a timeout, the head is skipped as `provider_error` and a later pull request event retries it, instead of skipping it as `review_failed`. A catch-all raised `from None`, with no explicit cause, or from a deterministic error such as a model mismatch stays `review_failed`. Heads skipped before this change are not reclassified.

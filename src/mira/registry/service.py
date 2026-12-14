@@ -15,6 +15,7 @@ invisible and indistinguishable from absent ones.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -3113,7 +3114,7 @@ class Registry:
         appears and ranks by how many distinct words match, then confidence.
         Every match is returned unless the caller passes a ``limit``; there is
         no default or ceiling. ``offset`` skips that many matches first; the
-        order ends on ``id`` so pages never overlap.
+        order ends on ``id`` to break ties consistently.
 
         With a ``viewer`` the query matches only the text that reader may
         read (``wording``): a person's hand-typed wording matches only for
@@ -3156,6 +3157,85 @@ class Registry:
             kind=table_kind,
         )
         return rows[:limit_n], len(rows) > limit_n
+
+    def decision_search_page(
+        self,
+        query: str,
+        *,
+        concept: str | None,
+        repo: str | None,
+        path: str | None,
+        symbol: str | None,
+        statuses: Iterable[str],
+        access: AccessContext | None,
+        viewer: _wording.Viewer,
+        limit: int,
+        offset: int,
+        expected_view: str | None,
+        grouped: bool,
+    ) -> tuple[dict, int | None, str]:
+        """Read one bounded MCP page from the current ranked candidate view."""
+        with self.db.transaction(snapshot=True):
+            built = self._search_where(
+                query,
+                kind="decision",
+                kinds=None,
+                concept=concept,
+                repo=repo,
+                path=path,
+                symbol=symbol,
+                statuses=statuses,
+                who=None,
+                access=access,
+                match="any",
+                viewer=viewer,
+            )
+            candidates = []
+            if built is not None:
+                where, params, order, order_params, _ = built
+                # Compare the ordered IDs in the same snapshot as the page. A
+                # changed order or membership would make the raw offset unsafe.
+                candidates = [
+                    row[0]
+                    for row in self.db.execute(
+                        f"SELECT id FROM registry_decisions WHERE {where} {order}",  # noqa: S608
+                        [*params, *order_params],
+                    )
+                ]
+            view = hashlib.sha256(json.dumps(candidates).encode()).hexdigest()
+            if expected_view is not None and expected_view != view:
+                raise RegistryError("decision search results changed; restart without a cursor")
+            if offset and offset >= len(candidates):
+                raise RegistryError("invalid decision search cursor")
+
+            # Read at most two batches of full rows. For sparse readable
+            # matches an underfilled page can still have a continuation.
+            redact = bool(query)
+            batch_size = 200
+            end = min(len(candidates), offset + (2 * batch_size if redact else limit))
+            records = []
+            next_offset = end if end < len(candidates) else None
+            for start in range(offset, end, batch_size):
+                ids = candidates[start : min(end, start + batch_size)]
+                marks = ", ".join("?" for _ in ids)
+                by_id = {
+                    row["id"]: row for row in self._select(f"id IN ({marks})", ids, kind="decision")
+                }
+                rows = [by_id[object_id] for object_id in ids]
+                if redact:
+                    rows = self._readable_matches(rows, query, "any", viewer, "decision")
+                if len(records) + len(rows) > limit:
+                    remaining = limit - len(records)
+                    next_offset = start + ids.index(rows[remaining]["id"])
+                    records.extend(rows[:remaining])
+                    break
+                records.extend(rows)
+            has_more = next_offset is not None
+            if grouped:
+                result = self._group_live_records(records, access, has_more=has_more)
+            else:
+                result = {"items": records, "has_more": has_more}
+            return result, next_offset, view
 
     @staticmethod
     def _filters_readable(query: str, viewer: _wording.Viewer | None, table_kind: str) -> bool:
@@ -3395,7 +3475,7 @@ class Registry:
         access: AccessContext | None = None,
         viewer: _wording.Viewer | None = None,
     ) -> dict:
-        """Read and group every search match, or an explicit set of visible ids."""
+        """Group a page of search matches, or an explicit set of visible ids."""
         with self.db.transaction(snapshot=True):
             omitted_count = 0
             if ids is None:
@@ -3420,15 +3500,32 @@ class Registry:
                 omitted_count = len(requested) - len(records)
                 has_more = False
 
-            record_ids = [record["id"] for record in records]
-            supersedes = {}
-            superseded_by = {}
-            if record_ids:
-                supersedes = self._live_links(record_ids, "source_id", "target_id", access)
-                superseded_by = self._live_links(record_ids, "target_id", "source_id", access)
+            return self._group_live_records(
+                records,
+                access,
+                has_more=has_more,
+                by_ids=ids is not None,
+                omitted_count=omitted_count,
+            )
+
+    def _group_live_records(
+        self,
+        records: list[dict],
+        access: AccessContext | None,
+        *,
+        has_more: bool,
+        by_ids: bool = False,
+        omitted_count: int = 0,
+    ) -> dict:
+        record_ids = [record["id"] for record in records]
+        supersedes = {}
+        superseded_by = {}
+        if record_ids:
+            supersedes = self._live_links(record_ids, "source_id", "target_id", access)
+            superseded_by = self._live_links(record_ids, "target_id", "source_id", access)
         groups, history = group_records(records, supersedes, superseded_by)
         return {
-            "scoped_by": "search" if ids is None else "ids",
+            "scoped_by": "ids" if by_ids else "search",
             "has_more": has_more,
             "omitted_count": omitted_count,
             "groups": groups,

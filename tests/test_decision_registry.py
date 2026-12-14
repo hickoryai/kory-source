@@ -310,14 +310,14 @@ async def test_search_decisions_tool_returns_live_records(reg):
     assert await executor.execute("read_file", {"path": "a"}) == "inner"
 
 
-async def test_search_decisions_returns_every_match(reg):
+async def test_review_search_approved_keeps_every_match(reg):
     ids = [
         (await approved(reg, title=f"Approved rule {i} on perm", body=f"Statement {i}."))["id"]
-        for i in range(12)
+        for i in range(25)
     ]
     out = search_approved(reg, REPO, {"path": "src/apps/perm.py"})
     assert all(i in out for i in ids)
-    assert len(out.splitlines()) >= 12
+    assert len(out.splitlines()) >= 25
 
 
 def test_a_long_record_reaches_the_block_in_full():
@@ -865,52 +865,165 @@ async def test_agent_search_tool_matches_any_replay_word(mcp_client, reg):
     assert owner["id"] in {row["id"] for row in ask("first view hourly refresher")}
 
 
-async def test_agent_search_tool_returns_every_match(mcp_client, reg):
-    first = await approved(reg, title="Garden irrigation", body="Irrigate the whole garden.")
-    second = await approved(
-        reg,
-        title="Garden tools",
-        body="Store the tools in a dry place.",
-        branch="feat/tools",
-        session="sess-tools",
-    )
-    result = rpc(
-        mcp_client,
-        token("agent", "codex-session-9", "gpt-5.5"),
+def decision_search_rpc(client, tool, **arguments):
+    return rpc(
+        client,
+        token("agent", "example-session", "example-model"),
         "tools/call",
-        {"name": "search_decisions", "arguments": {"query": "garden irrigation"}},
-    ).json()["result"]
-
-    assert result["isError"] is False
-    payload = result["structuredContent"]
-    assert payload["has_more"] is False
-    assert [row["id"] for row in payload["items"]] == [first["id"], second["id"]]
-    assert json.loads(result["content"][0]["text"]) == payload
+        {"name": tool, "arguments": arguments},
+    )
 
 
-async def test_agent_search_tool_returns_more_than_100_matches(mcp_client, reg):
-    ids = set()
-    for index in range(130):
-        out = await reg.put_object(
-            claim(title=f"Garden plot {index}", body="Review garden access."), AGENT
+def seed_garden_decisions(reg, count, *, body=""):
+    records = []
+    with reg.db.transaction():
+        for index in range(count):
+            actor = AGENT if index % 3 else HUMAN
+            record = reg._blank("decision", actor, object_id=f"dec_{index:012x}")
+            record.update(
+                repo="example/garden",
+                title=f"Garden plot {index}" + (" irrigation" if index % 2 else ""),
+                body=body,
+                wording_source="bot_steering",
+                authority_tier="agent_authored" if actor == AGENT else "explicit_human",
+                created_at=record["created_at"] - index % 5,
+            )
+            records.append(reg._write(record, insert=True))
+    return records
+
+
+def test_decision_search_defaults_to_twenty_ranked_results(mcp_client, reg):
+    records = seed_garden_decisions(reg, 41)
+    for arguments in ({"query": "garden garden irrigation"}, {}):
+        ranked = sorted(
+            records,
+            key=lambda row: (
+                -("irrigation" in row["title"] and bool(arguments)),
+                -row["confidence"],
+                -row["created_at"],
+                row["id"],
+            ),
         )
-        ids.add(out["object"]["id"])
+        result = decision_search_rpc(mcp_client, "search_decisions", **arguments).json()["result"]
+        assert result["isError"] is False
+        payload = result["structuredContent"]
+        assert set(payload) == {"items", "has_more", "next_cursor"}
+        assert [row["id"] for row in payload["items"]] == [row["id"] for row in ranked[:20]]
+        assert payload["has_more"] is True and payload["next_cursor"]
+        assert json.loads(result["content"][0]["text"]) == payload
 
-    for tool in ("search_decisions", "get_live_decisions"):
-        result = rpc(
+
+@pytest.mark.parametrize("tool", ["search_decisions", "get_live_decisions"])
+def test_agent_decision_search_cursor_walk(mcp_client, reg, tool):
+    records = seed_garden_decisions(reg, 130)
+    expected = [
+        row["id"]
+        for row in sorted(
+            records, key=lambda row: (-row["confidence"], -row["created_at"], row["id"])
+        )
+    ]
+    cursor = None
+    for start in range(0, len(records), 19):
+        result = decision_search_rpc(
             mcp_client,
-            token("agent", "codex-session-9", "gpt-5.5"),
-            "tools/call",
-            {"name": tool, "arguments": {"query": "garden"}},
+            tool,
+            query="Garden" if start == 0 else " garden garden ",
+            repo="Example/Garden",
+            status=["approved", "recorded"],
+            limit=19,
+            cursor=cursor,
         ).json()["result"]
         assert result["isError"] is False
         payload = result["structuredContent"]
-        assert payload["has_more"] is False
+        page = expected[start : start + 19]
         if tool == "search_decisions":
-            found = {row["id"] for row in payload["items"]}
+            assert [row["id"] for row in payload["items"]] == page
         else:
-            found = {member["id"] for group in payload["groups"] for member in group["members"]}
-        assert found == ids
+            found = [member["id"] for group in payload["groups"] for member in group["members"]]
+            assert sorted(found) == sorted(page)
+        assert payload["has_more"] is (start + 19 < len(records))
+        cursor = payload["next_cursor"]
+        assert bool(cursor) is payload["has_more"]
+    assert cursor is None
+
+
+@pytest.mark.parametrize("tool", ["search_decisions", "get_live_decisions"])
+def test_agent_decision_search_rejects_mismatched_or_invalid_cursors(mcp_client, reg, tool):
+    seed_garden_decisions(reg, 2)
+    result = decision_search_rpc(mcp_client, tool, query="garden", limit=1).json()["result"]
+    cursor = result["structuredContent"]["next_cursor"]
+    for changed_filter in (
+        {"query": "irrigation"},
+        {"repo": "example/garden"},
+        {"path": "garden.py"},
+        {"symbol": "irrigate"},
+        {"concept": "irrigation"},
+        {"status": ["retired"]},
+    ):
+        arguments = {"query": "garden", "cursor": cursor, **changed_filter}
+        rejected = decision_search_rpc(mcp_client, tool, **arguments).json()["result"]
+        assert rejected["isError"] is True
+        assert "does not match the search filters" in rejected["content"][0]["text"]
+    for work in ({"work": True}, {"kind": "work"}):
+        rejected = decision_search_rpc(mcp_client, tool, cursor=cursor, **work).json()["result"]
+        assert rejected["isError"] is True
+        assert "cannot be used for work searches" in rejected["content"][0]["text"]
+    for invalid in ("", "not a cursor", "bnVsbA==", {"offset": 1}):
+        rejected = decision_search_rpc(mcp_client, tool, cursor=invalid).json()["result"]
+        assert rejected["isError"] is True
+        assert rejected["content"][0]["text"] == "invalid decision search cursor"
+
+
+def test_decision_cursor_requires_restart_after_a_ranked_record_is_retired(mcp_client, reg):
+    seed_garden_decisions(reg, 3)
+    args = {"query": "garden", "limit": 1}
+    first = decision_search_rpc(mcp_client, "search_decisions", **args).json()["result"]
+    page = first["structuredContent"]
+    reg.retire(page["items"][0]["id"], HUMAN)
+    result = decision_search_rpc(
+        mcp_client, "search_decisions", **args, cursor=page["next_cursor"]
+    ).json()["result"]
+    assert result["isError"] is True
+    assert "restart without a cursor" in result["content"][0]["text"]
+
+
+def test_live_decision_id_reads_ignore_search_filters(mcp_client, reg):
+    ids = [row["id"] for row in seed_garden_decisions(reg, 2)]
+    direct = decision_search_rpc(mcp_client, "get_live_decisions", ids=ids).json()["result"]
+    filtered = decision_search_rpc(
+        mcp_client,
+        "get_live_decisions",
+        ids=ids,
+        kind="rule",
+        cursor="invalid",
+        limit=1,
+    ).json()["result"]
+    assert direct == filtered
+    assert sum(group["count"] for group in direct["structuredContent"]["groups"]) == 2
+
+
+@pytest.mark.parametrize("tool", ["search_decisions", "get_live_decisions"])
+@pytest.mark.parametrize("kind", ["rule", "constraint", "requirement", "document"])
+def test_agent_decision_search_rejects_retired_and_unknown_kinds(mcp_client, tool, kind):
+    result = decision_search_rpc(mcp_client, tool, kind=kind).json()["result"]
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == (
+        f"kind {kind} is retired; search kinds are decision and work (or work=true)"
+    )
+
+
+def test_production_sized_decision_search_returns_a_bounded_page(mcp_client, reg):
+    body = ("Rotate the sprinklers between beds every morning. " * 43).strip()
+    seed_garden_decisions(reg, 1_800, body=body)
+    for arguments, count in (({}, 20), ({"limit": -5}, 1), ({"limit": 500}, 200)):
+        response = decision_search_rpc(mcp_client, "search_decisions", query="garden", **arguments)
+        result = response.json()["result"]
+        assert result["isError"] is False
+        payload = result["structuredContent"]
+        assert len(payload["items"]) == count
+        assert payload["has_more"] is True and payload["next_cursor"]
+        assert all(item["body"] == body for item in payload["items"])
+        assert len(response.content) < count * 20_000
 
 
 async def test_search_by_concept_and_symbol_without_prose(reg):

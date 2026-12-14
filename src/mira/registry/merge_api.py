@@ -28,7 +28,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from mira.registry.agent_keys import repo_allowed
-from mira.registry.auth import AuthError, verify_header
+from mira.registry.auth import AuthError, ReceiveOnlyToken, verify_header
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +93,8 @@ async def observe_merge(request: Request) -> JSONResponse:
         return _error(403, "Registry tokens require HTTPS")
     try:
         actor, claims = verify_header(request.headers.get("authorization", ""))
+    except ReceiveOnlyToken as exc:
+        return _error(403, str(exc))
     except AuthError as exc:
         return _error(401, str(exc))
     try:
