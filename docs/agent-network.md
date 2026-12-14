@@ -35,6 +35,21 @@ Identity comes only from the verified token, never from a request body:
 - A repository-scoped credential (a token with a `repos` claim, such as one
   minted from an agent API key) cannot use the agent network: the tools
   refuse it and the stream handshake is refused.
+- A **receive-only token** carries `"aud": "kory-source:agent-stream"` (a
+  string, or a list holding only that value) alongside the usual claims. It
+  opens the [receive stream](#receive-stream) and does nothing else: `/mcp`
+  answers every method and tool with HTTP 403 `{"error": "this token can only
+  receive messages on the agent stream"}`, and so does every other route that
+  takes a registry JWT. On the stream it is held to the same rules as any
+  other token: its `kind`, `sub` and `owner` must match the session's
+  registering token, a `session` claim pins it to that address, and it needs
+  the current lease. It acknowledges only messages its own connection
+  delivered. The MCP tools for registering, renewing, sending, discovery and
+  polling require an ordinary token. An open receive-only stream still renews
+  its session through heartbeats. Ordinary tokens omit `aud`: a token with any
+  other `aud`, including an empty one, is refused everywhere.
+  A Kory Source that predates this audience refuses receive-only tokens, so an
+  issuer can switch to them without widening access anywhere.
 
 ## Session lifecycle (MCP tools)
 
@@ -102,6 +117,11 @@ X-Kory-Agent-Session: <session_id>
 X-Kory-Agent-Lease: <lease>
 ```
 
+The token may be an ordinary registry JWT or a receive-only token. A
+receive-only token may send `ping` frames, and `ack` frames for messages
+this connection delivered, because acknowledging a delivered message is part
+of receiving it. Acknowledging any other message returns an `error` frame and
+leaves it queued.
 A handshake without a valid token is refused (HTTP 403). Once the connection
 is accepted, the server sends JSON frames:
 

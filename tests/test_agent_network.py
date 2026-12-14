@@ -22,11 +22,18 @@ from starlette.websockets import WebSocketDisconnect
 
 from mira.dashboard.auth import SESSION_COOKIE, AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase
-from mira.registry import agent_network, agent_stream, set_registry
+from mira.registry import agent_network, agent_stream, mcp, set_registry
 from mira.registry.agent_network import (
     SESSION_TTL_SECONDS,
     AgentNetwork,
     Notifier,
+)
+from mira.registry.auth import (
+    STREAM_AUDIENCE,
+    AuthError,
+    ReceiveOnlyToken,
+    mint_token,
+    verify_token,
 )
 from mira.registry.db import RegistryDB
 from mira.registry.model import Actor, Forbidden
@@ -1518,6 +1525,277 @@ def test_a_binding_error_after_the_token_expires_closes_as_expired(source, monke
             frame = receive_within(ws, 8)
             raise AssertionError(f"unexpected frame {frame}")
         assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED
+
+
+# ── receive-only stream tokens ─────────────────────────────────────────
+
+
+def receive_only(src: Source, sub: str, **claims) -> str:
+    return src.token("agent", sub, aud=STREAM_AUDIENCE, **claims)
+
+
+def refused_by_mcp(src: Source, tok: str, method: str, params: dict | None = None) -> None:
+    reply = src.client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert reply.status_code == 403, (method, params, reply.text)
+    assert reply.json() == {"error": "this token can only receive messages on the agent stream"}
+
+
+def test_a_receive_only_token_receives_on_its_stream_idle_and_after_reconnecting(source):
+    source.members.add("person-a@example.com")
+    full = source.token("agent", "agent-a", owner="person-a@example.com")
+    stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
+    sender = source.token("human", "person-a@example.com")
+    reg = register(source, full, session_id="ro-1")
+    with source.stream(stream_tok, "ro-1", reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        first = source.ok(sender, "send_agent_message", to="ro-1", body="while idle")
+        assert frames_until(ws, "message")["message"]["id"] == first["id"]
+        ws.send_json({"type": "ping"})
+        assert frames_until(ws, "pong")["type"] == "pong"
+        # Acknowledging what this stream delivered is part of receiving it.
+        ws.send_json({"type": "ack", "message_id": first["id"], "outcome": "accepted"})
+        assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+    with source.stream(stream_tok, "ro-1", reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        second = source.ok(sender, "send_agent_message", to="ro-1", body="after reconnect")
+        assert frames_until(ws, "message")["message"]["id"] == second["id"]
+        ws.send_json({"type": "ack", "message_id": second["id"]})
+        assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+    status = source.ok(sender, "get_agent_message_status", message_ids=[first["id"], second["id"]])
+    assert [m["status"] for m in status["items"]] == ["accepted", "accepted"]
+
+
+def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    source.members.add("person-a@example.com")
+    full = source.token("agent", "agent-a", owner="person-a@example.com")
+    stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
+    sender = source.token("human", "person-a@example.com")
+    reg = register(source, full, session_id="ro-ack")
+    polled = threading.Event()
+    stream_poll = source.net.stream_poll
+
+    def poll_and_signal(*args, **kwargs):
+        try:
+            return stream_poll(*args, **kwargs)
+        finally:
+            polled.set()
+
+    monkeypatch.setattr(source.net, "stream_poll", poll_and_signal)
+    with source.stream(stream_tok, "ro-ack", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        # The first poll found an empty inbox. The next is 30 s away and a send
+        # no longer wakes the stream, so the message below stays undelivered.
+        assert polled.wait(5)
+        monkeypatch.setattr(source.net.notifier, "notify", lambda session_id: None)
+        unseen = source.ok(sender, "send_agent_message", to="ro-ack", body="not yet sent")
+        ws.send_json({"type": "ack", "message_id": unseen["id"], "outcome": "accepted"})
+        refused = receive_within(ws, 5)
+        assert refused["type"] == "error" and refused["message_id"] == unseen["id"]
+        assert "only messages this stream delivered" in refused["error"]
+        # Malformed ids are refused the same way and the stream stays open.
+        for bad in ([unseen["id"]], {"id": unseen["id"]}, None, 7):
+            ws.send_json({"type": "ack", "message_id": bad, "outcome": "accepted"})
+            assert receive_within(ws, 5) == {
+                "type": "error",
+                "message_id": None,
+                "error": "a receive-only token acknowledges only messages this stream delivered",
+            }
+        # A number too large for a float is not echoed back as Infinity.
+        ws.send_text('{"type": "ack", "message_id": [1e400], "outcome": "accepted"}')
+        raw = ws.receive_text()
+        assert "Infinity" not in raw and json.loads(raw)["message_id"] is None
+        ws.send_json({"type": "ping"})
+        assert receive_within(ws, 5)["type"] == "pong"
+    status = source.ok(sender, "get_agent_message_status", message_ids=[unseen["id"]])
+    assert status["items"][0]["status"] == "queued"
+    # A new connection delivers it; then it can be acknowledged, more than once.
+    with source.stream(stream_tok, "ro-ack", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        assert frames_until(ws, "message")["message"]["id"] == unseen["id"]
+        for _ in range(2):
+            ws.send_json({"type": "ack", "message_id": unseen["id"], "outcome": "accepted"})
+            assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+
+
+def test_a_receive_only_stream_keeps_the_latest_settled_deliveries(monkeypatch):
+    monkeypatch.setattr(agent_stream, "SETTLED_KEPT", 2)
+    record = agent_stream._Deliveries()
+    for message_id in ("early", "m1", "m2", "m3"):
+        record.delivered(message_id)
+    record.settle("m1")
+    record.settle("m2")
+    record.settle("m3")  # the oldest settled one is forgotten
+    assert "m1" not in record and {"m2", "m3", "early"} <= set(record.settled) | record.outstanding
+    # The early delivery settles last: it is kept, in the order it settled.
+    record.settle("early")
+    record.reconcile(set())
+    assert "early" in record and "m3" in record and "m2" not in record
+    # A poll that finds a delivered message gone settles it the same way.
+    record.delivered("late")
+    record.reconcile({"other"})
+    assert list(record.settled) == ["early", "late"] and record.outstanding == set()
+    assert [1] not in record and None not in record
+
+
+def test_a_malformed_ack_id_is_never_echoed_as_invalid_json(source):
+    tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    reg = register(source, tok, session_id="bad-ack")
+    with source.stream(tok, "bad-ack", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        ws.send_text('{"type": "ack", "message_id": [1e400]}')
+        raw = ws.receive_text()
+        assert "Infinity" not in raw
+        assert json.loads(raw) == {
+            "type": "error",
+            "message_id": None,
+            "error": "message_id must be a string",
+        }
+        ws.send_json({"type": "ping"})
+        assert frames_until(ws, "pong")["type"] == "pong"
+
+
+def test_a_receive_only_stream_renews_its_session_with_heartbeats(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 0.05)
+    full = source.token("agent", "agent-a", owner="person-a@example.com")
+    stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
+    reg = register(source, full, session_id="ro-beat")
+    source.clock.now += 60
+    with source.stream(stream_tok, "ro-beat", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        beat = frames_until(ws, "heartbeat")
+    assert beat["expires_at"] > reg["expires_at"]
+    source.clock.now += SESSION_TTL_SECONDS - 1
+    assert [s["id"] for s in source.net.live_sessions()] == ["ro-beat"]
+
+
+def test_a_receive_only_token_is_refused_by_every_mcp_method_and_tool(source):
+    full = source.token("agent", "agent-a", owner="person-a@example.com")
+    reg = register(source, full, session_id="ro-2")
+    stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
+    for method in ("initialize", "ping", "tools/list"):
+        refused_by_mcp(source, stream_tok, method)
+    session = {"session_id": "ro-2", "lease": reg["lease"]}
+    for tool in mcp.TOOLS:
+        refused_by_mcp(
+            source, stream_tok, "tools/call", {"name": tool["name"], "arguments": session}
+        )
+    # Nothing it tried changed the session: same epoch and lease, nothing sent.
+    again = source.ok(full, "receive_agent_messages", **session)
+    assert again["items"] == [] and again["queued"] == 0
+    assert [(s["id"], s["epoch"]) for s in source.ok(full, "find_agent_sessions")["items"]] == [
+        ("ro-2", reg["epoch"])
+    ]
+
+
+def test_a_receive_only_token_cannot_report_merges(source):
+    tok = receive_only(source, "agent-a", owner="person-a@example.com", repos=["example/service"])
+    reply = source.client.post(
+        "/api/registry/observe-merge",
+        json={"repo": "example/service"},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert reply.status_code == 403, reply.text
+    assert "only receive messages" in reply.json()["error"]
+
+
+def test_a_receive_only_token_keeps_caller_and_session_boundaries(source):
+    owner_tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    reg = register(source, owner_tok, session_id="ro-3")
+    pinned = source.token("agent", "agent-a", owner="person-a@example.com", session="ro-pinned")
+    pinned_reg = register(source, pinned)
+    strangers = (
+        receive_only(source, "agent-x", owner="person-a@example.com"),  # another agent
+        receive_only(source, "agent-a", owner="someone@example.com"),  # another owner
+        receive_only(source, "agent-a"),  # no owner
+        source.token("human", "agent-a", owner="person-a@example.com", aud=STREAM_AUDIENCE),
+        receive_only(source, "agent-a", owner="person-a@example.com", session="ro-pinned"),
+    )
+    for tok in strangers:
+        with source.stream(tok, "ro-3", reg["lease"]) as ws:
+            assert ws.receive_json()["type"] == "error"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_json()
+            assert closed.value.code == agent_stream.CLOSE_FORBIDDEN
+    # A pinned receive-only token streams its own address only.
+    with source.stream(strangers[-1], "ro-pinned", pinned_reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+    # The right caller still needs the current lease.
+    mine = receive_only(source, "agent-a", owner="person-a@example.com")
+    register(source, owner_tok, session_id="ro-3")
+    with source.stream(mine, "ro-3", reg["lease"]) as ws:
+        assert ws.receive_json()["code"] == "replaced"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == agent_stream.CLOSE_REPLACED
+    # Repository-scoped credentials stay off the stream, receive-only or not.
+    scoped = receive_only(
+        source, "agent-a", owner="person-a@example.com", repos=["example/service"]
+    )
+    with pytest.raises(WebSocketDisconnect), source.stream(scoped, "ro-3", "x") as ws:
+        ws.receive_json()
+
+
+def test_only_the_stream_audience_is_accepted(source):
+    full = source.token("agent", "agent-a", owner="person-a@example.com")
+    reg = register(source, full, session_id="ro-4")
+    listed = source.token("agent", "agent-a", owner="person-a@example.com", aud=[STREAM_AUDIENCE])
+    with source.stream(listed, "ro-4", reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+    refused_by_mcp(source, listed, "tools/list")
+    for aud in ("other-service", ["other-service"], [STREAM_AUDIENCE, "other-service"], "", []):
+        tok = source.token("agent", "agent-a", owner="person-a@example.com", aud=aud)
+        reply = source.client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert reply.status_code == 401, (aud, reply.text)
+        with pytest.raises(WebSocketDisconnect), source.stream(tok, "ro-4", reg["lease"]) as ws:
+            ws.receive_json()
+
+
+def test_mint_token_signs_a_receive_only_token(monkeypatch):
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", SECRET_A)
+    tok = mint_token(
+        "agent",
+        "agent-a",
+        model="example-model-1",
+        ttl=60,
+        key=SECRET_A,
+        owner="person-a@example.com",
+        receive_only=True,
+    )
+    with pytest.raises(ReceiveOnlyToken):
+        verify_token(tok)
+    actor, claims = verify_token(tok, allow_receive_only=True)
+    assert (actor.sub, actor.owner, claims["aud"]) == (
+        "agent-a",
+        "person-a@example.com",
+        STREAM_AUDIENCE,
+    )
+    plain = mint_token("agent", "agent-a", model="example-model-1", ttl=60, key=SECRET_A)
+    assert "aud" not in verify_token(plain)[1]
+    scoped = mint_token(
+        "agent", "agent-a", model="example-model-1", ttl=60, key=SECRET_A, repos=("example/a",)
+    )
+    assert verify_token(scoped)[1]["repos"] == ["example/a"]
+    for repos in ((), ("example/a",)):
+        with pytest.raises(AuthError, match="cannot be scoped to repositories"):
+            mint_token(
+                "agent",
+                "agent-a",
+                model="example-model-1",
+                ttl=60,
+                key=SECRET_A,
+                repos=repos,
+                receive_only=True,
+            )
 
 
 # ── the same SQL on PostgreSQL and MySQL ───────────────────────────────

@@ -8,6 +8,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Receive-only agent-stream tokens.** A registry JWT whose `aud` is
+  `kory-source:agent-stream` opens `/mcp/agent-stream` for its own session,
+  and can acknowledge what that stream delivers. `/mcp` and every other route
+  that takes a registry JWT refuse it with HTTP 403. Caller, owner, pinned
+  session and lease checks are unchanged, and the token acknowledges only
+  messages its own connection delivered. `mint_token(..., receive_only=True)`
+  signs one; it refuses to combine it with `repos`. See
+  `docs/agent-network.md`.
+
 - **A decision's hand-typed wording reaches only the person who typed it.**
   - **Page:** every decision shows a plain title and "What it says", then
     exactly one of "Exact wording (visible only to you)", "Prompt answer" or
@@ -38,6 +47,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A later owner correction supersedes the earlier record with no click.** The corpus policy accepts `owner_corrections: {mode, identities}`. `mode` is `off` (the default), `preview` or `apply`. `identities` lists the owner's verified ids per source: `session` emails, `linear` user ids and `github` node ids. A display name never maps to the owner. A new pass, `python -m mira.registry.owner_corrections run --apply` (also the `owner_corrections` source importer), runs in the import job after the Linear, GitHub and session imports. It pages the corpus's imported records by id and judges each live owner record against every earlier live record that shares an anchor, ticket or concept, with no cap, reading candidates 200 ids per query. A record is the owner's only when every statement in it comes from an owner identity, and "earlier" is when the source said the text, never when a person approved it. An imported record with no source time is never ordered, so its pairs are not judged and are counted as `pairs_undated`. It uses the existing contradiction judge on a worker-answered seat, under the existing import admission. When the judge finds a reversal with confidence of at least 0.8, the owner's own earlier record and any agent record are superseded. A teammate's record gets a proposed `conflicts_with` link for a person to review. Agent-marked text, and text from an unknown or unverified account, never supersedes anything. `preview` records what the pass would do and changes no record. `report` prints the outcome counts, and the count of each relation (narrows and widens apart) at and below the 0.8 threshold. Every judged pair is kept in `registry_owner_corrections` (migration `014`), and a rerun skips pairs already judged at the same revisions. Both a supersede and a conflict link lock and re-read both records first: a pair whose record stopped holding is not acted on, and one whose record changed revision or author while it was judged is judged again. A policy change of mode or owner ids during a run stops it before the judged batch is written, and a run resumes only under the same manifest, operator and judge model. A failed judge call or a changed pair is retried by the next run even if a later page fails, and an incomplete run exits nonzero.
 
 ### Changed
+
+- **Registry JWTs with an empty `aud` are refused.** A token whose `aud` is
+  `""` or `[]` used to verify as an ordinary token; now any present `aud`
+  other than the stream audience is refused. Issuers omit `aud` on ordinary
+  tokens.
 
 - **MCP decision searches return ranked pages.** `search_decisions` and filtered `get_live_decisions` return 20 decisions by default, up to 200 per page. When `has_more` is true, use `next_cursor` with the same filters to continue, even when a page is underfilled. If ranked candidates change between calls, restart the search. Production searches timed out at about 1,800 decisions and 3.8 million characters, keeping decision checks from finding the owner's instructions. Work searches still return every match, and explicit ID reads still return every visible record requested. Both tools reject retired search kinds on searches.
 - **Each kind of registry record has its own table, and work is keyed by its ticket.** Migration `016` moves every record out of `registry_objects` into `registry_decisions` (`dec_` ids), `registry_work`, `registry_concepts` (`cpt_`), `registry_evidence` (`evd_`) and `registry_documents` (`doc_`). Each table keeps only the columns its kind uses. A work item's id is its ticket in lower case (`abc-123`). Everything that names a record moves with it: relationships and their evidence, anchors and anchor evidence, conflict answers and prompts, decision evidence and versions, attributions, owner corrections, pair comparisons, agent and learned rule state, and comments, which now point at their work through a new `registry_comments.parent_id`. Lifecycle events keep the id they were written under. Rules, constraints and requirements are now decisions, and kind is no longer part of the API, the MCP tools or the dashboard. `put_decision` takes no kind, `search_decisions` and `get_live_decisions` take `work: true` instead of `kind: "work"`, and `put_evidence` takes `decision_ids`. Evidence can verify any decision, and the Work page's Verification section lists the decisions with evidence. The org-wide entries in a review's context are the org-scoped decisions recorded directly (not imported). The work link `addresses` is now `records`.
