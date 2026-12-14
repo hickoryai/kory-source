@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Receive-only agent-stream tokens.** A registry JWT whose `aud` is
+  `kory-source:agent-stream` opens `/mcp/agent-stream` for its own session,
+  and can acknowledge what that stream delivers. `/mcp` and every other route
+  that takes a registry JWT refuse it with HTTP 403. Caller, owner, pinned
+  session and lease checks are unchanged. `mint_token(..., receive_only=True)`
+  signs one. See `docs/agent-network.md`.
+
 - **A decision's hand-typed wording reaches only the person who typed it.**
   - **Page:** every decision shows a plain title and "What it says", then
     exactly one of "Exact wording (visible only to you)", "Prompt answer" or

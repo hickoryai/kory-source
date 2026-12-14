@@ -22,12 +22,13 @@ from starlette.websockets import WebSocketDisconnect
 
 from mira.dashboard.auth import SESSION_COOKIE, AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase
-from mira.registry import agent_network, agent_stream, set_registry
+from mira.registry import agent_network, agent_stream, mcp, set_registry
 from mira.registry.agent_network import (
     SESSION_TTL_SECONDS,
     AgentNetwork,
     Notifier,
 )
+from mira.registry.auth import STREAM_AUDIENCE, ReceiveOnlyToken, mint_token, verify_token
 from mira.registry.db import RegistryDB
 from mira.registry.model import Actor, Forbidden
 from mira.registry.service import Registry
@@ -1518,6 +1519,157 @@ def test_a_binding_error_after_the_token_expires_closes_as_expired(source, monke
             frame = receive_within(ws, 8)
             raise AssertionError(f"unexpected frame {frame}")
         assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED
+
+
+# ── receive-only stream tokens ─────────────────────────────────────────
+
+
+def receive_only(src: Source, sub: str, **claims) -> str:
+    return src.token("agent", sub, aud=STREAM_AUDIENCE, **claims)
+
+
+def refused_by_mcp(src: Source, tok: str, method: str, params: dict | None = None) -> None:
+    reply = src.client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert reply.status_code == 403, (method, params, reply.text)
+    assert reply.json() == {"error": "this token can only receive messages on the agent stream"}
+
+
+def test_a_receive_only_token_receives_on_its_stream_idle_and_after_reconnecting(source):
+    source.members.add("person-a@example.com")
+    full = source.token("agent", "agent-a", owner="person-a@example.com")
+    stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
+    sender = source.token("human", "person-a@example.com")
+    reg = register(source, full, session_id="ro-1")
+    with source.stream(stream_tok, "ro-1", reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        first = source.ok(sender, "send_agent_message", to="ro-1", body="while idle")
+        assert frames_until(ws, "message")["message"]["id"] == first["id"]
+        ws.send_json({"type": "ping"})
+        assert frames_until(ws, "pong")["type"] == "pong"
+        # Acknowledging what this stream delivered is part of receiving it.
+        ws.send_json({"type": "ack", "message_id": first["id"], "outcome": "accepted"})
+        assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+    with source.stream(stream_tok, "ro-1", reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        second = source.ok(sender, "send_agent_message", to="ro-1", body="after reconnect")
+        assert frames_until(ws, "message")["message"]["id"] == second["id"]
+        ws.send_json({"type": "ack", "message_id": second["id"]})
+        assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+    status = source.ok(sender, "get_agent_message_status", message_ids=[first["id"], second["id"]])
+    assert [m["status"] for m in status["items"]] == ["accepted", "accepted"]
+
+
+def test_a_receive_only_token_is_refused_by_every_mcp_method_and_tool(source):
+    full = source.token("agent", "agent-a", owner="person-a@example.com")
+    reg = register(source, full, session_id="ro-2")
+    stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
+    for method in ("initialize", "ping", "tools/list"):
+        refused_by_mcp(source, stream_tok, method)
+    session = {"session_id": "ro-2", "lease": reg["lease"]}
+    for tool in mcp.TOOLS:
+        refused_by_mcp(
+            source, stream_tok, "tools/call", {"name": tool["name"], "arguments": session}
+        )
+    # Nothing it tried changed the session: same epoch and lease, nothing sent.
+    again = source.ok(full, "receive_agent_messages", **session)
+    assert again["items"] == [] and again["queued"] == 0
+    assert [(s["id"], s["epoch"]) for s in source.ok(full, "find_agent_sessions")["items"]] == [
+        ("ro-2", reg["epoch"])
+    ]
+
+
+def test_a_receive_only_token_cannot_report_merges(source):
+    tok = receive_only(source, "agent-a", owner="person-a@example.com", repos=["example/service"])
+    reply = source.client.post(
+        "/api/registry/observe-merge",
+        json={"repo": "example/service"},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert reply.status_code == 403, reply.text
+    assert "only receive messages" in reply.json()["error"]
+
+
+def test_a_receive_only_token_keeps_caller_and_session_boundaries(source):
+    owner_tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    reg = register(source, owner_tok, session_id="ro-3")
+    pinned = source.token("agent", "agent-a", owner="person-a@example.com", session="ro-pinned")
+    pinned_reg = register(source, pinned)
+    strangers = (
+        receive_only(source, "agent-x", owner="person-a@example.com"),  # another agent
+        receive_only(source, "agent-a", owner="someone@example.com"),  # another owner
+        receive_only(source, "agent-a"),  # no owner
+        source.token("human", "agent-a", owner="person-a@example.com", aud=STREAM_AUDIENCE),
+        receive_only(source, "agent-a", owner="person-a@example.com", session="ro-pinned"),
+    )
+    for tok in strangers:
+        with source.stream(tok, "ro-3", reg["lease"]) as ws:
+            assert ws.receive_json()["type"] == "error"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_json()
+            assert closed.value.code == agent_stream.CLOSE_FORBIDDEN
+    # A pinned receive-only token streams its own address only.
+    with source.stream(strangers[-1], "ro-pinned", pinned_reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+    # The right caller still needs the current lease.
+    mine = receive_only(source, "agent-a", owner="person-a@example.com")
+    register(source, owner_tok, session_id="ro-3")
+    with source.stream(mine, "ro-3", reg["lease"]) as ws:
+        assert ws.receive_json()["code"] == "replaced"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == agent_stream.CLOSE_REPLACED
+    # Repository-scoped credentials stay off the stream, receive-only or not.
+    scoped = receive_only(
+        source, "agent-a", owner="person-a@example.com", repos=["example/service"]
+    )
+    with pytest.raises(WebSocketDisconnect), source.stream(scoped, "ro-3", "x") as ws:
+        ws.receive_json()
+
+
+def test_only_the_stream_audience_is_accepted(source):
+    full = source.token("agent", "agent-a", owner="person-a@example.com")
+    reg = register(source, full, session_id="ro-4")
+    listed = source.token("agent", "agent-a", owner="person-a@example.com", aud=[STREAM_AUDIENCE])
+    with source.stream(listed, "ro-4", reg["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+    refused_by_mcp(source, listed, "tools/list")
+    for aud in ("other-service", ["other-service"], [STREAM_AUDIENCE, "other-service"], ""):
+        tok = source.token("agent", "agent-a", owner="person-a@example.com", aud=aud)
+        reply = source.client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert reply.status_code == 401, (aud, reply.text)
+        with pytest.raises(WebSocketDisconnect), source.stream(tok, "ro-4", reg["lease"]) as ws:
+            ws.receive_json()
+
+
+def test_mint_token_signs_a_receive_only_token(monkeypatch):
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", SECRET_A)
+    tok = mint_token(
+        "agent",
+        "agent-a",
+        model="example-model-1",
+        ttl=60,
+        key=SECRET_A,
+        owner="person-a@example.com",
+        receive_only=True,
+    )
+    with pytest.raises(ReceiveOnlyToken):
+        verify_token(tok)
+    actor, claims = verify_token(tok, allow_receive_only=True)
+    assert (actor.sub, actor.owner, claims["aud"]) == (
+        "agent-a",
+        "person-a@example.com",
+        STREAM_AUDIENCE,
+    )
+    plain = mint_token("agent", "agent-a", model="example-model-1", ttl=60, key=SECRET_A)
+    assert "aud" not in verify_token(plain)[1]
 
 
 # ── the same SQL on PostgreSQL and MySQL ───────────────────────────────

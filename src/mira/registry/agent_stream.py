@@ -3,7 +3,9 @@
 The CLI opens this WebSocket from its own side, so Kory Source can push
 messages and interrupts to a session that is idle. The handshake carries:
 
-- ``Authorization: Bearer <registry JWT>`` (the same token ``/mcp`` takes);
+- ``Authorization: Bearer <registry JWT>`` (the token ``/mcp`` takes, or a
+  receive-only token whose ``aud`` is ``auth.STREAM_AUDIENCE``, which works
+  here and nowhere else);
 - ``X-Kory-Agent-Session``: the session address;
 - ``X-Kory-Agent-Lease``: the lease from ``register_agent_session``.
 
@@ -128,7 +130,7 @@ async def _handle_frame(
 @router.websocket(STREAM_PATH)
 async def agent_stream(ws: WebSocket) -> None:
     try:
-        actor, claims = verify_header(ws.headers.get("authorization", ""))
+        actor, claims = verify_header(ws.headers.get("authorization", ""), allow_receive_only=True)
     except AuthError:
         await ws.close(code=1008)  # refused before accept: the handshake gets 403
         return
