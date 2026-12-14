@@ -12,6 +12,9 @@ Dormant: nothing imports this module. It runs only through
 * ``apply --max-records N`` runs the preflight, then sends each missing row's
   original wording to Claude on Vertex AI in one private ``rawPredict`` call,
   and writes the reply through the guarded ``decision_backfill.set_plain``.
+  Each row is read alone right before its call, which rechecks the operator's
+  access. A private checkpoint in ``registry_sync_state`` lets a rerun continue
+  after the last finished row.
 
 Every identity check comes from ``REGISTRY_IMPORT_OPERATOR`` and the live
 corpus policy, exactly as the operator MCP tools do. The model call uses the
@@ -45,7 +48,7 @@ from typing import Any
 
 import httpx
 
-from mira.registry import decision_backfill, plain_text, wording
+from mira.registry import decision_backfill, imports, plain_text, wording
 from mira.registry.access import AccessDenied
 from mira.registry.model import Forbidden, NotFound, RegistryError
 
@@ -53,8 +56,6 @@ ANTHROPIC_VERSION = "vertex-2023-10-16"
 MAX_RECORDS = 1000
 MAX_OUTPUT_TOKENS = 400
 DEFAULT_TIMEOUT = 60.0
-MAX_OFFSET = 100_000
-_AUTH_FAILURES = frozenset({"http_401", "http_403"})
 # Google-managed Opus, Sonnet and Haiku are not subject to abuse-monitoring
 # logging. Fable and Mythos are Advanced AI models whose prompts are logged.
 _MODEL = re.compile(r"claude-(opus|sonnet|haiku)-\d+(-\d+)?")
@@ -443,34 +444,58 @@ async def _traced_call(
     return result["outcome"], held.get("pair")
 
 
-def _corpus_rows(registry: Any, access: Any, limit: int, offset: int = 0):
-    """Missing rows in ID order, skipping the first ``offset`` without a model call."""
-    after = ""
+CURSOR_SOURCE = "plain_backfill"
+# Outcomes that end the run with the cursor left on the last finished row, so
+# the next run retries the row that could not be sent or written.
+_AUTH_FAILURES = frozenset({"http_401", "http_403"})
+
+
+def _corpus_rows(registry: Any, access: Any, limit: int, after: str = ""):
+    """Missing rows in ID order after ``after``, for counting only."""
     seen = 0
-    while seen < offset + limit:
+    while seen < limit:
         page = decision_backfill.list_missing(
-            registry,
-            access,
-            after=after,
-            limit=min(decision_backfill.MAX_PAGE, offset + limit - seen),
+            registry, access, after=after, limit=min(decision_backfill.MAX_PAGE, limit - seen)
         )
         for row in page["items"]:
             seen += 1
-            if seen > offset:
-                yield row
+            yield row
         if page["next_cursor"] is None:
             return
         after = page["next_cursor"]
 
 
+def read_checkpoint(registry: Any, corpus: str) -> str:
+    """The last decision ID a previous run finished, from the private import cursor."""
+    return imports.read_cursors(registry, CURSOR_SOURCE).get(corpus, {}).get("cursor", "")
+
+
+def _advance(registry: Any, corpus: str, previous: str, decision_id: str) -> None:
+    """Move the private cursor past ``decision_id``; refuse if another run moved it."""
+    if not imports.record_cursor(
+        registry,
+        CURSOR_SOURCE,
+        corpus,
+        watermark=registry.clock(),
+        cursor=decision_id,
+        expected_cursor=previous,
+    ):
+        raise BackfillRefused("concurrent_run")
+
+
 def plan(registry: Any, access: Any, *, max_records: int) -> dict:
+    corpus = decision_backfill.authorize(access)
+    checkpoint = read_checkpoint(registry, corpus)
     sources: Counter[str] = Counter()
+    pending = 0
     for row in _corpus_rows(registry, access, max_records):
         sources[row["wording_source"]] += 1
+        pending += row["id"] > checkpoint
     scanned = sum(sources.values())
     return {
         "mode": "plan",
         "missing": scanned,
+        "pending_after_checkpoint": pending,
         "scan_limit_reached": scanned >= max_records,
         "by_wording_source": dict(sorted(sources.items())),
     }
@@ -486,15 +511,20 @@ async def apply(
     evidence: Any,
     *,
     max_records: int,
-    offset: int = 0,
+    from_start: bool = False,
     tracer: Callable | None = None,
     now: float | None = None,
 ) -> dict:
-    """Fill up to ``max_records`` missing rows after skipping ``offset`` of them.
+    """Fill up to ``max_records`` missing rows after the private checkpoint.
 
-    Rows that stay missing (refusals, rejections, model errors) are counted in
-    ``next_offset`` so a rerun moves past them. The run stops at once, with no
-    further model call, when access is withdrawn or Vertex rejects the token.
+    Each row is fetched alone, immediately before its model call, through
+    ``list_missing``: that rechecks the operator's authorization and skips rows
+    filled or deleted meanwhile. After each row the checkpoint (a decision ID in
+    ``registry_sync_state``, never printed) moves past it, including refusals,
+    rejections and non-auth model errors, so a rerun continues with the next
+    row. ``from_start`` walks again from the first missing row. The run stops
+    with the checkpoint unchanged, and no further model call, when access is
+    withdrawn, Vertex rejects the token, or a token cannot be fetched.
     """
     checks, tracer = preflight(
         client, target, token_source(), member, evidence, tracer=tracer, now=now
@@ -505,11 +535,22 @@ async def apply(
         report["refused"] = "preflight_failed"
         return report
     outcomes: Counter[str] = Counter()
-    still_missing = 0
+    complete = False
     try:
-        for row in _corpus_rows(registry, access, max_records, offset):
+        corpus = decision_backfill.authorize(access)
+        cursor = "" if from_start else read_checkpoint(registry, corpus)
+        stored = read_checkpoint(registry, corpus)
+        for _ in range(max_records):
             # A fresh metadata token per call; the server refreshes it before expiry.
             token = token_source()
+            # Recheck access and read the next row right before the model call.
+            if decision_backfill.authorize(access) != corpus:
+                raise AccessDenied("corpus changed")
+            page = decision_backfill.list_missing(registry, access, after=cursor, limit=1)
+            if not page["items"]:
+                complete = True
+                break
+            row = page["items"][0]
             outcome, pair = await _traced_call(
                 tracer, client, target, token, row["original_wording"]
             )
@@ -517,36 +558,40 @@ async def apply(
                 outcomes[outcome] += 1
                 report["refused"] = "model_auth_failed"
                 break
-            if outcome != "ok" or pair is None:
-                outcomes[outcome] += 1
-                still_missing += 1
-                continue
-            try:
-                # Stricter than set_plain: no copy from any original field, whoever wrote it.
-                plain_text.validate(
-                    pair,
-                    private=plain_text.original_fields(row["original_wording"]),
-                    required=True,
-                )
-                decision_backfill.set_plain(registry, access, row["id"], pair)
-            except NotFound:
-                outcomes["gone"] += 1
-            except (AccessDenied, Forbidden):
-                raise
-            except RegistryError:
-                # Copied wording, length limits, or a concurrent writer.
-                outcomes["rejected"] += 1
-                still_missing += 1
-            else:
-                outcomes["written"] += 1
+            if outcome == "ok" and pair is not None:
+                outcome = _write(registry, access, row, pair)
+            outcomes[outcome] += 1
+            _advance(registry, corpus, stored, row["id"])
+            cursor = stored = row["id"]
+        else:
+            complete = not decision_backfill.list_missing(registry, access, after=cursor, limit=1)[
+                "items"
+            ]
     except (AccessDenied, Forbidden):
         report["refused"] = "access_revoked"
     except BackfillRefused as exc:
         report["refused"] = exc.reason
     report["outcomes"] = dict(sorted(outcomes.items()))
     report["attempted"] = sum(outcomes.values())
-    report["next_offset"] = offset + still_missing
+    report["complete"] = complete and "refused" not in report
     return report
+
+
+def _write(registry: Any, access: Any, row: Mapping[str, Any], pair: dict) -> str:
+    try:
+        # Stricter than set_plain: no copy from any original field, whoever wrote it.
+        plain_text.validate(
+            pair, private=plain_text.original_fields(row["original_wording"]), required=True
+        )
+        decision_backfill.set_plain(registry, access, row["id"], pair)
+    except NotFound:
+        return "gone"
+    except (AccessDenied, Forbidden):
+        raise
+    except RegistryError:
+        # Copied wording, length limits, or a concurrent writer.
+        return "rejected"
+    return "written"
 
 
 def _max_records(value: str) -> int:
@@ -556,16 +601,6 @@ def _max_records(value: str) -> int:
         raise argparse.ArgumentTypeError("must be an integer") from None
     if not 1 <= number <= MAX_RECORDS:
         raise argparse.ArgumentTypeError(f"must be between 1 and {MAX_RECORDS}")
-    return number
-
-
-def _offset(value: str) -> int:
-    try:
-        number = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("must be an integer") from None
-    if not 0 <= number <= MAX_OFFSET:
-        raise argparse.ArgumentTypeError(f"must be between 0 and {MAX_OFFSET}")
     return number
 
 
@@ -587,10 +622,9 @@ def _parser() -> argparse.ArgumentParser:
         if name == "apply":
             sub.add_argument("--max-records", type=_max_records, required=True)
             sub.add_argument(
-                "--offset",
-                type=_offset,
-                default=0,
-                help="skip this many missing rows first; pass the last run's next_offset",
+                "--from-start",
+                action="store_true",
+                help="ignore the private checkpoint and retry from the first missing row",
             )
             sub.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     return parser
@@ -640,7 +674,7 @@ def _run(args: argparse.Namespace) -> dict:
                 member,
                 evidence,
                 max_records=args.max_records,
-                offset=args.offset,
+                from_start=args.from_start,
             )
         )
 

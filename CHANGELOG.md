@@ -36,6 +36,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     to the project, location, model and import identity.
   - **Refusal:** if any check fails, the command refuses before calling the
     model.
+  - **One row at a time:** `apply` rechecks the operator's access right before
+    every model call.
+  - **Resuming:** a private keyset checkpoint in the existing import cursor
+    table lets a rerun continue with the next row (`--from-start` walks again
+    from the first row). Output stays counts-only.
   - See `docs/plain-wording-backfill.md`.
 
 - **Receive-only agent-stream tokens.** A registry JWT whose `aud` is

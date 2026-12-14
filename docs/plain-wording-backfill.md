@@ -11,7 +11,7 @@ import job invokes it explicitly.
 | --- | --- | --- | --- |
 | `plan [--max-records N]` | No | Database only | Count of missing rows, by wording source |
 | `preflight --project P --location L --model M --evidence FILE` | No | Metadata server, Vertex AI config, Resource Manager | Each non-retention check: `pass` or a failure reason |
-| `apply --project P --location L --model M --evidence FILE --max-records N [--offset K] [--timeout S]` | One `rawPredict` call per row | As above, plus `rawPredict` | Preflight checks and outcome counts |
+| `apply --project P --location L --model M --evidence FILE --max-records N [--from-start] [--timeout S]` | One `rawPredict` call per row | As above, plus `rawPredict` | Preflight checks and outcome counts |
 
 `N` is 1 to 1000. Each command prints one JSON object with aggregate counts and
 exits 1 when it refused. Output never contains decision IDs, original wording
@@ -36,12 +36,23 @@ Outcome counts: `written`, `rejected`, `refused` (the model's
 `stop_reason: refusal`), `incomplete`, `bad_response`, `http_<status>`,
 `timeout`, `transport_error`, `client_error` and `gone`.
 
-**Resuming.** Rows that stay missing after a refusal, a rejection or a model
-error are counted in `next_offset`. Pass it as `--offset` on the next run, so
-the rerun skips those rows without a model call and moves on to the rest. A
-rerun with `--offset 0` retries every row that is still missing. The offset
-counts rows in ID order, so a row added earlier in that order between runs is
-skipped until a run with `--offset 0`.
+**One row at a time.** `apply` reads each row alone through `list_missing`,
+right before its model call. That rechecks the import operator against the
+live corpus policy before every `rawPredict`. It also skips any row filled or
+deleted since the previous call.
+
+**Resuming.** After each row, a private checkpoint moves past it, including
+refusals, rejections and non-auth model errors. The next run continues with
+the next missing row in ID order. The checkpoint is a decision ID stored in the
+existing `registry_sync_state` import cursor table (source system
+`plain_backfill`, one row per corpus), through the same compare-and-set
+`imports.record_cursor` the other importers use. No other code reads that
+source system, and the command never prints the checkpoint.
+
+The cursor is a stable key, not a count, so rows filled or deleted between runs
+cannot shift it. `complete: true` means the walk reached the end of the missing
+rows. `--from-start` walks again from the first missing row, which retries rows
+that an earlier run skipped. `plan` reports `pending_after_checkpoint`.
 
 **Stopping early.** The run stops at once, with no further model call, in any
 of these cases:
@@ -50,6 +61,10 @@ of these cases:
 - `model_auth_failed`: Vertex answered 401 or 403.
 - `token_unavailable`: a fresh access token could not be fetched. The command
   fetches a new metadata-server token before each call.
+- `concurrent_run`: another run moved the checkpoint.
+
+In the first three cases the checkpoint stays before the row that could not
+finish, so the next run retries it.
 
 ## What the command guarantees in its own process
 

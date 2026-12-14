@@ -17,7 +17,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from mira.registry import Actor
+from mira.registry import Actor, decision_backfill, imports
 from mira.registry import plain_backfill as pb
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
@@ -164,7 +164,7 @@ def _apply(registry, client, **kw):
             MEMBER,
             kw.pop("evidence", _evidence()),
             max_records=kw.pop("max_records", 10),
-            offset=kw.pop("offset", 0),
+            from_start=kw.pop("from_start", False),
             tracer=otlp.traced_llm_call,
             now=NOW,
         )
@@ -468,7 +468,13 @@ def test_plan_cli_prints_aggregate_counts_without_network(registry, monkeypatch,
 
     assert pb.main(["plan", "--max-records", "5"]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert set(report) == {"mode", "missing", "scan_limit_reached", "by_wording_source"}
+    assert set(report) == {
+        "mode",
+        "missing",
+        "pending_after_checkpoint",
+        "scan_limit_reached",
+        "by_wording_source",
+    }
     assert report["mode"] == "plan" and report["missing"] == 2
     assert report["scan_limit_reached"] is False
     assert sum(report["by_wording_source"].values()) == 2
@@ -519,8 +525,17 @@ def test_module_is_dormant():
     assert importers == []
 
 
+def _checkpoint(registry):
+    return pb.read_checkpoint(registry, rp.CORPUS)
+
+
+def _no_ids(report, ids):
+    text = json.dumps(report)
+    assert not any(oid in text for oid in ids)
+
+
 def test_access_revoked_mid_run_stops_before_the_next_model_call(registry, spans):
-    _decisions(registry, 3)
+    ids = _decisions(registry, 3)
     seen: list = []
 
     def respond(body):
@@ -532,17 +547,42 @@ def test_access_revoked_mid_run_stops_before_the_next_model_call(registry, spans
     assert report["refused"] == "access_revoked"
     assert report["outcomes"] == {"written": 1}
     assert len(seen) == 2
+    assert _checkpoint(registry) == sorted(ids)[0]  # The unwritten row is retried.
+
+
+@pytest.mark.parametrize(
+    "respond",
+    [
+        lambda: httpx.Response(200, json=_reply(stop="refusal", text="")),
+        lambda: httpx.Response(500),
+        lambda: (_ for _ in ()).throw(httpx.ReadTimeout("synthetic")),
+    ],
+)
+def test_revocation_after_a_failed_call_stops_the_rest_of_the_page(registry, spans, respond):
+    # Several rows fit one list_missing page; the first call fails and never
+    # reaches set_plain, so only the per-call recheck can stop the next call.
+    _decisions(registry, 4)
+    seen: list = []
+
+    def handler(body):
+        rp.install(rp.manifest(import_operators=[]))
+        return respond()
+
+    report = _apply(registry, _vertex(handler, seen=seen))
+    assert report["refused"] == "access_revoked"
+    assert len(seen) == 1
+    assert sum(report["outcomes"].values()) == 1
 
 
 @pytest.mark.parametrize("status", [401, 403])
-def test_model_auth_failure_stops_the_run(registry, spans, status):
+def test_model_auth_failure_stops_the_run_and_keeps_the_checkpoint(registry, spans, status):
     _decisions(registry, 3)
     seen: list = []
     report = _apply(registry, _vertex(lambda b: httpx.Response(status), seen=seen))
     assert report["refused"] == "model_auth_failed"
     assert report["outcomes"] == {f"http_{status}": 1}
     assert len(seen) == 1
-    assert report["next_offset"] == 0  # The row is retried on the next run.
+    assert _checkpoint(registry) == ""  # The row is retried on the next run.
 
 
 def test_each_call_uses_a_fresh_token_and_a_token_failure_stops(registry, spans):
@@ -563,40 +603,64 @@ def test_each_call_uses_a_fresh_token_and_a_token_failure_stops(registry, spans)
     assert len(calls) == 3 and len(seen) == 1  # Preflight, first call, then the failure.
 
 
-def test_next_offset_moves_reruns_past_rows_that_stay_missing(registry, spans):
-    _decisions(registry, 4)
-    replies = iter([_reply(stop="refusal", text=""), _reply(ECHO), _reply(), _reply()])
+def test_checkpoint_resumes_past_failed_rows_when_rows_are_filled_or_deleted(registry, spans):
+    ids = sorted(_decisions(registry, 7))
+    replies = iter([_reply(stop="refusal", text=""), _reply(ECHO)])
     seen: list = []
-    client = _vertex(lambda b: httpx.Response(200, json=next(replies)), seen=seen)
 
-    first = _apply(registry, client, max_records=3)
-    assert first["outcomes"] == {"refused": 1, "rejected": 1, "written": 1}
-    assert first["next_offset"] == 2
+    def respond(body):
+        if len(seen) == 3:
+            # During a call: fill one later row and delete another.
+            decision_backfill.set_plain(registry, rp.operator(), ids[4], PAIR)
+            registry.db.execute("DELETE FROM registry_decisions WHERE id = ?", (ids[5],))
+        return httpx.Response(200, json=next(replies, _reply()))
 
-    second = _apply(registry, client, max_records=3, offset=first["next_offset"])
-    assert second["outcomes"] == {"written": 1}
-    assert second["next_offset"] == 2
-    assert len(seen) == 4  # The two failing rows were not sent again.
-    assert pb.plan(registry, rp.operator(), max_records=10)["missing"] == 2
+    client = _vertex(respond, seen=seen)
+    first = _apply(registry, client, max_records=2)
+    assert first["outcomes"] == {"refused": 1, "rejected": 1}
+    assert first["complete"] is False
+    assert _checkpoint(registry) == ids[1]
+    _no_ids(first, ids)
+
+    # Between runs: fill the next row. A count would now drift past ids[3].
+    decision_backfill.set_plain(registry, rp.operator(), ids[2], PAIR)
+    second = _apply(registry, client, max_records=5)
+    # Only ids[3] and ids[6] reached the model: ids[2] was filled before the
+    # run, ids[4] filled and ids[5] deleted between its calls.
+    assert len(seen) == 4
+    assert second["outcomes"] == {"written": 2}
+    assert second["complete"] is True
+    assert _checkpoint(registry) == ids[6]
+    assert registry.get(ids[3])["plain_summary"] == PAIR["plain_summary"]
+    _no_ids(second, ids)
+
+    # A finished walk calls no model; --from-start retries the two skipped rows.
+    assert _apply(registry, client)["outcomes"] == {}
+    assert len(seen) == 4
+    again = _apply(registry, client, from_start=True)
+    assert again["outcomes"] == {"written": 2}
+    assert len(seen) == 6
+    assert pb.plan(registry, rp.operator(), max_records=10)["missing"] == 0
 
 
-def test_offset_is_bounded():
-    for bad in ("-1", str(pb.MAX_OFFSET + 1), "x"):
-        with pytest.raises(SystemExit):
-            pb.main(
-                [
-                    "apply",
-                    "--project",
-                    "p",
-                    "--location",
-                    "us-east5",
-                    "--model",
-                    "m",
-                    "--evidence",
-                    "e.json",
-                    "--max-records",
-                    "1",
-                    "--offset",
-                    bad,
-                ]
-            )
+def test_concurrent_cursor_move_stops_the_run(registry, spans):
+    _decisions(registry, 3)
+    seen: list = []
+
+    def respond(body):
+        imports.record_cursor(registry, pb.CURSOR_SOURCE, rp.CORPUS, watermark=1, cursor="zzz")
+        return httpx.Response(200, json=_reply())
+
+    report = _apply(registry, _vertex(respond, seen=seen))
+    assert report["refused"] == "concurrent_run"
+    assert len(seen) == 1
+
+
+def test_plan_reports_rows_pending_after_the_checkpoint(registry, spans):
+    ids = sorted(_decisions(registry, 3))
+    replies = iter([_reply(stop="refusal", text="")])
+    client = _vertex(lambda b: httpx.Response(200, json=next(replies, _reply())))
+    _apply(registry, client, max_records=1)
+    report = pb.plan(registry, rp.operator(), max_records=10)
+    assert report["missing"] == 3 and report["pending_after_checkpoint"] == 2
+    _no_ids(report, ids)
