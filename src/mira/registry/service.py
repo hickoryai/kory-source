@@ -24,8 +24,10 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from threading import BoundedSemaphore
 from typing import Any
 
+from mira.exceptions import LLMError
 from mira.registry import access as _access
 from mira.registry import decision_evidence
 from mira.registry import search_rank as _search_rank
@@ -40,7 +42,14 @@ from mira.registry.authority import (
     check_symmetric,
     pair_key,
 )
-from mira.registry.conflicts import MAX_CANDIDATES, Judge
+from mira.registry.conflicts import (
+    MAX_CANDIDATES,
+    WRITE_JUDGE_TIMEOUT_SECONDS,
+    Judge,
+    ServerJudgeDisabled,
+    UnreadableJudgment,
+    judge_for_write,
+)
 from mira.registry.db import RegistryDB, is_unique_violation
 from mira.registry.decision_evidence import Evidence
 from mira.registry.live_set import group_records
@@ -121,9 +130,18 @@ _CALLER_FIELDS = {
 }
 _INPUT_ONLY = {"kind", "concepts", "anchors", "quote", "source"}
 _CALLER_BASES = ("statement", "repository_analysis")
-# Unresolved conflict checks: a pending, capped, or failed check keeps a merge
-# ``merged_with_conflict`` (a merge never approves).
+# A pending, incomplete or failed check keeps a merge unresolved.
 _OPEN_CHECKS = ("pending", "partial", "failed")
+# Admission is shared across registries and event loops. Writes never queue.
+_write_judge_slots = BoundedSemaphore(2)
+_JUDGE_ERROR_REASONS = {
+    "seat_provider_unconfigured": "no_model_available",
+    "kory_timeout": "timeout",
+    "codex_timeout": "timeout",
+    "kory_bad_response": "unreadable_answer",
+    "kory_empty_response": "unreadable_answer",
+    "codex_empty_response": "unreadable_answer",
+}
 # Who made a claim, for the dashboard filter. A person is a human author at the
 # explicit_human tier. An agent author or an agent_authored tier is an agent. Any
 # other pairing is unknown, so an agent's record never reads as a person's.
@@ -1288,19 +1306,23 @@ class Registry:
             self.link_anchor(obj["id"], anchor, actor)
 
         judgments: list[dict] = []
+        check_reason = ""
         if kind in CLAIM_KINDS:
-            judgments = await self.check_conflicts(obj["id"], actor)
+            judgments, check_reason = await self.check_conflicts(obj["id"], actor, access=access)
             if obj["ticket"]:
                 # A decision recorded on a ticket follows the ticket's pull request.
                 self.follow_tickets_of([obj["id"]])
         obj = self.get(obj["id"])
-        return {
+        result = {
             "object": obj,
             "conflict_check": obj["conflict_check"],
             "conflicts": [j for j in judgments if j["relation"] != "none"],
             "judgments": judgments,
             "ignored_fields": ignored,
         }
+        if check_reason:
+            result["conflict_check_reason"] = check_reason
+        return result
 
     def _validate(self, obj: dict) -> None:
         if not str(obj["title"]).strip():
@@ -1552,7 +1574,7 @@ class Registry:
 
     # ── conflict check ────────────────────────────────────────────────
 
-    def conflict_candidates(self, obj: dict) -> tuple[list[dict], int]:
+    def conflict_candidates(self, obj: dict, access: Any = _UNFILTERED) -> tuple[list[dict], int]:
         """Live claims to judge against ``obj`` and how many were left out.
 
         Shared-anchor and shared-concept candidates come first and count toward
@@ -1580,7 +1602,12 @@ class Registry:
                 if oid in seen:
                     continue
                 seen.add(oid)
-                cand = self._select(f"id = ? AND {_TOUCH_LIVE}", (oid,))
+                where = f"id = ? AND {_TOUCH_LIVE}"
+                cand = (
+                    self._select(where, (oid,))
+                    if access is _UNFILTERED
+                    else self._select_visible(access, where, (oid,))
+                )
                 batch += cand
             ranked += sorted(batch, key=_candidate_rank)
         remainder = max(0, len(ranked) - MAX_CANDIDATES)
@@ -1752,30 +1779,66 @@ class Registry:
             )
         return "conflict"
 
-    async def check_conflicts(self, object_id: str, actor: Actor) -> list[dict]:
+    async def check_conflicts(
+        self, object_id: str, actor: Actor, *, access: AccessContext | None = None
+    ) -> tuple[list[dict], str]:
         obj = self.get(object_id)
-        candidates, remainder = self.conflict_candidates(obj)
+        candidates, remainder = self.conflict_candidates(obj, access)
         if not candidates:
             self._set_conflict_check(object_id, "partial" if remainder else "done")
-            return []
+            return [], ""
         if self.judge is None:
             self._set_conflict_check(object_id, "failed")
-            return []
+            logger.info("Registry conflict judge count=0 outcome=no_model_available duration_s=0")
+            return [], "no_model_available"
+        judge = judge_for_write(self.judge)
 
-        async def _one(cand: dict) -> dict | None:
-            self._record_prompt(str(obj.get("session") or ""), object_id, cand["id"])
+        judgments: list[dict] = []
+        reason = ""
+        for cand in candidates:
+            if not _write_judge_slots.acquire(blocking=False):
+                reason = "capacity_exhausted"
+                logger.info("Registry conflict judge count=0 outcome=%s duration_s=0", reason)
+                break
+            started = time.monotonic()
+            outcome = "cancelled"
             try:
-                verdict = await self.judge(obj, cand)  # type: ignore[misc]
-            except Exception as exc:
-                logger.warning("Registry conflict judge failed on %s: %s", cand["id"], exc)
-                return None
-            # Keep put_object's conflict response stable. Confidence is used by
-            # the import-correction preview, not by write-time conflict findings.
-            verdict = {key: verdict[key] for key in ("relation", "new_clause", "existing_clause")}
-            return {"existing_id": cand["id"], "existing_title": cand["title"], **verdict}
+                self._record_prompt(str(obj.get("session") or ""), object_id, cand["id"])
+                async with asyncio.timeout(WRITE_JUDGE_TIMEOUT_SECONDS):
+                    verdict = await judge(obj, cand)
+                # Write responses have always omitted the model's confidence.
+                judgments.append(
+                    {
+                        "existing_id": cand["id"],
+                        "existing_title": cand["title"],
+                        **{
+                            key: verdict[key]
+                            for key in ("relation", "new_clause", "existing_clause")
+                        },
+                    }
+                )
+                outcome = "ok"
+            except ServerJudgeDisabled:
+                reason = outcome = "disabled"
+            except TimeoutError:
+                reason = outcome = "timeout"
+            except (UnreadableJudgment, KeyError, TypeError):
+                reason = outcome = "unreadable_answer"
+            except LLMError as exc:
+                reason = outcome = _JUDGE_ERROR_REASONS.get(exc.code, "judge_error")
+            except Exception:
+                reason = outcome = "judge_error"
+            finally:
+                _write_judge_slots.release()
+                logger.info(
+                    "Registry conflict judge count=%d outcome=%s duration_s=%.3f",
+                    int(outcome not in {"disabled", "no_model_available"}),
+                    outcome,
+                    time.monotonic() - started,
+                )
+            if reason:
+                break
 
-        results = await asyncio.gather(*(_one(c) for c in candidates))
-        judgments = [r for r in results if r is not None]
         for j in judgments:
             if j["relation"] != "none":
                 self._add_rel(
@@ -1788,11 +1851,16 @@ class Registry:
                     new_clause=j["new_clause"],
                     existing_clause=j["existing_clause"],
                 )
-        failed = len(judgments) < len(candidates)
-        self._set_conflict_check(
-            object_id, "failed" if failed else ("partial" if remainder else "done")
-        )
-        return judgments
+        if reason in {"capacity_exhausted", "disabled"}:
+            status = "not_run"
+        elif reason:
+            status = "partial" if judgments else "failed"
+        elif remainder:
+            status, reason = "partial", "candidate_limit"
+        else:
+            status = "done"
+        self._set_conflict_check(object_id, status)
+        return judgments, reason
 
     def _set_conflict_check(self, object_id: str, value: str) -> None:
         """Write only the check result onto the current row (the judge may take a while)."""

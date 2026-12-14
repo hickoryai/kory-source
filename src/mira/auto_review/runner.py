@@ -74,8 +74,12 @@ def wake_executor() -> None:
         _executor.wake()
 
 
+def active_store() -> AutoReviewStore | None:
+    return _executor.store if _executor is not None else None
+
+
 def seat_transport(
-    store: AutoReviewStore, request_id: str
+    store: AutoReviewStore, request_id: str = ""
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
     """Park one relay body, including conversation id and close, until answered."""
     from mira.llm.kory import RouterTransportError
@@ -96,16 +100,19 @@ def seat_transport(
         started = time.monotonic()
         try:
             while True:
-                parent = store.get(request_id)
-                if parent is None or parent.state != "running":
-                    store.expire_work(work_id)
-                    raise RouterTransportError(
-                        "auto review is no longer running", kind="router_failed"
-                    )
+                if request_id:
+                    parent = store.get(request_id)
+                    if parent is None or parent.state != "running":
+                        store.expire_work(work_id)
+                        raise RouterTransportError(
+                            "auto review is no longer running", kind="router_failed"
+                        )
                 work = store.get_work(work_id)
                 if work is None or work.state == "expired":
                     raise RouterTransportError("work item expired", kind="router_failed")
                 if work.state == "answered":
+                    if not request_id:
+                        store.delete_standalone_work(work_id)
                     return _answered_payload(work)
                 if work.state == "failed":
                     raise RouterTransportError(

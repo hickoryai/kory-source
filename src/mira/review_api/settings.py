@@ -28,6 +28,8 @@ class ReviewApiSettings:
     # Jobs submitted with ``execution_mode: "server"`` run their model calls
     # inside this service. Off unless ``MIRA_REVIEW_API_SERVER_EXECUTION=1``.
     server_execution: bool = False
+    # Standalone registry writes share the local seat with server jobs.
+    registry_server_conflict_checks: bool = False
 
 
 def load_settings() -> ReviewApiSettings:
@@ -46,4 +48,7 @@ def load_settings() -> ReviewApiSettings:
         poll_seconds=float(_int("MIRA_REVIEW_API_POLL_SECONDS", 2, 1)),
         public_url=os.environ.get("MIRA_REVIEW_API_PUBLIC_URL", "").strip().rstrip("/"),
         server_execution=os.environ.get("MIRA_REVIEW_API_SERVER_EXECUTION", "").strip() == "1",
+        registry_server_conflict_checks=(
+            os.environ.get("MIRA_REGISTRY_SERVER_CONFLICT_CHECKS", "").strip() == "1"
+        ),
     )

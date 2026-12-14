@@ -220,6 +220,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   posted one by one. If the second post also fails, the head is skipped as
   `post_unanchored_failed`, which the next pull request event retries.
 
+- Standalone `put_decision` conflict checks can use the automatic review seat
+  workers. The worker receives public wording and the check reports why it
+  stopped when a seat is unavailable, saturated, or fails to judge a candidate.
+
 - **A closed dashboard database connection reconnects (HAI-15524).** Once
   psycopg marked the app database connection closed, opening a cursor raised
   before the statement-level retry could run, so every later request,
