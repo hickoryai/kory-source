@@ -11,7 +11,7 @@ import job invokes it explicitly.
 | --- | --- | --- | --- |
 | `plan [--max-records N]` | No | Database only | Count of missing rows, by wording source |
 | `preflight --project P --location L --model M --evidence FILE` | No | Metadata server, Vertex AI config, Resource Manager | Each non-retention check: `pass` or a failure reason |
-| `apply --project P --location L --model M --evidence FILE --max-records N [--timeout S]` | One `rawPredict` call per row | As above, plus `rawPredict` | Preflight checks and outcome counts |
+| `apply --project P --location L --model M --evidence FILE --max-records N [--offset K] [--timeout S]` | One `rawPredict` call per row | As above, plus `rawPredict` | Preflight checks and outcome counts |
 
 `N` is 1 to 1000. Each command prints one JSON object with aggregate counts and
 exits 1 when it refused. Output never contains decision IDs, original wording
@@ -35,6 +35,21 @@ backfill tools use:
 Outcome counts: `written`, `rejected`, `refused` (the model's
 `stop_reason: refusal`), `incomplete`, `bad_response`, `http_<status>`,
 `timeout`, `transport_error`, `client_error` and `gone`.
+
+**Resuming.** Rows that stay missing after a refusal, a rejection or a model
+error are counted in `next_offset`. Pass it as `--offset` on the next run, so
+the rerun skips those rows without a model call and moves on to the rest. A
+rerun with `--offset 0` retries every row that is still missing. The offset
+counts rows in ID order, so a row added earlier in that order between runs is
+skipped until a run with `--offset 0`.
+
+**Stopping early.** The run stops at once, with no further model call, in any
+of these cases:
+
+- `access_revoked`: the corpus policy no longer admits the import identity.
+- `model_auth_failed`: Vertex answered 401 or 403.
+- `token_unavailable`: a fresh access token could not be fetched. The command
+  fetches a new metadata-server token before each call.
 
 ## What the command guarantees in its own process
 

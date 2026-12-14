@@ -160,10 +160,11 @@ def _apply(registry, client, **kw):
             rp.operator(),
             client,
             TARGET,
-            TOKEN,
+            kw.pop("token_source", lambda: TOKEN),
             MEMBER,
             kw.pop("evidence", _evidence()),
             max_records=kw.pop("max_records", 10),
+            offset=kw.pop("offset", 0),
             tracer=otlp.traced_llm_call,
             now=NOW,
         )
@@ -516,3 +517,86 @@ def test_module_is_dormant():
         if path.name != "plain_backfill.py" and "plain_backfill" in path.read_text()
     ]
     assert importers == []
+
+
+def test_access_revoked_mid_run_stops_before_the_next_model_call(registry, spans):
+    _decisions(registry, 3)
+    seen: list = []
+
+    def respond(body):
+        if len(seen) == 2:
+            rp.install(rp.manifest(import_operators=[]))
+        return httpx.Response(200, json=_reply())
+
+    report = _apply(registry, _vertex(respond, seen=seen))
+    assert report["refused"] == "access_revoked"
+    assert report["outcomes"] == {"written": 1}
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_model_auth_failure_stops_the_run(registry, spans, status):
+    _decisions(registry, 3)
+    seen: list = []
+    report = _apply(registry, _vertex(lambda b: httpx.Response(status), seen=seen))
+    assert report["refused"] == "model_auth_failed"
+    assert report["outcomes"] == {f"http_{status}": 1}
+    assert len(seen) == 1
+    assert report["next_offset"] == 0  # The row is retried on the next run.
+
+
+def test_each_call_uses_a_fresh_token_and_a_token_failure_stops(registry, spans):
+    _decisions(registry, 3)
+    calls = []
+
+    def token_source():
+        calls.append(1)
+        if len(calls) == 3:
+            raise pb.BackfillRefused("token_unavailable")
+        return TOKEN
+
+    seen: list = []
+    client = _vertex(lambda b: httpx.Response(200, json=_reply()), seen=seen)
+    report = _apply(registry, client, token_source=token_source)
+    assert report["refused"] == "token_unavailable"
+    assert report["outcomes"] == {"written": 1}
+    assert len(calls) == 3 and len(seen) == 1  # Preflight, first call, then the failure.
+
+
+def test_next_offset_moves_reruns_past_rows_that_stay_missing(registry, spans):
+    _decisions(registry, 4)
+    replies = iter([_reply(stop="refusal", text=""), _reply(ECHO), _reply(), _reply()])
+    seen: list = []
+    client = _vertex(lambda b: httpx.Response(200, json=next(replies)), seen=seen)
+
+    first = _apply(registry, client, max_records=3)
+    assert first["outcomes"] == {"refused": 1, "rejected": 1, "written": 1}
+    assert first["next_offset"] == 2
+
+    second = _apply(registry, client, max_records=3, offset=first["next_offset"])
+    assert second["outcomes"] == {"written": 1}
+    assert second["next_offset"] == 2
+    assert len(seen) == 4  # The two failing rows were not sent again.
+    assert pb.plan(registry, rp.operator(), max_records=10)["missing"] == 2
+
+
+def test_offset_is_bounded():
+    for bad in ("-1", str(pb.MAX_OFFSET + 1), "x"):
+        with pytest.raises(SystemExit):
+            pb.main(
+                [
+                    "apply",
+                    "--project",
+                    "p",
+                    "--location",
+                    "us-east5",
+                    "--model",
+                    "m",
+                    "--evidence",
+                    "e.json",
+                    "--max-records",
+                    "1",
+                    "--offset",
+                    bad,
+                ]
+            )

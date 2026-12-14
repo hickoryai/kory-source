@@ -46,12 +46,15 @@ from typing import Any
 import httpx
 
 from mira.registry import decision_backfill, plain_text, wording
-from mira.registry.model import NotFound, RegistryError
+from mira.registry.access import AccessDenied
+from mira.registry.model import Forbidden, NotFound, RegistryError
 
 ANTHROPIC_VERSION = "vertex-2023-10-16"
 MAX_RECORDS = 1000
 MAX_OUTPUT_TOKENS = 400
 DEFAULT_TIMEOUT = 60.0
+MAX_OFFSET = 100_000
+_AUTH_FAILURES = frozenset({"http_401", "http_403"})
 # Google-managed Opus, Sonnet and Haiku are not subject to abuse-monitoring
 # logging. Fable and Mythos are Advanced AI models whose prompts are logged.
 _MODEL = re.compile(r"claude-(opus|sonnet|haiku)-\d+(-\d+)?")
@@ -440,16 +443,21 @@ async def _traced_call(
     return result["outcome"], held.get("pair")
 
 
-def _corpus_rows(registry: Any, access: Any, limit: int):
+def _corpus_rows(registry: Any, access: Any, limit: int, offset: int = 0):
+    """Missing rows in ID order, skipping the first ``offset`` without a model call."""
     after = ""
     seen = 0
-    while seen < limit:
+    while seen < offset + limit:
         page = decision_backfill.list_missing(
-            registry, access, after=after, limit=min(decision_backfill.MAX_PAGE, limit - seen)
+            registry,
+            access,
+            after=after,
+            limit=min(decision_backfill.MAX_PAGE, offset + limit - seen),
         )
         for row in page["items"]:
             seen += 1
-            yield row
+            if seen > offset:
+                yield row
         if page["next_cursor"] is None:
             return
         after = page["next_cursor"]
@@ -473,41 +481,71 @@ async def apply(
     access: Any,
     client: httpx.Client,
     target: VertexTarget,
-    token: str,
+    token_source: Callable[[], str],
     member: str,
     evidence: Any,
     *,
     max_records: int,
+    offset: int = 0,
     tracer: Callable | None = None,
     now: float | None = None,
 ) -> dict:
-    checks, tracer = preflight(client, target, token, member, evidence, tracer=tracer, now=now)
+    """Fill up to ``max_records`` missing rows after skipping ``offset`` of them.
+
+    Rows that stay missing (refusals, rejections, model errors) are counted in
+    ``next_offset`` so a rerun moves past them. The run stops at once, with no
+    further model call, when access is withdrawn or Vertex rejects the token.
+    """
+    checks, tracer = preflight(
+        client, target, token_source(), member, evidence, tracer=tracer, now=now
+    )
     report: dict[str, Any] = {"mode": "apply", "checks": checks}
     if any(value != "pass" for value in checks.values()) or tracer is None:
         report["outcomes"] = {}
         report["refused"] = "preflight_failed"
         return report
     outcomes: Counter[str] = Counter()
-    for row in _corpus_rows(registry, access, max_records):
-        outcome, pair = await _traced_call(tracer, client, target, token, row["original_wording"])
-        if outcome != "ok" or pair is None:
-            outcomes[outcome] += 1
-            continue
-        try:
-            # Stricter than set_plain: no copy from any original field, whoever wrote it.
-            plain_text.validate(
-                pair, private=plain_text.original_fields(row["original_wording"]), required=True
+    still_missing = 0
+    try:
+        for row in _corpus_rows(registry, access, max_records, offset):
+            # A fresh metadata token per call; the server refreshes it before expiry.
+            token = token_source()
+            outcome, pair = await _traced_call(
+                tracer, client, target, token, row["original_wording"]
             )
-            decision_backfill.set_plain(registry, access, row["id"], pair)
-        except NotFound:
-            outcomes["gone"] += 1
-        except RegistryError:
-            # Covers copied wording, length limits, and a concurrent writer.
-            outcomes["rejected"] += 1
-        else:
-            outcomes["written"] += 1
+            if outcome in _AUTH_FAILURES:
+                outcomes[outcome] += 1
+                report["refused"] = "model_auth_failed"
+                break
+            if outcome != "ok" or pair is None:
+                outcomes[outcome] += 1
+                still_missing += 1
+                continue
+            try:
+                # Stricter than set_plain: no copy from any original field, whoever wrote it.
+                plain_text.validate(
+                    pair,
+                    private=plain_text.original_fields(row["original_wording"]),
+                    required=True,
+                )
+                decision_backfill.set_plain(registry, access, row["id"], pair)
+            except NotFound:
+                outcomes["gone"] += 1
+            except (AccessDenied, Forbidden):
+                raise
+            except RegistryError:
+                # Copied wording, length limits, or a concurrent writer.
+                outcomes["rejected"] += 1
+                still_missing += 1
+            else:
+                outcomes["written"] += 1
+    except (AccessDenied, Forbidden):
+        report["refused"] = "access_revoked"
+    except BackfillRefused as exc:
+        report["refused"] = exc.reason
     report["outcomes"] = dict(sorted(outcomes.items()))
     report["attempted"] = sum(outcomes.values())
+    report["next_offset"] = offset + still_missing
     return report
 
 
@@ -518,6 +556,16 @@ def _max_records(value: str) -> int:
         raise argparse.ArgumentTypeError("must be an integer") from None
     if not 1 <= number <= MAX_RECORDS:
         raise argparse.ArgumentTypeError(f"must be between 1 and {MAX_RECORDS}")
+    return number
+
+
+def _offset(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be an integer") from None
+    if not 0 <= number <= MAX_OFFSET:
+        raise argparse.ArgumentTypeError(f"must be between 0 and {MAX_OFFSET}")
     return number
 
 
@@ -538,6 +586,12 @@ def _parser() -> argparse.ArgumentParser:
         )
         if name == "apply":
             sub.add_argument("--max-records", type=_max_records, required=True)
+            sub.add_argument(
+                "--offset",
+                type=_offset,
+                default=0,
+                help="skip this many missing rows first; pass the last run's next_offset",
+            )
             sub.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     return parser
 
@@ -582,10 +636,11 @@ def _run(args: argparse.Namespace) -> dict:
                 access,
                 client,
                 target,
-                token,
+                lambda: metadata_token(client),
                 member,
                 evidence,
                 max_records=args.max_records,
+                offset=args.offset,
             )
         )
 
