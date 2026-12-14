@@ -1041,7 +1041,7 @@ def test_a_decision_page_ends_before_the_answer_size_limit(mcp_client, reg):
         assert result["isError"] is False
         payload = result["structuredContent"]
         assert 0 < len(payload["items"]) <= 200
-        sizes.append(len(result["content"][0]["text"]))
+        sizes.append(len(response.content))
         seen.extend(item["id"] for item in payload["items"])
         if not payload["has_more"]:
             break

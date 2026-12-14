@@ -3,6 +3,7 @@
 import logging
 
 import pytest
+from fastapi.responses import JSONResponse
 
 from mira import registry
 from mira.registry import Actor, tool_memory
@@ -34,7 +35,7 @@ async def test_a_tool_call_logs_its_name_size_and_memory(reg, caplog):
     reply = await handle_message(_call("search_decisions", {"query": "anything"}), AGENT)
     assert reply["result"]["isError"] is False
     [line] = [r.getMessage() for r in caplog.records if r.name == "mira.registry.tool_memory"]
-    size = len(reply["result"]["content"][0]["text"])
+    size = len(JSONResponse(reply).body)
     assert line.startswith("MCP tool search_decisions: ")
     assert f"{size} response bytes" in line
     assert "rss " in line and "peak " in line

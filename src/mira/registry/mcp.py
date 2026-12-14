@@ -406,7 +406,7 @@ def _wants_work(args: dict) -> bool:
 
 
 def _work_search(reg: Any, args: dict, access: Any, *, statuses: Any) -> dict:
-    """Every work match with short fields only, so a large tracker fits one response."""
+    """Return compact work matches with their ticket keys."""
     items, has_more = reg.search_page(
         str(args.get("query") or ""),
         kind="work",
@@ -493,7 +493,7 @@ def _decision_search(reg: Any, args: dict, actor: Actor, access: Any, *, grouped
         expected_view=expected_view,
         grouped=grouped,
         # Room under the answer limit for presentation and the page's other fields.
-        max_bytes=mcp_limits.max_response_bytes() * 4 // 5,
+        max_bytes=mcp_limits.max_response_bytes() * 9 // 10,
     )
     result["next_cursor"] = None
     if next_offset is not None:
@@ -571,13 +571,13 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             _decision_search, reg, args, actor, access, grouped=name == "get_live_decisions"
         )
     if name == "get_pair_comparisons":
-        return get_pair_comparisons(reg, args.get("pairs"), access)
+        return await asyncio.to_thread(get_pair_comparisons, reg, args.get("pairs"), access)
     if name == "save_pair_comparison":
         return save_pair_comparison(reg, args, actor, access)
     if name == "supersede_decision":
         return reg.supersede(args["new_id"], args["old_id"], actor, access, owner=evidence)
     if name == "get_decision_chain":
-        return reg.chain(args["id"], access)
+        return await asyncio.to_thread(reg.chain, args["id"], access)
     if name == "link_anchor":
         anchor = {k: v for k, v in args.items() if k != "id"}
         return reg.link_anchor(args["id"], anchor, actor, access, owner=evidence)
@@ -588,7 +588,9 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
             args["id"], str(args.get("choice") or ""), actor, access, owner=evidence
         )
     if name == "session_conflicts":
-        return reg.session_conflicts(str(args.get("session") or ""), access)
+        return await asyncio.to_thread(
+            reg.session_conflicts, str(args.get("session") or ""), access
+        )
     if name == "conflict_prompt_counts":
         return reg.conflict_prompt_counts()
     if name == "put_work":
@@ -681,12 +683,40 @@ def _tool_error(msg_id: Any, text: str) -> dict:
     return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
 
 
-def _reply_bytes(reply: dict) -> int | None:
-    """The size of a tool reply's text content, which the response carries in full."""
-    try:
-        return sum(len(c.get("text", "")) for c in reply["result"]["content"])
-    except (KeyError, TypeError, AttributeError):
-        return None
+async def _bounded_tool_reply(
+    msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None
+) -> dict:
+    with tool_memory.measured(name) as measured:
+        reply = await _call_tool_reply(msg_id, name, params, actor, claims)
+        size = len(JSONResponse(reply).body)
+        limit = mcp_limits.max_response_bytes()
+        if size > limit:
+            logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
+            reply = _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
+            size = len(JSONResponse(reply).body)
+        measured.response_bytes = size
+    return reply
+
+
+async def _heavy_tool_reply(
+    msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None
+) -> dict:
+    slots = mcp_limits.heavy_slots
+    if not slots.try_acquire():
+        logger.warning("MCP tool %s refused: heavy call slots full", name)
+        return _tool_error(msg_id, mcp_limits.busy_text(name))
+
+    # Some heavy reads use a worker thread, which keeps running after cancellation.
+    # Hold the slot until the work finishes, even if the caller has gone away.
+    task = asyncio.create_task(_bounded_tool_reply(msg_id, name, params, actor, claims))
+
+    def release_slot(done: asyncio.Task) -> None:
+        slots.release()
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(release_slot)
+    return await asyncio.shield(task)
 
 
 async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> dict | None:
@@ -723,23 +753,9 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot backfill decision wording"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-        heavy = name in mcp_limits.HEAVY_TOOLS
-        if heavy and not mcp_limits.heavy_slots.try_acquire():
-            logger.warning("MCP tool %s refused: heavy call slots full", name)
-            return _tool_error(msg_id, mcp_limits.busy_text(name))
-        try:
-            with tool_memory.measured(name) as measured:
-                reply = await _call_tool_reply(msg_id, name, params, actor, claims)
-                measured.response_bytes = _reply_bytes(reply)
-        finally:
-            if heavy:
-                mcp_limits.heavy_slots.release()
-        limit = mcp_limits.max_response_bytes()
-        size = measured.response_bytes or 0
-        if size > limit:
-            logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
-            return _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
-        return reply
+        if name in mcp_limits.HEAVY_TOOLS:
+            return await _heavy_tool_reply(msg_id, name, params, actor, claims)
+        return await _bounded_tool_reply(msg_id, name, params, actor, claims)
     return _error(msg_id, -32601, f"method not found: {method}")
 
 

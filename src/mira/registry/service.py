@@ -4829,10 +4829,13 @@ class Registry:
 
 
 def _records_within(records: list[dict], max_bytes: int) -> int:
-    """How many leading records fit in ``max_bytes`` of JSON; at least one."""
+    """How many records fit in both parts of the MCP reply, keeping at least one."""
     size = 2
     for count, record in enumerate(records):
-        size += len(json.dumps(record, default=str)) + 2
+        text = json.dumps(record, default=str)
+        escaped_text = json.dumps(text)
+        structured = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        size += len(escaped_text) + len(structured.encode("utf-8")) + 1
         if size > max_bytes and count:
             return count
     return len(records)

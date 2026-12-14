@@ -60,12 +60,13 @@ def test_limits_default_and_read_the_environment(monkeypatch):
 async def test_an_answer_over_the_limit_is_an_error_that_says_how_to_narrow(reg, monkeypatch):
     big = {"items": [{"id": f"dec_{i}", "note": "x" * 1000} for i in range(50)]}
     monkeypatch.setattr(mcp, "_decision_search", lambda *a, **k: big)
-    monkeypatch.setenv(mcp_limits.MAX_RESPONSE_BYTES_ENV, "10000")
+    # The text alone fits, but the serialized answer also includes structuredContent.
+    monkeypatch.setenv(mcp_limits.MAX_RESPONSE_BYTES_ENV, "80000")
     reply = await handle_message(_call("search_decisions", {"query": "x"}), AGENT)
     assert reply["result"]["isError"] is True
     assert "structuredContent" not in reply["result"]
     text = _text(reply)
-    assert "over the 10000-byte limit" in text
+    assert "over the 80000-byte limit" in text
     assert "Narrow the query" in text and "next_cursor" in text
     monkeypatch.setenv(mcp_limits.MAX_RESPONSE_BYTES_ENV, "1000000")
     reply = await handle_message(_call("search_decisions", {"query": "x"}), AGENT)
@@ -133,3 +134,32 @@ async def test_a_failing_heavy_call_frees_its_slot(reg, monkeypatch):
     with pytest.raises(RuntimeError):
         await handle_message(_call("search_decisions", {}), AGENT)
     assert mcp_limits.heavy_slots.in_flight == 0
+
+
+async def test_cancelling_the_caller_keeps_its_slot_until_the_read_finishes(reg, monkeypatch):
+    monkeypatch.setenv(mcp_limits.MAX_HEAVY_CALLS_ENV, "1")
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def slow_read(*args):
+        started.set()
+        await finish.wait()
+        return {"items": []}
+
+    monkeypatch.setattr(mcp, "call_tool", slow_read)
+    caller = asyncio.create_task(handle_message(_call("search_decisions", {}), AGENT))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    try:
+        reply = await handle_message(_call("search_decisions", {}), AGENT)
+        assert "Kory Source is busy" in _text(reply)
+    finally:
+        finish.set()
+
+    async with asyncio.timeout(5):
+        while mcp_limits.heavy_slots.in_flight:
+            await asyncio.sleep(0)
+    reply = await handle_message(_call("search_decisions", {}), AGENT)
+    assert reply["result"]["isError"] is False
