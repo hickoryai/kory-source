@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -693,6 +695,66 @@ def test_startup_creates_the_tables_and_copies_nothing(waiting):
     for name in _NEW_TABLES:
         assert db.execute(f"SELECT COUNT(*) FROM {name}")[0][0] == 0, name
     assert db.execute("SELECT COUNT(*) FROM registry_objects")[0][0] == 11
+
+
+async def test_mcp_answers_before_the_startup_split_finishes(waiting, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    from mira.platforms.server import create_app
+    from mira.registry import _split_after_startup
+    from mira.registry.auth import mint_token
+    from mira.security import poller
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    run_locked = split.run_locked
+
+    def pause_split(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10), "test did not release the startup split"
+        return run_locked(*args, **kwargs)
+
+    async def track_split(registry):
+        try:
+            await _split_after_startup(registry)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(split, "run_locked", pause_split)
+    monkeypatch.setattr("mira.registry._split_after_startup", track_split)
+    monkeypatch.setattr(poller, "run_forever", AsyncMock())
+    key = "test-secret-of-adequate-length-123"
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", key)
+    token = mint_token("agent", "assistant", model="test-model", ttl=60, key=key)
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as http:
+                reply = await asyncio.wait_for(
+                    http.post(
+                        "/mcp",
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {"name": "conflict_prompt_counts", "arguments": {}},
+                        },
+                    ),
+                    timeout=5,
+                )
+            assert reply.status_code == 200
+            assert reply.json()["result"]["isError"] is False
+            assert not finished.is_set()
+        finally:
+            release.set()
+            await asyncio.wait_for(finished.wait(), timeout=5)
+    assert split.split_started(waiting.db)
 
 
 def test_a_record_read_by_id_before_the_copy_is_moved_then(waiting):

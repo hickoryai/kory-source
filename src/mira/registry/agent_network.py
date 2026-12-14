@@ -442,7 +442,8 @@ class AgentNetwork:
                 self.db.execute(
                     "DELETE FROM registry_agent_sessions WHERE status <> 'live' "
                     "AND server_issued = 1 AND ended_at > 0 AND ended_at < ? AND id NOT IN "
-                    "(SELECT recipient_session FROM registry_agent_messages)",
+                    "(SELECT recipient_session FROM registry_agent_messages) AND id NOT IN "
+                    "(SELECT sender_session FROM registry_agent_messages)",
                     (now - ADDRESS_RESERVATION_SECONDS,),
                 )
 

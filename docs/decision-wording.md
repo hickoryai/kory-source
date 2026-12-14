@@ -27,6 +27,13 @@ Until a plain title and summary are written, others see
 `A decision recorded on <date>` and `A plain summary has not been written yet.`
 They never see the hand-typed wording instead.
 
+Every presented decision also carries `plain_title_written` and
+`plain_summary_written`. Each is false when no plain text is stored, or when
+what is left after scrubbing is only hidden markers. The value in `plain_title`
+or `plain_summary` is then a stand-in: a placeholder, a bot's original wording,
+or the typist's own words. The dashboard shows "Plain summary not written yet"
+in muted text instead of presenting a stand-in as a summary.
+
 ## Writing and filling plain wording
 
 Send `plain_title` and `plain_summary` alongside the existing decision fields.
@@ -69,6 +76,16 @@ Bot text and plain text are scrubbed of three kinds of passage:
   words and related records;
 - any run of six words copied from any person's hand-typed decision, linked or
   not, including its alternatives.
+
+The six-word runs live in one in-memory index per database, shared by every
+reader. Before any text is scrubbed, a reader checks a one-row stamp of the
+hand rows (count, newest `updated_at`, total text length). When the stamp has
+changed, the reader compares each hand row's signature (typist, kind,
+`updated_at`, and the length of each text) and reads again only the rows that
+changed. A full rebuild runs at startup and in the background every four
+minutes. A reader waits for one only when the index is five minutes old, so a
+change that alters no signature is still caught within five minutes, as
+before.
 
 Hand-typed text includes:
 

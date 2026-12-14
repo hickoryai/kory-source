@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 
-import { DecisionDetail } from "@/components/dashboard/decision-detail"
+import { DecisionDetail, DecisionTitle } from "@/components/dashboard/decision-detail"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -21,7 +21,7 @@ import {
   type WorkView,
 } from "@/lib/api/registry"
 import { useAuth } from "@/lib/auth"
-import { plainTitle } from "@/lib/decision-format"
+import { plainTitle, previewOf, titlePending } from "@/lib/decision-format"
 import { isTicketKey, workKey, workKeyLabel, workPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
@@ -548,8 +548,20 @@ function WorkTicketPage({ routeKey }: { routeKey: string }) {
   const { user } = useAuth()
   const [refreshKey, setRefreshKey] = useState(0)
   const [decisionId, setDecisionId] = useState<string | null>(null)
-  const detail = useAsync(() => registryApi.work(routeKey), [routeKey, refreshKey])
+  const userId = user?.id ?? null
+  const run = useAsync(
+    async () => ({ userId, routeKey, view: await registryApi.work(routeKey) }),
+    [routeKey, refreshKey, userId],
+  )
+  // Only a view read for this ticket and the account signed in now is shown.
+  const current = run.data?.userId === userId && run.data?.routeKey === routeKey
+  const detail = {
+    data: current ? run.data!.view : null,
+    loading: run.loading || (!current && !run.error),
+    error: run.loading ? null : run.error,
+  }
   const work = detail.data?.work
+  const decisionRow = decisionId ? detail.data?.decisions.find((d) => d.id === decisionId) : undefined
 
   useEffect(() => {
     if (work && workKey(work) !== routeKey) navigate(workPath(work), { replace: true })
@@ -592,6 +604,7 @@ function WorkTicketPage({ routeKey }: { routeKey: string }) {
               <DecisionDetail
                 key={`${decisionId}:${refreshKey}`}
                 objectId={decisionId}
+                preview={decisionRow ? previewOf(decisionRow, userId) : undefined}
                 isAdmin={Boolean(user?.is_admin)}
                 onChanged={() => setRefreshKey((key) => key + 1)}
                 className="rounded-none ring-0"
@@ -639,7 +652,7 @@ function RecordLink({
       className={cn(LINK_ROW, "w-full text-left")}
     >
       <span className="min-w-[58px] text-xs text-muted-foreground">{label ?? KIND_SHORT[obj.kind] ?? obj.kind}</span>
-      <span className="min-w-0 flex-1 truncate">{plainTitle(obj)}</span>
+      <DecisionTitle obj={obj} className="min-w-0 flex-1 truncate" />
       {tone ?? <Pill tone={decisionTone(obj.status)}>{DECISION_STATUS[obj.status] ?? obj.status}</Pill>}
       <span className="text-xs text-primary">Open →</span>
     </button>
@@ -763,7 +776,7 @@ function feed(view: WorkView): FeedEntry[] {
       text: (
         <>
           {who.kind === "unknown" ? "Someone" : who.name} recorded a <b>{ev.result}</b> for{" "}
-          {decision ? plainTitle(decision) : "a decision"}: {ev.method} at{" "}
+          {decision && !titlePending(decision) ? plainTitle(decision) : "a decision"}: {ev.method} at{" "}
           <span className="font-mono text-xs">{ev.tested_revision.slice(0, 12)}</span>.
         </>
       ),

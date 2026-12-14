@@ -2,13 +2,17 @@ import { useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { registryApi, type RegistryObject } from "@/lib/api/registry"
+import { registryApi, type RegistryDetail, type RegistryObject } from "@/lib/api/registry"
+import { useAuth } from "@/lib/auth"
 import {
+  type DecisionPreview,
+  PENDING_SUMMARY,
   STATUS_LABELS,
   decidedAt,
   easternDate,
   plainTitle,
   shortRepo,
+  titlePending,
 } from "@/lib/decision-format"
 import { decisionPath } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
@@ -18,6 +22,16 @@ import { ROBOT, whoOf } from "@/lib/who"
 // The one decision detail panel (fork-owned; see FORK.md). The Decisions page
 // shows it beside its list and the Work page slides it in over a ticket, so
 // both show the same record the same way, with the same actions and link.
+
+/** A decision's title, marked as a placeholder while no plain title is written. */
+export function DecisionTitle({ obj, className }: { obj: RegistryObject; className?: string }) {
+  const pending = titlePending(obj)
+  return (
+    <span className={cn(pending && "font-normal text-muted-foreground italic", className)}>
+      {plainTitle(obj)}
+    </span>
+  )
+}
 
 const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium"
 const PILL_STYLES: Record<string, string> = {
@@ -45,13 +59,8 @@ const WORDING_TITLES: Record<string, string> = {
 export function WordingSection({ obj }: { obj: RegistryObject }) {
   const wording = obj.wording
   if (!wording) return null
-  if (wording.source === "hand_typed" && !wording.visible) {
-    return (
-      <p className="mt-3 text-xs text-muted-foreground">
-        Exact wording is visible only to the person who typed it.
-      </p>
-    )
-  }
+  // A person's exact words show only to that person: nobody else sees the section.
+  if (wording.source === "hand_typed" && !wording.visible) return null
   return (
     <>
       <SectionTitle>{WORDING_TITLES[wording.source] ?? "Original wording"}</SectionTitle>
@@ -121,24 +130,54 @@ function historyLine(node: RegistryObject, isCurrent: boolean): string {
       : who.kind === "agent"
         ? `${ROBOT} ${who.name} inferred`
         : "Someone recorded"
+  // An earlier record with no written plain title is named by its id alone.
+  if (titlePending(node)) return `${date} · ${verb} an earlier version. ${status}.`
   return `${date} · ${verb} “${plainTitle(node)}.” ${status}.`
 }
 
 /** One record: what it says, who decided it and when, its history, code and PRs, and its actions. */
 export function DecisionDetail({
   objectId,
+  preview,
   isAdmin,
   onChanged,
   className,
 }: {
   objectId: string
+  /** The clicked row's plain words (``previewOf``), shown until the record loads. */
+  preview?: DecisionPreview
   isAdmin: boolean
   /** Called after a confirm or retire succeeds. */
   onChanged: () => void
   className?: string
 }) {
-  const detail = useAsync(() => registryApi.detail(objectId), [objectId])
-  const chain = useAsync(() => registryApi.chain(objectId), [objectId])
+  const { user } = useAuth()
+  const userId = user?.id ?? null
+  // Each response is kept with the account and id it was read for, and shown
+  // only while both still match: ``useAsync`` keeps its last data while the
+  // next request loads, and a sign-in can change the account without a reload.
+  const readFor = `${userId}:${objectId}`
+  const detailRun = useAsync(
+    async () => ({ readFor, obj: await registryApi.detail(objectId) }),
+    [readFor],
+  )
+  // The history loads beside the record; the summary never waits for it.
+  const chainRun = useAsync(
+    async () => ({ readFor, nodes: await registryApi.chain(objectId) }),
+    [readFor],
+  )
+  const current = detailRun.data?.readFor === readFor
+  const detail = {
+    data: current ? detailRun.data!.obj : null,
+    loading: detailRun.loading || (!current && !detailRun.error),
+    error: detailRun.loading ? null : detailRun.error,
+  }
+  const chainCurrent = chainRun.data?.readFor === readFor
+  const chain = {
+    data: chainCurrent ? chainRun.data!.nodes : null,
+    loading: chainRun.loading || (!chainCurrent && !chainRun.error),
+    error: chainRun.loading ? null : chainRun.error,
+  }
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
 
@@ -163,7 +202,7 @@ export function DecisionDetail({
       return failed ? (failed.error ?? `Could not ${action} this record`) : null
     })
 
-  const copyLink = async () => {
+  const shareLink = async () => {
     const url = `${window.location.origin}${decisionPath(objectId)}`
     try {
       await navigator.clipboard.writeText(url)
@@ -173,15 +212,25 @@ export function DecisionDetail({
     }
   }
 
-  if (detail.loading) return <Card className={cn("p-4 text-sm text-muted-foreground", className)}>Loading…</Card>
-  if (detail.error || !detail.data) {
+  // The row the list already showed, until the full record arrives: only for
+  // the account that read it, and only its plain words.
+  const seen =
+    detail.loading && !detail.error && preview && preview.userId === userId && preview.obj.id === objectId
+      ? preview.obj
+      : undefined
+  if (detail.loading && !seen) {
+    return <Card className={cn("p-4 text-sm text-muted-foreground", className)}>Loading…</Card>
+  }
+  if (!seen && !detail.data) {
     return <Card className={cn("p-4 text-sm text-destructive", className)}>{detail.error ?? "Not found"}</Card>
   }
-  const obj = detail.data
+  const obj: RegistryObject & Partial<RegistryDetail> = detail.data ?? (seen as RegistryObject)
+  const loaded = Boolean(detail.data)
   // A decision says what it is in plain words, then shows one original wording.
   // Other kinds (and a server without plain text) keep their summary and body.
-  const plain = obj.wording !== undefined
-  const said = plain ? obj.plain_summary : obj.summary || obj.body
+  const plain = obj.wording !== undefined || obj.plain_title_written !== undefined
+  const summaryPending = plain && obj.plain_summary_written === false
+  const said = plain ? (summaryPending ? "" : obj.plain_summary) : obj.summary || obj.body
   const extra = !plain && obj.summary && obj.body && obj.body !== obj.summary ? obj.body : ""
   const prs = prLinks(obj)
   const nodes = chain.data ?? []
@@ -191,13 +240,19 @@ export function DecisionDetail({
       <div className="flex flex-wrap gap-1.5">
         <StatusPill status={obj.status} />
       </div>
-      <h2 className="mt-1.5 mb-1 text-[17px] font-semibold">{plainTitle(obj)}</h2>
+      <h2 className="mt-1.5 mb-1 text-[17px] font-semibold">
+        <DecisionTitle obj={obj} />
+      </h2>
       <div className="text-xs text-muted-foreground">
         {obj.id} · confidence {obj.confidence.toFixed(2)}
       </div>
 
       <SectionTitle>What it says</SectionTitle>
-      <p className="text-sm whitespace-pre-wrap">{said || "No text recorded."}</p>
+      {summaryPending ? (
+        <p className="text-sm text-muted-foreground italic">{PENDING_SUMMARY}</p>
+      ) : (
+        <p className="text-sm whitespace-pre-wrap">{said || "No text recorded."}</p>
+      )}
       {extra && <p className="mt-2 text-sm whitespace-pre-wrap text-muted-foreground">{extra}</p>}
       <WordingSection obj={obj} />
 
@@ -244,11 +299,13 @@ export function DecisionDetail({
       )}
 
       <SectionTitle>Where it lives in code</SectionTitle>
-      {obj.anchors.length === 0 ? (
+      {!loaded ? (
+        <p className="text-sm text-muted-foreground">{detail.error ?? "Loading…"}</p>
+      ) : (obj.anchors ?? []).length === 0 ? (
         <p className="text-sm text-muted-foreground">Not anchored to code yet.</p>
       ) : (
         <div className="space-y-1">
-          {obj.anchors.map((a) => (
+          {(obj.anchors ?? []).map((a) => (
             <code
               key={a.anchor_id || `${a.path}:${a.qualified_name}`}
               className="block rounded bg-muted px-2 py-1 text-xs break-words"
@@ -277,18 +334,18 @@ export function DecisionDetail({
       )}
 
       <div className="mt-4 flex flex-wrap gap-2">
-        {isAdmin && obj.status === "recorded" && whoOf(obj).kind !== "person" && (
+        {loaded && isAdmin && obj.status === "recorded" && whoOf(obj).kind !== "person" && (
           <Button size="sm" disabled={busy} onClick={() => decide("confirm")}>
             Confirm as mine
           </Button>
         )}
-        {isAdmin && obj.status === "recorded" && (
+        {loaded && isAdmin && obj.status === "recorded" && (
           <Button size="sm" variant="outline" disabled={busy} onClick={() => decide("retire")}>
             Retire
           </Button>
         )}
-        <Button size="sm" variant="outline" onClick={copyLink}>
-          Copy link
+        <Button size="sm" variant="outline" onClick={shareLink}>
+          Share Link
         </Button>
       </div>
       {message && <p className="mt-2 text-xs break-all text-muted-foreground">{message}</p>}

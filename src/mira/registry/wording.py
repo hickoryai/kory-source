@@ -153,7 +153,7 @@ def grams_of(texts: Iterable[str], *, short: bool = True) -> Grams:
     return grams
 
 
-def scrub(text: str, hidden: Iterable[str] = (), index: Grams | None = None) -> str:
+def scrub(text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None = None) -> str:
     """``text`` with quoted passages and copies of people's words replaced by ``HIDDEN``.
 
     A quoted passage (in quotation marks, or a ``>`` block quote) of at least
@@ -172,14 +172,14 @@ def scrub(text: str, hidden: Iterable[str] = (), index: Grams | None = None) -> 
     for match in _BLOCKQUOTE.finditer(text):
         if len(_tokens(match.group())) >= MIN_WORDS:
             spans.append(match.span())
-    grams = grams_of(hidden)
-    for n, known in (index or {}).items():
-        grams[n] = grams[n] | known if n in grams else known
-    if grams:
+    # The record's own hidden texts and the corpus index are looked up side by
+    # side: copying the corpus index into a union per call costs its whole size.
+    lookups = [*grams_of(hidden).items(), *(index or {}).items()]
+    if lookups:
         tokens = _tokens(text)
         words = [t[2] for t in tokens]
         covered = [False] * len(tokens)
-        for n, known in grams.items():
+        for n, known in lookups:
             for i in range(len(tokens) - n + 1):
                 if tuple(words[i : i + n]) in known:
                     for j in range(i, i + n):
@@ -241,69 +241,287 @@ def _strings(raw: Any) -> list[str]:
 
 
 # Every person's hand-typed wording, as word runs, for hiding unlinked copies
-# of it. Rebuilt when the hand-typed rows change; one merged index per reader.
+# of it. One index per database, shared by every reader, brought up to date
+# row by row: a request after a write reads only the rows that changed.
 _INDEX_LOCK = threading.Lock()
-# Keyed by the database object itself, so a closed database's index goes with it.
-_INDEX: weakref.WeakKeyDictionary[
-    Any, tuple[tuple, dict[str, Grams], dict[frozenset[str], Grams]]
-] = weakref.WeakKeyDictionary()
-_HAND_ROWS = "wording_source NOT IN ('bot_steering', 'prompt_answer')"
-# Rebuilt at least this often, whatever the stamp says.
+# ``wording_source NOT IN ('bot_steering', 'prompt_answer')``, written as ranges
+# so the (wording_source, id) index finds the hand rows without reading the
+# bot rows, which are most of the table. Any collation orders the two names
+# the same way, so the ranges cover every other value.
+_HAND_ROWS = (
+    "(wording_source < 'bot_steering' OR (wording_source > 'bot_steering' "
+    "AND wording_source < 'prompt_answer') OR wording_source > 'prompt_answer')"
+)
+# Rebuilt in full at least this often, whatever the stamp says: a change the
+# stamp and row signatures cannot see (same lengths, no updated_at) is caught
+# within this long. The rebuild starts in the background at _INDEX_REFRESH,
+# so a reader waits for it only when it has not finished by _INDEX_TTL.
 _INDEX_TTL = 300.0
+_INDEX_REFRESH = 240.0
+_STAMP_SQL = (
+    "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(LENGTH(typed_by) "
+    "+ LENGTH(wording_source) + LENGTH(title) + LENGTH(summary) + LENGTH(body) "
+    "+ LENGTH(rationale) + LENGTH(alternatives)), 0) "
+    f"FROM registry_decisions WHERE {_HAND_ROWS}"
+)
+# A row's signature: its typist, kind, write time and the length of each text,
+# all as the database reports them, so a stored signature compares equal.
+_SIGNATURE = (
+    "typed_by, wording_source, updated_at, LENGTH(title), LENGTH(summary), LENGTH(body), "
+    "LENGTH(rationale), LENGTH(alternatives)"
+)
+_TEXTS = "title, summary, body, rationale, alternatives"
 
 
-def hand_index(db: Any, viewer: Viewer) -> Grams:
+def _hand_runs(typed_by: Any, source: Any, texts: list[Any]) -> tuple[str, frozenset]:
+    """Whose words a hand row is (``''``: nobody's) and its ``COPIED_RUN`` word runs."""
+    who = identity(typed_by) if source in WORDING_SOURCES else ""
+    words = [*texts[:4], *_strings(texts[4])]
+    runs = grams_of([w for w in words if w], short=False).get(COPIED_RUN, set())
+    return who, frozenset(runs)
+
+
+@dataclass
+class _HandState:
+    """The hand-typed rows and, for each word run, how many rows of each typist hold it.
+
+    Readers look runs up with no lock while one writer (holding
+    ``_INDEX_LOCK``) applies changes, so every state a reader can see must
+    hide every run that is private both before and after the change:
+
+    - ``runs`` maps a run to a ``{typist: count}`` dict that is replaced, never
+      changed in place, so a reader sees a whole dict, old or new;
+    - ``apply`` adds every new count before it takes any old one away, so a
+      run held before and after the change is never missing in between.
+    """
+
+    stamp: tuple = ()
+    built: float = 0.0
+    version: int = 0
+    rows: dict[str, tuple[tuple, str, frozenset]] = field(default_factory=dict)
+    runs: dict[tuple[str, ...], dict[str, int]] = field(default_factory=dict)
+
+    def apply(self, fresh: list[tuple[str, tuple, str, frozenset]], gone: Iterable[str]) -> None:
+        """Rows read again (``(id, signature, typist, runs)``) and rows that left the hand set."""
+        old: list[tuple[str, frozenset]] = []
+        for row_id, sig, who, runs in fresh:
+            for run in runs:
+                self._count(run, who, 1)
+            previous = self.rows.get(row_id)
+            if previous is not None:
+                old.append((previous[1], previous[2]))
+            self.rows[row_id] = (sig, who, runs)
+        fresh_ids = {r[0] for r in fresh}
+        for row_id in gone:
+            if row_id in fresh_ids:
+                continue
+            previous = self.rows.pop(row_id, None)
+            if previous is not None:
+                old.append((previous[1], previous[2]))
+        # Only now, with every new count in place, do old counts go.
+        for who, runs in old:
+            for run in runs:
+                self._count(run, who, -1)
+
+    def _count(self, run: tuple[str, ...], who: str, step: int) -> None:
+        held = dict(self.runs.get(run) or {})
+        left = held.get(who, 0) + step
+        if left > 0:
+            held[who] = left
+        else:
+            held.pop(who, None)
+        if held:
+            self.runs[run] = held
+        else:
+            self.runs.pop(run, None)
+
+
+class HandRuns:
+    """The word runs of every hand-typed (or unclassified) decision ``viewer`` did not type.
+
+    ``scrub`` takes it as an index: ``run in index`` is true when some row
+    holding that run was typed by someone other than ``viewer``, or by nobody known.
+    """
+
+    def __init__(self, state: _HandState, viewer: Viewer) -> None:
+        self._runs = state.runs
+        self._viewer = viewer
+
+    def __contains__(self, run: object) -> bool:
+        held = self._runs.get(run)  # type: ignore[call-overload]
+        return bool(held) and any(not self._viewer.typed(who) for who in held)
+
+    def items(self) -> list[tuple[int, HandRuns]]:
+        return [(COPIED_RUN, self)]
+
+
+# Keyed by the database object itself, so a closed database's index goes with it.
+_INDEX: weakref.WeakKeyDictionary[Any, _HandState] = weakref.WeakKeyDictionary()
+# Databases with a full rebuild running in the background.
+_REBUILDING: weakref.WeakSet = weakref.WeakSet()
+
+
+def _stamp(db: Any) -> tuple:
+    """Any write moves updated_at to the newest; any change of text, typist or
+    classification (which does not touch updated_at) changes the lengths."""
+    return tuple(db.execute(_STAMP_SQL)[0])
+
+
+def _signatures(db: Any) -> dict[str, tuple]:
+    return {
+        str(r[0]): tuple(r[1:])
+        for r in db.execute(f"SELECT id, {_SIGNATURE} FROM registry_decisions WHERE {_HAND_ROWS}")
+    }
+
+
+def _hand_rows(
+    db: Any, where: str, params: list[str]
+) -> Iterator[tuple[str, tuple, str, frozenset]]:
+    """``(id, signature, typist, runs)`` for the hand rows matching ``where``."""
+    for row in db.execute(
+        f"SELECT id, {_SIGNATURE}, {_TEXTS} FROM registry_decisions WHERE {_HAND_ROWS} AND {where}",
+        params,
+    ):
+        sig = tuple(row[1:9])
+        who, runs = _hand_runs(row[1], row[2], list(row[9:]))
+        yield str(row[0]), sig, who, runs
+
+
+def _full_build(db: Any) -> _HandState:
+    """Every hand row read afresh.
+
+    Reads run without the index lock held: a paged reader can already hold
+    the connection lock, so the index lock is never held while waiting for it.
+    """
+    state = _HandState(stamp=_stamp(db), built=time.monotonic())
+    # Nobody reads this state yet, so its counts change in place.
+    held = state.runs
+    for row_id, sig, who, runs in _hand_rows(db, "1 = 1", []):
+        state.rows[row_id] = (sig, who, runs)
+        for run in runs:
+            counts = held.get(run)
+            if counts is None:
+                held[run] = {who: 1}
+            else:
+                counts[who] = counts.get(who, 0) + 1
+    return state
+
+
+def _install(db: Any, state: _HandState) -> _HandState:
+    """Keep the newer of ``state`` and the installed index; return the one kept."""
+    with _INDEX_LOCK:
+        current = _INDEX.get(db)
+        if current is None or current.built < state.built:
+            _INDEX[db] = state
+            return state
+        return current
+
+
+def _catch_up(db: Any, stamp: tuple) -> _HandState:
+    """The installed index with every hand row whose signature changed read again."""
+    for _ in range(5):
+        with _INDEX_LOCK:
+            state = _INDEX[db]
+            version = state.version
+            known = {i: r[0] for i, r in state.rows.items()}
+        if state.stamp == stamp:
+            return state
+        listed = _signatures(db)
+        changed = sorted(i for i, sig in listed.items() if known.get(i) != sig)
+        fresh = [
+            row
+            for chunk in _chunks(changed)
+            for row in _hand_rows(db, f"id IN ({_marks(len(chunk))})", chunk)
+        ]
+        with _INDEX_LOCK:
+            if _INDEX.get(db) is not state or state.version != version:
+                continue  # another reader changed the index first: compare again
+            # Rows gone, reclassified, or changed again before they were read.
+            gone = set(known) - set(listed) | set(changed) - {r[0] for r in fresh}
+            state.apply(fresh, gone)
+            state.stamp = stamp
+            state.version += 1
+            return state
+    # Writers kept changing the index under us: read every row afresh.
+    return _install(db, _full_build(db))
+
+
+def _rebuild_in_background(db: Any) -> None:
+    with _INDEX_LOCK:
+        if db in _REBUILDING:
+            return
+        _REBUILDING.add(db)
+
+    def run() -> None:
+        try:
+            _install(db, _full_build(db))
+        except Exception:  # noqa: BLE001 - the next reader rebuilds in its own thread
+            logger.warning("Background rebuild of the wording index failed", exc_info=True)
+        finally:
+            with _INDEX_LOCK:
+                _REBUILDING.discard(db)
+
+    threading.Thread(target=run, name="wording-index", daemon=True).start()
+
+
+# Full reads in progress, so readers that arrive together share one.
+_BUILDS: weakref.WeakKeyDictionary[Any, threading.Event] = weakref.WeakKeyDictionary()
+
+
+def _build_once(db: Any) -> _HandState:
+    """A full read installed, shared with any reader already waiting for one.
+
+    A reader inside a transaction may hold the connection lock the running
+    read needs, so it reads for itself instead of waiting.
+    """
+    with _INDEX_LOCK:
+        running = _BUILDS.get(db)
+        if running is None:
+            running = _BUILDS[db] = threading.Event()
+            mine = True
+        else:
+            mine = False
+    if not mine:
+        if not db.in_transaction and running.wait(timeout=120):
+            with _INDEX_LOCK:
+                state = _INDEX.get(db)
+            if state is not None and time.monotonic() - state.built < _INDEX_TTL:
+                return state
+        return _install(db, _full_build(db))
+    try:
+        return _install(db, _full_build(db))
+    finally:
+        with _INDEX_LOCK:
+            _BUILDS.pop(db, None)
+        running.set()
+
+
+def warm_index(db: Any) -> None:
+    """Build the wording index now, so the first reader does not wait for it."""
+    hand_index(db, NOBODY)
+
+
+def hand_index(db: Any, viewer: Viewer) -> HandRuns:
     """Word runs of every hand-typed (or unclassified) decision ``viewer`` did not type.
 
     Only runs of ``COPIED_RUN`` words: a short title copied anywhere else is
     too likely to be a common phrase. Linked records and quotes also hide
     shorter texts (``Store.hidden_texts``).
+
+    The index is current with the stored rows when this returns: a changed
+    stamp reads every changed row again before any text is scrubbed.
     """
-    # Any write moves updated_at to the newest; any change of text, typist or
-    # classification (which does not touch updated_at) changes the lengths.
-    stamp = (
-        *db.execute(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(LENGTH(typed_by) "
-            "+ LENGTH(wording_source) + LENGTH(title) + LENGTH(summary) + LENGTH(body) "
-            "+ LENGTH(rationale) + LENGTH(alternatives)), 0) "
-            f"FROM registry_decisions WHERE {_HAND_ROWS}"
-        )[0],
-        int(time.monotonic() // _INDEX_TTL),
-    )
+    stamp = _stamp(db)
     with _INDEX_LOCK:
-        cached = _INDEX.get(db)
-    if cached is None or cached[0] != stamp:
-        observed = cached
-        # A paged reader can already hold the connection lock. Do not take
-        # that lock while holding the index lock in another thread.
-        by_typist: dict[str, Grams] = {}
-        for typed_by, source, *texts in db.execute(
-            "SELECT typed_by, wording_source, title, summary, body, rationale, alternatives "
-            f"FROM registry_decisions WHERE {_HAND_ROWS}"
-        ):
-            who = identity(typed_by) if source in WORDING_SOURCES else ""
-            words = [*texts[:4], *_strings(texts[4])]
-            for n, runs in grams_of([w for w in words if w], short=False).items():
-                by_typist.setdefault(who, {}).setdefault(n, set()).update(runs)
-        with _INDEX_LOCK:
-            current = _INDEX.get(db)
-            if current is not None and current[0] == stamp:
-                cached = current
-            else:
-                cached = (stamp, by_typist, {})
-                if current is observed:
-                    _INDEX[db] = cached
-    with _INDEX_LOCK:
-        merged = cached[2].get(viewer.identities)
-        if merged is None:
-            merged = {}
-            for who, grams in cached[1].items():
-                if viewer.typed(who):
-                    continue
-                for n, runs in grams.items():
-                    merged.setdefault(n, set()).update(runs)
-            cached[2][viewer.identities] = merged
-        return merged
+        state = _INDEX.get(db)
+    age = time.monotonic() - state.built if state is not None else 0.0
+    if state is None or age >= _INDEX_TTL:
+        state = _build_once(db)
+    elif age >= _INDEX_REFRESH:
+        _rebuild_in_background(db)
+    if state.stamp != stamp:
+        state = _catch_up(db, stamp)
+    return HandRuns(state, viewer)
 
 
 def _labels(raw: Any) -> dict:
@@ -561,6 +779,14 @@ class Store:
 # ── presenting a payload to a viewer ────────────────────────────────────
 
 
+def written(stored: str, shown: str) -> bool:
+    """A plain text was written and says something once a person's words are hidden."""
+    if not stored.strip():
+        return False
+    left = shown.replace(HIDDEN, " ")
+    return bool(_PUNCT.sub("", left).strip())
+
+
 def _is_decision_id(value: Any, kind: Any = None) -> bool:
     text = str(value or "")
     if _tables.kind_of_id(text) == "decision":
@@ -583,10 +809,10 @@ class Redactor:
         self.infos: dict[str, _Info] = {}
         self.revs: dict[str, dict] = {}
         self.sections: dict[tuple[str, int, int], str] = {}
-        self._index: Grams | None = None
+        self._index: HandRuns | None = None
 
     @property
-    def index(self) -> Grams:
+    def index(self) -> HandRuns:
         """Every hand-typed wording this reader may not read (``hand_index``), read once."""
         if self._index is None:
             self._index = hand_index(self.store.db, self.viewer)
@@ -734,6 +960,10 @@ class Redactor:
         if "title" in row:
             row["plain_title"] = self.plain_title(info)
             row["plain_summary"] = self.plain_summary(info)
+            # Whether each is a written plain text, not a placeholder, a bot's
+            # original wording or a person's own words standing in for one.
+            row["plain_title_written"] = written(info.plain_title, row["plain_title"])
+            row["plain_summary_written"] = written(info.plain_summary, row["plain_summary"])
             row["wording_source"] = info.wording_source
             row["wording"] = self.wording(info)
         if "typed_by" in row and not self._own(info):

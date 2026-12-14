@@ -47,6 +47,10 @@ export interface RegistryObject {
   /** Decisions: what it is in plain words, for every reader. */
   plain_title?: string
   plain_summary?: string
+  /** False while no plain title (or summary) is written: ``plain_title`` then
+   *  holds a placeholder or the original wording, never a summary. */
+  plain_title_written?: boolean
+  plain_summary_written?: boolean
   wording_source?: WordingSource
   /** Set only for the person who typed it. */
   typed_by?: string

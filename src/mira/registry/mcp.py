@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse
 
 from mira.registry import agent_network, mcp_limits, tool_memory
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
-from mira.registry.auth import AuthError, verify_header
+from mira.registry.auth import AuthError, ReceiveOnlyToken, verify_header
 from mira.registry.decision_evidence import (
     CLAIM,
     OWNER_TOOLS,
@@ -763,6 +763,8 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
 async def mcp_post(request: Request) -> Response:
     try:
         actor, claims = verify_header(request.headers.get("authorization", ""))
+    except ReceiveOnlyToken as exc:
+        return JSONResponse({"error": str(exc)}, status_code=403)
     except AuthError as exc:
         return JSONResponse(
             {"error": str(exc)},
