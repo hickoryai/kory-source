@@ -1018,6 +1018,54 @@ def test_retained_addresses_are_cleared_once_bounded_and_released(source, monkey
     assert source.net._get_session("kept") is not None
 
 
+def test_stored_message_keeps_an_ended_issued_sender_address(source):
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    sender_id = register(source, tok)["session_id"]
+    unreferenced_id = register(source, tok)["session_id"]
+    # Let both sessions end naturally, then age their reservations to just before pruning.
+    source.clock.now += SESSION_TTL_SECONDS + 1
+    source.net.expire_stale()
+    reservation = agent_network.ADDRESS_RESERVATION_SECONDS
+    interval = agent_network.PRUNE_INTERVAL_SECONDS
+    source.clock.now += reservation - interval
+    register(source, tok, session_id="target")
+    sent = source.ok(tok, "send_agent_message", to="target", from_session=sender_id, body="hi")
+
+    source.clock.now += interval + 1
+    status = source.ok(tok, "get_agent_message_status", message_ids=[sent["id"]])["items"]
+    assert [(item["id"], item["sender"]["session"]) for item in status] == [(sent["id"], sender_id)]
+    assert "issued by the server" in source.err(
+        tok, "register_agent_session", session_id=unreferenced_id
+    )
+    assert register(source, tok, session_id=sender_id)["epoch"] == 2
+
+
+def test_stored_message_keeps_an_ended_issued_recipient_address(source, monkeypatch):
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    recipient = register(source, tok)
+    recipient_id = recipient["session_id"]
+    sent = source.ok(tok, "send_agent_message", to=recipient_id, body="hi")
+    source.ok(tok, "close_agent_session", session_id=recipient_id, lease=recipient["lease"])
+
+    # Recipients must be live at send time. Keep the finished message past the
+    # reservation cutoff in this test so the recipient protection is exercised.
+    reservation = agent_network.ADDRESS_RESERVATION_SECONDS
+    monkeypatch.setattr(agent_network, "RETENTION_SECONDS", reservation + 2)
+    source.clock.now += reservation + 1
+    status = source.ok(tok, "get_agent_message_status", message_ids=[sent["id"]])["items"]
+    assert [(item["id"], item["to"], item["status"]) for item in status] == [
+        (sent["id"], recipient_id, "expired")
+    ]
+    assert source.net._get_session(recipient_id) is not None
+
+    # At the next prune the message ages out, and the address can be deleted too.
+    source.clock.now += agent_network.PRUNE_INTERVAL_SECONDS + 1
+    assert source.ok(tok, "get_agent_message_status", message_ids=[sent["id"]])["items"] == []
+    assert "issued by the server" in source.err(
+        tok, "register_agent_session", session_id=recipient_id
+    )
+
+
 def test_repository_scoped_credentials_cannot_use_the_agent_network(source):
     scoped = source.token("agent", "agent-k", owner="person@example.com", repos=["example/service"])
     assert "repository-scoped" in source.err(scoped, "find_agent_sessions")
