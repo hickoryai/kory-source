@@ -441,8 +441,9 @@ class AgentNetwork:
                 )
                 self.db.execute(
                     "DELETE FROM registry_agent_sessions WHERE status <> 'live' "
-                    "AND server_issued = 1 AND ended_at > 0 AND ended_at < ? AND id NOT IN "
-                    "(SELECT recipient_session FROM registry_agent_messages)",
+                    "AND server_issued = 1 AND ended_at > 0 AND ended_at < ? "
+                    "AND id NOT IN (SELECT recipient_session FROM registry_agent_messages) "
+                    "AND id NOT IN (SELECT sender_session FROM registry_agent_messages)",
                     (now - ADDRESS_RESERVATION_SECONDS,),
                 )
 
@@ -876,10 +877,11 @@ class AgentNetwork:
             raise RegistryError(f"body is longer than {MAX_BODY} characters")
         client_id = args.get("message_id")
         client_id = _address(client_id, "message_id") if client_id not in (None, "") else ""
-        from_session = self._sender_session(sender, args.get("from_session"))
         sender_owner = self.person(sender)
         try:
-            row = self._queue(sender, sender_owner, to, mode, body, client_id, from_session)
+            row = self._queue(
+                sender, sender_owner, to, mode, body, client_id, args.get("from_session")
+            )
         except Exception as exc:
             from mira.registry.db import is_unique_violation
 
@@ -921,10 +923,11 @@ class AgentNetwork:
         mode: str,
         body: str,
         client_id: str,
-        from_session: str,
+        requested_sender_session: Any,
     ) -> dict:
         with self._locked():
             now = self.clock()  # after the lock: a deadline passed while waiting counts
+            from_session = self._sender_session(sender, requested_sender_session)
             if client_id:
                 existing = self._sent(sender, client_id, to, body, mode)
                 if existing is not None:
