@@ -43,8 +43,11 @@ Identity comes only from the verified token, never from a request body:
   takes a registry JWT. On the stream it is held to the same rules as any
   other token: its `kind`, `sub` and `owner` must match the session's
   registering token, a `session` claim pins it to that address, and it needs
-  the current lease. Registering, renewing, sending, discovery and polling
-  need an ordinary token. A token with any other `aud` is refused everywhere.
+  the current lease. It acknowledges only messages its own connection
+  delivered. The MCP tools for registering, renewing, sending, discovery and
+  polling require an ordinary token. An open receive-only stream still renews
+  its session through heartbeats. Ordinary tokens omit `aud`: a token with any
+  other `aud`, including an empty one, is refused everywhere.
   A Kory Source that predates this audience refuses receive-only tokens, so an
   issuer can switch to them without widening access anywhere.
 
@@ -115,8 +118,10 @@ X-Kory-Agent-Lease: <lease>
 ```
 
 The token may be an ordinary registry JWT or a receive-only token. A
-receive-only token may send `ack` and `ping` frames for the session it
-streams, because acknowledging a delivered message is part of receiving it.
+receive-only token may send `ping` frames, and `ack` frames for messages
+this connection delivered, because acknowledging a delivered message is part
+of receiving it. Acknowledging any other message returns an `error` frame and
+leaves it queued.
 A handshake without a valid token is refused (HTTP 403). Once the connection
 is accepted, the server sends JSON frames:
 

@@ -28,7 +28,13 @@ from mira.registry.agent_network import (
     AgentNetwork,
     Notifier,
 )
-from mira.registry.auth import STREAM_AUDIENCE, ReceiveOnlyToken, mint_token, verify_token
+from mira.registry.auth import (
+    STREAM_AUDIENCE,
+    AuthError,
+    ReceiveOnlyToken,
+    mint_token,
+    verify_token,
+)
 from mira.registry.db import RegistryDB
 from mira.registry.model import Actor, Forbidden
 from mira.registry.service import Registry
@@ -1563,6 +1569,48 @@ def test_a_receive_only_token_receives_on_its_stream_idle_and_after_reconnecting
     assert [m["status"] for m in status["items"]] == ["accepted", "accepted"]
 
 
+def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
+    source.members.add("person-a@example.com")
+    full = source.token("agent", "agent-a", owner="person-a@example.com")
+    stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
+    sender = source.token("human", "person-a@example.com")
+    reg = register(source, full, session_id="ro-ack")
+    with source.stream(stream_tok, "ro-ack", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        # Queued, but not delivered: no wake-up, and the next poll is 30 s away.
+        monkeypatch.setattr(source.net.notifier, "notify", lambda session_id: None)
+        unseen = source.ok(sender, "send_agent_message", to="ro-ack", body="not yet sent")
+        ws.send_json({"type": "ack", "message_id": unseen["id"], "outcome": "accepted"})
+        refused = receive_within(ws, 5)
+        assert refused["type"] == "error" and refused["message_id"] == unseen["id"]
+        assert "only messages this stream delivered" in refused["error"]
+    status = source.ok(sender, "get_agent_message_status", message_ids=[unseen["id"]])
+    assert status["items"][0]["status"] == "queued"
+    # A new connection delivers it; then it can be acknowledged, more than once.
+    with source.stream(stream_tok, "ro-ack", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        assert frames_until(ws, "message")["message"]["id"] == unseen["id"]
+        for _ in range(2):
+            ws.send_json({"type": "ack", "message_id": unseen["id"], "outcome": "accepted"})
+            assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+
+
+def test_a_receive_only_stream_renews_its_session_with_heartbeats(source, monkeypatch):
+    monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 0.05)
+    full = source.token("agent", "agent-a", owner="person-a@example.com")
+    stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
+    reg = register(source, full, session_id="ro-beat")
+    source.clock.now += 60
+    with source.stream(stream_tok, "ro-beat", reg["lease"]) as ws:
+        assert receive_within(ws, 5)["type"] == "ready"
+        beat = frames_until(ws, "heartbeat")
+    assert beat["expires_at"] > reg["expires_at"]
+    source.clock.now += SESSION_TTL_SECONDS - 1
+    assert [s["id"] for s in source.net.live_sessions()] == ["ro-beat"]
+
+
 def test_a_receive_only_token_is_refused_by_every_mcp_method_and_tool(source):
     full = source.token("agent", "agent-a", owner="person-a@example.com")
     reg = register(source, full, session_id="ro-2")
@@ -1637,7 +1685,7 @@ def test_only_the_stream_audience_is_accepted(source):
     with source.stream(listed, "ro-4", reg["lease"]) as ws:
         assert ws.receive_json()["type"] == "ready"
     refused_by_mcp(source, listed, "tools/list")
-    for aud in ("other-service", ["other-service"], [STREAM_AUDIENCE, "other-service"], ""):
+    for aud in ("other-service", ["other-service"], [STREAM_AUDIENCE, "other-service"], "", []):
         tok = source.token("agent", "agent-a", owner="person-a@example.com", aud=aud)
         reply = source.client.post(
             "/mcp",
@@ -1670,6 +1718,21 @@ def test_mint_token_signs_a_receive_only_token(monkeypatch):
     )
     plain = mint_token("agent", "agent-a", model="example-model-1", ttl=60, key=SECRET_A)
     assert "aud" not in verify_token(plain)[1]
+    scoped = mint_token(
+        "agent", "agent-a", model="example-model-1", ttl=60, key=SECRET_A, repos=("example/a",)
+    )
+    assert verify_token(scoped)[1]["repos"] == ["example/a"]
+    for repos in ((), ("example/a",)):
+        with pytest.raises(AuthError, match="cannot be scoped to repositories"):
+            mint_token(
+                "agent",
+                "agent-a",
+                model="example-model-1",
+                ttl=60,
+                key=SECRET_A,
+                repos=repos,
+                receive_only=True,
+            )
 
 
 # ── the same SQL on PostgreSQL and MySQL ───────────────────────────────

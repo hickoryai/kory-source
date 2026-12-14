@@ -10,8 +10,10 @@ HS256 verifies with ``REGISTRY_JWT_SECRET``; RS256 with ``REGISTRY_JWT_PUBLIC_KE
 A token whose ``aud`` is exactly ``STREAM_AUDIENCE`` is receive-only: it opens
 the agent receive stream (``agent_stream.py``) and nothing else. Verification
 refuses it unless the caller passes ``allow_receive_only=True``, so an endpoint
-accepts it only by opting in. Any other ``aud`` is refused, as before this
-audience existed; a Source that predates it refuses the receive-only token too.
+accepts it only by opting in. Ordinary tokens omit ``aud``. A present ``aud``
+with any other value is refused, including the empty values (``""``, ``[]``)
+that earlier versions accepted. Earlier versions refuse the receive-only
+audience too.
 
 ``mint_token`` signs a token that ``verify_token`` accepts, for deployments
 without a gateway that issues them (see ``docs/mcp-standalone.md``).
@@ -163,6 +165,8 @@ def mint_token(
     if repos is not None:
         claims["repos"] = list(repos)
     if receive_only:
+        if repos is not None:
+            raise AuthError("receive-only tokens cannot be scoped to repositories")
         claims["aud"] = STREAM_AUDIENCE
     for name, value in (("owner", owner.strip()), ("client", client.strip())):
         if len(value) > _MAX_FACT:

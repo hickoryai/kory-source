@@ -22,7 +22,8 @@ is accepted, the server sends JSON frames:
 
 The client sends ``{"type": "ack", "message_id", "outcome": "accepted" |
 "rejected", "reason"}`` once its router has taken (or refused) a message, and
-may send ``{"type": "ping"}``. ``ack_agent_message`` over ``/mcp`` does the
+may send ``{"type": "ping"}``. Over a receive-only token, an ``ack`` settles
+only a message this connection has sent. ``ack_agent_message`` over ``/mcp`` does the
 same.
 
 The server closes with 4401 when the token expires (reconnect with a fresh
@@ -49,7 +50,7 @@ from mira.registry.agent_network import (
     SessionFenced,
     get_network,
 )
-from mira.registry.auth import AuthError, verify_header
+from mira.registry.auth import AuthError, is_receive_only, verify_header
 from mira.registry.model import Actor, RegistryError
 
 logger = logging.getLogger(__name__)
@@ -96,9 +97,18 @@ def _close_for(exc: Exception) -> tuple[int, str]:
 
 
 async def _handle_frame(
-    send: Callable[[dict], Awaitable[None]], actor: Actor, session_id: str, lease: str, raw: Any
+    send: Callable[[dict], Awaitable[None]],
+    actor: Actor,
+    session_id: str,
+    lease: str,
+    raw: Any,
+    delivered: set[str] | None = None,
 ) -> dict | None:
-    """Answer one client frame. Returns the message an ``ack`` settled, if any."""
+    """Answer one client frame. Returns the message an ``ack`` settled, if any.
+
+    With ``delivered`` (a receive-only token), an ``ack`` settles only a message
+    this connection has sent.
+    """
     if not isinstance(raw, dict):
         await send({"type": "error", "error": "frames are JSON objects"})
         return None
@@ -108,6 +118,15 @@ async def _handle_frame(
         return None
     if kind != "ack":
         await send({"type": "error", "error": f"unknown frame type {kind!r}"})
+        return None
+    if delivered is not None and raw.get("message_id") not in delivered:
+        await send(
+            {
+                "type": "error",
+                "message_id": raw.get("message_id"),
+                "error": "a receive-only token acknowledges only messages this stream delivered",
+            }
+        )
         return None
     args = {
         "session_id": session_id,
@@ -138,6 +157,8 @@ async def agent_stream(ws: WebSocket) -> None:
         # A repository-scoped credential is for its repositories, not the organization.
         await ws.close(code=1008)
         return
+    # A receive-only token acknowledges only what this connection delivered.
+    stream_delivered: set[str] | None = set() if is_receive_only(claims) else None
     session_id = ws.headers.get(SESSION_HEADER, "").strip()
     lease = ws.headers.get(LEASE_HEADER, "").strip()
     net = get_network()
@@ -249,7 +270,7 @@ async def agent_stream(ws: WebSocket) -> None:
                     if frames.empty():
                         break
                     settled = await _handle_frame(
-                        send, actor, row["id"], lease, frames.get_nowait()
+                        send, actor, row["id"], lease, frames.get_nowait(), stream_delivered
                     )
                     if settled is not None and settled.get("status") != "queued":
                         queued.discard(settled["id"])
@@ -295,6 +316,8 @@ async def agent_stream(ws: WebSocket) -> None:
                     message = pending.pop(0)
                     await send({"type": "message", "message": message})
                     sent.add(message["id"])
+                    if stream_delivered is not None:
+                        stream_delivered.add(message["id"])
                     delivered += 1
             except RegistryError as exc:  # fenced, ended, or no longer this caller's
                 close = _close_for(exc)
