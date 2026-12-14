@@ -56,6 +56,9 @@ registry on the same deployment. Only the operator list returns the original
 hand-typed wording for this backfill. The setter leaves the original fields and
 their visibility unchanged.
 
+For a one-time model-written fill of the same pair, see
+[plain-wording-backfill.md](plain-wording-backfill.md).
+
 ## Who reads a person's words
 
 The reader is identified the way each surface already identifies it:

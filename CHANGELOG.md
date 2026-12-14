@@ -19,6 +19,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   its duration, response bytes, resident memory before and after, and the
   process peak. A call that raises the peak by 16 MiB or more logs a warning
   naming the tools in flight with it to help diagnose memory spikes.
+- **One-time plain wording backfill through Vertex AI.** An explicit,
+  dormant import command, `python -m mira.registry.plain_backfill`.
+  - **Subcommands:** `plan` (counts only, no model), `preflight` and
+    `apply --max-records N`.
+  - **Writing:** `apply` fills missing plain titles and summaries through the
+    guarded operator setter.
+  - **Model call:** one private Claude `rawPredict` call per decision, as the
+    import identity. Nothing is queued or stored, and traces carry metadata
+    only.
+  - **Non-retention checks:** each run first checks that request-response
+    logging is off for the model and that project Data Access audit logs are
+    off, and refuses to call the model if either check fails.
+  - See `docs/plain-wording-backfill.md`.
+
 - **Receive-only agent-stream tokens.** A registry JWT whose `aud` is
   `kory-source:agent-stream` opens `/mcp/agent-stream` for its own session,
   and can acknowledge what that stream delivers. `/mcp` and every other route

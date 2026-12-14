@@ -1,0 +1,374 @@
+"""The one-time plain wording backfill on synthetic records only.
+
+The model is a mocked Vertex transport. Every test checks that the synthetic
+original wording, and any model output that echoes it, never reaches stdout,
+logs, trace spans, or any stored row other than the decision's own fields.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+
+import httpx
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from mira.registry import Actor
+from mira.registry import plain_backfill as pb
+from mira.registry.db import RegistryDB
+from mira.registry.service import Registry
+from mira.tracing import otlp
+from tests import registry_policy as rp
+
+ACTOR = Actor("agent", "synthetic-importer")
+ORIGINAL = "The violet harbor lantern protocol remains our policy."
+SECRET_WORDS = ("violet harbor", "lantern protocol")
+PAIR = {"plain_title": "Keep the usual dock light rule", "plain_summary": "We still follow it."}
+ECHO = {"plain_title": "Echo", "plain_summary": "The violet harbor lantern protocol stays."}
+TARGET = pb.VertexTarget("synthetic-project", "us-east5", "claude-sonnet-5-5")
+MEMBER = rp.OPERATOR
+TOKEN = "synthetic-token"
+
+
+@pytest.fixture
+def registry(tmp_path):
+    with rp.policy():
+        reg = Registry(RegistryDB(path=str(tmp_path / "registry.db")))
+        yield reg
+        reg.db.close()
+
+
+@pytest.fixture
+def spans(monkeypatch):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(otlp, "_provider", provider)
+    return exporter
+
+
+HUMAN = {"kind": "human", "identity": "person@example.com"}
+
+
+def _decisions(registry, count=1, author=HUMAN):
+    ids = []
+    for n in range(count):
+        item = {"kind": "decision", "source_id": f"synthetic-{n}", "title": ORIGINAL}
+        if author:
+            item["source_author"] = author
+        [result] = registry.import_items("github", [item], ACTOR, corpus=rp.CORPUS_TAG)
+        ids.append(result["object_id"])
+    return ids
+
+
+def _reply(pair=PAIR, stop="end_turn", text=None):
+    return {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": text if text is not None else json.dumps(pair)}],
+        "stop_reason": stop,
+        "usage": {"input_tokens": 50, "output_tokens": 20},
+    }
+
+
+def _vertex(predict, *, logging_config=None, audit=None, seen=None):
+    """A mocked Vertex and Resource Manager. ``predict`` maps a request to a response."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == f"Bearer {TOKEN}"
+        url = str(request.url)
+        if url == TARGET.logging_config_url:
+            if logging_config is None:
+                return httpx.Response(404, json={"error": {"status": "NOT_FOUND"}})
+            return httpx.Response(200, json=logging_config)
+        if url == TARGET.iam_policy_url:
+            return httpx.Response(200, json=audit or {"bindings": []})
+        assert url == TARGET.predict_url
+        body = json.loads(request.content)
+        if seen is not None:
+            seen.append(body)
+        return predict(body)
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def _tables(registry) -> dict[str, list]:
+    conn = registry.db._conn
+    names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    return {name: conn.execute(f'SELECT * FROM "{name}"').fetchall() for name in names}
+
+
+def _mentions(value) -> bool:
+    text = json.dumps(value, default=str).lower()
+    return any(words in text for words in SECRET_WORDS)
+
+
+def _assert_private(registry, before, spans, caplog, capsys=None):
+    for span in spans.get_finished_spans():
+        assert not _mentions(dict(span.attributes or {}))
+        assert not span.events
+        assert span.name == "kory_source.plain_backfill.complete"
+    assert not _mentions([r.getMessage() for r in caplog.records])
+    if capsys is not None:
+        captured = capsys.readouterr()
+        assert not _mentions(captured.out + captured.err)
+    after = _tables(registry)
+    for name, rows in after.items():
+        if name != "registry_decisions":
+            # Only the decision row itself may carry its original wording.
+            assert [r for r in rows if _mentions(r)] == [
+                r for r in before.get(name, []) if _mentions(r)
+            ], name
+
+
+def _apply(registry, client, **kw):
+    return asyncio.run(
+        pb.apply(
+            registry,
+            rp.operator(),
+            client,
+            TARGET,
+            TOKEN,
+            MEMBER,
+            max_records=kw.pop("max_records", 10),
+            tracer=otlp.traced_llm_call,
+        )
+    )
+
+
+def test_success_writes_pair_once_and_replays_idempotently(registry, spans, caplog):
+    caplog.set_level(logging.DEBUG)
+    [oid] = _decisions(registry)
+    before = _tables(registry)
+    seen: list = []
+    client = _vertex(lambda body: httpx.Response(200, json=_reply()), seen=seen)
+
+    report = _apply(registry, client)
+
+    assert report["checks"] == dict.fromkeys(
+        (
+            "model_allowlist",
+            "regional_endpoint",
+            "request_response_logging",
+            "data_access_audit_logs",
+            "metadata_tracing",
+        ),
+        "pass",
+    )
+    assert report["outcomes"] == {"written": 1}
+    row = registry.get(oid)
+    assert {k: row[k] for k in PAIR} == PAIR
+    assert row["title"] == ORIGINAL  # Original wording is preserved.
+    [body] = seen
+    assert body["anthropic_version"] == pb.ANTHROPIC_VERSION
+    assert "cache_control" not in json.dumps(body)
+    assert "tools" not in body and not body.get("stream")
+    [span] = spans.get_finished_spans()
+    assert json.loads(span.attributes["mira.metadata"])["mode"] == "one_time_backfill"
+    assert span.attributes["gen_ai.usage.output_tokens"] == 20
+    assert "mira.prompt_text" not in span.attributes
+    assert "mira.response_text" not in span.attributes
+    _assert_private(registry, before, spans, caplog)
+
+    # A second run finds nothing to do and calls no model.
+    seen.clear()
+    assert _apply(registry, client)["outcomes"] == {}
+    assert seen == []
+
+
+@pytest.mark.parametrize(
+    ("respond", "outcome"),
+    [
+        (lambda b: httpx.Response(200, json=_reply(stop="refusal", text="")), "refused"),
+        (lambda b: httpx.Response(200, json=_reply(stop="max_tokens")), "incomplete"),
+        (lambda b: httpx.Response(200, json=_reply(text=ORIGINAL)), "bad_response"),
+        (lambda b: httpx.Response(200, json=_reply(ECHO)), "rejected"),
+        (lambda b: httpx.Response(400, json={"error": {"message": ORIGINAL}}), "http_400"),
+        (lambda b: httpx.Response(500, text=f"upstream echoed: {ORIGINAL}"), "http_500"),
+        (lambda b: (_ for _ in ()).throw(httpx.ReadTimeout(ORIGINAL)), "timeout"),
+        (lambda b: (_ for _ in ()).throw(httpx.ConnectError(ORIGINAL)), "transport_error"),
+        (lambda b: (_ for _ in ()).throw(ValueError(ORIGINAL)), "client_error"),
+    ],
+)
+def test_refusals_and_errors_write_nothing_and_leak_nothing(
+    registry, spans, caplog, respond, outcome
+):
+    caplog.set_level(logging.DEBUG)
+    [oid] = _decisions(registry)
+    before = _tables(registry)
+
+    report = _apply(registry, _vertex(respond))
+
+    assert report["outcomes"] == {outcome: 1}
+    assert registry.get(oid)["plain_summary"] == ""
+    [span] = spans.get_finished_spans()
+    assert span.attributes["kory_source.backfill.outcome"] in {outcome, "ok"}
+    _assert_private(registry, before, spans, caplog)
+
+
+@pytest.mark.parametrize("author", [HUMAN, None])
+def test_echo_of_any_original_wording_is_rejected(registry, spans, caplog, author):
+    caplog.set_level(logging.DEBUG)
+    [oid] = _decisions(registry, author=author)
+    before = _tables(registry)
+    report = _apply(registry, _vertex(lambda b: httpx.Response(200, json=_reply(ECHO))))
+    assert report["outcomes"] == {"rejected": 1}
+    assert registry.get(oid)["plain_summary"] == ""
+    _assert_private(registry, before, spans, caplog)
+
+
+@pytest.mark.parametrize(
+    ("logging_config", "audit", "check", "result"),
+    [
+        (
+            {"loggingConfig": {"enabled": True, "samplingRate": 1}},
+            None,
+            "request_response_logging",
+            "logging_enabled",
+        ),
+        (
+            {"loggingConfig": {"samplingRate": 0.1}},
+            None,
+            "request_response_logging",
+            "logging_enabled",
+        ),
+        (
+            {"dataSharingEnabledProvider": "ANTHROPIC"},
+            None,
+            "request_response_logging",
+            "partner_sharing_enabled",
+        ),
+        (
+            None,
+            {
+                "auditConfigs": [
+                    {"service": "allServices", "auditLogConfigs": [{"logType": "DATA_READ"}]}
+                ]
+            },
+            "data_access_audit_logs",
+            "data_access_audit_enabled",
+        ),
+    ],
+)
+def test_preflight_fails_closed_before_any_model_call(
+    registry, spans, logging_config, audit, check, result
+):
+    _decisions(registry)
+    seen: list = []
+    client = _vertex(
+        lambda b: httpx.Response(200, json=_reply()),
+        logging_config=logging_config,
+        audit=audit,
+        seen=seen,
+    )
+    report = _apply(registry, client)
+    assert report["checks"][check] == result
+    assert report["refused"] == "preflight_failed"
+    assert seen == [] and not spans.get_finished_spans()
+
+
+def test_preflight_passes_disabled_logging_and_exempt_identity(registry, spans):
+    _decisions(registry)
+    audit = {
+        "auditConfigs": [
+            {
+                "service": "aiplatform.googleapis.com",
+                "auditLogConfigs": [
+                    {"logType": "ADMIN_READ"},
+                    {"logType": "DATA_READ", "exemptedMembers": [f"serviceAccount:{MEMBER}"]},
+                ],
+            }
+        ]
+    }
+    client = _vertex(
+        lambda b: httpx.Response(200, json=_reply()),
+        logging_config={"loggingConfig": {"enabled": False}},
+        audit=audit,
+    )
+    assert _apply(registry, client)["outcomes"] == {"written": 1}
+
+
+def test_unreadable_audit_policy_and_missing_tracing_fail_closed(registry, monkeypatch):
+    def handler(request):
+        if str(request.url) == TARGET.iam_policy_url:
+            return httpx.Response(403, json={"error": {"message": ORIGINAL}})
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
+    checks, tracer = pb.preflight(client, TARGET, TOKEN, MEMBER)
+    assert checks["data_access_audit_logs"] == "http_403"
+    assert checks["metadata_tracing"] == "unavailable" and tracer is None
+
+
+@pytest.mark.parametrize(
+    ("project", "location", "model", "reason"),
+    [
+        ("synthetic-project", "global", "claude-sonnet-5-5", "location_not_regional"),
+        ("synthetic-project", "us-east5", "claude-fable-5-2", "model_not_allowed"),
+        ("synthetic-project", "us-east5", "claude-sonnet-5-5@20260101", "model_not_allowed"),
+        ("synthetic-project", "us-east5", "gemini-3.8-flash", "model_not_allowed"),
+        ("Bad/Project", "us-east5", "claude-sonnet-5-5", "project_invalid"),
+    ],
+)
+def test_target_allowlist(project, location, model, reason):
+    with pytest.raises(pb.BackfillRefused) as raised:
+        pb.VertexTarget(project, location, model)
+    assert raised.value.reason == reason
+
+
+def test_max_records_bounds_the_run(registry, spans):
+    _decisions(registry, 3)
+    report = _apply(registry, _vertex(lambda b: httpx.Response(200, json=_reply())), max_records=2)
+    assert report["outcomes"] == {"written": 2}
+    assert pb.plan(registry, rp.operator(), max_records=10)["missing"] == 1
+
+
+def test_plan_cli_prints_aggregate_counts_without_network(registry, monkeypatch, capsys, caplog):
+    _decisions(registry, 2)
+    monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", MEMBER)
+    monkeypatch.setattr("mira.registry.get_registry", lambda **kw: registry)
+    monkeypatch.setattr(httpx.Client, "send", lambda *a, **k: pytest.fail("network used"))
+
+    assert pb.main(["plan", "--max-records", "5"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert set(report) == {"mode", "missing", "scan_limit_reached", "by_wording_source"}
+    assert report["mode"] == "plan" and report["missing"] == 2
+    assert report["scan_limit_reached"] is False
+    assert sum(report["by_wording_source"].values()) == 2
+    assert not _mentions(report)
+
+
+def test_cli_refuses_without_operator_and_rejects_unbounded_apply(monkeypatch, capsys):
+    monkeypatch.delenv("REGISTRY_IMPORT_OPERATOR", raising=False)
+    with rp.policy():
+        assert pb.main(["plan"]) == 1
+    assert json.loads(capsys.readouterr().out)["error_type"] == "AccessDenied"
+    for bad in ([], ["--max-records", "0"], ["--max-records", str(pb.MAX_RECORDS + 1)]):
+        with pytest.raises(SystemExit):
+            pb.main(["apply", "--project", "p", "--location", "us-east5", "--model", "m", *bad])
+
+
+def test_token_failure_is_content_free():
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda r: httpx.Response(500, text=ORIGINAL))
+    )
+    with pytest.raises(pb.BackfillRefused) as raised:
+        pb.metadata_token(client)
+    assert raised.value.reason == "token_unavailable"
+
+
+def test_module_is_dormant():
+    import pathlib
+
+    src = pathlib.Path(pb.__file__).parents[1]
+    importers = [
+        path
+        for path in src.rglob("*.py")
+        if path.name != "plain_backfill.py" and "plain_backfill" in path.read_text()
+    ]
+    assert importers == []

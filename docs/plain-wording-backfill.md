@@ -1,0 +1,127 @@
+# One-time plain wording backfill (Vertex AI)
+
+`python -m mira.registry.plain_backfill` fills `plain_title` and
+`plain_summary` for decisions that have none. It is dormant: no server,
+startup path, schedule or request handler imports it. It runs only when an
+import job invokes it explicitly.
+
+## Commands
+
+| Command | Model call | Network | Output |
+| --- | --- | --- | --- |
+| `plan [--max-records N]` | No | Database only | Count of missing rows, by wording source |
+| `preflight --project P --location L --model M` | No | Metadata server, Vertex AI config, Resource Manager | Each non-retention check: `pass` or a failure reason |
+| `apply --project P --location L --model M --max-records N [--timeout S]` | One `rawPredict` call per row | As above, plus `rawPredict` | Preflight checks and outcome counts |
+
+`N` is 1 to 1000. Each command prints one JSON object with aggregate counts and
+exits 1 when it refused. Output never contains decision IDs, original wording
+or model text.
+
+`apply` reads rows through `decision_backfill.list_missing` and writes through
+`decision_backfill.set_plain`, the same guarded operator setters the MCP
+backfill tools use:
+
+- **Identity:** `REGISTRY_IMPORT_OPERATOR` must be a live `import_operators`
+  member of the corpus policy. No other identity or grant is involved.
+- **Scope:** only the operator's admitted corpus, plus decisions created
+  directly on the same deployment.
+- **Original wording:** never changed, and its visibility is unchanged.
+- **Idempotent:** a row that already has plain wording is never overwritten.
+  A rerun only picks up rows still missing.
+- **Echo guard:** a reply that copies four consecutive words from any original
+  field is rejected and stored nowhere. `set_plain` applies the same rule again
+  to hand-typed and private wording.
+
+Outcome counts: `written`, `rejected`, `refused` (the model's
+`stop_reason: refusal`), `incomplete`, `bad_response`, `http_<status>`,
+`timeout`, `transport_error`, `client_error` and `gone`.
+
+## What the command guarantees in its own process
+
+- **Prompt storage:** the prompt exists only in process memory. Nothing is
+  queued for a seat worker, nor stored in the database, a request store or a
+  relay.
+- **Tracing:** each model call opens one span through the runtime tracing
+  adapter (`MIRA_TRACING_MODULE` with `LLM_OTLP_ENDPOINT`). The span carries
+  model, provider, location, outcome category, token counts and latency. It
+  has no prompt or response attributes and no exception events: the traced
+  function never raises.
+- **Errors:** they become a fixed category. HTTP error bodies are never read,
+  and exception messages are dropped. A top-level failure prints only the
+  exception class name.
+- **Client logging:** `httpx`, `httpcore`, `hpack` and `urllib3` are held at
+  WARNING, so no request or response body reaches DEBUG logs. httpx still
+  logs each request's method, URL and status at INFO. The URL holds only the
+  project, location and model.
+- **Request body:** `anthropic_version`, `max_tokens`, `temperature`,
+  `system` and one user message. It never sets `cache_control` (Claude prompt
+  caching is opt-in per request), tools, streaming or thinking.
+
+`tests/test_plain_backfill.py` checks all of the above with a synthetic
+sentinel sentence. The cases are success, refusal, truncation, a malformed
+reply, echoed wording, HTTP 400 and 500 with the wording in the error body,
+and timeout, connection and client errors whose messages carry the wording.
+Each test checks that the sentinel is absent from spans, logs, stdout and
+every database table except the decision's own row.
+
+## Provider prerequisites and runtime checks
+
+**Target.** Claude on Vertex AI, publisher `anthropic`, through
+`https://LOCATION-aiplatform.googleapis.com/v1/projects/PROJECT/locations/LOCATION/publishers/anthropic/models/MODEL:rawPredict`.
+
+**Model.** Only `claude-opus-*`, `claude-sonnet-*` and `claude-haiku-*` model
+IDs are accepted. Google-managed Opus, Sonnet and Haiku without CVP (the
+Cyber Verification Program) are not subject to 30-day abuse-monitoring
+logging, and they need no zero data retention (ZDR) enrollment. Fable and
+Mythos models, and any CVP-enabled model, are Advanced AI models whose prompts
+and responses are logged for up to 30 days. The command refuses Fable and
+Mythos IDs.
+
+**Endpoint.** A regional location is required, so the global endpoint, which
+may serve from any region, is refused.
+
+**Credentials.** The access token comes from the runtime service account,
+through the Cloud Run metadata server.
+
+`preflight`, and `apply` before its first call, fail closed unless every check
+passes:
+
+| Check | Evidence read at runtime | Passes when |
+| --- | --- | --- |
+| `request_response_logging` | `GET v1beta1/.../publishers/anthropic/models/MODEL:fetchPublisherModelConfig` | `404` (never configured), or `loggingConfig.enabled` is `false` with no OTel logging, and no `dataSharingEnabledProvider` |
+| `data_access_audit_logs` | `POST cloudresourcemanager v3 projects/PROJECT:getIamPolicy` | No `DATA_READ` or `DATA_WRITE` audit config for `aiplatform.googleapis.com` or `allServices`, unless the import identity is in `exemptedMembers` |
+| `metadata_tracing` | `LLM_OTLP_ENDPOINT` and `MIRA_TRACING_MODULE` | The tracing adapter initializes |
+| `model_allowlist`, `regional_endpoint` | Arguments | As above |
+
+### Permissions the import identity needs
+
+- `aiplatform.endpoints.predict` on the project (in `roles/aiplatform.user`),
+  for `rawPredict`.
+- The permission behind `fetchPublisherModelConfig`. Google's documentation
+  does not name it. Confirm it with `testIamPermissions` on the project before
+  wiring; a `403` fails closed.
+- `resourcemanager.projects.getIamPolicy` on the project, to read audit
+  configs. It is not in `roles/aiplatform.user`. Without it the check reports
+  `http_403` and nothing runs.
+
+A custom role holding exactly these permissions is narrower than
+`roles/aiplatform.user`.
+
+### Not checkable by this identity (explicit evidence or policy needed)
+
+- **Inherited audit configs:** project `getIamPolicy` does not show audit
+  configs set on a folder or organization. An owner must confirm that no
+  ancestor enables Data Access logs for Vertex AI. Google's documentation does
+  not say whether Data Access audit entries contain request payloads, so treat
+  any enabled config as retention.
+- **CVP enrollment** has no API. The project's Model Garden card must not show
+  the model as CVP-enabled.
+- **Project-wide block on Claude prompt caching:** only a Google Cloud
+  support request can set it. This command never opts in to caching, so a
+  block is defense in depth, not a prerequisite.
+- **Metadata:** Google still records operational and billing metadata, such
+  as token counts and latency.
+
+Sources: the Vertex AI zero data retention, request-response logging,
+audit logging, Claude on Vertex AI and Vertex AI IAM pages in Google Cloud's
+documentation.
