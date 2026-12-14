@@ -24,7 +24,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
-from mira.registry import agent_network
+from mira.registry import agent_network, tool_memory
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
 from mira.registry.auth import AuthError, verify_header
 from mira.registry.decision_evidence import (
@@ -641,6 +641,48 @@ def _tool_evidence(name: str, params: Any, actor: Actor, claims: dict | None) ->
     return owner
 
 
+async def _call_tool_reply(
+    msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None
+) -> dict:
+    """Run one ``tools/call`` and build its JSON-RPC reply."""
+    try:
+        evidence = _tool_evidence(name, params, actor, claims)
+        value = await call_tool(name, params.get("arguments") or {}, actor, evidence)
+    except (RegistryError, KeyError, ValueError) as exc:
+        if isinstance(exc, AccessDenied):
+            text = "not found"  # uniform: says nothing about what exists
+        elif isinstance(exc, RegistryError):
+            text = str(exc)
+        else:
+            text = f"invalid or missing argument {exc}"
+        return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+    payload = value if isinstance(value, dict) else {"items": value}
+    if name == "get_context":
+        from mira.registry import freshness, get_registry
+
+        payload.update(
+            await asyncio.to_thread(freshness.for_context, get_registry(), context_for_actor(actor))
+        )
+    if name != "list_missing_plain_summaries":
+        payload = await asyncio.to_thread(_present, payload, actor)
+    return _result(
+        msg_id,
+        {
+            "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
+            "structuredContent": payload,
+            "isError": False,
+        },
+    )
+
+
+def _reply_bytes(reply: dict) -> int | None:
+    """The size of a tool reply's text content, which the response carries in full."""
+    try:
+        return sum(len(c.get("text", "")) for c in reply["result"]["content"])
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
 async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> dict | None:
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "method" not in msg:
         return _error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request")
@@ -675,36 +717,10 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot backfill decision wording"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-        try:
-            evidence = _tool_evidence(name, params, actor, claims)
-            value = await call_tool(name, params.get("arguments") or {}, actor, evidence)
-        except (RegistryError, KeyError, ValueError) as exc:
-            if isinstance(exc, AccessDenied):
-                text = "not found"  # uniform: says nothing about what exists
-            elif isinstance(exc, RegistryError):
-                text = str(exc)
-            else:
-                text = f"invalid or missing argument {exc}"
-            return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-        payload = value if isinstance(value, dict) else {"items": value}
-        if name == "get_context":
-            from mira.registry import freshness, get_registry
-
-            payload.update(
-                await asyncio.to_thread(
-                    freshness.for_context, get_registry(), context_for_actor(actor)
-                )
-            )
-        if name != "list_missing_plain_summaries":
-            payload = await asyncio.to_thread(_present, payload, actor)
-        return _result(
-            msg_id,
-            {
-                "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
-                "structuredContent": payload,
-                "isError": False,
-            },
-        )
+        with tool_memory.measured(name) as measured:
+            reply = await _call_tool_reply(msg_id, name, params, actor, claims)
+            measured.response_bytes = _reply_bytes(reply)
+        return reply
     return _error(msg_id, -32601, f"method not found: {method}")
 
 

@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Each MCP tool call logs its memory.** One line per call gives the tool,
+  its duration, response bytes, resident memory before and after, and the
+  process peak. A call that raises the peak by 16 MiB or more logs a warning
+  naming the tools in flight with it, so an out-of-memory kill names its cause.
 - **A decision's hand-typed wording reaches only the person who typed it.**
   - **Page:** every decision shows a plain title and "What it says", then
     exactly one of "Exact wording (visible only to you)", "Prompt answer" or
