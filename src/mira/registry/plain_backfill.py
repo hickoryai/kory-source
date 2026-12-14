@@ -6,7 +6,9 @@ Dormant: nothing imports this module. It runs only through
 * ``plan`` reads the operator's missing rows and prints aggregate counts. It
   never reaches a model or the network.
 * ``preflight`` runs the Vertex AI non-retention checks without invoking a
-  model.
+  model. Facts the import identity cannot read (inherited audit configs, CVP
+  enrollment) must arrive as fresh attestations in ``--evidence``, bound to the
+  exact project, location, model and import identity.
 * ``apply --max-records N`` runs the preflight, then sends each missing row's
   original wording to Claude on Vertex AI in one private ``rawPredict`` call,
   and writes the reply through the guarded ``decision_backfill.set_plain``.
@@ -150,29 +152,36 @@ def _json(response: httpx.Response) -> Any:
         return None
 
 
+_LOGGING_KEYS = frozenset({"enabled", "samplingRate", "bigqueryDestination", "enableOtelLogging"})
+
+
 def _check_logging(client: httpx.Client, target: VertexTarget, headers: dict) -> str:
-    """Request-response logging and partner log sharing must be off for this model."""
+    """This model's publisher config must exist and say logging is explicitly off.
+
+    A 404 is not proof: it cannot be told apart from a wrong path or a hidden
+    resource. Only a parsed config with ``"enabled": false``, no OTel logging and
+    no partner log sharing passes. Unknown fields fail closed.
+    """
     try:
         response = client.get(target.logging_config_url, headers=headers)
     except httpx.HTTPError:
         return "unreachable"
     if response.status_code == 404:
-        return "pass"  # No PublisherModelConfig exists: logging was never configured.
+        return "not_configured_unverified"
     if response.status_code != 200:
         return f"http_{response.status_code}"
     body = _json(response)
     if not isinstance(body, dict):
         return "unparsed"
+    if set(body) - {"loggingConfig", "dataSharingEnabledProvider"}:
+        return "unrecognized_config"
     if body.get("dataSharingEnabledProvider"):
         return "partner_sharing_enabled"
     config = body.get("loggingConfig")
-    if config is None:
-        return "pass"
-    if not isinstance(config, dict):
-        return "unparsed"
-    # Fail closed: only an empty config or an explicit "enabled": false passes.
-    if config and (config.get("enabled") is not False or config.get("enableOtelLogging")):
-        return "logging_enabled"
+    if not isinstance(config, dict) or set(config) - _LOGGING_KEYS:
+        return "unrecognized_config"
+    if config.get("enabled") is not False or config.get("enableOtelLogging"):
+        return "logging_not_disabled"
     return "pass"
 
 
@@ -202,6 +211,84 @@ def _check_audit(client: httpx.Client, target: VertexTarget, headers: dict, memb
     return "pass"
 
 
+# Provider facts this identity cannot read at runtime. Each needs a gated-workflow
+# attestation bound to the exact project, endpoint, model and import identity.
+ATTESTATIONS = {
+    # Project getIamPolicy does not show audit configs inherited from a folder or
+    # organization; reading those needs grants on the parents.
+    "inherited_audit_logs_off": "evidence_inherited_audit_logs",
+    # CVP enrollment has no API; it shows only on the Model Garden card.
+    "cvp_not_enrolled": "evidence_cvp",
+}
+EVIDENCE_MAX_AGE = 7 * 24 * 3600
+_CLOCK_SKEW = 300
+_RECEIPT = re.compile(r"https://[^\s]{1,500}")
+
+
+def _timestamp(value: Any) -> float | None:
+    from datetime import datetime
+
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return None
+    try:
+        return datetime.fromisoformat(value[:-1] + "+00:00").timestamp()
+    except ValueError:
+        return None
+
+
+def check_evidence(
+    evidence: Any, target: VertexTarget, member: str, *, now: float | None = None
+) -> dict[str, str]:
+    """Validate each attestation; anything missing, stale or mismatched fails."""
+    now = time.time() if now is None else now
+    if not isinstance(evidence, dict):
+        return dict.fromkeys(ATTESTATIONS.values(), "missing")
+    binding = {
+        "project": target.project,
+        "location": target.location,
+        "model": target.model,
+        "import_identity": member,
+    }
+    bound = all(evidence.get(key) == value for key, value in binding.items())
+    attestations = evidence.get("attestations")
+    if not isinstance(attestations, dict):
+        attestations = {}
+    results = {}
+    for kind, check in ATTESTATIONS.items():
+        entry = attestations.get(kind)
+        if not isinstance(entry, dict):
+            results[check] = "missing"
+            continue
+        if not bound:
+            results[check] = "mismatched"
+            continue
+        if entry.get("value") is not True:
+            results[check] = "not_attested"
+            continue
+        receipt = entry.get("receipt")
+        attested_by = entry.get("attested_by")
+        attested_at = _timestamp(entry.get("attested_at"))
+        if not (isinstance(receipt, str) and _RECEIPT.fullmatch(receipt)):
+            results[check] = "receipt_invalid"
+        elif not (isinstance(attested_by, str) and attested_by.strip()):
+            results[check] = "attester_missing"
+        elif attested_at is None or attested_at > now + _CLOCK_SKEW:
+            results[check] = "timestamp_invalid"
+        elif now - attested_at > EVIDENCE_MAX_AGE:
+            results[check] = "stale"
+        else:
+            results[check] = "pass"
+    return results
+
+
+def load_evidence(path: str) -> Any:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
 def _check_tracing() -> tuple[str, Callable | None]:
     from mira.exceptions import LLMError
     from mira.llm import kory
@@ -217,14 +304,17 @@ def preflight(
     target: VertexTarget,
     token: str,
     member: str,
+    evidence: Any,
     *,
     tracer: Callable | None = None,
+    now: float | None = None,
 ) -> tuple[dict[str, str], Callable | None]:
     """Run every non-retention check; a call proceeds only when all pass."""
     headers = {"Authorization": f"Bearer {token}"}
     checks = {
         "model_allowlist": "pass",
         "regional_endpoint": "pass",
+        **check_evidence(evidence, target, member, now=now),
         "request_response_logging": _check_logging(client, target, headers),
         "data_access_audit_logs": _check_audit(client, target, headers, member),
     }
@@ -385,11 +475,13 @@ async def apply(
     target: VertexTarget,
     token: str,
     member: str,
+    evidence: Any,
     *,
     max_records: int,
     tracer: Callable | None = None,
+    now: float | None = None,
 ) -> dict:
-    checks, tracer = preflight(client, target, token, member, tracer=tracer)
+    checks, tracer = preflight(client, target, token, member, evidence, tracer=tracer, now=now)
     report: dict[str, Any] = {"mode": "apply", "checks": checks}
     if any(value != "pass" for value in checks.values()) or tracer is None:
         report["outcomes"] = {}
@@ -439,6 +531,11 @@ def _parser() -> argparse.ArgumentParser:
         sub.add_argument("--project", required=True)
         sub.add_argument("--location", required=True)
         sub.add_argument("--model", required=True)
+        sub.add_argument(
+            "--evidence",
+            required=True,
+            help="JSON attestations from the gated workflow; see docs/plain-wording-backfill.md",
+        )
         if name == "apply":
             sub.add_argument("--max-records", type=_max_records, required=True)
             sub.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
@@ -468,11 +565,12 @@ def _run(args: argparse.Namespace) -> dict:
         return plan(get_registry(), access, max_records=args.max_records)
     target = VertexTarget(args.project, args.location, args.model)
     member = access.principal.removeprefix("operator:")
+    evidence = load_evidence(args.evidence)
     timeout = getattr(args, "timeout", DEFAULT_TIMEOUT)
     with httpx.Client(timeout=timeout) as client:
         token = metadata_token(client)
         if args.command == "preflight":
-            checks, tracer = preflight(client, target, token, member)
+            checks, tracer = preflight(client, target, token, member, evidence)
             report: dict[str, Any] = {"mode": "preflight", "checks": checks}
             if any(value != "pass" for value in checks.values()) or tracer is None:
                 report["refused"] = "preflight_failed"
@@ -486,6 +584,7 @@ def _run(args: argparse.Namespace) -> dict:
                 target,
                 token,
                 member,
+                evidence,
                 max_records=args.max_records,
             )
         )

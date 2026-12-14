@@ -10,8 +10,8 @@ import job invokes it explicitly.
 | Command | Model call | Network | Output |
 | --- | --- | --- | --- |
 | `plan [--max-records N]` | No | Database only | Count of missing rows, by wording source |
-| `preflight --project P --location L --model M` | No | Metadata server, Vertex AI config, Resource Manager | Each non-retention check: `pass` or a failure reason |
-| `apply --project P --location L --model M --max-records N [--timeout S]` | One `rawPredict` call per row | As above, plus `rawPredict` | Preflight checks and outcome counts |
+| `preflight --project P --location L --model M --evidence FILE` | No | Metadata server, Vertex AI config, Resource Manager | Each non-retention check: `pass` or a failure reason |
+| `apply --project P --location L --model M --evidence FILE --max-records N [--timeout S]` | One `rawPredict` call per row | As above, plus `rawPredict` | Preflight checks and outcome counts |
 
 `N` is 1 to 1000. Each command prints one JSON object with aggregate counts and
 exits 1 when it refused. Output never contains decision IDs, original wording
@@ -84,41 +84,102 @@ may serve from any region, is refused.
 through the Cloud Run metadata server.
 
 `preflight`, and `apply` before its first call, fail closed unless every check
-passes:
+passes. No `rawPredict` request is sent while any check is not `pass`.
 
-| Check | Evidence read at runtime | Passes when |
+| Check | Evidence | Passes when |
 | --- | --- | --- |
-| `request_response_logging` | `GET v1beta1/.../publishers/anthropic/models/MODEL:fetchPublisherModelConfig` | `404` (never configured), or `loggingConfig.enabled` is `false` with no OTel logging, and no `dataSharingEnabledProvider` |
-| `data_access_audit_logs` | `POST cloudresourcemanager v3 projects/PROJECT:getIamPolicy` | No `DATA_READ` or `DATA_WRITE` audit config for `aiplatform.googleapis.com` or `allServices`, unless the import identity is in `exemptedMembers` |
+| `request_response_logging` | `GET v1beta1/.../publishers/anthropic/models/MODEL:fetchPublisherModelConfig` | HTTP 200 whose config has only known fields, `loggingConfig.enabled` is exactly `false`, OTel logging is off, and there is no `dataSharingEnabledProvider` |
+| `data_access_audit_logs` | `POST cloudresourcemanager v3 projects/PROJECT:getIamPolicy` | No project `DATA_READ` or `DATA_WRITE` audit config for `aiplatform.googleapis.com` or `allServices`, unless the import identity is in `exemptedMembers` |
+| `evidence_inherited_audit_logs` | Attestation `inherited_audit_logs_off` | See below |
+| `evidence_cvp` | Attestation `cvp_not_enrolled` | See below |
 | `metadata_tracing` | `LLM_OTLP_ENDPOINT` and `MIRA_TRACING_MODULE` | The tracing adapter initializes |
 | `model_allowlist`, `regional_endpoint` | Arguments | As above |
 
-### Permissions the import identity needs
+A `404` from `fetchPublisherModelConfig` does not pass. Google documents it as
+"no `PublisherModelConfig` exists", and logging defaults to off. A 404 still
+cannot be told apart from a wrong path or a resource the caller cannot see. A
+project admin must therefore write an explicit config once:
+`setPublisherModelConfig` with `"loggingConfig": {"enabled": false}`. Every
+run then reads `enabled: false` back. A malformed, empty or unrecognized
+config also fails.
+
+### Attestations (`--evidence FILE`)
+
+Some facts are not readable by the import identity. The gated workflow
+supplies them as one JSON file, bound to the exact run target:
+
+```json
+{
+  "project": "example-project",
+  "location": "us-east5",
+  "model": "claude-sonnet-5-5",
+  "import_identity": "importer@example-project.iam.gserviceaccount.com",
+  "attestations": {
+    "inherited_audit_logs_off": {
+      "value": true,
+      "receipt": "https://tracker.example.com/approvals/123",
+      "attested_by": "owner@example.com",
+      "attested_at": "2026-01-01T00:00:00Z"
+    },
+    "cvp_not_enrolled": {
+      "value": true,
+      "receipt": "https://tracker.example.com/approvals/124",
+      "attested_by": "owner@example.com",
+      "attested_at": "2026-01-01T00:00:00Z"
+    }
+  }
+}
+```
+
+**`inherited_audit_logs_off`.** No folder or organization above the project
+enables Data Access audit logs for `aiplatform.googleapis.com` or
+`allServices`, or every such config exempts the import identity. Project
+`getIamPolicy` does not show inherited audit configs. Google does not document
+whether Data Access entries contain request payloads, so treat any enabled
+config as retention.
+
+**`cvp_not_enrolled`.** The project is not enrolled in the Cyber Verification
+Program for this model. There is no API for this; the Model Garden card shows
+it.
+
+A check fails if any of these is true:
+
+- The file is missing or unreadable.
+- `project`, `location`, `model` or `import_identity` differs from the run.
+- An attestation is absent, or its `value` is not exactly `true`.
+- The `receipt` is not an `https` URL.
+- `attested_by` is empty.
+- `attested_at` is not a UTC `...Z` timestamp, is more than five minutes in
+  the future, or is older than seven days.
+
+### Permissions
+
+On the import identity (the scoped grant to prepare):
 
 - `aiplatform.endpoints.predict` on the project (in `roles/aiplatform.user`),
   for `rawPredict`.
 - The permission behind `fetchPublisherModelConfig`. Google's documentation
-  does not name it. Confirm it with `testIamPermissions` on the project before
-  wiring; a `403` fails closed.
-- `resourcemanager.projects.getIamPolicy` on the project, to read audit
-  configs. It is not in `roles/aiplatform.user`. Without it the check reports
-  `http_403` and nothing runs.
+  does not name it; confirm it with `testIamPermissions`. A `403` fails closed.
+- `resourcemanager.projects.getIamPolicy` on the project. It is not in
+  `roles/aiplatform.user`, and it lets the identity read the project's whole
+  IAM policy.
 
-A custom role holding exactly these permissions is narrower than
-`roles/aiplatform.user`.
+The following are outside the import identity and need their own approval:
 
-### Not checkable by this identity (explicit evidence or policy needed)
+- **Project admin, once:** `aiplatform.endpoints.setPublisherModelConfig`, to
+  write the explicit `enabled: false` config.
+- **Project admin, once:** enabling the Claude model in Model Garden and
+  accepting the partner terms.
+- **Attesters:** someone who can read folder and organization IAM policies
+  (`resourcemanager.folders.getIamPolicy`,
+  `resourcemanager.organizations.getIamPolicy`) and the Model Garden card.
+  The attestations replace granting those parent reads to the import identity.
 
-- **Inherited audit configs:** project `getIamPolicy` does not show audit
-  configs set on a folder or organization. An owner must confirm that no
-  ancestor enables Data Access logs for Vertex AI. Google's documentation does
-  not say whether Data Access audit entries contain request payloads, so treat
-  any enabled config as retention.
-- **CVP enrollment** has no API. The project's Model Garden card must not show
-  the model as CVP-enabled.
-- **Project-wide block on Claude prompt caching:** only a Google Cloud
-  support request can set it. This command never opts in to caching, so a
-  block is defense in depth, not a prerequisite.
+### Other provider facts
+
+- **Claude prompt caching:** only a Google Cloud support request can block it
+  for a whole project. The command never sets `cache_control`, so a block is
+  defense in depth, not a prerequisite.
 - **Metadata:** Google still records operational and billing metadata, such
   as token counts and latency.
 

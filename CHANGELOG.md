@@ -28,9 +28,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - **Model call:** one private Claude `rawPredict` call per decision, as the
     import identity. Nothing is queued or stored, and traces carry metadata
     only.
-  - **Non-retention checks:** each run first checks that request-response
-    logging is off for the model and that project Data Access audit logs are
-    off, and refuses to call the model if either check fails.
+  - **Non-retention checks:** each run first reads back an explicit
+    `enabled: false` request-response logging config for the model (a 404 is
+    not proof) and checks that project Data Access audit logs are off.
+  - **Attestations:** the evidence the identity cannot read (inherited audit
+    configs, CVP enrollment) comes from fresh `--evidence` attestations bound
+    to the project, location, model and import identity.
+  - **Refusal:** if any check fails, the command refuses before calling the
+    model.
   - See `docs/plain-wording-backfill.md`.
 
 - **Receive-only agent-stream tokens.** A registry JWT whose `aud` is

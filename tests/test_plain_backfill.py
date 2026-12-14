@@ -32,6 +32,32 @@ ECHO = {"plain_title": "Echo", "plain_summary": "The violet harbor lantern proto
 TARGET = pb.VertexTarget("synthetic-project", "us-east5", "claude-sonnet-5-5")
 MEMBER = rp.OPERATOR
 TOKEN = "synthetic-token"
+NOW = 1_800_000_000.0
+LOGGING_OFF = {"loggingConfig": {"enabled": False}}
+NOT_FOUND = object()
+
+
+def _attestation(age=3600.0, **changes):
+    from datetime import UTC, datetime
+
+    entry = {
+        "value": True,
+        "receipt": "https://tracker.example.com/approvals/synthetic-1",
+        "attested_by": "owner@example.com",
+        "attested_at": datetime.fromtimestamp(NOW - age, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    return entry | changes
+
+
+def _evidence(**changes):
+    evidence = {
+        "project": TARGET.project,
+        "location": TARGET.location,
+        "model": TARGET.model,
+        "import_identity": MEMBER,
+        "attestations": {kind: _attestation() for kind in pb.ATTESTATIONS},
+    }
+    return evidence | changes
 
 
 @pytest.fixture
@@ -75,15 +101,17 @@ def _reply(pair=PAIR, stop="end_turn", text=None):
     }
 
 
-def _vertex(predict, *, logging_config=None, audit=None, seen=None):
+def _vertex(predict, *, logging_config=LOGGING_OFF, audit=None, seen=None):
     """A mocked Vertex and Resource Manager. ``predict`` maps a request to a response."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["authorization"] == f"Bearer {TOKEN}"
         url = str(request.url)
         if url == TARGET.logging_config_url:
-            if logging_config is None:
+            if logging_config is NOT_FOUND:
                 return httpx.Response(404, json={"error": {"status": "NOT_FOUND"}})
+            if isinstance(logging_config, str):
+                return httpx.Response(200, text=logging_config)
             return httpx.Response(200, json=logging_config)
         if url == TARGET.iam_policy_url:
             return httpx.Response(200, json=audit or {"bindings": []})
@@ -134,8 +162,10 @@ def _apply(registry, client, **kw):
             TARGET,
             TOKEN,
             MEMBER,
+            kw.pop("evidence", _evidence()),
             max_records=kw.pop("max_records", 10),
             tracer=otlp.traced_llm_call,
+            now=NOW,
         )
     )
 
@@ -153,6 +183,8 @@ def test_success_writes_pair_once_and_replays_idempotently(registry, spans, capl
         (
             "model_allowlist",
             "regional_endpoint",
+            "evidence_inherited_audit_logs",
+            "evidence_cvp",
             "request_response_logging",
             "data_access_audit_logs",
             "metadata_tracing",
@@ -228,22 +260,51 @@ def test_echo_of_any_original_wording_is_rejected(registry, spans, caplog, autho
             {"loggingConfig": {"enabled": True, "samplingRate": 1}},
             None,
             "request_response_logging",
-            "logging_enabled",
+            "logging_not_disabled",
         ),
         (
             {"loggingConfig": {"samplingRate": 0.1}},
             None,
             "request_response_logging",
-            "logging_enabled",
+            "logging_not_disabled",
         ),
         (
-            {"dataSharingEnabledProvider": "ANTHROPIC"},
+            {"loggingConfig": {"enabled": False, "enableOtelLogging": True}},
+            None,
+            "request_response_logging",
+            "logging_not_disabled",
+        ),
+        (
+            {"loggingConfig": {"enabled": False}, "dataSharingEnabledProvider": "ANTHROPIC"},
             None,
             "request_response_logging",
             "partner_sharing_enabled",
         ),
+        # A 404 is ambiguous (wrong path, hidden resource), so it is not proof.
+        (NOT_FOUND, None, "request_response_logging", "not_configured_unverified"),
+        ({}, None, "request_response_logging", "unrecognized_config"),
+        ({"loggingConfig": None}, None, "request_response_logging", "unrecognized_config"),
         (
+            {"loggingConfig": {"enabled": False, "futureField": 1}},
             None,
+            "request_response_logging",
+            "unrecognized_config",
+        ),
+        (
+            {"loggingConfig": {"enabled": False}, "other": {}},
+            None,
+            "request_response_logging",
+            "unrecognized_config",
+        ),
+        (
+            {"loggingConfig": {"enabled": "false"}},
+            None,
+            "request_response_logging",
+            "logging_not_disabled",
+        ),
+        ("not json", None, "request_response_logging", "unparsed"),
+        (
+            LOGGING_OFF,
             {
                 "auditConfigs": [
                     {"service": "allServices", "auditLogConfigs": [{"logType": "DATA_READ"}]}
@@ -269,6 +330,76 @@ def test_preflight_fails_closed_before_any_model_call(
     assert report["checks"][check] == result
     assert report["refused"] == "preflight_failed"
     assert seen == [] and not spans.get_finished_spans()
+
+
+def _variant(kind, **changes):
+    evidence = _evidence()
+    evidence["attestations"] = dict(evidence["attestations"])
+    if changes.pop("drop", False):
+        del evidence["attestations"][kind]
+    else:
+        evidence["attestations"][kind] = _attestation(**changes)
+    return evidence
+
+
+@pytest.mark.parametrize(
+    ("evidence", "check", "result"),
+    [
+        (None, "evidence_inherited_audit_logs", "missing"),
+        ([], "evidence_cvp", "missing"),
+        (
+            _variant("inherited_audit_logs_off", drop=True),
+            "evidence_inherited_audit_logs",
+            "missing",
+        ),
+        (_variant("cvp_not_enrolled", drop=True), "evidence_cvp", "missing"),
+        (_variant("cvp_not_enrolled", value=False), "evidence_cvp", "not_attested"),
+        (_variant("cvp_not_enrolled", value="true"), "evidence_cvp", "not_attested"),
+        (
+            _variant("inherited_audit_logs_off", age=pb.EVIDENCE_MAX_AGE + 1),
+            "evidence_inherited_audit_logs",
+            "stale",
+        ),
+        (_variant("cvp_not_enrolled", age=-3600), "evidence_cvp", "timestamp_invalid"),
+        (
+            _variant("cvp_not_enrolled", attested_at="2027-01-01"),
+            "evidence_cvp",
+            "timestamp_invalid",
+        ),
+        (
+            _variant("cvp_not_enrolled", receipt="http://insecure.example.com/x"),
+            "evidence_cvp",
+            "receipt_invalid",
+        ),
+        (_variant("cvp_not_enrolled", receipt=""), "evidence_cvp", "receipt_invalid"),
+        (_variant("cvp_not_enrolled", attested_by=" "), "evidence_cvp", "attester_missing"),
+        (_evidence(project="other-project"), "evidence_cvp", "mismatched"),
+        (_evidence(location="us-central1"), "evidence_inherited_audit_logs", "mismatched"),
+        (_evidence(model="claude-haiku-5-5"), "evidence_cvp", "mismatched"),
+        (_evidence(import_identity="someone@test.iam"), "evidence_cvp", "mismatched"),
+    ],
+)
+def test_missing_stale_or_mismatched_evidence_blocks_every_model_call(
+    registry, spans, evidence, check, result
+):
+    _decisions(registry)
+    seen: list = []
+    client = _vertex(lambda b: httpx.Response(200, json=_reply()), seen=seen)
+    report = _apply(registry, client, evidence=evidence)
+    assert report["checks"][check] == result
+    assert report["refused"] == "preflight_failed"
+    assert seen == [] and not spans.get_finished_spans()
+
+
+def test_cli_requires_evidence_and_reads_it_from_a_file(tmp_path):
+    with pytest.raises(SystemExit):
+        pb.main(["preflight", "--project", "p", "--location", "us-east5", "--model", "m"])
+    path = tmp_path / "evidence.json"
+    path.write_text(json.dumps(_evidence()))
+    assert pb.load_evidence(str(path)) == _evidence()
+    assert pb.load_evidence(str(tmp_path / "absent.json")) is None
+    path.write_text("{not json")
+    assert pb.load_evidence(str(path)) is None
 
 
 def test_preflight_passes_disabled_logging_and_exempt_identity(registry, spans):
@@ -300,7 +431,7 @@ def test_unreadable_audit_policy_and_missing_tracing_fail_closed(registry, monke
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
-    checks, tracer = pb.preflight(client, TARGET, TOKEN, MEMBER)
+    checks, tracer = pb.preflight(client, TARGET, TOKEN, MEMBER, _evidence(), now=NOW)
     assert checks["data_access_audit_logs"] == "http_403"
     assert checks["metadata_tracing"] == "unavailable" and tracer is None
 
@@ -350,7 +481,20 @@ def test_cli_refuses_without_operator_and_rejects_unbounded_apply(monkeypatch, c
     assert json.loads(capsys.readouterr().out)["error_type"] == "AccessDenied"
     for bad in ([], ["--max-records", "0"], ["--max-records", str(pb.MAX_RECORDS + 1)]):
         with pytest.raises(SystemExit):
-            pb.main(["apply", "--project", "p", "--location", "us-east5", "--model", "m", *bad])
+            pb.main(
+                [
+                    "apply",
+                    "--project",
+                    "p",
+                    "--location",
+                    "us-east5",
+                    "--model",
+                    "m",
+                    "--evidence",
+                    "e.json",
+                    *bad,
+                ]
+            )
 
 
 def test_token_failure_is_content_free():
