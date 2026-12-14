@@ -15,6 +15,8 @@ this server is the final gate for wrapped and direct calls alike.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 from typing import Any
@@ -32,7 +34,14 @@ from mira.registry.decision_evidence import (
     owner_approval,
     trusted_evidence,
 )
-from mira.registry.model import STATUSES, Actor, Forbidden, RegistryError
+from mira.registry.model import (
+    LIVE_STATUSES,
+    STATUSES,
+    Actor,
+    Forbidden,
+    RegistryError,
+    normalize_status,
+)
 from mira.registry.pair_comparisons import (
     VERDICTS,
     get_pair_comparisons,
@@ -52,6 +61,20 @@ _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
 _BOOL = {"type": "boolean"}
 _BACKFILL_TOOLS = {"list_missing_plain_summaries", "set_decision_plain_summary"}
+_DECISION_PAGE = {
+    "kind": {"type": "string", "enum": ["decision", "work"]},
+    "limit": {
+        "type": "integer",
+        "default": 20,
+        "description": "Decision page size, clamped to 1–200.",
+    },
+    "cursor": {"type": "string", "description": "The previous page's next_cursor."},
+}
+_FOLLOW_CURSOR = (
+    "has_more=true means this page is not the full result. Call again with next_cursor "
+    "as cursor and the same search filters until has_more is false. A page can be "
+    "underfilled. If the ranked results change, restart without a cursor. "
+)
 _PAIR_ID = {"type": "string", "minLength": 1}
 _PAIR_REVISION = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
 _PAIR_PROPERTIES = {
@@ -145,7 +168,9 @@ TOOLS = [
         "query matches any word and ranks by how many words match, then by "
         "confidence. Live records match unless status is set; each says whether a person "
         "or an agent said it. "
-        "Every match is returned, so has_more is always false. With work=true it "
+        "Decision searches return a page of 20 by default, up to 200. "
+        + _FOLLOW_CURSOR
+        + "With work=true it "
         "searches work instead: each match has only id (the ticket key), ticket, title, "
         "status, status_name, team, updated_at and source_url; read full work items with "
         "get_live_decisions ids.",
@@ -157,13 +182,16 @@ TOOLS = [
             "symbol": _STR,
             "work": _BOOL,
             "status": {"type": "array", "items": {"type": "string"}},
+            **_DECISION_PAGE,
         },
         [],
     ),
     _tool(
         "get_live_decisions",
         "Read duplicate decision groups, history, and visible supersedes links. "
-        "Pass ids to ignore search filters. A search reads every match. A work=true "
+        "Pass ids to ignore search filters. A decision search groups one page at a time. "
+        + _FOLLOW_CURSOR
+        + "A work=true "
         "search returns items, not groups: every match with only id, ticket, title, "
         "status, status_name, team, updated_at and source_url. Pass ids for full "
         "work items.",
@@ -176,6 +204,7 @@ TOOLS = [
             "symbol": _STR,
             "work": _BOOL,
             "status": _STRS,
+            **_DECISION_PAGE,
         },
         [],
     ),
@@ -368,7 +397,12 @@ TOOLS = [
 
 def _wants_work(args: dict) -> bool:
     """A work search: ``work=true``, or ``kind=work`` as callers sent it before."""
-    return args.get("work") is True or args.get("kind") == "work"
+    kind = args.get("kind")
+    if kind not in (None, "decision", "work"):
+        raise RegistryError(
+            f"kind {kind} is retired; search kinds are decision and work (or work=true)"
+        )
+    return args.get("work") is True or kind == "work"
 
 
 def _work_search(reg: Any, args: dict, access: Any, *, statuses: Any) -> dict:
@@ -385,6 +419,99 @@ def _work_search(reg: Any, args: dict, access: Any, *, statuses: Any) -> dict:
         match="any",
     )
     return {"items": [compact_work(item) for item in items], "has_more": has_more}
+
+
+def _decode_cursor(cursor: Any, filters_hash: str) -> tuple[int, str | None]:
+    if cursor is None:
+        return 0, None
+    if not isinstance(cursor, str) or len(cursor) > 256:
+        raise RegistryError("invalid decision search cursor")
+    try:
+        payload = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
+    except ValueError as exc:
+        raise RegistryError("invalid decision search cursor") from exc
+    if not isinstance(payload, dict) or set(payload) != {"offset", "filters", "view"}:
+        raise RegistryError("invalid decision search cursor")
+    offset = payload["offset"]
+    if type(offset) is not int or not 0 < offset < 2**63:
+        raise RegistryError("invalid decision search cursor")
+    if payload["filters"] != filters_hash:
+        raise RegistryError("decision search cursor does not match the search filters")
+    view = payload["view"]
+    if not isinstance(view, str) or len(view) != 64:
+        raise RegistryError("invalid decision search cursor")
+    return offset, view
+
+
+def _decision_search(reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool) -> dict:
+    if grouped and (ids := args.get("ids")) is not None:
+        if not isinstance(ids, list) or not all(isinstance(record_id, str) for record_id in ids):
+            raise RegistryError("ids must be a list of strings")
+        return reg.live_set(ids=ids, access=access)
+    if _wants_work(args):
+        if args.get("cursor") is not None:
+            raise RegistryError("decision search cursors cannot be used for work searches")
+        result = _work_search(
+            reg, args, access, statuses=args.get("status") or (STATUSES if grouped else None)
+        )
+        if grouped:
+            return {"scoped_by": "search", "omitted_count": 0, **result}
+        return result
+
+    limit = args.get("limit", 20)
+    if type(limit) is not int:
+        raise RegistryError("limit must be an integer")
+    limit = max(1, min(limit, 200))
+    statuses = args.get("status")
+    if statuses is not None and (
+        not isinstance(statuses, list) or not all(isinstance(status, str) for status in statuses)
+    ):
+        raise RegistryError("status must be a list of strings")
+    filters = {key: args.get(key) or None for key in ("concept", "repo", "path", "symbol")}
+    if filters["repo"]:
+        filters["repo"] = str(filters["repo"]).lower()
+    filters["query"] = " ".join(sorted(set(str(args.get("query") or "").lower().split())))
+    filters["statuses"] = sorted(
+        {
+            normalize_status(status)
+            for status in (statuses or (STATUSES if grouped else LIVE_STATUSES))
+        }
+    )
+    viewer = viewer_for_actor(actor)
+    filters_hash = hashlib.sha256(
+        json.dumps(
+            [grouped, actor.kind, actor.sub, sorted(viewer.identities), filters], sort_keys=True
+        ).encode()
+    ).hexdigest()
+    offset, expected_view = _decode_cursor(args.get("cursor"), filters_hash)
+    result, next_offset, view = reg.decision_search_page(
+        **filters,
+        limit=limit,
+        offset=offset,
+        access=access,
+        viewer=viewer,
+        expected_view=expected_view,
+        grouped=grouped,
+    )
+    result["next_cursor"] = None
+    if next_offset is not None:
+        payload = {"offset": next_offset, "filters": filters_hash, "view": view}
+        result["next_cursor"] = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    return result
+
+
+def _context(reg: Any, args: dict, access: Any) -> dict:
+    if args.get("work_id"):
+        return reg.work_context(args["work_id"], access)
+    if args.get("ticket"):
+        return reg.work_context(reg.work_by_ticket(str(args["ticket"]), access)["id"], access)
+    return reg.context_for_paths(
+        str(args.get("repo") or ""),
+        args.get("paths") or [],
+        symbols=args.get("symbols") or [],
+        concepts=args.get("concepts") or [],
+        access=access,
+    )
 
 
 async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
@@ -437,45 +564,9 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
         )
     if name == "put_decision":
         return await reg.put_object(args, actor, evidence=evidence, access=access)
-    if name == "search_decisions":
-        if _wants_work(args):
-            return _work_search(reg, args, access, statuses=args.get("status") or None)
-        items, has_more = reg.search_page(
-            str(args.get("query") or ""),
-            concept=args.get("concept") or None,
-            repo=args.get("repo") or None,
-            path=args.get("path") or None,
-            symbol=args.get("symbol") or None,
-            statuses=args.get("status") or None,
-            access=access,
-            match="any",
-            viewer=viewer_for_actor(actor),
-        )
-        return {"items": items, "has_more": has_more}
-    if name == "get_live_decisions":
-        ids = args.get("ids")
-        if ids is not None:
-            if not isinstance(ids, list) or not all(
-                isinstance(record_id, str) for record_id in ids
-            ):
-                raise RegistryError("ids must be a list of strings")
-            return reg.live_set(ids=ids, access=access)
-        if _wants_work(args):
-            # As in a live set, a search with no status reads every status.
-            return {
-                "scoped_by": "search",
-                "omitted_count": 0,
-                **_work_search(reg, args, access, statuses=args.get("status") or STATUSES),
-            }
-        return reg.live_set(
-            str(args.get("query") or ""),
-            concept=args.get("concept") or None,
-            repo=args.get("repo") or None,
-            path=args.get("path") or None,
-            symbol=args.get("symbol") or None,
-            statuses=args.get("status") or None,
-            access=access,
-            viewer=viewer_for_actor(actor),
+    if name in ("search_decisions", "get_live_decisions"):
+        return await asyncio.to_thread(
+            _decision_search, reg, args, actor, access, grouped=name == "get_live_decisions"
         )
     if name == "get_pair_comparisons":
         return get_pair_comparisons(reg, args.get("pairs"), access)
@@ -489,17 +580,7 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
         anchor = {k: v for k, v in args.items() if k != "id"}
         return reg.link_anchor(args["id"], anchor, actor, access, owner=evidence)
     if name == "get_context":
-        if args.get("work_id"):
-            return reg.work_context(args["work_id"], access)
-        if args.get("ticket"):
-            return reg.work_context(reg.work_by_ticket(str(args["ticket"]), access)["id"], access)
-        return reg.context_for_paths(
-            str(args.get("repo") or ""),
-            args.get("paths") or [],
-            symbols=args.get("symbols") or [],
-            concepts=args.get("concepts") or [],
-            access=access,
-        )
+        return await asyncio.to_thread(_context, reg, args, access)
     if name == "resolve_conflict":
         return reg.resolve_conflict(
             args["id"], str(args.get("choice") or ""), actor, access, owner=evidence
@@ -609,7 +690,11 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name == "get_context":
             from mira.registry import freshness, get_registry
 
-            payload.update(freshness.for_context(get_registry(), context_for_actor(actor)))
+            payload.update(
+                await asyncio.to_thread(
+                    freshness.for_context, get_registry(), context_for_actor(actor)
+                )
+            )
         if name != "list_missing_plain_summaries":
             payload = await asyncio.to_thread(_present, payload, actor)
         return _result(
