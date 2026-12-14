@@ -3173,8 +3173,14 @@ class Registry:
         offset: int,
         expected_view: str | None,
         grouped: bool,
+        max_bytes: int | None = None,
     ) -> tuple[dict, int | None, str]:
-        """Read one bounded MCP page from the current ranked candidate view."""
+        """Read one bounded MCP page from the current ranked candidate view.
+
+        With ``max_bytes`` an ungrouped page also ends before its records' JSON
+        passes that size (always keeping one), and the cursor resumes at the
+        first record left out.
+        """
         with self.db.transaction(snapshot=True):
             built = self._search_where(
                 query,
@@ -3230,6 +3236,13 @@ class Registry:
                     records.extend(rows[:remaining])
                     break
                 records.extend(rows)
+            if max_bytes and not grouped:
+                # Measure records as the reader receives them, wording included.
+                shown = _wording.Redactor(self.db, viewer).present([dict(r) for r in records])
+                kept = _records_within(shown, max_bytes)
+                if kept < len(records):
+                    next_offset = candidates.index(records[kept]["id"], offset)
+                    records = records[:kept]
             has_more = next_offset is not None
             if grouped:
                 result = self._group_live_records(records, access, has_more=has_more)
@@ -4813,3 +4826,13 @@ class Registry:
             (source_system,),
         )
         return [r[0] for r in rows]
+
+
+def _records_within(records: list[dict], max_bytes: int) -> int:
+    """How many leading records fit in ``max_bytes`` of JSON; at least one."""
+    size = 2
+    for count, record in enumerate(records):
+        size += len(json.dumps(record, default=str)) + 2
+        if size > max_bytes and count:
+            return count
+    return len(records)

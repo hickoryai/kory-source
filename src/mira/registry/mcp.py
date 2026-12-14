@@ -24,7 +24,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
-from mira.registry import agent_network, tool_memory
+from mira.registry import agent_network, mcp_limits, tool_memory
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
 from mira.registry.auth import AuthError, verify_header
 from mira.registry.decision_evidence import (
@@ -492,6 +492,8 @@ def _decision_search(reg: Any, args: dict, actor: Actor, access: Any, *, grouped
         viewer=viewer,
         expected_view=expected_view,
         grouped=grouped,
+        # Room under the answer limit for presentation and the page's other fields.
+        max_bytes=mcp_limits.max_response_bytes() * 4 // 5,
     )
     result["next_cursor"] = None
     if next_offset is not None:
@@ -675,6 +677,10 @@ async def _call_tool_reply(
     )
 
 
+def _tool_error(msg_id: Any, text: str) -> dict:
+    return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+
+
 def _reply_bytes(reply: dict) -> int | None:
     """The size of a tool reply's text content, which the response carries in full."""
     try:
@@ -717,9 +723,22 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot backfill decision wording"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-        with tool_memory.measured(name) as measured:
-            reply = await _call_tool_reply(msg_id, name, params, actor, claims)
-            measured.response_bytes = _reply_bytes(reply)
+        heavy = name in mcp_limits.HEAVY_TOOLS
+        if heavy and not mcp_limits.heavy_slots.try_acquire():
+            logger.warning("MCP tool %s refused: heavy call slots full", name)
+            return _tool_error(msg_id, mcp_limits.busy_text(name))
+        try:
+            with tool_memory.measured(name) as measured:
+                reply = await _call_tool_reply(msg_id, name, params, actor, claims)
+                measured.response_bytes = _reply_bytes(reply)
+        finally:
+            if heavy:
+                mcp_limits.heavy_slots.release()
+        limit = mcp_limits.max_response_bytes()
+        size = measured.response_bytes or 0
+        if size > limit:
+            logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
+            return _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
         return reply
     return _error(msg_id, -32601, f"method not found: {method}")
 

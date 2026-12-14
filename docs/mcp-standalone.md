@@ -200,3 +200,15 @@ terminates TLS, the proxy's `X-Forwarded-Proto: https` is accepted.
 
 - Tokens from the endpoint last 15 minutes. There is no setting for this.
 - The endpoint has no rate limit. Put one in front of it if you need one.
+- Every tool answer has a size limit, 1,000,000 bytes by default. An answer
+  over it comes back as an error that tells the caller to narrow the query or
+  page. Decision search pages shrink to fit under it, and `next_cursor` resumes
+  at the first record left out. Set `MIRA_MCP_MAX_RESPONSE_BYTES` to change it.
+- At most 4 heavy read calls run at once in each server process (searches,
+  `get_context`, source questions, decision chains, session conflicts, pair
+  comparisons). A heavy call that finds them all busy is refused at once with
+  a "Kory Source is busy" error, and the caller retries. Writes and server
+  reviews are never refused. Set `MIRA_MCP_MAX_HEAVY_CALLS` to change it.
+- Each tool call logs its duration, answer size and memory. A call that raises
+  the process's peak memory by 16 MiB or more logs a warning that names the
+  tools running beside it.
