@@ -115,7 +115,10 @@ class _Deliveries:
 
     def settle(self, message_id: str) -> None:
         self.outstanding.discard(message_id)
-        self.settled.pop(message_id, None)
+        if message_id in self.settled:
+            # A repeated ack keeps its original place, so it cannot evict
+            # deliveries settled after it.
+            return
         self.settled[message_id] = None
         while len(self.settled) > SETTLED_KEPT:
             del self.settled[next(iter(self.settled))]

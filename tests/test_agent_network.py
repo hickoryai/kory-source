@@ -164,8 +164,11 @@ def register(src: Source, tok: str, **meta) -> dict:
     return src.ok(tok, "register_agent_session", **meta)
 
 
-def receive_within(ws, seconds: float) -> dict:
-    """The next frame, or a test failure once ``seconds`` pass without one."""
+def receive_within(ws, seconds: float, *, raw: bool = False) -> dict | str:
+    """The next frame, or a test failure once ``seconds`` pass without one.
+
+    With ``raw``, the frame's text is returned unparsed.
+    """
 
     async def receive():
         with anyio.fail_after(seconds):
@@ -176,7 +179,7 @@ def receive_within(ws, seconds: float) -> dict:
     except TimeoutError:
         raise AssertionError(f"no frame within {seconds} s") from None
     ws._raise_on_close(message)
-    return json.loads(message["text"])
+    return message["text"] if raw else json.loads(message["text"])
 
 
 def frames_until(ws, kind: str, limit: int = 20, *, seconds: float = 10.0) -> dict:
@@ -1608,7 +1611,7 @@ def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(source
             }
         # A number too large for a float is not echoed back as Infinity.
         ws.send_text('{"type": "ack", "message_id": [1e400], "outcome": "accepted"}')
-        raw = ws.receive_text()
+        raw = receive_within(ws, 5, raw=True)
         assert "Infinity" not in raw and json.loads(raw)["message_id"] is None
         ws.send_json({"type": "ping"})
         assert receive_within(ws, 5)["type"] == "pong"
@@ -1640,6 +1643,12 @@ def test_a_receive_only_stream_keeps_the_latest_settled_deliveries(monkeypatch):
     record.delivered("late")
     record.reconcile({"other"})
     assert list(record.settled) == ["early", "late"] and record.outstanding == set()
+    # A repeated ack keeps its original settlement order and evicts nothing newer.
+    record.settle("early")
+    assert list(record.settled) == ["early", "late"]
+    record.delivered("next")
+    record.settle("next")
+    assert list(record.settled) == ["late", "next"] and "early" not in record
     assert [1] not in record and None not in record
 
 
@@ -1649,7 +1658,7 @@ def test_a_malformed_ack_id_is_never_echoed_as_invalid_json(source):
     with source.stream(tok, "bad-ack", reg["lease"]) as ws:
         assert receive_within(ws, 5)["type"] == "ready"
         ws.send_text('{"type": "ack", "message_id": [1e400]}')
-        raw = ws.receive_text()
+        raw = receive_within(ws, 5, raw=True)
         assert "Infinity" not in raw
         assert json.loads(raw) == {
             "type": "error",
