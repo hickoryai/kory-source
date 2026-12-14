@@ -72,7 +72,8 @@ _DECISION_PAGE = {
 }
 _FOLLOW_CURSOR = (
     "has_more=true means this page is not the full result. Call again with next_cursor "
-    "as cursor and the same search filters until has_more is false. "
+    "as cursor and the same search filters until has_more is false. A page can be "
+    "underfilled. If the ranked results change, restart without a cursor. "
 )
 _PAIR_ID = {"type": "string", "minLength": 1}
 _PAIR_REVISION = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
@@ -420,32 +421,36 @@ def _work_search(reg: Any, args: dict, access: Any, *, statuses: Any) -> dict:
     return {"items": [compact_work(item) for item in items], "has_more": has_more}
 
 
-def _cursor_offset(cursor: Any, filters_hash: str) -> int:
+def _decode_cursor(cursor: Any, filters_hash: str) -> tuple[int, str | None]:
     if cursor is None:
-        return 0
+        return 0, None
     if not isinstance(cursor, str) or len(cursor) > 256:
         raise RegistryError("invalid decision search cursor")
     try:
         payload = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
     except ValueError as exc:
         raise RegistryError("invalid decision search cursor") from exc
-    if not isinstance(payload, dict) or set(payload) != {"offset", "filters"}:
+    if not isinstance(payload, dict) or set(payload) != {"offset", "filters", "view"}:
         raise RegistryError("invalid decision search cursor")
     offset = payload["offset"]
     if type(offset) is not int or not 0 < offset < 2**63:
         raise RegistryError("invalid decision search cursor")
     if payload["filters"] != filters_hash:
         raise RegistryError("decision search cursor does not match the search filters")
-    return offset
+    view = payload["view"]
+    if not isinstance(view, str) or len(view) != 64:
+        raise RegistryError("invalid decision search cursor")
+    return offset, view
 
 
 def _decision_search(reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool) -> dict:
-    work = _wants_work(args)
     if grouped and (ids := args.get("ids")) is not None:
         if not isinstance(ids, list) or not all(isinstance(record_id, str) for record_id in ids):
             raise RegistryError("ids must be a list of strings")
         return reg.live_set(ids=ids, access=access)
-    if work:
+    if _wants_work(args):
+        if args.get("cursor") is not None:
+            raise RegistryError("decision search cursors cannot be used for work searches")
         result = _work_search(
             reg, args, access, statuses=args.get("status") or (STATUSES if grouped else None)
         )
@@ -472,25 +477,25 @@ def _decision_search(reg: Any, args: dict, actor: Actor, access: Any, *, grouped
             for status in (statuses or (STATUSES if grouped else LIVE_STATUSES))
         }
     )
+    viewer = viewer_for_actor(actor)
     filters_hash = hashlib.sha256(
-        json.dumps([grouped, filters], sort_keys=True).encode()
+        json.dumps(
+            [grouped, actor.kind, actor.sub, sorted(viewer.identities), filters], sort_keys=True
+        ).encode()
     ).hexdigest()
-    offset = _cursor_offset(args.get("cursor"), filters_hash)
-    page = {
+    offset, expected_view = _decode_cursor(args.get("cursor"), filters_hash)
+    result, next_offset, view = reg.decision_search_page(
         **filters,
-        "limit": limit,
-        "offset": offset,
-        "access": access,
-        "viewer": viewer_for_actor(actor),
-    }
-    if grouped:
-        result = reg.live_set(**page)
-    else:
-        items, has_more = reg.search_page(**page, match="any")
-        result = {"items": items, "has_more": has_more}
+        limit=limit,
+        offset=offset,
+        access=access,
+        viewer=viewer,
+        expected_view=expected_view,
+        grouped=grouped,
+    )
     result["next_cursor"] = None
-    if result["has_more"]:
-        payload = {"offset": offset + limit, "filters": filters_hash}
+    if next_offset is not None:
+        payload = {"offset": next_offset, "filters": filters_hash, "view": view}
         result["next_cursor"] = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
     return result
 

@@ -964,10 +964,42 @@ def test_agent_decision_search_rejects_mismatched_or_invalid_cursors(mcp_client,
         rejected = decision_search_rpc(mcp_client, tool, **arguments).json()["result"]
         assert rejected["isError"] is True
         assert "does not match the search filters" in rejected["content"][0]["text"]
+    for work in ({"work": True}, {"kind": "work"}):
+        rejected = decision_search_rpc(mcp_client, tool, cursor=cursor, **work).json()["result"]
+        assert rejected["isError"] is True
+        assert "cannot be used for work searches" in rejected["content"][0]["text"]
     for invalid in ("", "not a cursor", "bnVsbA==", {"offset": 1}):
         rejected = decision_search_rpc(mcp_client, tool, cursor=invalid).json()["result"]
         assert rejected["isError"] is True
         assert rejected["content"][0]["text"] == "invalid decision search cursor"
+
+
+def test_decision_cursor_requires_restart_after_a_ranked_record_is_retired(mcp_client, reg):
+    seed_garden_decisions(reg, 3)
+    args = {"query": "garden", "limit": 1}
+    first = decision_search_rpc(mcp_client, "search_decisions", **args).json()["result"]
+    page = first["structuredContent"]
+    reg.retire(page["items"][0]["id"], HUMAN)
+    result = decision_search_rpc(
+        mcp_client, "search_decisions", **args, cursor=page["next_cursor"]
+    ).json()["result"]
+    assert result["isError"] is True
+    assert "restart without a cursor" in result["content"][0]["text"]
+
+
+def test_live_decision_id_reads_ignore_search_filters(mcp_client, reg):
+    ids = [row["id"] for row in seed_garden_decisions(reg, 2)]
+    direct = decision_search_rpc(mcp_client, "get_live_decisions", ids=ids).json()["result"]
+    filtered = decision_search_rpc(
+        mcp_client,
+        "get_live_decisions",
+        ids=ids,
+        kind="rule",
+        cursor="invalid",
+        limit=1,
+    ).json()["result"]
+    assert direct == filtered
+    assert sum(group["count"] for group in direct["structuredContent"]["groups"]) == 2
 
 
 @pytest.mark.parametrize("tool", ["search_decisions", "get_live_decisions"])

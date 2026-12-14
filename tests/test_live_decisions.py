@@ -209,15 +209,13 @@ def test_inactive_records_never_count_as_live(reg):
     assert [row["id"] for row in reg.chain(newer["id"])] == [inactive[1]["id"], newer["id"]]
 
 
-def test_search_groups_within_each_page_and_id_scope_returns_every_match(reg):
+def test_search_and_id_scope_return_every_match(reg):
     records = [record(reg, "matching text") for _ in range(105)]
-    page = reg.live_set("matching absent", limit=20)
+    page = reg.live_set("matching absent")
     assert page["scoped_by"] == "search"
-    assert page["has_more"] is True
-    assert page["groups"][0]["count"] == 20
-    tail = reg.live_set("matching absent", limit=20, offset=100)
-    assert tail["has_more"] is False
-    assert tail["groups"][0]["count"] == 5
+    assert page["has_more"] is False
+    assert page["groups"][0]["count"] == 105
+    assert reg.live_set("matching")["groups"][0]["count"] == 105
     out = reg.live_set("unmatched", limit=1, ids=[row["id"] for row in records])
     assert out["groups"][0]["count"] == 105
     assert out["has_more"] is False

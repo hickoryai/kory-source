@@ -273,6 +273,7 @@ def hand_index(db: Any, viewer: Viewer) -> Grams:
     with _INDEX_LOCK:
         cached = _INDEX.get(db)
     if cached is None or cached[0] != stamp:
+        observed = cached
         # A paged reader can already hold the connection lock. Do not take
         # that lock while holding the index lock in another thread.
         by_typist: dict[str, Grams] = {}
@@ -285,10 +286,13 @@ def hand_index(db: Any, viewer: Viewer) -> Grams:
             for n, runs in grams_of([w for w in words if w], short=False).items():
                 by_typist.setdefault(who, {}).setdefault(n, set()).update(runs)
         with _INDEX_LOCK:
-            cached = _INDEX.get(db)
-            if cached is None or cached[0] != stamp:
+            current = _INDEX.get(db)
+            if current is not None and current[0] == stamp:
+                cached = current
+            else:
                 cached = (stamp, by_typist, {})
-                _INDEX[db] = cached
+                if current is observed:
+                    _INDEX[db] = cached
     with _INDEX_LOCK:
         merged = cached[2].get(viewer.identities)
         if merged is None:
