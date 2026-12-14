@@ -898,7 +898,8 @@ def materialize(
         except RegistryError:
             continue
         registry.db.execute(
-            "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
+            "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? "
+            "WHERE id = ? AND plain_title = '' AND plain_summary = ''",
             (pair["plain_title"], pair["plain_summary"], oid),
         )
     return ids

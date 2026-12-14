@@ -829,6 +829,36 @@ def test_invalid_plain_pair_does_not_discard_hand_typed_decision_or_derivative(s
     assert classifier.calls == 1
 
 
+def test_new_transcript_revision_preserves_operator_plain_wording(setup):
+    from mira.registry.decision_backfill import set_plain
+
+    class PlainClassifier(OpeningClassifier):
+        def classify(self, passages):
+            return [
+                replace(candidate, plain_title="Release cadence", plain_summary="Ship each week.")
+                for candidate in super().classify(passages)
+            ]
+
+    tmp_path, _, registry, sources, transcript, _ = setup
+    original = "We decided to ship weekly."
+    first = {"type": "user", "origin": "human", "content": original}
+    _write_events(transcript, [first])
+    _importer(registry, _bundle(tmp_path / "first", sources), OpeningClassifier()).run(apply=True)
+    [decision] = _decisions(registry).values()
+    operator_pair = {"plain_title": "Weekly releases", "plain_summary": "Release every week."}
+    set_plain(registry, rp.operator(), decision["id"], operator_pair)
+
+    _write_events(transcript, [first, first | {"content": original + " That is our plan."}])
+    classifier = PlainClassifier()
+    result = _importer(registry, _bundle(tmp_path / "second", sources), classifier).run(apply=True)
+
+    assert classifier.calls == 1
+    assert result["counts"]["stored_evidence"] == result["counts"]["duplicate_candidates"] == 1
+    [replayed] = _decisions(registry).values()
+    assert replayed["id"] == decision["id"]
+    assert {key: replayed[key] for key in operator_pair} == operator_pair
+
+
 def test_an_offered_option_is_a_prompt_answer_and_typed_text_is_the_persons_own(setup):
     """HAI-15390: only a picked option is readable by all; a typed answer is hand-typed."""
     from mira.registry.wording import HAND_TYPED, PROMPT_ANSWER
