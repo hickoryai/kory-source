@@ -123,6 +123,23 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Opening a decision no longer stalls on a large registry (HAI-15470).**
+  Each new hand-typed record used to make the next reader rebuild the
+  corpus-wide index of people's words, and every scrub copied that index. Now
+  the index updates only the rows that changed, is built once at startup, and
+  is rebuilt in the background. With 110,000 synthetic decisions on SQLite,
+  opening a decision right after a write dropped from 6.4s to 0.26s, and a
+  warm open from 0.29s to 0.10s. Updates add new counts before removing old
+  ones, so a reader scrubbing mid-update still hides every private run. A
+  clicked row's plain title and summary show while the full record loads. They
+  are passed in by the page for the signed-in account only, carry no original
+  wording, and are never reused after a different account signs in.
+- **A missing plain summary is marked, not shown as one.** Decisions carry
+  `plain_title_written` and `plain_summary_written`. The dashboard shows
+  "Plain summary not written yet" instead of a dated placeholder, a bot's
+  original wording or redaction markers. The panel's link button is now
+  "Share Link". Only the typist sees an exact-wording section.
+
 - **Agent addresses named in stored messages stay available for reconnect.** Periodic cleanup preserves ended server-issued addresses that a stored message names as either sender or recipient.
 - **A failed session-history import records why.** A run that stopped on an error used to keep only "session history import interrupted". `registry_import_runs.errors` now holds the exception class and message, each wrapped cause, the transcript number, stage (load, classify or record) and source id it stopped on, with credentials redacted as on the CLI.
 - **The dashboard shows the version the image was released as.** The label next to the logo, `GET /api/version`, the dashboard API's OpenAPI version and `mira --version` read `v0.10.0` on every release because they used a source literal. They now report the release tag's version: the release workflows pass it to the image build as the `KORY_SOURCE_VERSION` build argument (`scripts/build_reviewer_image.sh` forwards the variable of the same name), and the image sets it in its environment. A build without it reports the installed package's version, and a checkout without an installed package reports `0.0.0+dev`. The `version` in `pyproject.toml` no longer sets the version a release reports.

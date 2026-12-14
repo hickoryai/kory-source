@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import jwt
 import pytest
 
-from mira.registry import Actor, set_registry
+from mira.registry import Actor, set_registry, wording
 from mira.registry.db import RegistryDB
 from mira.registry.pair_comparisons import comparison_revision
 from mira.registry.provenance import ProvenanceStore, SourceRevision
@@ -830,30 +830,167 @@ def test_the_index_sees_a_change_that_keeps_count_and_time(world):
     assert "copper kettle" not in seen["body"]
 
 
-def test_a_slow_wording_index_refresh_keeps_the_newer_cached_index(world, monkeypatch):
+def _run(text):
+    words = [w for w in (wording._norm(t) for t in text.split()) if w]
+    return tuple(words[: wording.COPIED_RUN])
+
+
+def test_a_slow_full_rebuild_never_hides_a_newer_write(world, monkeypatch):
+    """A full read that started before a write cannot leave the write's words out."""
     reg = world["reg"]
     viewer = Viewer(frozenset({OTHER}))
+    hand_index(reg.db, viewer)
     started, resume = threading.Event(), threading.Event()
     execute = reg.db.execute
 
-    def delay_first_wording_scan(sql, params=()):
+    def delay_full_read(sql, params=()):
         rows = execute(sql, params)
-        if sql.startswith("SELECT typed_by, wording_source, title") and not started.is_set():
+        if "AND 1 = 1" in sql and not started.is_set():
             started.set()
             assert resume.wait(timeout=5)
         return rows
 
-    monkeypatch.setattr(reg.db, "execute", delay_first_wording_scan)
+    monkeypatch.setattr(reg.db, "execute", delay_full_read)
+    words = "The copper kettle schedule runs every Tuesday night."
     with ThreadPoolExecutor(max_workers=1) as pool:
-        older = pool.submit(hand_index, reg.db, viewer)
+        older = pool.submit(wording._full_build, reg.db)
         try:
             assert started.wait(timeout=5)
             reg.db.execute(
-                "UPDATE registry_decisions SET rationale = ? WHERE id = ?",
-                ("The copper kettle schedule runs every Tuesday night.", world["spare"]),
+                "UPDATE registry_decisions SET rationale = ? WHERE id = ?", (words, world["spare"])
             )
-            newer = hand_index(reg.db, viewer)
+            assert _run(words) in hand_index(reg.db, viewer)
         finally:
             resume.set()
-        assert older.result(timeout=5) is not newer
-    assert hand_index(reg.db, viewer) is newer
+        wording._install(reg.db, older.result(timeout=5))
+    # The older read is installed, but the next reader catches it up first.
+    assert _run(words) in hand_index(reg.db, viewer)
+    assert _run(words) not in hand_index(reg.db, Viewer(frozenset({TYPIST})))
+
+
+def test_the_index_reads_only_changed_rows_after_a_write(world, monkeypatch):
+    reg = world["reg"]
+    viewer = Viewer(frozenset({OTHER}))
+    hand_index(reg.db, viewer)
+    reads = []
+    execute = reg.db.execute
+
+    def track(sql, params=()):
+        if "LENGTH(alternatives), title" in sql:
+            reads.append(list(params))
+        return execute(sql, params)
+
+    monkeypatch.setattr(reg.db, "execute", track)
+    assert hand_index(reg.db, viewer) is not None and reads == []
+    words = "A brand new hand typed rule about amber lighthouse keys."
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (words, world["spare"]),
+    )
+    index = hand_index(reg.db, viewer)
+    assert reads == [[world["spare"]]]
+    assert _run(words) in index
+    # Reclassified as a bot's words: its runs leave the index.
+    reg.db.execute(
+        "UPDATE registry_decisions SET wording_source = 'bot_steering' WHERE id = ?",
+        (world["spare"],),
+    )
+    assert _run(words) not in hand_index(reg.db, viewer)
+
+
+def test_an_old_index_is_rebuilt_in_the_background_before_it_expires(world, monkeypatch):
+    reg = world["reg"]
+    viewer = Viewer(frozenset({OTHER}))
+    hand_index(reg.db, viewer)
+    first = wording._INDEX[reg.db]
+    monkeypatch.setattr(wording, "_INDEX_REFRESH", 0.0)
+    hand_index(reg.db, viewer)
+    deadline = time.monotonic() + 5
+    while wording._INDEX[reg.db] is first and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert wording._INDEX[reg.db] is not first
+
+
+def test_a_placeholder_or_original_wording_is_never_marked_as_a_written_summary(world):
+    """HAI-15470: the dashboard tells a written plain text from a stand-in for one."""
+    reg = world["reg"]
+    other, typist = Viewer(frozenset({OTHER})), Viewer(frozenset({TYPIST}))
+    [bot] = present(reg.db, [dict(reg.get(world["bot"]))], other)
+    # No plain text yet: the bot's own title stands in, and says so.
+    assert bot["plain_title_written"] is False and bot["plain_summary_written"] is False
+    [mine] = present(reg.db, [dict(reg.get(world["hand"]))], typist)
+    assert mine["plain_title_written"] is False  # their own words are not a summary
+    reg.db.execute(
+        "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
+        ("Releases keep one schedule", TYPED, world["bot"]),
+    )
+    [bot] = present(reg.db, [dict(reg.get(world["bot"]))], other)
+    assert bot["plain_title_written"] is True
+    # A written summary that is nothing but a person's hidden words is no summary.
+    assert CANARY not in bot["plain_summary"] and HIDDEN in bot["plain_summary"]
+    assert bot["plain_summary_written"] is False
+
+
+def test_written_ignores_hidden_markers_and_punctuation():
+    from mira.registry.wording import written
+
+    assert written("", "") is False
+    assert written("x", HIDDEN) is False
+    assert written("x", f" {HIDDEN}. ") is False
+    assert written("x", f"Keep {HIDDEN} weekly") is True
+
+
+class _WatchedRuns(dict):
+    """The index's run map, calling ``hook`` after every change a writer makes."""
+
+    hook = staticmethod(lambda: None)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.hook()
+
+    def pop(self, *args):
+        out = super().pop(*args)
+        self.hook()
+        return out
+
+
+def test_an_index_update_never_lets_a_reader_see_private_words_mid_change(world):
+    """A reader scrubbing while a writer updates a row still hides that row's words.
+
+    Every intermediate state of the shared index is checked: the private quote
+    is hidden before, during (after each single change) and after the update.
+    """
+    reg = world["reg"]
+    private = "Only the typist may read the saffron gateway rollout order here."
+    row = reg._blank("decision", PERSON)
+    row.update(title="Rollout order", body=private, wording_source=HAND_TYPED, typed_by=TYPIST)
+    reg._write(row, insert=True)
+    bot_text = f"The agent noted that {private.lower()}"
+    nobody = Viewer()
+    assert CANARY not in scrub(bot_text, index=hand_index(reg.db, nobody))
+    assert "saffron gateway" not in scrub(bot_text, index=hand_index(reg.db, nobody))
+
+    state = wording._INDEX[reg.db]
+    watched = _WatchedRuns(state.runs)
+    state.runs = watched
+    seen = []
+
+    def check():
+        shown = scrub(bot_text, index=wording.HandRuns(state, nobody))
+        seen.append(shown)
+        assert "saffron gateway" not in shown, "private words shown mid-update"
+
+    watched.hook = check
+    # The row changes (same private body, a new rationale): every run is re-counted.
+    reg.db.execute(
+        "UPDATE registry_decisions SET rationale = ?, updated_at = updated_at + 1 WHERE id = ?",
+        ("Picked after the incident review in the spring.", row["id"]),
+    )
+    hand_index(reg.db, nobody)
+    assert seen, "the update changed no runs, so nothing was checked"
+    assert "saffron gateway" not in scrub(bot_text, index=hand_index(reg.db, nobody))
+    # The typist still reads their own words.
+    assert "saffron gateway" in scrub(
+        bot_text, index=hand_index(reg.db, Viewer(frozenset({TYPIST})))
+    )
