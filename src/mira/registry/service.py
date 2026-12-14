@@ -1187,11 +1187,16 @@ class Registry:
                 f"kind must be one of {', '.join(k for k in KINDS if k not in IMPORT_ONLY_KINDS)}"
             )
         stored = set(_tables.columns(kind))
+        from mira.registry import plain_text
+
+        caller_fields = (
+            _CALLER_FIELDS | set(plain_text.PLAIN_FIELDS) if kind == "decision" else _CALLER_FIELDS
+        )
         ignored = sorted(
             k
             for k in fields
-            if k not in _CALLER_FIELDS | _INPUT_ONLY
-            or (k in _CALLER_FIELDS and k not in stored and fields[k] not in (None, ""))
+            if k not in caller_fields | _INPUT_ONLY
+            or (k in caller_fields and k not in stored and fields[k] not in (None, ""))
         )
         if kind == "work":
             key = _tables.work_key(str(fields.get("ticket") or ""))
@@ -1221,6 +1226,7 @@ class Registry:
             raise RegistryError(f"a {kind} needs both session and branch")
         if obj["basis"] not in _CALLER_BASES:
             raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
+        said = None
         if kind in CLAIM_KINDS:
             obj["conflict_check"] = "pending"
             if actor.is_human:
@@ -1246,6 +1252,10 @@ class Registry:
                 )
             else:
                 obj.update(wording_source=_wording.BOT_STEERING, typed_by="")
+            private = list(plain_text.original_fields(obj)) if actor.is_human else []
+            if said:
+                private.append(said.quote)
+            obj.update(plain_text.validate(fields, private=private))
         self._write(obj, insert=True)
         self._record_writer(obj, actor, evidence)
         self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
@@ -3967,13 +3977,13 @@ class Registry:
                         outcome, obj = self._upsert_import(
                             source_system, item, actor, status, basis, corpus
                         )
-                        self._classify_import(obj, outcome)
+                        self._classify_import(obj, outcome, item)
                 except _ConcurrentInsert:
                     with self.db.transaction():
                         outcome, obj = self._upsert_import(
                             source_system, item, actor, status, basis, corpus
                         )
-                        self._classify_import(obj, outcome)
+                        self._classify_import(obj, outcome, item)
             except RegistryError as exc:
                 results.append(
                     {"source_id": item.get("source_id"), "outcome": "error", "error": str(exc)}
@@ -4003,10 +4013,13 @@ class Registry:
             _split.fill_comment_parents(self.db)
         return results
 
-    def _classify_import(self, obj: dict, outcome: str) -> None:
+    def _classify_import(self, obj: dict, outcome: str, item: dict) -> None:
         """Say again whose words an imported decision is: its text or author may have changed."""
         if obj["kind"] == "decision" and outcome in ("created", "updated"):
+            from mira.registry import plain_text
+
             _wording.classify_ids(self.db, [obj["id"]], force=True)
+            plain_text.for_record(self.db, obj, item)
 
     def by_source(self, source_system: str, source_id: str, kind: str | None = None) -> dict | None:
         """The record imported from this source item, in ``kind``'s table or any table."""
@@ -4093,6 +4106,11 @@ class Registry:
                 obj["status"] = normalize_status(status)
         if obj["kind"] != kind:
             raise RegistryError(f"{source_id} changed kind from {obj['kind']} to {kind}")
+        from mira.registry import plain_text
+
+        previous_wording = (
+            tuple(obj[key] for key in plain_text.WORDING_FIELDS) if kind == "decision" else ()
+        )
         for key in _CALLER_FIELDS - {"basis"}:
             if key in item and item[key] is not None:
                 obj[key] = item[key]
@@ -4122,6 +4140,12 @@ class Registry:
         self._apply_source_author(obj, item.get("source_author"), actor)
         if isinstance(obj["alternatives"], str):
             obj["alternatives"] = [obj["alternatives"]]
+        if kind == "decision":
+            pair = plain_text.validate(item)
+            if pair:
+                obj.update(pair)
+            elif previous_wording != tuple(obj[key] for key in plain_text.WORDING_FIELDS):
+                obj.update(plain_title="", plain_summary="")
         if not obj["repo"]:
             obj["scope"] = "org"
         self._validate(obj)

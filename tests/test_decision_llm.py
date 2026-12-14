@@ -52,6 +52,8 @@ class FakeProvider(KoryProvider):
                     {
                         "id": p["id"],
                         "is_decision": "Ordinary" not in p["text"],
+                        "plain_title": "Keep the format people can use",
+                        "plain_summary": "Use a layout that works with the older format.",
                         "statement": "Use the compatible layout."
                         if "Ordinary" not in p["text"]
                         else "",
@@ -143,7 +145,7 @@ def test_fallback_rows_record_the_serving_model_and_keep_the_requested_key(tmp_p
         (
             "sample",
             decision_llm.passage_hash(legacy.text),
-            classifier._cache_version,
+            "3+model-fallback",
             "test/pinned",
             json.dumps(
                 {
@@ -158,6 +160,7 @@ def test_fallback_rows_record_the_serving_model_and_keep_the_requested_key(tmp_p
         ),
     )
     assert [c.statement for c in classifier.classify([legacy])] == ["Use Z."]
+    assert classifier.classify([legacy])[0].plain_summary == ""
     assert len(provider.calls) == 1
 
 
@@ -173,6 +176,48 @@ def test_invalid_quote_is_rejected_and_rejection_is_cached(tmp_path):
         "non_verbatim"
         in reg.db.execute("SELECT result_json FROM registry_decision_classifications")[0][0]
     )
+
+
+@pytest.mark.parametrize(
+    "bad_pair",
+    [
+        {"plain_title": "x" * 71},
+        {"plain_title": "Two\nlines"},
+        {"plain_summary": "x" * 321},
+        {"plain_summary": "Keep the existing release schedule."},
+        {"plain_summary": "Shared blue markers appear."},
+    ],
+)
+def test_invalid_plain_wording_leaves_both_decisions_in_the_batch(tmp_path, bad_pair):
+    class MixedProvider(FakeProvider):
+        async def respond(self, request):
+            response = await super().respond(request)
+            payload = json.loads(response["text"])
+            payload["results"][0]["quote"] = "Keep the existing release schedule."
+            payload["results"][0].update(bad_pair)
+            return response | {"text": json.dumps(payload)}
+
+    provider = MixedProvider()
+    classifier = DecisionClassifier(
+        registry(tmp_path), corpus_id="sample", model="test/pinned", provider=provider
+    )
+    texts = [
+        "Keep the existing release schedule. The shared blue markers appear in every form.",
+        "Retain archived files for one year.",
+    ]
+    passages = [Passage(0, len(text), text) for text in texts]
+
+    decisions = classifier.classify(passages)
+    assert [decision.quote for decision in decisions] == [
+        "Keep the existing release schedule.",
+        texts[1],
+    ]
+    assert decisions[0].plain_title == decisions[0].plain_summary == ""
+    assert decisions[1].plain_title == "Keep the format people can use"
+    assert decisions[1].plain_summary == "Use a layout that works with the older format."
+    assert classifier.classify(passages) == decisions
+    assert len(provider.calls) == 1
+    assert len(provider.calls[0]) == 2
 
 
 def test_malformed_output_is_not_cached_and_fails_closed(tmp_path):
@@ -694,6 +739,8 @@ class FakeStandardProvider:
                 "id": p["id"],
                 "is_decision": True,
                 "statement": "Use the compatible layout.",
+                "plain_title": "Keep the format people can use",
+                "plain_summary": "Use a layout that works with the older format.",
                 "quote": p["text"],
                 "rationale": "The passage records an adopted trade-off.",
                 "confidence": 0.9,

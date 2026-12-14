@@ -442,6 +442,8 @@ class Candidate:
     extractor_model: str = ""
     extractor_name: str = ""
     extractor_version: str = ""
+    plain_title: str = ""
+    plain_summary: str = ""
 
 
 def extract_decisions(text: str) -> list[Candidate]:
@@ -598,6 +600,7 @@ def materialize(
     ``touch_text`` names paths and concepts to attach. It does not replace
     the stored quote.
     """
+    from mira.registry import plain_text, wording
     from mira.registry.attribution import tool_attribution
     from mira.registry.authority import classify
     from mira.registry.model import Actor
@@ -663,6 +666,7 @@ def materialize(
             registry._write(obj)
 
     ids: list[str] = []
+    plain_by_id: dict[str, dict[str, str]] = {}
     for cand in candidates:
         decision_time = occurred_at
         stated_date = re.search(
@@ -848,6 +852,9 @@ def materialize(
         else:
             counts["by_agent"] += 1
         ids.append(oid)
+        plain = {"plain_title": cand.plain_title, "plain_summary": cand.plain_summary}
+        if any(plain.values()):
+            plain_by_id[oid] = plain
         summary = cand.statement.strip()
         if human_statement and summary and summary != cand.quote.strip():
             [summary_res] = registry.import_items(
@@ -878,8 +885,21 @@ def materialize(
                 )
                 counts["by_agent"] += 1
                 ids.append(summary_res["object_id"])
+                if any(plain.values()):
+                    plain_by_id[summary_res["object_id"]] = plain
     # Whose words each stored text is, now that its author and evidence are written.
-    from mira.registry.wording import classify_ids
-
-    classify_ids(registry.db, ids, force=True)
+    wording.classify_ids(registry.db, ids, force=True)
+    # Validate in the import page after the original wording, attribution and
+    # evidence are in place. Failure leaves the created decision eligible for
+    # backfill. Direct import callers still reject an invalid supplied pair.
+    for oid, fields in plain_by_id.items():
+        try:
+            pair = plain_text.for_record(registry.db, registry.get(oid), fields)
+        except RegistryError:
+            continue
+        registry.db.execute(
+            "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? "
+            "WHERE id = ? AND plain_title = '' AND plain_summary = ''",
+            (pair["plain_title"], pair["plain_summary"], oid),
+        )
     return ids

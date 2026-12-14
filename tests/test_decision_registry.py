@@ -1024,6 +1024,8 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
     names = {t["name"] for t in rpc(mcp_client, agent, "tools/list").json()["result"]["tools"]}
     assert names == {
         "put_decision",
+        "list_missing_plain_summaries",
+        "set_decision_plain_summary",
         "search_decisions",
         "get_live_decisions",
         "get_pair_comparisons",

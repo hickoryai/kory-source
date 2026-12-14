@@ -78,6 +78,8 @@ class Router:
                                 "id": item["id"],
                                 "is_decision": True,
                                 "statement": "Use the selected option.",
+                                "plain_title": "Keep the format people can use",
+                                "plain_summary": "Use a layout that works with the older format.",
                                 "quote": item["text"],
                                 "rationale": "The passage records an adopted choice.",
                                 "confidence": 0.8,

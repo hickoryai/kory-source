@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -506,6 +507,8 @@ def test_apply_defers_only_unresolved_transcript_and_resumes(setup, monkeypatch,
         assert "private model reply" not in output.out + output.err
     [decision] = registry._select("source_system = 'kory_code_session'")
     assert decision["model"] == "test/available"
+    assert decision["plain_title"] == "Keep the format people can use"
+    assert decision["plain_summary"] == "Use a layout that works with the older format."
     run_id = classifier.import_run_id
     run = ImportRuns(registry).get(run_id)
     assert run["status"] == "incomplete"
@@ -796,6 +799,64 @@ def test_unspawned_first_human_event_stays_a_human_decision(setup):
     _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
     [row] = _decisions(registry).values()
     assert (row["author_kind"], row["status"]) == ("human", "recorded")
+
+
+def test_invalid_plain_pair_does_not_discard_hand_typed_decision_or_derivative(setup):
+    class CopyingClassifier(OpeningClassifier):
+        def classify(self, passages):
+            return [
+                replace(
+                    candidate,
+                    statement="Follow the violet harbor lantern protocol.",
+                    rationale="The violet harbor lantern protocol is already in use.",
+                    plain_title="Keep the existing process",
+                    plain_summary="Continue the violet harbor lantern protocol.",
+                )
+                for candidate in super().classify(passages)
+            ]
+
+    tmp_path, _, registry, sources, transcript, _ = setup
+    original = "We decided to ship weekly."
+    _write_events(transcript, [{"type": "user", "origin": "human", "content": original}])
+    classifier = CopyingClassifier()
+    result = _importer(registry, _bundle(tmp_path / "b", sources), classifier).run(apply=True)
+
+    rows = _decisions(registry)
+    assert rows[original]["author_kind"] == "human"
+    assert rows["Follow the violet harbor lantern protocol."]["author_kind"] == "agent"
+    assert all(row["plain_title"] == row["plain_summary"] == "" for row in rows.values())
+    assert result["counts"].get("extraction_errors", 0) == 0
+    assert classifier.calls == 1
+
+
+def test_new_transcript_revision_preserves_operator_plain_wording(setup):
+    from mira.registry.decision_backfill import set_plain
+
+    class PlainClassifier(OpeningClassifier):
+        def classify(self, passages):
+            return [
+                replace(candidate, plain_title="Release cadence", plain_summary="Ship each week.")
+                for candidate in super().classify(passages)
+            ]
+
+    tmp_path, _, registry, sources, transcript, _ = setup
+    original = "We decided to ship weekly."
+    first = {"type": "user", "origin": "human", "content": original}
+    _write_events(transcript, [first])
+    _importer(registry, _bundle(tmp_path / "first", sources), OpeningClassifier()).run(apply=True)
+    [decision] = _decisions(registry).values()
+    operator_pair = {"plain_title": "Weekly releases", "plain_summary": "Release every week."}
+    set_plain(registry, rp.operator(), decision["id"], operator_pair)
+
+    _write_events(transcript, [first, first | {"content": original + " That is our plan."}])
+    classifier = PlainClassifier()
+    result = _importer(registry, _bundle(tmp_path / "second", sources), classifier).run(apply=True)
+
+    assert classifier.calls == 1
+    assert result["counts"]["stored_evidence"] == result["counts"]["duplicate_candidates"] == 1
+    [replayed] = _decisions(registry).values()
+    assert replayed["id"] == decision["id"]
+    assert {key: replayed[key] for key in operator_pair} == operator_pair
 
 
 def test_an_offered_option_is_a_prompt_answer_and_typed_text_is_the_persons_own(setup):

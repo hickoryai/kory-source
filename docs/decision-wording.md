@@ -19,13 +19,35 @@ Migration `017_decision_wording.sql` adds four columns to `registry_decisions`:
 
 | Column | Meaning |
 | --- | --- |
-| `plain_title`, `plain_summary` | What the decision is, in plain words. Empty until a server-side writer fills them; callers of `put_decision` and imports cannot set them. Written plain text is still scrubbed of people's words. |
+| `plain_title`, `plain_summary` | What the decision is, in plain words. The creating session sends both with `put_decision`. LLM extractors return both with the extracted decision. Written plain text is still scrubbed of people's words. |
 | `wording_source` | `hand_typed`, `prompt_answer` or `bot_steering`. Empty means not classified yet. An empty value reads as `hand_typed` with no typist, which nobody may read. |
 | `typed_by` | The typist of a `hand_typed` record, in lower case. Returned only to that person. |
 
 Until a plain title and summary are written, others see
 `A decision recorded on <date>` and `A plain summary has not been written yet.`
 They never see the hand-typed wording instead.
+
+## Writing and filling plain wording
+
+Send `plain_title` and `plain_summary` alongside the existing decision fields.
+Use one line and at most 70 characters for the title and at most 320 characters
+for the summary. Paraphrase the decision without copying four consecutive words
+of its hand-typed wording. A supplied pair must pass validation for the write
+to succeed. Older clients can omit the pair.
+
+Registry import operators can fill missing summaries through two MCP tools.
+The registry JWT issuer must sign a subject that the deployment lists under
+`import_operators`. Repository-scoped tokens cannot call these tools.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `list_missing_plain_summaries` | Optional `after` cursor and integer `limit` from 1 to 50 (default 50) | Items in decision ID order with `id`, `wording_source`, `original_wording`, `plain_title` and `plain_summary`. Pass back `next_cursor` as `after` to continue. A null cursor ends the walk. |
+| `set_decision_plain_summary` | `decision_id`, `plain_title` and `plain_summary` | Fills the pair against the current original wording. An identical retry succeeds. |
+
+These tools cover the admitted corpus and decisions created directly in the
+registry on the same deployment. Only the operator list returns the original
+hand-typed wording for this backfill. The setter leaves the original fields and
+their visibility unchanged.
 
 ## Who reads a person's words
 
