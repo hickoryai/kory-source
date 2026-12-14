@@ -1577,15 +1577,33 @@ def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(source
     stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
     sender = source.token("human", "person-a@example.com")
     reg = register(source, full, session_id="ro-ack")
+    polled = threading.Event()
+    stream_poll = source.net.stream_poll
+
+    def poll_and_signal(*args, **kwargs):
+        try:
+            return stream_poll(*args, **kwargs)
+        finally:
+            polled.set()
+
+    monkeypatch.setattr(source.net, "stream_poll", poll_and_signal)
     with source.stream(stream_tok, "ro-ack", reg["lease"]) as ws:
         assert receive_within(ws, 5)["type"] == "ready"
-        # Queued, but not delivered: no wake-up, and the next poll is 30 s away.
+        # The first poll found an empty inbox. The next is 30 s away and a send
+        # no longer wakes the stream, so the message below stays undelivered.
+        assert polled.wait(5)
         monkeypatch.setattr(source.net.notifier, "notify", lambda session_id: None)
         unseen = source.ok(sender, "send_agent_message", to="ro-ack", body="not yet sent")
         ws.send_json({"type": "ack", "message_id": unseen["id"], "outcome": "accepted"})
         refused = receive_within(ws, 5)
         assert refused["type"] == "error" and refused["message_id"] == unseen["id"]
         assert "only messages this stream delivered" in refused["error"]
+        # Malformed ids are refused the same way and the stream stays open.
+        for bad in ([unseen["id"]], {"id": unseen["id"]}, None, 7):
+            ws.send_json({"type": "ack", "message_id": bad, "outcome": "accepted"})
+            assert receive_within(ws, 5)["type"] == "error"
+        ws.send_json({"type": "ping"})
+        assert receive_within(ws, 5)["type"] == "pong"
     status = source.ok(sender, "get_agent_message_status", message_ids=[unseen["id"]])
     assert status["items"][0]["status"] == "queued"
     # A new connection delivers it; then it can be acknowledged, more than once.
@@ -1595,6 +1613,15 @@ def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(source
         for _ in range(2):
             ws.send_json({"type": "ack", "message_id": unseen["id"], "outcome": "accepted"})
             assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+
+
+def test_a_receive_only_stream_forgets_settled_deliveries_past_the_limit(monkeypatch):
+    monkeypatch.setattr(agent_stream, "SETTLED_KEPT", 2)
+    delivered = dict.fromkeys(["s1", "q1", "s2", "s3", "q2", "s4"])
+    agent_stream._trim_delivered(delivered, {"q1", "q2"})
+    assert list(delivered) == ["q1", "s3", "q2", "s4"]  # every queued, the 2 latest settled
+    agent_stream._trim_delivered(delivered, set())
+    assert list(delivered) == ["q2", "s4"]
 
 
 def test_a_receive_only_stream_renews_its_session_with_heartbeats(source, monkeypatch):

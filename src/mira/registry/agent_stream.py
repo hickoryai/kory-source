@@ -80,12 +80,23 @@ CLOSE_ENDED = 4410
 FRAME_QUEUE = 32
 FRAME_BATCH = 8
 SEND_TIMEOUT_SECONDS = 10.0
+# A receive-only stream remembers what it delivered so it acknowledges only
+# that: every delivered message still queued, plus this many settled ones so a
+# repeated ack still gets the stored outcome. Trimmed at each poll.
+SETTLED_KEPT = 1000
 _DISCONNECTED = object()
 _NOT_JSON = object()
 
 
 class _TokenExpired(Exception):
     """The token expired before or during a write."""
+
+
+def _trim_delivered(delivered: dict[str, None], queued: set[str]) -> None:
+    """Keep delivered ids still queued and the ``SETTLED_KEPT`` latest settled ones."""
+    settled = [message_id for message_id in delivered if message_id not in queued]
+    for message_id in settled[: max(0, len(settled) - SETTLED_KEPT)]:
+        del delivered[message_id]
 
 
 def _close_for(exc: Exception) -> tuple[int, str]:
@@ -102,7 +113,7 @@ async def _handle_frame(
     session_id: str,
     lease: str,
     raw: Any,
-    delivered: set[str] | None = None,
+    delivered: dict[str, None] | None = None,
 ) -> dict | None:
     """Answer one client frame. Returns the message an ``ack`` settled, if any.
 
@@ -119,11 +130,12 @@ async def _handle_frame(
     if kind != "ack":
         await send({"type": "error", "error": f"unknown frame type {kind!r}"})
         return None
-    if delivered is not None and raw.get("message_id") not in delivered:
+    message_id = raw.get("message_id")
+    if delivered is not None and not (isinstance(message_id, str) and message_id in delivered):
         await send(
             {
                 "type": "error",
-                "message_id": raw.get("message_id"),
+                "message_id": message_id,
                 "error": "a receive-only token acknowledges only messages this stream delivered",
             }
         )
@@ -158,7 +170,7 @@ async def agent_stream(ws: WebSocket) -> None:
         await ws.close(code=1008)
         return
     # A receive-only token acknowledges only what this connection delivered.
-    stream_delivered: set[str] | None = set() if is_receive_only(claims) else None
+    stream_delivered: dict[str, None] | None = {} if is_receive_only(claims) else None
     session_id = ws.headers.get(SESSION_HEADER, "").strip()
     lease = ws.headers.get(LEASE_HEADER, "").strip()
     net = get_network()
@@ -297,6 +309,8 @@ async def agent_stream(ws: WebSocket) -> None:
                     # Forget messages no longer queued (acknowledged anywhere, or expired).
                     queued = set(step["queued"])
                     sent &= queued
+                    if stream_delivered is not None:
+                        _trim_delivered(stream_delivered, queued)
                     pending = list(step["messages"])
                 elif pending:
                     # Resuming a batch selected earlier: the lease and the session
@@ -317,7 +331,7 @@ async def agent_stream(ws: WebSocket) -> None:
                     await send({"type": "message", "message": message})
                     sent.add(message["id"])
                     if stream_delivered is not None:
-                        stream_delivered.add(message["id"])
+                        stream_delivered[message["id"]] = None
                     delivered += 1
             except RegistryError as exc:  # fenced, ended, or no longer this caller's
                 close = _close_for(exc)
