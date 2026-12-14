@@ -664,3 +664,29 @@ def test_plan_reports_rows_pending_after_the_checkpoint(registry, spans):
     report = pb.plan(registry, rp.operator(), max_records=10)
     assert report["missing"] == 3 and report["pending_after_checkpoint"] == 2
     _no_ids(report, ids)
+
+
+def test_checkpoint_is_read_once_so_an_interleaved_run_cannot_move_it_back(
+    registry, spans, monkeypatch
+):
+    ids = sorted(_decisions(registry, 4))
+    imports.record_cursor(registry, pb.CURSOR_SOURCE, rp.CORPUS, watermark=1, cursor=ids[0])
+    real = pb.read_checkpoint
+    reads: list = []
+
+    def interleaved(reg, corpus):
+        value = real(reg, corpus)
+        reads.append(value)
+        # Another run advances the shared checkpoint right after this read.
+        imports.record_cursor(reg, pb.CURSOR_SOURCE, corpus, watermark=2, cursor=ids[2])
+        return value
+
+    monkeypatch.setattr(pb, "read_checkpoint", interleaved)
+    seen: list = []
+    report = _apply(registry, _vertex(lambda b: httpx.Response(200, json=_reply()), seen=seen))
+    assert reads == [ids[0]]  # Exactly one read per run.
+    # This run started after ids[0]; its compare-and-set expects ids[0], sees the
+    # other run's ids[2], and stops without moving the checkpoint backwards.
+    assert report["refused"] == "concurrent_run"
+    assert len(seen) == 1
+    assert real(registry, rp.CORPUS) == ids[2]

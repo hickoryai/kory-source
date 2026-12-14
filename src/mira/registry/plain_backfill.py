@@ -538,8 +538,9 @@ async def apply(
     complete = False
     try:
         corpus = decision_backfill.authorize(access)
-        cursor = "" if from_start else read_checkpoint(registry, corpus)
+        # One read: the starting cursor and the compare-and-set value must agree.
         stored = read_checkpoint(registry, corpus)
+        cursor = "" if from_start else stored
         for _ in range(max_records):
             # A fresh metadata token per call; the server refreshes it before expiry.
             token = token_source()
