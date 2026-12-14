@@ -89,9 +89,13 @@ used for permissions is resolved again against the current accounts.
   then its principal can still re-register it. Once pruned, nobody can
   register it again, including with a pinned token. Retention never deletes
   an address the server did not issue, so a pinned or chosen address of any
-  other form stays bound to its principal. A caller holds at most 10,000 addresses at a time; past
-  that, registering a new address is refused and re-registering one it holds
-  still works.
+  other form stays bound to its principal. A caller holds at most 10,000 addresses at a time.
+  At that cap, a new address first takes the place of the caller's
+  longest-ended issued addresses that no stored message names; those are
+  deleted at once, as pruning would, and can never be registered again. Only
+  when every held address is live, chosen, pinned or named by a message is a
+  new address refused. Re-registering an address the caller holds always
+  works.
 
 ## Receive stream
 

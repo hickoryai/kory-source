@@ -1018,6 +1018,57 @@ def test_retained_addresses_are_cleared_once_bounded_and_released(source, monkey
     assert source.net._get_session("kept") is not None
 
 
+def test_ended_issued_addresses_never_lock_a_caller_out(source, monkeypatch):
+    """HAI-15414: the cap bounds addresses held at a time, not addresses ever issued.
+
+    Ended server-issued addresses used to count until their 90-day reservation
+    ran out, so a caller that ended enough sessions could never register again.
+    """
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 4)
+    tok = source.token("agent", "agent-r", owner="person@example.com")
+    ended = []
+    for _ in range(4):
+        issued = register(source, tok)
+        source.ok(
+            tok, "close_agent_session", session_id=issued["session_id"], lease=issued["lease"]
+        )
+        ended.append(issued["session_id"])
+        source.clock.now += 1
+    # The cap is full of ended issued addresses: a new session still registers,
+    # and the longest-ended one makes room for it.
+    fresh = register(source, tok)
+    assert fresh["session_id"] not in ended
+    assert source.net._get_session(ended[0]) is None
+    # A reclaimed address is never registrable again; the others re-register.
+    assert "issued by the server" in source.err(tok, "register_agent_session", session_id=ended[0])
+    assert register(source, tok, session_id=ended[1])["epoch"] == 2
+
+    # An address a message names is kept, so its sender can still read the status.
+    sent = source.ok(tok, "send_agent_message", to=fresh["session_id"], body="hello")
+    source.ok(tok, "close_agent_session", session_id=fresh["session_id"], lease=fresh["lease"])
+    source.clock.now += 1
+    # A chosen address makes room the same way: ended[2] is the longest-ended
+    # issued address no message names.
+    register(source, tok, session_id="chosen")
+    assert source.net._get_session(ended[2]) is None
+    for kept in (ended[1], ended[3], fresh["session_id"], "chosen"):
+        assert source.net._get_session(kept) is not None
+    assert source.ok(tok, "get_agent_message_status", message_ids=[sent["id"]])
+
+    # Live, chosen and message-named addresses are never reclaimed: with only
+    # those held, a new address is refused.
+    register(source, tok, session_id=ended[3])
+    assert "too many session addresses" in source.err(tok, "register_agent_session")
+    assert "too many session addresses" in source.err(
+        tok, "register_agent_session", session_id="another-chosen"
+    )
+    # Another caller's addresses are its own: it registers, and nothing of ours goes.
+    other = source.token("agent", "agent-o", owner="other@example.com")
+    assert register(source, other)["session_id"].startswith(agent_network.GENERATED_PREFIX)
+    for kept in (ended[1], ended[3], fresh["session_id"], "chosen"):
+        assert source.net._get_session(kept) is not None
+
+
 def test_repository_scoped_credentials_cannot_use_the_agent_network(source):
     scoped = source.token("agent", "agent-k", owner="person@example.com", repos=["example/service"])
     assert "repository-scoped" in source.err(scoped, "find_agent_sessions")
@@ -1558,5 +1609,18 @@ def test_core_flow_on_a_database_server(kind):
             assert (
                 net.status(person, {"message_ids": [late["id"]]})["items"][0]["status"] == "expired"
             )
+            # At the cap, a new address reclaims the longest-ended issued one (HAI-15414).
+            capped = Actor("agent", "agent-c", "example-model-1", owner="owner@example.com")
+            issued = []
+            for _ in range(2):
+                reg = net.register(capped, {})
+                net.close(capped, {"session_id": reg["session_id"], "lease": reg["lease"]})
+                issued.append(reg["session_id"])
+                clock.now += 1
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+                net.register(capped, {})
+            assert net._get_session(issued[0]) is None
+            assert net._get_session(issued[1]) is not None
         finally:
             db.close()
