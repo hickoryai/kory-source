@@ -77,9 +77,7 @@ PRUNE_INTERVAL_SECONDS = 600.0
 # server issued is recorded as such and deleted this long after its session
 # ended. Issued addresses use GENERATED_PREFIX, which no caller or token can
 # claim in any letter case, so a deleted one can never be registered again. A principal holds at
-# most MAX_ADDRESSES_PER_PRINCIPAL addresses at a time: at the cap, a new address
-# first reclaims the principal's longest-ended issued addresses that no message
-# names, so ended sessions never lock a caller out.
+# most MAX_ADDRESSES_PER_PRINCIPAL addresses at a time.
 GENERATED_PREFIX = "s-"
 ADDRESS_RESERVATION_SECONDS = 90 * 24 * 3600.0
 MAX_ADDRESSES_PER_PRINCIPAL = 10_000
@@ -461,36 +459,6 @@ class AgentNetwork:
             return f"{GENERATED_PREFIX}{uuid.uuid4().hex}"
         return _address(requested)
 
-    def _reclaim(self, principal: str, count: int) -> int:
-        """Delete up to ``count`` of this principal's longest-ended issued addresses.
-
-        Called under the lock when the principal is at its cap, so the cap
-        bounds addresses held at a time rather than addresses issued in the
-        reservation window. Only server-issued addresses that ended and that
-        no message names are taken: nobody can register one again, and a
-        message's status stays readable. Live and chosen addresses are kept.
-        """
-        rows = self.db.execute(
-            "SELECT id FROM registry_agent_sessions WHERE principal_key = ? "
-            "AND principal = ? AND server_issued = 1 AND status <> 'live' AND id NOT IN "
-            "(SELECT recipient_session FROM registry_agent_messages) "
-            "ORDER BY ended_at, id LIMIT ?",
-            (principal_key(principal), principal, count),
-        )
-        ids = [r[0] for r in rows]
-        if ids:
-            self.db.execute(
-                "DELETE FROM registry_agent_sessions WHERE id IN "
-                f"({', '.join('?' * len(ids))}) AND status <> 'live'",
-                tuple(ids),
-            )
-            logger.info(
-                "agent network: reclaimed %d ended issued address(es) at the cap for %s",
-                len(ids),
-                principal_key(principal)[:12],
-            )
-        return len(ids)
-
     def register(self, actor: Actor, args: dict) -> dict:
         """Register or re-register a session. Returns its address and a new lease.
 
@@ -528,10 +496,7 @@ class AgentNetwork:
                     "WHERE principal_key = ? AND principal = ?",
                     (principal_key(principal), principal),
                 )[0][0]
-                held = int(held)
-                if held >= MAX_ADDRESSES_PER_PRINCIPAL:
-                    held -= self._reclaim(principal, held - MAX_ADDRESSES_PER_PRINCIPAL + 1)
-                if held >= MAX_ADDRESSES_PER_PRINCIPAL:
+                if int(held) >= MAX_ADDRESSES_PER_PRINCIPAL:
                     raise RegistryError(
                         "this caller holds too many session addresses; "
                         "register an address it already holds"
