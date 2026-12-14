@@ -3,8 +3,9 @@ import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { registryApi, type RegistryDetail, type RegistryObject } from "@/lib/api/registry"
-import { seenDecision } from "@/lib/decision-seen"
+import { useAuth } from "@/lib/auth"
 import {
+  type DecisionPreview,
   PENDING_SUMMARY,
   STATUS_LABELS,
   decidedAt,
@@ -137,19 +138,46 @@ function historyLine(node: RegistryObject, isCurrent: boolean): string {
 /** One record: what it says, who decided it and when, its history, code and PRs, and its actions. */
 export function DecisionDetail({
   objectId,
+  preview,
   isAdmin,
   onChanged,
   className,
 }: {
   objectId: string
+  /** The clicked row's plain words (``previewOf``), shown until the record loads. */
+  preview?: DecisionPreview
   isAdmin: boolean
   /** Called after a confirm or retire succeeds. */
   onChanged: () => void
   className?: string
 }) {
-  const detail = useAsync(() => registryApi.detail(objectId), [objectId])
+  const { user } = useAuth()
+  const userId = user?.id ?? null
+  // Each response is kept with the account and id it was read for, and shown
+  // only while both still match: ``useAsync`` keeps its last data while the
+  // next request loads, and a sign-in can change the account without a reload.
+  const readFor = `${userId}:${objectId}`
+  const detailRun = useAsync(
+    async () => ({ readFor, obj: await registryApi.detail(objectId) }),
+    [readFor],
+  )
   // The history loads beside the record; the summary never waits for it.
-  const chain = useAsync(() => registryApi.chain(objectId), [objectId])
+  const chainRun = useAsync(
+    async () => ({ readFor, nodes: await registryApi.chain(objectId) }),
+    [readFor],
+  )
+  const current = detailRun.data?.readFor === readFor
+  const detail = {
+    data: current ? detailRun.data!.obj : null,
+    loading: detailRun.loading || (!current && !detailRun.error),
+    error: detailRun.loading ? null : detailRun.error,
+  }
+  const chainCurrent = chainRun.data?.readFor === readFor
+  const chain = {
+    data: chainCurrent ? chainRun.data!.nodes : null,
+    loading: chainRun.loading || (!chainCurrent && !chainRun.error),
+    error: chainRun.loading ? null : chainRun.error,
+  }
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
 
@@ -184,19 +212,23 @@ export function DecisionDetail({
     }
   }
 
-  // The row the list already showed, until the full record arrives.
-  const seen = detail.loading ? seenDecision(objectId) : undefined
+  // The row the list already showed, until the full record arrives: only for
+  // the account that read it, and only its plain words.
+  const seen =
+    detail.loading && !detail.error && preview && preview.userId === userId && preview.obj.id === objectId
+      ? preview.obj
+      : undefined
   if (detail.loading && !seen) {
     return <Card className={cn("p-4 text-sm text-muted-foreground", className)}>Loading…</Card>
   }
-  if (!seen && (detail.error || !detail.data)) {
+  if (!seen && !detail.data) {
     return <Card className={cn("p-4 text-sm text-destructive", className)}>{detail.error ?? "Not found"}</Card>
   }
   const obj: RegistryObject & Partial<RegistryDetail> = detail.data ?? (seen as RegistryObject)
   const loaded = Boolean(detail.data)
   // A decision says what it is in plain words, then shows one original wording.
   // Other kinds (and a server without plain text) keep their summary and body.
-  const plain = obj.wording !== undefined
+  const plain = obj.wording !== undefined || obj.plain_title_written !== undefined
   const summaryPending = plain && obj.plain_summary_written === false
   const said = plain ? (summaryPending ? "" : obj.plain_summary) : obj.summary || obj.body
   const extra = !plain && obj.summary && obj.body && obj.body !== obj.summary ? obj.body : ""

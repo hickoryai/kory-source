@@ -129,8 +129,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the index updates only the rows that changed, is built once at startup, and
   is rebuilt in the background. With 110,000 synthetic decisions on SQLite,
   opening a decision right after a write dropped from 6.4s to 0.26s, and a
-  warm open from 0.29s to 0.10s. A clicked row's title and summary show while
-  the full record loads.
+  warm open from 0.29s to 0.10s. Updates add new counts before removing old
+  ones, so a reader scrubbing mid-update still hides every private run. A
+  clicked row's plain title and summary show while the full record loads. They
+  are passed in by the page for the signed-in account only, carry no original
+  wording, and are never reused after a different account signs in.
 - **A missing plain summary is marked, not shown as one.** Decisions carry
   `plain_title_written` and `plain_summary_written`. The dashboard shows
   "Plain summary not written yet" instead of a dated placeholder, a bot's

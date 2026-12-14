@@ -285,8 +285,14 @@ def _hand_runs(typed_by: Any, source: Any, texts: list[Any]) -> tuple[str, froze
 class _HandState:
     """The hand-typed rows and, for each word run, how many rows of each typist hold it.
 
-    ``runs`` maps a run to a ``{typist: count}`` dict that is replaced, never
-    changed in place, so readers can look runs up while a writer updates it.
+    Readers look runs up with no lock while one writer (holding
+    ``_INDEX_LOCK``) applies changes, so every state a reader can see must
+    hide every run that is private both before and after the change:
+
+    - ``runs`` maps a run to a ``{typist: count}`` dict that is replaced, never
+      changed in place, so a reader sees a whole dict, old or new;
+    - ``apply`` adds every new count before it takes any old one away, so a
+      run held before and after the change is never missing in between.
     """
 
     stamp: tuple = ()
@@ -295,29 +301,39 @@ class _HandState:
     rows: dict[str, tuple[tuple, str, frozenset]] = field(default_factory=dict)
     runs: dict[tuple[str, ...], dict[str, int]] = field(default_factory=dict)
 
-    def add(self, row_id: str, sig: tuple, who: str, runs: frozenset) -> None:
-        self.drop(row_id)
-        self.rows[row_id] = (sig, who, runs)
-        for run in runs:
-            held = self.runs.get(run)
-            self.runs[run] = {who: 1} if held is None else {**held, who: held.get(who, 0) + 1}
+    def apply(self, fresh: list[tuple[str, tuple, str, frozenset]], gone: Iterable[str]) -> None:
+        """Rows read again (``(id, signature, typist, runs)``) and rows that left the hand set."""
+        old: list[tuple[str, frozenset]] = []
+        for row_id, sig, who, runs in fresh:
+            for run in runs:
+                self._count(run, who, 1)
+            previous = self.rows.get(row_id)
+            if previous is not None:
+                old.append((previous[1], previous[2]))
+            self.rows[row_id] = (sig, who, runs)
+        fresh_ids = {r[0] for r in fresh}
+        for row_id in gone:
+            if row_id in fresh_ids:
+                continue
+            previous = self.rows.pop(row_id, None)
+            if previous is not None:
+                old.append((previous[1], previous[2]))
+        # Only now, with every new count in place, do old counts go.
+        for who, runs in old:
+            for run in runs:
+                self._count(run, who, -1)
 
-    def drop(self, row_id: str) -> None:
-        old = self.rows.pop(row_id, None)
-        if old is None:
-            return
-        _, who, runs = old
-        for run in runs:
-            held = dict(self.runs.get(run) or {})
-            left = held.get(who, 0) - 1
-            if left > 0:
-                held[who] = left
-            else:
-                held.pop(who, None)
-            if held:
-                self.runs[run] = held
-            else:
-                self.runs.pop(run, None)
+    def _count(self, run: tuple[str, ...], who: str, step: int) -> None:
+        held = dict(self.runs.get(run) or {})
+        left = held.get(who, 0) + step
+        if left > 0:
+            held[who] = left
+        else:
+            held.pop(who, None)
+        if held:
+            self.runs[run] = held
+        else:
+            self.runs.pop(run, None)
 
 
 class HandRuns:
@@ -421,10 +437,8 @@ def _catch_up(db: Any, stamp: tuple) -> _HandState:
             if _INDEX.get(db) is not state or state.version != version:
                 continue  # another reader changed the index first: compare again
             # Rows gone, reclassified, or changed again before they were read.
-            for row_id in set(known) - set(listed) | set(changed) - {r[0] for r in fresh}:
-                state.drop(row_id)
-            for row_id, sig, who, runs in fresh:
-                state.add(row_id, sig, who, runs)
+            gone = set(known) - set(listed) | set(changed) - {r[0] for r in fresh}
+            state.apply(fresh, gone)
             state.stamp = stamp
             state.version += 1
             return state

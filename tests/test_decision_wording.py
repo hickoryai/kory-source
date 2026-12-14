@@ -938,3 +938,59 @@ def test_written_ignores_hidden_markers_and_punctuation():
     assert written("x", HIDDEN) is False
     assert written("x", f" {HIDDEN}. ") is False
     assert written("x", f"Keep {HIDDEN} weekly") is True
+
+
+class _WatchedRuns(dict):
+    """The index's run map, calling ``hook`` after every change a writer makes."""
+
+    hook = staticmethod(lambda: None)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.hook()
+
+    def pop(self, *args):
+        out = super().pop(*args)
+        self.hook()
+        return out
+
+
+def test_an_index_update_never_lets_a_reader_see_private_words_mid_change(world):
+    """A reader scrubbing while a writer updates a row still hides that row's words.
+
+    Every intermediate state of the shared index is checked: the private quote
+    is hidden before, during (after each single change) and after the update.
+    """
+    reg = world["reg"]
+    private = "Only the typist may read the saffron gateway rollout order here."
+    row = reg._blank("decision", PERSON)
+    row.update(title="Rollout order", body=private, wording_source=HAND_TYPED, typed_by=TYPIST)
+    reg._write(row, insert=True)
+    bot_text = f"The agent noted that {private.lower()}"
+    nobody = Viewer()
+    assert CANARY not in scrub(bot_text, index=hand_index(reg.db, nobody))
+    assert "saffron gateway" not in scrub(bot_text, index=hand_index(reg.db, nobody))
+
+    state = wording._INDEX[reg.db]
+    watched = _WatchedRuns(state.runs)
+    state.runs = watched
+    seen = []
+
+    def check():
+        shown = scrub(bot_text, index=wording.HandRuns(state, nobody))
+        seen.append(shown)
+        assert "saffron gateway" not in shown, "private words shown mid-update"
+
+    watched.hook = check
+    # The row changes (same private body, a new rationale): every run is re-counted.
+    reg.db.execute(
+        "UPDATE registry_decisions SET rationale = ?, updated_at = updated_at + 1 WHERE id = ?",
+        ("Picked after the incident review in the spring.", row["id"]),
+    )
+    hand_index(reg.db, nobody)
+    assert seen, "the update changed no runs, so nothing was checked"
+    assert "saffron gateway" not in scrub(bot_text, index=hand_index(reg.db, nobody))
+    # The typist still reads their own words.
+    assert "saffron gateway" in scrub(
+        bot_text, index=hand_index(reg.db, Viewer(frozenset({TYPIST})))
+    )

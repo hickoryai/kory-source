@@ -770,7 +770,9 @@ privacy rules:
 - `wording.py`: the six-word index updates row by row, and `scrub` looks runs
   up without copying the index.
 - `__init__.py`: the index is built at startup.
-- `ui/mira/src/lib/decision-seen.ts` (new): the decision panel shows a clicked
-  row's title and summary while the full record loads.
+- `ui/mira/src/lib/decision-format.ts` (`previewOf`): the decision panel shows a
+  clicked row's plain title and summary while the full record loads. The page
+  that read the row passes it in, for the signed-in account only, with every
+  original-wording field removed.
 - The UI files above mark an unwritten plain title or summary as a
   placeholder.

@@ -7,7 +7,6 @@ import {
   DecisionTitle,
   StatusPill,
 } from "@/components/dashboard/decision-detail"
-import { rememberDecisions } from "@/lib/decision-seen"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -23,6 +22,7 @@ import { useAuth } from "@/lib/auth"
 import {
   STATUS_LABELS,
   decidedAt,
+  previewOf,
   easternDate,
   shortRepo,
 } from "@/lib/decision-format"
@@ -95,7 +95,11 @@ function metaLine(obj: RegistryObject): string {
 }
 
 /** One page of the list, with the offset of the rows it holds. */
-type DecisionPage = Awaited<ReturnType<typeof registryApi.decisions>> & { offset: number }
+type DecisionPage = Awaited<ReturnType<typeof registryApi.decisions>> & {
+  offset: number
+  /** The account the rows were read for. */
+  userId: number | null
+}
 
 const count = (n: number | undefined) => (n ?? 0).toLocaleString("en-US")
 
@@ -141,6 +145,7 @@ export function DecisionsPage() {
   useDocumentTitle("Decisions")
   const { user } = useAuth()
   const isAdmin = Boolean(user?.is_admin)
+  const userId = user?.id ?? null
   const { objectId: routeId } = useParams()
   const navigate = useNavigate()
 
@@ -197,7 +202,7 @@ export function DecisionsPage() {
   const steppedBack = useRef<{ key: string; page: DecisionPage } | null>(null)
   const page = useAsync(async () => {
     const run = ++pageRun.current
-    const key = JSON.stringify([q, status, who, repo, offset, refreshKey])
+    const key = JSON.stringify([q, status, who, repo, offset, refreshKey, userId])
     const stepped = steppedBack.current
     steppedBack.current = null
     if (stepped && stepped.key === key) return stepped.page
@@ -207,28 +212,29 @@ export function DecisionsPage() {
     if (result.items.length === 0 && offset > 0 && result.total > 0) {
       const lastStart = Math.floor((result.total - 1) / PAGE_SIZE) * PAGE_SIZE
       const back = await registryApi.decisions({ ...query, offset: lastStart })
-      const shownPage = { ...back, offset: lastStart }
+      const shownPage = { ...back, offset: lastStart, userId }
       // Move the offset too, so later confirm or retire refreshes
       // fetch this page directly instead of the emptied one first.
       if (run === pageRun.current && lastStart !== offset) {
         steppedBack.current = {
-          key: JSON.stringify([q, status, who, repo, lastStart, refreshKey]),
+          key: JSON.stringify([q, status, who, repo, lastStart, refreshKey, userId]),
           page: shownPage,
         }
         setOffset(lastStart)
       }
       return shownPage
     }
-    return { ...result, offset: result.items.length === 0 ? 0 : offset }
-  }, [q, status, who, repo, offset, refreshKey])
+    return { ...result, offset: result.items.length === 0 ? 0 : offset, userId }
+  }, [q, status, who, repo, offset, refreshKey, userId])
 
-  const items = page.data?.items ?? []
-  // A row's title and summary show the moment it is clicked.
-  rememberDecisions(items)
+  // Rows read for an account other than the one signed in now are not shown.
+  const rowsCurrent = page.data?.userId === (user?.id ?? null)
+  const items = rowsCurrent ? (page.data?.items ?? []) : []
   const total = page.data?.total ?? 0
   // The offset of the rows on screen, which can trail `offset` after a step back.
   const shown = page.data?.offset ?? offset
   const activeId = selectedId ?? items[0]?.id ?? null
+  const activeRow = items.find((obj) => obj.id === activeId)
 
   const filter = (setter: (value: string) => void) => (value: string) => {
     setter(value)
@@ -410,6 +416,7 @@ export function DecisionsPage() {
             <DecisionDetail
               key={`${activeId}:${refreshKey}`}
               objectId={activeId}
+              preview={activeRow ? previewOf(activeRow, userId) : undefined}
               isAdmin={isAdmin}
               onChanged={refresh}
             />
