@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -798,6 +799,34 @@ def test_unspawned_first_human_event_stays_a_human_decision(setup):
     _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
     [row] = _decisions(registry).values()
     assert (row["author_kind"], row["status"]) == ("human", "recorded")
+
+
+def test_invalid_plain_pair_does_not_discard_hand_typed_decision_or_derivative(setup):
+    class CopyingClassifier(OpeningClassifier):
+        def classify(self, passages):
+            return [
+                replace(
+                    candidate,
+                    statement="Follow the violet harbor lantern protocol.",
+                    rationale="The violet harbor lantern protocol is already in use.",
+                    plain_title="Keep the existing process",
+                    plain_summary="Continue the violet harbor lantern protocol.",
+                )
+                for candidate in super().classify(passages)
+            ]
+
+    tmp_path, _, registry, sources, transcript, _ = setup
+    original = "We decided to ship weekly."
+    _write_events(transcript, [{"type": "user", "origin": "human", "content": original}])
+    classifier = CopyingClassifier()
+    result = _importer(registry, _bundle(tmp_path / "b", sources), classifier).run(apply=True)
+
+    rows = _decisions(registry)
+    assert rows[original]["author_kind"] == "human"
+    assert rows["Follow the violet harbor lantern protocol."]["author_kind"] == "agent"
+    assert all(row["plain_title"] == row["plain_summary"] == "" for row in rows.values())
+    assert result["counts"].get("extraction_errors", 0) == 0
+    assert classifier.calls == 1
 
 
 def test_an_offered_option_is_a_prompt_answer_and_typed_text_is_the_persons_own(setup):

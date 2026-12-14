@@ -685,7 +685,7 @@ class DecisionClassifier:
             # The extracted decision is valid on its own. An invalid pair
             # leaves its plain wording empty for operator backfill.
             with suppress(RegistryError):
-                plain = plain_text.validate(result, private=(result["quote"],), required=True)
+                plain = plain_text.validate(result, private=(text,), required=True)
         return plain | {
             key: result[key]
             for key in ("is_decision", "statement", "quote", "rationale", "confidence")

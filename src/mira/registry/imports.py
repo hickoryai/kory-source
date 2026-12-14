@@ -614,8 +614,6 @@ def materialize(
     tier, reasons = classify(author=author_row, director=director.row() if director else None)
     values = author.values if author else {}
     source_author = values.get("original_identity") or ""
-    wording_store = wording.Store(registry.db)
-    revision = wording_store.revisions([evidence_id]).get(evidence_id)
 
     def retain_source_provenance(obj: dict, decision_time: float) -> None:
         """Backfill source facts without changing lifecycle decisions.
@@ -668,6 +666,7 @@ def materialize(
             registry._write(obj)
 
     ids: list[str] = []
+    plain_by_id: dict[str, dict[str, str]] = {}
     for cand in candidates:
         decision_time = occurred_at
         stated_date = re.search(
@@ -699,18 +698,6 @@ def materialize(
             "scope": "repo" if item_repo else "org",
             "source_url": link,
         }
-        plain = {}
-        if cand.plain_title or cand.plain_summary:
-            private = (cand.quote,) if wording_store.words(revision, cand.section).human else ()
-            try:
-                plain = plain_text.validate(
-                    {"plain_title": cand.plain_title, "plain_summary": cand.plain_summary},
-                    private=private,
-                )
-            except RegistryError:
-                counts["extraction_errors"] += 1
-                continue
-            item.update(plain)
         if ticket:
             item["ticket"] = ticket
         extractor = cand.extractor_name or EXTRACTOR
@@ -865,6 +852,9 @@ def materialize(
         else:
             counts["by_agent"] += 1
         ids.append(oid)
+        plain = {"plain_title": cand.plain_title, "plain_summary": cand.plain_summary}
+        if any(plain.values()):
+            plain_by_id[oid] = plain
         summary = cand.statement.strip()
         if human_statement and summary and summary != cand.quote.strip():
             [summary_res] = registry.import_items(
@@ -880,7 +870,6 @@ def materialize(
                         "repo": item_repo,
                         "scope": "repo" if item_repo else "org",
                         "source_url": link,
-                        **plain,
                     }
                 ],
                 actor,
@@ -896,8 +885,20 @@ def materialize(
                 )
                 counts["by_agent"] += 1
                 ids.append(summary_res["object_id"])
+                if any(plain.values()):
+                    plain_by_id[summary_res["object_id"]] = plain
     # Whose words each stored text is, now that its author and evidence are written.
-    from mira.registry.wording import classify_ids
-
-    classify_ids(registry.db, ids, force=True)
+    wording.classify_ids(registry.db, ids, force=True)
+    # Validate in the import page after the original wording, attribution and
+    # evidence are in place. Failure leaves the created decision eligible for
+    # backfill. Direct import callers still reject an invalid supplied pair.
+    for oid, fields in plain_by_id.items():
+        try:
+            pair = plain_text.for_record(registry.db, registry.get(oid), fields)
+        except RegistryError:
+            continue
+        registry.db.execute(
+            "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
+            (pair["plain_title"], pair["plain_summary"], oid),
+        )
     return ids

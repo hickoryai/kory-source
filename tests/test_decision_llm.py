@@ -185,6 +185,7 @@ def test_invalid_quote_is_rejected_and_rejection_is_cached(tmp_path):
         {"plain_title": "Two\nlines"},
         {"plain_summary": "x" * 321},
         {"plain_summary": "Keep the existing release schedule."},
+        {"plain_summary": "Shared blue markers appear."},
     ],
 )
 def test_invalid_plain_wording_leaves_both_decisions_in_the_batch(tmp_path, bad_pair):
@@ -192,6 +193,7 @@ def test_invalid_plain_wording_leaves_both_decisions_in_the_batch(tmp_path, bad_
         async def respond(self, request):
             response = await super().respond(request)
             payload = json.loads(response["text"])
+            payload["results"][0]["quote"] = "Keep the existing release schedule."
             payload["results"][0].update(bad_pair)
             return response | {"text": json.dumps(payload)}
 
@@ -199,11 +201,17 @@ def test_invalid_plain_wording_leaves_both_decisions_in_the_batch(tmp_path, bad_
     classifier = DecisionClassifier(
         registry(tmp_path), corpus_id="sample", model="test/pinned", provider=provider
     )
-    texts = ["Keep the existing release schedule.", "Retain archived files for one year."]
+    texts = [
+        "Keep the existing release schedule. The shared blue markers appear in every form.",
+        "Retain archived files for one year.",
+    ]
     passages = [Passage(0, len(text), text) for text in texts]
 
     decisions = classifier.classify(passages)
-    assert [decision.quote for decision in decisions] == texts
+    assert [decision.quote for decision in decisions] == [
+        "Keep the existing release schedule.",
+        texts[1],
+    ]
     assert decisions[0].plain_title == decisions[0].plain_summary == ""
     assert decisions[1].plain_title == "Keep the format people can use"
     assert decisions[1].plain_summary == "Use a layout that works with the older format."
