@@ -188,26 +188,38 @@ STOPWORDS = frozenset(
 )
 
 # Longest first. A suffix is removed only when at least three letters remain.
+# Every stem is a prefix of the word it came from, so the word still matches
+# its own text: ``policies`` -> ``polic``, ``applied`` -> ``appl``.
 _SUFFIXES = (
-    ("ations", ""),
-    ("ation", ""),
-    ("ings", ""),
-    ("ing", ""),
-    ("ies", "y"),
-    ("ied", "y"),
-    ("ers", ""),
-    ("es", ""),
-    ("ed", ""),
-    ("ly", ""),
-    ("s", ""),
+    "ations",
+    "ation",
+    "ings",
+    "ing",
+    "ies",
+    "ied",
+    "ers",
+    "es",
+    "ed",
+    "ly",
+    "s",
 )
+# ``es`` is a suffix of its own only after these endings (``caches``, ``boxes``);
+# elsewhere only the ``s`` goes (``notes`` -> ``note``, ``files`` -> ``file``).
+_ES_AFTER = ("s", "x", "z", "ch", "sh")
 
 
 def stem(word: str) -> str:
     """A prefix that matches the word's other forms: ``linked`` -> ``link``."""
-    for suffix, replacement in _SUFFIXES:
-        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
-            return word[: -len(suffix)] + replacement
+    for suffix in _SUFFIXES:
+        if not word.endswith(suffix) or len(word) - len(suffix) < 3:
+            continue
+        base = word[: -len(suffix)]
+        if suffix == "es" and not base.endswith(_ES_AFTER):
+            return word[:-1]
+        if suffix == "ly" and (len(base) < 4 or word.endswith("ply")):
+            # ``apply``, ``reply``, ``early``: not adverbs, and too short a prefix.
+            continue
+        return base
     return word
 
 

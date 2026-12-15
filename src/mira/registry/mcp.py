@@ -25,7 +25,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
-from mira.registry import agent_network, compact_results, mcp_limits, tool_memory
+from mira.registry import agent_network, compact_results, mcp_limits, search_rank, tool_memory
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
 from mira.registry.auth import AuthError, ReceiveOnlyToken, verify_header
 from mira.registry.decision_evidence import (
@@ -776,18 +776,26 @@ def _with_matches(payload: dict, args: dict, actor: Actor) -> dict:
     from mira.registry import get_registry
 
     question = str(args.get("question") or "")
-    if not question.split():
-        return payload
+    if not search_rank.query_terms(question):
+        return payload  # no words to match: no arbitrary records
     reg = get_registry()
-    page = _decision_search(
-        reg,
-        {"query": question, "limit": QUESTION_MATCHES},
-        actor,
-        context_for_actor(actor),
-        grouped=False,
-    )
-    assert isinstance(page, _DecisionPage)
-    rows = _present(page.payload, actor)["items"]
+    if reg is None:
+        return payload
+    try:
+        page = _decision_search(
+            reg,
+            {"query": question, "limit": QUESTION_MATCHES},
+            actor,
+            context_for_actor(actor),
+            grouped=False,
+        )
+        if not isinstance(page, _DecisionPage):
+            return payload
+        rows = _present(page.payload, actor)["items"]
+    except (RegistryError, KeyError, ValueError):
+        # The matches are an extra; the needs_context answer still stands.
+        logger.warning("ask_source_question matches failed", exc_info=True)
+        return payload
     return {**payload, "matches": [compact_results.decision_row(row) for row in rows]}
 
 

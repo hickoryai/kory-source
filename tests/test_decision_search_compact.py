@@ -95,7 +95,7 @@ def repeated_texts(value, seen=None, repeats=None) -> list[str]:
 def test_query_terms_drop_common_words_and_stem():
     assert search_rank.query_terms("Show the titles, linked to IDs!") == [
         "show",
-        "titl",
+        "title",
         "link",
         "ids",
     ]
@@ -110,6 +110,25 @@ def test_a_stem_matches_word_starts_not_word_insides():
         search_rank.Candidate("b", "Never ask", "agents never ask", False, 1, 1),
     ]
     assert search_rank.rank(rows, ["ask"], total=2) == ["b"]
+
+
+def test_plural_and_past_forms_match_their_own_text():
+    for word, text in (("policies", "retry policies"), ("applied", "limits applied")):
+        rows = [search_rank.Candidate("a", text.capitalize(), text, False, 1, 1)]
+        assert search_rank.rank(rows, search_rank.query_terms(word), total=1) == ["a"]
+
+
+def test_stems_do_not_become_broad_prefixes():
+    assert search_rank.stem("apply") == "apply"
+    assert search_rank.stem("reply") == "reply"
+    assert search_rank.stem("supply") == "supply"
+    assert search_rank.stem("notes") == "note"
+    assert search_rank.stem("files") == "file"
+    assert search_rank.stem("caches") == "cach"
+    assert search_rank.stem("boxes") == "box"
+    assert search_rank.stem("quickly") == "quick"
+    assert not "approve".startswith(search_rank.stem("apply"))
+    assert not "nothing".startswith(search_rank.stem("notes"))
 
 
 def test_one_common_word_alone_does_not_qualify():
@@ -304,6 +323,28 @@ def test_a_free_text_question_gets_short_matches(reg, client):
     assert answer["kind"] == "needs_context"
     assert ids["expiry"] in [row["id"] for row in answer["matches"][:3]]
     assert all(set(row) == SHORT_FIELDS for row in answer["matches"])
+
+
+def test_a_question_with_no_words_gets_no_arbitrary_matches(reg, client):
+    corpus.seed(reg, fillers=5)
+    answer = ok(client, "ask_source_question", {"question": "???"})
+    assert answer["kind"] == "needs_context"
+    assert "matches" not in answer
+
+
+def test_a_failed_match_lookup_still_answers_needs_context(reg, client, monkeypatch):
+    from mira.registry import mcp
+    from mira.registry.model import RegistryError
+
+    corpus.seed(reg, fillers=5)
+
+    def broken(*_args, **_kwargs):
+        raise RegistryError("search unavailable")
+
+    monkeypatch.setattr(mcp, "_decision_search", broken)
+    answer = ok(client, "ask_source_question", {"question": "history imports never expire"})
+    assert answer["kind"] == "needs_context"
+    assert "matches" not in answer
 
 
 def test_a_cited_answer_is_short_and_full_on_request():
