@@ -42,7 +42,8 @@ live corpus policy before every `rawPredict`. It also skips any row filled or
 deleted since the previous call.
 
 **Resuming.** After each row, a private checkpoint moves past it, including
-refusals, rejections and non-auth model errors. The next run continues with
+refusals, rejections and other model errors such as `http_400` or
+`bad_response`. The next run continues with
 the next missing row in ID order. The checkpoint is a decision ID stored in the
 existing `registry_sync_state` import cursor table (source system
 `plain_backfill`, one row per corpus), through the same compare-and-set
@@ -62,11 +63,13 @@ of these cases:
 
 - `access_revoked`: the corpus policy no longer admits the import identity.
 - `model_auth_failed`: Vertex answered 401 or 403.
+- `model_unavailable`: Vertex answered 429 or 5xx, or the call timed out or
+  failed in transport. The command does not back off or retry within a run.
 - `token_unavailable`: a fresh access token could not be fetched. The command
   fetches a new metadata-server token before each call.
 - `concurrent_run`: another run moved the checkpoint.
 
-In the first three cases the checkpoint stays before the row that could not
+In all cases except `concurrent_run` the checkpoint stays before the row that could not
 finish, so the next run retries it.
 
 ## What the command guarantees in its own process

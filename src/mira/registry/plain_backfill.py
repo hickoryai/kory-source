@@ -448,6 +448,14 @@ CURSOR_SOURCE = "plain_backfill"
 # Outcomes that end the run with the cursor left on the last finished row, so
 # the next run retries the row that could not be sent or written.
 _AUTH_FAILURES = frozenset({"http_401", "http_403"})
+# Rate limits, server errors and network failures: stop without backoff or retry.
+_TRANSIENT_FAILURES = frozenset({"http_429", "timeout", "transport_error"})
+
+
+def _transient(outcome: str) -> bool:
+    return outcome in _TRANSIENT_FAILURES or (
+        outcome.startswith("http_5") and len(outcome) == len("http_500")
+    )
 
 
 def _corpus_rows(registry: Any, access: Any, limit: int, after: str = ""):
@@ -523,11 +531,12 @@ async def apply(
     ``list_missing``: that rechecks the operator's authorization and skips rows
     filled or deleted meanwhile. After each row the checkpoint (a decision ID in
     ``registry_sync_state``, never printed) moves past it, including refusals,
-    rejections and non-auth model errors, so a rerun continues with the next
+    rejections and other model errors, so a rerun continues with the next
     row. ``from_start`` walks again from the first missing row and moves the
     checkpoint only once it passes the stored one, never backwards. The run stops
     with the checkpoint unchanged, and no further model call, when access is
-    withdrawn, Vertex rejects the token, or a token cannot be fetched.
+    withdrawn, Vertex rejects the token or answers 429 or 5xx, the call times
+    out or fails in transport, or a token cannot be fetched.
     """
     checks, tracer = preflight(
         client, target, token_source(), member, evidence, tracer=tracer, now=now
@@ -561,6 +570,10 @@ async def apply(
             if outcome in _AUTH_FAILURES:
                 outcomes[outcome] += 1
                 report["refused"] = "model_auth_failed"
+                break
+            if _transient(outcome):
+                outcomes[outcome] += 1
+                report["refused"] = "model_unavailable"
                 break
             if outcome == "ok" and pair is not None:
                 outcome = _write(registry, access, row, pair)

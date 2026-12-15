@@ -554,8 +554,8 @@ def test_access_revoked_mid_run_stops_before_the_next_model_call(registry, spans
     "respond",
     [
         lambda: httpx.Response(200, json=_reply(stop="refusal", text="")),
-        lambda: httpx.Response(500),
-        lambda: (_ for _ in ()).throw(httpx.ReadTimeout("synthetic")),
+        lambda: httpx.Response(400),
+        lambda: (_ for _ in ()).throw(ValueError("synthetic")),
     ],
 )
 def test_revocation_after_a_failed_call_stops_the_rest_of_the_page(registry, spans, respond):
@@ -583,6 +583,39 @@ def test_model_auth_failure_stops_the_run_and_keeps_the_checkpoint(registry, spa
     assert report["outcomes"] == {f"http_{status}": 1}
     assert len(seen) == 1
     assert _checkpoint(registry) == ""  # The row is retried on the next run.
+
+
+@pytest.mark.parametrize(
+    ("respond", "outcome"),
+    [
+        (lambda: httpx.Response(429), "http_429"),
+        (lambda: httpx.Response(500), "http_500"),
+        (lambda: httpx.Response(503), "http_503"),
+        (lambda: (_ for _ in ()).throw(httpx.ReadTimeout("synthetic")), "timeout"),
+        (lambda: (_ for _ in ()).throw(httpx.ConnectError("synthetic")), "transport_error"),
+    ],
+)
+def test_transient_model_failure_stops_the_run_and_keeps_the_checkpoint(
+    registry, spans, respond, outcome
+):
+    ids = sorted(_decisions(registry, 3))
+    replies = iter([lambda: httpx.Response(200, json=_reply()), respond])
+    seen: list = []
+    client = _vertex(lambda b: next(replies, respond)(), seen=seen)
+
+    report = _apply(registry, client)
+    assert report["refused"] == "model_unavailable"
+    assert report["outcomes"] == {"written": 1, outcome: 1}
+    assert report["complete"] is False
+    assert len(seen) == 2  # No third call, and no retry of the failed row.
+    assert _checkpoint(registry) == ids[0]
+
+    # The next run starts with the row that failed.
+    seen.clear()
+    report = _apply(registry, _vertex(lambda b: httpx.Response(200, json=_reply()), seen=seen))
+    assert report["outcomes"] == {"written": 2}
+    assert _checkpoint(registry) == ids[2]
+    _no_ids(report, ids)
 
 
 def test_each_call_uses_a_fresh_token_and_a_token_failure_stops(registry, spans):
