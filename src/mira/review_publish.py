@@ -6,7 +6,7 @@ the automatic gate and opinion reviews (``auto_review.poster``), and
 ``render_review`` builds the one review body and calls ``finish_review``
 itself, so the confidence the body shows is computed from the very findings
 it carries. Providers only transport a ``RenderedReview``; none of them
-builds a review body. ``tests/test_review_route_guard.py`` fails when a
+builds a review body. ``tests/test_review_route.py`` fails when a
 second route appears.
 """
 

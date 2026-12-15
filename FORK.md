@@ -776,3 +776,45 @@ privacy rules:
   original-wording field removed.
 - The UI files above mark an unwritten plain title or summary as a
   placeholder.
+
+## One review route (HAI-15612)
+
+The owner ruled on the two review routes, in the owner's words: "The fact
+that there are two paths to post a review is a major problem. This could
+never possibly work correctly." Every pull request review is now finished by
+`mira.core.review_finish.finish_review` and posted by
+`mira.review_publish.publish_review`; see `docs/review-pipeline.md`. One route
+means `review_pr` loses its own body and post code, so the fork delta in
+upstream files grows. The registry test's `engine.py` cap moves to 633, one
+past the measured 632 (238 insertions, 394 deletions).
+
+Upstream code removed or emptied, where the next upstream refresh should
+expect merge conflicts:
+
+- `src/mira/core/engine.py`:
+  - `compose_pr_description` moved to `mira.review_publish` (still importable
+    from `engine.py`);
+  - `_clamp_confidence_to_findings` removed (now
+    `review_finish.clamp_confidence`);
+  - `_diff_line_map` and `_drop_unanchorable_comments` removed (findings
+    outside the diff move into the review body through `finish_review`);
+  - `ReviewEngine._post_placeholder_comment` and
+    `ReviewEngine._format_failure_notice` removed;
+  - `ReviewEngine.review_pr`: the placeholder comment, the in-progress
+    walkthrough callback, the failure-notice update, the unanchored-comment
+    drop, the confidence clamp, the walkthrough comment post, the PR
+    description update and the `provider.post_review` call are replaced by one
+    `publish_review` call on the reviewed commit. The blast-radius block moved
+    into the new `ReviewEngine._walkthrough_extras`;
+  - `ReviewEngine._review_diff_pipeline`: the `on_walkthrough_ready`
+    parameter and its notify task are removed;
+  - `ReviewEngine.review_diff` runs `finish_review`.
+- `src/mira/providers/base.py`, `github.py`, `gitlab.py` and `forgejo.py`:
+  `post_review(pr_info, rendered)` only transports a `RenderedReview`. The
+  body-building code (summary heading, check-status stripping, key issues,
+  model footer) is removed from each.
+
+Fork-owned: `src/mira/core/review_finish.py` and `src/mira/review_publish.py`
+(new), `src/mira/auto_review/poster.py`, `src/mira/review_api/runner.py`,
+`src/mira/review_api/snapshot.py`, `src/mira/core/review_entrypoints.py`,
+`tests/test_review_route.py` and `tests/review_render.py` (new).
