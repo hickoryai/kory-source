@@ -1256,6 +1256,40 @@ async def test_write_conflict_judges_share_process_capacity(env, caplog):
     assert "count=0 outcome=capacity_exhausted duration_s=0" in caplog.text
 
 
+async def test_write_preserves_partial_status_after_losing_judge_capacity(env, monkeypatch):
+    from unittest.mock import Mock
+
+    from mira.registry import Actor
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
+
+    reg = Registry(RegistryDB(path=str(env["tmp"] / "registry.db")))
+    fields = {"repo": "example/widget", "session": "example", "branch": "feature"}
+    owner = Actor("human", "person@example.com")
+    for title in ("Upper shelf", "Middle shelf"):
+        await reg.put_object({**fields, "title": title, "scope": "org"}, owner)
+
+    async def judge(new, existing):
+        return {"relation": "none", "new_clause": "", "existing_clause": ""}
+
+    slots = Mock()
+    slots.acquire.side_effect = [True, False]
+    monkeypatch.setattr("mira.registry.service._write_judge_slots", slots)
+    reg.judge = judge
+    result = await reg.put_object(
+        {**fields, "title": "Lower shelf"}, Actor("agent", "example-agent")
+    )
+    slots.release.assert_called_once()
+    assert result["conflict_check"] == "partial"
+    assert result["conflict_check_reason"] == "capacity_exhausted"
+    assert len(result["judgments"]) == 1
+    assert result["conflicts"] == []
+    reg.observe_merge(fields["repo"], merge_sha="d" * 40, session_ids=[fields["session"]])
+    row = reg.get(result["object"]["id"])
+    assert row["conflict_check"] == "partial"
+    assert row["realization"] == "merged_with_conflict"
+
+
 async def test_decision_write_waiting_for_search_snapshot_keeps_event_loop_responsive(env):
     import threading
 

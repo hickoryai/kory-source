@@ -1831,7 +1831,7 @@ class Registry:
             status, reason = "partial", "timeout"
         else:
             if reason in {"capacity_exhausted", "disabled"}:
-                status = "not_run"
+                status = "partial" if judgments else "not_run"
             elif reason:
                 status = "partial" if judgments else "failed"
             elif remainder:

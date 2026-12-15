@@ -196,7 +196,8 @@ def connect(url: str, *, timeout: int | None = None) -> MySQLConnection:
 
     kwargs = connect_kwargs(url)
     if timeout is not None:
-        kwargs.update(connect_timeout=timeout, read_timeout=timeout, write_timeout=timeout)
+        # Let the server report its statement deadline before the socket closes.
+        kwargs.update(connect_timeout=timeout, read_timeout=timeout + 2, write_timeout=timeout + 2)
     raw = pymysql.connect(**kwargs)
     try:
         check_server(raw.get_server_info())

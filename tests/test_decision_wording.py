@@ -540,6 +540,24 @@ def test_a_persons_own_agent_reads_their_words(world):
     assert other["structuredContent"]["items"] == []
 
 
+def test_explicit_decision_ids_present_plain_wording_to_other_readers(world):
+    reg = world["reg"]
+    object_id = world["hand"]
+    reg.db.execute(
+        "UPDATE registry_decisions SET plain_title = ? WHERE id = ?",
+        ("Fixed release cycle", object_id),
+    )
+    _, client = _client(reg)
+    args = {"ids": [object_id]}
+    other = _tool(client, _token(OTHER), "get_live_decisions", args)
+    assert not other["isError"]
+    assert "Fixed release cycle" in json.dumps(other["structuredContent"])
+    assert "Fixed release cycle" in other["content"][0]["text"]
+    assert not leaks(other)
+    own = _tool(client, _token(TYPIST), "get_live_decisions", args)
+    assert not own["isError"] and leaks(own)
+
+
 # ── text that leaves the service ────────────────────────────────────────
 
 

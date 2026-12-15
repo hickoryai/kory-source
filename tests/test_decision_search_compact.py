@@ -71,12 +71,13 @@ def tool(client, name: str, arguments: dict) -> dict:
 def test_search_reader_interrupts_a_slow_statement(backend, tmp_path, monkeypatch):
     from mira.registry.db import DecisionSearchTimeout
 
-    monkeypatch.setattr("mira.registry.db.SEARCH_STATEMENT_MS", 100)
+    if backend != "mysql":
+        monkeypatch.setattr("mira.registry.db.SEARCH_STATEMENT_MS", 100)
     sql = {
         "sqlite": "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL "
         "SELECT i + 1 FROM n WHERE i < 10000000) SELECT sum(i) FROM n",
         "postgres": "SELECT 1 FROM pg_sleep(2)",
-        "mysql": "SELECT 1 WHERE SLEEP(2) = 0",
+        "mysql": "SELECT 1 WHERE SLEEP(4) = 0",
     }
     with ExitStack() as stack:
         connection = (

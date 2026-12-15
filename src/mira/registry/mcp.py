@@ -778,6 +778,8 @@ async def _call_tool(
     if name in ("search_decisions", "get_live_decisions"):
         grouped = name == "get_live_decisions"
         if (grouped and args.get("ids") is not None) or _wants_work(args):
+            # These paths return dicts. The standard MCP reply presents them
+            # to the viewer; ranked pages are presented on their read connection.
             return await asyncio.to_thread(
                 _decision_search, reg, args, actor, access, grouped=grouped
             )
