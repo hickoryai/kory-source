@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A release can ask for its deployment at once.** After the image and the
+  GitHub release are published, the Release workflow's `trigger-deploy` job
+  signs in with workload identity (no key or secret) and starts a deployment
+  trigger job without overrides. It is skipped until the repository variables
+  `DEPLOY_TRIGGER_WORKLOAD_IDENTITY_PROVIDER`, `DEPLOY_TRIGGER_SERVICE_ACCOUNT`
+  and `DEPLOY_TRIGGER_RUN_URL` are set, and it runs in the
+  `prod-deploy-trigger` environment. A failed trigger fails the run but never
+  changes the published image or release.
 - **Bounded MCP replies and heavy reads.** Every tool answer has a
   size limit (`MIRA_MCP_MAX_RESPONSE_BYTES`, default 1,000,000 bytes); an
   answer over it is an error that says to narrow or page, and ungrouped decision search

@@ -11,6 +11,7 @@ from importlib.metadata import version as package_version
 from pathlib import Path
 
 import pytest
+import yaml
 
 import mira
 
@@ -99,3 +100,50 @@ def test_release_builds_pass_the_tag_version_into_the_image() -> None:
 
     beta = (ROOT / ".github/workflows/release-beta.yml").read_text()
     assert "KORY_SOURCE_VERSION=${{ steps.meta.outputs.version }}" in beta
+
+
+def test_release_asks_for_a_deployment_only_after_publishing() -> None:
+    """The deployment trigger runs after the publish job and only asks.
+
+    It signs in with workload identity, so it carries no key or secret.
+    Nothing about a deployment is in the repository: the job is skipped until
+    the repository variables are set.
+    """
+    release_text = (ROOT / ".github/workflows/release.yml").read_text()
+    jobs = yaml.safe_load(release_text)["jobs"]
+    job = jobs["trigger-deploy"]
+
+    assert job["needs"] == "build-and-push"
+    assert job["environment"] == "prod-deploy-trigger"
+    assert job["permissions"] == {"contents": "read", "id-token": "write"}
+    condition = job["if"]
+    assert "startsWith(github.ref, 'refs/tags/v')" in condition
+    for name in (
+        "DEPLOY_TRIGGER_WORKLOAD_IDENTITY_PROVIDER",
+        "DEPLOY_TRIGGER_SERVICE_ACCOUNT",
+        "DEPLOY_TRIGGER_RUN_URL",
+    ):
+        assert f"vars.{name} != ''" in condition
+
+    auth, start = job["steps"]
+    assert auth["uses"].startswith("google-github-actions/auth@")
+    assert set(auth["with"]) == {
+        "workload_identity_provider",
+        "service_account",
+        "token_format",
+        "create_credentials_file",
+    }
+    job_text = yaml.safe_dump(job)
+    assert "secrets." not in job_text
+    assert "credentials_json" not in job_text
+    # It starts the job as defined: no overrides, no publish or tag commands.
+    assert "--data '{}'" in start["run"]
+    # The token goes only to a Cloud Run API address, checked before the call,
+    # and a failed call prints the error body.
+    run = start["run"]
+    assert run.index("run\\.googleapis\\.com/") < run.index("curl ")
+    assert "cat /tmp/run.json" in run
+    for forbidden in ("overrides", "docker", "gh release", "git tag", "git push"):
+        assert forbidden not in start["run"]
+    # The publish job does not depend on the trigger.
+    assert jobs["build-and-push"]["needs"] == "tests"
