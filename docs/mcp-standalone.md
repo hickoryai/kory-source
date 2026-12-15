@@ -196,20 +196,24 @@ Agent keys and tokens travel over HTTPS. Plain HTTP is accepted only to
 `localhost` or a loopback address, as for review-API tokens. Behind a proxy that
 terminates TLS, the proxy's `X-Forwarded-Proto: https` is accepted.
 
-## Limits
+## Pagination and diagnostics
 
-- Tokens from the endpoint last 15 minutes. There is no setting for this.
-- The endpoint has no rate limit. Put one in front of it if you need one.
-- Each serialized MCP tool reply has a size limit of 1,000,000 bytes by default.
-  An oversized reply becomes an error that tells the caller to narrow the query
-  or page. Ungrouped decision search pages can shrink to fit, with `next_cursor`
-  resuming at the first record left out. Broad work searches may require narrower
-  filters. Set `MIRA_MCP_MAX_RESPONSE_BYTES` to change the limit.
-- At most 4 heavy read calls run at once in each server process (searches,
-  `get_context`, source questions, decision chains, session conflicts, pair
-  comparisons). A heavy call that finds them all busy is refused at once with
-  a "Kory Source is busy" error, and the caller retries. Writes and server
-  reviews are never refused. Set `MIRA_MCP_MAX_HEAVY_CALLS` to change it.
+- Decision searches default to 20 records per page and compact work searches
+  default to 200. A work search uses the same cursor contract as a decision
+  search. Grouped decision searches group the records on each page.
+- Explicit-ID `get_live_decisions` reads, `get_pair_comparisons`,
+  `get_decision_chain`, `get_context`, `find_agent_sessions`,
+  `session_conflicts`, and `conflict_prompt_counts` also return `has_more` and
+  `next_cursor`. Context keeps its named collections, and conflict reads retain
+  their overall unresolved flag or totals on every page.
+- Send `next_cursor` as `cursor` with the same arguments and collect each page
+  until `next_cursor` is null. Ungrouped search and collection pages can end
+  early when the serialized reply approaches the 1 MB page target. The
+  cursor resumes at the first record left out. Larger individual records are
+  returned whole on their own page. If the result set changes during a walk,
+  restart the walk without a cursor.
 - Each tool call logs its duration, answer size and memory. A call that raises
   the process's peak memory by 16 MiB or more logs a warning that names the
   tools running beside it.
+
+Tokens from the endpoint last 15 minutes.

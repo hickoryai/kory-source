@@ -290,11 +290,19 @@ async def test_mcp_access_validation_and_failure(reg, monkeypatch):
     access = AccessContext(
         principal="registry-jwt:other", purpose="read", corpus_ids=ACCESS.corpus_ids
     )
-    assert (await call(lookup, {"pairs": [args]}))["structuredContent"] == {"items": []}
+    assert (await call(lookup, {"pairs": [args]}))["structuredContent"] == {
+        "items": [],
+        "has_more": False,
+        "next_cursor": None,
+    }
     access = AccessContext(
         principal=ACCESS.principal, purpose="read", corpus_ids=frozenset({"other"})
     )
-    assert (await call(lookup, {"pairs": [args]}))["structuredContent"] == {"items": []}
+    assert (await call(lookup, {"pairs": [args]}))["structuredContent"] == {
+        "items": [],
+        "has_more": False,
+        "next_cursor": None,
+    }
     assert (await call(save, verdict(args)))["structuredContent"] == {"saved": False}
     access = AccessContext()
     for name, payload in ((lookup, {"pairs": [args]}), (save, verdict(args))):

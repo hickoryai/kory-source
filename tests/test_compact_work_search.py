@@ -10,14 +10,11 @@ import pytest
 
 from mira.registry import Actor, set_registry
 from mira.registry.db import RegistryDB
-from mira.registry.mcp_limits import MAX_RESPONSE_BYTES_ENV
 from mira.registry.service import COMPACT_WORK_FIELDS, Registry
 from tests import registry_policy as rp
 
 SECRET = "test-secret-of-adequate-length-123"
 HUMAN = Actor("human", "importer")
-# Cloud Run's maximum HTTP/1 response size.
-RESPONSE_LIMIT = 32 * 1024 * 1024
 WORK_COUNT = 16_000
 BODY = "A long ticket description. " * 120
 
@@ -72,7 +69,7 @@ def call(client, name: str, arguments: dict):
 
 
 def work(index: int) -> dict:
-    key = f"HAI-{index + 1}"
+    key = f"ENG-{index + 1}"
     return {
         "source_id": f"lin-{key}",
         "source_version": 1,
@@ -112,36 +109,35 @@ def seed_work(reg: Registry, count: int) -> None:
             reg._write(obj, insert=True)
 
 
-def test_work_search_returns_all_16000_matches_with_short_fields_under_raised_cap(
-    reg, client, monkeypatch
-):
+def test_broad_work_search_walk_returns_all_16000_matches(reg, client):
     seed_work(reg, WORK_COUNT)
-    tickets = {f"HAI-{i + 1}" for i in range(WORK_COUNT)}
-    tools = ("search_decisions", "get_live_decisions")
+    tickets = {f"ENG-{i + 1}" for i in range(WORK_COUNT)}
     arguments = {"kind": "work", "query": "garden"}
 
-    monkeypatch.delenv(MAX_RESPONSE_BYTES_ENV, raising=False)
-    for tool in tools:
-        response = request_tool(client, tool, arguments)
-        result = response.json()["result"]
-        assert result["isError"] is True
-        assert "Narrow the query" in result["content"][0]["text"]
-
-    monkeypatch.setenv(MAX_RESPONSE_BYTES_ENV, str(RESPONSE_LIMIT))
-    for tool in tools:
-        response, payload = call(client, tool, arguments)
-        assert payload["has_more"] is False
-        items = payload["items"]
-        assert len(items) == WORK_COUNT
-        assert {item["ticket"] for item in items} == tickets
-        assert all(tuple(item) == COMPACT_WORK_FIELDS for item in items)
-        assert items[0]["team"] == "HAI"
-        assert items[0]["status_name"] == "In Review"
-        assert len(response.content) < RESPONSE_LIMIT, len(response.content)
+    for tool in ("search_decisions", "get_live_decisions"):
+        seen = set()
+        cursor = None
+        for _ in range(WORK_COUNT // 200 + 1):
+            response, payload = call(client, tool, {**arguments, "cursor": cursor})
+            items = payload["items"]
+            assert items
+            assert all(tuple(item) == COMPACT_WORK_FIELDS for item in items)
+            assert all(
+                item["team"] == "ENG" and item["status_name"] == "In Review" for item in items
+            )
+            assert len(response.content) < 1_000_000
+            for item in items:
+                assert item["ticket"] not in seen
+                seen.add(item["ticket"])
+            cursor = payload["next_cursor"]
+            assert bool(cursor) is payload["has_more"]
+            if not cursor:
+                break
+        assert cursor is None
+        assert seen == tickets
 
     # The full item, body included, is a read by id.
-    first = items[0]
-    _, full = call(client, "get_live_decisions", {"ids": [first["id"]]})
+    _, full = call(client, "get_live_decisions", {"ids": [items[0]["id"]]})
     assert full["groups"][0]["representative"]["body"] == BODY
 
 

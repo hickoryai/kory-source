@@ -1890,7 +1890,7 @@ class Registry:
         conflicts = []
         rows = self._select_visible(
             access,
-            f"session = ? AND {_LIVE}",
+            f"session = ? AND {_LIVE} ORDER BY id",
             (session,),
         )
         for obj in rows:
@@ -3158,7 +3158,7 @@ class Registry:
         )
         return rows[:limit_n], len(rows) > limit_n
 
-    def decision_search_page(
+    def ranked_search_page(
         self,
         query: str,
         *,
@@ -3173,12 +3173,13 @@ class Registry:
         offset: int,
         expected_view: str | None,
         grouped: bool,
+        kind: str,
     ) -> tuple[dict, int | None, str, list[int]]:
-        """Read one MCP page, with the original rank offsets for ungrouped rows."""
+        """Read one MCP search page, preserving the original rank of each row."""
         with self.db.transaction(snapshot=True):
             built = self._search_where(
                 query,
-                kind="decision",
+                kind=kind,
                 kinds=None,
                 concept=concept,
                 repo=repo,
@@ -3198,19 +3199,19 @@ class Registry:
                 candidates = [
                     row[0]
                     for row in self.db.execute(
-                        f"SELECT id FROM registry_decisions WHERE {where} {order}",  # noqa: S608
+                        f"SELECT id FROM {_tables.table(kind)} WHERE {where} {order}",  # noqa: S608
                         [*params, *order_params],
                     )
                 ]
             view = hashlib.sha256(json.dumps(candidates).encode()).hexdigest()
             if expected_view is not None and expected_view != view:
-                raise RegistryError("decision search results changed; restart without a cursor")
+                raise RegistryError(f"{kind} search results changed; restart without a cursor")
             if offset and offset >= len(candidates):
-                raise RegistryError("invalid decision search cursor")
+                raise RegistryError(f"invalid {kind} search cursor")
 
             # Read at most two batches of full rows. For sparse readable
             # matches an underfilled page can still have a continuation.
-            redact = bool(query)
+            redact = self._filters_readable(query, viewer, kind)
             batch_size = 200
             end = min(len(candidates), offset + (2 * batch_size if redact else limit))
             records = []
@@ -3218,9 +3219,21 @@ class Registry:
             for start in range(offset, end, batch_size):
                 ids = candidates[start : min(end, start + batch_size)]
                 marks = ", ".join("?" for _ in ids)
-                by_id = {
-                    row["id"]: row for row in self._select(f"id IN ({marks})", ids, kind="decision")
-                }
+                if kind == "work":
+                    columns = [field for field in COMPACT_WORK_FIELDS if field != "team"]
+                    # Search may match long descriptions. The compact result does
+                    # not fetch those descriptions into the application.
+                    by_id = {
+                        row[0]: compact_work(dict(zip(columns, row, strict=True)))
+                        for row in self.db.execute(
+                            f"SELECT {', '.join(columns)} FROM registry_work WHERE id IN ({marks})",  # noqa: S608
+                            ids,
+                        )
+                    }
+                else:
+                    by_id = {
+                        row["id"]: row for row in self._select(f"id IN ({marks})", ids, kind=kind)
+                    }
                 rows = [by_id[object_id] for object_id in ids]
                 if redact:
                     rows = self._readable_matches(rows, query, "any", viewer, "decision")
@@ -3669,7 +3682,7 @@ class Registry:
         ):
             if include_agent_records or is_person_record(obj):
                 found.setdefault(obj["id"], obj)
-        out = sorted(found.values(), key=lambda o: (-o["confidence"], o["created_at"]))
+        out = sorted(found.values(), key=lambda o: (-o["confidence"], o["created_at"], o["id"]))
         for obj in out:
             obj["anchors"] = self.anchors(obj["id"])
             obj["unresolved"] = self.unresolved(obj, access)
