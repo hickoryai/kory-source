@@ -123,6 +123,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The image audit accepts the agent CLI's model catalog source.** The
+  bundled agent CLI now reads its router's model catalog from its own public
+  repository and names that repository in its binary. The audit allows that
+  exact name in that one program, as it already allows the CLI's updater
+  address. The name anywhere else, and every other match, still fails.
+
 - **Opening a decision no longer stalls on a large registry (HAI-15470).**
   Each new hand-typed record used to make the next reader rebuild the
   corpus-wide index of people's words, and every scrub copied that index. Now
