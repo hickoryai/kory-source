@@ -1001,6 +1001,7 @@ async def test_registry_judge_uses_the_job_requester(env, monkeypatch, tmp_path)
         ("router_timeout", "failed", "timeout"),
         ("deadline", "failed", "timeout"),
         ("bad_answer", "failed", "unreadable_answer"),
+        ("invented_clause", "failed", "unreadable_answer"),
     ],
 )
 async def test_put_decision_conflict_check_outside_review_job(
@@ -1033,7 +1034,11 @@ async def test_put_decision_conflict_check_outside_review_job(
                     {
                         "relation": "unknown" if mode == "bad_answer" else "reverses",
                         "new_clause": "Use the lower shelf",
-                        "existing_clause": "Use the upper shelf",
+                        "existing_clause": (
+                            "Keep items outdoors"
+                            if mode == "invented_clause"
+                            else "Use the upper shelf"
+                        ),
                     }
                 ),
                 "actual_model": "example/model",
@@ -1105,7 +1110,7 @@ async def test_put_decision_conflict_check_outside_review_job(
     candidates, _ = registry.conflict_candidates(registry.get(result["object"]["id"]))
     assert protected["id"] in {candidate["id"] for candidate in candidates}
     assert env["relay_calls"] == []
-    if mode in {"server", "error", "router_timeout", "deadline", "bad_answer"}:
+    if mode in {"server", "error", "router_timeout", "deadline", "bad_answer", "invented_clause"}:
         (prompt,) = prompts
         assert "Use the upper shelf" in prompt
         assert private_words not in prompt
@@ -1122,6 +1127,14 @@ async def test_put_decision_conflict_check_outside_review_job(
     else:
         assert result["conflicts"] == []
         assert result["conflict_check_reason"] == reason
+        if mode == "invented_clause":
+            assert result["judgments"] == []
+            assert (
+                registry.relationships(
+                    result["object"]["id"], direction="out", type="conflicts_with"
+                )
+                == []
+            )
 
 
 @pytest.mark.parametrize("slow_step", ["judge", "candidate_lookup"])

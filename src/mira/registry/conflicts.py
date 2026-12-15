@@ -103,9 +103,15 @@ def seat_judge(llm: Any) -> Judge:
     async def _judge(new: dict, existing: dict) -> dict:
         raw = await llm.complete(judge_messages(new, existing), json_mode=True)
         try:
-            return parse_judgment(raw)
+            verdict = parse_judgment(raw)
         except (TypeError, ValueError) as exc:
             raise UnreadableJudgment(str(exc)) from exc
+        if verdict["relation"] != "none" and (
+            verdict["new_clause"] not in judge_statement(new)
+            or verdict["existing_clause"] not in judge_statement(existing)
+        ):
+            raise UnreadableJudgment("judge quoted a clause absent from its statement")
+        return verdict
 
     return _judge
 
