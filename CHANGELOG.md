@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Skipped decision conflict checks run again.** Every 5 minutes, a background
+  pass judges again the decisions whose write-time check was skipped for
+  capacity, timed out, or failed on the model. It runs only when judging is
+  already turned on, never uses a decision write's judge capacity, and stops as
+  soon as a write or a decision search is running. The reason a check did not
+  finish is now stored with the record (migration 018). A check turned off with
+  `disabled`, or one that hit the candidate limit, is not retried.
 - **Edit a Work ticket as raw markdown.** A ticket's page has an Edit button
   for its title and description. Work filed in Kory Source saves here. A ticket
   copied from Linear saves to Linear first and is stored here only once Linear
