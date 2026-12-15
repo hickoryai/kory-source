@@ -16,15 +16,16 @@ from mira.db.url import backend
 logger = logging.getLogger(__name__)
 
 
-def connect(url: str) -> Any:
+def connect(url: str, *, timeout: int | None = None) -> Any:
     if backend(url) == "mysql":
         from mira.db import mysql
 
-        return mysql.connect(url)
+        return mysql.connect(url) if timeout is None else mysql.connect(url, timeout=timeout)
 
     import psycopg
 
-    return psycopg.connect(url, autocommit=True)
+    kwargs = {} if timeout is None else {"connect_timeout": timeout}
+    return psycopg.connect(url, autocommit=True, **kwargs)
 
 
 def reconnect(url: str, conn: Any | None) -> Any:

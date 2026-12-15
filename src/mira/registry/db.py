@@ -11,15 +11,25 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
 from mira.db.url import backend, is_server
+from mira.registry.model import RegistryError
 
 # Postgres syntax; the MySQL connection translates it.
 _READ_ONLY = "SET default_transaction_read_only = on"
+SEARCH_SECONDS = 5
+SEARCH_STATEMENT_MS = 3000
+
+
+class DecisionSearchTimeout(RegistryError):
+    def __init__(self) -> None:
+        super().__init__("Decision search timed out. Narrow the query or use repository filters.")
+
 
 SCHEMA = [
     """
@@ -217,7 +227,12 @@ class RegistryDB:
     _snapshot = False
 
     def __init__(
-        self, *, url: str | None = None, path: str | None = None, read_only: bool = False
+        self,
+        *,
+        url: str | None = None,
+        path: str | None = None,
+        read_only: bool = False,
+        search_deadline: float | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._depth = 0
@@ -229,12 +244,27 @@ class RegistryDB:
         self._url = url
         self._path = path
         self._read_only = read_only
+        self.search_deadline = search_deadline
+        self.wording_cache_key: RegistryDB | None = None
         if url:
             from mira.db.postgres import connect
 
-            self._conn: Any = connect(url)
-            if read_only:
-                self._conn.execute(_READ_ONLY)
+            self.check_search_deadline()
+            self._conn: Any = connect(url) if search_deadline is None else connect(url, timeout=3)
+            try:
+                if search_deadline is not None:
+                    if self.postgres:
+                        self._conn.execute(f"SET statement_timeout = {SEARCH_STATEMENT_MS}")
+                    else:
+                        self._conn.execute(
+                            f"SET SESSION max_execution_time = {SEARCH_STATEMENT_MS}"
+                        )
+                        self._conn.execute("SET SESSION lock_wait_timeout = 3")
+                if read_only:
+                    self._conn.execute(_READ_ONLY)
+            except BaseException:
+                self._conn.close()
+                raise
         else:
             assert path is not None
             if read_only:
@@ -249,6 +279,11 @@ class RegistryDB:
                 timeout=30.0,
             )
             self._conn.execute("PRAGMA busy_timeout=30000")
+            if search_deadline is not None:
+                self._conn.execute(f"PRAGMA busy_timeout={SEARCH_STATEMENT_MS}")
+                self._conn.set_progress_handler(
+                    lambda: int(time.monotonic() >= search_deadline), 1000
+                )
             if not read_only:
                 self._enable_wal()
         if read_only:
@@ -299,6 +334,32 @@ class RegistryDB:
     def _sql(self, sql: str) -> str:
         return sql.replace("?", "%s") if self.server else sql
 
+    def check_search_deadline(self) -> None:
+        if self.search_deadline is not None and time.monotonic() >= self.search_deadline:
+            raise DecisionSearchTimeout()
+
+    @contextmanager
+    def search_reader(self, deadline: float) -> Iterator[RegistryDB]:
+        """Use a disposable read connection, with no access to the writer lock."""
+        try:
+            with closing(
+                RegistryDB(url=self._url, path=self._path, read_only=True, search_deadline=deadline)
+            ) as reader:
+                reader.wording_cache_key = self.wording_cache_key or self
+                yield reader
+        except Exception as exc:
+            code = getattr(exc, "sqlstate", None)
+            mysql_code = exc.args[0] if self.mysql and exc.args else None
+            sqlite_code = getattr(exc, "sqlite_errorcode", None)
+            if (
+                time.monotonic() >= deadline
+                or code == "57014"
+                or mysql_code in (1205, 1317, 3024)
+                or (sqlite_code or 0) & 0xFF in (sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_BUSY)
+            ):
+                raise DecisionSearchTimeout() from exc
+            raise
+
     def execute(self, sql: str, params: tuple | list = ()) -> list[tuple]:
         return self._run(sql, params)[0]
 
@@ -308,7 +369,8 @@ class RegistryDB:
 
     def _run(self, sql: str, params: tuple | list) -> tuple[list[tuple], int]:
         with self._lock:
-            if self.server and self._depth:
+            self.check_search_deadline()
+            if self.server and (self._depth or self.search_deadline is not None):
                 # Inside a transaction a reconnect would silently drop the
                 # statements already run, so a dropped connection raises instead.
                 with self._conn.cursor() as cur:
@@ -397,7 +459,12 @@ class RegistryDB:
                     yield
                 return
             except Exception as exc:
-                if attempt or started or not is_lost_connection(exc):
+                if (
+                    attempt
+                    or started
+                    or self.search_deadline is not None
+                    or not is_lost_connection(exc)
+                ):
                     raise
                 self._conn = reconnect(self._url or "", self._conn)
                 if self._read_only:

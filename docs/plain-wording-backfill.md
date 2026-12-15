@@ -58,6 +58,18 @@ passes it, so the checkpoint never moves backwards. `plan` reports
 `pending_after_checkpoint` from its own scan that starts at the checkpoint, and
 `scan_limit_reached` is true if either scan stops at `--max-records`.
 
+**One run at a time.** Every `apply` run, with or without `--from-start`,
+claims a private run lock for its corpus after preflight passes and before its
+first model call. The lock is a second row in the same table (source system
+`plain_backfill`, stream `<corpus>:run_lock`), written with the same
+compare-and-set. A run that finds the lock held stops with `concurrent_run` and
+calls no model, so overlapping runs never send a row to the model twice. The
+run renews the lock before each model call and releases it when it ends,
+whether it finished, was refused or stopped. If a run crashes, its lock
+expires 15 minutes or 3× `--timeout` after its last renewal, whichever is
+longer, and only one later run can take it over. `plan` and `preflight` take no
+lock.
+
 **Stopping early.** The run stops at once, with no further model call, in any
 of these cases:
 
@@ -67,7 +79,8 @@ of these cases:
   failed in transport. The command does not back off or retry within a run.
 - `token_unavailable`: a fresh access token could not be fetched. The command
   fetches a new metadata-server token before each call.
-- `concurrent_run`: another run moved the checkpoint.
+- `concurrent_run`: another run holds the run lock, took it over, or moved the
+  checkpoint.
 
 In all cases except `concurrent_run` the checkpoint does not move past the row
 that could not finish. A normal rerun retries that row when it lies after the
@@ -92,6 +105,11 @@ after it and only another `--from-start` run reaches that row again.
   WARNING, so no request or response body reaches DEBUG logs. httpx still
   logs each request's method, URL and status at INFO. The URL holds only the
   project, location and model.
+- **No proxy:** the command's HTTP client ignores the environment
+  (`trust_env=False`). `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` cannot route
+  the access token or the model calls through a proxy. It also ignores
+  `SSL_CERT_FILE`, `SSL_CERT_DIR` and `.netrc`, and verifies the Google
+  endpoints against the default certificate bundle.
 - **Request body:** `anthropic_version`, `max_tokens`, `temperature`,
   `system` and one user message. It never sets `cache_control` (Claude prompt
   caching is opt-in per request), tools, streaming or thinking.

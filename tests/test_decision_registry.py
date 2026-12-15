@@ -702,7 +702,8 @@ async def test_work_context_order_and_view(reg):
     assert view["verification"] == []  # a merge is not evidence
     assert view["evidence"] == []
     assert view["delivery_state"] == "planned"
-    assert view["implementation"]["realization_counts"] == {"merged": 1, "stated": 1}
+    # The other decision the ticket's work records follows the merged PR.
+    assert view["implementation"]["realization_counts"] == {"merged": 2}
 
     ev = reg.put_evidence(
         {

@@ -8,6 +8,38 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Skipped decision conflict checks run again.** Every 5 minutes, a background
+  pass judges again the decisions whose write-time check was skipped for
+  capacity, timed out, or failed on the model. It runs only when judging is
+  already turned on, never uses a decision write's judge capacity, and stops as
+  soon as a write or a decision search is running. The reason a check did not
+  finish is now stored with the record (migration 018). A check turned off with
+  `disabled`, or one that hit the candidate limit, is not retried.
+- **Edit a Work ticket as raw markdown.** A ticket's page has an Edit button
+  for its title and description. Work filed in Kory Source saves here. A ticket
+  copied from Linear saves to Linear first and is stored here only once Linear
+  accepts it; if Linear refuses or does not answer, nothing is saved and the
+  text stays in the editor. If the text changed since the editor opened, both
+  versions are shown. Each edit's history names who made it. Linear edits use
+  the existing `LINEAR_SYNC_API_KEY`, which must be allowed to update issues.
+- **Work tickets render markdown.** Descriptions and comments show headings,
+  lists, tables, task lists, links and code, sanitized; ```` ```mermaid ````
+  blocks are drawn as diagrams.
+- **Relations look like the Work list.** Each related ticket is the list's own
+  row, with its status icon, grouped under Parent, Children, Blocks, Blocked by
+  and Related.
+- **Decisions follow their ticket's pull request.** A decision on a ticket
+  (its `ticket` field, or a `records` link from the ticket's work) reads
+  `submitted` while the ticket's PR is open, and `merged` with the PR once it
+  merged if the decision was recorded before the merge, from the PR events
+  and reported merges Kory Source already stores. Only a ticket with exactly
+  one PR is followed; an epic or any ticket with several PRs, and a decision
+  recorded after the merge or with no stored merge time, stay as they are.
+  It never moves backward and a conflict still reads `merged_with_conflict`.
+  `python -m mira.registry.realization follow-tickets [--ticket KEY] [--apply]`
+  repairs older decisions and lists the skipped decisions and the
+  `tickets_with_several_prs`; without `--apply` it only reports. See
+  `docs/merge-reporting.md`.
 - **A release can ask for its deployment at once.** After the image and the
   GitHub release are published, the Release workflow's `trigger-deploy` job
   signs in with workload identity (no key or secret) and starts a deployment
@@ -114,6 +146,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     findings outside the diff move into the body instead of being dropped.
   - **Model footer:** GitLab and Forgejo reviews now carry it too.
   - See `docs/review-pipeline.md`.
+- **The Work page loads faster.** A ticket's page reads its relations in a
+  fixed number of queries (an epic with 60 relations: 178 queries before, 20
+  now), the list sorts without working out each status six times, and a
+  ticket's page no longer loads the list behind it.
 - **MCP decision reads are short and ranked by relevance.**
   `search_decisions` and `get_live_decisions` return short rows by default:
   id, title, summary, who (person or agent), date, status, ticket and the
@@ -203,6 +239,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The plain wording backfill runs one at a time and ignores proxies.** Two
+  overlapping `apply` runs, with or without `--from-start`, could send the same
+  rows to the model. Each `apply` run now claims a private run lock beside its
+  checkpoint, through the same compare-and-set, before its first model call; a
+  second run stops with `concurrent_run` and calls no model. The lock is
+  renewed before each call, released when the run ends, and expires after
+  15 minutes or 3× `--timeout` if a run crashes. The command's HTTP client no
+  longer reads proxy, `SSL_CERT_FILE` or `.netrc` settings from the
+  environment, so the access token and model calls never go through a proxy.
 - **Session reattribution finds records from any export folder.** A
   transcript's source id names the folder its bundle was exported from, so
   `session_history reattribute` matched nothing when a later bundle came from
@@ -221,6 +266,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still counts. The head is checked before each post, and comments are never
   posted one by one. If the second post also fails, the head is skipped as
   `post_unanchored_failed`, which the next pull request event retries.
+
+- Standalone `put_decision` conflict checks can use the automatic review seat
+  workers. The worker receives public wording and the check reports why it
+  stopped when a seat is unavailable, saturated, or fails to judge a candidate.
 
 - **A closed dashboard database connection reconnects (HAI-15524).** Once
   psycopg marked the app database connection closed, opening a cursor raised

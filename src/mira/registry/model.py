@@ -101,6 +101,18 @@ class NotFound(RegistryError):
     """No object with that id."""
 
 
+class EditConflict(RegistryError):
+    """The text changed since the editor loaded it. ``current`` is the text there now."""
+
+    def __init__(self, message: str, current: dict) -> None:
+        super().__init__(message)
+        self.current = current
+
+
+class SourceWriteFailed(RegistryError):
+    """The source system (Linear) refused or did not answer a write; nothing was stored."""
+
+
 @dataclass(frozen=True)
 class Actor:
     """Who is calling. Comes from the JWT or the dashboard session, never the body."""

@@ -1,15 +1,19 @@
 """Contradiction judge: does a new claim narrow, widen, or reverse an existing one?
 
 The judge is one seat call per candidate through the configured review model.
-In Kory Source that is the running review job's requester seat. It returns the quoted clause on
-each side so a human can answer keep, supersede, or defer without re-reading both.
+Kory uses the running review job's seat. Decision writes can also use an
+enabled local server seat. The judge returns the quoted clause on each side.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
+import re
 from collections.abc import Awaitable, Callable
+from functools import cache
 from typing import Any
 
 from mira.legacy_names import is_kory_provider
@@ -20,6 +24,17 @@ logger = logging.getLogger(__name__)
 Judge = Callable[[dict, dict], Awaitable[dict]]
 
 MAX_CANDIDATES = 8
+WRITE_JUDGE_TIMEOUT_SECONDS = 8
+_WORKER_FLAG = "MIRA_REGISTRY_WORKER_CONFLICT_CHECKS"
+
+
+class UnreadableJudgment(ValueError):
+    """The model answered but did not return a usable judgment."""
+
+
+class ServerJudgeDisabled(Exception):
+    """The server seat is enabled for reviews only."""
+
 
 _SYSTEM = (
     "You compare two engineering statements from a decision registry. The blocks are quoted "
@@ -68,8 +83,12 @@ def parse_judgment(raw: str | dict) -> dict:
     relation = str(data.get("relation", "")).strip().lower()
     if relation not in (*CONFLICT_RELATIONS, "none"):
         raise ValueError(f"judge returned unknown relation {relation!r}")
-    new_clause = str(data.get("new_clause") or "").strip()
-    existing_clause = str(data.get("existing_clause") or "").strip()
+    new_clause = data.get("new_clause", "")
+    existing_clause = data.get("existing_clause", "")
+    if not isinstance(new_clause, str) or not isinstance(existing_clause, str):
+        raise ValueError("judge clauses must be strings")
+    new_clause = new_clause.strip()
+    existing_clause = existing_clause.strip()
     if relation != "none" and not (new_clause and existing_clause):
         raise ValueError("judge reported a conflict without both clauses")
     confidence = data.get("confidence", 0.0)
@@ -83,12 +102,26 @@ def parse_judgment(raw: str | dict) -> dict:
     }
 
 
+def _quotes_statement(clause: str, statement: str) -> bool:
+    """Match a literal quote with no adjacent alphanumeric character."""
+    return re.search(rf"(?<![^\W_]){re.escape(clause)}(?![^\W_])", statement) is not None
+
+
 def seat_judge(llm: Any) -> Judge:
     """Build a judge over any provider with ``complete(messages, json_mode=True)``."""
 
     async def _judge(new: dict, existing: dict) -> dict:
         raw = await llm.complete(judge_messages(new, existing), json_mode=True)
-        return parse_judgment(raw)
+        try:
+            verdict = parse_judgment(raw)
+        except (TypeError, ValueError) as exc:
+            raise UnreadableJudgment(str(exc)) from exc
+        if verdict["relation"] != "none" and (
+            not _quotes_statement(verdict["new_clause"], judge_statement(new))
+            or not _quotes_statement(verdict["existing_clause"], judge_statement(existing))
+        ):
+            raise UnreadableJudgment("judge quoted a clause absent from its statement")
+        return verdict
 
     return _judge
 
@@ -112,12 +145,13 @@ def public_judge(judge: Judge, db: Any = None) -> Judge:
             source = registry.db if registry is not None else None
         if source is None:
             raise ValueError("no registry to read the statements' wording from")
-        new, existing = public_records(source, [new, existing])
+        new, existing = await asyncio.to_thread(public_records, source, [new, existing])
         return await judge(new, existing)
 
     return _judge
 
 
+@cache
 def requester_judge() -> Judge:
     """Judge on the running review job's requester seats.
 
@@ -146,6 +180,8 @@ def default_judge() -> Judge | None:
         from mira.dashboard.models_config import llm_config_for
         from mira.llm import create_llm
 
+        if _worker_checks_enabled():
+            return requester_judge()
         llm_config = llm_config_for("review", load_config().llm)
         if is_kory_provider(llm_config.provider):
             return requester_judge()
@@ -153,3 +189,101 @@ def default_judge() -> Judge | None:
     except Exception as exc:
         logger.warning("Registry conflict judge unavailable: %s", exc)
         return None
+
+
+async def _judge_on_server(new: dict, existing: dict) -> dict:
+    from mira.config import load_config
+    from mira.dashboard.models_config import llm_config_for
+    from mira.exceptions import LLMError
+    from mira.llm.kory import KoryProvider
+    from mira.review_api.runner import server_transport
+    from mira.review_api.service import current
+
+    service = current()
+    if service is None or not service.settings.server_execution:
+        raise LLMError("seat_provider_unconfigured", detail="server execution is disabled")
+    if not service.settings.registry_server_conflict_checks:
+        raise ServerJudgeDisabled
+    seat = service.server_seat()
+    if seat is None:
+        raise LLMError("seat_provider_unconfigured", detail="no server seat for the judge")
+    config = llm_config_for("review", load_config().llm)
+    llm = KoryProvider(
+        config.model_copy(
+            update={
+                "model": "auto",
+                "kory_timeout_seconds": min(
+                    config.kory_timeout_seconds, WRITE_JUDGE_TIMEOUT_SECONDS
+                ),
+                "kory_max_retries": 0,
+            }
+        ),
+        transport=server_transport(seat),
+        relay=False,
+    )
+    return await seat_judge(llm)(new, existing)
+
+
+_SERVER_WRITE_JUDGE = public_judge(_judge_on_server)
+
+
+def _worker_checks_enabled() -> bool:
+    return os.environ.get(_WORKER_FLAG, "").strip() == "1"
+
+
+async def _judge_on_worker(new: dict, existing: dict) -> dict:
+    from mira.auto_review.config import skill_line, trial_mira_config
+    from mira.auto_review.runner import active_store, seat_transport
+    from mira.exceptions import LLMError
+    from mira.llm.kory import KoryProvider, review_skill_line
+
+    store = active_store()
+    if store is None:
+        raise LLMError("seat_provider_unconfigured", detail="review worker queue is unavailable")
+    config = trial_mira_config().llm.model_copy(
+        update={
+            "kory_timeout_seconds": WRITE_JUDGE_TIMEOUT_SECONDS,
+            "kory_max_retries": 0,
+            "kory_conversations": False,
+        }
+    )
+    llm = KoryProvider(config, transport=seat_transport(store), relay=False)
+    token = review_skill_line.set(skill_line("gate"))
+    try:
+        return await seat_judge(llm)(new, existing)
+    finally:
+        review_skill_line.reset(token)
+
+
+_WORKER_WRITE_JUDGE = public_judge(_judge_on_worker)
+
+
+def judge_for_write(judge: Judge) -> Judge:
+    """Select an explicitly enabled seat for standalone Kory decision writes."""
+    from mira.llm.kory import job_llm
+
+    if judge is requester_judge() and job_llm.get() is None:
+        return _WORKER_WRITE_JUDGE if _worker_checks_enabled() else _SERVER_WRITE_JUDGE
+    return judge
+
+
+def background_judging_enabled(judge: Judge | None) -> bool:
+    """Whether a judgment with no review job and no caller can reach a model.
+
+    The requester judge outside a job needs the worker flag or server execution
+    with server conflict checks on. Any other configured judge runs as it is.
+    """
+    if judge is None:
+        return False
+    if judge is not requester_judge():
+        return True
+    if _worker_checks_enabled():
+        return True
+    from mira.review_api.service import current
+
+    service = current()
+    return bool(
+        service is not None
+        and service.settings.server_execution
+        and service.settings.registry_server_conflict_checks
+    )

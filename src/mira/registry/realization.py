@@ -3,11 +3,20 @@
 ``pull_requests`` rows carry no head branch, so this reads the webhook payload
 directly. GitLab and Forgejo are not wired yet. ``observe_merge`` applies the
 same merge transition to a merge a CI job reports instead of a webhook.
+
+A decision also follows its ticket's pull request when the ticket has exactly
+one (``Registry.follow_ticket``).
+``python -m mira.registry.realization follow-tickets [--ticket KEY] [--apply]``
+repairs decisions recorded before that: without ``--apply`` it only reports.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
+import sys
+from contextlib import closing
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -93,3 +102,41 @@ def _sync_agent_rules(registry: Any, repo: str, ref: str, payload: dict[str, Any
         on_push(registry, repo, ref, default_branch)
     except Exception as exc:
         logger.warning("AGENTS.md rule sync on push skipped: %s", type(exc).__name__)
+
+
+def follow_tickets(tickets: list[str] | None = None, *, apply: bool = False) -> dict[str, Any]:
+    """Run the ticket-follow repair. A dry run opens the registry read-only."""
+    if apply:
+        from mira.registry import get_registry
+        from mira.registry.model import RegistryError
+
+        registry = get_registry()
+        if registry is None:
+            raise RegistryError("registry is unavailable")
+        return registry.follow_tickets(tickets, apply=True)
+    from mira.registry.db import RegistryDB, default_location
+    from mira.registry.service import Registry
+
+    url, path = default_location()
+    with closing(RegistryDB(url=url, path=path, read_only=True)) as db:
+        return Registry(db).follow_tickets(tickets)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m mira.registry.realization")
+    commands = parser.add_subparsers(dest="command", required=True)
+    follow = commands.add_parser(
+        "follow-tickets",
+        help="move decisions to their ticket's pull request state (a dry run without --apply)",
+    )
+    follow.add_argument("--ticket", action="append", metavar="KEY", help="only this ticket")
+    follow.add_argument("--apply", action="store_true", help="write the changes")
+    args = parser.parse_args(argv)
+    out = follow_tickets(args.ticket, apply=args.apply)
+    json.dump(out, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
