@@ -27,6 +27,30 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   its duration, response bytes, resident memory before and after, and the
   process peak. A call that raises the peak by 16 MiB or more logs a warning
   naming the tools in flight with it to help diagnose memory spikes.
+- **One-time plain wording backfill through Vertex AI.** An explicit,
+  dormant import command, `python -m mira.registry.plain_backfill`.
+  - **Subcommands:** `plan` (counts only, no model), `preflight` and
+    `apply --max-records N`.
+  - **Writing:** `apply` fills missing plain titles and summaries through the
+    guarded operator setter.
+  - **Model call:** one private Claude `rawPredict` call per decision, as the
+    import identity. Nothing is queued or stored, and traces carry metadata
+    only.
+  - **Non-retention checks:** each run first reads back an explicit
+    `enabled: false` request-response logging config for the model (a 404 is
+    not proof) and checks that project Data Access audit logs are off.
+  - **Attestations:** the evidence the identity cannot read (inherited audit
+    configs, CVP enrollment) comes from fresh `--evidence` attestations bound
+    to the project, location, model and import identity.
+  - **Refusal:** if any check fails, the command refuses before calling the
+    model.
+  - **One row at a time:** `apply` rechecks the operator's access right before
+    every model call.
+  - **Resuming:** a private keyset checkpoint in the existing import cursor
+    table lets a rerun continue with the next row (`--from-start` walks again
+    from the first row). Output stays counts-only.
+  - See `docs/plain-wording-backfill.md`.
+
 - **Receive-only agent-stream tokens.** A registry JWT whose `aud` is
   `kory-source:agent-stream` opens `/mcp/agent-stream` for its own session,
   and can acknowledge what that stream delivers. `/mcp` and every other route
