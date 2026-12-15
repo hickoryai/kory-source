@@ -364,6 +364,7 @@ def _result(reg: Registry, actor: Actor, payload: dict, answers: dict) -> dict:
             hits.append(
                 {
                     "existing_id": decision_id,
+                    # Wording presentation resolves the title by ID for this viewer.
                     "existing_title": "",
                     "existing_clause": verdict["existing_clause"],
                     "relation": verdict["relation"],

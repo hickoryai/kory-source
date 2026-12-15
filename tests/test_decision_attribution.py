@@ -216,6 +216,33 @@ async def test_three_word_verbatim_quote_counts_and_short_explicit_pair_can_veri
     assert automatic["author_kind"] == explicit["author_kind"] == "human"
 
 
+async def test_question_card_answer_with_a_colon_event_id_verifies_one_word(reg):
+    """A question-card answer's event id contains colons; its source still parses."""
+    card = "question:card-7:answer"
+    value = chain((CHILD, "in-1", "Please choose."), (PARENT, card, "Yes"))
+    obj = await put(reg, value, quote="Yes", source=f"session:{PARENT}#{card}")
+    assert (obj["author_kind"], obj["decided_by"]) == ("human", OWNER)
+    assert obj["source_url"] == f"session:{PARENT}#{card}:0-3"
+    with_offsets = await put(reg, value, quote="Yes", source=f"session:{PARENT}#{card}:0-3")
+    assert with_offsets["source_url"] == f"session:{PARENT}#{card}:0-3"
+    assert_agent(await put(reg, value, quote="No", source=f"session:{PARENT}#{card}"))
+    assert_agent(await put(reg, value, quote="Yes", source=f"session:{PARENT}#{card}:1-3"))
+    assert_agent(await put(reg, value, quote="Yes", source=f"session:{CHILD}#{card}"))
+    assert_agent(await put(reg, value, quote="Yes", source=f"session:other-0001#{card}"))
+    assert_agent(await put(reg, value, quote="Yes", source=f"session:{PARENT}#"))
+    assert_agent(await put(reg, value, quote="Yes", source=f"session:{PARENT}"))
+
+
+async def test_event_id_that_looks_like_offsets_is_named_exactly(reg):
+    value = chain((CHILD, "card:2-5", "Okay, ship it"))
+    obj = await put(reg, value, quote="Okay", source=f"session:{CHILD}#card:2-5")
+    assert obj["source_url"] == f"session:{CHILD}#card:2-5:0-4"
+    both = chain((CHILD, "card", "Go: no"), (CHILD, "card:2-5", "Okay, ship it"))
+    offsets = await put(reg, both, quote="no", source=f"session:{CHILD}#card:4-6")
+    assert offsets["source_url"] == f"session:{CHILD}#card:4-6"
+    assert_agent(await put(reg, both, quote="Go", source=f"session:{CHILD}#card:2-5"))
+
+
 async def test_chain_with_no_match_is_agent(reg):
     value = chain((CHILD, "in-1", "Something else entirely was said here."))
     assert_agent(await put(reg, value, body=f'"{OWNER_WORDS}"'))

@@ -1015,7 +1015,7 @@ def test_agent_decision_search_rejects_retired_and_unknown_kinds(mcp_client, too
 def test_production_sized_decision_search_returns_a_bounded_page(mcp_client, reg):
     body = ("Rotate the sprinklers between beds every morning. " * 43).strip()
     seed_garden_decisions(reg, 1_800, body=body)
-    for arguments, count in (({}, 20), ({"limit": -5}, 1), ({"limit": 500}, 200)):
+    for arguments, count in (({}, 20), ({"limit": -5}, 1)):
         response = decision_search_rpc(mcp_client, "search_decisions", query="garden", **arguments)
         result = response.json()["result"]
         assert result["isError"] is False
@@ -1024,6 +1024,74 @@ def test_production_sized_decision_search_returns_a_bounded_page(mcp_client, reg
         assert payload["has_more"] is True and payload["next_cursor"]
         assert all(item["body"] == body for item in payload["items"])
         assert len(response.content) < count * 20_000
+
+
+def test_a_decision_page_ends_before_the_answer_size_limit(mcp_client, reg):
+    """The largest page shrinks to fit the answer limit; its cursor resumes at the
+    first record left out, so a walk sees every record once."""
+    body = ("Rotate the sprinklers between beds every morning. " * 43).strip()
+    seed_garden_decisions(reg, 450, body=body)
+    seen = []
+    cursor = None
+    sizes = []
+    while True:
+        arguments = {"limit": 500} | ({"cursor": cursor} if cursor else {})
+        response = decision_search_rpc(mcp_client, "search_decisions", query="garden", **arguments)
+        result = response.json()["result"]
+        assert result["isError"] is False
+        payload = result["structuredContent"]
+        assert 0 < len(payload["items"]) <= 200
+        sizes.append(len(response.content))
+        seen.extend(item["id"] for item in payload["items"])
+        if not payload["has_more"]:
+            break
+        cursor = payload["next_cursor"]
+    assert len(sizes) > 2  # the 200-record limit alone would need 3 pages; size made more
+    assert max(sizes) <= 1_000_000
+    assert len(seen) == len(set(seen)) == 450
+
+
+def test_decision_page_budgets_the_rpc_envelope_and_resumes_at_the_omitted_record(
+    mcp_client, reg, monkeypatch
+):
+    seed_garden_decisions(reg, 3, body='Set the label to "arrosage d’été".')
+    arguments = {"query": "garden", "limit": 2}
+
+    def search(**args):
+        return rpc(
+            mcp_client,
+            token("agent", "example-session", "example-model"),
+            "tools/call",
+            {"name": "search_decisions", "arguments": args},
+            msg_id="garden-request-" * 100,
+        )
+
+    full = search(**arguments)
+    original = full.json()["result"]["structuredContent"]
+    expected = [row["id"] for row in original["items"]]
+    last = search(**arguments, cursor=original["next_cursor"])
+    expected += [row["id"] for row in last.json()["result"]["structuredContent"]["items"]]
+    budget = len(full.content) - 1
+    monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
+
+    seen = []
+    cursor = None
+    while True:
+        response = search(**arguments, cursor=cursor)
+        result = response.json()["result"]
+        assert result["isError"] is False, result["content"]
+        assert len(response.content) <= budget
+        page = result["structuredContent"]
+        assert json.loads(result["content"][0]["text"]) == page
+        if not seen:
+            assert len(page["items"]) == 1
+        seen.extend(row["id"] for row in page["items"])
+        cursor = page["next_cursor"]
+        assert bool(cursor) is page["has_more"]
+        if not cursor:
+            break
+        assert len(seen) < len(expected)
+    assert seen == expected
 
 
 async def test_search_by_concept_and_symbol_without_prose(reg):
@@ -1114,7 +1182,7 @@ def token(kind: str, sub: str, model: str = "", exp: float | None = None) -> str
     return jwt.encode(claims, "test-secret-of-adequate-length-123", algorithm="HS256")
 
 
-def rpc(client, tok: str, method: str, params: dict | None = None, msg_id: int = 1):
+def rpc(client, tok: str, method: str, params: dict | None = None, msg_id: int | str = 1):
     return client.post(
         "/mcp",
         json={"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params or {}},

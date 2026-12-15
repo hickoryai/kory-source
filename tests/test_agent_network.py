@@ -284,6 +284,58 @@ def test_idle_recipient_gets_pushed_messages_and_again_after_reconnecting(source
         assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
 
 
+def test_registration_and_reconnect_at_issued_address_cap(source, monkeypatch):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    source.members.add("person-a@example.com")
+    tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    sender = source.token("human", "person-a@example.com")
+    issued = register(source, tok)
+    address = issued["session_id"]
+    other = register(source, tok)
+    source.ok(tok, "close_agent_session", session_id=address, lease=issued["lease"])
+    source.ok(tok, "close_agent_session", session_id=other["session_id"], lease=other["lease"])
+
+    source.clock.now += 90 * 24 * 3600
+    assert "too many session addresses" in source.err(tok, "register_agent_session")
+    assert source.net._get_session(other["session_id"]) is not None
+    resumed = register(source, tok, session_id=address)
+    assert resumed["session_id"] == address
+    assert resumed["epoch"] == issued["epoch"] + 1
+    with source.stream(tok, address, resumed["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        sent = source.ok(sender, "send_agent_message", to=address, body="after reconnect")
+        assert frames_until(ws, "message")["message"]["id"] == sent["id"]
+
+    source.clock.now += agent_network.PRUNE_INTERVAL_SECONDS + 1
+    fresh = register(source, tok)
+    assert fresh["session_id"] not in {address, other["session_id"]}
+    assert source.net._get_session(other["session_id"]) is None
+    assert source.net._get_session(address) is not None
+
+
+def test_send_rechecks_explicit_sender_address_after_prune(source, monkeypatch):
+    tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    sender = register(source, tok)
+    address = sender["session_id"]
+    source.ok(tok, "close_agent_session", session_id=address, lease=sender["lease"])
+    source.clock.now += agent_network.ADDRESS_RESERVATION_SECONDS
+    register(source, tok, session_id="recipient")
+    monkeypatch.setattr(agent_network, "PRUNE_INTERVAL_SECONDS", 0)
+    queue = source.net._queue
+
+    def prune_before_queue(*args):
+        # Model another request pruning just before this send acquires the lock.
+        source.clock.now += 1
+        source.net.expire_stale()
+        return queue(*args)
+
+    monkeypatch.setattr(source.net, "_queue", prune_before_queue)
+    assert "from_session must be a session this caller registered" in source.err(
+        tok, "send_agent_message", from_session=address, to="recipient", body="hello"
+    )
+    assert source.net._get_session(address) is None
+
+
 def test_human_composer_send_and_an_interrupt_during_a_turn(source):
     member = source.add_member("person-h@example.com")
     owner_tok = source.token("agent", "agent-o", owner="admin")

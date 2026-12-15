@@ -1473,6 +1473,7 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
     assert (check["status"], check["checked"]) == ("ran", 1)
     [hit] = check["contradictions"]
     assert hit["decision_id"] == decision
+    assert hit["decision_title"] == "Backup retention"
     assert hit["text_clause"] == _SUBMITTED_TEXT
     assert hit["decision_clause"] == _TEXT_SUMMARY
     _assert_no_side_effects(env)
@@ -1595,3 +1596,18 @@ def test_text_checks_work_without_the_review_executor(env, text_registry, monkey
             "structuredContent"
         ]
         assert done["decision_check"]["status"] == "ran"
+
+
+def test_text_checks_return_full_mcp_replies(env, text_registry, monkeypatch):
+    monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", "128")
+    decision = _record_text_decision(text_registry)
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+    with _client() as client:
+        created = _submit_text(client, tok, evidence)
+        [item] = created["pending_work"]
+        done = _work_text(client, tok, evidence, created["id"], [_answer_text(item, decision)])[
+            "structuredContent"
+        ]
+        assert done["decision_check"]["status"] == "ran"
+        assert done["decision_check"]["contradictions"][0]["decision_id"] == decision

@@ -39,7 +39,10 @@ from mira.registry.access import session_subject
 META_NAME = "decisionEvidence"
 CLAIM = "decision_evidence_sha256"
 _QUOTED = re.compile(r'"([^"\n]+)"|“([^”]+)”|(?<!\w)\x27([^\x27\n]+)\x27(?!\w)|‘([^’]+)’')
-_SESSION_SOURCE = re.compile(r"session:([^#]+)#([^:]+)(?::(\d+)-(\d+))?")
+# An event id may contain colons (a question-card answer's does), so the
+# ``:<start>-<end>`` offsets suffix is read only from the end.
+_SESSION_SOURCE = re.compile(r"session:([^#]+)#(.+)")
+_OFFSETS_SUFFIX = re.compile(r"(.+):(\d+)-(\d+)")
 _AGENT_KINDS = {"bot", "agent", "automation"}
 # Constant statements: the only values are bound parameters.
 _REVISION_BY_URL = (
@@ -171,9 +174,20 @@ def match_session_pair(evidence: Evidence | None, quote: str, source: str) -> Ma
     parsed = _SESSION_SOURCE.fullmatch(source.strip())
     if evidence is None or not parsed:
         return None
-    event = next((e for e in evidence.events if (e.session, e.event) == parsed.group(1, 2)), None)
-    offsets = (int(parsed[3]), int(parsed[4])) if parsed[3] is not None else None
-    return _hit(evidence, event, quote, offsets) if event else None
+    session, locator = parsed.group(1, 2)
+    # The whole locator names the event, or it ends in offsets into the event
+    # it names. An event whose own id ends like offsets is tried whole first;
+    # either reading must still find the exact quote in that one event.
+    readings: list[tuple[str, tuple[int, int] | None]] = [(locator, None)]
+    if suffix := _OFFSETS_SUFFIX.fullmatch(locator):
+        readings.append((suffix[1], (int(suffix[2]), int(suffix[3]))))
+    for event_id, offsets in readings:
+        for event in evidence.events:
+            if (event.session, event.event) == (session, event_id):
+                if found := _hit(evidence, event, quote, offsets):
+                    return found
+                break
+    return None
 
 
 def match_source_pair(registry: Any, access: Any, quote: str, source: str) -> Match | None:

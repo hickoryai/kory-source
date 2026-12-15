@@ -10,6 +10,7 @@ import pytest
 
 from mira.registry import Actor, set_registry
 from mira.registry.db import RegistryDB
+from mira.registry.mcp_limits import MAX_RESPONSE_BYTES_ENV
 from mira.registry.service import COMPACT_WORK_FIELDS, Registry
 from tests import registry_policy as rp
 
@@ -43,7 +44,7 @@ def client(reg, monkeypatch):
     return TestClient(app)
 
 
-def call(client, name: str, arguments: dict):
+def request_tool(client, name: str, arguments: dict):
     tok = jwt.encode(
         {"kind": "agent", "sub": rp.READER_SUB, "model": "m", "exp": int(time.time() + 600)},
         SECRET,
@@ -60,6 +61,11 @@ def call(client, name: str, arguments: dict):
         headers={"Authorization": f"Bearer {tok}"},
     )
     assert response.status_code == 200
+    return response
+
+
+def call(client, name: str, arguments: dict):
+    response = request_tool(client, name, arguments)
     result = response.json()["result"]
     assert result["isError"] is False, result
     return response, result["structuredContent"]
@@ -106,12 +112,24 @@ def seed_work(reg: Registry, count: int) -> None:
             reg._write(obj, insert=True)
 
 
-def test_work_search_returns_all_16000_matches_with_short_fields(reg, client):
+def test_work_search_returns_all_16000_matches_with_short_fields_under_raised_cap(
+    reg, client, monkeypatch
+):
     seed_work(reg, WORK_COUNT)
     tickets = {f"HAI-{i + 1}" for i in range(WORK_COUNT)}
+    tools = ("search_decisions", "get_live_decisions")
+    arguments = {"kind": "work", "query": "garden"}
 
-    for tool in ("search_decisions", "get_live_decisions"):
-        response, payload = call(client, tool, {"kind": "work", "query": "garden"})
+    monkeypatch.delenv(MAX_RESPONSE_BYTES_ENV, raising=False)
+    for tool in tools:
+        response = request_tool(client, tool, arguments)
+        result = response.json()["result"]
+        assert result["isError"] is True
+        assert "Narrow the query" in result["content"][0]["text"]
+
+    monkeypatch.setenv(MAX_RESPONSE_BYTES_ENV, str(RESPONSE_LIMIT))
+    for tool in tools:
+        response, payload = call(client, tool, arguments)
         assert payload["has_more"] is False
         items = payload["items"]
         assert len(items) == WORK_COUNT
