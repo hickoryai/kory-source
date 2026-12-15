@@ -747,10 +747,26 @@ class AppDatabase:
             logger.warning("%s connection failed (%s), falling back to SQLite", label, exc)
             self._init_sqlite("")
 
+    def _live_pg_conn(self) -> Any:
+        """The server connection, reopened if it is missing or already closed.
+
+        psycopg marks a connection closed once its socket breaks, and from
+        then on ``cursor()`` raises before any statement runs, so the
+        statement-level retry never gets a chance. A closed handle has no
+        transaction left to protect. The caller holds ``_pg_lock``.
+        """
+        from mira.db.postgres import connect, reconnect
+
+        if self._pg_conn is None:
+            self._pg_conn = connect(self._url)
+        elif self._pg_conn.closed:
+            self._pg_conn = reconnect(self._url, self._pg_conn)
+        return self._pg_conn
+
     @contextmanager
     def _pg_cursor(self) -> Iterator[Any]:
         """Yield a server (Postgres or MySQL) cursor that reconnects once on a lost connection."""
-        from mira.db.postgres import ReconnectingCursor, connect, reconnect
+        from mira.db.postgres import ReconnectingCursor, reconnect
 
         def refresh() -> Any:
             with self._pg_lock:
@@ -758,9 +774,7 @@ class AppDatabase:
                 return self._pg_conn
 
         with self._pg_lock:
-            if self._pg_conn is None:
-                self._pg_conn = connect(self._url)
-            conn = self._pg_conn
+            conn = self._live_pg_conn()
         with ReconnectingCursor(conn.cursor(), on_reconnect=refresh) as cur:
             yield cur
 
@@ -1902,8 +1916,7 @@ class AppDatabase:
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             return self._sqlite_conn.execute(sql, params).fetchall()
-        assert self._pg_conn is not None
-        with self._pg_conn.cursor() as cur:
+        with self._pg_cursor() as cur:
             cur.execute(sql.replace("?", "%s"), params)
             return cur.fetchall()
 
@@ -1915,10 +1928,9 @@ class AppDatabase:
             self._sqlite_conn.execute(sql, params)
             self._sqlite_conn.commit()
             return
-        assert self._pg_conn is not None
-        with self._pg_conn.cursor() as cur:
+        with self._pg_cursor() as cur:
             cur.execute(sql.replace("?", "%s"), params)
-        self._pg_conn.commit()
+        self._pg_commit()
 
     def upsert_contributor(
         self,
@@ -1960,8 +1972,7 @@ class AppDatabase:
             )
             self._sqlite_conn.commit()
         else:
-            assert self._pg_conn is not None
-            with self._pg_conn.cursor() as cur:
+            with self._pg_cursor() as cur:
                 cur.execute(
                     "INSERT INTO contributors "
                     "(provider, external_login, external_id, display_name, avatar_url, is_bot, created_at, updated_at) "
@@ -2105,15 +2116,14 @@ class AppDatabase:
                 self._sqlite_conn.execute(update_sql.format(p="?"), upd)
             self._sqlite_conn.commit()
             return inserted
-        assert self._pg_conn is not None
-        with self._pg_conn.cursor() as cur:
+        with self._pg_cursor() as cur:
             cur.execute(insert_sql.format(p="%s"), insert_params)
             inserted = cur.rowcount == 1
             if inserted:
                 cur.execute(rollup_sql.format(p="%s"), (contributor_id, day))
             else:
                 cur.execute(update_sql.format(p="%s"), update_params)
-        self._pg_conn.commit()
+        self._pg_commit()
         return inserted
 
     def record_contribution_for_login(
@@ -2684,13 +2694,9 @@ class AppDatabase:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 return copy(conn.execute)
-        from mira.db.postgres import connect
-
         with self._pg_lock:
-            if self._pg_conn is None:
-                self._pg_conn = connect(self._url)
-            conn = self._pg_conn
-            with conn.transaction(), conn.cursor() as cur:
+            server = self._live_pg_conn()
+            with server.transaction(), server.cursor() as cur:
                 cur.execute("SELECT pg_advisory_xact_lock(hashtext('relationship_import'))")
 
                 def run(sql: str, params: tuple = ()) -> Any:

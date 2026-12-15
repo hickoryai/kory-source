@@ -446,6 +446,24 @@ def _answer_choice(entry: Any, raw: bytes) -> str:
     return "option" if isinstance(data, dict) and data.get("choice") == "option" else ""
 
 
+# Directive headers the router puts in front of a prompt. A person's own text
+# can follow one, so a header alone never makes a prompt the relay's.
+_ROUTER_HEADERS = re.compile(r"\A(?:\s*\[router:[^\]\n]*\])*\s*")
+# Prompts only the relay writes. The relay logged some of them ``origin: human``.
+RELAY_DIRECTIVES = ("[planner-handoff]",)
+
+
+def relay_directive(content: str) -> bool:
+    """Whether a user event is a relay-written directive, not a person's message.
+
+    Only a prompt that opens with a relay directive tag, after any router
+    headers, counts. A tag later in the text, which a person can quote, does not.
+    """
+    headers = _ROUTER_HEADERS.match(content)
+    body = content[headers.end() :] if headers else content
+    return body.startswith(RELAY_DIRECTIVES)
+
+
 @dataclass(frozen=True)
 class EventSpan:
     start: int
@@ -606,6 +624,11 @@ class BundleFile:
             elif self.meta.get("spawned") and span is self._first_user_span():
                 # The spawning agent wrote this brief, whatever its origin tag says.
                 author.set("actor_kind", "automation", "stated", pointer="meta.spawned")
+            elif span.kind == "user" and relay_directive(
+                self.revision.original_text[span.start : span.end]
+            ):
+                # The relay wrote this prompt, whatever its origin tag says.
+                author.set("actor_kind", "automation", "stated", pointer="event.relay_directive")
             elif span.origin in ("human", "relay"):
                 kind = "human" if span.origin == "human" else "automation"
                 author.set("actor_kind", kind, "stated", pointer="event.origin")
@@ -1005,18 +1028,43 @@ class SessionHistoryImporter:
             self.store.record_attributions([author], corpus_id=corpus[0])
 
 
+def _reattribute(access: AccessContext, user: str, bundle: Path, *, apply: bool) -> dict:
+    from mira.registry.session_reattribution import SessionReattribution
+
+    if apply:
+        from mira.registry import get_registry
+
+        registry = get_registry()
+        if registry is None:
+            raise RegistryError("session history registry is unavailable")
+        return SessionReattribution(registry, access=access, user=user, bundle=bundle).run(
+            apply=True
+        )
+    from mira.registry.db import RegistryDB, default_location
+    from mira.registry.service import Registry
+
+    url, path = default_location()
+    with closing(RegistryDB(url=url, path=path, read_only=True)) as db:
+        return SessionReattribution(Registry(db), access=access, user=user, bundle=bundle).run()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.session_history")
     commands = parser.add_subparsers(dest="command", required=True)
     exporter = commands.add_parser("export")
     importer = commands.add_parser("import")
-    for command in (exporter, importer):
+    reattribute = commands.add_parser(
+        "reattribute",
+        help="relabel stored records whose quotes the current author rule gives to an agent",
+    )
+    for command in (exporter, importer, reattribute):
         command.add_argument("--user", required=True)
         command.add_argument("--bundle", required=True, type=Path)
     exporter.add_argument("--source", action="append", required=True, metavar="TYPE=DIR")
     exporter.add_argument("--unavailable", action="append", default=[], metavar="TYPE:NAME=REASON")
     importer.add_argument("--apply", action="store_true")
     importer.add_argument("--mark-cutover", action="store_true")
+    reattribute.add_argument("--apply", action="store_true")
     router = commands.add_parser(
         "export-kory",
         aliases=["export-router-acp"],
@@ -1079,6 +1127,11 @@ def main(argv: list[str] | None = None) -> int:
             access = operator_context()
             if session_subject(args.user) not in require_import(access).session_subjects:
                 raise AccessDenied("the session subject is not admitted by the corpus policy")
+            if args.command == "reattribute":
+                out = _reattribute(access, args.user, args.bundle, apply=args.apply)
+                json.dump(out, sys.stdout, indent=2)
+                sys.stdout.write("\n")
+                return 0
             settings = {
                 "access": access,
                 "user": args.user,

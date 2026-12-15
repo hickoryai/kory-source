@@ -59,6 +59,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **MCP decision reads are short and ranked by relevance.**
+  `search_decisions` and `get_live_decisions` return short rows by default:
+  id, title, summary, who (person or agent), date, status, ticket and the
+  decision's page link (`url`, built from `MIRA_DASHBOARD_URL`). Whole records
+  come with `detail: "full"` or a read by `ids`. The default page is now 5
+  (it was 20). Word searches ignore common words, match word starts, weigh
+  rare and title words more, need more than one common word, and rank a
+  person's record first at an equal match. New `tickets` and `session`
+  filters. `get_context` for a ticket returns short rows and the newest 20
+  comments, and `ask_source_question` returns a short cited answer with the
+  graph only on request; a free-text question also gets its best matches.
+  The text copy of every answer has no spaces between tokens. On a synthetic
+  corpus, a 10-result search goes from about 5,500 to about 850 tokens. See
+  `docs/decision-search.md`.
 - **Registry JWTs with an empty `aud` are refused.** A token whose `aud` is
   `""` or `[]` used to verify as an ordinary token; now any present `aud`
   other than the stream audience is refused. Issuers omit `aud` on ordinary
@@ -134,6 +148,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A closed dashboard database connection reconnects (HAI-15524).** Once
+  psycopg marked the app database connection closed, opening a cursor raised
+  before the statement-level retry could run, so every later request,
+  including review-worker work polls, failed with HTTP 500 until a restart.
+  The next request now opens a fresh connection. The read, write and
+  contributor helpers that used the raw connection also reconnect now.
+- **Session import no longer stores relay prompts as a person's words (HAI-15520).**
+  A prompt that opens with `[planner-handoff]`, after any `[router: ...]`
+  headers, is agent text even when the transcript logged it `origin: human`,
+  like a spawned session's opening brief. A new
+  `python -m mira.registry.session_history reattribute --bundle DIR [--apply]`
+  relabels records an older import stored as a person's from either kind of
+  text. It dry-runs by default, changes only records it can verify against the
+  stored transcript text and that no person has acted on, and lists every
+  change with its previous values. See `docs/decision-history-import.md`.
 - **Opening a decision no longer stalls on a large registry (HAI-15470).**
   Each new hand-typed record used to make the next reader rebuild the
   corpus-wide index of people's words, and every scrub copied that index. Now
