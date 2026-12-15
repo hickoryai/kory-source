@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from mira.registry import wording
@@ -60,6 +60,15 @@ RULES = {
 _PREVIOUS = ("author_kind", "author", "decided_by", "authority_tier", "basis", "model")
 _CHUNK = 500
 UNVERIFIED = "unverified:"
+# How far an unverified record got in the check, by reason. A copy of the session
+# that reproduces the cited revision and fails later says more than one that does not.
+_REACH = {"no_evidence": 0, "revision_not_reproduced": 1, "quote_mismatch": 2, "rule_unknown": 3}
+
+
+def _export_path(exported: str) -> str:
+    """The path under the export root of ``<root id>/<path>``, or ``""``."""
+    root, _, path = exported.partition("/")
+    return path if root and path else ""
 
 
 def _marks(values: list) -> str:
@@ -103,7 +112,7 @@ class SessionReattribution:
                 continue
             counts["transcripts_in_bundle"] += 1
             file = BundleFile.load(importer.bundle, entry, namespace=namespace)
-            candidates = sessions.get((entry.system, PurePosixPath(entry.source_id).name), [])
+            candidates = sessions.get((entry.system, _export_path(entry.source_id)), [])
             stored, unreproduced = self._stored_prefixes(file, candidates)
             if not stored:
                 counts["transcripts_unmatched"] += 1
@@ -114,7 +123,10 @@ class SessionReattribution:
                     continue
                 verdict = self._verdict(file, stored, oid)
                 if verdict.startswith(UNVERIFIED):
-                    unverified.setdefault(oid, verdict.removeprefix(UNVERIFIED))
+                    reason = verdict.removeprefix(UNVERIFIED)
+                    # Keep the reason from the copy that got furthest in the check.
+                    if _REACH[reason] > _REACH.get(unverified.get(oid, ""), -1):
+                        unverified[oid] = reason
                     continue
                 unverified.pop(oid, None)
                 decided.add(oid)
@@ -140,13 +152,12 @@ class SessionReattribution:
         }
 
     def _stored_sessions(self, namespace: str) -> dict[tuple[str, str], list[str]]:
-        """Stored transcript revision ids of this user, by system and session file name.
+        """Stored transcript revision ids of this user, by system and path in the export.
 
-        A source id is ``<namespace>/<root id>/<file>``, and the root id hashes the
+        A source id is ``<namespace>/<root id>/<path>``, and the root id hashes the
         folder the bundle was exported from. The same session exported from another
-        folder has another root id, so a session is matched by its file name under
-        any root. Answer files (``<file>/answers/<digest>``) have more parts and are
-        left out.
+        folder has another root id, so a session is matched by its path under any
+        root. Structured answers are separate files and are left out.
         """
         # The namespace is a hex digest, so it holds no LIKE wildcard.
         rows = self.registry.db.execute(
@@ -157,9 +168,12 @@ class SessionReattribution:
         )
         found: dict[tuple[str, str], list[str]] = {}
         for evidence_id, system, source_id in rows:
-            parts = PurePosixPath(source_id).parts
-            if len(parts) == 3 and parts[0] == namespace:
-                found.setdefault((system, parts[2]), []).append(evidence_id)
+            prefix, _, exported = source_id.partition("/")
+            if prefix != namespace or _is_answer(exported):
+                continue
+            path = _export_path(exported)
+            if path:
+                found.setdefault((system, path), []).append(evidence_id)
         return found
 
     def _stored_prefixes(

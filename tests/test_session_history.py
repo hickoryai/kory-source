@@ -1274,3 +1274,80 @@ def test_reattribute_verifies_a_record_from_a_later_copy_of_its_session(setup, m
     assert (out["AFFECTED_ROWS"], out["unverified"]) == (1, [])
     [row] = _decisions(registry).values()
     assert (row["author_kind"], row["authority_tier"]) == ("agent", "agent_authored")
+
+
+def test_reattribute_never_takes_a_structured_answer_for_a_transcript_revision(setup, monkeypatch):
+    from mira.registry.session_history import BundleFile
+
+    tmp_path, _, registry, _, _, _ = setup
+    box, stage = (tmp_path / name / "sessions" for name in ("box", "stage"))
+    for folder in (box, stage):
+        folder.mkdir(parents=True)
+    events = [
+        {"type": "user", "origin": "human", "content": "We decided the brief is binding."},
+        {
+            "type": "elicitation_answered",
+            "action": "accept",
+            "content": "Private question",
+            "id": "accept/one",
+            "origin": "human",
+            "answers": {"one": "Keep it"},
+        },
+    ]
+    _write_events(box / "sample.jsonl", events, spawnedBy="parent-session")
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", box), OpeningClassifier()).run(apply=True)
+    answers = registry.db.execute(
+        "SELECT COUNT(*) FROM registry_source_revisions WHERE source_id LIKE '%/answers/%'"
+    )
+    assert answers[0][0] == 1
+    _write_events(stage / "sample.jsonl", events, spawnedBy="parent-session")
+    out = _reattribute(registry, _bundle(tmp_path / "new", stage), apply=True)
+    assert (out["counts"]["revisions_matched"], out["counts"]["revisions_unreproduced"]) == (1, 0)
+    assert out["AFFECTED_ROWS"] == 1
+
+
+@pytest.mark.parametrize("first_reproduces", [False, True])
+def test_reattribute_reports_the_reason_from_the_copy_that_got_furthest(
+    setup, monkeypatch, first_reproduces
+):
+    from mira.registry.session_history import BundleFile
+    from mira.registry.session_reattribution import SessionReattribution
+
+    tmp_path, _, registry, _, _, _ = setup
+    box, edited, stage = (tmp_path / name / "sessions" for name in ("box", "edited", "stage"))
+    for folder in (box, edited, stage):
+        folder.mkdir(parents=True)
+    events = [{"type": "user", "origin": "human", "content": "We decided the brief is binding."}]
+    _write_events(box / "sample.jsonl", events, spawnedBy="parent-session")
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", box), OpeningClassifier()).run(apply=True)
+    _write_events(
+        edited / "sample.jsonl",
+        [{"type": "user", "origin": "human", "content": "We decided something else."}],
+        spawnedBy="parent-session",
+    )
+    _write_events(stage / "sample.jsonl", events, spawnedBy="parent-session")
+    roots = [stage, edited] if first_reproduces else [edited, stage]
+    bundle = tmp_path / "new"
+    export_bundle(
+        bundle,
+        user=USER,
+        sources=[("kory_code_session", root) for root in roots],
+        unavailable=UNAVAILABLE,
+    )
+    verdict = SessionReattribution._verdict
+
+    def no_known_rule(self, file, stored, oid):
+        found = verdict(self, file, stored, oid)
+        # The copy that reproduces the revision fails later, at the author rule.
+        return "unverified:rule_unknown" if found == "spawn_brief" else found
+
+    monkeypatch.setattr(SessionReattribution, "_verdict", no_known_rule)
+    out = _reattribute(registry, bundle, apply=True)
+    [row] = _decisions(registry).values()
+    assert out["unverified"] == [{"id": row["id"], "reason": "rule_unknown"}]
+    assert (out["counts"]["records_checked"], out["counts"]["records_unverified"]) == (1, 1)
+    assert (out["AFFECTED_ROWS"], row["author_kind"]) == (0, "human")
