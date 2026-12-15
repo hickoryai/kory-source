@@ -1932,7 +1932,12 @@ class Registry:
                     )
             if time.monotonic() >= deadline:
                 status = "partial"
-            return self._set_conflict_check(object_id, status)
+            saved = self._set_conflict_check(object_id, status)
+        # Ticket realization depends on the saved check. Follow after releasing
+        # this decision's lock because the ticket can also update other decisions.
+        if saved["ticket"] and object_id in self.follow_tickets_of([object_id]):
+            return self.get(object_id)
+        return saved
 
     def _set_conflict_check(self, object_id: str, value: str) -> dict:
         """Write only the check result onto the current row (the judge may take a while)."""
