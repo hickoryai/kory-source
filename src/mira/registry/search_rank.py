@@ -206,6 +206,9 @@ _SUFFIXES = (
 # ``es`` is a suffix of its own only after these endings (``caches``, ``boxes``);
 # elsewhere only the ``s`` goes (``notes`` -> ``note``, ``files`` -> ``file``).
 _ES_AFTER = ("s", "x", "z", "ch", "sh")
+# Plurals in ``ies`` whose singular ends in ``ie``, not ``y``: only the ``s`` goes,
+# so ``series`` stays ``serie`` and never matches ``service``.
+_NOT_Y_PLURAL = frozenset({"cookies", "movies", "series", "species"})
 
 
 def stem(word: str) -> str:
@@ -218,6 +221,8 @@ def stem(word: str) -> str:
             return word[:-1]
         if suffix == "ly" and (len(base) < 4 or word.endswith("ply")):
             # ``apply``, ``reply``, ``early``: not adverbs, and too short a prefix.
+            continue
+        if suffix == "ies" and word in _NOT_Y_PLURAL:
             continue
         return base
     return word

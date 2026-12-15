@@ -129,6 +129,23 @@ def test_stems_do_not_become_broad_prefixes():
     assert search_rank.stem("quickly") == "quick"
     assert not "approve".startswith(search_rank.stem("apply"))
     assert not "nothing".startswith(search_rank.stem("notes"))
+    assert search_rank.stem("series") == "serie"
+    assert search_rank.stem("species") == "specie"
+    assert search_rank.stem("movies") == "movie"
+    assert search_rank.stem("cookies") == "cookie"
+    assert search_rank.stem("policies") == "polic"
+    assert search_rank.stem("applied") == "appl"
+    for word in ("service", "server", "serial", "serious"):
+        assert not word.startswith(search_rank.stem("series"))
+    for word in ("specific", "special", "specification"):
+        assert not word.startswith(search_rank.stem("species"))
+    for word in ("move", "moving"):
+        assert not word.startswith(search_rank.stem("movies"))
+    rows = [
+        search_rank.Candidate("svc", "Service status", "service status", False, 1, 1),
+        search_rank.Candidate("rel", "Release series", "release series", False, 1, 1),
+    ]
+    assert search_rank.rank(rows, search_rank.query_terms("series"), total=2) == ["rel"]
 
 
 def test_one_common_word_alone_does_not_qualify():
