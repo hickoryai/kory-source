@@ -180,6 +180,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Session reattribution finds records from any export folder.** A
+  transcript's source id names the folder its bundle was exported from, so
+  `session_history reattribute` matched nothing when a later bundle came from
+  another folder (such as a staging copy). It now finds the session's stored
+  revisions under any folder of the same user, and the bundle's text must still
+  reproduce them exactly. A person's record that cites one of the bundle's
+  sessions but cannot be verified is listed in the new `unverified` report field
+  with its reason and is left unchanged. The new `revisions_unreproduced` count
+  is the number of stored revisions the bundle's text does not reproduce.
+
 - **A gate review always lands on its head.** When GitHub rejects a
   current-head review because it cannot place an inline comment (HTTP 422),
   the reviewer posts once more on the same commit with every finding in the

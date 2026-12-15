@@ -660,16 +660,24 @@ python -m mira.registry.session_history reattribute --user owner@example.com \
   --bundle ~/exports/example-org/bundles/0003 --apply
 ```
 
-It matches each transcript to the revisions already stored under its source id
-whose text the bundle's text starts with. It relabels a record only when the
+It matches each transcript to the revisions already stored for the same
+session whose text the bundle's text starts with. A transcript's source id
+names the folder it was exported from, so a stored revision is found by the
+session's file name under any export folder of the same user. A bundle cut from
+a staging copy therefore still matches revisions imported from the original
+folder, and the text check is what decides. It relabels a record only when the
 record is a person's live record at revision 1, every quote it cites lies inside
 one event of a matched revision, and the current rule gives none of those quotes
 to a person. A relabelled record becomes an agent's record at the
 `agent_authored` tier, with a `reattributed` lifecycle version and an automation
 author. A record a person or reviewer acted on, or one it cannot verify, is
 counted and left as it is. `changes` in the report lists every record with its
-previous values; a person can take a record back with `confirm`. A second run
-reports `AFFECTED_ROWS` 0.
+previous values; a person can take a record back with `confirm`. `unverified`
+lists each person's record that cites one of the bundle's sessions but could not
+be verified, with its reason: `revision_not_reproduced` (the bundle's text no
+longer starts with the cited revision), `quote_mismatch`, `no_evidence`, or
+`rule_unknown`. Those records are not changed. A second run reports
+`AFFECTED_ROWS` 0.
 
 ## AGENTS.md hard rules (HAI-14726)
 
