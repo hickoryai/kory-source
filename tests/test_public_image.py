@@ -339,7 +339,6 @@ def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):
         b"https://github.com/hickoryai/kory-cli/releases/download/{tag}/{asset}\x00"
         b"https://api.github.com/repos/hickoryai/kory-cli/attestations/sha256:{digest}\x00"
         b"https://github.com/hickoryai/kory-cli\x00"
-        b"https://api.github.com\x00hickoryai/kory-climaincrates/kory-router/data/providers\x00"
     )
     # A synthetic stand-in for the rebuilt program.
     clean = _image(tmp_path, {"layer.tar": {"usr/local/bin/kory": reviewed}})
@@ -361,13 +360,7 @@ def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):
     assert ("usr/local/bin/other", "organization-reference") in audit_image(elsewhere)
 
     # Any other use of the name inside a reviewed program still fails.
-    for extra in (
-        b"hickory.example",
-        b"github.com/hickoryai/other",
-        b"hickoryai/kory-source",
-        b"Hickory AI",
-        b"hickory-dn",
-    ):
+    for extra in (b"hickory.example", b"github.com/hickoryai/other", b"Hickory AI", b"hickory-dn"):
         path = _image(tmp_path, {"layer.tar": {"usr/local/bin/kory": reviewed + extra}})
         assert ("usr/local/bin/kory", "organization-reference") in audit_image(path), extra
     # The archived router binary is no longer bundled and has no allowance.

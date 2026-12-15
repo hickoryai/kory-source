@@ -59,8 +59,7 @@ UPSTREAM_FINDINGS = {
 
 # Reviewed upstream strings. In the file at exactly this path, exactly these
 # byte strings may match a pattern: the names of an unrelated DNS library and
-# its crates, the address the agent CLI's updater downloads from, the
-# repository its router reads the model catalog from, a run of
+# its crates, the address the agent CLI's updater downloads from, a run of
 # environment-variable names that follows a token prefix, and three runs of
 # base64 in the Node runtime's embedded modules. These files are rebuilt or
 # re-downloaded at their newest version for every release, so their hashes
@@ -97,9 +96,6 @@ UPSTREAM_STRINGS = {
         # kory-cli 58dcc49 renamed the updater and doc host from goose to kory-cli.
         b"api.github.com/repos/hickoryai/kory-cli",
         b"github.com/hickoryai/kory-cli",
-        # kory-cli d25f261 reads the router's model catalog from this
-        # repository name (crates/kory-router/src/model_catalog.rs REPOSITORY).
-        b"hickoryai/kory-cli",
     ),
     "usr/local/bin/node": (
         b"AKIA1JDQACQCATIAFGDQ",
