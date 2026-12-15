@@ -637,6 +637,40 @@ already stored. Running again with a different `--user`, `--cwd-prefix` or
 `--repo` against the same `--out` is refused; use a new folder. A bundle that
 was never imported stays in `bundles/` and can still be imported.
 
+### Agent text logged as a person's
+
+Two kinds of prompt are agent text even when the transcript logs them
+`origin: human`: the first user prompt of a spawned session (its sidecar has
+`spawnedBy`), which is the spawning agent's brief, and a prompt that opens with
+`[planner-handoff]` after any `[router: ...]` headers, which the relay writes
+after a person picks a plan. The person's pick is imported separately as their
+structured answer. A `[router: ...]` header alone, or a tag later in the text,
+leaves a prompt the person's.
+
+An import from before these rules may have stored such text as a person's
+record. Importing the same bundle again does not change it, because its text is
+already stored. `reattribute` repairs those records from a bundle:
+
+```bash
+# Dry run: lists each record it would relabel, with its current values.
+python -m mira.registry.session_history reattribute --user owner@example.com \
+  --bundle ~/exports/example-org/bundles/0003
+# Apply, after the dry run is reviewed.
+python -m mira.registry.session_history reattribute --user owner@example.com \
+  --bundle ~/exports/example-org/bundles/0003 --apply
+```
+
+It matches each transcript to the revisions already stored under its source id
+whose text the bundle's text starts with. It relabels a record only when the
+record is a person's live record at revision 1, every quote it cites lies inside
+one event of a matched revision, and the current rule gives none of those quotes
+to a person. A relabelled record becomes an agent's record at the
+`agent_authored` tier, with a `reattributed` lifecycle version and an automation
+author. A record a person or reviewer acted on, or one it cannot verify, is
+counted and left as it is. `changes` in the report lists every record with its
+previous values; a person can take a record back with `confirm`. A second run
+reports `AFFECTED_ROWS` 0.
+
 ## AGENTS.md hard rules (HAI-14726)
 
 `mira.registry.agent_rules` mirrors hard rules written in `AGENTS.md` files
