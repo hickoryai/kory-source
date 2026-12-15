@@ -1241,3 +1241,36 @@ def test_reattribute_failure_partway_leaves_the_record_unchanged(setup, monkeypa
     )
     assert authors == [("human",)]
     assert _reattribute(registry, bundle, apply=True)["AFFECTED_ROWS"] == 1
+
+
+def test_reattribute_verifies_a_record_from_a_later_copy_of_its_session(setup, monkeypatch):
+    """An unverified record is checked again when the bundle holds another copy of its session."""
+    from mira.registry.session_history import BundleFile
+
+    tmp_path, _, registry, _, _, _ = setup
+    box, edited, stage = (tmp_path / name / "sessions" for name in ("box", "edited", "stage"))
+    for folder in (box, edited, stage):
+        folder.mkdir(parents=True)
+    events = [{"type": "user", "origin": "human", "content": "We decided the brief is binding."}]
+    _write_events(box / "sample.jsonl", events, spawnedBy="parent-session")
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", box), OpeningClassifier()).run(apply=True)
+    _write_events(
+        edited / "sample.jsonl",
+        [{"type": "user", "origin": "human", "content": "We decided something else."}],
+        spawnedBy="parent-session",
+    )
+    _write_events(stage / "sample.jsonl", events, spawnedBy="parent-session")
+    bundle = tmp_path / "new"
+    export_bundle(
+        bundle,
+        user=USER,
+        sources=[("kory_code_session", edited), ("kory_code_session", stage)],
+        unavailable=UNAVAILABLE,
+    )
+    out = _reattribute(registry, bundle, apply=True)
+    assert (out["counts"]["records_checked"], out["counts"]["records_unverified"]) == (1, 0)
+    assert (out["AFFECTED_ROWS"], out["unverified"]) == (1, [])
+    [row] = _decisions(registry).values()
+    assert (row["author_kind"], row["authority_tier"]) == ("agent", "agent_authored")

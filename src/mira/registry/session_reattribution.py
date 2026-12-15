@@ -91,7 +91,9 @@ class SessionReattribution:
         rules: Counter[str] = Counter()
         changes: list[dict] = []
         unverified: dict[str, str] = {}
-        seen: set[str] = set()
+        # A record with a verdict is final for the run. An unverified one may still
+        # be verified by another copy of its session later in the bundle.
+        decided: set[str] = set()
         for entry in files:
             if (
                 entry.source_type != "transcript"
@@ -108,17 +110,16 @@ class SessionReattribution:
             counts["revisions_matched"] += len(stored)
             counts["revisions_unreproduced"] += len(unreproduced)
             for oid in self._person_records(stored | unreproduced):
-                if oid in seen:
+                if oid in decided:
                     continue
-                seen.add(oid)
-                counts["records_checked"] += 1
                 verdict = self._verdict(file, stored, oid)
+                if verdict.startswith(UNVERIFIED):
+                    unverified.setdefault(oid, verdict.removeprefix(UNVERIFIED))
+                    continue
+                unverified.pop(oid, None)
+                decided.add(oid)
                 if verdict == "kept_human":
                     counts["records_kept_human"] += 1
-                    continue
-                if verdict.startswith(UNVERIFIED):
-                    counts["records_unverified"] += 1
-                    unverified[oid] = verdict.removeprefix(UNVERIFIED)
                     continue
                 change = self._relabel(oid, verdict, apply=apply)
                 if change is None:
@@ -127,6 +128,8 @@ class SessionReattribution:
                 counts["reattributed"] += 1
                 rules[verdict] += 1
                 changes.append(change)
+        counts["records_unverified"] = len(unverified)
+        counts["records_checked"] = len(decided) + len(unverified)
         return {
             "apply": apply,
             "counts": counts,
