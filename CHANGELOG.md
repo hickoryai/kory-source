@@ -8,6 +8,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Bounded MCP replies and heavy reads.** Every tool answer has a
+  size limit (`MIRA_MCP_MAX_RESPONSE_BYTES`, default 1,000,000 bytes); an
+  answer over it is an error that says to narrow or page, and ungrouped decision search
+  pages shrink to fit under it. Heavy read calls share 4 slots per process
+  (`MIRA_MCP_MAX_HEAVY_CALLS`); a call that finds them full is refused at once
+  with a busy error instead of queueing. Writes and server reviews are never
+  refused.
+- **Each MCP tool call logs its memory.** One line per call gives the tool,
+  its duration, response bytes, resident memory before and after, and the
+  process peak. A call that raises the peak by 16 MiB or more logs a warning
+  naming the tools in flight with it to help diagnose memory spikes.
 - **Receive-only agent-stream tokens.** A registry JWT whose `aud` is
   `kory-source:agent-stream` opens `/mcp/agent-stream` for its own session,
   and can acknowledge what that stream delivers. `/mcp` and every other route

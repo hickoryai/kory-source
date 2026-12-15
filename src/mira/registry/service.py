@@ -3173,8 +3173,8 @@ class Registry:
         offset: int,
         expected_view: str | None,
         grouped: bool,
-    ) -> tuple[dict, int | None, str]:
-        """Read one bounded MCP page from the current ranked candidate view."""
+    ) -> tuple[dict, int | None, str, list[int]]:
+        """Read one MCP page, with the original rank offsets for ungrouped rows."""
         with self.db.transaction(snapshot=True):
             built = self._search_where(
                 query,
@@ -3232,10 +3232,19 @@ class Registry:
                 records.extend(rows)
             has_more = next_offset is not None
             if grouped:
-                result = self._group_live_records(records, access, has_more=has_more)
-            else:
-                result = {"items": records, "has_more": has_more}
-            return result, next_offset, view
+                return (
+                    self._group_live_records(records, access, has_more=has_more),
+                    next_offset,
+                    view,
+                    [],
+                )
+            ranks = {record_id: i for i, record_id in enumerate(candidates[offset:end], offset)}
+            return (
+                {"items": records, "has_more": has_more},
+                next_offset,
+                view,
+                [ranks[row["id"]] for row in records],
+            )
 
     @staticmethod
     def _filters_readable(query: str, viewer: _wording.Viewer | None, table_kind: str) -> bool:

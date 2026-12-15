@@ -200,3 +200,16 @@ terminates TLS, the proxy's `X-Forwarded-Proto: https` is accepted.
 
 - Tokens from the endpoint last 15 minutes. There is no setting for this.
 - The endpoint has no rate limit. Put one in front of it if you need one.
+- Each serialized MCP tool reply has a size limit of 1,000,000 bytes by default.
+  An oversized reply becomes an error that tells the caller to narrow the query
+  or page. Ungrouped decision search pages can shrink to fit, with `next_cursor`
+  resuming at the first record left out. Broad work searches may require narrower
+  filters. Set `MIRA_MCP_MAX_RESPONSE_BYTES` to change the limit.
+- At most 4 heavy read calls run at once in each server process (searches,
+  `get_context`, source questions, decision chains, session conflicts, pair
+  comparisons). A heavy call that finds them all busy is refused at once with
+  a "Kory Source is busy" error, and the caller retries. Writes and server
+  reviews are never refused. Set `MIRA_MCP_MAX_HEAVY_CALLS` to change it.
+- Each tool call logs its duration, answer size and memory. A call that raises
+  the process's peak memory by 16 MiB or more logs a warning that names the
+  tools running beside it.
