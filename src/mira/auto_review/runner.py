@@ -84,11 +84,25 @@ def seat_transport(
     """Park one relay body, including conversation id and close, until answered."""
     from mira.llm.kory import RouterTransportError
 
+    async def db_call(method, *args, **kwargs):
+        # Standalone calls run inline with a decision write. A busy queue DB
+        # must not prevent that write's deadline or stall the HTTP event loop.
+        if not request_id:
+            return await asyncio.to_thread(method, *args, **kwargs)
+        return method(*args, **kwargs)
+
+    def expire_standalone(work_id: str) -> None:
+        try:
+            store.expire_work(work_id)
+        except Exception:
+            logger.exception("Could not expire standalone seat call %s", work_id)
+
     async def transport(request: dict[str, Any]) -> dict[str, Any]:
         body = request.get("body") or {}
         close = bool(body.get("close"))
         timeout = int(body.get("timeout_seconds") or request.get("timeout") or CALL_TIMEOUT_SECONDS)
-        work_id = store.create_work(
+        create = db_call(
+            store.create_work,
             request_id,
             prompt="" if close else str(body.get("prompt") or ""),
             model="" if close else str(body.get("model") or ""),
@@ -97,6 +111,21 @@ def seat_transport(
             close=close,
             priority=str(body.get("priority") or "review"),
         )
+        if request_id:
+            work_id = await create
+        else:
+            pending = asyncio.create_task(create)
+            loop = asyncio.get_running_loop()
+            try:
+                work_id = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                # A DB thread can finish inserting after the write deadline.
+                def expire_when_created(done: asyncio.Task) -> None:
+                    if not done.cancelled() and done.exception() is None:
+                        loop.run_in_executor(None, expire_standalone, done.result())
+
+                pending.add_done_callback(expire_when_created)
+                raise
         started = time.monotonic()
         try:
             while True:
@@ -107,23 +136,26 @@ def seat_transport(
                         raise RouterTransportError(
                             "auto review is no longer running", kind="router_failed"
                         )
-                work = store.get_work(work_id)
+                work = await db_call(store.get_work, work_id)
                 if work is None or work.state == "expired":
                     raise RouterTransportError("work item expired", kind="router_failed")
                 if work.state == "answered":
                     if not request_id:
-                        store.delete_standalone_work(work_id)
+                        await db_call(store.delete_standalone_work, work_id)
                     return _answered_payload(work)
                 if work.state == "failed":
                     raise RouterTransportError(
                         f"seat worker reported {work.error_code}",
                         kind=work.error_code or "router_failed",
                     )
-                if time.time() > work.deadline_at and store.time_out_work(work_id):
+                if time.time() > work.deadline_at and await db_call(store.time_out_work, work_id):
                     raise RouterTransportError("no answer before the work deadline", kind="timeout")
                 await asyncio.sleep(WORK_POLL_SECONDS)
         except asyncio.CancelledError:
-            store.expire_work(work_id)
+            if request_id:
+                store.expire_work(work_id)
+            else:
+                asyncio.get_running_loop().run_in_executor(None, expire_standalone, work_id)
             raise
         finally:
             logger.info(

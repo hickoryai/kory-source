@@ -1121,6 +1121,76 @@ async def test_put_decision_conflict_check_outside_review_job(
         assert result["conflict_check_reason"] == reason
 
 
+@pytest.mark.parametrize("slow_step", ["judge", "candidate_lookup"])
+async def test_put_decision_bounds_the_whole_conflict_check(env, monkeypatch, slow_step):
+    from mira.registry import Actor
+    from mira.registry.db import RegistryDB
+    from mira.registry.mcp import handle_message
+    from mira.registry.service import Registry
+
+    registry = Registry(RegistryDB(path=str(env["tmp"] / "registry.db")))
+    monkeypatch.setattr("mira.registry._registry", registry)
+    monkeypatch.setattr("mira.registry.service._WRITE_CHECK_SECONDS", 0.5)
+    monkeypatch.setattr("mira.registry.service._WRITE_CHECK_SAVE_SECONDS", 0.1)
+    monkeypatch.setattr("mira.registry.service.WRITE_JUDGE_TIMEOUT_SECONDS", 1.0)
+    fields = {"repo": "example/widget", "session": "example", "branch": "feature"}
+    owner = Actor("human", "person@example.com")
+    for title in ("Upper shelf", "Middle shelf", "Bottom shelf"):
+        await registry.put_object({**fields, "title": title, "scope": "org"}, owner)
+
+    calls = []
+
+    async def judge(new, existing):
+        calls.append(existing["id"])
+        if len(calls) > 1:
+            await asyncio.Event().wait()
+        return {
+            "relation": "reverses",
+            "new_clause": "Use the lower shelf",
+            "existing_clause": "Use the upper shelf",
+        }
+
+    registry.judge = judge
+    if slow_step == "candidate_lookup":
+        candidates = registry.conflict_candidates
+
+        def slow_candidates(*args):
+            time.sleep(0.8)
+            return candidates(*args)
+
+        monkeypatch.setattr(registry, "conflict_candidates", slow_candidates)
+
+    started = time.monotonic()
+    reply = await asyncio.wait_for(
+        handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "put_decision",
+                    "arguments": {**fields, "title": "Use the lower shelf"},
+                },
+            },
+            Actor("agent", "example-agent"),
+        ),
+        timeout=0.65,
+    )
+    assert time.monotonic() - started < 0.65
+    assert not reply["result"]["isError"]
+    result = reply["result"]["structuredContent"]
+    record_id = result["object"]["id"]
+    assert result["conflict_check"] == registry.get(record_id)["conflict_check"] == "partial"
+    assert result["conflict_check_reason"] == "timeout"
+    links = registry.relationships(record_id, direction="out", type="conflicts_with")
+    if slow_step == "judge":
+        assert len(calls) == 2
+        assert [entry["existing_id"] for entry in result["judgments"]] == calls[:1]
+        assert [link["target_id"] for link in links] == calls[:1]
+    else:
+        assert calls == links == result["judgments"] == []
+
+
 async def test_write_conflict_judges_share_process_capacity(env, caplog):
     from mira.registry import Actor
     from mira.registry.db import RegistryDB
@@ -1233,7 +1303,8 @@ async def test_decision_write_waiting_for_search_snapshot_keeps_event_loop_respo
     assert result["conflict_check"] == "done"
 
 
-async def test_slow_decision_searches_leave_health_and_writes_available(env, monkeypatch):
+@pytest.mark.parametrize("release_early", [True, False])
+async def test_search_slot_wait_keeps_health_and_writes_available(env, monkeypatch, release_early):
     import threading
 
     import jwt
@@ -1246,6 +1317,7 @@ async def test_slow_decision_searches_leave_health_and_writes_available(env, mon
     registry = Registry(RegistryDB(path=str(env["tmp"] / "registry.db")))
     monkeypatch.setattr("mira.registry._registry", registry)
     monkeypatch.setattr(mcp, "SEARCH_SECONDS", 1.5)
+    monkeypatch.setattr(mcp, "_SEARCH_SLOT_WAIT_SECONDS", 0.2)
     secret = "test-secret-of-adequate-length-123"
     monkeypatch.setenv("REGISTRY_JWT_SECRET", secret)
     token = jwt.encode(
@@ -1298,19 +1370,31 @@ async def test_slow_decision_searches_leave_health_and_writes_available(env, mon
             return await call("search_decisions", {"query": "shelf"})
 
         searches = [asyncio.create_task(search()) for _ in range(2)]
+        third = None
         try:
             await asyncio.wait_for(both_searching.wait(), timeout=1)
-            health, write, refused = await asyncio.wait_for(
+            started = time.monotonic()
+            third = asyncio.create_task(search())
+            await asyncio.sleep(0.05)
+            assert not third.done()
+            if release_early:
+                release.set()
+                assert not (await asyncio.wait_for(third, timeout=1))["isError"]
+                assert all(not result["isError"] for result in await asyncio.gather(*searches))
+                return
+
+            refused = await asyncio.wait_for(third, timeout=0.5)
+            assert 0.19 <= time.monotonic() - started < 0.55
+            assert refused["isError"] is True and "busy" in refused["content"][0]["text"]
+            health, write = await asyncio.wait_for(
                 asyncio.gather(
                     client.get("/health"),
                     call("put_decision", {**fields, "title": "Lower shelf"}),
-                    search(),
                 ),
-                timeout=1,
+                timeout=0.75,
             )
             assert health.status_code == 200
             assert write["isError"] is False
-            assert refused["isError"] is True and "busy" in refused["content"][0]["text"]
             assert all(not task.done() for task in searches)
             for timed_out in await asyncio.wait_for(asyncio.gather(*searches), timeout=2):
                 assert timed_out["isError"] is True
@@ -1320,13 +1404,13 @@ async def test_slow_decision_searches_leave_health_and_writes_available(env, mon
             assert refused["isError"] is True and "busy" in refused["content"][0]["text"]
         finally:
             release.set()
-            await asyncio.gather(*searches, return_exceptions=True)
-            async with asyncio.timeout(2):
-                while True:
-                    response = await search()
-                    if not response["isError"] or "busy" not in response["content"][0]["text"]:
-                        break
-                    await asyncio.sleep(0.01)
+            await asyncio.gather(*searches, *([third] if third else []), return_exceptions=True)
+        async with asyncio.timeout(2):
+            while True:
+                response = await search()
+                if not response["isError"] or "busy" not in response["content"][0]["text"]:
+                    break
+                await asyncio.sleep(0.01)
         assert response["isError"] is False
         assert "Lower shelf" in response["content"][0]["text"]
 
@@ -1426,6 +1510,40 @@ async def test_standalone_decision_uses_review_worker_with_default_model_config(
     assert result["conflicts"][0]["existing_id"] == old["object"]["id"]
     assert result["conflicts"][0]["relation"] == "reverses"
     assert "Registry conflict judge failed" not in caplog.text
+
+
+async def test_cancelled_standalone_seat_call_expires_a_late_queue_insert():
+    import threading
+
+    from mira.auto_review.runner import seat_transport
+
+    loop = asyncio.get_running_loop()
+    inserting = asyncio.Event()
+    expired = asyncio.Event()
+    release = threading.Event()
+    work_id = "example-work"
+
+    class SlowQueue:
+        def create_work(self, request_id, **kwargs):
+            assert request_id == ""
+            loop.call_soon_threadsafe(inserting.set)
+            assert release.wait(2)
+            return work_id
+
+        def expire_work(self, item_id):
+            assert item_id == work_id
+            loop.call_soon_threadsafe(expired.set)
+
+    call = asyncio.create_task(seat_transport(SlowQueue())({"body": {"prompt": "example"}}))
+    try:
+        await asyncio.wait_for(inserting.wait(), timeout=0.5)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call, timeout=0.5)
+    finally:
+        release.set()
+        await asyncio.gather(call, return_exceptions=True)
+    await asyncio.wait_for(expired.wait(), timeout=0.5)
 
 
 async def test_webhook_review_fails_before_any_github_write(env, monkeypatch):

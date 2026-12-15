@@ -74,6 +74,7 @@ DEFAULT_DECISION_LIMIT = 5
 QUESTION_MATCHES = 5
 _DETAIL_TOOLS = {"search_decisions", "get_live_decisions", "get_context", "ask_source_question"}
 _SEARCH_CONCURRENCY = 2
+_SEARCH_SLOT_WAIT_SECONDS = 1.5
 _search_slots = BoundedSemaphore(_SEARCH_CONCURRENCY)
 _search_executor = ThreadPoolExecutor(max_workers=_SEARCH_CONCURRENCY, thread_name_prefix="search")
 _DECISION_PAGE = {
@@ -641,9 +642,18 @@ def _decision_search(
 async def _bounded_decision_search(
     reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
 ) -> _DecisionPage:
-    if not _search_slots.acquire(blocking=False):
-        raise RegistryError("Decision search is busy. Retry with a narrower query.")
-    deadline = time.monotonic() + SEARCH_SECONDS
+    started = time.monotonic()
+    deadline = started + SEARCH_SECONDS
+    admission_deadline = min(deadline, started + _SEARCH_SLOT_WAIT_SECONDS)
+    while not _search_slots.acquire(blocking=False):
+        remaining = admission_deadline - time.monotonic()
+        if remaining <= 0:
+            raise RegistryError("Decision search is busy. Retry with a narrower query.")
+        # The worker releases the process-wide slot. Suspend this caller without
+        # using a thread or adding work to the search executor.
+        await asyncio.sleep(min(remaining, 0.025))
+        if time.monotonic() >= admission_deadline:
+            raise RegistryError("Decision search is busy. Retry with a narrower query.")
 
     def read() -> _DecisionPage:
         with reg.decision_search_reader(deadline) as reader:

@@ -136,6 +136,8 @@ _CALLER_BASES = ("statement", "repository_analysis")
 _OPEN_CHECKS = ("pending", "partial", "failed")
 # Admission is shared across registries and event loops. Writes never queue.
 _write_judge_slots = BoundedSemaphore(2)
+_WRITE_CHECK_SECONDS = 20
+_WRITE_CHECK_SAVE_SECONDS = 2
 # Writes waiting for a registry snapshot must leave the shared executor free
 # for unrelated HTTP and MCP work.
 _decision_db_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="decision-db")
@@ -1240,13 +1242,12 @@ class Registry:
         kind = str(fields.get("kind") or "decision")
         kind = "decision" if kind in LEGACY_CLAIM_KINDS else kind
         if kind in CLAIM_KINDS:
-            # Search snapshots hold the registry connection lock. A write
-            # waiting for that lock must leave the HTTP event loop available.
+            # A write waiting for the registry connection must leave the HTTP
+            # event loop available.
             obj, ignored, existing = await _decision_db_call(
                 self._record_object, kind, fields, actor, evidence, access
             )
-            judgments, check_reason = await self.check_conflicts(obj["id"], actor, access=access)
-            obj = await _decision_db_call(self.get, obj["id"])
+            obj, judgments, check_reason = await self.check_conflicts(obj, actor, access=access)
         else:
             obj, ignored, existing = self._record_object(kind, fields, actor, evidence, access)
             if not existing:
@@ -1803,22 +1804,68 @@ class Registry:
         return "conflict"
 
     async def check_conflicts(
-        self, object_id: str, actor: Actor, *, access: AccessContext | None = None
-    ) -> tuple[list[dict], str]:
-        obj = await _decision_db_call(self.get, object_id)
-        candidates, remainder = await _decision_db_call(self.conflict_candidates, obj, access)
-        if not candidates:
-            await _decision_db_call(
-                self._set_conflict_check, object_id, "partial" if remainder else "done"
-            )
-            return [], ""
-        if self.judge is None:
-            await _decision_db_call(self._set_conflict_check, object_id, "failed")
-            logger.info("Registry conflict judge count=0 outcome=no_model_available duration_s=0")
-            return [], "no_model_available"
-        judge = judge_for_write(self.judge)
-
+        self, obj: dict, actor: Actor, *, access: AccessContext | None = None
+    ) -> tuple[dict, list[dict], str]:
+        deadline = time.monotonic() + _WRITE_CHECK_SECONDS
+        object_id = obj["id"]
         judgments: list[dict] = []
+        reason = ""
+        remainder = False
+        try:
+            # Candidate lookup and prompt receipts share the judge budget. Leave
+            # time at the end to persist any verdicts already returned.
+            async with asyncio.timeout(
+                max(0, deadline - _WRITE_CHECK_SAVE_SECONDS - time.monotonic())
+            ):
+                candidates, remainder = await _decision_db_call(
+                    self.conflict_candidates, obj, access
+                )
+                if candidates and self.judge is None:
+                    reason = "no_model_available"
+                    logger.info(
+                        "Registry conflict judge count=0 outcome=no_model_available duration_s=0"
+                    )
+                elif candidates:
+                    reason = await self._judge_write_candidates(obj, candidates, judgments)
+        except TimeoutError:
+            status, reason = "partial", "timeout"
+        else:
+            if reason in {"capacity_exhausted", "disabled"}:
+                status = "not_run"
+            elif reason:
+                status = "partial" if judgments else "failed"
+            elif remainder:
+                status, reason = "partial", "candidate_limit"
+            else:
+                status = "done"
+
+        save = asyncio.create_task(
+            _decision_db_call(
+                self._save_conflict_check, object_id, actor, judgments, status, deadline
+            )
+        )
+        try:
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                saved = await asyncio.shield(save)
+        except TimeoutError:
+            # The decision is already recorded. Let the queued save finish even
+            # if the DB is locked, and return its ID without asking for a retry.
+            def log_failure(done: asyncio.Task) -> None:
+                if not done.cancelled() and (error := done.exception()) is not None:
+                    logger.error("Could not save conflict check for %s", object_id, exc_info=error)
+
+            save.add_done_callback(log_failure)
+            return {**obj, "conflict_check": "partial"}, judgments, "timeout"
+        if saved["conflict_check"] != status:
+            reason = "timeout"
+        return saved, judgments, reason
+
+    async def _judge_write_candidates(
+        self, obj: dict, candidates: list[dict], judgments: list[dict]
+    ) -> str:
+        assert self.judge is not None
+        judge = judge_for_write(self.judge)
+        object_id = obj["id"]
         reason = ""
         for cand in candidates:
             if not _write_judge_slots.acquire(blocking=False):
@@ -1865,41 +1912,34 @@ class Registry:
                 )
             if reason:
                 break
-
-        if reason in {"capacity_exhausted", "disabled"}:
-            status = "not_run"
-        elif reason:
-            status = "partial" if judgments else "failed"
-        elif remainder:
-            status, reason = "partial", "candidate_limit"
-        else:
-            status = "done"
-        await _decision_db_call(self._save_conflict_check, object_id, actor, judgments, status)
-        return judgments, reason
+        return reason
 
     def _save_conflict_check(
-        self, object_id: str, actor: Actor, judgments: list[dict], status: str
-    ) -> None:
-        for judgment in judgments:
-            if judgment["relation"] != "none":
-                self._add_rel(
-                    object_id,
-                    judgment["existing_id"],
-                    "conflicts_with",
-                    actor,
-                    status="active",
-                    relation=judgment["relation"],
-                    new_clause=judgment["new_clause"],
-                    existing_clause=judgment["existing_clause"],
-                )
-        self._set_conflict_check(object_id, status)
+        self, object_id: str, actor: Actor, judgments: list[dict], status: str, deadline: float
+    ) -> dict:
+        with self._object_lock(object_id):
+            for judgment in judgments:
+                if judgment["relation"] != "none":
+                    self._add_rel(
+                        object_id,
+                        judgment["existing_id"],
+                        "conflicts_with",
+                        actor,
+                        status="active",
+                        relation=judgment["relation"],
+                        new_clause=judgment["new_clause"],
+                        existing_clause=judgment["existing_clause"],
+                    )
+            if time.monotonic() >= deadline:
+                status = "partial"
+            return self._set_conflict_check(object_id, status)
 
-    def _set_conflict_check(self, object_id: str, value: str) -> None:
+    def _set_conflict_check(self, object_id: str, value: str) -> dict:
         """Write only the check result onto the current row (the judge may take a while)."""
         with self._object_lock(object_id):
             obj = self.get(object_id)
             obj["conflict_check"] = value
-            self._write(obj)
+            return self._write(obj)
 
     def unresolved(self, obj: dict, access: Any = _UNFILTERED) -> list[str]:
         """Open conflicts on this live record. A merge with any is ``merged_with_conflict``.
