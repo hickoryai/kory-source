@@ -44,16 +44,29 @@ already has a `merge_commit`, are skipped, so a report can be replayed safely.
 A decision belongs to a ticket when its `ticket` field names it, or the
 ticket's work item links it with `records`. Its build status follows the
 ticket's pull request, read only from what Kory Source already stores: other
-decisions on the ticket that a PR event moved, and the merge commit a
-reported merge set on the ticket's work item. There is no GitHub call and no
-match on PR titles.
+decisions on the ticket that a PR event or reported merge moved, and the
+merge commit a reported merge set on the ticket's work item. There is no
+GitHub call and no match on PR titles.
 
-- A merged PR moves `stated`, `in_progress` and `submitted` decisions to
-  `merged` (`merged_with_conflict` with an unresolved conflict), with the
-  PR link and merge commit.
-- An open PR moves `stated` and `in_progress` decisions to `submitted`.
-- A merged PR wins over an open one. A PR stops counting as open once a
-  decision carrying it was merged or abandoned.
+Only a ticket with exactly one pull request is followed. A pull request is
+its PR link; a merge commit that no stored decision ties to a link counts as
+a pull request of its own. A ticket holding more than one (an epic, a
+coordinator ticket, or a ticket whose PR was closed and opened again),
+merged, open or closed, is left as it is: the stored data cannot say which
+of them built a decision, and a false `merged` would hide an unbuilt decision
+from the unbuilt-decision audit.
+
+- The ticket's merged PR moves `stated`, `in_progress` and `submitted`
+  decisions to `merged` (`merged_with_conflict` with an unresolved
+  conflict), with the PR link and merge commit, when the decision was
+  recorded no later than the merge. The merge time is the earliest stored
+  decision version that reads merged for that PR. A decision recorded after
+  the merge stays as it is: that PR cannot have built it. So does every
+  decision when only the work item's merge commit is stored, since that
+  holds no merge time.
+- The ticket's open PR moves `stated` and `in_progress` decisions to
+  `submitted`. A PR stops counting as open once a decision carrying it was
+  merged or abandoned.
 - A status never moves backward, and an `abandoned` decision is left alone.
 
 It runs on a pull request webhook, on a reported merge, when a decision is
@@ -69,10 +82,19 @@ python -m mira.registry.realization follow-tickets --ticket ABC-1   # one ticket
 python -m mira.registry.realization follow-tickets --apply          # write
 ```
 
-The report lists each decision with its old and new status, the PR, the
-merge commit and the record it came from (`source`), and the tickets with
-live decisions but no PR found (`tickets_without_pr`); those stay as they
-are. A dry run opens the registry read-only. A second run changes nothing.
+The report lists:
+
+- `changes`: each decision with its old and new status, the PR, the merge
+  commit and the record it came from (`source`);
+- `skipped`: decisions left as they are, with the `reason`
+  (`recorded_after_merge` or `no_merge_time`), the decision's `created_at`
+  and the PR's `merged_at`;
+- `tickets_without_pr`: tickets with live decisions and no PR found;
+- `tickets_with_several_prs`: tickets holding more than one PR, with the PRs
+  (`pull_requests`). Their decisions are not moved.
+
+A dry run opens the registry read-only, takes no lock and writes nothing. A
+second run changes nothing.
 
 ## Credentials
 

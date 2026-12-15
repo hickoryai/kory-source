@@ -4,7 +4,8 @@
 directly. GitLab and Forgejo are not wired yet. ``observe_merge`` applies the
 same merge transition to a merge a CI job reports instead of a webhook.
 
-A decision also follows its ticket's pull request (``Registry.follow_ticket``).
+A decision also follows its ticket's pull request when the ticket has exactly
+one (``Registry.follow_ticket``).
 ``python -m mira.registry.realization follow-tickets [--ticket KEY] [--apply]``
 repairs decisions recorded before that: without ``--apply`` it only reports.
 """
