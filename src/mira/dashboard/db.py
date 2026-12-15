@@ -560,6 +560,7 @@ class AppDatabase:
         self._pg_conn = None
         self._pg_lock = threading.Lock()
         self._sqlite_conn: sqlite3.Connection | None = None
+        self._sqlite_lock = threading.Lock()
         self._google_nonce_key: bytes | None = None
 
         kind = backend(url)

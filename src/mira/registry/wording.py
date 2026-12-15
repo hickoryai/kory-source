@@ -410,18 +410,20 @@ def _full_build(db: Any) -> _HandState:
 def _install(db: Any, state: _HandState) -> _HandState:
     """Keep the newer of ``state`` and the installed index; return the one kept."""
     with _INDEX_LOCK:
-        current = _INDEX.get(db)
+        key = getattr(db, "wording_cache_key", None) or db
+        current = _INDEX.get(key)
         if current is None or current.built < state.built:
-            _INDEX[db] = state
+            _INDEX[key] = state
             return state
         return current
 
 
 def _catch_up(db: Any, stamp: tuple) -> _HandState:
     """The installed index with every hand row whose signature changed read again."""
+    key = getattr(db, "wording_cache_key", None) or db
     for _ in range(5):
         with _INDEX_LOCK:
-            state = _INDEX[db]
+            state = _INDEX[key]
             version = state.version
             known = {i: r[0] for i, r in state.rows.items()}
         if state.stamp == stamp:
@@ -434,7 +436,7 @@ def _catch_up(db: Any, stamp: tuple) -> _HandState:
             for row in _hand_rows(db, f"id IN ({_marks(len(chunk))})", chunk)
         ]
         with _INDEX_LOCK:
-            if _INDEX.get(db) is not state or state.version != version:
+            if _INDEX.get(key) is not state or state.version != version:
                 continue  # another reader changed the index first: compare again
             # Rows gone, reclassified, or changed again before they were read.
             gone = set(known) - set(listed) | set(changed) - {r[0] for r in fresh}
@@ -474,25 +476,30 @@ def _build_once(db: Any) -> _HandState:
     A reader inside a transaction may hold the connection lock the running
     read needs, so it reads for itself instead of waiting.
     """
+    key = getattr(db, "wording_cache_key", None) or db
     with _INDEX_LOCK:
-        running = _BUILDS.get(db)
+        running = _BUILDS.get(key)
         if running is None:
-            running = _BUILDS[db] = threading.Event()
+            running = _BUILDS[key] = threading.Event()
             mine = True
         else:
             mine = False
     if not mine:
-        if not db.in_transaction and running.wait(timeout=120):
+        deadline = getattr(db, "search_deadline", None)
+        wait = 120.0 if deadline is None else max(0.0, deadline - time.monotonic())
+        if not db.in_transaction and running.wait(timeout=wait):
             with _INDEX_LOCK:
-                state = _INDEX.get(db)
+                state = _INDEX.get(key)
             if state is not None and time.monotonic() - state.built < _INDEX_TTL:
                 return state
+        if deadline is not None:
+            db.check_search_deadline()
         return _install(db, _full_build(db))
     try:
         return _install(db, _full_build(db))
     finally:
         with _INDEX_LOCK:
-            _BUILDS.pop(db, None)
+            _BUILDS.pop(key, None)
         running.set()
 
 
@@ -512,12 +519,13 @@ def hand_index(db: Any, viewer: Viewer) -> HandRuns:
     stamp reads every changed row again before any text is scrubbed.
     """
     stamp = _stamp(db)
+    key = getattr(db, "wording_cache_key", None) or db
     with _INDEX_LOCK:
-        state = _INDEX.get(db)
+        state = _INDEX.get(key)
     age = time.monotonic() - state.built if state is not None else 0.0
     if state is None or age >= _INDEX_TTL:
         state = _build_once(db)
-    elif age >= _INDEX_REFRESH:
+    elif age >= _INDEX_REFRESH and key is db:
         _rebuild_in_background(db)
     if state.stamp != stamp:
         state = _catch_up(db, stamp)

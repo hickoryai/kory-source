@@ -23,9 +23,13 @@ import secrets
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Any
+from contextvars import copy_context
+from threading import BoundedSemaphore
+from typing import Any, TypeVar
 
+from mira.exceptions import LLMError
 from mira.registry import access as _access
 from mira.registry import decision_evidence
 from mira.registry import search_rank as _search_rank
@@ -40,8 +44,15 @@ from mira.registry.authority import (
     check_symmetric,
     pair_key,
 )
-from mira.registry.conflicts import MAX_CANDIDATES, Judge
-from mira.registry.db import RegistryDB, is_unique_violation
+from mira.registry.conflicts import (
+    MAX_CANDIDATES,
+    WRITE_JUDGE_TIMEOUT_SECONDS,
+    Judge,
+    ServerJudgeDisabled,
+    UnreadableJudgment,
+    judge_for_write,
+)
+from mira.registry.db import SEARCH_SECONDS, RegistryDB, is_unique_violation
 from mira.registry.decision_evidence import Evidence
 from mira.registry.live_set import group_records
 from mira.registry.model import (
@@ -59,9 +70,11 @@ from mira.registry.model import (
     STATUSES,
     WORK_LINKS,
     Actor,
+    EditConflict,
     Forbidden,
     NotFound,
     RegistryError,
+    SourceWriteFailed,
     compute_confidence,
     normalize_status,
 )
@@ -121,9 +134,32 @@ _CALLER_FIELDS = {
 }
 _INPUT_ONLY = {"kind", "concepts", "anchors", "quote", "source"}
 _CALLER_BASES = ("statement", "repository_analysis")
-# Unresolved conflict checks: a pending, capped, or failed check keeps a merge
-# ``merged_with_conflict`` (a merge never approves).
+# A pending, incomplete or failed check keeps a merge unresolved.
 _OPEN_CHECKS = ("pending", "partial", "failed")
+# Admission is shared across registries and event loops. Writes never queue.
+_write_judge_slots = BoundedSemaphore(2)
+_WRITE_CHECK_SECONDS = 20
+_WRITE_CHECK_SAVE_SECONDS = 2
+# Writes waiting for a registry snapshot must leave the shared executor free
+# for unrelated HTTP and MCP work.
+_decision_db_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="decision-db")
+_T = TypeVar("_T")
+_JUDGE_ERROR_REASONS = {
+    "seat_provider_unconfigured": "no_model_available",
+    "kory_timeout": "timeout",
+    "codex_timeout": "timeout",
+    "kory_bad_response": "unreadable_answer",
+    "kory_empty_response": "unreadable_answer",
+    "codex_empty_response": "unreadable_answer",
+}
+
+
+async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
+    return await asyncio.get_running_loop().run_in_executor(
+        _decision_db_executor, copy_context().run, fn, *args
+    )
+
+
 # Who made a claim, for the dashboard filter. A person is a human author at the
 # explicit_human tier. An agent author or an agent_authored tier is an agent. Any
 # other pairing is unknown, so an agent's record never reads as a person's.
@@ -285,6 +321,24 @@ def work_status_label(obj: dict) -> str:
     return _STATUS_LABELS[work_status(obj)]
 
 
+# History rows of a person's edit of a work's title and description.
+WORK_EDIT_SOURCE_TYPE = "work_edit"
+
+
+def work_text_field(obj: dict) -> str:
+    """The field a work's page shows and edits as its description.
+
+    A ticket copied from Linear keeps Linear's description in ``body``. Work
+    filed here shows ``body`` when it has one, else its goal, else its summary.
+    """
+    if obj.get("source_system") == "linear" or obj.get("body"):
+        return "body"
+    for field in ("goal", "summary"):
+        if obj.get(field):
+            return field
+    return "body"
+
+
 def work_team(obj: dict) -> str:
     """The team key of a ticket id such as ``ENG-12``; empty for work with no ticket."""
     ticket = str(obj.get("ticket") or "")
@@ -331,9 +385,11 @@ def _work_status_sql(prefix: str = "") -> str:
 
 # Module constants only, so inlining them in SQL is not an injection path.
 _WORK_STATUS_SQL = _work_status_sql()
+# A simple CASE works out the status group once per row; a searched CASE
+# (``WHEN <group> = 'progress'``) worked it out again for every group.
 _WORK_STATUS_RANK_SQL = (
-    "(CASE "
-    + " ".join(f"WHEN {_WORK_STATUS_SQL} = '{g}' THEN {i}" for i, g in enumerate(WORK_STATUSES))
+    f"(CASE {_WORK_STATUS_SQL} "
+    + " ".join(f"WHEN '{g}' THEN {i}" for i, g in enumerate(WORK_STATUSES))
     + f" ELSE {len(WORK_STATUSES)} END)"
 )
 _TICKET_KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
@@ -881,6 +937,76 @@ class Registry:
                 out.append(obj)
         return out
 
+    def _get_many(self, object_ids: Iterable[str]) -> dict[str, dict]:
+        """``get`` for many ids at once: one query per kind, by the id each was asked by.
+
+        An id found in no table directly (an earlier id, a record not yet moved
+        out of ``registry_objects``) falls back to ``get``. Missing ids are left out.
+        """
+        wanted = list(dict.fromkeys(str(i or "") for i in object_ids))
+        by_kind: dict[str, dict[str, str]] = {}
+        for object_id in wanted:
+            kind = _tables.kind_of_id(object_id)
+            if kind is not None:
+                key = _tables.work_key(object_id) if kind == "work" else object_id
+                by_kind.setdefault(kind, {})[key] = object_id
+        found: dict[str, dict] = {}
+        for kind, keys in by_kind.items():
+            names = list(keys)
+            for start in range(0, len(names), _IN_BATCH):
+                batch = names[start : start + _IN_BATCH]
+                marks = ", ".join("?" for _ in batch)
+                for row in self.db.execute(
+                    f"SELECT {_tables.select_list(kind)} FROM {_tables.table(kind)} "
+                    f"WHERE id IN ({marks})",
+                    batch,
+                ):
+                    obj = self._row(kind, row)
+                    found[keys[obj["id"]]] = obj
+        for object_id in wanted:
+            if object_id not in found:
+                try:
+                    found[object_id] = self.get(object_id)
+                except NotFound:
+                    continue
+        return found
+
+    def _linked_all(
+        self, object_id: str, wanted: Iterable[tuple[str, str]], access: Any = _UNFILTERED
+    ) -> dict[tuple[str, str], list[dict]]:
+        """``_linked`` for several ``(type, direction)`` pairs in two queries.
+
+        Each list keeps ``_linked``'s order (the link's ``created_at``, then id).
+        """
+        pairs = list(dict.fromkeys(wanted))
+        types = sorted({t for t, _ in pairs})
+        out: dict[tuple[str, str], list[dict]] = {pair: [] for pair in pairs}
+        if not types:
+            return out
+        marks = ", ".join("?" for _ in types)
+        rels = [
+            self._rel(r)
+            for r in self.db.execute(
+                f"SELECT {', '.join(_REL_COLS)} FROM registry_relationships "
+                f"WHERE (source_id = ? OR target_id = ?) AND type IN ({marks}) "
+                "ORDER BY created_at, id",
+                (object_id, object_id, *types),
+            )
+        ]
+        ends: list[tuple[tuple[str, str], str]] = []
+        for rel in rels:
+            if rel["source_id"] == object_id and (rel["type"], "out") in out:
+                ends.append(((rel["type"], "out"), rel["target_id"]))
+            if rel["target_id"] == object_id and (rel["type"], "in") in out:
+                ends.append(((rel["type"], "in"), rel["source_id"]))
+        objs = self._get_many(other for _, other in ends)
+        for pair, other in ends:
+            obj = objs.get(other)
+            if obj is not None and (access is _UNFILTERED or _access.visible(obj, access)):
+                # Each list gets its own copy: callers add fields per list.
+                out[pair].append(dict(obj))
+        return out
+
     def visible_relationships(self, object_id: str, access: AccessContext | None) -> list[dict]:
         """Relationships of a visible object whose other endpoint is visible too."""
         out = []
@@ -1207,6 +1333,39 @@ class Registry:
         """
         kind = str(fields.get("kind") or "decision")
         kind = "decision" if kind in LEGACY_CLAIM_KINDS else kind
+        if kind in CLAIM_KINDS:
+            # A write waiting for the registry connection must leave the HTTP
+            # event loop available.
+            obj, ignored, existing = await _decision_db_call(
+                self._record_object, kind, fields, actor, evidence, access
+            )
+            obj, judgments, check_reason = await self.check_conflicts(obj, actor, access=access)
+        else:
+            obj, ignored, existing = self._record_object(kind, fields, actor, evidence, access)
+            if not existing:
+                obj = self.get(obj["id"])
+            judgments, check_reason = [], ""
+        result = {
+            "object": obj,
+            "conflict_check": obj["conflict_check"],
+            "conflicts": [j for j in judgments if j["relation"] != "none"],
+            "judgments": judgments,
+            "ignored_fields": ignored,
+        }
+        if existing:
+            result["existing"] = True
+        if check_reason:
+            result["conflict_check_reason"] = check_reason
+        return result
+
+    def _record_object(
+        self,
+        kind: str,
+        fields: dict,
+        actor: Actor,
+        evidence: Evidence | None,
+        access: AccessContext | None,
+    ) -> tuple[dict, list[str], bool]:
         if kind not in KINDS or kind in IMPORT_ONLY_KINDS:
             raise RegistryError(
                 f"kind must be one of {', '.join(k for k in KINDS if k not in IMPORT_ONLY_KINDS)}"
@@ -1230,14 +1389,7 @@ class Registry:
             existing = self._get_direct(key)
             if existing is not None:
                 # One work item per ticket: putting it again returns the one there.
-                return {
-                    "object": existing,
-                    "conflict_check": existing["conflict_check"],
-                    "conflicts": [],
-                    "judgments": [],
-                    "ignored_fields": sorted(k for k in fields if k != "kind"),
-                    "existing": True,
-                }
+                return existing, sorted(k for k in fields if k != "kind"), True
             obj = self._blank(kind, actor, object_id=key)
         else:
             obj = self._blank(kind, actor)
@@ -1286,21 +1438,7 @@ class Registry:
         self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
         for anchor in fields.get("anchors") or []:
             self.link_anchor(obj["id"], anchor, actor)
-
-        judgments: list[dict] = []
-        if kind in CLAIM_KINDS:
-            judgments = await self.check_conflicts(obj["id"], actor)
-            if obj["ticket"]:
-                # A decision recorded on a ticket follows the ticket's pull request.
-                self.follow_tickets_of([obj["id"]])
-        obj = self.get(obj["id"])
-        return {
-            "object": obj,
-            "conflict_check": obj["conflict_check"],
-            "conflicts": [j for j in judgments if j["relation"] != "none"],
-            "judgments": judgments,
-            "ignored_fields": ignored,
-        }
+        return obj, ignored, False
 
     def _validate(self, obj: dict) -> None:
         if not str(obj["title"]).strip():
@@ -1346,6 +1484,174 @@ class Registry:
                 obj[key] = fields[key]
         self._validate(obj)
         return self._write(obj)
+
+    def edit_work_text(
+        self,
+        work_id: str,
+        *,
+        title: str | None,
+        text: str | None,
+        base_title: str,
+        base_text: str,
+        actor: Actor,
+        access: AccessContext | None = None,
+        linear: Any = None,
+    ) -> dict:
+        """A person's edit of a ticket's title and description (raw markdown).
+
+        ``base_title`` and ``base_text`` are what the editor loaded. If the text
+        there now differs, nothing is written and ``EditConflict`` carries the
+        current text, so the person can compare and retry.
+
+        Work created here is stored here. Work copied from Linear is a dual
+        write: the edit goes to Linear first (``linear`` is a
+        ``LinearIssueWriter``), checked against Linear's current text, and is
+        stored only once Linear accepts it, as Linear stored it. Linear stays
+        the source of truth: the next sync brings the same text. If Linear
+        refuses or does not answer, nothing is stored (``SourceWriteFailed``).
+
+        Each edit leaves an immutable history row naming who made it.
+        """
+        obj = self.get_visible(self.current_id(work_id), access)
+        if obj["kind"] != "work":
+            raise RegistryError(f"{work_id} is not a work object")
+        if obj["source_system"] not in ("", "linear"):
+            # Only Linear has a write-back; a copy edited here would be two sources of truth.
+            raise RegistryError(f"{work_id} is copied from {obj['source_system']}; edit it there")
+        field = work_text_field(obj)
+        new_title = obj["title"] if title is None else str(title).strip()
+        new_text = obj[field] if text is None else str(text)
+        if not new_title:
+            raise RegistryError("title is required")
+        title_changed = new_title != base_title
+        text_changed = new_text != base_text
+        if not (title_changed or text_changed):
+            return obj
+        if obj["source_system"] == "linear" and linear is None:
+            raise SourceWriteFailed(
+                "this ticket is copied from Linear, and Linear writes are not configured "
+                "here (LINEAR_SYNC_API_KEY); nothing was saved"
+            )
+        # The lock is held through the Linear round trip, so a second save of the
+        # same ticket waits, then reads this one's text from Linear and gets
+        # EditConflict instead of overwriting it. A Linear ticket is compared
+        # with Linear, its source of truth: the copy here may lag until the
+        # next sync, and a retry from Linear's text must go through.
+        with self._object_lock(obj["id"]):
+            fresh = self.get(obj["id"])
+            if obj["source_system"] != "linear" and (
+                fresh[field] != base_text or fresh["title"] != base_title
+            ):
+                raise EditConflict(
+                    "this ticket changed since you opened the editor",
+                    {"title": fresh["title"], "text": fresh[field]},
+                )
+            if obj["source_system"] == "linear":
+                new_title, new_text = self._write_work_text_to_linear(
+                    obj,
+                    linear,
+                    title=new_title if title_changed else None,
+                    text=new_text if text_changed else None,
+                    base_title=base_title,
+                    base_text=base_text,
+                )
+            before = {"title": fresh["title"], "text": fresh[field]}
+            fresh["title"], fresh[field] = new_title, new_text
+            self._validate(fresh)
+            self._write(fresh)
+            self._record_work_edit(fresh, field, before, actor)
+        return fresh
+
+    @staticmethod
+    def _write_work_text_to_linear(
+        obj: dict,
+        linear: Any,
+        *,
+        title: str | None,
+        text: str | None,
+        base_title: str,
+        base_text: str,
+    ) -> tuple[str, str]:
+        """Check Linear still holds the editor's base, write the edit, return Linear's copy."""
+        from mira.registry.linear import LinearError
+
+        try:
+            now = linear.issue_text(obj["source_id"])
+        except LinearError as exc:
+            raise SourceWriteFailed(f"could not read the ticket from Linear: {exc}") from None
+        if now["description"] != base_text or now["title"] != base_title:
+            raise EditConflict(
+                f"{obj['ticket']} changed in Linear since you opened the editor",
+                {"title": now["title"], "text": now["description"]},
+            )
+        try:
+            stored = linear.update_issue_text(obj["source_id"], title=title, description=text)
+        except LinearError as exc:
+            raise SourceWriteFailed(str(exc)) from None
+        return stored["title"] or (title if title is not None else base_title), stored[
+            "description"
+        ]
+
+    def _record_work_edit(self, obj: dict, field: str, before: dict, actor: Actor) -> None:
+        """An immutable history row: the new text, who wrote it, and what it replaced."""
+        from mira.registry.provenance import ProvenanceStore, SourceRevision, sha256_text
+
+        now = self.clock()
+        ProvenanceStore(self).record_revision(
+            SourceRevision(
+                "registry",
+                WORK_EDIT_SOURCE_TYPE,
+                obj["id"],
+                original_text=obj[field],
+                source_labels={
+                    "editor": actor.sub,
+                    "editor_kind": actor.kind,
+                    "field": field,
+                    "changed": [
+                        name
+                        for name, was, now_ in (
+                            ("title", before["title"], obj["title"]),
+                            (field, before["text"], obj[field]),
+                        )
+                        if was != now_
+                    ],
+                    "title": obj["title"],
+                    "previous_title": before["title"],
+                    "previous_sha256": sha256_text(before["text"]),
+                    "written_to": obj["source_system"] or "registry",
+                    "at": now,
+                    "nonce": secrets.token_hex(4),
+                },
+                source_updated_at=now,
+            ),
+            corpus=(obj["corpus_id"], obj["policy_version"]),
+        )
+
+    def work_edits(self, work_id: str) -> list[dict]:
+        """Who edited this work's title or description here, and when, oldest first."""
+        rows = self.db.execute(
+            "SELECT source_labels, observed_at FROM registry_source_revisions "
+            "WHERE source_system = 'registry' AND source_type = ? AND source_id = ? "
+            "ORDER BY observed_at, evidence_id",
+            (WORK_EDIT_SOURCE_TYPE, work_id),
+        )
+        out = []
+        for labels, at in rows:
+            try:
+                data = json.loads(labels) if labels else {}
+            except ValueError:
+                data = {}
+            out.append(
+                {
+                    "editor": data.get("editor", ""),
+                    "editor_kind": data.get("editor_kind", ""),
+                    "field": data.get("field", ""),
+                    "changed": list(data.get("changed") or [data.get("field", "")]),
+                    "written_to": data.get("written_to", ""),
+                    "at": float(at or 0),
+                }
+            )
+        return out
 
     def link_work(
         self,
@@ -1552,7 +1858,7 @@ class Registry:
 
     # ── conflict check ────────────────────────────────────────────────
 
-    def conflict_candidates(self, obj: dict) -> tuple[list[dict], int]:
+    def conflict_candidates(self, obj: dict, access: Any = _UNFILTERED) -> tuple[list[dict], int]:
         """Live claims to judge against ``obj`` and how many were left out.
 
         Shared-anchor and shared-concept candidates come first and count toward
@@ -1580,7 +1886,12 @@ class Registry:
                 if oid in seen:
                     continue
                 seen.add(oid)
-                cand = self._select(f"id = ? AND {_TOUCH_LIVE}", (oid,))
+                where = f"id = ? AND {_TOUCH_LIVE}"
+                cand = (
+                    self._select(where, (oid,))
+                    if access is _UNFILTERED
+                    else self._select_visible(access, where, (oid,))
+                )
                 batch += cand
             ranked += sorted(batch, key=_candidate_rank)
         remainder = max(0, len(ranked) - MAX_CANDIDATES)
@@ -1752,54 +2063,148 @@ class Registry:
             )
         return "conflict"
 
-    async def check_conflicts(self, object_id: str, actor: Actor) -> list[dict]:
-        obj = self.get(object_id)
-        candidates, remainder = self.conflict_candidates(obj)
-        if not candidates:
-            self._set_conflict_check(object_id, "partial" if remainder else "done")
-            return []
-        if self.judge is None:
-            self._set_conflict_check(object_id, "failed")
-            return []
-
-        async def _one(cand: dict) -> dict | None:
-            self._record_prompt(str(obj.get("session") or ""), object_id, cand["id"])
-            try:
-                verdict = await self.judge(obj, cand)  # type: ignore[misc]
-            except Exception as exc:
-                logger.warning("Registry conflict judge failed on %s: %s", cand["id"], exc)
-                return None
-            # Keep put_object's conflict response stable. Confidence is used by
-            # the import-correction preview, not by write-time conflict findings.
-            verdict = {key: verdict[key] for key in ("relation", "new_clause", "existing_clause")}
-            return {"existing_id": cand["id"], "existing_title": cand["title"], **verdict}
-
-        results = await asyncio.gather(*(_one(c) for c in candidates))
-        judgments = [r for r in results if r is not None]
-        for j in judgments:
-            if j["relation"] != "none":
-                self._add_rel(
-                    object_id,
-                    j["existing_id"],
-                    "conflicts_with",
-                    actor,
-                    status="active",
-                    relation=j["relation"],
-                    new_clause=j["new_clause"],
-                    existing_clause=j["existing_clause"],
+    async def check_conflicts(
+        self, obj: dict, actor: Actor, *, access: AccessContext | None = None
+    ) -> tuple[dict, list[dict], str]:
+        deadline = time.monotonic() + _WRITE_CHECK_SECONDS
+        object_id = obj["id"]
+        judgments: list[dict] = []
+        reason = ""
+        remainder = False
+        try:
+            # Candidate lookup and prompt receipts share the judge budget. Leave
+            # time at the end to persist any verdicts already returned.
+            async with asyncio.timeout(
+                max(0, deadline - _WRITE_CHECK_SAVE_SECONDS - time.monotonic())
+            ):
+                candidates, remainder = await _decision_db_call(
+                    self.conflict_candidates, obj, access
                 )
-        failed = len(judgments) < len(candidates)
-        self._set_conflict_check(
-            object_id, "failed" if failed else ("partial" if remainder else "done")
-        )
-        return judgments
+                if candidates and self.judge is None:
+                    reason = "no_model_available"
+                    logger.info(
+                        "Registry conflict judge count=0 outcome=no_model_available duration_s=0"
+                    )
+                elif candidates:
+                    reason = await self._judge_write_candidates(obj, candidates, judgments)
+        except TimeoutError:
+            status, reason = "partial", "timeout"
+        else:
+            if reason in {"capacity_exhausted", "disabled"}:
+                status = "partial" if judgments else "not_run"
+            elif reason:
+                status = "partial" if judgments else "failed"
+            elif remainder:
+                status, reason = "partial", "candidate_limit"
+            else:
+                status = "done"
 
-    def _set_conflict_check(self, object_id: str, value: str) -> None:
+        save = asyncio.create_task(
+            _decision_db_call(
+                self._save_conflict_check, object_id, actor, judgments, status, deadline
+            )
+        )
+        try:
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                saved = await asyncio.shield(save)
+        except TimeoutError:
+            # The decision is already recorded. Let the queued save finish even
+            # if the DB is locked, and return its ID without asking for a retry.
+            def log_failure(done: asyncio.Task) -> None:
+                if not done.cancelled() and (error := done.exception()) is not None:
+                    logger.error("Could not save conflict check for %s", object_id, exc_info=error)
+
+            save.add_done_callback(log_failure)
+            return {**obj, "conflict_check": "partial"}, judgments, "timeout"
+        if saved["conflict_check"] != status:
+            reason = "timeout"
+        return saved, judgments, reason
+
+    async def _judge_write_candidates(
+        self, obj: dict, candidates: list[dict], judgments: list[dict]
+    ) -> str:
+        assert self.judge is not None
+        judge = judge_for_write(self.judge)
+        object_id = obj["id"]
+        reason = ""
+        for cand in candidates:
+            if not _write_judge_slots.acquire(blocking=False):
+                reason = "capacity_exhausted"
+                logger.info("Registry conflict judge count=0 outcome=%s duration_s=0", reason)
+                break
+            started = time.monotonic()
+            outcome = "cancelled"
+            try:
+                await _decision_db_call(
+                    self._record_prompt, str(obj.get("session") or ""), object_id, cand["id"]
+                )
+                async with asyncio.timeout(WRITE_JUDGE_TIMEOUT_SECONDS):
+                    verdict = await judge(obj, cand)
+                # Write responses have always omitted the model's confidence.
+                judgments.append(
+                    {
+                        "existing_id": cand["id"],
+                        "existing_title": cand["title"],
+                        **{
+                            key: verdict[key]
+                            for key in ("relation", "new_clause", "existing_clause")
+                        },
+                    }
+                )
+                outcome = "ok"
+            except ServerJudgeDisabled:
+                reason = outcome = "disabled"
+            except TimeoutError:
+                reason = outcome = "timeout"
+            except (UnreadableJudgment, KeyError, TypeError):
+                reason = outcome = "unreadable_answer"
+            except LLMError as exc:
+                reason = outcome = _JUDGE_ERROR_REASONS.get(exc.code, "judge_error")
+            except Exception:
+                reason = outcome = "judge_error"
+            finally:
+                _write_judge_slots.release()
+                logger.info(
+                    "Registry conflict judge count=%d outcome=%s duration_s=%.3f",
+                    int(outcome not in {"disabled", "no_model_available"}),
+                    outcome,
+                    time.monotonic() - started,
+                )
+            if reason:
+                break
+        return reason
+
+    def _save_conflict_check(
+        self, object_id: str, actor: Actor, judgments: list[dict], status: str, deadline: float
+    ) -> dict:
+        with self._object_lock(object_id):
+            for judgment in judgments:
+                if judgment["relation"] != "none":
+                    self._add_rel(
+                        object_id,
+                        judgment["existing_id"],
+                        "conflicts_with",
+                        actor,
+                        status="active",
+                        relation=judgment["relation"],
+                        new_clause=judgment["new_clause"],
+                        existing_clause=judgment["existing_clause"],
+                    )
+            if time.monotonic() >= deadline:
+                status = "partial"
+            saved = self._set_conflict_check(object_id, status)
+        # Ticket realization depends on the saved check. Follow after releasing
+        # this decision's lock because the ticket can also update other decisions.
+        if saved["ticket"] and object_id in self.follow_tickets_of([object_id]):
+            return self.get(object_id)
+        return saved
+
+    def _set_conflict_check(self, object_id: str, value: str) -> dict:
         """Write only the check result onto the current row (the judge may take a while)."""
         with self._object_lock(object_id):
             obj = self.get(object_id)
             obj["conflict_check"] = value
-            self._write(obj)
+            return self._write(obj)
 
     def unresolved(self, obj: dict, access: Any = _UNFILTERED) -> list[str]:
         """Open conflicts on this live record. A merge with any is ``merged_with_conflict``.
@@ -3483,6 +3888,11 @@ class Registry:
         )
         return rows[:limit_n], len(rows) > limit_n
 
+    @contextmanager
+    def decision_search_reader(self, deadline: float) -> Iterator[Registry]:
+        with self.db.search_reader(deadline) as db:
+            yield Registry(db, anchor_lookup=self.anchor_lookup, clock=self.clock)
+
     def decision_search_page(
         self,
         query: str,
@@ -3506,6 +3916,24 @@ class Registry:
         A word query is ranked by relevance (``search_rank``): common words
         are dropped and a record must match enough of the rest.
         """
+        if self.db.search_deadline is None:
+            with self.decision_search_reader(time.monotonic() + SEARCH_SECONDS) as reader:
+                return reader.decision_search_page(
+                    query,
+                    concept=concept,
+                    repo=repo,
+                    path=path,
+                    symbol=symbol,
+                    statuses=statuses,
+                    access=access,
+                    viewer=viewer,
+                    limit=limit,
+                    offset=offset,
+                    expected_view=expected_view,
+                    grouped=grouped,
+                    tickets=tickets,
+                    session=session,
+                )
         terms = _search_rank.query_terms(query) if query.split() else []
         query = " ".join(terms)
         with self.db.transaction(snapshot=True):
@@ -3528,8 +3956,7 @@ class Registry:
             candidates = []
             if built is not None:
                 where, params, order, order_params, _ = built
-                # Compare the ordered IDs in the same snapshot as the page. A
-                # changed order or membership would make the raw offset unsafe.
+                # Compute the cursor's ordered IDs from a coherent snapshot.
                 if terms:
                     candidates = self._ranked_ids(
                         terms, where, [*params, *order_params], order, scope, viewer
@@ -3548,43 +3975,47 @@ class Registry:
             if offset and offset >= len(candidates):
                 raise RegistryError("invalid decision search cursor")
 
-            # Read at most two batches of full rows. For sparse readable
-            # matches an underfilled page can still have a continuation.
-            redact = bool(query)
-            batch_size = 200
-            end = min(len(candidates), offset + (2 * batch_size if redact else limit))
-            records: list[dict] = []
-            next_offset = end if end < len(candidates) else None
-            for start in range(offset, end, batch_size):
-                ids = candidates[start : min(end, start + batch_size)]
-                marks = ", ".join("?" for _ in ids)
-                by_id = {
-                    row["id"]: row for row in self._select(f"id IN ({marks})", ids, kind="decision")
-                }
-                rows = [by_id[object_id] for object_id in ids]
-                if redact:
-                    rows = self._readable_matches(rows, query, "any", viewer, "decision")
-                if len(records) + len(rows) > limit:
-                    remaining = limit - len(records)
-                    next_offset = start + ids.index(rows[remaining]["id"])
-                    records.extend(rows[:remaining])
-                    break
-                records.extend(rows)
-            has_more = next_offset is not None
-            if grouped:
-                return (
-                    self._group_live_records(records, access, has_more=has_more),
-                    next_offset,
-                    view,
-                    [],
+        # Read and redact only the needed batches after the rank snapshot.
+        # Reapply visibility and the other filters in case a row changed
+        # between ranking and loading it.
+        redact = bool(query)
+        batch_size = 200
+        end = min(len(candidates), offset + (2 * batch_size if redact else limit))
+        records: list[dict] = []
+        next_offset = end if end < len(candidates) else None
+        for start in range(offset, end, batch_size):
+            ids = candidates[start : min(end, start + batch_size)]
+            marks = ", ".join("?" for _ in ids)
+            by_id = {
+                row["id"]: row
+                for row in self._select(
+                    f"({where}) AND id IN ({marks})", [*params, *ids], kind="decision"
                 )
-            ranks = {record_id: i for i, record_id in enumerate(candidates[offset:end], offset)}
+            }
+            rows = [by_id[object_id] for object_id in ids if object_id in by_id]
+            if redact:
+                rows = self._readable_matches(rows, query, "any", viewer, "decision")
+            if len(records) + len(rows) > limit:
+                remaining = limit - len(records)
+                next_offset = start + ids.index(rows[remaining]["id"])
+                records.extend(rows[:remaining])
+                break
+            records.extend(rows)
+        has_more = next_offset is not None
+        if grouped:
             return (
-                {"items": records, "has_more": has_more},
+                self._group_live_records(records, access, has_more=has_more),
                 next_offset,
                 view,
-                [ranks[row["id"]] for row in records],
+                [],
             )
+        ranks = {record_id: i for i, record_id in enumerate(candidates[offset:end], offset)}
+        return (
+            {"items": records, "has_more": has_more},
+            next_offset,
+            view,
+            [ranks[row["id"]] for row in records],
+        )
 
     def _ranked_ids(
         self,
@@ -4083,35 +4514,63 @@ class Registry:
             raise RegistryError(f"{work_id} is not a work object")
         work_id = work["id"]
         a = access
-        decisions = self._linked(work_id, "records", access=a)
-        parent = self._linked(work_id, "parent_of", direction="in", access=a)
+        # One read of the links and one per kind of linked record, however many
+        # there are: a page used to cost a query or more per related record.
+        linked = self._linked_all(
+            work_id,
+            [
+                ("records", "out"),
+                ("parent_of", "in"),
+                ("parent_of", "out"),
+                ("blocks", "out"),
+                ("blocks", "in"),
+                ("relates", "out"),
+                ("relates", "in"),
+            ],
+            access=a,
+        )
+        decisions = linked[("records", "out")]
+        parent = linked[("parent_of", "in")]
         return {
             "work": work,
             "decisions": decisions,
-            "children": self._linked(work_id, "parent_of", access=a),
+            "children": linked[("parent_of", "out")],
             "dependencies": {
                 "parent": parent[0] if parent else None,
-                "blocks": self._linked(work_id, "blocks", access=a),
-                "blocked_by": self._linked(work_id, "blocks", direction="in", access=a),
-                "relates": self._linked(work_id, "relates", access=a),
+                "blocks": linked[("blocks", "out")],
+                "blocked_by": linked[("blocks", "in")],
+                "relates": linked[("relates", "out")],
             },
             "evidence": self._evidence_for(decisions, a),
             "comments": self.comments_for(work),
             # Imported documents attached to this ticket. Each document owns its link.
-            "documents": [
-                o
-                for o in self._linked(work_id, "relates", direction="in", access=a)
-                if o["kind"] == "document"
-            ],
+            "documents": [o for o in linked[("relates", "in")] if o["kind"] == "document"],
         }
 
     def _evidence_for(self, decisions: list[dict], access: AccessContext | None) -> list[dict]:
-        """Verification evidence for these decisions, each naming the decision it verifies."""
+        """Verification evidence for these decisions, each naming the decision it verifies.
+
+        Ordered by decision, then by link, in one read of the links and one per kind.
+        """
+        ids = list(dict.fromkeys(d["id"] for d in decisions))
+        links: dict[str, list[str]] = {i: [] for i in ids}
+        for start in range(0, len(ids), _IN_BATCH):
+            batch = ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            for source, target in self.db.execute(
+                "SELECT source_id, target_id FROM registry_relationships "
+                f"WHERE type = 'verifies' AND target_id IN ({marks}) ORDER BY created_at, id",
+                batch,
+            ):
+                links[target].append(source)
+        objs = self._get_many(s for sources in links.values() for s in sources)
         evidence: list[dict] = []
-        for decision in decisions:
-            for ev in self._linked(decision["id"], "verifies", direction="in", access=access):
-                ev["decision_id"] = decision["id"]
-                evidence.append(ev)
+        for decision_id in ids:
+            for source in links[decision_id]:
+                obj = objs.get(source)
+                if obj is None or not _access.visible(obj, access):
+                    continue
+                evidence.append({**obj, "decision_id": decision_id})
         return evidence
 
     def work_view(self, work_id: str, access: AccessContext | None = None) -> dict:
@@ -4133,13 +4592,19 @@ class Registry:
             ctx["decisions"] += named
             ctx["evidence"] += self._evidence_for(named, access)
         self._work_rows([ctx["work"]], access)
+        ctx["work"]["description_field"] = work_text_field(ctx["work"])
+        ctx["edits"] = self.work_edits(ctx["work"]["id"])
         deps = ctx["dependencies"]
         related = [*ctx["children"], *deps["blocks"], *deps["blocked_by"], *deps["relates"]]
-        for item in [*related, *([deps["parent"]] if deps["parent"] else [])]:
-            if item["kind"] == "work":
-                item["team"] = work_team(item)
-                item["status_group"] = work_status(item)
-                item["status_label"] = work_status_label(item)
+        # Related tickets carry the Work list's row fields, read in one batch.
+        self._work_rows(
+            [
+                i
+                for i in [*related, *([deps["parent"]] if deps["parent"] else [])]
+                if i["kind"] == "work"
+            ],
+            access,
+        )
         records = ctx["decisions"]
         counts: dict[str, int] = {}
         for rec in records:
@@ -4318,15 +4783,21 @@ class Registry:
         ``blocked``.
         """
         where, params = self._work_where(**filters)
+        limit, offset = max(1, int(limit)), max(0, int(offset))
         rows = self._select(
             f"{where} ORDER BY {_WORK_STATUS_RANK_SQL}, "
             "CASE WHEN priority BETWEEN 1 AND 4 THEN priority ELSE 5 END, "
             "updated_at DESC, id LIMIT ? OFFSET ?",
-            [*params, max(1, int(limit)), max(0, int(offset))],
+            [*params, limit, offset],
             kind="work",
         )
-        count = self.db.execute(f"SELECT COUNT(*) FROM registry_work WHERE {where}", params)
-        return self._work_rows(rows, filters.get("access")), int(count[0][0]) if count else 0
+        if 0 < len(rows) < limit or (not rows and offset == 0):
+            # The last page: its rows end the count, so the filters need no second scan.
+            total = offset + len(rows)
+        else:
+            count = self.db.execute(f"SELECT COUNT(*) FROM registry_work WHERE {where}", params)
+            total = int(count[0][0]) if count else 0
+        return self._work_rows(rows, filters.get("access")), total
 
     def work_counts(self, **filters: Any) -> dict:
         """Group counts under the page's filters (status aside) and the filter choices.

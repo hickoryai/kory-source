@@ -329,6 +329,7 @@ def _registry_db(
     db = RegistryDB.__new__(RegistryDB)
     db._lock = threading.RLock()
     db._depth = 0
+    db.search_deadline = None
     db.postgres = True
     db._url = "postgresql://example/db"
     db._conn = first

@@ -532,6 +532,8 @@ review_execution_unavailable`.
 | `MIRA_REVIEW_API_MAX_RUNNING` | `2` | Requester jobs running at once, across all instances sharing the database. Server jobs are not counted. |
 | `MIRA_REVIEW_API_MAX_QUEUED` | `20` | Queued requester jobs before `429 review_queue_full`. Server jobs are not counted. |
 | `MIRA_REVIEW_API_SERVER_EXECUTION` | unset | `1` accepts `execution_mode: "server"`. |
+| `MIRA_REGISTRY_SERVER_CONFLICT_CHECKS` | unset | `1` lets standalone decision writes use the local seat when server execution is enabled. |
+| `MIRA_REGISTRY_WORKER_CONFLICT_CHECKS` | unset | `1` sends standalone decision checks to the automatic review seat workers when automatic review is active. |
 | `MIRA_REVIEW_API_DEADLINE_SECONDS` | `3600` | Per-job deadline (minimum 60). |
 | `MIRA_REVIEW_API_LEASE_SECONDS` | `120` | Lease length; the worker renews it every third of that. |
 | `MIRA_REVIEW_API_POLL_SECONDS` | `2` | How often a worker looks for queued jobs. |

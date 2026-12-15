@@ -176,8 +176,37 @@ header grant nothing.
 - The PR reviewer (prompt block, `search_decisions`, contradiction findings,
   uncited advisories) reads with no corpus context. Linear ticket mirrors reach
   an uncited advisory only if `legacy_reviewer_sources` lists `linear`.
-- The write-time conflict judge compares only legacy-visible claims, so a
-  judgment returned to an agent never quotes corpus text.
+- The write-time conflict judge compares claims the caller can read.
+
+Outside a review job, `MIRA_REGISTRY_WORKER_CONFLICT_CHECKS=1` sends decision
+conflict checks to the existing automatic review seat workers. The deployment
+needs `KORY_SOURCE_AUTO_REVIEW=1` and a running, authenticated seat worker. A
+standalone judgment uses the review router route and creates no pull request
+review. The worker receives only public decision wording.
+
+Deployments that use a local server seat can enable
+`MIRA_REGISTRY_SERVER_CONFLICT_CHECKS=1` alongside
+`MIRA_REVIEW_API_SERVER_EXECUTION=1`. Worker mode takes precedence when enabled.
+Each write checks up to eight candidates, one at a time, with an eight-second
+budget per call and a twenty-second budget for the full check, including
+database work. The write-time judge admits up to two simultaneous calls per
+process and skips additional calls immediately. Standalone seat calls have no
+retries. Service logs record call count, outcome and duration.
+Decision writes and their conflict-check database work run on two dedicated
+threads, leaving the HTTP event loop and the shared thread pool available
+to unrelated requests while a write waits for the database.
+
+`put_decision` stores the decision and returns any completed judgments.
+Capacity skips return `capacity_exhausted`, and the server-seat switch returns
+`disabled` when it prevents a check. A skip before the first judgment saves
+`conflict_check: not_run` and leaves merge realization at `merged` when no
+other conflict is open. A skip after a completed judgment saves `partial`
+and leaves merge realization at `merged_with_conflict`. Reaching the full
+check deadline returns `partial` with `timeout`. Reaching the per-write
+candidate limit returns `partial` with `candidate_limit`.
+Checks that stop on a failure return `no_model_available`, `timeout`,
+`unreadable_answer` or `judge_error` in `conflict_check_reason`. A check that
+already returned judgments before a failure is `partial`.
 
 ### Owner corrections
 
