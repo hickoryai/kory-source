@@ -74,3 +74,8 @@ class WebhookError(MiraError):
 
 class StaleReviewError(ProviderError):
     """The frozen review head changed before its GitHub write."""
+
+
+class UnanchoredReviewError(ProviderError):
+    """GitHub rejected a current-head review and it could not be posted with
+    its findings in the body instead. A later pull request event may retry it."""
