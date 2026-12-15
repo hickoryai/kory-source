@@ -330,18 +330,25 @@ class GitLabProvider(BaseProvider):
         """Post one rendered review: inline discussions, then the body as a note.
 
         Transport only; ``mira.review_publish`` builds every word. GitLab
-        anchors a discussion through the merge request's diff refs.
+        anchors a discussion through one merge request diff version: its
+        base, start and head SHAs always come together, from the version whose
+        head is ``rendered.commit_sha``. When that version cannot be found,
+        no discussion is posted and the note carries every finding. A failed
+        note write raises ``ProviderError``.
         """
         ids = [0] * rendered.comment_count
         if rendered.is_empty:
             return ids
-        diff_refs: dict[str, Any] = {}
+        refs: dict[str, str] | None = {}
         if rendered.inline:
-            try:
-                data = await self._changes(pr_info)
-            except Exception as e:
-                raise ProviderError(f"Failed to load MR diff_refs: {e}") from e
-            diff_refs = data.get("diff_refs") or {}
+            refs = await self._reviewed_diff_refs(pr_info, rendered.commit_sha)
+        if refs is None:
+            logger.warning(
+                "GitLab: no diff version for reviewed commit %s; posting every finding in the note",
+                rendered.commit_sha[:12],
+            )
+            await self.post_comment(pr_info, rendered.body_with_all_findings)
+            return ids
 
         posted = 0
         for item in rendered.inline:
@@ -353,9 +360,9 @@ class GitLabProvider(BaseProvider):
             )
             position = {
                 "position[position_type]": "text",
-                "position[base_sha]": diff_refs.get("base_sha", ""),
-                "position[start_sha]": diff_refs.get("start_sha", ""),
-                "position[head_sha]": rendered.commit_sha or diff_refs.get("head_sha", ""),
+                "position[base_sha]": refs.get("base_sha", ""),
+                "position[start_sha]": refs.get("start_sha", ""),
+                "position[head_sha]": refs.get("head_sha", ""),
                 "position[old_path]": comment.path,
                 "position[new_path]": comment.path,
                 "position[new_line]": str(line),
@@ -381,13 +388,38 @@ class GitLabProvider(BaseProvider):
                     logger.warning("Plain-note fallback also failed for %s:%s", comment.path, line)
 
         if rendered.body.strip():
-            try:
-                await self.post_comment(pr_info, rendered.body)
-            except ProviderError as exc:
-                logger.warning("Failed to post MR review note: %s", exc)
+            await self.post_comment(pr_info, rendered.body)
 
         logger.info("GitLab: posted %d/%d review notes", posted, len(rendered.inline))
         return ids
+
+    async def _reviewed_diff_refs(self, pr_info: PRInfo, commit_sha: str) -> dict[str, str] | None:
+        """Base, start and head SHAs of the diff version whose head is ``commit_sha``.
+
+        The current ``diff_refs`` when ``commit_sha`` is empty or is the
+        current head. Otherwise the matching entry of the merge request's
+        diff versions, or None when there is none.
+        """
+        try:
+            data = await self._changes(pr_info)
+        except Exception as e:
+            raise ProviderError(f"Failed to load MR diff_refs: {e}") from e
+        current = data.get("diff_refs") or {}
+        if not commit_sha or current.get("head_sha") == commit_sha:
+            return {k: str(current.get(k) or "") for k in ("base_sha", "start_sha", "head_sha")}
+        try:
+            versions = await self._paginate(f"{self._mr(pr_info)}/versions")
+        except Exception as e:
+            logger.warning("GitLab: could not list MR diff versions: %s", e)
+            return None
+        for version in versions:
+            if version.get("head_commit_sha") == commit_sha:
+                return {
+                    "base_sha": str(version.get("base_commit_sha") or ""),
+                    "start_sha": str(version.get("start_commit_sha") or ""),
+                    "head_sha": commit_sha,
+                }
+        return None
 
     async def post_comment(self, pr_info: PRInfo, body: str) -> None:
         await self._request("POST", f"{self._mr(pr_info)}/notes", data={"body": body})

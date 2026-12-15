@@ -786,7 +786,10 @@ never possibly work correctly." Every pull request review is now finished by
 `mira.review_publish.publish_review`; see `docs/review-pipeline.md`. One route
 means `review_pr` loses its own body and post code, so the fork delta in
 upstream files grows. The registry test's `engine.py` cap moves to 633, one
-past the measured 632 (238 insertions, 394 deletions).
+past the measured 632 (238 insertions, 394 deletions). The gate review then
+asked `_walkthrough_extras` to close the relationship store in a `finally`;
+`engine.py` measures 633 (239 insertions, 394 deletions) and the cap moves to
+634.
 
 Upstream code removed or emptied, where the next upstream refresh should
 expect merge conflicts:
@@ -812,7 +815,18 @@ expect merge conflicts:
 - `src/mira/providers/base.py`, `github.py`, `gitlab.py` and `forgejo.py`:
   `post_review(pr_info, rendered)` only transports a `RenderedReview`. The
   body-building code (summary heading, check-status stripping, key issues,
-  model footer) is removed from each.
+  model footer) is removed from each. Fallbacks changed too:
+  - `github.py`: a rejected batch review no longer posts one comment per
+    finding; it posts one body-only review on the same commit with every
+    finding, and raises if that fails;
+  - `gitlab.py`: discussions take base, start and head SHAs from the one MR
+    diff version whose head is the reviewed commit (new
+    `_reviewed_diff_refs`); with no such version every finding goes in the
+    note. A failed note write now raises;
+  - `forgejo.py`: a rejected review is retried once as a body-only review on
+    the same commit, replacing the per-comment conversation fallback;
+  - `github.py` gains `get_review_body`, which the gate reads when it adopts
+    a review already on the pull request.
 
 Fork-owned: `src/mira/core/review_finish.py` and `src/mira/review_publish.py`
 (new), `src/mira/auto_review/poster.py`, `src/mira/review_api/runner.py`,

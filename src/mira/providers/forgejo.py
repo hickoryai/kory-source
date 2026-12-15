@@ -328,7 +328,8 @@ class ForgejoProvider(BaseProvider):
         """Post one rendered COMMENT review on the reviewed commit.
 
         Transport only; ``mira.review_publish`` builds every word. A 422 posts
-        the body with every finding, then each inline comment as a plain one.
+        one body-only review on the same commit carrying every finding; if
+        that also fails, the ``ProviderError`` propagates.
         """
         ids = [0] * rendered.comment_count
         if rendered.is_empty:
@@ -349,22 +350,17 @@ class ForgejoProvider(BaseProvider):
         except ProviderError as exc:
             if getattr(exc, "status_code", None) != 422:
                 raise
-            logger.warning("Inline review failed (%s); posting as individual comments", exc)
-            if rendered.body.strip():
-                try:
-                    await self.post_comment(pr_info, rendered.body)
-                except ProviderError:
-                    logger.warning("Failed to post PR review comment (fallback)")
-            for item in rendered.inline:
-                note = f"**`{item.comment.path}:{item.comment.line}`**\n\n{item.body}"
-                try:
-                    await self.post_comment(pr_info, note)
-                except ProviderError:
-                    logger.warning(
-                        "Plain-comment fallback also failed for %s:%s",
-                        item.comment.path,
-                        item.comment.line,
-                    )
+            logger.warning("Inline review failed (%s); posting every finding in the body", exc)
+            # One body-only review on the same commit. A failure here raises.
+            await self._request(
+                "POST",
+                f"{self._pr(pr_info)}/reviews",
+                json={
+                    **review_body,
+                    "body": rendered.body_with_all_findings,
+                    "comments": [],
+                },
+            )
         return ids
 
     async def post_comment(self, pr_info: PRInfo, body: str) -> None:

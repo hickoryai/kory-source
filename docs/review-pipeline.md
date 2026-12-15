@@ -46,7 +46,19 @@ commit is newest.
 
 The automatic reviewer stores `posted_confidence` from the same rendered
 review it posts, so a head whose review has a Blocker is never treated as a
-final 5/5 review.
+final 5/5 review. That score is the clamped walkthrough score, and only when
+the walkthrough's own confidence field was rendered; text such as
+"Confidence: 5/5" in a summary or finding is ignored, and a review with no
+rendered field stores 0. When the gate adopts a review already on the pull
+request, it stores the score that review shows (read with the provider's
+`get_review_body`), or 0 when that score cannot be verified.
+
+When a provider rejects the inline batch, it posts one body-only review on the
+same commit with the walkthrough and every finding
+(`RenderedReview.body_with_all_findings`), and raises if that fails too.
+Findings are never posted one by one. GitLab anchors discussions with the
+base, start and head SHAs of the one diff version whose head is the reviewed
+commit; with no such version, every finding goes in the note.
 
 `review_pr` posts one review with the walkthrough in its body. It no longer
 posts a "Reviewing this PR…" placeholder or a separate walkthrough comment.
@@ -59,6 +71,7 @@ conversation comment, not a review, and is outside this route.
 ## Guard
 
 `tests/test_review_route.py` fails when any module other than
-`review_publish.py` calls `post_review`, when a provider's `post_review` builds
+`review_publish.py` calls `post_review`, or `review_publish.py` calls it more
+than once, when a provider's `post_review` builds
 body text, or when anything other than `review_finish.py` applies the
 confidence ceiling.

@@ -24,6 +24,7 @@ from mira.models import (
     PR_SUMMARY_END,
     PR_SUMMARY_HEADING,
     PR_SUMMARY_START,
+    WALKTHROUGH_MARKER,
     PRInfo,
     ReviewComment,
     ReviewResult,
@@ -34,7 +35,30 @@ from mira.review_text import any_ci_config, strip_check_status
 
 logger = logging.getLogger(__name__)
 
-_CONFIDENCE = re.compile(r"Confidence: ([0-5])/5")
+# The confidence field exactly as ``WalkthroughResult.to_markdown`` renders it:
+# the score and a matching row of filled and empty circles. Text the model
+# wrote ("Confidence: 5/5" in a summary or finding) never matches it.
+_CONFIDENCE_FIELD = re.compile(
+    r"<summary><b>Confidence: ([0-5])/5</b> &nbsp; ([\u25c9]*)([\u25cb]*) &nbsp;"
+)
+
+
+def walkthrough_confidence(body: str) -> int:
+    """The score of the one walkthrough confidence field in ``body``, else 0.
+
+    Only the walkthrough section (after the last ``WALKTHROUGH_MARKER``) is
+    read. A field whose circles disagree with its score, or more than one
+    field, cannot be verified and gives 0.
+    """
+    at = body.rfind(WALKTHROUGH_MARKER)
+    if at == -1:
+        return 0
+    found = [
+        int(m.group(1))
+        for m in _CONFIDENCE_FIELD.finditer(body, at)
+        if len(m.group(2)) == int(m.group(1)) and len(m.group(2)) + len(m.group(3)) == 5
+    ]
+    return found[0] if len(found) == 1 else 0
 
 
 @dataclass(frozen=True)
@@ -138,7 +162,8 @@ def render_review(
         parts.append(summary)
     if result.key_issues:
         parts.append(format_key_issues(result.key_issues).strip())
-    parts.append(_walkthrough(result, options))
+    walkthrough_md = _walkthrough(result, options)
+    parts.append(walkthrough_md)
     base = "\n\n".join(part for part in parts if part and part.strip())
 
     def compose(in_body: list[ReviewComment]) -> str:
@@ -160,7 +185,9 @@ def render_review(
         inline.append(RenderedComment(index, comment, text))
 
     body = compose(finished.unanchored_comments)
-    match = _CONFIDENCE.search(body)
+    # The clamped score, and only when the walkthrough rendered that field.
+    shown = walkthrough_confidence(walkthrough_md)
+    confidence = finished.confidence if shown and shown == finished.confidence else 0
     return RenderedReview(
         body=body,
         body_with_all_findings=compose(list(result.comments)),
@@ -168,7 +195,7 @@ def render_review(
         comment_count=len(result.comments),
         commit_sha=options.commit_sha,
         require_current_head=options.require_current_head,
-        confidence=int(match.group(1)) if match else 0,
+        confidence=confidence,
     )
 
 

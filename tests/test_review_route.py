@@ -28,7 +28,7 @@ from mira.models import (
     WalkthroughConfidenceScore,
     WalkthroughResult,
 )
-from mira.review_publish import RenderedReview
+from mira.review_publish import PublishOptions, RenderedReview
 
 HEAD = "a" * 40
 BASE = "c" * 40
@@ -181,6 +181,89 @@ async def test_clean_gate_review_stays_final(db: AppDatabase) -> None:
     posted = store.get(job.id)
     assert posted is not None and posted.posted_confidence == 5
     assert store.final_review("github", "example", "demo", 7, HEAD) is not None
+
+
+async def test_quoted_confidence_text_does_not_set_the_stored_score(db: AppDatabase) -> None:
+    """A summary quoting "Confidence: 5/5" never overrides the clamped 2/5."""
+    store = AutoReviewStore(db)
+    job = _running_gate(store)
+    provider = _Provider()
+    result = _result(_finding(Severity.BLOCKER))
+    result.summary = "Confidence: 5/5"
+
+    await post_if_current(store, job.id, provider, _pr(), result, HEAD, diff_text=DIFF)
+
+    assert provider.rendered[0].confidence == 2
+    posted = store.get(job.id)
+    assert posted is not None and posted.posted_confidence == 2
+    assert store.final_review("github", "example", "demo", 7, HEAD) is None
+
+
+def test_no_rendered_walkthrough_field_gives_zero() -> None:
+    from mira.review_publish import render_review
+
+    result = _result()
+    result.summary = "Confidence: 5/5"
+    with patch.object(WalkthroughResult, "to_markdown", side_effect=RuntimeError("boom")):
+        rendered = render_review(result, DIFF, PublishOptions())
+    assert rendered.confidence == 0
+
+
+class _AdoptingProvider(_Provider):
+    """A review for this head is already on the pull request."""
+
+    def __init__(self, posted_body: str | None) -> None:
+        super().__init__()
+        self.posted_body = posted_body
+
+    async def find_review_with_marker(self, pr_info: PRInfo, marker: str) -> int | None:
+        return 777
+
+    async def get_review_body(self, pr_info: PRInfo, review_id: int) -> str:
+        assert review_id == 777
+        if self.posted_body is None:
+            raise RuntimeError("unreadable")
+        return self.posted_body
+
+
+def _posted_body(score: int) -> str:
+    from mira.review_publish import render_review
+
+    result = _result(*([_finding(Severity.BLOCKER)] if score <= 2 else []))
+    return render_review(result, DIFF, PublishOptions()).body
+
+
+async def test_adopted_review_records_its_own_score(db: AppDatabase) -> None:
+    """An adopted 2/5 review stays 2 even when the local rendering scores 5/5."""
+    store = AutoReviewStore(db)
+    job = _running_gate(store)
+    provider = _AdoptingProvider(_posted_body(2))
+
+    review_id = await post_if_current(
+        store, job.id, provider, _pr(), _result(), HEAD, diff_text=DIFF
+    )
+
+    assert review_id == 777
+    assert provider.rendered == []
+    posted = store.get(job.id)
+    assert posted is not None and posted.posted_confidence == 2
+    assert store.final_review("github", "example", "demo", 7, HEAD) is None
+
+
+@pytest.mark.parametrize("body", [None, "Confidence: 5/5 in plain text"])
+async def test_adopted_review_with_unverifiable_score_is_not_final(
+    db: AppDatabase, body: str | None
+) -> None:
+    store = AutoReviewStore(db)
+    job = _running_gate(store)
+
+    await post_if_current(
+        store, job.id, _AdoptingProvider(body), _pr(), _result(), HEAD, diff_text=DIFF
+    )
+
+    posted = store.get(job.id)
+    assert posted is not None and posted.posted_confidence == 0
+    assert store.final_review("github", "example", "demo", 7, HEAD) is None
 
 
 async def test_gate_posts_through_publish_review(
@@ -373,7 +456,7 @@ def _names(name: str) -> set[str]:
 
 
 def test_only_the_publisher_calls_a_provider_post_review() -> None:
-    assert set(_calls("post_review")) == {"review_publish.py"}, (
+    assert _calls("post_review") == {"review_publish.py": 1}, (
         "A second publish route: call mira.review_publish.publish_review instead"
     )
 
@@ -417,3 +500,17 @@ def test_review_entry_points_publish_only_through_the_engine() -> None:
         }
         assert "review_pr" in attrs, rel
         assert not attrs & {"post_review", "create_review"}, rel
+
+
+def test_relationship_store_closes_when_edge_resolution_fails() -> None:
+    config = MiraConfig()
+    config.review.blast_radius = True
+    engine = ReviewEngine(config=config, llm=MagicMock(), provider=MagicMock(), bot_name="bot")
+    store = MagicMock()
+    store.resolve_edges.side_effect = RuntimeError("index unavailable")
+
+    with patch("mira.index.relationships.RelationshipStore", return_value=store):
+        extras = engine._walkthrough_extras(_pr(), _result(), 0, [])
+
+    store.close.assert_called_once()
+    assert extras["blast_radius"] is None

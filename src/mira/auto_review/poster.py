@@ -25,7 +25,13 @@ from mira.auto_review.store import (
 )
 from mira.exceptions import StaleReviewError, UnanchoredReviewError
 from mira.models import PRInfo, ReviewResult, Severity
-from mira.review_publish import PublishOptions, RenderedReview, publish_review, render_review
+from mira.review_publish import (
+    PublishOptions,
+    RenderedReview,
+    publish_review,
+    render_review,
+    walkthrough_confidence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +122,24 @@ async def find_posted_review(
         return None
     found = await find(pr_info, review_preamble(head_sha, role))
     return int(found) if found else None
+
+
+async def adopted_confidence(provider: object, pr_info: PRInfo, review_id: int) -> int:
+    """The walkthrough score the adopted review itself shows, or 0.
+
+    The local rendering is not what that review posted, so its score is never
+    used. 0 when the provider cannot read the review or the score cannot be
+    verified, which leaves the head eligible for another review.
+    """
+    read = getattr(provider, "get_review_body", None)
+    if read is None:
+        return 0
+    try:
+        body = await read(pr_info, review_id)
+    except Exception as exc:
+        logger.warning("auto review: could not read adopted review %s: %s", review_id, exc)
+        return 0
+    return walkthrough_confidence(body or "")
 
 
 review_routing_context: ContextVar[ReviewerRouting | None] = ContextVar(
@@ -274,7 +298,6 @@ async def post_if_current(
             adopted,
             routing,
             lines_changed,
-            rendered.confidence,
         )
     try:
         review_id = await post_secondary_review(
@@ -315,7 +338,6 @@ async def post_if_current(
                 adopted,
                 routing,
                 lines_changed,
-                rendered.confidence,
             )
         _defer(store, existing, result, exc)
     _mark_posted(
@@ -356,8 +378,8 @@ async def _adopt(
     review_id: int,
     routing: dict[str, Any] | None,
     lines_changed: int,
-    confidence: int,
 ) -> int:
+    confidence = await adopted_confidence(provider, pr_info, review_id)
     logger.info(
         "auto review: adopted review %s already on GitHub request=%s head=%s role=%s",
         review_id,

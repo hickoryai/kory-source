@@ -100,8 +100,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - **Publishing:** `mira.review_publish.publish_review` is the only caller of
     a provider's `post_review`. The GitHub, GitLab and Forgejo providers
     only transport the rendered review.
-  - **Gate:** the stored `posted_confidence` comes from the posted body, so a
-    head with a Blocker is never a final 5/5.
+  - **Gate:** the stored `posted_confidence` is the clamped walkthrough score
+    of the posted review, so a head with a Blocker is never a final 5/5.
+    Confidence text in a summary is ignored, and an adopted review records
+    its own score, or 0 when that cannot be verified.
+  - **Rejected inline batches:** GitHub and Forgejo post one body-only review
+    on the reviewed commit with every finding, instead of comment by comment.
+    GitLab uses all three SHAs of the reviewed diff version, and a failed
+    review note now raises.
   - **`review_pr` (CLI and webhook handlers):** posts one review on the
     commit it reviewed, with the walkthrough in its body. The "Reviewing
     this PR…" placeholder and separate walkthrough comment are gone, and

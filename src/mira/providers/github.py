@@ -525,11 +525,11 @@ class GitHubProvider(BaseProvider):
         caller), the review lands on the pull request's latest commit. The
         event is always COMMENT: this method never requests changes.
 
-        With ``require_current_head``, a 422 posts once more on the same commit
-        with every finding in the body; it never posts comments one by one,
-        which could land on a newer commit. A second failure raises
-        ``UnanchoredReviewError``. Otherwise a 422 falls back to one comment
-        per finding on the same commit.
+        A 422 posts once more on the same commit with the walkthrough and every
+        finding in the body (``body_with_all_findings``); comments are never
+        posted one by one. With ``require_current_head`` the head is checked
+        again first, and a second failure raises ``UnanchoredReviewError``;
+        otherwise it raises ``ProviderError``.
         """
         self.last_review_id: int | None = None
         if rendered.is_empty:
@@ -543,7 +543,6 @@ class GitHubProvider(BaseProvider):
             return c.end_line if (c.end_line and c.end_line > c.line) else c.line
 
         review_comments: list[dict[str, str | int]] = []
-        posted_index: list[int] = []
         for item in rendered.inline:
             comment = item.comment
             rc: dict[str, str | int] = {"path": comment.path, "body": item.body}
@@ -553,7 +552,6 @@ class GitHubProvider(BaseProvider):
             else:
                 rc["line"] = comment.line
             review_comments.append(rc)
-            posted_index.append(item.index)
 
         token = await self._resolve_token()
         # The current-head path (the automatic reviewer) retries a failed
@@ -596,17 +594,19 @@ class GitHubProvider(BaseProvider):
                 raise StaleReviewError("Pull request head changed before review submission")
 
         def _post_body_only(pr: Any, latest_commit: Any, rejected: GithubException) -> list[int]:
-            # One review on the same commit, every finding in its body. The
-            # per-comment route is never used: it can attach to a newer head.
+            # One review on the same commit, every finding and the walkthrough
+            # in its body. Comments are never posted one by one: that drops the
+            # body and the findings already moved into it.
             logger.warning(
-                "Current-head review rejected (422: %s); posting findings in the body",
+                "Batch review rejected (422: %s); posting every finding in the body",
                 rejected.data,
             )
-            if not review_comments:
-                raise UnanchoredReviewError(
-                    "Current-head review was rejected with no inline comments to move"
-                ) from rejected
-            _retry_transient(_require_head)(pr)
+            if require_current_head:
+                if not review_comments:
+                    raise UnanchoredReviewError(
+                        "Current-head review was rejected with no inline comments to move"
+                    ) from rejected
+                _retry_transient(_require_head)(pr)
             try:
                 review = pr.create_review(
                     commit=latest_commit,
@@ -615,10 +615,10 @@ class GitHubProvider(BaseProvider):
                     comments=[],
                 )
             except GithubException as exc:
-                raise UnanchoredReviewError(
-                    f"Current-head review was rejected again with findings in the body "
-                    f"({exc.status})"
-                ) from exc
+                message = f"Review was rejected again with findings in the body ({exc.status})"
+                if require_current_head:
+                    raise UnanchoredReviewError(message) from exc
+                raise ProviderError(message) from exc
             self.last_review_id = int(getattr(review, "id", 0) or 0)
             return [0] * rendered.comment_count
 
@@ -649,70 +649,9 @@ class GitHubProvider(BaseProvider):
                     logger.debug("Could not map review comment IDs", exc_info=True)
                 return ids
             except GithubException as exc:
-                if require_current_head and exc.status == 422:
-                    return _post_body_only(pr, latest_commit, exc)
                 if exc.status != 422:
                     raise
-                logger.warning(
-                    "Batch review failed (422: %s), falling back to individual comments",
-                    exc.data,
-                )
-
-            # Per-comment fallback via /comments — looser 422 validation
-            # than /reviews. Inlines aren't grouped under a review object,
-            # but they still show up on the PR, on the same commit.
-            posted = 0
-            for i, rc in zip(posted_index, review_comments, strict=True):
-                try:
-                    kwargs: dict = {
-                        "body": rc["body"],
-                        "commit": latest_commit,
-                        "path": rc["path"],
-                    }
-                    if "line" in rc:
-                        kwargs["line"] = rc["line"]
-                    if "start_line" in rc:
-                        kwargs["start_line"] = rc["start_line"]
-                    logger.info(
-                        "POST /comments commit=%s path=%s line=%s body_len=%d",
-                        getattr(latest_commit, "sha", "?")[:8],
-                        kwargs.get("path"),
-                        kwargs.get("line"),
-                        len(kwargs.get("body", "")),
-                    )
-                    created = pr.create_review_comment(**kwargs)
-                    ids[i] = getattr(created, "id", 0) or 0
-                    posted += 1
-                except GithubException as exc:
-                    if exc.status == 422:
-                        logger.warning(
-                            "Skipping comment on %s:%s — 422 from GitHub: %s",
-                            rc.get("path"),
-                            rc.get("line"),
-                            exc.data,
-                        )
-                    else:
-                        raise
-
-            # If every inline failed, post the body alone so the review still shows up.
-            if posted == 0 and review_body:
-                try:
-                    review = pr.create_review(
-                        commit=latest_commit,
-                        body=rendered.body_with_all_findings,
-                        event="COMMENT",
-                        comments=[],
-                    )
-                    self.last_review_id = int(getattr(review, "id", 0) or 0)
-                except GithubException as exc:
-                    logger.warning(
-                        "Summary-only fallback also failed (%s): %s",
-                        exc.status,
-                        exc.data,
-                    )
-
-            logger.info("Individual fallback: posted %d/%d comments", posted, len(review_comments))
-            return ids
+                return _post_body_only(pr, latest_commit, exc)
 
         @_retry_transient
         def _post() -> list[int]:
@@ -805,6 +744,23 @@ class GitHubProvider(BaseProvider):
             raise
         except Exception as e:
             raise ProviderError(f"Failed to list reviews: {e}") from e
+
+    async def get_review_body(self, pr_info: PRInfo, review_id: int) -> str:
+        """Body of one pull request review, as GitHub stores it."""
+        token = await self._resolve_token()
+        gh = self._make_client(token)
+
+        @_retry_transient
+        def _get() -> str:
+            gh_repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
+            return str(gh_repo.get_pull(pr_info.number).get_review(review_id).body or "")
+
+        try:
+            return await asyncio.to_thread(_get)
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to read review {review_id}: {e}") from e
 
     async def find_bot_comment(self, pr_info: PRInfo, marker: str) -> int | None:
         token = await self._resolve_token()

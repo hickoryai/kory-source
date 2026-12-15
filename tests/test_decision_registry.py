@@ -1344,8 +1344,12 @@ def _diff_lines(path: str) -> int | None:
 # problem. This could never possibly work correctly." engine.py measures 632
 # (238 insertions, 394 deletions), and the cap moves to 633, one past that
 # measurement, so the next edit still fails. FORK.md lists what was removed.
+# The HAI-15612 gate review asked review_pr's walkthrough extras to close the
+# relationship store when edge resolution fails (try/finally). engine.py
+# measures 633 (239 insertions, 394 deletions), and the cap moves by exactly
+# that 1, to 634.
 @pytest.mark.parametrize(
-    ("path", "cap"), [("src/mira/core/engine.py", 633), ("src/mira/platforms/server.py", 31)]
+    ("path", "cap"), [("src/mira/core/engine.py", 634), ("src/mira/platforms/server.py", 31)]
 )
 def test_upstream_edit_stays_under_cap(path, cap):
     changed = _diff_lines(path)

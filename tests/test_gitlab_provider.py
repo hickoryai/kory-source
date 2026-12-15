@@ -513,3 +513,84 @@ class TestRemoveLabel:
 class TestRegistry:
     def test_create_provider_gitlab(self):
         assert isinstance(create_provider("gitlab", "tok"), GitLabProvider)
+
+
+def _one_finding() -> ReviewResult:
+    return ReviewResult(
+        comments=[
+            ReviewComment(
+                path="a.py",
+                line=10,
+                end_line=None,
+                severity=Severity.BLOCKER,
+                category="bug",
+                title="inline finding",
+                body="y",
+                confidence=0.9,
+            )
+        ],
+        summary="",
+        key_issues=[],
+    )
+
+
+class TestPostReviewReviewedVersion:
+    """Discussions use all three SHAs of one diff version: the reviewed one."""
+
+    @staticmethod
+    def _handler(calls, versions, note_status=201):
+        def handler(method, url, **kw):
+            calls.append((method, url, kw.get("data")))
+            if url.endswith("/changes"):
+                return _FakeResp(
+                    json_data={
+                        "diff_refs": {"base_sha": "b2", "start_sha": "s2", "head_sha": "new"},
+                        "changes": [],
+                    }
+                )
+            if "/versions" in url:
+                return _FakeResp(json_data=versions)
+            if url.endswith("/notes"):
+                return _FakeResp(status=note_status, json_data={"id": 1}, text="denied")
+            return _FakeResp(status=201, json_data={"id": 1})
+
+        return handler
+
+    @pytest.mark.asyncio
+    async def test_older_reviewed_head_uses_that_versions_three_shas(self):
+        calls: list = []
+        versions = [
+            {"head_commit_sha": "new", "base_commit_sha": "b2", "start_commit_sha": "s2"},
+            {"head_commit_sha": "old", "base_commit_sha": "b1", "start_commit_sha": "s1"},
+        ]
+        with _patch(self._handler(calls, versions)):
+            await GitLabProvider("tok").post_review(_PR, rendered(_one_finding(), commit_sha="old"))
+
+        disc = next(c for c in calls if c[1].endswith("/discussions"))[2]
+        assert (
+            disc["position[base_sha]"],
+            disc["position[start_sha]"],
+            disc["position[head_sha]"],
+        ) == ("b1", "s1", "old")
+
+    @pytest.mark.asyncio
+    async def test_no_matching_version_posts_every_finding_in_one_note(self):
+        calls: list = []
+        versions = [{"head_commit_sha": "new", "base_commit_sha": "b2", "start_commit_sha": "s2"}]
+        with _patch(self._handler(calls, versions)):
+            await GitLabProvider("tok").post_review(_PR, rendered(_one_finding(), commit_sha="old"))
+
+        assert not [c for c in calls if c[1].endswith("/discussions")]
+        notes = [c for c in calls if c[1].endswith("/notes")]
+        assert len(notes) == 1
+        assert "inline finding" in notes[0][2]["body"]
+
+    @pytest.mark.asyncio
+    async def test_failed_review_body_note_raises(self):
+        """A body-only review (finding outside the diff) must not vanish silently."""
+        calls: list = []
+        result = _one_finding()
+        with _patch(self._handler(calls, [], note_status=403)), pytest.raises(ProviderError):
+            await GitLabProvider("tok").post_review(
+                _PR, rendered(result, diff_text="", commit_sha="new")
+            )

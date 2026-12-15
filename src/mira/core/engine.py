@@ -363,16 +363,17 @@ class ReviewEngine:
 
                 rs = RelationshipStore()
                 full_name = f"{pr_info.owner}/{pr_info.repo}"
-                edges = rs.resolve_edges()
-                dependents = [
-                    {
-                        "repo": e.source_repo,
-                        "files": [{"kind": r.kind, "target": r.target} for r in e.refs],
-                    }
-                    for e in edges
-                    if e.target_repo == full_name
-                ]
-                rs.close()
+                try:
+                    dependents = [
+                        {
+                            "repo": e.source_repo,
+                            "files": [{"kind": r.kind, "target": r.target} for r in e.refs],
+                        }
+                        for e in rs.resolve_edges()
+                        if e.target_repo == full_name
+                    ]
+                finally:
+                    rs.close()
 
                 # Privacy: a public repo's review is world-readable,
                 # so it must not name dependents that aren't known
