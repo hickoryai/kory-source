@@ -10,9 +10,13 @@ The body::
 
     {"repo": "example/repository", "target_branch": "staging",
      "base_sha": "...", "head_sha": "...", "merge_sha": "...",
-     "pr_number": 12, "commit_shas": ["..."], "session_ids": ["..."]}
+     "pr_number": 12, "commit_shas": ["..."], "session_ids": ["..."],
+     "merged_at": "2026-01-15T10:00:00Z"}
 
-``pr_number``, ``commit_shas`` and ``session_ids`` are optional. Matching
+``pr_number``, ``commit_shas``, ``session_ids`` and ``merged_at`` (ISO-8601,
+UTC without an offset: when the merge happened) are optional. Without ``merged_at``
+only the matched claims move: the ticket's other decisions cannot be dated
+against the merge, so they do not follow it. Matching
 claims move to ``merged``, or ``merged_with_conflict`` when a conflict is
 still unresolved; a merge never resolves one. See ``docs/merge-reporting.md``.
 """
@@ -73,6 +77,15 @@ def _payload(body: Any) -> dict[str, Any] | str:
         isinstance(s, str) and s.strip() for s in session_ids
     ):
         return "session_ids must be a list of session ids"
+    merged_at = body.get("merged_at")
+    if merged_at is not None:
+        from mira.registry.realization import merge_time
+
+        if not isinstance(merged_at, str) or "T" not in merged_at:
+            return "merged_at must be an ISO-8601 time"
+        merged_at = merge_time(merged_at)
+        if merged_at is None:
+            return "merged_at must be an ISO-8601 time"
     return {
         "repo": repo,
         "target_branch": target.strip(),
@@ -82,6 +95,7 @@ def _payload(body: Any) -> dict[str, Any] | str:
         "pr_number": pr_number,
         "commit_shas": [s.lower() for s in commit_shas],
         "session_ids": [s.strip() for s in session_ids],
+        "merged_at": merged_at,
     }
 
 

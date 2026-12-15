@@ -738,6 +738,11 @@ AGENT_KEY_ENV = "KORY_SOURCE_AGENT_KEY"
 @click.option("--pr-number", type=click.IntRange(min=1), default=None, help="The PR, if any")
 @click.option("--commit-sha", "commit_shas", multiple=True, help="A merged commit; repeatable")
 @click.option("--session-id", "session_ids", multiple=True, help="An agent session; repeatable")
+@click.option(
+    "--merged-at",
+    default=None,
+    help="When the merge happened, ISO-8601 (for example git log -1 --format=%cI)",
+)
 @click.option("--model", default="ci", show_default=True, help="Model named in the token")
 @click.option("--timeout", default=30.0, show_default=True, help="Seconds per request")
 def observe_merge_cmd(
@@ -750,6 +755,7 @@ def observe_merge_cmd(
     pr_number: int | None,
     commit_shas: tuple[str, ...],
     session_ids: tuple[str, ...],
+    merged_at: str | None,
     model: str,
     timeout: float,
 ) -> None:
@@ -782,6 +788,8 @@ def observe_merge_cmd(
     }
     if pr_number is not None:
         payload["pr_number"] = pr_number
+    if merged_at:
+        payload["merged_at"] = merged_at
     try:
         with httpx.Client(timeout=timeout) as client:
             minted = client.post(

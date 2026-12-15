@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import httpx
@@ -230,8 +231,26 @@ def test_invalid_payloads_are_400(server, keys_file):  # noqa: F811
         {"commit_shas": ["nope"]},
         {"session_ids": [""]},
         {"session_ids": "sess-wip"},
+        {"merged_at": "yesterday"},
+        {"merged_at": 1800000000},
+        {"merged_at": "2026-01-15"},
     ):
         assert report(server, token, **bad).status_code == 400, bad
+
+
+async def test_a_reported_merge_time_dates_the_tickets_other_decisions(
+    server, reg, keys_file  # noqa: F811
+):
+    built = await stated_on_wip(reg, ticket="ABC-1")
+    reg.clock.now += 600  # recorded after the merge below, before the report
+    late = await stated_on_wip(reg, ticket="ABC-1", branch="feat/late", session="sess-late")
+    reg.clock.now += 600
+    merged_at = datetime.fromtimestamp(reg.clock.now - 900, UTC).isoformat()
+    r = report(server, scoped_token(server), session_ids=["sess-wip"], merged_at=merged_at)
+    assert r.status_code == 200, r.text
+    assert reg.get(built["id"])["realization"] == "merged"
+    assert reg.get(late["id"])["realization"] == "stated"
+    assert reg.ticket_pull_request("ABC-1")["merged_at"] == reg.clock.now - 900
 
 
 def test_plain_http_to_a_remote_host_is_refused(server, keys_file):  # noqa: F811
@@ -313,6 +332,13 @@ def test_cli_exchanges_the_key_then_reports(transport):
     assert merge_call.headers["authorization"] == "Bearer minted-jwt"
     body = json.loads(merge_call.content)
     assert body == payload(pr_number=12, session_ids=["sess-wip"], commit_shas=[HEAD])
+
+
+def test_cli_sends_the_merge_time_when_given(transport):
+    out = CliRunner().invoke(cli, cli_args("--merged-at", "2026-01-15T10:00:00+00:00"))
+    assert out.exit_code == 0, out.output
+    body = json.loads(transport.requests[1].content)
+    assert body == payload(merged_at="2026-01-15T10:00:00+00:00", commit_shas=[], session_ids=[])
 
 
 def test_cli_fails_on_refusal_and_missing_key(transport, monkeypatch):

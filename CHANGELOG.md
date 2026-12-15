@@ -209,6 +209,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Decisions follow only their own repository's pull request, dated by the
+  merge.** A merge in one repository no longer moves a decision on the same
+  ticket in another repository, so a CI key scoped to one repository cannot
+  change decisions elsewhere. The merge time used to tell which decisions a
+  merge built is now the source's (GitHub's `merged_at`, or the new optional
+  `merged_at` on `POST /api/registry/observe-merge` and `--merged-at` on
+  `mira registry observe-merge`), not when the event arrived: a decision
+  recorded between a merge and its late webhook stays as it is. A report
+  without `merged_at`, or a merge recorded before this, still moves its own
+  matched claims but not the ticket's other decisions (`no_merge_time`). A PR
+  a decision got by following one ticket no longer counts as a second PR on
+  another ticket that records it. The repair report lists tickets without a
+  PR and with several PRs per `repo`.
 - **The plain wording backfill runs one at a time and ignores proxies.** Two
   overlapping `apply` runs, with or without `--from-start`, could send the same
   rows to the model. Each `apply` run now claims a private run lock beside its

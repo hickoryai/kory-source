@@ -48,7 +48,16 @@ decisions on the ticket that a PR event or reported merge moved, and the
 merge commit a reported merge set on the ticket's work item. There is no
 GitHub call and no match on PR titles.
 
-Only a ticket with exactly one pull request is followed. A pull request is
+Each repository follows its own pull request: a decision moves only on the
+ticket's pull request in the decision's repository, and a work item's merge
+commit counts only for the work item's repository. A pull request or a
+report for one repository never changes another repository's decisions, so a
+CI key scoped to one repository cannot move decisions elsewhere. A change
+copied from following one ticket is recorded with that ticket and is never
+evidence of another ticket's pull request, so a decision that belongs to two
+tickets cannot make the second look like it has two.
+
+Only a ticket with exactly one pull request in that repository is followed. A pull request is
 its PR link; a merge commit that no stored decision ties to a link counts as
 a pull request of its own. A ticket holding more than one (an epic, a
 coordinator ticket, or a ticket whose PR was closed and opened again),
@@ -59,11 +68,14 @@ from the unbuilt-decision audit.
 - The ticket's merged PR moves `stated`, `in_progress` and `submitted`
   decisions to `merged` (`merged_with_conflict` with an unresolved
   conflict), with the PR link and merge commit, when the decision was
-  recorded no later than the merge. The merge time is the earliest stored
-  decision version that reads merged for that PR. A decision recorded after
+  recorded no later than the merge. The merge time is when the source says
+  the PR merged: GitHub's `merged_at`, or a report's `merged_at`. It is not
+  when Kory Source received the event, so a late webhook or report does not
+  count a decision recorded in between as built. A decision recorded after
   the merge stays as it is: that PR cannot have built it. So does every
-  decision when only the work item's merge commit is stored, since that
-  holds no merge time.
+  decision when no stored merge carries a merge time: a report sent without
+  `merged_at`, only the work item's merge commit, or a merge recorded before
+  merge times were stored.
 - The ticket's open PR moves `stated` and `in_progress` decisions to
   `submitted`. A PR stops counting as open once a decision carrying it was
   merged or abandoned.
@@ -89,9 +101,10 @@ The report lists:
 - `skipped`: decisions left as they are, with the `reason`
   (`recorded_after_merge` or `no_merge_time`), the decision's `created_at`
   and the PR's `merged_at`;
-- `tickets_without_pr`: tickets with live decisions and no PR found;
-- `tickets_with_several_prs`: tickets holding more than one PR, with the PRs
-  (`pull_requests`). Their decisions are not moved.
+- `tickets_without_pr`: tickets with live decisions and no PR found, per
+  `repo`;
+- `tickets_with_several_prs`: tickets holding more than one PR in a `repo`,
+  with the PRs (`pull_requests`). Their decisions are not moved.
 
 A dry run opens the registry read-only, takes no lock and writes nothing. A
 second run changes nothing.
@@ -121,6 +134,7 @@ mira registry observe-merge \
   --base-sha "$BASE_SHA" \
   --head-sha "$HEAD_SHA" \
   --merge-sha "$MERGE_SHA" \
+  --merged-at "$(git log -1 --format=%cI "$MERGE_SHA")" \
   --session-id "$SESSION_ID"
 ```
 
@@ -128,8 +142,10 @@ It exchanges the key at `POST /api/registry/token`, posts the merge, and prints
 the ids that changed. It exits non-zero when the key, the token or the report
 is refused, or when a reply is not the JSON it expects. `--server` must use
 `https://`; plain `http://` is accepted only for `localhost` or a loopback
-address, so the key never crosses the network in cleartext. `--pr-number`, `--commit-sha` (repeatable) and `--session-id`
-(repeatable) are optional.
+address, so the key never crosses the network in cleartext. `--pr-number`, `--commit-sha` (repeatable), `--session-id`
+(repeatable) and `--merged-at` are optional. Pass `--merged-at`, the time the
+merge happened in ISO-8601, so the ticket's other decisions can follow the
+merge; without it only the matched claims move.
 
 ### GitHub Actions example
 
@@ -159,6 +175,7 @@ jobs:
             --base-sha "${{ github.event.before }}" \
             --head-sha "${{ github.sha }}" \
             --merge-sha "${{ github.sha }}" \
+            --merged-at "$(git log -1 --format=%cI "${{ github.sha }}")" \
             "${args[@]}"
 ```
 
@@ -169,8 +186,11 @@ jobs:
 ```json
 {"repo": "example/repository", "target_branch": "staging",
  "base_sha": "<sha>", "head_sha": "<sha>", "merge_sha": "<sha>",
- "pr_number": 12, "commit_shas": ["<sha>"], "session_ids": ["<session id>"]}
+ "pr_number": 12, "commit_shas": ["<sha>"], "session_ids": ["<session id>"],
+ "merged_at": "2026-01-15T10:00:00Z"}
 ```
+
+`merged_at` is ISO-8601 with a date and a time, read as UTC without an offset.
 
 | Status | Meaning |
 |--------|---------|

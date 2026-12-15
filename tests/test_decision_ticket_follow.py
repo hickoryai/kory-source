@@ -193,9 +193,7 @@ async def test_a_ci_reported_merge_moves_the_tickets_decisions(reg):
     reg.link_work("abc-1", other["id"], "records", HUMAN)
     await put(reg, title="Built", body="Cache the list.", session="s-9", ticket="ABC-1")
     reg.clock.now += 60
-    result = reg.observe_merge(
-        REPO, merge_sha=SHA, session_ids=["s-9"], merged_at=reg.clock.now
-    )
+    result = reg.observe_merge(REPO, merge_sha=SHA, session_ids=["s-9"], merged_at=reg.clock.now)
     assert "abc-1" in result["changed"] and other["id"] in result["changed"]
     after = reg.get(other["id"])
     assert (after["realization"], after["merge_commit"]) == ("merged", SHA)
@@ -303,9 +301,9 @@ async def test_the_repair_previews_applies_and_then_changes_nothing(reg, tmp_pat
     assert [(s["decision_id"], s["reason"]) for s in preview["skipped"]] == [
         (late["id"], "recorded_after_merge")
     ]
-    assert preview["tickets_without_pr"] == [{"ticket": "ABC-2", "decisions": 1}]
+    assert preview["tickets_without_pr"] == [{"ticket": "ABC-2", "repo": REPO, "decisions": 1}]
     assert preview["tickets_with_several_prs"] == [
-        {"ticket": "EPIC-1", "decisions": 3, "pull_requests": [PR, PR2]}
+        {"ticket": "EPIC-1", "repo": REPO, "decisions": 3, "pull_requests": [PR, PR2]}
     ]
     assert reg.get(stale["id"])["realization"] == "stated"
     assert reg.get(epic_open["id"])["realization"] == "stated"
@@ -370,13 +368,18 @@ async def test_the_repair_command_dry_run_reads_the_registry_only(
     assert realization.main(["follow-tickets"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["apply"] is False
-    assert out["tickets_without_pr"] == [{"ticket": "ABC-1", "decisions": 1}]
+    assert out["tickets_without_pr"] == [{"ticket": "ABC-1", "repo": REPO, "decisions": 1}]
     assert [(c["decision_id"], c["after"]) for c in out["changes"]] == [(early["id"], "merged")]
     assert [(s["decision_id"], s["reason"]) for s in out["skipped"]] == [
         (late["id"], "recorded_after_merge")
     ]
     assert out["tickets_with_several_prs"] == [
-        {"ticket": "EPIC-1", "decisions": 2, "pull_requests": [PR2, PR.replace("/1", "/3")]}
+        {
+            "ticket": "EPIC-1",
+            "repo": REPO,
+            "decisions": 2,
+            "pull_requests": [PR2, PR.replace("/1", "/3")],
+        }
     ]
     check = Registry(RegistryDB(path=str(db_dir / "registry.db")))
     assert check.get(early["id"])["realization"] == "stated"  # the dry run wrote nothing

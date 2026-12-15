@@ -17,11 +17,31 @@ import json
 import logging
 import sys
 from contextlib import closing
+from datetime import UTC, datetime
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 _PR_ACTIONS = ("opened", "reopened", "ready_for_review", "synchronize", "closed")
+
+
+def merge_time(value: Any) -> float | None:
+    """An ISO-8601 merge time (GitHub's ``merged_at``) as epoch seconds, or ``None``.
+
+    A time with no offset is read as UTC.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
 
 
 def observe_github(event: str, payload: dict[str, Any], registry: Any = None) -> list[str]:
@@ -54,6 +74,7 @@ def observe_github(event: str, payload: dict[str, Any], registry: Any = None) ->
                 merged=bool(pr.get("merged")),
                 pr_url=pr.get("html_url") or "",
                 merge_commit=pr.get("merge_commit_sha") or "",
+                merged_at=merge_time(pr.get("merged_at")),
             )
     except Exception as exc:
         logger.warning("Registry realization skipped %s event: %s", event, exc)
@@ -75,6 +96,7 @@ def observe_merge(payload: dict[str, Any], registry: Any = None) -> dict[str, An
         head_sha=payload.get("head_sha") or "",
         commit_shas=payload.get("commit_shas") or (),
         session_ids=payload.get("session_ids") or (),
+        merged_at=payload.get("merged_at"),
     )
     logger.info(
         "Registry merge observed: %s %s -> %s at %s (pr %s): %d changed by %s",
