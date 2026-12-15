@@ -1033,6 +1033,22 @@ def test_reattribute_relabels_only_agent_text_an_old_importer_stored_as_a_person
     assert dry["counts"]["records_kept_human"] == 1
     assert dry["counts"]["records_reviewed_skip"] == 1
     assert {change["previous"]["authority_tier"] for change in dry["changes"]} == {"explicit_human"}
+    # Each record left alone is listed with why.
+    owner = rows["We decided the owner can approve."]
+    [evidence] = registry.db.execute(
+        "SELECT evidence_id, quote_start FROM registry_decision_evidence WHERE object_id = ?",
+        (owner["id"],),
+    )
+    assert dry["kept_human"] == [
+        {
+            "id": owner["id"],
+            "rule": "human_origin",
+            "evidence_id": evidence[0],
+            "quote_start": int(evidence[1]),
+        }
+    ]
+    assert dry["reviewed_skip"] == [reviewed["id"]]
+    assert (dry["not_in_bundle"], dry["counts"]["records_not_in_bundle"]) == ([], 0)
 
     applied = _reattribute(registry, bundle, apply=True)
     assert [c["id"] for c in applied["changes"]] == [c["id"] for c in dry["changes"]]
@@ -1154,6 +1170,45 @@ def test_reattribute_checks_records_a_bundle_from_another_folder_reproduces(
         1,
     )
     assert _reattribute(registry, bundle, apply=True)["AFFECTED_ROWS"] == 0
+
+
+def test_reattribute_lists_records_whose_session_is_not_in_the_bundle(setup, monkeypatch):
+    """A stored session the bundle has no transcript for was never checked; the report says so."""
+    from mira.registry.session_history import BundleFile
+
+    tmp_path, _, registry, sources, transcript, _ = setup
+    other = sources / "other.jsonl"
+    _write_events(
+        transcript,
+        [{"type": "user", "origin": "human", "content": "We decided the brief is binding."}],
+        spawnedBy="parent-session",
+    )
+    other.write_text(
+        json.dumps({"type": "user", "origin": "human", "content": "We decided the plan holds."})
+        + "\n"
+    )
+    other.with_suffix(".meta.json").write_text(
+        json.dumps({"id": "other-session", "spawnedBy": "parent-session"})
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", sources), OpeningClassifier()).run(apply=True)
+    rows = _decisions(registry)
+    assert {row["author_kind"] for row in rows.values()} == {"human"}
+
+    # The new bundle holds only the first session.
+    other.unlink()
+    other.with_suffix(".meta.json").unlink()
+    out = _reattribute(registry, _bundle(tmp_path / "new", sources))
+    missing = rows["We decided the plan holds."]
+    assert out["AFFECTED_ROWS"] == 1
+    assert out["counts"]["records_checked"] == 1
+    assert out["counts"]["records_not_in_bundle"] == 1
+    assert out["not_in_bundle"] == [
+        {"id": missing["id"], "sessions": [{"system": "kory_code_session", "path": "other.jsonl"}]}
+    ]
+    assert out["unverified"] == out["kept_human"] == []
+    assert registry.get(missing["id"])["author_kind"] == "human"
 
 
 def test_cli_reattribute_dry_run_reads_only_and_apply_writes(setup, monkeypatch, capsys):
@@ -1341,9 +1396,9 @@ def test_reattribute_reports_the_reason_from_the_copy_that_got_furthest(
     verdict = SessionReattribution._verdict
 
     def no_known_rule(self, file, stored, oid):
-        found = verdict(self, file, stored, oid)
+        found, where = verdict(self, file, stored, oid)
         # The copy that reproduces the revision fails later, at the author rule.
-        return "unverified:rule_unknown" if found == "spawn_brief" else found
+        return ("unverified:rule_unknown", {}) if found == "spawn_brief" else (found, where)
 
     monkeypatch.setattr(SessionReattribution, "_verdict", no_known_rule)
     out = _reattribute(registry, bundle, apply=True)
