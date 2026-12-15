@@ -8,6 +8,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The session record relabel report says why it left each record alone.**
+  `reattribute` now lists the records it checked and kept a person's
+  (`kept_human`, with the rule and quote that kept them), the records it
+  skipped because someone acted on them (`reviewed_skip`), and the person's
+  records whose stored session has no transcript in the bundle, so they were
+  never checked (`not_in_bundle`). Which records it relabels is unchanged.
 - **A release can ask for its deployment at once.** After the image and the
   GitHub release are published, the Release workflow's `trigger-deploy` job
   signs in with workload identity (no key or secret) and starts a deployment

@@ -27,6 +27,12 @@ importer writes for agent text (an agent author at the ``agent_authored``
 tier), a ``reattributed`` lifecycle version, and an automation author
 attribution. A person can take one back with ``confirm``. The report lists each
 change with its previous values. A second run changes nothing.
+
+The report also says why each other record was left alone: ``kept_human``
+lists each checked record the current rule still gives to a person, with that
+rule and the quote that decided it; ``reviewed_skip`` lists each one a person or
+reviewer acted on since import; and ``not_in_bundle`` lists each person's record
+whose stored session has no transcript in the bundle, so it was never checked.
 """
 
 from __future__ import annotations
@@ -57,6 +63,9 @@ RULES = {
     "event.origin": "relay_origin",
     "event.type": "agent_reply",
 }
+# The author rule that kept the quote a person's, by attribution pointer.
+HUMAN_RULES = {"event.origin": "human_origin"}
+KEPT = "kept_human"
 _PREVIOUS = ("author_kind", "author", "decided_by", "authority_tier", "basis", "model")
 _CHUNK = 500
 UNVERIFIED = "unverified:"
@@ -95,11 +104,16 @@ class SessionReattribution:
             records_kept_human=0,
             records_unverified=0,
             records_reviewed_skip=0,
+            records_not_in_bundle=0,
             reattributed=0,
         )
         rules: Counter[str] = Counter()
         changes: list[dict] = []
         unverified: dict[str, str] = {}
+        kept: list[dict] = []
+        reviewed: list[str] = []
+        # Stored sessions some transcript in the bundle was checked against.
+        seen: set[tuple[str, str]] = set()
         # A record with a verdict is final for the run. An unverified one may still
         # be verified by another copy of its session later in the bundle.
         decided: set[str] = set()
@@ -112,7 +126,9 @@ class SessionReattribution:
                 continue
             counts["transcripts_in_bundle"] += 1
             file = BundleFile.load(importer.bundle, entry, namespace=namespace)
-            candidates = sessions.get((entry.system, _export_path(entry.source_id)), [])
+            key = (entry.system, _export_path(entry.source_id))
+            seen.add(key)
+            candidates = sessions.get(key, [])
             stored, unreproduced = self._stored_prefixes(file, candidates)
             if not stored:
                 counts["transcripts_unmatched"] += 1
@@ -121,7 +137,7 @@ class SessionReattribution:
             for oid in self._person_records(stored | unreproduced):
                 if oid in decided:
                     continue
-                verdict = self._verdict(file, stored, oid)
+                verdict, where = self._verdict(file, stored, oid)
                 if verdict.startswith(UNVERIFIED):
                     reason = verdict.removeprefix(UNVERIFIED)
                     # Keep the reason from the copy that got furthest in the check.
@@ -130,17 +146,24 @@ class SessionReattribution:
                     continue
                 unverified.pop(oid, None)
                 decided.add(oid)
-                if verdict == "kept_human":
-                    counts["records_kept_human"] += 1
+                if verdict.startswith(KEPT):
+                    kept.append({"id": oid, "rule": verdict.removeprefix(KEPT + ":"), **where})
                     continue
                 change = self._relabel(oid, verdict, apply=apply)
                 if change is None:
-                    counts["records_reviewed_skip"] += 1
+                    reviewed.append(oid)
                     continue
                 counts["reattributed"] += 1
                 rules[verdict] += 1
                 changes.append(change)
+        not_in_bundle = self._not_in_bundle(
+            {key: ids for key, ids in sessions.items() if key not in seen},
+            decided | set(unverified),
+        )
+        counts["records_kept_human"] = len(kept)
+        counts["records_reviewed_skip"] = len(reviewed)
         counts["records_unverified"] = len(unverified)
+        counts["records_not_in_bundle"] = len(not_in_bundle)
         counts["records_checked"] = len(decided) + len(unverified)
         return {
             "apply": apply,
@@ -149,7 +172,30 @@ class SessionReattribution:
             "AFFECTED_ROWS": len(changes),
             "changes": changes,
             "unverified": [{"id": oid, "reason": unverified[oid]} for oid in sorted(unverified)],
+            "kept_human": sorted(kept, key=lambda row: row["id"]),
+            "reviewed_skip": sorted(reviewed),
+            "not_in_bundle": not_in_bundle,
         }
+
+    def _not_in_bundle(
+        self, unseen: dict[tuple[str, str], list[str]], checked: set[str]
+    ) -> list[dict]:
+        """Person's records citing a stored session no bundle transcript was checked against.
+
+        A record that also cites a checked session has its verdict there and is left out.
+        """
+        session = {evidence_id: key for key, ids in unseen.items() for evidence_id in ids}
+        found: dict[str, set[tuple[str, str]]] = {}
+        for oid, evidence_id in self._person_citations(set(session)):
+            if oid not in checked:
+                found.setdefault(oid, set()).add(session[evidence_id])
+        return [
+            {
+                "id": oid,
+                "sessions": [{"system": system, "path": path} for system, path in sorted(keys)],
+            }
+            for oid, keys in sorted(found.items())
+        ]
 
     def _stored_sessions(self, namespace: str) -> dict[tuple[str, str], list[str]]:
         """Stored transcript revision ids of this user, by system and path in the export.
@@ -207,31 +253,39 @@ class SessionReattribution:
         return matched, rest
 
     def _person_records(self, stored: set[str]) -> list[str]:
-        ids = sorted(stored)
-        found: set[str] = set()
+        return sorted({oid for oid, _ in self._person_citations(stored)})
+
+    def _person_citations(self, evidence: set[str]) -> set[tuple[str, str]]:
+        """``(record id, evidence id)`` for each person's record citing these revisions."""
+        ids = sorted(evidence)
+        found: set[tuple[str, str]] = set()
         for start in range(0, len(ids), _CHUNK):
             batch = ids[start : start + _CHUNK]
             found.update(
-                row[0]
+                (row[0], row[1])
                 for row in self.registry.db.execute(
-                    "SELECT DISTINCT d.id FROM registry_decisions d"
+                    "SELECT DISTINCT d.id, e.evidence_id FROM registry_decisions d"
                     " JOIN registry_decision_evidence e ON e.object_id = d.id"
                     f" WHERE e.evidence_id IN ({_marks(batch)})"  # noqa: S608
                     " AND d.author_kind = 'human' AND d.authority_tier = 'explicit_human'",
                     batch,
                 )
             )
-        return sorted(found)
+        return found
 
-    def _verdict(self, file: BundleFile, stored: set[str], oid: str) -> str:
-        """``kept_human``, ``unverified:<reason>``, or the rule that makes every quote agent text."""
+    def _verdict(self, file: BundleFile, stored: set[str], oid: str) -> tuple[str, dict]:
+        """The verdict and, for a kept record, the quote that kept it.
+
+        The verdict is ``kept_human:<rule>``, ``unverified:<reason>``, or the rule
+        that makes every quote agent text.
+        """
         rows = self.registry.db.execute(
             "SELECT evidence_id, evidence_role, quote, quote_start, quote_end"
             " FROM registry_decision_evidence WHERE object_id = ? ORDER BY quote_start",
             (oid,),
         )
         if not rows:
-            return UNVERIFIED + "no_evidence"
+            return UNVERIFIED + "no_evidence", {}
         text = file.revision.original_text
         rule = ""
         for evidence_id, role, quote, start, end in rows:
@@ -241,18 +295,20 @@ class SessionReattribution:
                 None,
             )
             if evidence_id not in stored:
-                return UNVERIFIED + "revision_not_reproduced"
+                return UNVERIFIED + "revision_not_reproduced", {}
             if span is None or text[start:end] != quote:
-                return UNVERIFIED + "quote_mismatch"
+                return UNVERIFIED + "quote_mismatch", {}
             author = file.author(span)
+            pointer = author.states.get("actor_kind", {}).get("pointer", "")
             if author.values.get("actor_kind") == "human":
-                return "kept_human"
-            found = RULES.get(author.states.get("actor_kind", {}).get("pointer", ""))
+                kept = HUMAN_RULES.get(pointer, pointer or "unknown")
+                return f"{KEPT}:{kept}", {"evidence_id": evidence_id, "quote_start": start}
+            found = RULES.get(pointer)
             if not found:
-                return UNVERIFIED + "rule_unknown"
+                return UNVERIFIED + "rule_unknown", {}
             if role == "statement" or not rule:
                 rule = found
-        return rule
+        return rule, {}
 
     def _relabel(self, oid: str, rule: str, *, apply: bool) -> dict | None:
         registry = self.registry
