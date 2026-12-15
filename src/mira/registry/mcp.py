@@ -801,11 +801,13 @@ async def _call_tool_reply(
 
     try:
         evidence = _tool_evidence(name, params, actor, claims)
+        args = params.get("arguments") or {}
         if name in _DETAIL_TOOLS:
-            compact_results.wants_full(params.get("arguments") or {})
-        value = await _call_tool(
-            name, params.get("arguments") or {}, actor, evidence, bytes_left=bytes_left
-        )
+            compact_results.wants_full(args)
+        if name in _TEXT_CHECK_TOOLS:
+            value = await _call_tool(name, args, actor, evidence, bytes_left=bytes_left)
+        else:
+            value = await _call_tool(name, args, actor, evidence)
     except (RegistryError, KeyError, ValueError) as exc:
         if isinstance(exc, AccessDenied):
             text = "not found"  # uniform: says nothing about what exists
