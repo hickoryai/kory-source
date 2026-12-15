@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Decisions follow their ticket's pull request.** A decision on a ticket
+  (its `ticket` field, or a `records` link from the ticket's work) reads
+  `merged` with the PR once the ticket's PR merged, and `submitted` while it
+  is open, from the PR events and reported merges Kory Source already stores.
+  It never moves backward and a conflict still reads `merged_with_conflict`.
+  `python -m mira.registry.realization follow-tickets [--ticket KEY] [--apply]`
+  repairs older decisions; without `--apply` it only reports. See
+  `docs/merge-reporting.md`.
 - **Bounded MCP replies and heavy reads.** Every tool answer has a
   size limit (`MIRA_MCP_MAX_RESPONSE_BYTES`, default 1,000,000 bytes); an
   answer over it is an error that says to narrow or page, and ungrouped decision search

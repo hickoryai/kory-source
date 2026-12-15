@@ -39,6 +39,41 @@ delivery state means merged, and `shipped` is left for a person to set.
 A claim already `merged` or `merged_with_conflict`, and a work object that
 already has a `merge_commit`, are skipped, so a report can be replayed safely.
 
+## Decisions follow their ticket's pull request
+
+A decision belongs to a ticket when its `ticket` field names it, or the
+ticket's work item links it with `records`. Its build status follows the
+ticket's pull request, read only from what Kory Source already stores: other
+decisions on the ticket that a PR event moved, and the merge commit a
+reported merge set on the ticket's work item. There is no GitHub call and no
+match on PR titles.
+
+- A merged PR moves `stated`, `in_progress` and `submitted` decisions to
+  `merged` (`merged_with_conflict` with an unresolved conflict), with the
+  PR link and merge commit.
+- An open PR moves `stated` and `in_progress` decisions to `submitted`.
+- A merged PR wins over an open one. A PR stops counting as open once a
+  decision carrying it was merged or abandoned.
+- A status never moves backward, and an `abandoned` decision is left alone.
+
+It runs on a pull request webhook, on a reported merge, when a decision is
+recorded with a ticket, and when work links a decision with `records`. Each
+change is the PR event's own transition, so it is logged in the decision's
+history.
+
+Decisions recorded before this can be repaired once:
+
+```bash
+python -m mira.registry.realization follow-tickets                 # dry run
+python -m mira.registry.realization follow-tickets --ticket ABC-1   # one ticket
+python -m mira.registry.realization follow-tickets --apply          # write
+```
+
+The report lists each decision with its old and new status, the PR, the
+merge commit and the record it came from (`source`), and the tickets with
+live decisions but no PR found (`tickets_without_pr`); those stay as they
+are. A dry run opens the registry read-only. A second run changes nothing.
+
 ## Credentials
 
 The report uses the agent API keys from [`/mcp` without a gateway](mcp-standalone.md).
