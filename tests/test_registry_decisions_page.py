@@ -129,9 +129,11 @@ def test_rules_constraints_and_requirements_are_decisions(reg):
 
 
 def test_decision_counts_feed_the_tiles(reg):
+    # Label both after writing them: a live person's record that shares words
+    # with a later write is a conflict candidate (HAI-15563).
     a = put(reg, "Person one")
-    label(reg, a["id"], author_kind="human", tier="explicit_human")
     b = put(reg, "Person two", repo=OTHER_REPO)
+    label(reg, a["id"], author_kind="human", tier="explicit_human")
     label(reg, b["id"], author_kind="human", tier="explicit_human")
     c = put(reg, "Old one")
     label(reg, c["id"], author_kind="agent", tier="agent_authored", status="superseded")
