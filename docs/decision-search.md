@@ -58,6 +58,14 @@ SQL picks up to 1,000 candidates that contain any stem, and the service ranks
 them in Python, the same way on SQLite, Postgres and MySQL. Cursors work as
 before. If the ranked results change between pages, restart the search.
 
+Ranked decision searches use separate read connections. The service admits
+two per process. A request waits up to 1.5 seconds for a slot within its
+five-second budget, then returns a busy error if both slots are still occupied.
+Postgres and MySQL statements have
+a three-second deadline. SQLite searches also interrupt statements when the
+request budget expires. A timed-out search keeps its slot until the reader
+exits so retries cannot build up behind a slow query.
+
 ## Filters
 
 - `tickets: ["ENG-12", "ENG-10"]` matches records that name one of the

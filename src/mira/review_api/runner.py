@@ -146,13 +146,13 @@ def requester_transport(
 
 
 def server_transport(
-    store: ReviewJobStore, job_id: str, seat: Any
+    seat: Any, *, store: ReviewJobStore | None = None, job_id: str = ""
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
     """A ``KoryProvider`` transport that answers each call on this host.
 
-    Each attempt is still a ``review_api_work`` row, settled by the service
-    with the seat's answer or failure state, so a server job's calls are on
-    record the same way a requester job's are. ``seat`` is a ``LocalSeat``:
+    With a job store, each attempt is recorded as a ``review_api_work`` row.
+    Registry checks outside a review job use the same seat without work rows.
+    ``seat`` is a ``LocalSeat``:
     ``complete(body, timeout) -> (status, payload)`` with the relay's shapes.
     """
     from mira.llm.kory import _STATUS_KIND, RouterTransportError
@@ -169,26 +169,32 @@ def server_transport(
                     body=payload,
                 )
             return payload
-        work_id = store.create_work(
-            job_id, body["prompt"], body["model"], int(body["timeout_seconds"])
+        work_id = (
+            store.create_work(job_id, body["prompt"], body["model"], int(body["timeout_seconds"]))
+            if store is not None
+            else ""
         )
         try:
             status, payload = await seat.complete(body, timeout)
         except asyncio.CancelledError:
-            store.expire_work(work_id=work_id)
+            if store is not None:
+                store.expire_work(work_id=work_id)
             raise
         except Exception as exc:
-            store.settle_work(work_id, actual_model="unknown", error_code="workstation_outage")
+            if store is not None:
+                store.settle_work(work_id, actual_model="unknown", error_code="workstation_outage")
             raise RouterTransportError(str(exc), kind="workstation_outage") from exc
         if not isinstance(payload, dict):
             payload = {}
         actual = str(payload.get("actual_model") or "unknown")
         if status >= 400:
             state = str(payload.get("state") or _STATUS_KIND.get(status, "router_failed"))
-            store.settle_work(work_id, actual_model=actual, error_code=state)
+            if store is not None:
+                store.settle_work(work_id, actual_model=actual, error_code=state)
             detail = str(payload.get("detail") or payload.get("error") or state)
             raise RouterTransportError(detail, kind=state, body=payload)
-        store.settle_work(work_id, text=str(payload.get("text") or ""), actual_model=actual)
+        if store is not None:
+            store.settle_work(work_id, text=str(payload.get("text") or ""), actual_model=actual)
         return payload
 
     return transport
@@ -304,7 +310,7 @@ def _build_engine(provider: ReadOnlySnapshotProvider, job: ReviewJob):  # type: 
                         "Server execution needs a kory binary and a router "
                         "configuration with at least one account on this host.",
                     )
-                transport = server_transport(_work_store(), job.id, seat)
+                transport = server_transport(seat, store=_work_store(), job_id=job.id)
             else:
                 transport = requester_transport(_work_store(), job.id)
         llms[role] = KoryProvider(

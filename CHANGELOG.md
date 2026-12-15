@@ -8,6 +8,32 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The session record relabel report says why it left each record alone.**
+  `reattribute` now lists the records it checked and kept a person's
+  (`kept_human`, with the rule and quote that kept them), the records it
+  skipped because someone acted on them (`reviewed_skip`), and the person's
+  records whose stored session has no transcript in the bundle, so they were
+  never checked (`not_in_bundle`). Which records it relabels is unchanged.
+- **Skipped decision conflict checks run again.** Every 5 minutes, a background
+  pass judges again the decisions whose write-time check was skipped for
+  capacity, timed out, or failed on the model. It runs only when judging is
+  already turned on, never uses a decision write's judge capacity, and stops as
+  soon as a write or a decision search is running. The reason a check did not
+  finish is now stored with the record (migration 018). A check turned off with
+  `disabled`, or one that hit the candidate limit, is not retried.
+- **Edit a Work ticket as raw markdown.** A ticket's page has an Edit button
+  for its title and description. Work filed in Kory Source saves here. A ticket
+  copied from Linear saves to Linear first and is stored here only once Linear
+  accepts it; if Linear refuses or does not answer, nothing is saved and the
+  text stays in the editor. If the text changed since the editor opened, both
+  versions are shown. Each edit's history names who made it. Linear edits use
+  the existing `LINEAR_SYNC_API_KEY`, which must be allowed to update issues.
+- **Work tickets render markdown.** Descriptions and comments show headings,
+  lists, tables, task lists, links and code, sanitized; ```` ```mermaid ````
+  blocks are drawn as diagrams.
+- **Relations look like the Work list.** Each related ticket is the list's own
+  row, with its status icon, grouped under Parent, Children, Blocks, Blocked by
+  and Related.
 - **Decisions follow their ticket's pull request.** A decision on a ticket
   (its `ticket` field, or a `records` link from the ticket's work) reads
   `submitted` while the ticket's PR is open, and `merged` with the PR once it
@@ -103,6 +129,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The Work page loads faster.** A ticket's page reads its relations in a
+  fixed number of queries (an epic with 60 relations: 178 queries before, 20
+  now), the list sorts without working out each status six times, and a
+  ticket's page no longer loads the list behind it.
 - **MCP decision reads are short and ranked by relevance.**
   `search_decisions` and `get_live_decisions` return short rows by default:
   id, title, summary, who (person or agent), date, status, ticket and the
@@ -233,6 +263,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still counts. The head is checked before each post, and comments are never
   posted one by one. If the second post also fails, the head is skipped as
   `post_unanchored_failed`, which the next pull request event retries.
+
+- Standalone `put_decision` conflict checks can use the automatic review seat
+  workers. The worker receives public wording and the check reports why it
+  stopped when a seat is unavailable, saturated, or fails to judge a candidate.
 
 - **A closed dashboard database connection reconnects (HAI-15524).** Once
   psycopg marked the app database connection closed, opening a cursor raised

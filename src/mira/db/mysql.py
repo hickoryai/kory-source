@@ -190,11 +190,15 @@ def tls_settings(query: dict[str, str]) -> TLS | str | None:
     )
 
 
-def connect(url: str) -> MySQLConnection:
+def connect(url: str, *, timeout: int | None = None) -> MySQLConnection:
     """Open an autocommit connection with the session settings applied."""
     import pymysql
 
-    raw = pymysql.connect(**connect_kwargs(url))
+    kwargs = connect_kwargs(url)
+    if timeout is not None:
+        # Let the server report its statement deadline before the socket closes.
+        kwargs.update(connect_timeout=timeout, read_timeout=timeout + 2, write_timeout=timeout + 2)
+    raw = pymysql.connect(**kwargs)
     try:
         check_server(raw.get_server_info())
         _configure_session(raw)
@@ -685,6 +689,8 @@ def _translate_one(sql: str, single: bool) -> list[Step]:
         return [_add_column(sql)]
     if re.fullmatch(r"SET DEFAULT_TRANSACTION_READ_ONLY\s*(=|TO)\s*ON", head.strip()):
         return [Step(sql=_SESSION_READ_ONLY)]
+    if re.fullmatch(r"SET SESSION (MAX_EXECUTION_TIME|LOCK_WAIT_TIMEOUT) = [0-9]+", head):
+        return [Step(sql=sql)]
     lock = re.fullmatch(
         r"SELECT\s+(pg_advisory_xact_lock|pg_try_advisory_lock)\((.*)\)",
         sql.strip(),

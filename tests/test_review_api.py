@@ -990,6 +990,619 @@ async def test_registry_judge_uses_the_job_requester(env, monkeypatch, tmp_path)
         job_llm.reset(token)
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected", "reason"),
+    [
+        ("server", "done", None),
+        ("server_disabled", "failed", "no_model_available"),
+        ("checks_disabled", "not_run", "disabled"),
+        ("missing", "failed", "no_model_available"),
+        ("error", "failed", "judge_error"),
+        ("router_timeout", "failed", "timeout"),
+        ("deadline", "failed", "timeout"),
+        ("bad_answer", "failed", "unreadable_answer"),
+        ("invented_clause", "failed", "unreadable_answer"),
+        ("empty_clause", "failed", "unreadable_answer"),
+        ("partial_word_clause", "failed", "unreadable_answer"),
+        ("non_string_clause", "failed", "unreadable_answer"),
+    ],
+)
+async def test_put_decision_conflict_check_outside_review_job(
+    env, monkeypatch, mode, expected, reason
+):
+    from mira.registry import Actor
+    from mira.registry.conflicts import default_judge
+    from mira.registry.db import RegistryDB
+    from mira.registry.mcp import handle_message
+    from mira.registry.service import Registry
+
+    prompts = []
+    private_words = "Keep the temporary lantern collection on the top shelf"
+    invalid_clauses = {
+        "invented_clause": "Keep items outdoors",
+        "empty_clause": "  ",
+        "partial_word_clause": "pper",
+        "non_string_clause": ["Use the upper shelf"],
+    }
+    if mode == "deadline":
+        monkeypatch.setattr("mira.registry.service.WRITE_JUDGE_TIMEOUT_SECONDS", 0.05)
+
+    class LocalSeat:
+        async def complete(self, body, timeout):
+            prompts.append(body["prompt"])
+            assert 0 < body["timeout_seconds"] <= 8
+            assert timeout == body["timeout_seconds"]
+            if mode == "deadline":
+                await asyncio.Event().wait()
+            if mode == "router_timeout":
+                return 504, {"state": "timeout"}
+            if mode == "error":
+                return 503, {"state": "workstation_outage"}
+            return 200, {
+                "text": json.dumps(
+                    {
+                        "relation": "unknown" if mode == "bad_answer" else "reverses",
+                        "new_clause": "Use the lower shelf",
+                        "existing_clause": invalid_clauses.get(mode, "Use the upper shelf"),
+                    }
+                ),
+                "actual_model": "example/model",
+            }
+
+    def seat_factory():
+        assert mode not in {"server_disabled", "checks_disabled"}
+        return None if mode == "missing" else LocalSeat()
+
+    work_store = ReviewJobStore(env["db"])
+    service = review_service.ReviewService(
+        _settings(
+            server_execution=mode != "server_disabled",
+            registry_server_conflict_checks=mode != "checks_disabled",
+        ),
+        work_store,
+        None,
+        None,
+        seat_factory,
+    )
+    monkeypatch.setattr(review_service, "_service", service)
+    registry = Registry(RegistryDB(path=str(env["tmp"] / "registry.db")), judge=default_judge())
+    base = {"repo": "example/widget", "session": "example-session", "branch": "feature"}
+    old = await registry.put_object(
+        {
+            **base,
+            "scope": "org",
+            "title": private_words,
+            "plain_title": "Use the upper shelf",
+            "plain_summary": "Store the items above eye level.",
+        },
+        Actor("human", "person@example.com"),
+    )
+    assert old["conflict_check"] == "done"
+    owner = Actor("human", "person@example.com")
+    protected = registry._blank("decision", owner)
+    protected.update(
+        title="Protected corpus decision",
+        repo=base["repo"],
+        authority_tier="explicit_human",
+        wording_source="bot_steering",
+    )
+    registry._write(protected, insert=True)
+    registry.link_anchor(protected["id"], {"path": "src/widget.py"}, owner)
+    protected.update(source_system="linear", corpus_id="example-corpus")
+    registry._write(protected)
+
+    monkeypatch.setattr("mira.registry._registry", registry)
+    response = await handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "put_decision",
+                "arguments": {
+                    **base,
+                    "title": "Use the lower shelf",
+                    "anchors": [{"path": "src/widget.py"}],
+                },
+            },
+        },
+        Actor("agent", "example-agent"),
+    )
+
+    assert not response["result"]["isError"]
+    result = response["result"]["structuredContent"]
+    assert result["conflict_check"] == expected
+    candidates, _ = registry.conflict_candidates(registry.get(result["object"]["id"]))
+    assert protected["id"] in {candidate["id"] for candidate in candidates}
+    assert env["relay_calls"] == []
+    if mode in {"server", "error", "router_timeout", "deadline", "bad_answer"} or (
+        mode in invalid_clauses
+    ):
+        (prompt,) = prompts
+        assert "Use the upper shelf" in prompt
+        assert private_words not in prompt
+        assert protected["id"] not in prompt
+    else:
+        assert prompts == []
+    if mode == "server":
+        assert result["conflicts"][0]["existing_id"] == old["object"]["id"]
+        assert result["conflicts"][0]["relation"] == "reverses"
+        assert result["conflicts"][0]["existing_title"] == "Use the upper shelf"
+        assert result["judgments"][0]["existing_title"] == "Use the upper shelf"
+        assert private_words not in json.dumps(response["result"])
+        assert "conflict_check_reason" not in result
+    else:
+        assert result["conflicts"] == []
+        assert result["conflict_check_reason"] == reason
+        if mode in invalid_clauses:
+            assert result["judgments"] == []
+            assert (
+                registry.relationships(
+                    result["object"]["id"], direction="out", type="conflicts_with"
+                )
+                == []
+            )
+
+
+@pytest.mark.parametrize("slow_step", ["judge", "candidate_lookup"])
+async def test_put_decision_bounds_the_whole_conflict_check(env, monkeypatch, slow_step):
+    from mira.registry import Actor
+    from mira.registry.db import RegistryDB
+    from mira.registry.mcp import handle_message
+    from mira.registry.service import Registry
+
+    registry = Registry(RegistryDB(path=str(env["tmp"] / "registry.db")))
+    monkeypatch.setattr("mira.registry._registry", registry)
+    monkeypatch.setattr("mira.registry.service._WRITE_CHECK_SECONDS", 0.5)
+    monkeypatch.setattr("mira.registry.service._WRITE_CHECK_SAVE_SECONDS", 0.1)
+    monkeypatch.setattr("mira.registry.service.WRITE_JUDGE_TIMEOUT_SECONDS", 1.0)
+    fields = {"repo": "example/widget", "session": "example", "branch": "feature"}
+    owner = Actor("human", "person@example.com")
+    for title in ("Upper shelf", "Middle shelf", "Bottom shelf"):
+        await registry.put_object({**fields, "title": title, "scope": "org"}, owner)
+
+    calls = []
+
+    async def judge(new, existing):
+        calls.append(existing["id"])
+        if len(calls) > 1:
+            await asyncio.Event().wait()
+        return {
+            "relation": "reverses",
+            "new_clause": "Use the lower shelf",
+            "existing_clause": "Use the upper shelf",
+        }
+
+    registry.judge = judge
+    if slow_step == "candidate_lookup":
+        candidates = registry.conflict_candidates
+
+        def slow_candidates(*args):
+            time.sleep(0.8)
+            return candidates(*args)
+
+        monkeypatch.setattr(registry, "conflict_candidates", slow_candidates)
+
+    started = time.monotonic()
+    reply = await asyncio.wait_for(
+        handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "put_decision",
+                    "arguments": {**fields, "title": "Use the lower shelf"},
+                },
+            },
+            Actor("agent", "example-agent"),
+        ),
+        timeout=0.65,
+    )
+    assert time.monotonic() - started < 0.65
+    assert not reply["result"]["isError"]
+    result = reply["result"]["structuredContent"]
+    record_id = result["object"]["id"]
+    assert result["conflict_check"] == registry.get(record_id)["conflict_check"] == "partial"
+    assert result["conflict_check_reason"] == "timeout"
+    links = registry.relationships(record_id, direction="out", type="conflicts_with")
+    if slow_step == "judge":
+        assert len(calls) == 2
+        assert [entry["existing_id"] for entry in result["judgments"]] == calls[:1]
+        assert [link["target_id"] for link in links] == calls[:1]
+    else:
+        assert calls == links == result["judgments"] == []
+
+
+async def test_write_conflict_judges_share_process_capacity(env, caplog):
+    from mira.registry import Actor
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
+
+    caplog.set_level("INFO", logger="mira.registry.service")
+    base = {"repo": "example/widget", "session": "example-session", "branch": "feature"}
+    person = Actor("human", "person@example.com")
+    actor = Actor("agent", "example-agent")
+    both_running = asyncio.Event()
+    release = asyncio.Event()
+    active = 0
+
+    async def judge(new, existing):
+        nonlocal active
+        active += 1
+        assert active <= 2
+        if active == 2:
+            both_running.set()
+        try:
+            await release.wait()
+            return {"relation": "none", "new_clause": "", "existing_clause": ""}
+        finally:
+            active -= 1
+
+    registries = []
+    for index in range(3):
+        db = RegistryDB(path=str(env["tmp"] / f"registry-{index}.db"))
+        registry = Registry(db, judge=None)
+        for item in range(8):
+            await registry.put_object(
+                {**base, "scope": "org", "title": f"Use shelf {item}"},
+                person,
+            )
+        registry.judge = judge
+        registries.append(registry)
+
+    caplog.clear()
+    fields = {**base, "title": "Use the shelf"}
+    running = [
+        asyncio.create_task(registry.put_object(fields, actor)) for registry in registries[:2]
+    ]
+    try:
+        await asyncio.wait_for(both_running.wait(), timeout=2)
+        skipped = await asyncio.wait_for(registries[2].put_object(fields, actor), timeout=1)
+        assert skipped["conflict_check"] == skipped["object"]["conflict_check"] == "not_run"
+        assert skipped["conflict_check_reason"] == "capacity_exhausted"
+        assert skipped["judgments"] == []
+        skipped_record = skipped["object"]["id"]
+        registries[2].observe_merge(base["repo"], merge_sha="d" * 40, session_ids=[base["session"]])
+        after = registries[2].get(skipped_record)
+        assert after["conflict_check"] == "not_run"
+        assert after["realization"] == "merged"
+    finally:
+        release.set()
+        results = await asyncio.gather(*running)
+
+    for result in results:
+        assert result["conflict_check"] == "done"
+        assert "conflict_check_reason" not in result
+        assert len(result["judgments"]) == 8
+    assert caplog.text.count("count=1 outcome=ok duration_s=") == 16
+    assert "count=0 outcome=capacity_exhausted duration_s=0" in caplog.text
+
+
+async def test_write_preserves_partial_status_after_losing_judge_capacity(env, monkeypatch):
+    from unittest.mock import Mock
+
+    from mira.registry import Actor
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
+
+    reg = Registry(RegistryDB(path=str(env["tmp"] / "registry.db")))
+    fields = {"repo": "example/widget", "session": "example", "branch": "feature"}
+    owner = Actor("human", "person@example.com")
+    for title in ("Upper shelf", "Middle shelf"):
+        await reg.put_object({**fields, "title": title, "scope": "org"}, owner)
+
+    async def judge(new, existing):
+        return {"relation": "none", "new_clause": "", "existing_clause": ""}
+
+    slots = Mock()
+    slots.acquire.side_effect = [True, False]
+    monkeypatch.setattr("mira.registry.service._write_judge_slots", slots)
+    reg.judge = judge
+    result = await reg.put_object(
+        {**fields, "title": "Lower shelf"}, Actor("agent", "example-agent")
+    )
+    slots.release.assert_called_once()
+    assert result["conflict_check"] == "partial"
+    assert result["conflict_check_reason"] == "capacity_exhausted"
+    assert len(result["judgments"]) == 1
+    assert result["conflicts"] == []
+    reg.observe_merge(fields["repo"], merge_sha="d" * 40, session_ids=[fields["session"]])
+    row = reg.get(result["object"]["id"])
+    assert row["conflict_check"] == "partial"
+    assert row["realization"] == "merged_with_conflict"
+
+
+async def test_decision_write_waiting_for_search_snapshot_keeps_event_loop_responsive(env):
+    import threading
+
+    from mira.registry import Actor
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
+
+    reg = Registry(RegistryDB(path=str(env["tmp"] / "registry.db")))
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    snapshot_ended = threading.Event()
+
+    def hold_search_snapshot():
+        with reg.db.transaction(snapshot=True):
+            loop.call_soon_threadsafe(started.set)
+            # Bound the wait so a regression cannot deadlock the test.
+            release.wait(timeout=2)
+        snapshot_ended.set()
+
+    search = asyncio.create_task(asyncio.to_thread(hold_search_snapshot))
+    write = None
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        write = asyncio.create_task(
+            reg.put_object(
+                {
+                    "repo": "example/widget",
+                    "session": "example-session",
+                    "branch": "feature",
+                    "title": "Use the lower shelf",
+                },
+                Actor("agent", "example-agent"),
+            )
+        )
+        await asyncio.sleep(0)
+        assert not snapshot_ended.is_set()
+        assert not write.done()
+    finally:
+        release.set()
+        await search
+        if write is not None:
+            result = await write
+
+    assert result["conflict_check"] == "done"
+
+
+@pytest.mark.parametrize("release_early", [True, False])
+async def test_search_slot_wait_keeps_health_and_writes_available(env, monkeypatch, release_early):
+    import threading
+
+    import jwt
+
+    from mira.platforms.server import create_app
+    from mira.registry import Actor, mcp
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
+
+    registry = Registry(RegistryDB(path=str(env["tmp"] / "registry.db")))
+    monkeypatch.setattr("mira.registry._registry", registry)
+    monkeypatch.setattr(mcp, "SEARCH_SECONDS", 1.5)
+    monkeypatch.setattr(mcp, "_SEARCH_SLOT_WAIT_SECONDS", 0.2)
+    secret = "test-secret-of-adequate-length-123"
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", secret)
+    token = jwt.encode(
+        {"kind": "agent", "sub": "agent", "model": "example", "exp": time.time() + 60},
+        secret,
+        algorithm="HS256",
+    )
+    fields = {"repo": "example/widget", "session": "example", "branch": "feature"}
+    await registry.put_object({**fields, "title": "Upper shelf"}, Actor("agent", "setup"))
+
+    loop = asyncio.get_running_loop()
+    both_searching = asyncio.Event()
+    release = threading.Event()
+    readers = []
+    lock = threading.Lock()
+    rank = Registry._ranked_ids
+
+    def slow_rank(reader, *args):
+        assert reader.db is not registry.db
+        assert reader.db.read_only
+        assert reader.db.in_transaction
+        with lock:
+            readers.append(reader.db)
+            if len(readers) == 2:
+                loop.call_soon_threadsafe(both_searching.set)
+        release.wait(timeout=4)
+        return rank(reader, *args)
+
+    monkeypatch.setattr(Registry, "_ranked_ids", slow_rank)
+    app = create_app(app_auth=None, webhook_secret="", bot_name="example")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://testserver"
+    ) as client:
+
+        async def call(name, args):
+            response = await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": args},
+                },
+            )
+            assert response.status_code == 200
+            return response.json()["result"]
+
+        async def search():
+            return await call("search_decisions", {"query": "shelf"})
+
+        searches = [asyncio.create_task(search()) for _ in range(2)]
+        third = None
+        try:
+            await asyncio.wait_for(both_searching.wait(), timeout=1)
+            started = time.monotonic()
+            third = asyncio.create_task(search())
+            await asyncio.sleep(0.05)
+            assert not third.done()
+            if release_early:
+                release.set()
+                assert not (await asyncio.wait_for(third, timeout=1))["isError"]
+                assert all(not result["isError"] for result in await asyncio.gather(*searches))
+                return
+
+            refused = await asyncio.wait_for(third, timeout=0.5)
+            assert 0.19 <= time.monotonic() - started < 0.55
+            assert refused["isError"] is True and "busy" in refused["content"][0]["text"]
+            health, write = await asyncio.wait_for(
+                asyncio.gather(
+                    client.get("/health"),
+                    call("put_decision", {**fields, "title": "Lower shelf"}),
+                ),
+                timeout=0.75,
+            )
+            assert health.status_code == 200
+            assert write["isError"] is False
+            assert all(not task.done() for task in searches)
+            for timed_out in await asyncio.wait_for(asyncio.gather(*searches), timeout=2):
+                assert timed_out["isError"] is True
+                assert "timed out" in timed_out["content"][0]["text"]
+            # Timed-out threads cannot be replaced until they release their readers.
+            refused = await asyncio.wait_for(search(), timeout=0.5)
+            assert refused["isError"] is True and "busy" in refused["content"][0]["text"]
+        finally:
+            release.set()
+            await asyncio.gather(*searches, *([third] if third else []), return_exceptions=True)
+        async with asyncio.timeout(2):
+            while True:
+                response = await search()
+                if not response["isError"] or "busy" not in response["content"][0]["text"]:
+                    break
+                await asyncio.sleep(0.01)
+        assert response["isError"] is False
+        assert "Lower shelf" in response["content"][0]["text"]
+
+
+async def test_standalone_decision_uses_review_worker_with_default_model_config(
+    env, monkeypatch, caplog
+):
+    from types import SimpleNamespace
+
+    from mira.auto_review import runner as auto_runner
+    from mira.auto_review.store import AutoReviewStore
+    from mira.auto_review.worker import _process_item
+    from mira.legacy_names import is_kory_provider
+    from mira.platforms.server import create_app
+    from mira.registry import Actor, get_registry
+
+    def unexpected_provider(config):
+        raise AssertionError(f"Generic provider {config.provider} selected for a worker check")
+
+    monkeypatch.setattr(mira.config, "_global_defaults", {})
+    monkeypatch.setattr("mira.llm.create_llm", unexpected_provider)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "test-review-worker-token")
+    monkeypatch.setenv("MIRA_REGISTRY_WORKER_CONFLICT_CHECKS", "1")
+    monkeypatch.delenv("MIRA_REVIEW_API_SERVER_EXECUTION", raising=False)
+    monkeypatch.delenv("MIRA_REGISTRY_SERVER_CONFLICT_CHECKS", raising=False)
+    monkeypatch.setattr("mira.registry._registry", None)
+    monkeypatch.setattr(auto_runner, "WORK_POLL_SECONDS", 0.01)
+    assert not is_kory_provider(mira.config.load_config().llm.provider)
+    store = AutoReviewStore(env["db"])
+    monkeypatch.setattr(auto_runner, "_executor", SimpleNamespace(store=store))
+    reg = get_registry()
+    assert reg is not None
+    base = {"repo": "example/widget", "session": "session-1", "branch": "feature"}
+    private_words = "Leave the cobalt-lantern collection on the top shelf indefinitely"
+    old = await reg.put_object(
+        {
+            **base,
+            "scope": "org",
+            "title": private_words,
+            "plain_title": "Use the upper shelf",
+            "plain_summary": "Store the lanterns above eye level.",
+        },
+        Actor("human", "person@example.com"),
+    )
+    app = create_app(app_auth=None, webhook_secret="", bot_name="example")
+    headers = {
+        "Authorization": "Bearer test-review-worker-token",
+        "X-Kory-Source-Worker": "example-worker",
+    }
+
+    async def complete(body, timeout):
+        assert body["model"] == "auto"
+        assert body["prompt"].startswith("[router: skill=review-pr]")
+        assert "Use the upper shelf" in body["prompt"]
+        assert private_words not in body["prompt"]
+        return 200, {
+            "actual_model": "example/model",
+            "text": json.dumps(
+                {
+                    "relation": "reverses",
+                    "new_clause": "Use the lower shelf",
+                    "existing_clause": "Use the upper shelf",
+                }
+            ),
+        }
+
+    write = asyncio.create_task(
+        reg.put_object({**base, "title": "Use the lower shelf"}, Actor("agent", "example-agent"))
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://testserver"
+        ) as client:
+            async with asyncio.timeout(3):
+                while not write.done():
+                    response = await client.post("/api/auto-review/work", json={}, headers=headers)
+                    if response.status_code == 204:
+                        await asyncio.sleep(0.01)
+                        continue
+                    assert response.status_code == 200, response.text
+                    item = response.json()
+                    await _process_item(
+                        client, "https://testserver", complete, item, "example-worker"
+                    )
+                    break
+            result = await write
+            assert result["conflict_check"] == "done"
+            assert response.status_code == 200
+            assert store.get_work(item["work_id"]) is None
+    finally:
+        if not write.done():
+            write.cancel()
+            await asyncio.gather(write, return_exceptions=True)
+    assert env["relay_calls"] == []
+    assert result["conflicts"][0]["existing_id"] == old["object"]["id"]
+    assert result["conflicts"][0]["relation"] == "reverses"
+    assert "Registry conflict judge failed" not in caplog.text
+
+
+async def test_cancelled_standalone_seat_call_expires_a_late_queue_insert():
+    import threading
+
+    from mira.auto_review.runner import seat_transport
+
+    loop = asyncio.get_running_loop()
+    inserting = asyncio.Event()
+    expired = asyncio.Event()
+    release = threading.Event()
+    work_id = "example-work"
+
+    class SlowQueue:
+        def create_work(self, request_id, **kwargs):
+            assert request_id == ""
+            loop.call_soon_threadsafe(inserting.set)
+            assert release.wait(2)
+            return work_id
+
+        def expire_work(self, item_id):
+            assert item_id == work_id
+            loop.call_soon_threadsafe(expired.set)
+
+    call = asyncio.create_task(seat_transport(SlowQueue())({"body": {"prompt": "example"}}))
+    try:
+        await asyncio.wait_for(inserting.wait(), timeout=0.5)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call, timeout=0.5)
+    finally:
+        release.set()
+        await asyncio.gather(call, return_exceptions=True)
+    await asyncio.wait_for(expired.wait(), timeout=0.5)
+
+
 async def test_webhook_review_fails_before_any_github_write(env, monkeypatch):
     from mira.core.review_status import tracker
     from mira.exceptions import LLMError

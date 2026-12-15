@@ -85,6 +85,8 @@ async def test_an_open_pr_moves_stated_decisions_to_submitted(reg):
     observe_github("pull_request", pr_event("feat/a", action="opened", merged=False), reg)
     after = reg.get(other["id"])
     assert (after["realization"], after["pr"]) == ("submitted", PR)
+    late = await put(reg, title="Late", body="Add logs.", branch="feat/c", ticket="ABC-1")
+    assert (late["realization"], late["pr"], late["conflict_check"]) == ("submitted", PR, "done")
 
 
 async def test_a_closed_unmerged_pr_is_not_an_open_one(reg):

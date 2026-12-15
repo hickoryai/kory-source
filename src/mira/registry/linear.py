@@ -1,7 +1,10 @@
 """Read-only Linear import into the registry.
 
-Linear stays authoritative during the dual-write. This module only reads
-Linear: the client refuses any GraphQL mutation. It has three parts:
+Linear stays authoritative during the dual-write. The import only reads
+Linear: its client refuses any GraphQL mutation. The one write is
+``LinearIssueWriter``: a person's own edit of a ticket's title and description
+on the Work page, sent to Linear before Kory Source stores it. The import has
+three parts:
 
 - ``LinearClient``: GraphQL over HTTP with ``LINEAR_SYNC_API_KEY``, which is the
   sync's own key, so its calls are never counted as agent Linear calls. It
@@ -441,6 +444,124 @@ class LinearClient:
             yield conn.get("nodes") or [], after
             if after is None:
                 return
+
+
+# ── a person's edit, written to Linear ─────────────────────────────────
+
+# The only Linear write Kory Source makes: a person's own edit of a ticket's
+# title and description on the Work page, sent to Linear before it is stored.
+# ``LinearClient.query`` stays read-only; nothing else can reach this document.
+ISSUE_TEXT_QUERY = """
+query IssueText($id: String!) {
+  issue(id: $id) { id title description updatedAt }
+}
+"""
+ISSUE_TEXT_UPDATE = """
+mutation IssueTextUpdate($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) { success issue { id title description updatedAt } }
+}
+"""
+EDIT_TIMEOUT_SECONDS = 15.0
+# The edit holds its ticket's lock while it talks to Linear, so the pre-read's
+# backoff (exponential, or Linear's Retry-After) waits at most this long a try.
+EDIT_RETRY_WAIT_CAP_SECONDS = 2.0
+
+
+def _issue_text(node: dict | None) -> dict:
+    node = node or {}
+    return {"title": node.get("title") or "", "description": node.get("description") or ""}
+
+
+class LinearIssueWriter:
+    """Reads an issue's title and description, and writes a person's edit of them.
+
+    It uses the sync's own key (``LINEAR_SYNC_API_KEY``): Linear shows that
+    key's user as the editor, and Kory Source's history names the person. The
+    write is sent once, never retried: a refusal or a timeout is an error, and
+    the caller stores nothing. The pre-read retries 429 and 5xx answers with
+    backoff. One HTTP client serves both, and ``close`` closes it if this
+    writer opened it.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        endpoint: str = DEFAULT_ENDPOINT,
+        http: httpx.Client | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._owns_http = http is None
+        self._http = http or httpx.Client(timeout=EDIT_TIMEOUT_SECONDS)
+        self._reader = LinearClient(
+            api_key,
+            endpoint=endpoint,
+            http=self._http,
+            sleep=lambda seconds: sleep(min(seconds, EDIT_RETRY_WAIT_CAP_SECONDS)),
+        )
+        self._endpoint = endpoint
+        self._headers = {
+            "Authorization": api_key,
+            "Content-Type": "application/json",
+            "User-Agent": "kory-source-work-edit",
+        }
+
+    def close(self) -> None:
+        if self._owns_http:
+            self._http.close()
+
+    @classmethod
+    def from_env(cls) -> LinearIssueWriter:
+        return cls(
+            os.environ.get("LINEAR_SYNC_API_KEY", ""),
+            endpoint=os.environ.get("LINEAR_SYNC_ENDPOINT", DEFAULT_ENDPOINT),
+        )
+
+    def issue_text(self, issue_id: str) -> dict:
+        """``{"title", "description"}`` as Linear holds them now."""
+        data = self._reader.query(ISSUE_TEXT_QUERY, {"id": issue_id})
+        if not data.get("issue"):
+            raise LinearError(f"Linear has no issue {issue_id}")
+        return _issue_text(data["issue"])
+
+    def update_issue_text(
+        self, issue_id: str, *, title: str | None = None, description: str | None = None
+    ) -> dict:
+        """Set the issue's title and/or description. Returns them as Linear stored them."""
+        update: dict[str, str] = {}
+        if title is not None:
+            update["title"] = title
+        if description is not None:
+            update["description"] = description
+        if not update:
+            raise LinearError("nothing to write")
+        try:
+            resp = self._http.post(
+                self._endpoint,
+                headers=self._headers,
+                json={"query": ISSUE_TEXT_UPDATE, "variables": {"id": issue_id, "input": update}},
+                timeout=EDIT_TIMEOUT_SECONDS,
+            )
+        except httpx.TimeoutException:
+            raise LinearError("Linear did not answer in time; nothing was saved") from None
+        except httpx.TransportError as exc:
+            raise LinearError(f"could not reach Linear: {exc}") from None
+        if resp.status_code != 200:
+            raise LinearError(
+                f"Linear refused the edit: HTTP {resp.status_code}: {resp.text[:200]}"
+            )
+        body = resp.json()
+        if body.get("errors"):
+            messages = "; ".join(e.get("message", "") for e in body["errors"])
+            raise LinearGraphQLError(f"Linear refused the edit: {messages}", body["errors"])
+        payload = (body.get("data") or {}).get("issueUpdate") or {}
+        if not payload.get("success"):
+            raise LinearError("Linear refused the edit")
+        if not payload.get("issue"):
+            # Without Linear's copy, the text it stored is unknown; storing a
+            # guess could blank the untouched field.
+            raise LinearError("Linear accepted the edit but did not return the ticket")
+        return _issue_text(payload["issue"])
 
 
 # ── mapping ─────────────────────────────────────────────────────────────

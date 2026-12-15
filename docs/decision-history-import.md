@@ -679,6 +679,20 @@ longer starts with the cited revision), `quote_mismatch`, `no_evidence`, or
 `rule_unknown`. Those records are not changed. A second run reports
 `AFFECTED_ROWS` 0.
 
+The report says why every other person's record was left as it is:
+
+- `kept_human` lists each checked record the current rule still gives to a
+  person, with the rule (`human_origin`: the quote's event is logged
+  `origin: human` and no agent rule applies) and the `evidence_id` and
+  `quote_start` of the quote that decided it.
+- `reviewed_skip` lists each record a person or reviewer acted on since import.
+- `not_in_bundle` lists each person's record whose stored session has no
+  transcript in the bundle, with the session's system and path. Those records
+  were never checked; export a bundle that holds those sessions to check them.
+  Only sessions stored for `--user` are read.
+
+Each list has a matching count in `counts`.
+
 ### Author names (HAI-15623)
 
 Before HAI-15623 a person's record from a session-history import stored the

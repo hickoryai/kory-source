@@ -34,7 +34,7 @@ APPROVED = (
 )
 NARROW = "The maintain capability does not grant engineers edit on Artifact-made Apps."
 NEW_CLAUSE = "does not grant engineers edit on Artifact-made Apps"
-OLD_CLAUSE = "engineers hold full collaborator rights on every Interactive App"
+OLD_CLAUSE = "Engineers hold full collaborator rights on every Interactive App"
 OPERATOR = Actor("human", "operator")
 SECRET = "test-secret-of-adequate-length-123"
 

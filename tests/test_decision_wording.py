@@ -353,6 +353,12 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ],
         ("GET", "/api/registry/work/{work_id}"): [("/api/registry/work/abc-1", None)],
         ("PATCH", "/api/registry/work/{work_id}"): [("/api/registry/work/abc-1", {"plan": "Ship"})],
+        ("PUT", "/api/registry/work/{work_id}/text"): [
+            (
+                "/api/registry/work/abc-1/text",
+                {"text": "Plan", "base_title": "Ship the cycle", "base_text": ""},
+            )
+        ],
         ("POST", "/api/registry/work/{work_id}/links"): [
             ("/api/registry/work/abc-1/links", {"target_id": h, "type": "records"})
         ],
@@ -538,6 +544,24 @@ def test_a_persons_own_agent_reads_their_words(world):
     assert world["hand"] in {row["id"] for row in found["structuredContent"]["items"]}
     other = _tool(client, _token(OTHER), "search_decisions", {"query": CANARY})
     assert other["structuredContent"]["items"] == []
+
+
+def test_explicit_decision_ids_present_plain_wording_to_other_readers(world):
+    reg = world["reg"]
+    object_id = world["hand"]
+    reg.db.execute(
+        "UPDATE registry_decisions SET plain_title = ? WHERE id = ?",
+        ("Fixed release cycle", object_id),
+    )
+    _, client = _client(reg)
+    args = {"ids": [object_id]}
+    other = _tool(client, _token(OTHER), "get_live_decisions", args)
+    assert not other["isError"]
+    assert "Fixed release cycle" in json.dumps(other["structuredContent"])
+    assert "Fixed release cycle" in other["content"][0]["text"]
+    assert not leaks(other)
+    own = _tool(client, _token(TYPIST), "get_live_decisions", args)
+    assert not own["isError"] and leaks(own)
 
 
 # ── text that leaves the service ────────────────────────────────────────
@@ -778,13 +802,14 @@ def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypa
     expected, _ = reg.search_page(query, match="any", viewer=viewer)
     assert len(expected) == 3
     selections = []
-    select = reg._select
+    select = Registry._select
 
-    def track(where, params, *, kind):
-        selections.append(list(params))
-        return select(where, params, kind=kind)
+    def track(reader, where, params, *, kind):
+        if reader.db.search_deadline is not None and "id IN (" in where:
+            selections.append([value for value in params if str(value).startswith("dec_")])
+        return select(reader, where, params, kind=kind)
 
-    monkeypatch.setattr(reg, "_select", track)
+    monkeypatch.setattr(Registry, "_select", track)
     _, client = _client(reg)
     arguments = {"query": query, "limit": 2}
     seen = []

@@ -193,6 +193,33 @@ async def _split_after_startup(registry: Any) -> None:
         logger.info("Registry confidence refreshed on %d copied rows", fixed)
 
 
+RECHECK_INTERVAL_SECONDS = 300.0
+
+
+async def _recheck_conflicts_once() -> dict | None:
+    """One background pass over unfinished conflict checks, when judging is on."""
+    from mira.registry.conflicts import background_judging_enabled
+
+    registry = get_registry(create=False)
+    if registry is None or not registry.db.can_write:
+        return None
+    if not background_judging_enabled(registry.judge):
+        return None
+    return await registry.recheck_conflicts()
+
+
+async def _recheck_conflicts_loop(interval: float = RECHECK_INTERVAL_SECONDS) -> None:
+    """Re-judge skipped or cut-short decision conflict checks every ``interval``."""
+    while True:
+        try:
+            await _recheck_conflicts_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Registry conflict recheck failed: %s", exc)
+        await asyncio.sleep(interval)
+
+
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:
     """Create the registry at startup; then hourly: recover records the former
     expiry rejected, mirror learned rules and AGENTS.md rules."""
@@ -242,28 +269,39 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
     except Exception as exc:
         logger.warning("Refreshing registry confidence at startup failed: %s", exc)
     await asyncio.sleep(initial_delay)
-    while True:
-        try:
-            registry = get_registry()
-            assert registry is not None
-            await asyncio.to_thread(_split_catch_up, registry)
-            await asyncio.to_thread(_settle_approved_tiers, registry)
-            await asyncio.to_thread(_classify_wording, registry)
-            revived = await asyncio.to_thread(_recover_expired, registry)
-            await asyncio.to_thread(registry.settle_waiting_links)
-            repos = await asyncio.to_thread(_known_repos)
-            totals = await asyncio.to_thread(import_learned_rules, registry, repos)
-            if revived or totals.get("created") or totals.get("retired"):
-                logger.info("Registry jobs: revived %d, learned rules %s", revived, totals)
-            agent_rules = await asyncio.to_thread(sync_configured, registry, trigger="hourly")
-            for run in agent_rules:
-                if run.get("status") not in ("unchanged", None):
-                    logger.info("AGENTS.md rule sync: %s", run)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Registry jobs failed: %s", exc)
-        await asyncio.sleep(interval)
+    recheck_task = asyncio.create_task(_recheck_conflicts_loop())
+    recheck_task.add_done_callback(
+        lambda t: (
+            logger.warning("Registry conflict recheck stopped: %s", t.exception())
+            if not t.cancelled() and t.exception()
+            else None
+        )
+    )
+    try:
+        while True:
+            try:
+                registry = get_registry()
+                assert registry is not None
+                await asyncio.to_thread(_split_catch_up, registry)
+                await asyncio.to_thread(_settle_approved_tiers, registry)
+                await asyncio.to_thread(_classify_wording, registry)
+                revived = await asyncio.to_thread(_recover_expired, registry)
+                await asyncio.to_thread(registry.settle_waiting_links)
+                repos = await asyncio.to_thread(_known_repos)
+                totals = await asyncio.to_thread(import_learned_rules, registry, repos)
+                if revived or totals.get("created") or totals.get("retired"):
+                    logger.info("Registry jobs: revived %d, learned rules %s", revived, totals)
+                agent_rules = await asyncio.to_thread(sync_configured, registry, trigger="hourly")
+                for run in agent_rules:
+                    if run.get("status") not in ("unchanged", None):
+                        logger.info("AGENTS.md rule sync: %s", run)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Registry jobs failed: %s", exc)
+            await asyncio.sleep(interval)
+    finally:
+        recheck_task.cancel()
 
 
 def _known_repos() -> list[tuple[str, str, str]]:
