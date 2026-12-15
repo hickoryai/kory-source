@@ -702,7 +702,8 @@ async def test_work_context_order_and_view(reg):
     assert view["verification"] == []  # a merge is not evidence
     assert view["evidence"] == []
     assert view["delivery_state"] == "planned"
-    assert view["implementation"]["realization_counts"] == {"merged": 1, "stated": 1}
+    # The other decision the ticket's work records follows the merged PR.
+    assert view["implementation"]["realization_counts"] == {"merged": 2}
 
     ev = reg.put_evidence(
         {
@@ -1211,6 +1212,8 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "put_decision",
         "list_missing_plain_summaries",
         "set_decision_plain_summary",
+        "check_text_decisions",
+        "complete_text_decision_check",
         "search_decisions",
         "get_live_decisions",
         "get_pair_comparisons",

@@ -21,8 +21,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Relations look like the Work list.** Each related ticket is the list's own
   row, with its status icon, grouped under Parent, Children, Blocks, Blocked by
   and Related.
-
-
+- **Decisions follow their ticket's pull request.** A decision on a ticket
+  (its `ticket` field, or a `records` link from the ticket's work) reads
+  `submitted` while the ticket's PR is open, and `merged` with the PR once it
+  merged if the decision was recorded before the merge, from the PR events
+  and reported merges Kory Source already stores. Only a ticket with exactly
+  one PR is followed; an epic or any ticket with several PRs, and a decision
+  recorded after the merge or with no stored merge time, stay as they are.
+  It never moves backward and a conflict still reads `merged_with_conflict`.
+  `python -m mira.registry.realization follow-tickets [--ticket KEY] [--apply]`
+  repairs older decisions and lists the skipped decisions and the
+  `tickets_with_several_prs`; without `--apply` it only reports. See
+  `docs/merge-reporting.md`.
 - **A release can ask for its deployment at once.** After the image and the
   GitHub release are published, the Release workflow's `trigger-deploy` job
   signs in with workload identity (no key or secret) and starts a deployment
@@ -199,6 +209,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The plain wording backfill runs one at a time and ignores proxies.** Two
+  overlapping `apply` runs, with or without `--from-start`, could send the same
+  rows to the model. Each `apply` run now claims a private run lock beside its
+  checkpoint, through the same compare-and-set, before its first model call; a
+  second run stops with `concurrent_run` and calls no model. The lock is
+  renewed before each call, released when the run ends, and expires after
+  15 minutes or 3× `--timeout` if a run crashes. The command's HTTP client no
+  longer reads proxy, `SSL_CERT_FILE` or `.netrc` settings from the
+  environment, so the access token and model calls never go through a proxy.
 - **Session reattribution finds records from any export folder.** A
   transcript's source id names the folder its bundle was exported from, so
   `session_history reattribute` matched nothing when a later bundle came from

@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -61,6 +62,7 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
 _BOOL = {"type": "boolean"}
+_TEXT_CHECK_TOOLS = {"check_text_decisions", "complete_text_decision_check"}
 _BACKFILL_TOOLS = {"list_missing_plain_summaries", "set_decision_plain_summary"}
 DEFAULT_DECISION_LIMIT = 5
 # A free-text question with no repository still gets this many decision matches.
@@ -182,6 +184,63 @@ TOOLS = [
             "plain_summary": {"type": "string", "maxLength": 320},
         },
         ["decision_id", "plain_title", "plain_summary"],
+    ),
+    _tool(
+        "check_text_decisions",
+        "Check a ticket or plan against live owner decisions from a session and its "
+        "verified parent sessions. Requires verified session evidence. Returns a requester job "
+        "whose pending_work the submitting client completes on its seats. Submit answers "
+        "to receive more work when pending_work_remaining is nonzero. If item_fragment is "
+        "present, collect its JSON text using fragment_offset before answering.",
+        {
+            "text": _STR,
+            "session": _STR,
+            "kind": {"type": "string", "enum": ["ticket", "plan"], "default": "plan"},
+        },
+        ["text", "session"],
+    ),
+    _tool(
+        "complete_text_decision_check",
+        "Read a ticket or plan check and optionally submit one or more judge answers. "
+        "Requires the submitting registry caller and verified session. Pass next_result_offset "
+        "as result_offset to read the next page of contradictions. If item_fragment has "
+        "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
+        "and concatenate the fragment text before decoding the item.",
+        {
+            "job_id": _STR,
+            "result_offset": {"type": "integer", "minimum": 0},
+            "fragment_offset": {"type": "integer", "minimum": 0},
+            "answers": {
+                "type": "array",
+                "items": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {"work_id": _STR, "text": _STR},
+                            "required": ["work_id", "text"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "work_id": _STR,
+                                "error": {
+                                    "enum": [
+                                        "seat_exhausted",
+                                        "workstation_outage",
+                                        "model_mismatch",
+                                        "timeout",
+                                    ],
+                                },
+                            },
+                            "required": ["work_id", "error"],
+                            "additionalProperties": False,
+                        },
+                    ],
+                },
+            },
+        },
+        ["job_id"],
     ),
     _tool(
         "search_decisions",
@@ -588,7 +647,14 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
     return value.payload if isinstance(value, _DecisionPage) else value
 
 
-async def _call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None) -> Any:
+async def _call_tool(
+    name: str,
+    args: dict,
+    actor: Actor,
+    evidence: Evidence | None,
+    *,
+    bytes_left: Callable[[dict], int] | None = None,
+) -> Any:
     from mira.registry import get_registry
 
     if name in agent_network.TOOL_NAMES:
@@ -638,6 +704,13 @@ async def _call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | N
         )
     if name == "put_decision":
         return await reg.put_object(args, actor, evidence=evidence, access=access)
+    if name in _TEXT_CHECK_TOOLS:
+        from mira.registry import text_checks
+
+        handler = text_checks.submit if name == "check_text_decisions" else text_checks.work
+        return await asyncio.to_thread(
+            handler, reg, args, actor, evidence, access, bytes_left=bytes_left
+        )
     if name in ("search_decisions", "get_live_decisions"):
         return await asyncio.to_thread(
             _decision_search, reg, args, actor, access, grouped=name == "get_live_decisions"
@@ -701,13 +774,14 @@ def _error(msg_id: Any, code: int, message: str) -> dict:
 def _tool_evidence(name: str, params: Any, actor: Actor, claims: dict | None) -> Evidence | None:
     """Trusted evidence for this call. Raises when a bound owner message does not hold.
 
-    ``put_decision`` uses the chain to label who said the record. On the owner
+    ``put_decision`` uses the chain to label who said the record and
+    ``check_text_decisions`` uses it to scope the check. On the owner
     tools a token that binds evidence is the gateway acting on the owner's own
     words: the change goes through only when that message verifies, and the
     message is stored as the approval. A token without the claim (a Kory chat
     confirmation, a dashboard session) is unchanged.
     """
-    if name == "put_decision":
+    if name == "put_decision" or name in _TEXT_CHECK_TOOLS:
         return trusted_evidence(params, claims)
     if name not in OWNER_TOOLS or not (claims or {}).get(CLAIM):
         return None
@@ -721,11 +795,19 @@ async def _call_tool_reply(
     msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None, limit: int
 ) -> dict:
     """Run one ``tools/call`` and build its JSON-RPC reply."""
+
+    def bytes_left(payload: dict) -> int:
+        return limit - len(JSONResponse(_tool_success(msg_id, payload)).body)
+
     try:
         evidence = _tool_evidence(name, params, actor, claims)
+        args = params.get("arguments") or {}
         if name in _DETAIL_TOOLS:
-            compact_results.wants_full(params.get("arguments") or {})
-        value = await _call_tool(name, params.get("arguments") or {}, actor, evidence)
+            compact_results.wants_full(args)
+        if name in _TEXT_CHECK_TOOLS:
+            value = await _call_tool(name, args, actor, evidence, bytes_left=bytes_left)
+        else:
+            value = await _call_tool(name, args, actor, evidence)
     except (RegistryError, KeyError, ValueError) as exc:
         if isinstance(exc, AccessDenied):
             text = "not found"  # uniform: says nothing about what exists
@@ -743,7 +825,7 @@ async def _call_tool_reply(
         payload.update(
             await asyncio.to_thread(freshness.for_context, get_registry(), context_for_actor(actor))
         )
-    if name != "list_missing_plain_summaries":
+    if name != "list_missing_plain_summaries" and name not in _TEXT_CHECK_TOOLS:
         payload = await asyncio.to_thread(_present, payload, actor)
     payload = _shape(name, params.get("arguments") or {}, payload)
     if name == "ask_source_question" and payload.get("kind") == "needs_context":
@@ -933,6 +1015,9 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
             return _error(msg_id, -32602, f"unknown tool {name}")
         if name in agent_network.TOOL_NAMES and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot use the agent network"
+            return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+        if name in _TEXT_CHECK_TOOLS and "repos" in (claims or {}):
+            text = "a repository-scoped credential cannot check session text"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot backfill decision wording"

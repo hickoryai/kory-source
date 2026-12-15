@@ -224,6 +224,29 @@ _WHO_T = (
 _OPERATIVE_REL = f"r.status NOT IN ({', '.join(repr(s) for s in INACTIVE_REL_STATUSES)})"
 
 
+def ticket_decisions_sql(
+    tickets: Iterable[str], *, operative: bool = False
+) -> tuple[str, list[str]] | None:
+    """Decisions that belong to these tickets, as a ``registry_decisions`` predicate.
+
+    A decision belongs to a ticket when it names the ticket in its ``ticket``
+    field, or the ticket's work item (id: the key in lower case) records it.
+    With ``operative`` a rejected or withdrawn ``records`` link does not count.
+    ``None`` when no ticket key is given.
+    """
+    keys = sorted({str(t).strip().upper() for t in tickets if str(t).strip()})
+    if not keys:
+        return None
+    marks = ", ".join("?" for _ in keys)
+    in_force = f" AND {_OPERATIVE_REL}" if operative else ""
+    return (
+        f"(UPPER(ticket) IN ({marks}) OR id IN (SELECT r.target_id FROM "
+        f"registry_relationships r WHERE r.type = 'records' AND r.source_id IN ({marks})"
+        f"{in_force}))",
+        [*keys, *(k.lower() for k in keys)],
+    )
+
+
 def _like(value: str, pattern: str) -> bool:
     if pattern.startswith("%") and pattern.endswith("%"):
         return pattern.strip("%") in value
@@ -1359,6 +1382,9 @@ class Registry:
         judgments: list[dict] = []
         if kind in CLAIM_KINDS:
             judgments = await self.check_conflicts(obj["id"], actor)
+            if obj["ticket"]:
+                # A decision recorded on a ticket follows the ticket's pull request.
+                self.follow_tickets_of([obj["id"]])
         obj = self.get(obj["id"])
         return {
             "object": obj,
@@ -1587,6 +1613,9 @@ class Registry:
         if owner is not None:
             words = self._owner_approved(work, "work_linked", actor, owner)
             self._rel_receipt(work_id, target_id, type, actor, "linked on owner's words", words)
+        if type == "records":
+            # A decision linked to a ticket's work follows the ticket's pull request.
+            self.follow_tickets_of([work_id])
         return {"source_id": work_id, "target_id": target_id, "type": type}
 
     def _check_work_link(self, source_id: str, target_id: str, type: str) -> None:
@@ -2280,6 +2309,17 @@ class Registry:
         if any(r == "error" for r in results):
             return {"status": "not_run", "hits": hits}
         return {"status": "ran", "hits": hits}
+
+    def text_check_candidates(
+        self, sessions: tuple[str, ...], owner: str, access: AccessContext | None
+    ) -> list[dict]:
+        session_slots = ", ".join("?" for _ in sessions)
+        return self._select_visible(
+            access,
+            f"session IN ({session_slots}) AND {_LIVE} AND {_PERSON_SQL} "
+            "AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at, id",
+            (*sessions, owner, f"registry-actor:{owner}"),
+        )
 
     def _review_candidates(
         self,
@@ -3134,7 +3174,8 @@ class Registry:
                 if not self._on_this_branch(obj, repo, branch):
                     continue
                 changed += self._pull_request_event(obj, action, merged, pr_url, merge_commit)
-        return changed
+        # The same ticket's other decisions follow this PR.
+        return changed + self.follow_tickets_of(changed)
 
     def observe_merge(
         self,
@@ -3189,6 +3230,8 @@ class Registry:
                     continue
                 changed += self._pull_request_event(obj, "closed", True, "", merge_sha)
         changed += self._record_work_merge(repo, sessions, merge_sha)
+        # The tickets' other decisions follow this merge.
+        changed += self.follow_tickets_of(changed)
         return {"changed": changed, "matched_by": matched_by or ["none"]}
 
     def _record_work_merge(self, repo: str, sessions: set[str], merge_sha: str) -> list[str]:
@@ -3261,6 +3304,287 @@ class Registry:
             obj["realization"] = "merged_with_conflict"
             return
         obj["realization"] = "merged"
+
+    # ── decisions follow their ticket's pull request ──────────────────
+
+    def ticket_pull_request(self, ticket: str) -> dict | None:
+        """The pull request the registry already holds for one ticket.
+
+        Read only from stored records: the decisions on the ticket that a PR
+        event or reported merge already moved (their ``pr``, ``merge_commit``
+        and realization), and the merge commit a CI-reported merge set on the
+        ticket's work item. A pull request is its ``pr`` link; a merge commit
+        no stored decision ties to a link counts as a pull request of its own.
+
+        ``state`` is ``merged``, ``open`` (a decision carrying it is
+        ``submitted`` and none was merged or abandoned), ``closed``, or
+        ``several`` when the ticket holds more than one pull request: an epic
+        or a ticket with a reopened PR. Only one pull request says which PR
+        built a decision, so ``several`` moves nothing. ``merged_at`` is the
+        earliest stored merge of that PR (a decision version that reads
+        merged), or ``None`` when only the work item's merge commit is
+        stored. ``None`` when nothing is stored.
+        """
+        belongs = ticket_decisions_sql([ticket], operative=True)
+        if belongs is None:
+            return None
+        rows = self._select(
+            f"{belongs[0]} AND (pr <> '' OR merge_commit <> '') "
+            "AND realization IN ('submitted', 'merged', 'merged_with_conflict', 'abandoned')",
+            belongs[1],
+        )
+        work = self._get_direct(_tables.work_key(ticket))
+        work_commit = work["merge_commit"] if work and work["kind"] == "work" else ""
+        merged_states = ("merged", "merged_with_conflict")
+        # Merge commits a stored decision ties to a PR link.
+        tied: dict[str, set[str]] = {}
+        for r in rows:
+            if r["pr"] and r["merge_commit"]:
+                tied.setdefault(r["merge_commit"].lower(), set()).add(r["pr"])
+        names: set[str] = {r["pr"] for r in rows if r["pr"]}
+        commits = {r["merge_commit"].lower() for r in rows if r["merge_commit"]}
+        if work_commit:
+            commits.add(work_commit.lower())
+        names |= {c for c in commits if c not in tied}
+        # One PR link with two merge commits, or one commit on two links, is not one PR.
+        several = len(names) > 1 or any(len(prs) > 1 for prs in tied.values())
+        several = several or len({c for c in commits if c in tied}) > 1
+        if not names:
+            return None
+        if several:
+            return {
+                "state": "several",
+                "pr": "",
+                "merge_commit": "",
+                "source": "",
+                "merged_at": None,
+                "pull_requests": sorted(names),
+            }
+        (name,) = names
+        merged = [r for r in rows if r["realization"] in merged_states]
+        # A source with a PR link first, then the oldest, then by id.
+        by_choice = lambda r: (not r["pr"], float(r["created_at"] or 0), r["id"])  # noqa: E731
+        found: dict[str, Any] = {"pull_requests": [name], "merged_at": None}
+        if merged:
+            best = min(merged, key=by_choice)
+            found.update(
+                state="merged",
+                pr=next((r["pr"] for r in merged if r["pr"]), ""),
+                merge_commit=next((r["merge_commit"] for r in merged if r["merge_commit"]), ""),
+                source=best["id"],
+                merged_at=self._first_merge_time([r["id"] for r in merged]),
+            )
+        elif work_commit:
+            found.update(
+                state="merged", pr="", merge_commit=work_commit, source=_tables.work_key(ticket)
+            )
+        elif any(r["realization"] == "abandoned" for r in rows):
+            source = min((r for r in rows if r["realization"] == "abandoned"), key=by_choice)
+            found.update(state="closed", pr=source["pr"], merge_commit="", source=source["id"])
+        else:
+            source = min(rows, key=by_choice)
+            found.update(state="open", pr=source["pr"], merge_commit="", source=source["id"])
+        return found
+
+    def _first_merge_time(self, object_ids: list[str]) -> float | None:
+        """The earliest stored version of these decisions that reads merged."""
+        first: float | None = None
+        for chunk in _chunks(sorted(set(object_ids))):
+            marks = ", ".join("?" for _ in chunk)
+            rows = self.db.execute(
+                "SELECT MIN(effective_from) FROM registry_decision_versions "  # noqa: S608
+                f"WHERE object_id IN ({marks}) "
+                "AND realization IN ('merged', 'merged_with_conflict') AND effective_from > 0",
+                chunk,
+            )
+            value = rows[0][0] if rows else None
+            if value is not None and (first is None or float(value) < first):
+                first = float(value)
+        return first
+
+    def follow_ticket(self, ticket: str, *, apply: bool = True) -> dict:
+        """Move this ticket's decisions to its pull request's state, forward only.
+
+        Only a ticket with one pull request is followed (``ticket_pull_request``).
+        Its merge moves ``stated``, ``in_progress`` and ``submitted`` decisions
+        recorded no later than the stored merge time to ``merged``
+        (``merged_with_conflict`` on an unresolved conflict); a decision
+        recorded after the merge, or any when no merge time is stored, is
+        listed in ``skipped`` and left as it is, since that PR cannot have
+        built it. An open PR moves ``stated`` and ``in_progress`` ones to
+        ``submitted``. The change is the PR event's own
+        (``_pull_request_event``), so it is logged in each decision's history.
+
+        Without ``apply`` nothing is written and no lock is taken: ``changes``
+        lists what would change.
+        """
+        key = str(ticket or "").strip().upper()
+        belongs = ticket_decisions_sql([key], operative=True)
+        out: dict[str, Any] = {
+            "ticket": key,
+            "pull_request": None,
+            "decisions": 0,
+            "changes": [],
+            "skipped": [],
+        }
+        if belongs is None:
+            return out
+        live = ", ".join("?" for _ in LIVE_STATUSES)
+        listed_rows = self._select(
+            f"{belongs[0]} AND status IN ({live}) ORDER BY created_at, id",
+            [*belongs[1], *LIVE_STATUSES],
+        )
+        out["decisions"] = len(listed_rows)
+        found = self.ticket_pull_request(key)
+        out["pull_request"] = found
+        if found is None or found["state"] not in ("merged", "open"):
+            return out
+        merged = found["state"] == "merged"
+        moves = ("stated", "in_progress", "submitted") if merged else ("stated", "in_progress")
+        action = "closed" if merged else "opened"
+        for listed in listed_rows:
+            if listed["realization"] not in moves or listed["kind"] not in CLAIM_KINDS:
+                continue
+            if merged:
+                reason = self._not_built_by(listed, found["merged_at"])
+                if reason:
+                    out["skipped"].append(
+                        {
+                            "ticket": key,
+                            "decision_id": listed["id"],
+                            "realization": listed["realization"],
+                            "reason": reason,
+                            "created_at": listed["created_at"],
+                            "merged_at": found["merged_at"],
+                            "source": found["source"],
+                        }
+                    )
+                    continue
+            if not apply:
+                after = "submitted"
+                if merged:
+                    after = "merged_with_conflict" if self.unresolved(listed) else "merged"
+                out["changes"].append(self._follow_change(key, listed, after, found))
+                continue
+            with self._object_lock(listed["id"]):
+                obj = self.get(listed["id"])  # re-read and recheck under the lock
+                if (
+                    obj["realization"] not in moves
+                    or obj["status"] not in LIVE_STATUSES
+                    or obj["kind"] not in CLAIM_KINDS
+                    or (merged and self._not_built_by(obj, found["merged_at"]))
+                ):
+                    continue
+                before = dict(obj)
+                pr = found["pr"] if found["pr"] and not obj["pr"] else ""
+                if self._pull_request_event(obj, action, merged, pr, found["merge_commit"]):
+                    out["changes"].append(
+                        self._follow_change(key, before, obj["realization"], found)
+                    )
+        return out
+
+    @staticmethod
+    def _not_built_by(obj: dict, merged_at: float | None) -> str:
+        """Why a merge at ``merged_at`` cannot count as building ``obj``, or ``""``."""
+        if merged_at is None:
+            return "no_merge_time"
+        if float(obj["created_at"] or 0) > merged_at:
+            return "recorded_after_merge"
+        return ""
+
+    @staticmethod
+    def _follow_change(ticket: str, obj: dict, after: str, found: dict) -> dict:
+        return {
+            "ticket": ticket,
+            "decision_id": obj["id"],
+            "before": obj["realization"],
+            "after": after,
+            "pr": found["pr"],
+            "merge_commit": found["merge_commit"] if found["state"] == "merged" else "",
+            "source": found["source"],
+        }
+
+    def tickets_of(self, object_ids: Iterable[str]) -> list[str]:
+        """Ticket keys these decisions or work items belong to."""
+        ids = sorted({str(i) for i in object_ids if i})
+        keys: set[str] = set()
+        for chunk in _chunks(ids):
+            marks = ", ".join("?" for _ in chunk)
+            for row in self.db.execute(
+                f"SELECT ticket FROM registry_decisions WHERE id IN ({marks})",  # noqa: S608
+                chunk,
+            ):
+                keys.add(_tables.work_key(str(row[0] or "")))
+            for row in self.db.execute(
+                "SELECT r.source_id FROM registry_relationships r "  # noqa: S608
+                f"WHERE r.type = 'records' AND {_OPERATIVE_REL} AND r.target_id IN ({marks})",
+                chunk,
+            ):
+                keys.add(_tables.work_key(str(row[0] or "")))
+            keys |= {_tables.work_key(i) for i in chunk if _tables.kind_of_id(i) == "work"}
+        return sorted(k.upper() for k in keys if k)
+
+    def follow_tickets_of(self, object_ids: Iterable[str]) -> list[str]:
+        """Follow the tickets of these objects. Never raises: the caller's change stands."""
+        changed: list[str] = []
+        try:
+            for key in self.tickets_of(object_ids):
+                changed += [c["decision_id"] for c in self.follow_ticket(key)["changes"]]
+        except Exception as exc:
+            logger.warning("Decisions did not follow their ticket's pull request: %s", exc)
+        return changed
+
+    def follow_tickets(self, tickets: Iterable[str] | None = None, *, apply: bool = False) -> dict:
+        """Repair: every ticket's decisions follow its pull request (dry run by default).
+
+        With no ``tickets``, every ticket a decision names or a work item
+        records. The report lists the changes, the decisions left because they
+        were recorded after the merge or no merge time is stored (``skipped``),
+        the tickets with no pull request, and the tickets with more than one,
+        which are left as they are (``tickets_with_several_prs``). A second
+        run changes nothing.
+        """
+        if tickets is None:
+            keys: set[str] = set()
+            for row in self.db.execute(
+                "SELECT DISTINCT ticket FROM registry_decisions WHERE ticket <> ''"
+            ):
+                keys.add(_tables.work_key(str(row[0] or "")))
+            for row in self.db.execute(
+                "SELECT DISTINCT r.source_id FROM registry_relationships r "  # noqa: S608
+                f"WHERE r.type = 'records' AND {_OPERATIVE_REL}"
+            ):
+                keys.add(_tables.work_key(str(row[0] or "")))
+            tickets = keys
+        names = sorted({str(t).strip().upper() for t in tickets if _tables.work_key(str(t))})
+        changes: list[dict] = []
+        skipped: list[dict] = []
+        without: list[dict] = []
+        several: list[dict] = []
+        for key in names:
+            result = self.follow_ticket(key, apply=apply)
+            changes += result["changes"]
+            skipped += result["skipped"]
+            found = result["pull_request"]
+            if found is None and result["decisions"]:
+                without.append({"ticket": key, "decisions": result["decisions"]})
+            elif found is not None and found["state"] == "several":
+                several.append(
+                    {
+                        "ticket": key,
+                        "decisions": result["decisions"],
+                        "pull_requests": found["pull_requests"],
+                    }
+                )
+        return {
+            "apply": apply,
+            "tickets_checked": len(names),
+            "changed": len(changes),
+            "changes": changes,
+            "skipped": skipped,
+            "tickets_without_pr": without,
+            "tickets_with_several_prs": several,
+        }
 
     # ── reads ─────────────────────────────────────────────────────────
 
@@ -3668,16 +3992,11 @@ class Registry:
         if (tickets is not None or session) and table_kind != "decision":
             raise RegistryError("tickets and session filter decision searches only")
         if tickets is not None:
-            keys = sorted({str(t).strip().upper() for t in tickets if str(t).strip()})
-            if not keys:
+            belongs = ticket_decisions_sql(tickets)
+            if belongs is None:
                 return None
-            marks = ", ".join("?" for _ in keys)
-            # The record names the ticket, or the ticket's work item records it.
-            where.append(
-                f"(UPPER(ticket) IN ({marks}) OR id IN (SELECT target_id FROM "
-                f"registry_relationships WHERE type = 'records' AND source_id IN ({marks})))"
-            )
-            params += [*keys, *(k.lower() for k in keys)]
+            where.append(belongs[0])
+            params += belongs[1]
         if session:
             where.append("session = ?")
             params.append(str(session))

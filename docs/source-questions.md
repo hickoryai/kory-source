@@ -84,8 +84,82 @@ necessary to reach the tool but never sufficient for corpus data.
   what is missing. The service never guesses a repository and never runs an
   open-ended agent task.
 
+## Check a ticket or plan
+
+Call the MCP tool `check_text_decisions(text, session, kind?)` before filing a
+ticket or approving a plan. `kind` accepts `ticket` and `plan` and defaults to
+`plan`. The check compares the text with live owner decisions recorded in the
+current session or its verified parent sessions and readable by the caller.
+The gateway must bind the session chain and owner to the call with verified
+`decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
+with reason `unverified_session` and `chain_trusted: false`.
+
+The submitting agent judges the comparisons on its own seat. Both submission
+and completion use the existing registry `POST /mcp` connection and its
+evidence-bound registry credential. Use the current signed
+`decisionEvidence` on each call. A refreshed credential may contain more
+session events. It can still access the job when the registry caller,
+verified person and session, and registry access scope match.
+
+- `check_text_decisions({text, session, kind?})` creates a job and returns its
+  pending judge work in `structuredContent`.
+- `complete_text_decision_check({job_id, answers?})` gets the current job
+  without submitting answers when `answers` is omitted. Otherwise pass an
+  array of `{work_id, text}` completions or
+  `{work_id, error}` failures. The accepted failure values are
+  `timeout`, `seat_exhausted`, `workstation_outage`, and `model_mismatch`.
+  Failed or duplicate submissions cannot replace an answer already recorded.
+
+Both tools return `{id, state, pending_work, pending_work_remaining, decision_check}` for a job.
+`state` is `running` or `succeeded`. Every work item is
+`{work_id, prompt, model, timeout_seconds}`. Run the prompt as provided and
+send its JSON output as the answer's `text`. The prompt specifies a verdict
+for each decision ID, including compatible decisions. Each newly accepted
+answer restarts the 60-second inactivity timeout for all pending work.
+`timeout_seconds` is the time remaining for that item. Polls and duplicate
+answers do not extend it. An unknown or unauthorized job produces an MCP tool
+error. `pending_work_remaining` counts work items outside the current reply.
+Submit answers as each item finishes to receive more work. A poll without
+answers starts with the first unanswered item again.
+
+A completed job has an empty `pending_work` array and a `decision_check` of
+`{status, reason, checked, chain_trusted, contradictions}`. While work is
+pending, `decision_check` is null. Invalid session evidence on submission
+returns the check object directly with `status: not_run` and
+`chain_trusted: false`. Each result page includes the overall check status
+and count, plus the contradictions that fit in that reply.
+`contradictions_remaining` counts the rest. Pass `next_result_offset` as
+`result_offset` to `complete_text_decision_check` until the offset is null.
+The registry deletes submitted text and answers when judging ends, keeps
+the result while it is being read, and closes the job after the final page.
+The next valid submission prunes jobs left idle past their timeout.
+
+If a single work item or contradiction cannot fit, the page includes
+`item_fragment` with a piece of the item's JSON in `text`. Call the completion
+tool with `fragment_offset` set to the fragment's `next_offset` and keep
+the same `result_offset` for fragments of a contradiction. When
+`next_offset` is null, concatenate the pieces and decode the item. For
+judge work, the fragment carries `timeout_seconds` separately. Answer the
+decoded work item or follow the final fragment page's `next_result_offset`
+for more contradictions.
+
+Decisions are grouped into prompts by size. Long text is split into
+overlapping parts, and each part is compared with every decision batch.
+No decision or portion of the text is discarded. `checked` counts decisions
+with a valid verdict for every required comparison. An empty scope returns
+`ran` with reason `no_owner_decisions`. Missing or failed comparisons yield
+`not_run` and keep any contradictions already found. If the agent submits no
+answers, the result is `no_judge`. A reported timeout or unanswered work
+after a partial submission yields `judge_timeout`, when there is no other
+judge error.
+
+Each contradiction contains `decision_id`, `relation` (`narrows`, `widens`,
+or `reverses`), `confidence`, `text_clause`, `decision_clause`,
+`decision_title`, `author`, and `source_url`. Quotes must appear in the
+corresponding prompt statement and follow the registry's wording privacy rules.
+
 ## Never
 
-Questions never import, approve, supersede, re-anchor, trigger reviews, post to
-GitHub, or write to Linear. Tests assert every provenance table's row count is
-unchanged after a question.
+Questions and text checks never import, approve, supersede, re-anchor, post
+to GitHub, or write to Linear. Tests assert every provenance table's row count
+is unchanged after a question.

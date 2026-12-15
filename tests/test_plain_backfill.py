@@ -781,3 +781,189 @@ def test_from_start_stop_behind_the_checkpoint_is_retried_only_from_start(regist
     assert report["outcomes"] == {"written": 3}
     assert registry.get(ids[0])["plain_summary"] == PAIR["plain_summary"]
     _no_ids(report, ids)
+
+
+# ── one run at a time ────────────────────────────────────────────────────
+
+
+def _lock(registry):
+    return imports.read_cursors(registry, pb.CURSOR_SOURCE).get(f"{rp.CORPUS}:run_lock", {})
+
+
+def _in_thread(fn):
+    """Run ``fn`` on another thread, as a second process would, and return its result."""
+    import threading
+
+    out: list = []
+    thread = threading.Thread(target=lambda: out.append(fn()))
+    thread.start()
+    thread.join()
+    return out[0]
+
+
+@pytest.mark.parametrize(("first", "second"), [(True, True), (False, False), (True, False)])
+def test_overlapping_runs_send_each_row_to_the_model_once(registry, spans, first, second):
+    ids = sorted(_decisions(registry, 3))
+    sent: list = []
+    started: list = []
+    overlapping: list = []
+
+    def respond(body):
+        sent.append(body)
+        if not started:
+            started.append(1)
+            # A second run starts while the first is inside its first model call.
+            # plan reads the same rows and takes no lock.
+            assert pb.plan(registry, rp.operator(), max_records=10)["missing"] == 3
+            overlapping.append(_in_thread(lambda: _apply(registry, client, from_start=second)))
+        return httpx.Response(200, json=_reply())
+
+    client = _vertex(respond)
+    report = _apply(registry, client, from_start=first)
+
+    [late] = overlapping
+    assert late["refused"] == "concurrent_run"
+    assert late["outcomes"] == {} and late["attempted"] == 0
+    assert report["outcomes"] == {"written": 3} and report["complete"] is True
+    assert len(sent) == 3  # Each row reached the model exactly once.
+    assert _checkpoint(registry) == ids[2]
+    assert _lock(registry)["cursor"] == ""  # Released once the first run ended.
+
+
+def test_lock_is_renewed_before_each_call_and_a_taken_over_run_stops(registry, spans):
+    _decisions(registry, 3)
+    clock = [NOW]
+    registry.clock = lambda: clock[0]
+    seen: list = []
+    expiries: list = []
+
+    def respond(body):
+        expiries.append(pb._lock_expiry(_lock(registry)["cursor"]))
+        clock[0] += 100
+        if len(seen) == 2:
+            # Another run takes over (as if this one had stalled past its expiry).
+            imports.record_cursor(
+                registry,
+                pb.CURSOR_SOURCE,
+                f"{rp.CORPUS}:run_lock",
+                watermark=clock[0],
+                cursor=f"other@{clock[0] + 900:.3f}",
+            )
+        return httpx.Response(200, json=_reply())
+
+    report = _apply(registry, _vertex(respond, seen=seen))
+    assert report["refused"] == "concurrent_run"
+    assert len(seen) == 2  # No third call after the lock was taken.
+    assert expiries == [NOW + pb.LOCK_MIN_TTL, NOW + 100 + pb.LOCK_MIN_TTL]
+    # The other run's lock is left alone.
+    assert _lock(registry)["cursor"].startswith("other@")
+
+
+def test_expired_lock_is_taken_over_by_exactly_one_run(registry, spans):
+    _decisions(registry, 2)
+    clock = [NOW]
+    registry.clock = lambda: clock[0]
+    crashed = pb.RunLock(registry, rp.CORPUS, pb.lock_ttl(pb.DEFAULT_TIMEOUT))
+    crashed.claim()  # Never renewed or released.
+    seen: list = []
+    client = _vertex(lambda b: httpx.Response(200, json=_reply()), seen=seen)
+
+    clock[0] = NOW + pb.LOCK_MIN_TTL - 1
+    assert _apply(registry, client)["refused"] == "concurrent_run"
+    assert seen == []
+
+    clock[0] = NOW + pb.LOCK_MIN_TTL + 1
+    stale = _lock(registry)["cursor"]
+    first = pb.RunLock(registry, rp.CORPUS, pb.LOCK_MIN_TTL)
+    second = pb.RunLock(registry, rp.CORPUS, pb.LOCK_MIN_TTL)
+    # Both found the same expired value; the compare-and-set lets only one in.
+    assert first._set(stale, first._value()) is True
+    assert second._set(stale, second._value()) is False
+    with pytest.raises(pb.BackfillRefused) as raised:
+        second.claim()
+    assert raised.value.reason == "concurrent_run"
+    first.held = _lock(registry)["cursor"]
+    first.release()
+
+    report = _apply(registry, client)
+    assert report["outcomes"] == {"written": 2}
+
+
+def test_lock_lifetime_is_the_longer_of_fifteen_minutes_and_three_timeouts():
+    assert pb.lock_ttl(60) == 15 * 60
+    assert pb.lock_ttl(600) == 1800
+    assert pb._lock_expiry("garbage") == 0.0  # A foreign value cannot wedge runs.
+
+
+@pytest.mark.parametrize(
+    ("respond", "refused"),
+    [
+        (lambda: httpx.Response(200, json=_reply()), None),
+        (lambda: httpx.Response(403), "model_auth_failed"),
+        (lambda: httpx.Response(503), "model_unavailable"),
+        (lambda: (_ for _ in ()).throw(httpx.ReadTimeout("synthetic")), "model_unavailable"),
+    ],
+)
+def test_lock_is_released_when_a_run_finishes_is_refused_or_stops(
+    registry, spans, respond, refused
+):
+    _decisions(registry, 2)
+    report = _apply(registry, _vertex(lambda b: respond()))
+    assert report.get("refused") == refused
+    assert _lock(registry)["cursor"] == ""
+    # The next run is not blocked.
+    ok = _apply(registry, _vertex(lambda b: httpx.Response(200, json=_reply())))
+    assert "refused" not in ok
+
+
+def test_lock_is_released_when_access_is_revoked_mid_run(registry, spans):
+    _decisions(registry, 3)
+
+    def respond(body):
+        rp.install(rp.manifest(import_operators=[]))
+        return httpx.Response(200, json=_reply())
+
+    assert _apply(registry, _vertex(respond))["refused"] == "access_revoked"
+    assert _lock(registry)["cursor"] == ""
+
+
+def test_preflight_failure_takes_no_lock(registry, spans):
+    _decisions(registry)
+    report = _apply(registry, _vertex(lambda b: pytest.fail("model called")), evidence=None)
+    assert report["refused"] == "preflight_failed"
+    assert _lock(registry) == {}
+
+
+def test_http_client_ignores_proxy_and_environment_settings(monkeypatch, capsys, tmp_path):
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "all_proxy"):
+        monkeypatch.setenv(name, "http://proxy.invalid:3128")
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "absent.pem"))
+    monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", MEMBER)
+    clients: list = []
+
+    def no_token(client):
+        clients.append(client)
+        raise pb.BackfillRefused("token_unavailable")
+
+    monkeypatch.setattr(pb, "metadata_token", no_token)
+    with rp.policy():
+        code = pb.main(
+            [
+                "preflight",
+                "--project",
+                TARGET.project,
+                "--location",
+                TARGET.location,
+                "--model",
+                TARGET.model,
+                "--evidence",
+                str(tmp_path / "e.json"),
+            ]
+        )
+    assert code == 1
+    assert json.loads(capsys.readouterr().out)["refused"] == "token_unavailable"
+    [client] = clients
+    assert client.trust_env is False
+    for url in (pb._METADATA_TOKEN, TARGET.predict_url, TARGET.iam_policy_url):
+        # No proxy transport is mounted for any URL the command calls.
+        assert client._transport_for_url(httpx.URL(url)) is client._transport
