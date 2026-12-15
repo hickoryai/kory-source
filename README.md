@@ -64,6 +64,9 @@ corpus readers: the dashboard's *Registry → Ask the source* tab, `POST /api/re
 [docs/source-questions.md](docs/source-questions.md) and
 [docs/decision-provenance.md](docs/decision-provenance.md).
 
+The `check_text_decisions` MCP tool checks a ticket or plan against the session
+owner's recorded decisions during a requester review job.
+
 If your engineering team needs answers like *"which of our repos are exposed to this CVE?"* or *"what's the blast radius of changing this function?"*, those questions stop being multi-day investigations and start being one-click dashboard pages.
 
 ## Benchmark

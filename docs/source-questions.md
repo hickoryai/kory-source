@@ -84,8 +84,46 @@ necessary to reach the tool but never sufficient for corpus data.
   what is missing. The service never guesses a repository and never runs an
   open-ended agent task.
 
+## Check a ticket or plan
+
+Call the MCP tool `check_text_decisions(text, session, kind?)` before filing a
+ticket or approving a plan. `kind` accepts `ticket` and `plan` and defaults to
+`plan`. The check compares the text with live owner decisions recorded in the
+current session or its verified parent sessions and readable by the caller.
+The gateway must bind the session chain and owner to the call with verified
+`decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
+with reason `unverified_session` and `chain_trusted: false`.
+
+A successful submission returns the requester review job's `id`, `state`,
+`execution_mode`, and `status_url`. Resolve a relative `status_url` against the
+MCP server's origin. The submitting client polls that URL with its
+evidence-bound registry bearer token, runs each `pending_work` prompt on its
+own requester seats, and posts each answer to
+`/api/reviews/{id}/work/{work_id}` using the
+[review work protocol](review-api.md#requester-work). Send the prompt as
+provided. This check uses `auto` with a 60-second deadline per work item.
+Only the submitting registry identity with the same session evidence and
+registry access scope can poll or answer. The completed check is available
+in `decision_check` on the job.
+
+Each contradiction reports the `dec_` ID, relation (`narrows`, `widens`, or
+`reverses`), confidence, and excerpts subject to the usual wording privacy
+rules. The check reads the first 20,000 characters (`truncated` signals a cut),
+compares at most the eight newest candidates, and returns excerpts of up to 300
+characters. `checked` counts completed comparisons. `omitted` is 1 when at
+least one additional candidate exists and 0 otherwise. An empty candidate set
+returns `ran` with `reason: no_owner_decisions`.
+
+When a candidate is omitted or a comparison fails, the check returns `not_run`
+and includes any contradictions it found. Up to two comparisons can wait for
+answers at once. If every work item expires without a client answer, the
+check reports `no_judge`. A client-reported timeout or a timeout after a
+partial answer reports `judge_timeout`. The job itself retains the review
+API's deadline and interruption states. The tool reports
+`review_execution_unavailable` or `review_queue_full` if submission fails.
+
 ## Never
 
-Questions never import, approve, supersede, re-anchor, trigger reviews, post to
-GitHub, or write to Linear. Tests assert every provenance table's row count is
-unchanged after a question.
+Questions and text checks never import, approve, supersede, re-anchor, post
+to GitHub, or write to Linear. Tests assert every provenance table's row count
+is unchanged after a question.

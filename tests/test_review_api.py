@@ -772,10 +772,12 @@ async def test_custom_rules_hook_reaches_the_prompt(env, monkeypatch):
 # ── requester work: protocol, auth, clocks ─────────────────────────
 
 
-def _first_pending(client: TestClient, job_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _first_pending(
+    client: TestClient, job_id: str, token: str = ENGINEER_TOKEN
+) -> tuple[dict[str, Any], dict[str, Any]]:
     deadline = time.time() + 10
     while time.time() < deadline:
-        body = client.get(f"/api/reviews/{job_id}", headers=_auth()).json()
+        body = client.get(f"/api/reviews/{job_id}", headers=_auth(token)).json()
         if body["pending_work"]:
             return body, body["pending_work"][0]
         assert body["state"] in {"queued", "running"}, body["error"]
@@ -959,11 +961,15 @@ async def test_cancelled_waiter_expires_its_item_without_a_failure(env):
     assert store.get_work(work.id).state == "expired"  # type: ignore[union-attr]
 
 
-async def test_registry_judge_uses_the_job_requester(env):
+async def test_registry_judge_uses_the_job_requester(env, monkeypatch, tmp_path):
+    from mira import registry
     from mira.exceptions import LLMError
     from mira.llm.kory import job_llm
     from mira.registry.conflicts import default_judge
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
 
+    monkeypatch.setattr(registry, "_registry", Registry(RegistryDB(path=str(tmp_path / "r.db"))))
     judge = default_judge()
     assert judge is not None
     new = {"id": "", "kind": "rule", "title": "New", "summary": "", "body": ""}
@@ -1300,3 +1306,213 @@ def test_advisory_sits_beside_a_contradiction_blocker(env, monkeypatch):
     assert '"Divide before returning"' in advisory["body"]
     assert "reg_aaaaaaaaaaaa" not in advisory["body"]
     assert not any(finding["severity"] == "blocker" for finding in done["findings"])
+
+
+_TEXT_OWNER = "owner@example.com"
+_TEXT_RULE = "Keep backups for thirty days."
+_TEXT_SUMMARY = "Retain each backup for at least 30 days."
+_SUBMITTED_TEXT = "Delete backups after one day."
+_TEXT_KEY = "synthetic-registry-test-key-for-text-checks"
+_TEXT_SESSION = "session-child"
+_TEXT_PARENT = "session-parent"
+
+
+@pytest.fixture
+def text_registry(env, monkeypatch):
+    from mira import registry
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
+
+    reg = Registry(RegistryDB(path=str(env["tmp"] / "text-registry.db")))
+    monkeypatch.setattr(registry, "_registry", reg)
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", _TEXT_KEY)
+    # The text job must also work when the deployment's ordinary review model
+    # uses a non-Kory provider.
+    monkeypatch.setattr(mira.config, "_global_defaults", {"llm": {"provider": "openrouter"}})
+    return reg
+
+
+def _text_token(evidence: dict, subject: str = "caller-one") -> str:
+    import jwt
+
+    from mira.registry.decision_evidence import CLAIM, canonical_sha256
+
+    return jwt.encode(
+        {
+            "kind": "agent",
+            "sub": subject,
+            "model": "example-model",
+            "owner": _TEXT_OWNER,
+            "session": _TEXT_SESSION,
+            "exp": int(time.time()) + 120,
+            CLAIM: canonical_sha256(evidence),
+        },
+        _TEXT_KEY,
+        algorithm="HS256",
+    )
+
+
+def _text_evidence() -> dict:
+    return {
+        "session": _TEXT_SESSION,
+        "subject": _TEXT_OWNER,
+        "events": [{"session": _TEXT_PARENT, "event": "event-1", "text": _TEXT_RULE}],
+    }
+
+
+def _record_text_decision(reg, *, session: str = _TEXT_PARENT, title: str = _TEXT_RULE) -> str:
+    from mira.registry.model import Actor
+
+    result = asyncio.run(
+        reg.put_object(
+            {
+                "title": title,
+                "body": title,
+                "session": session,
+                "repo": "example/backups",
+                "branch": "main",
+            },
+            Actor("human", _TEXT_OWNER),
+        )
+    )
+    return result["object"]["id"]
+
+
+def _submit_text(client: TestClient, tok: str, evidence: dict, kind: str = "plan") -> dict:
+    response = client.post(
+        "/mcp",
+        headers=_auth(tok),
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "check_text_decisions",
+                "arguments": {"session": _TEXT_SESSION, "text": _SUBMITTED_TEXT, "kind": kind},
+                "_meta": {"example/decisionEvidence": evidence},
+            },
+        },
+    )
+    assert response.status_code == 200
+    return response.json()["result"]["structuredContent"]
+
+
+def _answer_text(client: TestClient, job: str, item: dict, tok: str) -> httpx.Response:
+    return client.post(
+        f"/api/reviews/{job}/work/{item['work_id']}",
+        json={
+            "text": json.dumps(
+                {
+                    "relation": "reverses",
+                    "new_clause": _SUBMITTED_TEXT,
+                    "existing_clause": _TEXT_RULE,
+                    "confidence": 1,
+                }
+            ),
+            "actual_model": "example-seat",
+        },
+        headers=_auth(tok),
+    )
+
+
+@pytest.mark.parametrize("kind", ["ticket", "plan"])
+def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
+    decision = _record_text_decision(text_registry)
+    text_registry.db.execute(
+        "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
+        ("Backup retention", _TEXT_SUMMARY, decision),
+    )
+    _record_text_decision(text_registry, session="unrelated-session")
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+
+    with _client() as client:
+        changed = {**evidence, "events": []}
+        assert _submit_text(client, tok, changed, kind)["reason"] == "unverified_session"
+        other_session = {**evidence, "session": "other-session"}
+        assert (
+            _submit_text(client, _text_token(other_session), other_session, kind)["reason"]
+            == "unverified_session"
+        )
+        created = _submit_text(client, tok, evidence, kind)
+        job = created["id"]
+        assert created["status_url"].endswith(f"/api/reviews/{job}")
+        assert created["state"] == "queued"
+        _, item = _first_pending(client, job, tok)
+        assert f"NEW:\n[decision] {kind.capitalize()}\n{_SUBMITTED_TEXT}" in item["prompt"]
+        assert decision in item["prompt"]
+        assert _TEXT_SUMMARY in item["prompt"]
+        assert _TEXT_RULE not in item["prompt"]
+        assert _answer_text(client, job, item, tok).status_code == 200
+        done = _wait(client, job, tok, answer=False)
+    assert done["state"] == "succeeded"
+    assert done["models"]["actual"] == ["example-seat"]
+    check = done["decision_check"]
+    assert (check["status"], check["checked"]) == ("ran", 1)
+    [hit] = check["contradictions"]
+    assert hit["decision_id"] == decision
+    assert hit["text_clause"] == _SUBMITTED_TEXT
+    _assert_no_side_effects(env)
+
+
+def test_text_work_is_isolated_by_verified_caller_and_corpus(env, text_registry):
+    from tests.registry_policy import CORPUS, manifest, policy
+
+    public = _record_text_decision(text_registry)
+    private = _record_text_decision(text_registry, title="Archive records for a year.")
+    text_registry.db.execute(
+        "UPDATE registry_decisions SET corpus_id = ? WHERE id = ?", (CORPUS, private)
+    )
+    evidence = _text_evidence()
+    reader = _text_token(evidence)
+    other = _text_token(evidence, subject="caller-two")
+    same_subject_other_evidence = _text_token({**evidence, "events": []})
+    with (
+        policy(manifest(readers=[{"namespace": "registry-jwt", "id": "caller-one"}])),
+        _client() as client,
+    ):
+        job = _submit_text(client, reader, evidence)["id"]
+        _, work = _first_pending(client, job, reader)
+        assert private in work["prompt"]
+        for token in (other, same_subject_other_evidence, ENGINEER_TOKEN):
+            assert client.get(f"/api/reviews/{job}", headers=_auth(token)).status_code == 404
+            assert _answer_text(client, job, work, token).status_code == 404
+        assert _answer_text(client, job, work, reader).status_code == 200
+        _, public_work = _first_pending(client, job, reader)
+        assert public in public_work["prompt"]
+        assert _answer_text(client, job, public_work, reader).status_code == 200
+        assert _wait(client, job, reader, answer=False)["decision_check"]["checked"] == 2
+
+        other_job = _submit_text(client, other, evidence)["id"]
+        _, other_work = _first_pending(client, other_job, other)
+        assert public in other_work["prompt"]
+        assert private not in other_work["prompt"]
+        assert _answer_text(client, other_job, other_work, other).status_code == 200
+        check = _wait(client, other_job, other, answer=False)["decision_check"]
+        assert check["checked"] == 1
+        assert [hit["decision_id"] for hit in check["contradictions"]] == [public]
+
+
+@pytest.mark.parametrize("client_reports_timeout", [False, True])
+def test_text_check_timeout(env, text_registry, monkeypatch, client_reports_timeout):
+    monkeypatch.setattr("mira.review_api.text_checks.WORK_TIMEOUT_SECONDS", 1)
+    _record_text_decision(text_registry)
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+    with _client() as client:
+        job = _submit_text(client, tok, evidence)["id"]
+        _, item = _first_pending(client, job, tok)
+        if client_reports_timeout:
+            response = client.post(
+                f"/api/reviews/{job}/work/{item['work_id']}",
+                json={"error": "timeout"},
+                headers=_auth(tok),
+            )
+            assert response.status_code == 200
+        done = _wait(client, job, tok, answer=False)
+        assert _answer_text(client, job, item, tok).status_code == 409
+    assert done["state"] == "succeeded"
+    check = done["decision_check"]
+    assert (check["status"], check["checked"]) == ("not_run", 0)
+    assert check["reason"] == ("judge_timeout" if client_reports_timeout else "no_judge")
+    assert done["model_calls"][0]["state"] == "timeout"

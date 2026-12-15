@@ -126,8 +126,8 @@ async def start(
         )
         if reader_factory is None:
             logger.warning(
-                "review API enabled but no GitHub App is configured; only server-mode "
-                "local snapshots can run"
+                "review API enabled without a GitHub App; requester text checks and "
+                "server-mode local snapshots can run"
             )
     _service = ReviewService(settings, store, reader_factory, executor, seat_factory)
     return _service

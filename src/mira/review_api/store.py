@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS review_api_jobs (
     finished_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     role TEXT NOT NULL DEFAULT 'opinion',
     snapshot_diff TEXT NOT NULL DEFAULT '',
-    execution_mode TEXT NOT NULL DEFAULT 'requester'
+    execution_mode TEXT NOT NULL DEFAULT 'requester',
+    text_check_json TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS review_api_jobs_state_idx ON review_api_jobs (state, created_at);
 CREATE TABLE IF NOT EXISTS review_api_work (
@@ -95,7 +96,7 @@ _COLUMNS = (
     "id, principal, platform, owner, repo, pr_number, requested_head_sha, reviewed_head_sha, "
     "base_sha, merge_base_sha, state, stage, error_code, error_message, result_json, "
     "model_calls_json, lease_owner, lease_expires_at, deadline_at, created_at, started_at, "
-    "updated_at, finished_at, role, snapshot_diff, execution_mode"
+    "updated_at, finished_at, role, snapshot_diff, execution_mode, text_check_json"
 )
 
 
@@ -127,6 +128,7 @@ class ReviewJob:
     role: str
     snapshot_diff: str
     execution_mode: str = "requester"
+    text_check_json: str = ""
 
     @property
     def result(self) -> dict[str, Any] | None:
@@ -173,6 +175,7 @@ class ReviewJobStore:
             "role TEXT NOT NULL DEFAULT 'opinion'",
             "snapshot_diff TEXT NOT NULL DEFAULT ''",
             "execution_mode TEXT NOT NULL DEFAULT 'requester'",
+            "text_check_json TEXT NOT NULL DEFAULT ''",
         )
         for column in columns:
             name = column.split(" ", 1)[0]
@@ -263,6 +266,7 @@ class ReviewJobStore:
         role: str = "opinion",
         snapshot_diff: str = "",
         execution_mode: str = "requester",
+        text_check_json: str = "",
     ) -> ReviewJob | None:
         """Insert a queued job, or return ``None`` when the queue is full.
 
@@ -270,6 +274,7 @@ class ReviewJobStore:
         job can be refused for it. A server job is always accepted.
         """
         assert execution_mode in EXECUTION_MODES
+        assert not text_check_json or execution_mode == "requester"
         job_id = "rev_" + uuid.uuid4().hex
         now = time.time()
         params: tuple[Any, ...] = (
@@ -285,12 +290,13 @@ class ReviewJobStore:
             role,
             snapshot_diff,
             execution_mode,
+            text_check_json,
         )
         insert = (
             "INSERT INTO review_api_jobs (id, principal, platform, owner, repo, pr_number, "
             "requested_head_sha, base_sha, state, stage, created_at, updated_at, role, "
-            "snapshot_diff, execution_mode) "
-            "SELECT ?, ?, 'github', ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?, ? "
+            "snapshot_diff, execution_mode, text_check_json) "
+            "SELECT ?, ?, 'github', ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?, ?, ? "
         )
         with self._cursor() as cur:
             if execution_mode == "server":

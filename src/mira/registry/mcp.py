@@ -163,6 +163,18 @@ TOOLS = [
         ["decision_id", "plain_title", "plain_summary"],
     ),
     _tool(
+        "check_text_decisions",
+        "Check a ticket or plan against live owner decisions from a session and its "
+        "verified parent sessions. Requires verified session evidence. Returns a requester job "
+        "whose pending_work the submitting client completes on its seats.",
+        {
+            "text": _STR,
+            "session": _STR,
+            "kind": {"type": "string", "enum": ["ticket", "plan"], "default": "plan"},
+        },
+        ["text", "session"],
+    ),
+    _tool(
         "search_decisions",
         "Search by concept, file path, or symbol (and optionally words). A word "
         "query matches any word and ranks by how many words match, then by "
@@ -514,7 +526,9 @@ def _context(reg: Any, args: dict, access: Any) -> dict:
     )
 
 
-async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
+async def call_tool(
+    name: str, args: dict, actor: Actor, evidence: Evidence | None = None, *, evidence_key: str = ""
+) -> Any:
     from mira.registry import get_registry
 
     if name in agent_network.TOOL_NAMES:
@@ -564,6 +578,10 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
         )
     if name == "put_decision":
         return await reg.put_object(args, actor, evidence=evidence, access=access)
+    if name == "check_text_decisions":
+        from mira.review_api.text_checks import submit_text_check
+
+        return submit_text_check(args, actor, evidence, access, evidence_key)
     if name in ("search_decisions", "get_live_decisions"):
         return await asyncio.to_thread(
             _decision_search, reg, args, actor, access, grouped=name == "get_live_decisions"
@@ -625,13 +643,14 @@ def _error(msg_id: Any, code: int, message: str) -> dict:
 def _tool_evidence(name: str, params: Any, actor: Actor, claims: dict | None) -> Evidence | None:
     """Trusted evidence for this call. Raises when a bound owner message does not hold.
 
-    ``put_decision`` uses the chain to label who said the record. On the owner
+    ``put_decision`` uses the chain to label who said the record and
+    ``check_text_decisions`` uses it to scope the check. On the owner
     tools a token that binds evidence is the gateway acting on the owner's own
     words: the change goes through only when that message verifies, and the
     message is stored as the approval. A token without the claim (a Kory chat
     confirmation, a dashboard session) is unchanged.
     """
-    if name == "put_decision":
+    if name in {"put_decision", "check_text_decisions"}:
         return trusted_evidence(params, claims)
     if name not in OWNER_TOOLS or not (claims or {}).get(CLAIM):
         return None
@@ -672,12 +691,22 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name in agent_network.TOOL_NAMES and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot use the agent network"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+        if name == "check_text_decisions" and "repos" in (claims or {}):
+            text = "a repository-scoped credential cannot check session text"
+            return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot backfill decision wording"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         try:
             evidence = _tool_evidence(name, params, actor, claims)
-            value = await call_tool(name, params.get("arguments") or {}, actor, evidence)
+            key = (claims or {}).get(CLAIM) if name == "check_text_decisions" else None
+            value = await call_tool(
+                name,
+                params.get("arguments") or {},
+                actor,
+                evidence,
+                evidence_key=key.lower() if isinstance(key, str) else "",
+            )
         except (RegistryError, KeyError, ValueError) as exc:
             if isinstance(exc, AccessDenied):
                 text = "not found"  # uniform: says nothing about what exists
