@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -32,6 +31,12 @@ from typing import Any
 from mira.dashboard.db import AppDatabase
 
 logger = logging.getLogger(__name__)
+
+# Standalone decision judgments have no pull request or kept conversation.
+_WORK_ACTIVE = (
+    "(request_id = '' OR EXISTS (SELECT 1 FROM auto_review_requests r "
+    "WHERE r.id = auto_review_work.request_id AND r.state = 'running')) "
+)
 
 # One shutdown or lapsed lease is one interruption. The third skip is terminal.
 MAX_INTERRUPTIONS = 3
@@ -263,7 +268,6 @@ class _PgCursor:
 class AutoReviewStore:
     def __init__(self, db: AppDatabase) -> None:
         self._db = db
-        self._lock = threading.Lock()
         with self._cursor() as cur:
             for statement in SCHEMA.split(";"):
                 if statement.strip():
@@ -281,7 +285,8 @@ class AutoReviewStore:
         if self._db._backend == "sqlite":
             conn = self._db._sqlite_conn
             assert conn is not None
-            with self._lock:
+            # The worker API and judge use separate stores on one connection.
+            with self._db._sqlite_lock:
                 cur = conn.cursor()
                 try:
                     yield cur
@@ -1113,6 +1118,11 @@ class AutoReviewStore:
         work_id = "aw_" + uuid.uuid4().hex
         now = time.time()
         with self._cursor() as cur:
+            if not request_id:
+                cur.execute(
+                    "DELETE FROM auto_review_work WHERE request_id = '' AND deadline_at < ?",
+                    (now - WORK_LEASE_SECONDS,),
+                )
             cur.execute(
                 f"INSERT INTO auto_review_work ({_WORK_COLUMNS}) VALUES "
                 "(?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '')",
@@ -1130,6 +1140,10 @@ class AutoReviewStore:
                 ),
             )
         return work_id
+
+    def delete_standalone_work(self, work_id: str) -> None:
+        with self._cursor() as cur:
+            cur.execute("DELETE FROM auto_review_work WHERE id = ? AND request_id = ''", (work_id,))
 
     def work_for_request(self, request_id: str) -> list[AutoReviewWork]:
         """Seat calls for one head, oldest first."""
@@ -1159,8 +1173,7 @@ class AutoReviewStore:
         with self._cursor() as cur:
             cur.execute(
                 f"SELECT {_WORK_COLUMNS} FROM auto_review_work WHERE state = 'pending' "
-                "AND deadline_at >= ? AND EXISTS (SELECT 1 FROM auto_review_requests r "
-                "WHERE r.id = auto_review_work.request_id AND r.state = 'running') "
+                f"AND deadline_at >= ? AND {_WORK_ACTIVE}"
                 + exclusions
                 + "ORDER BY created_at, id LIMIT 1",
                 (time.time(), *exclude),
@@ -1224,8 +1237,7 @@ class AutoReviewStore:
                     skip = "AND id NOT IN (" + ",".join("?" for _ in skipped) + ") "
                 cur.execute(
                     f"SELECT {_WORK_COLUMNS} FROM auto_review_work WHERE state = 'pending' "  # noqa: S608
-                    "AND deadline_at >= ? AND EXISTS (SELECT 1 FROM auto_review_requests r "
-                    "WHERE r.id = auto_review_work.request_id AND r.state = 'running') "
+                    f"AND deadline_at >= ? AND {_WORK_ACTIVE}"
                     "AND (claim_owner = '' OR claim_owner = ? OR claim_expires_at < ?) "
                     "AND NOT EXISTS (SELECT 1 FROM auto_review_seat_owners o "
                     "JOIN auto_review_workers w ON w.id = o.worker "
@@ -1256,11 +1268,12 @@ class AutoReviewStore:
                 if cur.rowcount != 1:
                     skipped.append(work.id)
                     continue
-                cur.execute(
-                    "INSERT INTO auto_review_seat_owners (request_id, worker) VALUES (?, ?) "
-                    "ON CONFLICT (request_id) DO UPDATE SET worker = excluded.worker",
-                    (work.request_id, worker),
-                )
+                if work.request_id:
+                    cur.execute(
+                        "INSERT INTO auto_review_seat_owners (request_id, worker) VALUES (?, ?) "
+                        "ON CONFLICT (request_id) DO UPDATE SET worker = excluded.worker",
+                        (work.request_id, worker),
+                    )
                 return work
         return None
 
@@ -1304,8 +1317,7 @@ class AutoReviewStore:
                 "UPDATE auto_review_work SET state = ?, text = ?, actual_model = ?, "
                 "error_code = ?, conversation_json = ? WHERE id = ? AND state = 'pending' "
                 "AND deadline_at >= ? AND (claim_owner = '' OR claim_owner = ?) "
-                "AND EXISTS (SELECT 1 FROM auto_review_requests r "
-                "WHERE r.id = auto_review_work.request_id AND r.state = 'running')",
+                f"AND {_WORK_ACTIVE}",
                 (new_state, text, actual_model, error_code, payload, work_id, now_ok, worker),
             )
             accepted = cur.rowcount == 1
