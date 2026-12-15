@@ -1080,8 +1080,80 @@ def test_reattribute_leaves_records_it_cannot_verify(setup, monkeypatch):
     out = _reattribute(registry, _bundle(tmp_path / "new", sources), apply=True)
     assert out["AFFECTED_ROWS"] == 0
     assert out["counts"]["transcripts_unmatched"] == 1
+    assert out["counts"]["revisions_unreproduced"] == 1
+    # The record cites the session, so it is checked and reported, not skipped.
     [row] = _decisions(registry).values()
-    assert row["author_kind"] == "human"
+    assert out["counts"]["records_checked"] == out["counts"]["records_unverified"] == 1
+    assert out["unverified"] == [{"id": row["id"], "reason": "revision_not_reproduced"}]
+    assert (row["author_kind"], row["authority_tier"], row["decision_revision"]) == (
+        "human",
+        "explicit_human",
+        1,
+    )
+
+
+@pytest.mark.parametrize("grown", [False, True])
+def test_reattribute_checks_records_a_bundle_from_another_folder_reproduces(
+    setup, monkeypatch, grown
+):
+    """A source id names its export folder; a later bundle from another folder still matches."""
+    from mira.registry.session_history import BundleFile
+
+    tmp_path, _, registry, _, _, _ = setup
+    box = tmp_path / "box" / "sessions"
+    stage = tmp_path / "stage" / "sessions"
+    box.mkdir(parents=True)
+    stage.mkdir(parents=True)
+    events = [
+        {"type": "user", "origin": "human", "content": "We decided the brief is binding."},
+        {"type": "user", "origin": "human", "content": "We decided the owner can approve."},
+        {
+            "type": "user",
+            "origin": "human",
+            "content": HANDOFF + "\n\nWe decided the handoff is binding.",
+        },
+    ]
+    _write_events(box / "sample.jsonl", events, spawnedBy="parent-session")
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", box), OpeningClassifier()).run(apply=True)
+    rows = _decisions(registry)
+    assert {row["author_kind"] for row in rows.values()} == {"human"}
+    # Each record cites its session event revision: session:<id>#ev_<revision>:<start>-<end>.
+    assert all(row["source_url"].startswith("session:session-id#ev_") for row in rows.values())
+
+    if grown:
+        events = [*events, {"type": "user", "origin": "human", "content": "Thanks."}]
+    _write_events(stage / "sample.jsonl", events, spawnedBy="parent-session")
+    bundle = _bundle(tmp_path / "new", stage)
+    stored = {
+        source_id.split("/")[1]
+        for (source_id,) in registry.db.execute(
+            "SELECT source_id FROM registry_source_revisions WHERE source_type = 'transcript'"
+        )
+    }
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    assert stored.isdisjoint(entry["source_id"].split("/")[0] for entry in manifest["files"])
+
+    out = _reattribute(registry, bundle, apply=True)
+    assert out["counts"]["transcripts_unmatched"] == 0
+    assert (out["counts"]["revisions_matched"], out["counts"]["records_checked"]) == (1, 3)
+    assert dict(out["by_rule"]) == {"spawn_brief": 1, "relay_directive": 1}
+    assert out["counts"]["records_kept_human"] == 1
+    assert out["unverified"] == []
+    rows = _decisions(registry)
+    for body in ("We decided the brief is binding.", "We decided the handoff is binding."):
+        assert (rows[body]["author_kind"], rows[body]["authority_tier"]) == (
+            "agent",
+            "agent_authored",
+        )
+    owner = rows["We decided the owner can approve."]
+    assert (owner["author_kind"], owner["authority_tier"], owner["decision_revision"]) == (
+        "human",
+        "explicit_human",
+        1,
+    )
+    assert _reattribute(registry, bundle, apply=True)["AFFECTED_ROWS"] == 0
 
 
 def test_cli_reattribute_dry_run_reads_only_and_apply_writes(setup, monkeypatch, capsys):

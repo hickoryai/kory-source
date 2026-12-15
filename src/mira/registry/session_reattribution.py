@@ -15,7 +15,14 @@ A record is relabelled only when all of these hold:
   reproduces exactly (same sha256), inside one event;
 - the current rule says no person wrote any of those quotes.
 
-Anything else is counted and left as it is. A relabelled record gets what the
+A transcript's source id names the folder it was exported from
+(``<root name>-<hash of the root path>/<file>``), and a later bundle may come
+from another folder. So stored revisions are found by session file under any
+root of the same user and system; the text check above is the evidence.
+
+Anything else is counted and left as it is. A person's record that cites a
+stored revision of one of the bundle's sessions but cannot be verified is
+listed in ``unverified`` with its reason. A relabelled record gets what the
 importer writes for agent text (an agent author at the ``agent_authored``
 tier), a ``reattributed`` lifecycle version, and an automation author
 attribution. A person can take one back with ``confirm``. The report lists each
@@ -26,7 +33,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from mira.registry import wording
@@ -34,6 +41,7 @@ from mira.registry.access import AccessContext
 from mira.registry.provenance import sha256_text
 from mira.registry.session_history import (
     EMPTY_TEXT_SHA256,
+    SYSTEMS,
     BundleFile,
     SessionHistoryImporter,
     _is_answer,
@@ -51,6 +59,7 @@ RULES = {
 }
 _PREVIOUS = ("author_kind", "author", "decided_by", "authority_tier", "basis", "model")
 _CHUNK = 500
+UNVERIFIED = "unverified:"
 
 
 def _marks(values: list) -> str:
@@ -67,10 +76,12 @@ class SessionReattribution:
         policy = importer._policy()
         namespace = digest(_json_bytes([policy.corpus_id, importer.user]))
         files, _, _, _ = importer._load(namespace)
+        sessions = self._stored_sessions(namespace)
         counts: Counter[str] = Counter(
             transcripts_in_bundle=0,
             transcripts_unmatched=0,
             revisions_matched=0,
+            revisions_unreproduced=0,
             records_checked=0,
             records_kept_human=0,
             records_unverified=0,
@@ -79,6 +90,8 @@ class SessionReattribution:
         )
         rules: Counter[str] = Counter()
         changes: list[dict] = []
+        unverified: dict[str, str] = {}
+        seen: set[str] = set()
         for entry in files:
             if (
                 entry.source_type != "transcript"
@@ -88,16 +101,24 @@ class SessionReattribution:
                 continue
             counts["transcripts_in_bundle"] += 1
             file = BundleFile.load(importer.bundle, entry, namespace=namespace)
-            stored = self._stored_prefixes(file)
+            candidates = sessions.get((entry.system, PurePosixPath(entry.source_id).name), [])
+            stored, unreproduced = self._stored_prefixes(file, candidates)
             if not stored:
                 counts["transcripts_unmatched"] += 1
-                continue
             counts["revisions_matched"] += len(stored)
-            for oid in self._person_records(stored):
+            counts["revisions_unreproduced"] += len(unreproduced)
+            for oid in self._person_records(stored | unreproduced):
+                if oid in seen:
+                    continue
+                seen.add(oid)
                 counts["records_checked"] += 1
                 verdict = self._verdict(file, stored, oid)
-                if verdict in ("kept_human", "unverified"):
-                    counts[f"records_{verdict}"] += 1
+                if verdict == "kept_human":
+                    counts["records_kept_human"] += 1
+                    continue
+                if verdict.startswith(UNVERIFIED):
+                    counts["records_unverified"] += 1
+                    unverified[oid] = verdict.removeprefix(UNVERIFIED)
                     continue
                 change = self._relabel(oid, verdict, apply=apply)
                 if change is None:
@@ -112,30 +133,61 @@ class SessionReattribution:
             "by_rule": rules,
             "AFFECTED_ROWS": len(changes),
             "changes": changes,
+            "unverified": [{"id": oid, "reason": unverified[oid]} for oid in sorted(unverified)],
         }
 
-    def _stored_prefixes(self, file: BundleFile) -> set[str]:
-        """Evidence ids of the stored revisions this transcript's text starts with.
+    def _stored_sessions(self, namespace: str) -> dict[tuple[str, str], list[str]]:
+        """Stored transcript revision ids of this user, by system and session file name.
+
+        A source id is ``<namespace>/<root id>/<file>``, and the root id hashes the
+        folder the bundle was exported from. The same session exported from another
+        folder has another root id, so a session is matched by its file name under
+        any root. Answer files (``<file>/answers/<digest>``) have more parts and are
+        left out.
+        """
+        # The namespace is a hex digest, so it holds no LIKE wildcard.
+        rows = self.registry.db.execute(
+            "SELECT evidence_id, source_system, source_id FROM registry_source_revisions"
+            f" WHERE source_system IN ({_marks(SYSTEMS)})"  # noqa: S608
+            " AND source_type = 'transcript' AND source_id LIKE ?",
+            (*SYSTEMS, f"{namespace}/%"),
+        )
+        found: dict[tuple[str, str], list[str]] = {}
+        for evidence_id, system, source_id in rows:
+            parts = PurePosixPath(source_id).parts
+            if len(parts) == 3 and parts[0] == namespace:
+                found.setdefault((system, parts[2]), []).append(evidence_id)
+        return found
+
+    def _stored_prefixes(
+        self, file: BundleFile, candidates: list[str]
+    ) -> tuple[set[str], set[str]]:
+        """The session's stored revisions this transcript's text starts with, and the rest.
 
         A growing transcript is stored once per revision. Each revision's text is a
-        prefix of the latest, so event offsets in it match the bundle's.
+        prefix of the latest, so event offsets in it match the bundle's. A revision
+        the bundle does not reproduce is returned second, so its records are reported.
         """
-        rev = file.revision
-        text = rev.original_text
-        # Compared in Python: MySQL's LENGTH counts bytes, not characters.
-        rows = self.registry.db.execute(
-            "SELECT evidence_id, content_sha256, original_text"
-            " FROM registry_source_revisions WHERE source_system = ?"
-            " AND source_type = 'transcript' AND source_id = ?",
-            (rev.source_system, rev.source_id),
-        )
-        return {
-            evidence_id
-            for evidence_id, checksum, stored_text in rows
-            if stored_text is not None
-            and text.startswith(stored_text)
-            and sha256_text(stored_text) == checksum
-        }
+        text = file.revision.original_text
+        matched: set[str] = set()
+        rest: set[str] = set()
+        for start in range(0, len(candidates), _CHUNK):
+            batch = candidates[start : start + _CHUNK]
+            # Compared in Python: MySQL's LENGTH counts bytes, not characters.
+            for evidence_id, checksum, stored_text in self.registry.db.execute(
+                "SELECT evidence_id, content_sha256, original_text"
+                f" FROM registry_source_revisions WHERE evidence_id IN ({_marks(batch)})",  # noqa: S608
+                batch,
+            ):
+                if (
+                    stored_text is not None
+                    and text.startswith(stored_text)
+                    and sha256_text(stored_text) == checksum
+                ):
+                    matched.add(evidence_id)
+                else:
+                    rest.add(evidence_id)
+        return matched, rest
 
     def _person_records(self, stored: set[str]) -> list[str]:
         ids = sorted(stored)
@@ -155,14 +207,14 @@ class SessionReattribution:
         return sorted(found)
 
     def _verdict(self, file: BundleFile, stored: set[str], oid: str) -> str:
-        """``kept_human``, ``unverified``, or the rule that makes every quote agent text."""
+        """``kept_human``, ``unverified:<reason>``, or the rule that makes every quote agent text."""
         rows = self.registry.db.execute(
             "SELECT evidence_id, evidence_role, quote, quote_start, quote_end"
             " FROM registry_decision_evidence WHERE object_id = ? ORDER BY quote_start",
             (oid,),
         )
         if not rows:
-            return "unverified"
+            return UNVERIFIED + "no_evidence"
         text = file.revision.original_text
         rule = ""
         for evidence_id, role, quote, start, end in rows:
@@ -171,14 +223,16 @@ class SessionReattribution:
                 (s for s in file.spans if s.start <= start < end <= s.end),
                 None,
             )
-            if evidence_id not in stored or span is None or text[start:end] != quote:
-                return "unverified"
+            if evidence_id not in stored:
+                return UNVERIFIED + "revision_not_reproduced"
+            if span is None or text[start:end] != quote:
+                return UNVERIFIED + "quote_mismatch"
             author = file.author(span)
             if author.values.get("actor_kind") == "human":
                 return "kept_human"
             found = RULES.get(author.states.get("actor_kind", {}).get("pointer", ""))
             if not found:
-                return "unverified"
+                return UNVERIFIED + "rule_unknown"
             if role == "statement" or not rule:
                 rule = found
         return rule
