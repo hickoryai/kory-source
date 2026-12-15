@@ -114,15 +114,19 @@ Both tools return `{id, state, pending_work, decision_check}` for a job.
 `state` is `running` or `succeeded`. Every work item is
 `{work_id, prompt, model, timeout_seconds}`. Run the prompt as provided and
 send its JSON output as the answer's `text`. The prompt specifies a verdict
-for each decision ID, including compatible decisions. The work deadline is
-60 seconds from submission and `timeout_seconds` is the time remaining.
-An unknown or unauthorized job produces an MCP tool error.
+for each decision ID, including compatible decisions. Each newly accepted
+answer restarts the 60-second inactivity timeout for all pending work.
+`timeout_seconds` is the time remaining for that item. Polls and duplicate
+answers do not extend it. An unknown or unauthorized job produces an MCP tool
+error.
 
 A completed job has an empty `pending_work` array and a `decision_check` of
 `{status, reason, checked, chain_trusted, contradictions}`. While work is
 pending, `decision_check` is null. Invalid session evidence on submission
 returns the check object directly with `status: not_run` and
-`chain_trusted: false`.
+`chain_trusted: false`. The reply carrying the final result closes the job.
+The registry deletes the submitted text and answers when returning that reply,
+or on the next valid submission if the job timed out without a final poll.
 
 Decisions are grouped into prompts by size. Long text is split into
 overlapping parts, and each part is compared with every decision batch.

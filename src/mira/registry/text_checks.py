@@ -112,6 +112,27 @@ def _verified_person(actor: Actor, evidence: Evidence | None) -> str:
     return person if not actor_person or actor_person == person else ""
 
 
+def _delete_jobs(reg: Registry, job_ids: list[str]) -> None:
+    # Batch the cleanup statements within the database's parameter budget.
+    for start in range(0, len(job_ids), 500):
+        ids = tuple(job_ids[start : start + 500])
+        slots = ", ".join("?" for _ in ids)
+        reg.db.execute(f"DELETE FROM registry_text_check_answers WHERE job_id IN ({slots})", ids)  # noqa: S608
+        reg.db.execute(f"DELETE FROM registry_text_checks WHERE id IN ({slots})", ids)  # noqa: S608
+
+
+def _prune_expired_jobs(reg: Registry) -> None:
+    # Lock the same rows as completion. A concurrent answer may have renewed
+    # an expired-looking deadline by the time this transaction gets the lock.
+    with reg.db.transaction():
+        lock = " FOR UPDATE" if reg.db.server else ""
+        expired = reg.db.execute(
+            "SELECT id FROM registry_text_checks WHERE deadline_at <= ? ORDER BY id" + lock,
+            (time.time(),),
+        )
+        _delete_jobs(reg, [job_id for (job_id,) in expired])
+
+
 def submit(
     reg: Registry, args: dict, actor: Actor, evidence: Evidence | None, access: AccessContext
 ) -> dict:
@@ -128,6 +149,7 @@ def submit(
     if not reg.db.can_write:
         return _decision_check(reason="review_execution_unavailable")
 
+    _prune_expired_jobs(reg)
     sessions = tuple(
         dict.fromkeys((evidence.session, *(event.session for event in evidence.events)))
     )
@@ -140,14 +162,18 @@ def submit(
         "decisions": {row["id"]: [row["author"], row["source_url"]] for row in candidates},
     }
     job_id = "txt_" + uuid.uuid4().hex
-    encoded = json.dumps(payload)
-    deadline = time.time() + WORK_TIMEOUT_SECONDS
+    encoded = json.dumps(payload) if candidates else ""
+    now = time.time()
+    deadline = now + WORK_TIMEOUT_SECONDS
+    if not candidates:
+        return _view(reg, actor, job_id, deadline, payload, {}, now=now)
+
     reg.db.execute(
         "INSERT INTO registry_text_checks (id, principal, person, session, access_key, "
         "deadline_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (job_id, actor.sub, person, evidence.session, access.cache_key, deadline, encoded),
     )
-    return _view(reg, actor, job_id, deadline, payload, {}, now=time.time())
+    return _view(reg, actor, job_id, deadline, payload, {}, now=now)
 
 
 def _verdicts(raw: str, part: str, batch: dict[str, str]) -> dict:
@@ -202,13 +228,13 @@ def work(
     if not isinstance(job_id, str) or evidence is None or not person:
         raise NotFound("no such text check")
     rows = reg.db.execute(
-        "SELECT deadline_at, payload FROM registry_text_checks WHERE id = ? "
+        "SELECT payload FROM registry_text_checks WHERE id = ? "
         "AND principal = ? AND person = ? AND session = ? AND access_key = ?",
         (job_id, actor.sub, person, evidence.session, access.cache_key),
     )
     if not rows:
         raise NotFound("no such text check")
-    [(deadline, encoded)] = rows
+    [(encoded,)] = rows
     payload = json.loads(encoded)
     try:
         messages = _ANSWERS.validate_python(args.get("answers", []), strict=True)
@@ -218,15 +244,24 @@ def work(
     # Serialize completion and observation for this job. In particular, a
     # poll that sees a timeout cannot be followed by a newly accepted answer.
     with reg.db.transaction():
-        if reg.db.server:
-            reg.db.execute("SELECT id FROM registry_text_checks WHERE id = ? FOR UPDATE", (job_id,))
+        lock = " FOR UPDATE" if reg.db.server else ""
+        deadlines = reg.db.execute(
+            "SELECT deadline_at FROM registry_text_checks WHERE id = ?" + lock, (job_id,)
+        )
+        if not deadlines:
+            raise NotFound("no such text check")
+        [(deadline,)] = deadlines
         now = time.time()
+        accepted = False
         if now < deadline:
             for work_id, encoded_answer in prepared:
-                reg.db.execute(
-                    "INSERT INTO registry_text_check_answers (job_id, work_id, answer) "
-                    "VALUES (?, ?, ?) ON CONFLICT (job_id, work_id) DO NOTHING",
-                    (job_id, work_id, encoded_answer),
+                accepted |= (
+                    reg.db.execute_rowcount(
+                        "INSERT INTO registry_text_check_answers (job_id, work_id, answer) "
+                        "VALUES (?, ?, ?) ON CONFLICT (job_id, work_id) DO NOTHING",
+                        (job_id, work_id, encoded_answer),
+                    )
+                    > 0
                 )
         answers = {
             work_id: json.loads(answer)
@@ -235,6 +270,17 @@ def work(
                 (job_id,),
             )
         }
+        work_count = len(payload["parts"]) * len(payload["batches"])
+        if now >= deadline or len(answers) == work_count:
+            result = _view(reg, actor, job_id, deadline, payload, answers, now=now)
+            _delete_jobs(reg, [job_id])
+            return result
+        if accepted:
+            now = time.time()
+            deadline = now + WORK_TIMEOUT_SECONDS
+            reg.db.execute(
+                "UPDATE registry_text_checks SET deadline_at = ? WHERE id = ?", (deadline, job_id)
+            )
     return _view(reg, actor, job_id, deadline, payload, answers, now=now)
 
 

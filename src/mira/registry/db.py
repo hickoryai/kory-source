@@ -195,6 +195,8 @@ SCHEMA = [
         payload TEXT NOT NULL
     )
     """,
+    "CREATE INDEX IF NOT EXISTS registry_text_checks_deadline "
+    "ON registry_text_checks (deadline_at)",
     """
     CREATE TABLE IF NOT EXISTS registry_text_check_answers (
         job_id TEXT NOT NULL,

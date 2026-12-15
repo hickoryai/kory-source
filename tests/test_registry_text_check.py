@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 
 import pytest
 
-from mira.registry import Actor
+from mira.registry import Actor, text_checks
 from mira.registry.access import DENIED, AccessContext
 from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import Evidence
@@ -183,3 +184,75 @@ def test_reports_empty_scope(reg):
         "no_owner_decisions",
         0,
     )
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = Mock(return_value=1_000)
+    monkeypatch.setattr(text_checks, "time", Mock(time=clock))
+    # Exercise independent decision batches with a small synthetic corpus.
+    monkeypatch.setattr(text_checks, "_DECISION_BATCH_BYTES", 240)
+    return clock
+
+
+def compatible(item):
+    return respond(item, {key: {"relation": "none"} for key in prompt(item)["decisions"]})
+
+
+async def test_text_check_can_run_across_multiple_inactivity_windows(reg, clock):
+    decisions = [await record(reg) for _ in range(12)]
+    job = start(reg)
+    initial_time = clock.return_value
+    work_items = job["pending_work"]
+    assert len(work_items) > 2
+    for item in work_items:
+        clock.return_value += 30
+        job = complete(reg, job, [compatible(item)])
+        assert all(
+            pending["timeout_seconds"] == text_checks.WORK_TIMEOUT_SECONDS
+            for pending in job["pending_work"]
+        )
+    assert clock.return_value - initial_time > text_checks.WORK_TIMEOUT_SECONDS
+    assert job["decision_check"]["status"] == "ran"
+    assert job["decision_check"]["checked"] == len(decisions)
+    assert not reg.db.execute("SELECT id FROM registry_text_checks")
+    assert not reg.db.execute("SELECT work_id FROM registry_text_check_answers")
+
+
+async def test_duplicate_answer_and_poll_do_not_extend_inactivity_window(reg, clock):
+    for _ in range(4):
+        await record(reg)
+    job = start(reg)
+    first, second, *_ = job["pending_work"]
+    clock.return_value += 30
+    job = complete(reg, job, [compatible(first)])
+    clock.return_value += 50
+    job = complete(reg, job, [compatible(first)])
+    assert job["pending_work"][0]["timeout_seconds"] == 10
+    clock.return_value += 9
+    job = complete(reg, job, [])
+    assert job["pending_work"][0]["timeout_seconds"] == 1
+    clock.return_value += 1
+    done = complete(reg, job, [])
+    assert done["decision_check"]["status"] == "not_run"
+    assert done["decision_check"]["reason"] == "judge_timeout"
+    with pytest.raises(text_checks.NotFound, match="no such text check"):
+        complete(reg, job, [compatible(second)])
+
+
+async def test_next_submission_removes_abandoned_jobs_and_answers(reg, clock):
+    for _ in range(4):
+        await record(reg)
+    abandoned = start(reg)
+    [first, *_] = abandoned["pending_work"]
+    assert complete(reg, abandoned, [compatible(first)])["state"] == "running"
+    clock.return_value += 30
+    active = start(reg)
+
+    clock.return_value += 30
+    new = start(reg)
+    assert set(reg.db.execute("SELECT id FROM registry_text_checks")) == {
+        (active["id"],),
+        (new["id"],),
+    }
+    assert not reg.db.execute("SELECT work_id FROM registry_text_check_answers")

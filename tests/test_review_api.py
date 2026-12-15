@@ -1567,10 +1567,14 @@ def test_text_check_timeout(env, text_registry, monkeypatch, client_reports_time
             clock.return_value += text_checks.WORK_TIMEOUT_SECONDS + 1
             answers = []
         done = _work_text(client, tok, evidence, job, answers)["structuredContent"]
-        late = _work_text(client, tok, evidence, job, [_answer_text(item, "dec_late")])[
-            "structuredContent"
-        ]
-        assert late == done
+        late = _work_text(client, tok, evidence, job, [_answer_text(item, "dec_late")])
+        assert late["isError"]
+        assert not text_registry.db.execute(
+            "SELECT id FROM registry_text_checks WHERE id = ?", (job,)
+        )
+        assert not text_registry.db.execute(
+            "SELECT work_id FROM registry_text_check_answers WHERE job_id = ?", (job,)
+        )
     assert done["state"] == "succeeded"
     check = done["decision_check"]
     assert (check["status"], check["checked"]) == ("not_run", 0)
