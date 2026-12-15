@@ -182,6 +182,21 @@ def test_the_owner_still_answers_a_conflict_on_their_own_session_record(setup): 
         registry.resolve_conflict(row["id"], "keep", owner, rp.operator())
 
 
+def test_a_person_who_confirmed_a_session_record_still_cannot_answer_its_conflict(setup):  # noqa: F811
+    tmp_path, _, registry, sources, transcript, _ = setup
+    row = _import(tmp_path, registry, sources, transcript)
+    # An agent's text from the session (as reattribute leaves it), taken by the owner.
+    registry.db.execute(
+        "UPDATE registry_decisions SET author_kind = 'agent', authority_tier = 'agent_authored',"
+        " author = '', decided_by = '' WHERE id = ?",
+        (row["id"],),
+    )
+    owner = Actor("human", USER)
+    registry.confirm(row["id"], owner, rp.operator())
+    with pytest.raises(Forbidden, match="author of a record"):
+        registry.resolve_conflict(row["id"], "keep", owner, rp.operator())
+
+
 def test_a_dashboard_author_still_cannot_answer_their_own_records_conflict(setup):  # noqa: F811
     _, _, registry, *_ = setup
     person = Actor("human", USER)
