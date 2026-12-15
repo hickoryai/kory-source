@@ -1115,6 +1115,9 @@ async def test_put_decision_conflict_check_outside_review_job(
     if mode == "server":
         assert result["conflicts"][0]["existing_id"] == old["object"]["id"]
         assert result["conflicts"][0]["relation"] == "reverses"
+        assert result["conflicts"][0]["existing_title"] == "Use the upper shelf"
+        assert result["judgments"][0]["existing_title"] == "Use the upper shelf"
+        assert private_words not in json.dumps(response["result"])
         assert "conflict_check_reason" not in result
     else:
         assert result["conflicts"] == []
