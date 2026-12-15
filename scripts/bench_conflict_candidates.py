@@ -24,7 +24,28 @@ from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
 from mira.registry.service import _WRITE_CHECK_SECONDS, Registry
 
-_WORDS = ["export", "ledger", "payments", "nightly", "gateway", "cache", "retry", "queue", "schema", "review", "release", "deploy", "branch", "token", "session", "import", "label", "owner", "budget", "index"]
+_WORDS = [
+    "export",
+    "ledger",
+    "payments",
+    "nightly",
+    "gateway",
+    "cache",
+    "retry",
+    "queue",
+    "schema",
+    "review",
+    "release",
+    "deploy",
+    "branch",
+    "token",
+    "session",
+    "import",
+    "label",
+    "owner",
+    "budget",
+    "index",
+]
 
 
 def _fill(url: str, records: int, humans: int) -> None:
