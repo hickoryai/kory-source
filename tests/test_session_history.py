@@ -1131,6 +1131,14 @@ def test_reattribute_matches_non_ascii_transcripts(setup, monkeypatch):
     bundle = _old_import(
         registry, tmp_path, sources, transcript, monkeypatch, "We decided — “café” first."
     )
+    execute = registry.db.execute
+
+    def mysql_length(sql, *args, **kwargs):
+        # SQLite counts characters; MySQL's LENGTH counts bytes. Count bytes here.
+        sql = sql.replace("LENGTH(original_text)", "LENGTH(CAST(original_text AS BLOB))")
+        return execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(registry.db, "execute", mysql_length)
     out = _reattribute(registry, bundle, apply=True)
     assert (out["counts"]["revisions_matched"], out["AFFECTED_ROWS"]) == (1, 1)
 
