@@ -121,7 +121,10 @@ def test_the_agent_label_and_person_name_match_the_dashboards_word_for_word():
     script = (
         "const m = await import(process.argv[1]);"
         "const [labels, names] = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
-        "console.log(JSON.stringify([labels.map(m.agentName), names.map(m.personName)]));"
+        "const agent = {author_kind: 'agent', authority_tier: 'agent_authored',"
+        " agent_attribution: labels[0]};"
+        "const deciders = names.map((d) => m.decidedBy({...agent, decided_by: d}));"
+        "console.log(JSON.stringify([labels.map(m.agentName), names.map(m.personName), deciders]));"
     )
     proc = subprocess.run(
         [node, "--input-type=commonjs", "-e", f"(async () => {{ {script} }})()", str(WHO_TS)],
@@ -131,7 +134,9 @@ def test_the_agent_label_and_person_name_match_the_dashboards_word_for_word():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    labels, names = json.loads(proc.stdout)
+    labels, names, deciders = json.loads(proc.stdout)
+    # An agent's record with no decider, or only its session id, reads as the agent.
+    assert deciders == [labels[0]] * 4 + [USER, "Ada Example"]
     assert labels == [agent_name(case) for case in LABEL_CASES]
     person = {"author_kind": "human", "authority_tier": "explicit_human"}
     assert names == [compact_results.who({**person, "author": n})["name"] for n in NAME_CASES]
@@ -328,3 +333,25 @@ def test_author_names_cli_defaults_to_a_dry_run(setup, monkeypatch, capsys):  # 
     out = json.loads(capsys.readouterr().out)
     assert (out["apply"], out["AFFECTED_ROWS"]) == (False, 1)
     assert registry.get(row["id"])["author"] == SESSION
+
+
+def test_author_names_cli_apply_writes_through_the_process_registry(setup, monkeypatch, capsys):  # noqa: F811
+    import mira.registry as registry_module
+    from mira.registry.session_history import main
+
+    tmp_path, path, registry, sources, transcript, _ = setup
+    row = _import(tmp_path, registry, sources, transcript)
+    _as_before_the_fix(registry, row["id"], SESSION)
+    # Nothing set the process registry: --apply opens it from the configured location.
+    registry_module.set_registry(None)
+    monkeypatch.setattr(registry_module, "default_location", lambda: (None, str(path)))
+    try:
+        assert main(["author-names", "--apply"]) == 0
+    finally:
+        opened = registry_module.get_registry(create=False)
+        registry_module.set_registry(None)
+        if opened is not None:
+            opened.db.close()
+    out = json.loads(capsys.readouterr().out)
+    assert (out["apply"], out["AFFECTED_ROWS"]) == (True, 1)
+    assert registry.get(row["id"])["author"] == USER

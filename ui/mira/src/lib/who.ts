@@ -53,8 +53,10 @@ export function decidedBy(
   obj: Pick<RegistryObject, "author_kind" | "author" | "authority_tier" | "agent_attribution" | "decided_by">,
 ): string {
   const who = whoOf(obj)
-  if (!obj.decided_by && who.kind === "agent") return who.name
-  return personName(obj.decided_by)
+  const name = personName(obj.decided_by)
+  // An agent's own record stores no decider, or (older records) its session id.
+  if (who.kind === "agent" && name === UNNAMED_PERSON) return who.name
+  return name
 }
 
 /** One or two capital letters for an avatar: "Jordan Patel" → "JP", "pat.lee@x" → "PL". */
