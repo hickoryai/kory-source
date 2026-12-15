@@ -1186,6 +1186,53 @@ async def test_write_conflict_judges_share_process_capacity(env, caplog):
     assert "count=0 outcome=capacity_exhausted duration_s=0" in caplog.text
 
 
+async def test_decision_write_waiting_for_search_snapshot_keeps_event_loop_responsive(env):
+    import threading
+
+    from mira.registry import Actor
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
+
+    reg = Registry(RegistryDB(path=str(env["tmp"] / "registry.db")))
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    snapshot_ended = threading.Event()
+
+    def hold_search_snapshot():
+        with reg.db.transaction(snapshot=True):
+            loop.call_soon_threadsafe(started.set)
+            # Bound the wait so a regression cannot deadlock the test.
+            release.wait(timeout=2)
+        snapshot_ended.set()
+
+    search = asyncio.create_task(asyncio.to_thread(hold_search_snapshot))
+    write = None
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        write = asyncio.create_task(
+            reg.put_object(
+                {
+                    "repo": "example/widget",
+                    "session": "example-session",
+                    "branch": "feature",
+                    "title": "Use the lower shelf",
+                },
+                Actor("agent", "example-agent"),
+            )
+        )
+        await asyncio.sleep(0)
+        assert not snapshot_ended.is_set()
+        assert not write.done()
+    finally:
+        release.set()
+        await search
+        if write is not None:
+            result = await write
+
+    assert result["conflict_check"] == "done"
+
+
 async def test_standalone_decision_uses_review_worker_with_default_model_config(
     env, monkeypatch, caplog
 ):

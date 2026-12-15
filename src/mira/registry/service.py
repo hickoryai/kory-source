@@ -23,9 +23,11 @@ import secrets
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from threading import BoundedSemaphore
-from typing import Any
+from typing import Any, TypeVar
 
 from mira.exceptions import LLMError
 from mira.registry import access as _access
@@ -134,6 +136,10 @@ _CALLER_BASES = ("statement", "repository_analysis")
 _OPEN_CHECKS = ("pending", "partial", "failed")
 # Admission is shared across registries and event loops. Writes never queue.
 _write_judge_slots = BoundedSemaphore(2)
+# Writes waiting for a registry snapshot must leave the shared executor free
+# for unrelated HTTP and MCP work.
+_decision_db_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="decision-db")
+_T = TypeVar("_T")
 _JUDGE_ERROR_REASONS = {
     "seat_provider_unconfigured": "no_model_available",
     "kory_timeout": "timeout",
@@ -142,6 +148,14 @@ _JUDGE_ERROR_REASONS = {
     "kory_empty_response": "unreadable_answer",
     "codex_empty_response": "unreadable_answer",
 }
+
+
+async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
+    return await asyncio.get_running_loop().run_in_executor(
+        _decision_db_executor, copy_context().run, fn, *args
+    )
+
+
 # Who made a claim, for the dashboard filter. A person is a human author at the
 # explicit_human tier. An agent author or an agent_authored tier is an agent. Any
 # other pairing is unknown, so an agent's record never reads as a person's.
@@ -1225,6 +1239,40 @@ class Registry:
         """
         kind = str(fields.get("kind") or "decision")
         kind = "decision" if kind in LEGACY_CLAIM_KINDS else kind
+        if kind in CLAIM_KINDS:
+            # Search snapshots hold the registry connection lock. A write
+            # waiting for that lock must leave the HTTP event loop available.
+            obj, ignored, existing = await _decision_db_call(
+                self._record_object, kind, fields, actor, evidence, access
+            )
+            judgments, check_reason = await self.check_conflicts(obj["id"], actor, access=access)
+            obj = await _decision_db_call(self.get, obj["id"])
+        else:
+            obj, ignored, existing = self._record_object(kind, fields, actor, evidence, access)
+            if not existing:
+                obj = self.get(obj["id"])
+            judgments, check_reason = [], ""
+        result = {
+            "object": obj,
+            "conflict_check": obj["conflict_check"],
+            "conflicts": [j for j in judgments if j["relation"] != "none"],
+            "judgments": judgments,
+            "ignored_fields": ignored,
+        }
+        if existing:
+            result["existing"] = True
+        if check_reason:
+            result["conflict_check_reason"] = check_reason
+        return result
+
+    def _record_object(
+        self,
+        kind: str,
+        fields: dict,
+        actor: Actor,
+        evidence: Evidence | None,
+        access: AccessContext | None,
+    ) -> tuple[dict, list[str], bool]:
         if kind not in KINDS or kind in IMPORT_ONLY_KINDS:
             raise RegistryError(
                 f"kind must be one of {', '.join(k for k in KINDS if k not in IMPORT_ONLY_KINDS)}"
@@ -1248,14 +1296,7 @@ class Registry:
             existing = self._get_direct(key)
             if existing is not None:
                 # One work item per ticket: putting it again returns the one there.
-                return {
-                    "object": existing,
-                    "conflict_check": existing["conflict_check"],
-                    "conflicts": [],
-                    "judgments": [],
-                    "ignored_fields": sorted(k for k in fields if k != "kind"),
-                    "existing": True,
-                }
+                return existing, sorted(k for k in fields if k != "kind"), True
             obj = self._blank(kind, actor, object_id=key)
         else:
             obj = self._blank(kind, actor)
@@ -1304,25 +1345,7 @@ class Registry:
         self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
         for anchor in fields.get("anchors") or []:
             self.link_anchor(obj["id"], anchor, actor)
-
-        judgments: list[dict] = []
-        check_reason = ""
-        if kind in CLAIM_KINDS:
-            judgments, check_reason = await self.check_conflicts(obj["id"], actor, access=access)
-            if obj["ticket"]:
-                # A decision recorded on a ticket follows the ticket's pull request.
-                self.follow_tickets_of([obj["id"]])
-        obj = self.get(obj["id"])
-        result = {
-            "object": obj,
-            "conflict_check": obj["conflict_check"],
-            "conflicts": [j for j in judgments if j["relation"] != "none"],
-            "judgments": judgments,
-            "ignored_fields": ignored,
-        }
-        if check_reason:
-            result["conflict_check_reason"] = check_reason
-        return result
+        return obj, ignored, False
 
     def _validate(self, obj: dict) -> None:
         if not str(obj["title"]).strip():
@@ -1782,13 +1805,15 @@ class Registry:
     async def check_conflicts(
         self, object_id: str, actor: Actor, *, access: AccessContext | None = None
     ) -> tuple[list[dict], str]:
-        obj = self.get(object_id)
-        candidates, remainder = self.conflict_candidates(obj, access)
+        obj = await _decision_db_call(self.get, object_id)
+        candidates, remainder = await _decision_db_call(self.conflict_candidates, obj, access)
         if not candidates:
-            self._set_conflict_check(object_id, "partial" if remainder else "done")
+            await _decision_db_call(
+                self._set_conflict_check, object_id, "partial" if remainder else "done"
+            )
             return [], ""
         if self.judge is None:
-            self._set_conflict_check(object_id, "failed")
+            await _decision_db_call(self._set_conflict_check, object_id, "failed")
             logger.info("Registry conflict judge count=0 outcome=no_model_available duration_s=0")
             return [], "no_model_available"
         judge = judge_for_write(self.judge)
@@ -1803,7 +1828,9 @@ class Registry:
             started = time.monotonic()
             outcome = "cancelled"
             try:
-                self._record_prompt(str(obj.get("session") or ""), object_id, cand["id"])
+                await _decision_db_call(
+                    self._record_prompt, str(obj.get("session") or ""), object_id, cand["id"]
+                )
                 async with asyncio.timeout(WRITE_JUDGE_TIMEOUT_SECONDS):
                     verdict = await judge(obj, cand)
                 # Write responses have always omitted the model's confidence.
@@ -1839,18 +1866,6 @@ class Registry:
             if reason:
                 break
 
-        for j in judgments:
-            if j["relation"] != "none":
-                self._add_rel(
-                    object_id,
-                    j["existing_id"],
-                    "conflicts_with",
-                    actor,
-                    status="active",
-                    relation=j["relation"],
-                    new_clause=j["new_clause"],
-                    existing_clause=j["existing_clause"],
-                )
         if reason in {"capacity_exhausted", "disabled"}:
             status = "not_run"
         elif reason:
@@ -1859,8 +1874,25 @@ class Registry:
             status, reason = "partial", "candidate_limit"
         else:
             status = "done"
-        self._set_conflict_check(object_id, status)
+        await _decision_db_call(self._save_conflict_check, object_id, actor, judgments, status)
         return judgments, reason
+
+    def _save_conflict_check(
+        self, object_id: str, actor: Actor, judgments: list[dict], status: str
+    ) -> None:
+        for judgment in judgments:
+            if judgment["relation"] != "none":
+                self._add_rel(
+                    object_id,
+                    judgment["existing_id"],
+                    "conflicts_with",
+                    actor,
+                    status="active",
+                    relation=judgment["relation"],
+                    new_clause=judgment["new_clause"],
+                    existing_clause=judgment["existing_clause"],
+                )
+        self._set_conflict_check(object_id, status)
 
     def _set_conflict_check(self, object_id: str, value: str) -> None:
         """Write only the check result onto the current row (the judge may take a while)."""

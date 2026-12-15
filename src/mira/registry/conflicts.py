@@ -7,6 +7,7 @@ enabled local server seat. The judge returns the quoted clause on each side.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -128,7 +129,7 @@ def public_judge(judge: Judge, db: Any = None) -> Judge:
             source = registry.db if registry is not None else None
         if source is None:
             raise ValueError("no registry to read the statements' wording from")
-        new, existing = public_records(source, [new, existing])
+        new, existing = await asyncio.to_thread(public_records, source, [new, existing])
         return await judge(new, existing)
 
     return _judge

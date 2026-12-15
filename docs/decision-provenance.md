@@ -191,6 +191,9 @@ Each write checks up to eight candidates, one at a time, with an eight-second
 budget per call. The write-time judge admits up to two simultaneous calls per
 process and skips additional calls immediately. Standalone seat calls have no
 retries. Service logs record call count, outcome and duration.
+Decision writes and their conflict-check database work run on two dedicated
+threads. Waiting for a search snapshot leaves the HTTP event loop and the
+shared thread pool available to unrelated requests.
 
 `put_decision` stores the decision and returns any completed judgments.
 Capacity skips return `capacity_exhausted`, and the server-seat switch returns
