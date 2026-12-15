@@ -238,9 +238,7 @@ def test_invalid_payloads_are_400(server, keys_file):  # noqa: F811
         assert report(server, token, **bad).status_code == 400, bad
 
 
-async def test_a_reported_merge_time_dates_the_tickets_other_decisions(
-    server, reg, keys_file  # noqa: F811
-):
+async def test_reported_merge_time_dates_other_decisions(server, reg, keys_file):  # noqa: F811
     built = await stated_on_wip(reg, ticket="ABC-1")
     reg.clock.now += 600  # recorded after the merge below, before the report
     late = await stated_on_wip(reg, ticket="ABC-1", branch="feat/late", session="sess-late")
