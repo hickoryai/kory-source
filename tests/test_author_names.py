@@ -159,6 +159,12 @@ def test_mcp_who_reads_the_agent_label_not_its_session_id():
     }
     person = {"author_kind": "human", "authority_tier": "explicit_human", "decided_by": SESSION}
     assert compact_results.who(person) == {"kind": "person", "name": "A person (name not recorded)"}
+    # A session id in one field never hides a name in the other.
+    assert compact_results.who({**person, "author": USER})["name"] == USER
+    # A record of no known kind with only a session id names nobody either.
+    unknown = {"author_kind": "human", "authority_tier": "", "author": SESSION, "decided_by": ""}
+    assert compact_results.who(unknown) == {"kind": "unknown", "name": "Unknown author"}
+    assert compact_results.who({**unknown, "author": USER})["name"] == USER
 
 
 def test_mcp_rows_carry_the_agents_attribution(setup, monkeypatch):  # noqa: F811
@@ -200,6 +206,16 @@ def test_a_person_who_confirmed_a_session_record_still_cannot_answer_its_conflic
     registry.confirm(row["id"], owner, rp.operator())
     with pytest.raises(Forbidden, match="author of a record"):
         registry.resolve_conflict(row["id"], "keep", owner, rp.operator())
+
+
+def test_the_agent_that_wrote_a_record_still_cannot_answer_its_conflict(setup):  # noqa: F811
+    """Its record names nobody now, but resolve_conflict refuses every agent token first."""
+    _, _, registry, *_ = setup
+    oid = _agent_record(registry)
+    assert registry.get(oid)["author"] == ""
+    agent = Actor("agent", AGENT_SESSION, "claude-opus-5-5", owner=USER)
+    with pytest.raises(Forbidden, match="an agent token cannot answer"):
+        registry.resolve_conflict(oid, "keep", agent, rp.operator())
 
 
 def test_a_dashboard_author_still_cannot_answer_their_own_records_conflict(setup):  # noqa: F811
