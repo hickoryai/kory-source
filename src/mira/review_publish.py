@@ -1,0 +1,239 @@
+"""The one route that renders and publishes a pull request review.
+
+Every review that reaches a pull request goes through ``publish_review``:
+the automatic gate and opinion reviews (``auto_review.poster``), and
+``ReviewEngine.review_pr`` (the CLI and the platform webhook handlers).
+``render_review`` builds the one review body and calls ``finish_review``
+itself, so the confidence the body shows is computed from the very findings
+it carries. Providers only transport a ``RenderedReview``; none of them
+builds a review body. ``tests/test_review_route_guard.py`` fails when a
+second route appears.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from mira.core.review_finish import finish_review
+from mira.llm.model_name import append_model_footer
+from mira.models import (
+    PR_SUMMARY_END,
+    PR_SUMMARY_HEADING,
+    PR_SUMMARY_START,
+    PRInfo,
+    ReviewComment,
+    ReviewResult,
+)
+from mira.providers.formatting import REVIEW_SUMMARY_HEADING, format_comment_body, format_key_issues
+from mira.providers.review_anchors import unanchored_section
+from mira.review_text import any_ci_config, strip_check_status
+
+logger = logging.getLogger(__name__)
+
+_CONFIDENCE = re.compile(r"Confidence: ([0-5])/5")
+
+
+@dataclass(frozen=True)
+class PublishOptions:
+    """How one review is labelled and where it lands.
+
+    ``heading`` opens the body: the automatic reviewer's head preamble, or the
+    review summary heading. ``commit_sha`` is the reviewed head; every
+    provider anchors the review to it, never to whatever commit is latest.
+    ``walkthrough_extras`` are extra ``WalkthroughResult.to_markdown`` sections
+    (blast radius, overlaps, review stats). ``pr_summary_mode`` is the
+    ``review.pr_summary`` setting for the description summary block.
+    """
+
+    bot_name: str = "kory-source"
+    heading: str = REVIEW_SUMMARY_HEADING
+    comment_prefix: str = ""
+    footer_suffix: str = ""
+    commit_sha: str = ""
+    require_current_head: bool = False
+    walkthrough_extras: Mapping[str, Any] = field(default_factory=dict)
+    pr_summary_mode: str = "disable"
+
+
+@dataclass(frozen=True)
+class RenderedComment:
+    """One inline comment: its index in ``ReviewResult.comments`` and its text."""
+
+    index: int
+    comment: ReviewComment
+    body: str
+
+
+@dataclass(frozen=True)
+class RenderedReview:
+    """Everything a provider posts. Providers add nothing to it.
+
+    ``body`` carries the findings that could not be anchored.
+    ``body_with_all_findings`` carries every finding, for a provider that
+    must fall back to a body-only review on the same commit.
+    """
+
+    body: str
+    body_with_all_findings: str
+    inline: tuple[RenderedComment, ...]
+    comment_count: int
+    commit_sha: str
+    require_current_head: bool
+    confidence: int
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.inline and not self.body.strip()
+
+
+@dataclass(frozen=True)
+class PublishedReview:
+    rendered: RenderedReview
+    review_id: int
+    # Provider comment ids aligned to ``ReviewResult.comments`` (0 = unknown).
+    comment_ids: list[int]
+
+
+def _summary(result: ReviewResult) -> str:
+    return strip_check_status(
+        result.summary or "",
+        keep_file_defects=any_ci_config(c.path for c in result.comments)
+        or (
+            result.walkthrough is not None
+            and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
+        ),
+    )
+
+
+def _walkthrough(result: ReviewResult, options: PublishOptions) -> str:
+    if result.walkthrough is None:
+        return ""
+    try:
+        return result.walkthrough.to_markdown(
+            bot_name=options.bot_name, **dict(options.walkthrough_extras)
+        )
+    except Exception:
+        logger.warning("review walkthrough markdown skipped", exc_info=True)
+        return ""
+
+
+def render_review(
+    result: ReviewResult, diff_text: str | None, options: PublishOptions
+) -> RenderedReview:
+    """Finish ``result`` and render the one review body and its inline comments.
+
+    ``diff_text`` is the pull request diff at the reviewed head. Comments
+    outside it go in the body; with no diff every comment stays inline.
+    """
+    finished = finish_review(result, diff_text)
+    parts = [options.heading]
+    if result.decisions_section:
+        parts.append(result.decisions_section)
+    summary = _summary(result)
+    if summary:
+        parts.append(summary)
+    if result.key_issues:
+        parts.append(format_key_issues(result.key_issues).strip())
+    parts.append(_walkthrough(result, options))
+    base = "\n\n".join(part for part in parts if part and part.strip())
+
+    def compose(in_body: list[ReviewComment]) -> str:
+        section = unanchored_section(in_body, options.bot_name)
+        body = "\n\n".join(part for part in (base, section) if part.strip())
+        body = append_model_footer(body, result.actual_models)
+        if options.footer_suffix:
+            body += f"  \n{options.footer_suffix}"
+        return body
+
+    inline: list[RenderedComment] = []
+    for index in finished.inline:
+        comment = result.comments[index]
+        text = format_comment_body(comment, bot_name=options.bot_name)
+        if not text.strip():
+            continue
+        if options.comment_prefix:
+            text = f"{options.comment_prefix}\n\n{text}"
+        inline.append(RenderedComment(index, comment, text))
+
+    body = compose(finished.unanchored_comments)
+    match = _CONFIDENCE.search(body)
+    return RenderedReview(
+        body=body,
+        body_with_all_findings=compose(list(result.comments)),
+        inline=tuple(inline),
+        comment_count=len(result.comments),
+        commit_sha=options.commit_sha,
+        require_current_head=options.require_current_head,
+        confidence=int(match.group(1)) if match else 0,
+    )
+
+
+def compose_pr_description(current_body: str, summary_block: str, mode: str) -> str:
+    """Build the new PR/MR description body from the summary block and mode.
+
+    append: preserve existing body; insert/replace the marked summary block
+            (idempotent across re-reviews — only the block between the markers
+            is swapped, author content before/after is kept).
+    replace: the summary block becomes the entire body.
+    """
+    if mode == "replace":
+        return summary_block
+    # Only treat the markers as a block boundary when START exists and a
+    # following END terminates it. A lone START or a lone/orphan END (e.g.
+    # END authored before START) falls back to append-at-end, keeping
+    # re-reviews idempotent.
+    start_pos = current_body.find(PR_SUMMARY_START)
+    end_pos = current_body.find(PR_SUMMARY_END, start_pos) if start_pos != -1 else -1
+    if end_pos != -1:
+        before = current_body[:start_pos]
+        after = current_body[end_pos + len(PR_SUMMARY_END) :]
+        rebuilt = before.rstrip() + "\n\n" + summary_block
+        if after.strip():
+            rebuilt += "\n\n" + after.strip()
+        return rebuilt.strip()
+    if current_body.strip():
+        return current_body.rstrip() + "\n\n" + summary_block
+    return summary_block
+
+
+async def _update_description(
+    provider: Any, pr_info: PRInfo, result: ReviewResult, mode: str
+) -> None:
+    if mode == "disable" or not result.pr_summary_block:
+        return
+    try:
+        block = f"{PR_SUMMARY_START}\n{PR_SUMMARY_HEADING}\n\n{result.pr_summary_block}\n{PR_SUMMARY_END}"
+        current = await provider.get_pr_description(pr_info)
+        await provider.update_pr_description(pr_info, compose_pr_description(current, block, mode))
+    except Exception as exc:
+        logger.warning("Failed to update PR description summary: %s", exc)
+
+
+async def publish_review(
+    provider: Any,
+    pr_info: PRInfo,
+    result: ReviewResult,
+    diff_text: str | None,
+    options: PublishOptions,
+    *,
+    rendered: RenderedReview | None = None,
+) -> PublishedReview:
+    """Render (unless ``rendered`` is given) and post one review.
+
+    The only caller of a provider's ``post_review``. Provider errors propagate
+    so the caller decides whether to retry. A description summary block is
+    written after the review, and its failure never fails the review.
+    """
+    if rendered is None:
+        rendered = render_review(result, diff_text, options)
+    comment_ids: list[int] = [0] * rendered.comment_count
+    review_id = 0
+    if not rendered.is_empty:
+        comment_ids = list(await provider.post_review(pr_info, rendered) or comment_ids)
+        review_id = int(getattr(provider, "last_review_id", 0) or 0)
+    await _update_description(provider, pr_info, result, options.pr_summary_mode)
+    return PublishedReview(rendered, review_id, comment_ids)

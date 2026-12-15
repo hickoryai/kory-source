@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
-from mira.models import PRInfo, ReviewResult, UnresolvedThread, WalkthroughResult
+from mira.models import PRInfo, ReviewResult, UnresolvedThread
 
 if TYPE_CHECKING:
     from mira.core.engine import ReviewEngine
@@ -43,7 +42,6 @@ async def _review_diff_internal(
     pr_title: str = "",
     pr_description: str = "",
     existing_comments: list[UnresolvedThread] | None = None,
-    on_walkthrough_ready: Callable[[WalkthroughResult | None], Awaitable[None]] | None = None,
     review_round: int = 1,
     resolved_threads: list[dict] | None = None,
     team_conventions: str = "",
@@ -63,7 +61,6 @@ async def _review_diff_internal(
             pr_title=pr_title,
             pr_description=pr_description,
             existing_comments=existing_comments,
-            on_walkthrough_ready=on_walkthrough_ready,
             review_round=review_round,
             resolved_threads=resolved_threads,
             team_conventions=team_conventions,

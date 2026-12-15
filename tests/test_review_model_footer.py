@@ -22,6 +22,7 @@ from mira.llm.model_name import (
 )
 from mira.models import PRInfo, ReviewComment, ReviewResult, Severity
 from mira.providers.github import GitHubProvider
+from tests.review_render import rendered
 
 HEAD = "a" * 40
 
@@ -127,9 +128,8 @@ async def test_posted_review_uses_work_item_models(db: AppDatabase) -> None:
     class Poster:
         last_review_id = 9
 
-        async def post_review(self, _pr, result, **_kwargs):
-            seen.actual_models = list(result.actual_models)
-            seen.summary = result.summary
+        async def post_review(self, _pr, rendered):
+            seen.summary = rendered.body
             return [1]
 
     pr = PRInfo(
@@ -212,10 +212,12 @@ async def test_github_review_body_ends_with_the_model_footer(with_routing: bool)
         else:
             await provider.post_review(
                 pr,
-                result,
-                bot_name="kory-source",
-                commit_sha=HEAD,
-                review_body="**Kory Source (secondary reviewer)**\n\nfrozen summary",
+                rendered(
+                    result,
+                    bot_name="kory-source",
+                    commit_sha=HEAD,
+                    heading="**Kory Source (secondary reviewer)**\n\nfrozen summary",
+                ),
             )
 
     body = pull.create_review.call_args.kwargs["body"]

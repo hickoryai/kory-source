@@ -124,7 +124,7 @@ class _Provider:
         self.last_review_id = 0
         self.post_calls = 0
 
-    async def post_review(self, _pr_info: PRInfo, _result: ReviewResult, **_kwargs) -> list[int]:
+    async def post_review(self, _pr_info: PRInfo, _rendered: object) -> list[int]:
         self.post_calls += 1
         if self.fail is not None:
             raise self.fail

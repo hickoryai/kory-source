@@ -1712,3 +1712,21 @@ def test_text_check_can_deliver_one_oversized_item_in_fragments(env, text_regist
         assert hit["decision_id"] == decision
         assert hit["decision_clause"] == summary.strip()
         assert not text_registry.db.execute("SELECT id FROM registry_text_checks")
+
+
+def test_review_api_finishes_results_with_the_shared_step(env, monkeypatch):
+    """The review API runs the same finishing step as every posted review."""
+    import mira.review_api.runner as runner
+
+    seen = []
+    original = runner.finish_review
+
+    def spy(result, diff_text=None):
+        seen.append(diff_text)
+        return original(result, diff_text)
+
+    monkeypatch.setattr(runner, "finish_review", spy)
+    with _client() as client:
+        done = _wait(client, _submit(client).json()["id"])
+    assert done["state"] == "succeeded", done["error"]
+    assert len(seen) == 1 and seen[0]

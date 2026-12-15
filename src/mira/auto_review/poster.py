@@ -1,4 +1,4 @@
-"""The only GitHub write on the secondary-review path.
+"""The secondary reviewer's GitHub write, through ``mira.review_publish``.
 
 One ``COMMENT`` review, anchored to the frozen head. The body and every
 inline comment carry the secondary-reviewer label and that sha. A second
@@ -25,8 +25,7 @@ from mira.auto_review.store import (
 )
 from mira.exceptions import StaleReviewError, UnanchoredReviewError
 from mira.models import PRInfo, ReviewResult, Severity
-from mira.providers.formatting import format_key_issues
-from mira.review_text import any_ci_config, strip_check_status
+from mira.review_publish import PublishOptions, RenderedReview, publish_review, render_review
 
 logger = logging.getLogger(__name__)
 
@@ -124,37 +123,35 @@ review_routing_context: ContextVar[ReviewerRouting | None] = ContextVar(
 )
 
 
-def _review_body(result: ReviewResult, head_sha: str, role: str) -> str:
-    parts = [review_preamble(head_sha, role)]
-    if result.decisions_section:
-        parts.append(result.decisions_section)
-    summary = strip_check_status(
-        result.summary or "",
-        keep_file_defects=any_ci_config(c.path for c in result.comments)
-        or (
-            result.walkthrough is not None
-            and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
-        ),
+def _publish_options(head_sha: str, role: str, routing: dict[str, Any] | None) -> PublishOptions:
+    """The secondary reviewer's labels: head preamble, comment prefix, routing footer."""
+    preamble = review_preamble(head_sha, role)
+    return PublishOptions(
+        bot_name="kory-source",
+        heading=preamble,
+        comment_prefix=preamble,
+        footer_suffix=_routing_footer(routing),
+        commit_sha=head_sha,
+        require_current_head=True,
     )
-    if summary:
-        parts.append(summary)
-    if result.key_issues:
-        parts.append(format_key_issues(result.key_issues).strip())
-    if result.walkthrough is not None:
-        try:
-            parts.append(result.walkthrough.to_markdown(bot_name="kory-source"))
-        except Exception:
-            logger.warning("auto review: walkthrough markdown skipped", exc_info=True)
-    return "\n\n".join(part for part in parts if part)
 
 
-_CONFIDENCE = re.compile(r"Confidence: ([0-5])/5")
+def render_secondary_review(
+    result: ReviewResult,
+    head_sha: str,
+    role: str = "opinion",
+    routing: dict[str, Any] | None = None,
+    diff_text: str | None = None,
+) -> RenderedReview:
+    """The exact review the secondary reviewer posts, through the shared renderer."""
+    return render_review(result, diff_text, _publish_options(head_sha, role, routing))
 
 
-def posted_confidence(result: ReviewResult, head_sha: str, role: str) -> int:
-    """The ``Confidence: N/5`` the review body shows, or 0 when it shows none."""
-    match = _CONFIDENCE.search(_review_body(result, head_sha, role))
-    return int(match.group(1)) if match else 0
+def posted_confidence(
+    result: ReviewResult, head_sha: str, role: str, diff_text: str | None = None
+) -> int:
+    """The ``Confidence: N/5`` the posted body shows, or 0 when it shows none."""
+    return render_secondary_review(result, head_sha, role, diff_text=diff_text).confidence
 
 
 def _routing_footer(routing: dict[str, Any] | None) -> str:
@@ -177,29 +174,26 @@ async def post_secondary_review(
     role: str = "opinion",
     routing: dict[str, Any] | None = None,
     diff_text: str | None = None,
+    *,
+    rendered: RenderedReview | None = None,
 ) -> int:
-    """Post the frozen review. The provider must accept ``commit_sha``.
+    """Post the frozen review through ``publish_review`` on ``head_sha``.
 
-    ``diff_text`` is the pull request diff at ``head_sha``. When given, the
-    provider moves comments outside it into the review body before posting.
+    ``diff_text`` is the pull request diff at ``head_sha``. Comments outside
+    it go in the review body. ``rendered`` is the review already rendered for
+    this result, so the posted body and the recorded confidence are the same.
     """
     if REVIEW_EVENT != "COMMENT":
         raise RuntimeError("secondary review event must stay COMMENT")
-    preamble = review_preamble(head_sha, role)
-    extra: dict[str, Any] = {} if diff_text is None else {"diff_text": diff_text}
-    review_id_list = await provider.post_review(  # type: ignore[attr-defined]
+    published = await publish_review(
+        provider,
         pr_info,
         result,
-        bot_name="kory-source",
-        commit_sha=head_sha,
-        review_body=_review_body(result, head_sha, role),
-        review_footer_suffix=_routing_footer(routing),
-        comment_prefix=preamble,
-        require_current_head=True,
-        **extra,
+        diff_text,
+        _publish_options(head_sha, role, routing),
+        rendered=rendered,
     )
-    _ = review_id_list
-    return int(getattr(provider, "last_review_id", 0) or 0)
+    return published.review_id
 
 
 def actual_models_from_work(store: AutoReviewStore, request_id: str) -> list[str]:
@@ -256,6 +250,8 @@ async def post_if_current(
     preference = review_routing_context.get()
     routing = preference.audit(result.actual_models) if preference else None
     role = existing.role or "opinion"
+    # Rendered once: the posted body and the stored confidence come from it.
+    rendered = render_secondary_review(result, head_sha, role, routing, diff_text)
     try:
         adopted = await find_posted_review(provider, pr_info, head_sha, role)
     except Exception as exc:
@@ -278,10 +274,18 @@ async def post_if_current(
             adopted,
             routing,
             lines_changed,
+            rendered.confidence,
         )
     try:
         review_id = await post_secondary_review(
-            provider, pr_info, result, head_sha, role, routing, diff_text=diff_text
+            provider,
+            pr_info,
+            result,
+            head_sha,
+            role,
+            routing,
+            diff_text=diff_text,
+            rendered=rendered,
         )
     except StaleReviewError:
         store.cancel_post(request_id)
@@ -311,10 +315,11 @@ async def post_if_current(
                 adopted,
                 routing,
                 lines_changed,
+                rendered.confidence,
             )
         _defer(store, existing, result, exc)
     _mark_posted(
-        store, existing, pr_info, result, head_sha, role, review_id, routing, lines_changed
+        store, existing, pr_info, result, review_id, routing, lines_changed, rendered.confidence
     )
     if role == "gate":
         await publish_gate_status(provider, pr_info, result, head_sha)
@@ -326,16 +331,17 @@ def _mark_posted(
     existing: Any,
     pr_info: PRInfo,
     result: ReviewResult,
-    head_sha: str,
-    role: str,
     review_id: int,
     routing: dict[str, Any] | None,
     lines_changed: int,
+    confidence: int,
 ) -> None:
-    """Record the post; only the call that moves the request to posted records its event."""
-    if store.mark_posted(
-        existing.id, review_id, routing, posted_confidence(result, head_sha, role)
-    ):
+    """Record the post; only the call that moves the request to posted records its event.
+
+    ``confidence`` is the score the rendered body shows, so a head whose
+    review carries a Blocker is never stored as a final 5/5.
+    """
+    if store.mark_posted(existing.id, review_id, routing, confidence):
         record_posted_review(existing, pr_info, result, lines_changed=lines_changed)
 
 
@@ -350,6 +356,7 @@ async def _adopt(
     review_id: int,
     routing: dict[str, Any] | None,
     lines_changed: int,
+    confidence: int,
 ) -> int:
     logger.info(
         "auto review: adopted review %s already on GitHub request=%s head=%s role=%s",
@@ -358,9 +365,7 @@ async def _adopt(
         head_sha,
         role,
     )
-    _mark_posted(
-        store, existing, pr_info, result, head_sha, role, review_id, routing, lines_changed
-    )
+    _mark_posted(store, existing, pr_info, result, review_id, routing, lines_changed, confidence)
     if role == "gate":
         await publish_gate_status(provider, pr_info, result, head_sha)
     return review_id

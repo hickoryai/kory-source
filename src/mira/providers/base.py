@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import abc
+from typing import TYPE_CHECKING
 
 from mira.models import (
     BotThreadRecord,
     FileHistoryEntry,
     HumanReviewComment,
     PRInfo,
-    ReviewResult,
     UnresolvedThread,
 )
+
+if TYPE_CHECKING:
+    from mira.review_publish import RenderedReview
 
 
 class BaseProvider(abc.ABC):
@@ -30,16 +33,14 @@ class BaseProvider(abc.ABC):
         """Fetch the raw diff for a pull request."""
 
     @abc.abstractmethod
-    async def post_review(
-        self,
-        pr_info: PRInfo,
-        result: ReviewResult,
-        bot_name: str = "miracodeai",
-    ) -> list[int]:
-        """Post review comments to a pull request.
+    async def post_review(self, pr_info: PRInfo, rendered: RenderedReview) -> list[int]:
+        """Post one review that ``mira.review_publish.render_review`` built.
 
-        Returns the GitHub comment IDs of the posted inline comments, aligned
-        to ``result.comments`` (0 where the ID couldn't be determined). Used to
+        Transport only: a provider adds no text and drops no finding.
+        ``mira.review_publish.publish_review`` is the only caller.
+
+        Returns the provider comment IDs of the posted inline comments, aligned
+        to ``ReviewResult.comments`` (0 where the ID couldn't be determined). Used to
         link human replies back to the exact comment they answer.
         """
 

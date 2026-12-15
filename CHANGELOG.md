@@ -91,6 +91,23 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Every pull request review is finished and posted through one route.**
+  The automatic gate posted "Confidence: 5/5, Safe to merge" over Blockers
+  because only `review_pr` lowered the score once findings were in.
+  - **Finishing:** `mira.core.review_finish.finish_review` now holds the score
+    at 2 or below with any Blocker and at 3 or below with three or more
+    Warnings, on every route, after decision Blockers are attached.
+  - **Publishing:** `mira.review_publish.publish_review` is the only caller of
+    a provider's `post_review`. The GitHub, GitLab and Forgejo providers
+    only transport the rendered review.
+  - **Gate:** the stored `posted_confidence` comes from the posted body, so a
+    head with a Blocker is never a final 5/5.
+  - **`review_pr` (CLI and webhook handlers):** posts one review on the
+    commit it reviewed, with the walkthrough in its body. The "Reviewing
+    this PR…" placeholder and separate walkthrough comment are gone, and
+    findings outside the diff move into the body instead of being dropped.
+  - **Model footer:** GitLab and Forgejo reviews now carry it too.
+  - See `docs/review-pipeline.md`.
 - **MCP decision reads are short and ranked by relevance.**
   `search_decisions` and `get_live_decisions` return short rows by default:
   id, title, summary, who (person or agent), date, status, ticket and the

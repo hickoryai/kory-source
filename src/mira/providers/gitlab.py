@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import httpx
@@ -22,21 +22,17 @@ from mira.models import (
     FileHistoryEntry,
     HumanReviewComment,
     PRInfo,
-    ReviewResult,
     UnresolvedThread,
 )
 from mira.platforms import profiles
 from mira.providers.base import BaseProvider
-from mira.providers.formatting import (
-    REVIEW_SUMMARY_HEADING,
-    format_comment_body,
-    format_key_issues,
-)
+
+if TYPE_CHECKING:
+    from mira.review_publish import RenderedReview
 from mira.providers.review_classification import (
     classify_review_comment,
     is_own_review,
 )
-from mira.review_text import any_ci_config, strip_check_status
 
 logger = logging.getLogger(__name__)
 
@@ -330,22 +326,26 @@ class GitLabProvider(BaseProvider):
 
     # ── posting ─────────────────────────────────────────────────────
 
-    async def post_review(
-        self, pr_info: PRInfo, result: ReviewResult, bot_name: str = "miracodeai"
-    ) -> None:
-        if not result.comments:
-            return
-        try:
-            data = await self._changes(pr_info)
-        except Exception as e:
-            raise ProviderError(f"Failed to load MR diff_refs: {e}") from e
-        diff_refs = data.get("diff_refs") or {}
+    async def post_review(self, pr_info: PRInfo, rendered: RenderedReview) -> list[int]:
+        """Post one rendered review: inline discussions, then the body as a note.
+
+        Transport only; ``mira.review_publish`` builds every word. GitLab
+        anchors a discussion through the merge request's diff refs.
+        """
+        ids = [0] * rendered.comment_count
+        if rendered.is_empty:
+            return ids
+        diff_refs: dict[str, Any] = {}
+        if rendered.inline:
+            try:
+                data = await self._changes(pr_info)
+            except Exception as e:
+                raise ProviderError(f"Failed to load MR diff_refs: {e}") from e
+            diff_refs = data.get("diff_refs") or {}
 
         posted = 0
-        for comment in result.comments:
-            body = format_comment_body(comment, bot_name=bot_name)
-            if not body.strip():
-                continue
+        for item in rendered.inline:
+            comment, body = item.comment, item.body
             line = (
                 comment.end_line
                 if comment.end_line and comment.end_line > comment.line
@@ -355,7 +355,7 @@ class GitLabProvider(BaseProvider):
                 "position[position_type]": "text",
                 "position[base_sha]": diff_refs.get("base_sha", ""),
                 "position[start_sha]": diff_refs.get("start_sha", ""),
-                "position[head_sha]": diff_refs.get("head_sha", ""),
+                "position[head_sha]": rendered.commit_sha or diff_refs.get("head_sha", ""),
                 "position[old_path]": comment.path,
                 "position[new_path]": comment.path,
                 "position[new_line]": str(line),
@@ -380,26 +380,14 @@ class GitLabProvider(BaseProvider):
                 except ProviderError:
                     logger.warning("Plain-note fallback also failed for %s:%s", comment.path, line)
 
-        review_body = ""
-        summary = strip_check_status(
-            result.summary or "",
-            keep_file_defects=any_ci_config(c.path for c in result.comments)
-            or (
-                result.walkthrough is not None
-                and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
-            ),
-        )
-        if summary:
-            review_body = f"{REVIEW_SUMMARY_HEADING}\n\n{summary}"
-        if result.key_issues:
-            review_body += format_key_issues(result.key_issues)
-        if review_body:
+        if rendered.body.strip():
             try:
-                await self.post_comment(pr_info, review_body)
+                await self.post_comment(pr_info, rendered.body)
             except ProviderError as exc:
-                logger.warning("Failed to post MR summary note: %s", exc)
+                logger.warning("Failed to post MR review note: %s", exc)
 
-        logger.info("GitLab: posted %d/%d review notes", posted, len(result.comments))
+        logger.info("GitLab: posted %d/%d review notes", posted, len(rendered.inline))
+        return ids
 
     async def post_comment(self, pr_info: PRInfo, body: str) -> None:
         await self._request("POST", f"{self._mr(pr_info)}/notes", data={"body": body})

@@ -9,7 +9,7 @@ import logging
 import os
 import re
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from github import Github, GithubException
@@ -18,7 +18,6 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 from urllib3 import Retry
 
 from mira.exceptions import ProviderError, StaleReviewError, UnanchoredReviewError
-from mira.llm.model_name import append_model_footer
 from mira.models import (
     BotThreadRecord,
     FileHistoryEntry,
@@ -26,10 +25,12 @@ from mira.models import (
     OpenPRRef,
     PRInfo,
     ReviewComment,
-    ReviewResult,
     UnresolvedThread,
 )
 from mira.providers.base import BaseProvider
+
+if TYPE_CHECKING:
+    from mira.review_publish import RenderedReview
 
 # Shared comment-formatting helpers (re-exported for back-compat — callers and
 # tests import these names from this module).
@@ -38,19 +39,14 @@ from mira.providers.formatting import (  # noqa: F401
     REVIEW_SUMMARY_HEADING,
     parse_bot_comment_metadata,
 )
-from mira.providers.formatting import (
+from mira.providers.formatting import (  # noqa: F401
     format_comment_body as _format_comment_body,
 )
-from mira.providers.formatting import (
-    format_key_issues as _format_key_issues,
-)
-from mira.providers.review_anchors import can_anchor, right_side_ranges, unanchored_section
 from mira.providers.review_classification import (
     classify_review_comment,
     is_own_review,
     normalize_login,
 )
-from mira.review_text import any_ci_config, strip_check_status
 
 # Transient errors worth retrying — network issues and GitHub server errors.
 _RETRYABLE = (ConnectionError, TimeoutError, httpx.TransportError, GithubException)
@@ -521,97 +517,43 @@ class GitHubProvider(BaseProvider):
         except Exception as e:
             raise ProviderError(f"Failed to fetch PR files: {e}") from e
 
-    async def post_review(
-        self,
-        pr_info: PRInfo,
-        result: ReviewResult,
-        bot_name: str = "miracodeai",
-        commit_sha: str | None = None,
-        review_body: str | None = None,
-        comment_prefix: str | None = None,
-        require_current_head: bool = False,
-        review_footer_suffix: str = "",
-        diff_text: str | None = None,
-    ) -> list[int]:
-        """Post one COMMENT review.
+    async def post_review(self, pr_info: PRInfo, rendered: RenderedReview) -> list[int]:
+        """Post one rendered COMMENT review on ``rendered.commit_sha``.
 
-        Callers that omit ``commit_sha`` keep today's behavior and anchor to
-        whatever commit is latest at post time. The secondary reviewer passes
-        the frozen sha so an older head cannot land on a newer commit. The
+        The body and every inline comment come from ``mira.review_publish``;
+        this method only transports them. With no commit sha (an older
+        caller), the review lands on the pull request's latest commit. The
         event is always COMMENT: this method never requests changes.
-        ``review_body``, when set, replaces the default summary heading and
-        is posted even when there are no inline comments.
 
-        ``diff_text``, when set, is the pull request diff at ``commit_sha``.
-        A comment outside its right-side hunks moves into the review body
-        before the first post. With ``require_current_head``, a 422 posts
-        once more on the same commit with every inline comment in the body;
-        it never posts comments one by one, which could land on a newer
-        commit. A second failure raises ``UnanchoredReviewError``.
+        With ``require_current_head``, a 422 posts once more on the same commit
+        with every finding in the body; it never posts comments one by one,
+        which could land on a newer commit. A second failure raises
+        ``UnanchoredReviewError``. Otherwise a 422 falls back to one comment
+        per finding on the same commit.
         """
         self.last_review_id: int | None = None
-        if not result.comments and review_body is None:
+        if rendered.is_empty:
             return []
+        commit_sha = rendered.commit_sha or None
+        require_current_head = rendered.require_current_head
+        review_body = rendered.body
 
         # The line GitHub anchors a comment to (the end line for multi-line).
         def _anchor(c: ReviewComment) -> int:
             return c.end_line if (c.end_line and c.end_line > c.line) else c.line
 
-        ranges = right_side_ranges(diff_text) if diff_text is not None else None
         review_comments: list[dict[str, str | int]] = []
         posted_index: list[int] = []
-        moved: list[ReviewComment] = []
-        for index, comment in enumerate(result.comments):
-            body = _format_comment_body(comment, bot_name=bot_name)
-            if not body.strip():
-                continue
-            if ranges is not None and not can_anchor(comment, ranges):
-                moved.append(comment)
-                continue
-            if comment_prefix:
-                body = f"{comment_prefix}\n\n{body}"
-            rc: dict[str, str | int] = {
-                "path": comment.path,
-                "body": body,
-            }
+        for item in rendered.inline:
+            comment = item.comment
+            rc: dict[str, str | int] = {"path": comment.path, "body": item.body}
             if comment.end_line and comment.end_line > comment.line:
                 rc["start_line"] = comment.line
                 rc["line"] = comment.end_line
             else:
                 rc["line"] = comment.line
-
             review_comments.append(rc)
-            posted_index.append(index)
-
-        if review_body is None:
-            review_body = ""
-            summary = strip_check_status(
-                result.summary or "",
-                keep_file_defects=any_ci_config(c.path for c in result.comments)
-                or (
-                    result.walkthrough is not None
-                    and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
-                ),
-            )
-            if summary:
-                review_body = f"{REVIEW_SUMMARY_HEADING}\n\n{summary}"
-            if result.key_issues:
-                review_body += _format_key_issues(result.key_issues)
-        base_body = review_body or ""
-
-        def _compose(unanchored: list[ReviewComment]) -> str:
-            section = unanchored_section(unanchored, bot_name)
-            body = "\n\n".join(part for part in (base_body, section) if part.strip())
-            body = append_model_footer(body, result.actual_models)
-            if review_footer_suffix:
-                body += f"  \n{review_footer_suffix}"
-            return body
-
-        if not review_comments and not base_body.strip() and not moved:
-            return []
-        review_body = _compose(moved)
-        if moved:
-            logger.warning("Moved %d comment(s) outside the diff into the review body", len(moved))
+            posted_index.append(item.index)
 
         token = await self._resolve_token()
         # The current-head path (the automatic reviewer) retries a failed
@@ -665,12 +607,10 @@ class GitHubProvider(BaseProvider):
                     "Current-head review was rejected with no inline comments to move"
                 ) from rejected
             _retry_transient(_require_head)(pr)
-            inline = set(posted_index)
-            unanchored = [c for i, c in enumerate(result.comments) if i in inline or c in moved]
             try:
                 review = pr.create_review(
                     commit=latest_commit,
-                    body=_compose(unanchored),
+                    body=rendered.body_with_all_findings,
                     event="COMMENT",
                     comments=[],
                 )
@@ -680,11 +620,11 @@ class GitHubProvider(BaseProvider):
                     f"({exc.status})"
                 ) from exc
             self.last_review_id = int(getattr(review, "id", 0) or 0)
-            return [0] * len(result.comments)
+            return [0] * rendered.comment_count
 
         def _create(pr: Any, latest_commit: Any) -> list[int]:
-            # GitHub comment IDs aligned to result.comments (0 = unknown).
-            ids = [0] * len(result.comments)
+            # GitHub comment IDs aligned to ReviewResult.comments (0 = unknown).
+            ids = [0] * rendered.comment_count
 
             try:
                 review = pr.create_review(
@@ -703,8 +643,8 @@ class GitHubProvider(BaseProvider):
                         if ln is None:
                             ln = getattr(posted_c, "original_line", 0) or 0
                         by_loc[(posted_c.path, ln)] = posted_c.id
-                    for i, c in enumerate(result.comments):
-                        ids[i] = by_loc.get((c.path, _anchor(c)), 0)
+                    for item in rendered.inline:
+                        ids[item.index] = by_loc.get((item.comment.path, _anchor(item.comment)), 0)
                 except Exception:
                     logger.debug("Could not map review comment IDs", exc_info=True)
                 return ids
@@ -720,7 +660,7 @@ class GitHubProvider(BaseProvider):
 
             # Per-comment fallback via /comments — looser 422 validation
             # than /reviews. Inlines aren't grouped under a review object,
-            # but they still show up on the PR.
+            # but they still show up on the PR, on the same commit.
             posted = 0
             for i, rc in zip(posted_index, review_comments, strict=True):
                 try:
@@ -754,12 +694,12 @@ class GitHubProvider(BaseProvider):
                     else:
                         raise
 
-            # If every inline failed, post the summary alone so the review still shows up.
+            # If every inline failed, post the body alone so the review still shows up.
             if posted == 0 and review_body:
                 try:
                     review = pr.create_review(
                         commit=latest_commit,
-                        body=review_body,
+                        body=rendered.body_with_all_findings,
                         event="COMMENT",
                         comments=[],
                     )

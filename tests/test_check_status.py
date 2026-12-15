@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from jinja2 import Environment, FileSystemLoader
 
-from mira.auto_review.poster import _review_body
+from mira.auto_review.poster import render_secondary_review
 from mira.cli import _format_json, _format_text
 from mira.config import MiraConfig
 from mira.llm.prompts.review import (
@@ -40,11 +40,17 @@ from mira.providers.formatting import format_comment_body, format_key_issues
 from mira.providers.github import GitHubProvider, _async_constant
 from mira.providers.gitlab import GitLabProvider
 from mira.review_text import is_ci_config_path, strip_check_status
+from tests.review_render import rendered
 
 _RULE = "This review runs before other checks and stays independent of them."
 _UNCHECKED = "CI on the pull request is still unchecked."
 _STAYS_RED = "CI stays red until that PR merges."
 _FAILS_IN_CI = "The test fails in CI until the fixture lands."
+
+
+def _review_body(result, head_sha, role):
+    """The body the shared renderer gives the secondary reviewer."""
+    return render_secondary_review(result, head_sha, role).body
 
 
 def _files() -> list[FileDiff]:
@@ -480,12 +486,12 @@ async def test_github_summary_uses_walkthrough_ci_files() -> None:
     mock_gh.get_repo.return_value = mock_repo
 
     with patch("mira.providers.github.Github", return_value=mock_gh):
-        await provider.post_review(_pr(), _summary_result(".github/workflows/ci.yml"))
+        await provider.post_review(_pr(), rendered(_summary_result(".github/workflows/ci.yml")))
     assert _DEFECT in mock_pr.create_review.call_args.kwargs["body"]
 
     mock_pr.create_review.reset_mock()
     with patch("mira.providers.github.Github", return_value=mock_gh):
-        await provider.post_review(_pr(), _summary_result("src/app.py"))
+        await provider.post_review(_pr(), rendered(_summary_result("src/app.py")))
     assert _DEFECT not in mock_pr.create_review.call_args.kwargs["body"]
 
 
@@ -501,8 +507,8 @@ async def test_forgejo_and_gitlab_summaries_use_walkthrough_ci_files() -> None:
 
     forgejo._request = _request  # type: ignore[method-assign]
     forgejo._pr = lambda _pr: "/repos/o/r/pulls/1"  # type: ignore[method-assign]
-    await forgejo.post_review(_pr(), _summary_result(".github/workflows/ci.yml"))
-    await forgejo.post_review(_pr(), _summary_result("src/app.py"))
+    await forgejo.post_review(_pr(), rendered(_summary_result(".github/workflows/ci.yml")))
+    await forgejo.post_review(_pr(), rendered(_summary_result("src/app.py")))
     assert _DEFECT in (bodies[0] or "")
     assert _DEFECT not in (bodies[1] or "")
 
@@ -522,8 +528,8 @@ async def test_forgejo_and_gitlab_summaries_use_walkthrough_ci_files() -> None:
     gitlab._request = _gitlab_request  # type: ignore[method-assign]
     gitlab._mr = lambda _pr: "/projects/1/merge_requests/1"  # type: ignore[method-assign]
     gitlab.post_comment = _post_comment  # type: ignore[method-assign]
-    await gitlab.post_review(_pr(), _summary_result(".github/workflows/ci.yml"))
-    await gitlab.post_review(_pr(), _summary_result("src/app.py"))
+    await gitlab.post_review(_pr(), rendered(_summary_result(".github/workflows/ci.yml")))
+    await gitlab.post_review(_pr(), rendered(_summary_result("src/app.py")))
     assert _DEFECT in notes[0]
     assert all(_DEFECT not in note for note in notes[1:])
 

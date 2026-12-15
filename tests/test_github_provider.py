@@ -25,6 +25,7 @@ from mira.providers.github import (
     _normalize_permission,
     parse_pr_url,
 )
+from tests.review_render import rendered
 
 
 class TestParsePRUrl:
@@ -272,7 +273,7 @@ class TestGitHubRetry:
         mock_gh.get_repo.return_value = mock_repo
 
         with patch("mira.providers.github.Github", return_value=mock_gh):
-            await provider.post_review(pr_info, result)
+            await provider.post_review(pr_info, rendered(result))
         assert call_count == 2
         mock_pr.create_review.assert_called_once()
 
@@ -312,7 +313,7 @@ class TestGitHubRetry:
             patch("mira.providers.github.Github", return_value=mock_gh),
             pytest.raises(ProviderError, match="PR has no commits"),
         ):
-            await provider.post_review(pr_info, result)
+            await provider.post_review(pr_info, rendered(result))
 
         # Should have been called only once — no retries for ProviderError
         mock_repo.get_pull.assert_called_once()
@@ -375,7 +376,7 @@ class TestPostReviewGracefulDegradation:
         mock_gh.get_repo.return_value = mock_repo
 
         with patch("mira.providers.github.Github", return_value=mock_gh):
-            await provider.post_review(pr_info, result)
+            await provider.post_review(pr_info, rendered(result))
 
         # 1 batch /reviews call + 1 individual /comments call + 1 summary-
         # only /reviews call.
@@ -443,7 +444,7 @@ class TestPostReviewGracefulDegradation:
         mock_gh.get_repo.return_value = mock_repo
 
         with patch("mira.providers.github.Github", return_value=mock_gh):
-            await provider.post_review(pr_info, result)
+            await provider.post_review(pr_info, rendered(result))
 
         # 1 batch (failed) + 2 individual /comments calls.
         # No summary-only fallback because b.py posted.

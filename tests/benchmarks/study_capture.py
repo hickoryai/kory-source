@@ -1091,12 +1091,24 @@ def _unit_golden(manifest: dict, unit_id: str) -> set[str]:
 def _anchorable(draft: dict, diff_text: str | None) -> bool | None:
     if diff_text is None:
         return None
-    from mira.core.engine import _diff_line_map
+    from mira.models import ReviewComment, Severity
+    from mira.providers.review_anchors import can_anchor, right_side_ranges
 
-    covered = _diff_line_map(diff_text).get(draft.get("path", ""), set())
+    ranges = right_side_ranges(diff_text)
+    if ranges is None:
+        return None
     line = draft.get("line") or 0
-    end = draft.get("end_line") or line
-    return line in covered and max(line, end) in covered
+    comment = ReviewComment(
+        path=draft.get("path", ""),
+        line=line,
+        end_line=draft.get("end_line") or line,
+        severity=Severity.SUGGESTION,
+        category="",
+        title="",
+        body="",
+        confidence=0.0,
+    )
+    return can_anchor(comment, ranges)
 
 
 # --- CLI ----------------------------------------------------------------------------------

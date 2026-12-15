@@ -10,6 +10,7 @@ from mira.exceptions import ProviderError
 from mira.models import PRInfo, ReviewComment, ReviewResult, Severity
 from mira.providers import create_provider
 from mira.providers.gitlab import GitLabProvider, _build_unified_diff, parse_mr_url
+from tests.review_render import rendered
 
 
 class _FakeResp:
@@ -224,7 +225,7 @@ class TestPostReview:
             key_issues=[],
         )
         with _patch(handler):
-            await GitLabProvider("tok").post_review(_PR, result)
+            await GitLabProvider("tok").post_review(_PR, rendered(result))
 
         disc = next(c for c in calls if c[1].endswith("/discussions"))
         data = disc[2]
@@ -261,7 +262,7 @@ class TestPostReview:
             key_issues=[],
         )
         with _patch(handler):
-            await GitLabProvider("tok").post_review(_PR, result)
+            await GitLabProvider("tok").post_review(_PR, rendered(result))
 
         # The inline 400 should have produced a plain note containing the path.
         notes = [c for c in calls if c[1].endswith("/notes")]
