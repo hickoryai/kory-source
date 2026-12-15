@@ -208,6 +208,36 @@ Checks that stop on a failure return `no_model_available`, `timeout`,
 `unreadable_answer` or `judge_error` in `conflict_check_reason`. A check that
 already returned judgments before a failure is `partial`.
 
+The reason is stored with the record in `registry_decisions.conflict_check_reason`
+(migration `018_conflict_check_reason`). It is empty for a finished check.
+
+### Background conflict recheck
+
+Every 5 minutes, starting after the registry jobs' startup delay, a background pass
+judges again the live decisions whose check is `not_run`, `partial` or `failed` for
+`capacity_exhausted`, `timeout`, `no_model_available`, `judge_error` or
+`unreadable_answer`, oldest first, up to 20 per pass. It never retries `disabled` or
+`candidate_limit`, because those would end the same way again. Rows saved before
+reasons were stored have an empty reason. They are retried once and then keep the
+reason that retry saves.
+
+- It runs only on a writable registry with judging enabled: the worker flag
+  `MIRA_REGISTRY_WORKER_CONFLICT_CHECKS=1`, server execution with server conflict
+  checks on, or a configured review provider other than Kory. Otherwise it does
+  nothing.
+- It uses the write path's candidate lookup, judge and save. It compares a record
+  only with candidates that the record's own corpus may read, and records the links
+  it adds as made by `conflict-recheck`.
+- It judges one candidate at a time per process, on its own slot, and never uses a
+  write judge slot. Before each record and each judgment it checks whether a
+  decision write is judging or a decision search is reading. If either is, the pass
+  stops and saves nothing for the current record. The rest waits for the next pass.
+  Its database work runs off the decision-write threads.
+- A record that changed while it was being judged is left as it is. If a retry does
+  not finish, the process leaves that record alone for one hour.
+- A pass that finds work logs one line:
+  `Registry conflict recheck pending=N judged=N still_pending=N yielded=bool`.
+
 ### Owner corrections
 
 An optional `owner_corrections` block names one owner's verified ids:
