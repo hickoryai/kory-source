@@ -778,13 +778,14 @@ def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypa
     expected, _ = reg.search_page(query, match="any", viewer=viewer)
     assert len(expected) == 3
     selections = []
-    select = reg._select
+    select = Registry._select
 
-    def track(where, params, *, kind):
-        selections.append(list(params))
-        return select(where, params, kind=kind)
+    def track(reader, where, params, *, kind):
+        if reader.db.search_deadline is not None and "id IN (" in where:
+            selections.append([value for value in params if str(value).startswith("dec_")])
+        return select(reader, where, params, kind=kind)
 
-    monkeypatch.setattr(reg, "_select", track)
+    monkeypatch.setattr(Registry, "_select", track)
     _, client = _client(reg)
     arguments = {"query": query, "limit": 2}
     seen = []

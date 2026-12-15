@@ -52,7 +52,7 @@ from mira.registry.conflicts import (
     UnreadableJudgment,
     judge_for_write,
 )
-from mira.registry.db import RegistryDB, is_unique_violation
+from mira.registry.db import SEARCH_SECONDS, RegistryDB, is_unique_violation
 from mira.registry.decision_evidence import Evidence
 from mira.registry.live_set import group_records
 from mira.registry.model import (
@@ -3583,6 +3583,11 @@ class Registry:
         )
         return rows[:limit_n], len(rows) > limit_n
 
+    @contextmanager
+    def decision_search_reader(self, deadline: float) -> Iterator[Registry]:
+        with self.db.search_reader(deadline) as db:
+            yield Registry(db, anchor_lookup=self.anchor_lookup, clock=self.clock)
+
     def decision_search_page(
         self,
         query: str,
@@ -3606,6 +3611,24 @@ class Registry:
         A word query is ranked by relevance (``search_rank``): common words
         are dropped and a record must match enough of the rest.
         """
+        if self.db.search_deadline is None:
+            with self.decision_search_reader(time.monotonic() + SEARCH_SECONDS) as reader:
+                return reader.decision_search_page(
+                    query,
+                    concept=concept,
+                    repo=repo,
+                    path=path,
+                    symbol=symbol,
+                    statuses=statuses,
+                    access=access,
+                    viewer=viewer,
+                    limit=limit,
+                    offset=offset,
+                    expected_view=expected_view,
+                    grouped=grouped,
+                    tickets=tickets,
+                    session=session,
+                )
         terms = _search_rank.query_terms(query) if query.split() else []
         query = " ".join(terms)
         with self.db.transaction(snapshot=True):
@@ -3628,8 +3651,7 @@ class Registry:
             candidates = []
             if built is not None:
                 where, params, order, order_params, _ = built
-                # Compare the ordered IDs in the same snapshot as the page. A
-                # changed order or membership would make the raw offset unsafe.
+                # Compute the cursor's ordered IDs from a coherent snapshot.
                 if terms:
                     candidates = self._ranked_ids(
                         terms, where, [*params, *order_params], order, scope, viewer
@@ -3648,43 +3670,47 @@ class Registry:
             if offset and offset >= len(candidates):
                 raise RegistryError("invalid decision search cursor")
 
-            # Read at most two batches of full rows. For sparse readable
-            # matches an underfilled page can still have a continuation.
-            redact = bool(query)
-            batch_size = 200
-            end = min(len(candidates), offset + (2 * batch_size if redact else limit))
-            records: list[dict] = []
-            next_offset = end if end < len(candidates) else None
-            for start in range(offset, end, batch_size):
-                ids = candidates[start : min(end, start + batch_size)]
-                marks = ", ".join("?" for _ in ids)
-                by_id = {
-                    row["id"]: row for row in self._select(f"id IN ({marks})", ids, kind="decision")
-                }
-                rows = [by_id[object_id] for object_id in ids]
-                if redact:
-                    rows = self._readable_matches(rows, query, "any", viewer, "decision")
-                if len(records) + len(rows) > limit:
-                    remaining = limit - len(records)
-                    next_offset = start + ids.index(rows[remaining]["id"])
-                    records.extend(rows[:remaining])
-                    break
-                records.extend(rows)
-            has_more = next_offset is not None
-            if grouped:
-                return (
-                    self._group_live_records(records, access, has_more=has_more),
-                    next_offset,
-                    view,
-                    [],
+        # Read and redact only the needed batches after the rank snapshot.
+        # Reapply visibility and the other filters in case a row changed
+        # between ranking and loading it.
+        redact = bool(query)
+        batch_size = 200
+        end = min(len(candidates), offset + (2 * batch_size if redact else limit))
+        records: list[dict] = []
+        next_offset = end if end < len(candidates) else None
+        for start in range(offset, end, batch_size):
+            ids = candidates[start : min(end, start + batch_size)]
+            marks = ", ".join("?" for _ in ids)
+            by_id = {
+                row["id"]: row
+                for row in self._select(
+                    f"({where}) AND id IN ({marks})", [*params, *ids], kind="decision"
                 )
-            ranks = {record_id: i for i, record_id in enumerate(candidates[offset:end], offset)}
+            }
+            rows = [by_id[object_id] for object_id in ids if object_id in by_id]
+            if redact:
+                rows = self._readable_matches(rows, query, "any", viewer, "decision")
+            if len(records) + len(rows) > limit:
+                remaining = limit - len(records)
+                next_offset = start + ids.index(rows[remaining]["id"])
+                records.extend(rows[:remaining])
+                break
+            records.extend(rows)
+        has_more = next_offset is not None
+        if grouped:
             return (
-                {"items": records, "has_more": has_more},
+                self._group_live_records(records, access, has_more=has_more),
                 next_offset,
                 view,
-                [ranks[row["id"]] for row in records],
+                [],
             )
+        ranks = {record_id: i for i, record_id in enumerate(candidates[offset:end], offset)}
+        return (
+            {"items": records, "has_more": has_more},
+            next_offset,
+            view,
+            [ranks[row["id"]] for row in records],
+        )
 
     def _ranked_ids(
         self,

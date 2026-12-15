@@ -19,8 +19,12 @@ import base64
 import hashlib
 import json
 import logging
+import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import dataclass, field
+from threading import BoundedSemaphore
 from typing import Any
 
 from fastapi import APIRouter, Request, Response
@@ -29,6 +33,7 @@ from fastapi.responses import JSONResponse
 from mira.registry import agent_network, compact_results, mcp_limits, search_rank, tool_memory
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
 from mira.registry.auth import AuthError, ReceiveOnlyToken, verify_header
+from mira.registry.db import SEARCH_SECONDS, DecisionSearchTimeout
 from mira.registry.decision_evidence import (
     CLAIM,
     OWNER_TOOLS,
@@ -50,7 +55,7 @@ from mira.registry.pair_comparisons import (
     save_pair_comparison,
 )
 from mira.registry.service import compact_work
-from mira.registry.wording import viewer_for_actor
+from mira.registry.wording import present, viewer_for_actor
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +73,9 @@ DEFAULT_DECISION_LIMIT = 5
 # A free-text question with no repository still gets this many decision matches.
 QUESTION_MATCHES = 5
 _DETAIL_TOOLS = {"search_decisions", "get_live_decisions", "get_context", "ask_source_question"}
+_SEARCH_CONCURRENCY = 2
+_search_slots = BoundedSemaphore(_SEARCH_CONCURRENCY)
+_search_executor = ThreadPoolExecutor(max_workers=_SEARCH_CONCURRENCY, thread_name_prefix="search")
 _DECISION_PAGE = {
     "kind": {"type": "string", "enum": ["decision", "work"]},
     "limit": {
@@ -550,6 +558,8 @@ class _DecisionPage:
     filters_hash: str
     view: str
     full: bool = False
+    grouped: bool = False
+    replaced_by: dict[str, list[str]] = field(default_factory=dict)
 
     def cursor(self, offset: int) -> str:
         return _encode_cursor(offset, self.filters_hash, self.view)
@@ -625,7 +635,51 @@ def _decision_search(
     result["next_cursor"] = (
         _encode_cursor(next_offset, filters_hash, view) if next_offset is not None else None
     )
-    return result if grouped else _DecisionPage(result, offsets, filters_hash, view, full)
+    return _DecisionPage(result, offsets, filters_hash, view, full, grouped)
+
+
+async def _bounded_decision_search(
+    reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
+) -> _DecisionPage:
+    if not _search_slots.acquire(blocking=False):
+        raise RegistryError("Decision search is busy. Retry with a narrower query.")
+    deadline = time.monotonic() + SEARCH_SECONDS
+
+    def read() -> _DecisionPage:
+        with reg.decision_search_reader(deadline) as reader:
+            page = _decision_search(reader, args, actor, access, grouped=grouped)
+            assert isinstance(page, _DecisionPage)
+            page.payload = present(reader.db, page.payload, viewer_for_actor(actor))
+            if not page.full and not grouped:
+                ids = [
+                    row["id"]
+                    for row in page.payload["items"]
+                    if row.get("status") not in LIVE_STATUSES
+                ]
+                if ids:
+                    links = reader._live_links(ids, "target_id", "source_id", access)
+                    page.replaced_by = {
+                        record_id: [link["id"] for link in found]
+                        for record_id, found in links.items()
+                    }
+            reader.db.check_search_deadline()
+            return page
+
+    try:
+        future = _search_executor.submit(copy_context().run, read)
+    except BaseException:
+        _search_slots.release()
+        raise
+    # An HTTP timeout or cancellation cannot stop a running thread. Hold its
+    # slot until it exits so new callers cannot accumulate behind slow queries.
+    future.add_done_callback(lambda _: _search_slots.release())
+    result = asyncio.wrap_future(future)
+    result.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    try:
+        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+            return await asyncio.shield(result)
+    except TimeoutError as exc:
+        raise DecisionSearchTimeout() from exc
 
 
 def _context(reg: Any, args: dict, access: Any) -> dict:
@@ -712,9 +766,12 @@ async def _call_tool(
             handler, reg, args, actor, evidence, access, bytes_left=bytes_left
         )
     if name in ("search_decisions", "get_live_decisions"):
-        return await asyncio.to_thread(
-            _decision_search, reg, args, actor, access, grouped=name == "get_live_decisions"
-        )
+        grouped = name == "get_live_decisions"
+        if (grouped and args.get("ids") is not None) or _wants_work(args):
+            return await asyncio.to_thread(
+                _decision_search, reg, args, actor, access, grouped=grouped
+            )
+        return await _bounded_decision_search(reg, args, actor, access, grouped=grouped)
     if name == "get_pair_comparisons":
         return await asyncio.to_thread(get_pair_comparisons, reg, args.get("pairs"), access)
     if name == "save_pair_comparison":
@@ -817,7 +874,7 @@ async def _call_tool_reply(
             text = f"invalid or missing argument {exc}"
         return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
     if isinstance(value, _DecisionPage):
-        return await asyncio.to_thread(_decision_page_reply, msg_id, value, actor, limit)
+        return await asyncio.to_thread(_decision_page_reply, msg_id, value, limit)
     payload = value if isinstance(value, dict) else {"items": value}
     if name == "get_context":
         from mira.registry import freshness, get_registry
@@ -829,9 +886,7 @@ async def _call_tool_reply(
         payload = await asyncio.to_thread(_present, payload, actor)
     payload = _shape(name, params.get("arguments") or {}, payload)
     if name == "ask_source_question" and payload.get("kind") == "needs_context":
-        payload = await asyncio.to_thread(
-            _with_matches, payload, params.get("arguments") or {}, actor
-        )
+        payload = await _with_matches(payload, params.get("arguments") or {}, actor)
     return _tool_success(msg_id, payload)
 
 
@@ -853,7 +908,7 @@ def _shape(name: str, args: dict, payload: dict) -> dict:
     return payload
 
 
-def _with_matches(payload: dict, args: dict, actor: Actor) -> dict:
+async def _with_matches(payload: dict, args: dict, actor: Actor) -> dict:
     """A question with no repository still gets the best decision matches for its words."""
     from mira.registry import get_registry
 
@@ -864,16 +919,14 @@ def _with_matches(payload: dict, args: dict, actor: Actor) -> dict:
     if reg is None:
         return payload
     try:
-        page = _decision_search(
+        page = await _bounded_decision_search(
             reg,
             {"query": question, "limit": QUESTION_MATCHES},
             actor,
             context_for_actor(actor),
             grouped=False,
         )
-        if not isinstance(page, _DecisionPage):
-            return payload
-        rows = _present(page.payload, actor)["items"]
+        rows = page.payload["items"]
     except (RegistryError, KeyError, ValueError):
         # The matches are an extra; the needs_context answer still stands.
         logger.warning("ask_source_question matches failed", exc_info=True)
@@ -881,24 +934,19 @@ def _with_matches(payload: dict, args: dict, actor: Actor) -> dict:
     return {**payload, "matches": [compact_results.decision_row(row) for row in rows]}
 
 
-def _replaced_by(items: list[dict], actor: Actor) -> dict[str, list[str]]:
-    """Visible replacing records for each result that is no longer live."""
-    from mira.registry import get_registry
-
-    ids = [row["id"] for row in items if row.get("status") not in LIVE_STATUSES]
-    reg = get_registry()
-    if not ids or reg is None:
-        return {}
-    links = reg._live_links(ids, "target_id", "source_id", context_for_actor(actor))
-    return {record_id: [link["id"] for link in found] for record_id, found in links.items()}
-
-
-def _decision_page_reply(msg_id: Any, page: _DecisionPage, actor: Actor, limit: int) -> dict:
-    payload = _present(page.payload, actor)
+def _decision_page_reply(msg_id: Any, page: _DecisionPage, limit: int) -> dict:
+    payload = page.payload
+    if page.grouped:
+        return _tool_success(
+            msg_id,
+            compact_results.dedupe_full(payload)
+            if page.full
+            else compact_results.live_groups(payload),
+        )
     if page.full:
         payload = compact_results.dedupe_full(payload)
     else:
-        payload = compact_results.search_items(payload, _replaced_by(payload["items"], actor))
+        payload = compact_results.search_items(payload, page.replaced_by)
     items = payload["items"]
     if len(items) < 2:
         return _tool_success(msg_id, payload)

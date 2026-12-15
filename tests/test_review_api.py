@@ -1233,6 +1233,104 @@ async def test_decision_write_waiting_for_search_snapshot_keeps_event_loop_respo
     assert result["conflict_check"] == "done"
 
 
+async def test_slow_decision_searches_leave_health_and_writes_available(env, monkeypatch):
+    import threading
+
+    import jwt
+
+    from mira.platforms.server import create_app
+    from mira.registry import Actor, mcp
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
+
+    registry = Registry(RegistryDB(path=str(env["tmp"] / "registry.db")))
+    monkeypatch.setattr("mira.registry._registry", registry)
+    monkeypatch.setattr(mcp, "SEARCH_SECONDS", 1.5)
+    secret = "test-secret-of-adequate-length-123"
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", secret)
+    token = jwt.encode(
+        {"kind": "agent", "sub": "agent", "model": "example", "exp": time.time() + 60},
+        secret,
+        algorithm="HS256",
+    )
+    fields = {"repo": "example/widget", "session": "example", "branch": "feature"}
+    await registry.put_object({**fields, "title": "Upper shelf"}, Actor("agent", "setup"))
+
+    loop = asyncio.get_running_loop()
+    both_searching = asyncio.Event()
+    release = threading.Event()
+    readers = []
+    lock = threading.Lock()
+    rank = Registry._ranked_ids
+
+    def slow_rank(reader, *args):
+        assert reader.db is not registry.db
+        assert reader.db.read_only
+        assert reader.db.in_transaction
+        with lock:
+            readers.append(reader.db)
+            if len(readers) == 2:
+                loop.call_soon_threadsafe(both_searching.set)
+        release.wait(timeout=4)
+        return rank(reader, *args)
+
+    monkeypatch.setattr(Registry, "_ranked_ids", slow_rank)
+    app = create_app(app_auth=None, webhook_secret="", bot_name="example")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://testserver"
+    ) as client:
+
+        async def call(name, args):
+            response = await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": args},
+                },
+            )
+            assert response.status_code == 200
+            return response.json()["result"]
+
+        async def search():
+            return await call("search_decisions", {"query": "shelf"})
+
+        searches = [asyncio.create_task(search()) for _ in range(2)]
+        try:
+            await asyncio.wait_for(both_searching.wait(), timeout=1)
+            health, write, refused = await asyncio.wait_for(
+                asyncio.gather(
+                    client.get("/health"),
+                    call("put_decision", {**fields, "title": "Lower shelf"}),
+                    search(),
+                ),
+                timeout=1,
+            )
+            assert health.status_code == 200
+            assert write["isError"] is False
+            assert refused["isError"] is True and "busy" in refused["content"][0]["text"]
+            assert all(not task.done() for task in searches)
+            for timed_out in await asyncio.wait_for(asyncio.gather(*searches), timeout=2):
+                assert timed_out["isError"] is True
+                assert "timed out" in timed_out["content"][0]["text"]
+            # Timed-out threads cannot be replaced until they release their readers.
+            refused = await asyncio.wait_for(search(), timeout=0.5)
+            assert refused["isError"] is True and "busy" in refused["content"][0]["text"]
+        finally:
+            release.set()
+            await asyncio.gather(*searches, return_exceptions=True)
+            async with asyncio.timeout(2):
+                while True:
+                    response = await search()
+                    if not response["isError"] or "busy" not in response["content"][0]["text"]:
+                        break
+                    await asyncio.sleep(0.01)
+        assert response["isError"] is False
+        assert "Lower shelf" in response["content"][0]["text"]
+
+
 async def test_standalone_decision_uses_review_worker_with_default_model_config(
     env, monkeypatch, caplog
 ):

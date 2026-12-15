@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import ExitStack, closing
 
 import jwt
 import pytest
@@ -13,6 +14,7 @@ from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
 from tests import decision_search_corpus as corpus
 from tests import registry_policy as rp
+from tests.server_db import BACKENDS, fresh_database
 
 SECRET = "test-secret-of-adequate-length-123"
 HUMAN = Actor("human", "importer")
@@ -63,6 +65,32 @@ def tool(client, name: str, arguments: dict) -> dict:
     )
     assert response.status_code == 200
     return response.json()["result"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_search_reader_interrupts_a_slow_statement(backend, tmp_path, monkeypatch):
+    from mira.registry.db import DecisionSearchTimeout
+
+    monkeypatch.setattr("mira.registry.db.SEARCH_STATEMENT_MS", 100)
+    sql = {
+        "sqlite": "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL "
+        "SELECT i + 1 FROM n WHERE i < 10000000) SELECT sum(i) FROM n",
+        "postgres": "SELECT 1 FROM pg_sleep(2)",
+        "mysql": "SELECT 1 WHERE SLEEP(2) = 0",
+    }
+    with ExitStack() as stack:
+        connection = (
+            {"path": str(tmp_path / "deadline.db")}
+            if backend == "sqlite"
+            else {"url": stack.enter_context(fresh_database(backend))}
+        )
+        db = stack.enter_context(closing(RegistryDB(**connection)))
+        with (
+            pytest.raises(DecisionSearchTimeout, match="Decision search timed out"),
+            db.search_reader(time.monotonic() + (0.1 if backend == "sqlite" else 10)) as reader,
+        ):
+            reader.execute(sql[backend])
+        assert db.execute("SELECT 1") == [(1,)]
 
 
 def ok(client, name: str, arguments: dict) -> dict:
