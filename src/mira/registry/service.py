@@ -2053,6 +2053,17 @@ class Registry:
             return {"status": "not_run", "hits": hits}
         return {"status": "ran", "hits": hits}
 
+    def text_check_candidates(
+        self, sessions: tuple[str, ...], owner: str, access: AccessContext | None
+    ) -> list[dict]:
+        session_slots = ", ".join("?" for _ in sessions)
+        return self._select_visible(
+            access,
+            f"session IN ({session_slots}) AND {_LIVE} AND {_PERSON_SQL} "
+            "AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at, id",
+            (*sessions, owner, f"registry-actor:{owner}"),
+        )
+
     def _review_candidates(
         self,
         repo: str,

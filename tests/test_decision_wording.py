@@ -474,6 +474,8 @@ def _tool_cases(w) -> dict[str, list[dict]]:
                 "branch": "feat/monthly",
             }
         ],
+        "check_text_decisions": [{"session": "sess-1", "text": "Release once a month."}],
+        "complete_text_decision_check": [{"job_id": "txt_missing"}],
         "search_decisions": [{"query": CANARY}, {"query": "release cycle"}, {}],
         "list_missing_plain_summaries": [{}],
         "set_decision_plain_summary": [
@@ -519,6 +521,8 @@ def test_no_mcp_tool_shows_a_persons_words_to_anyone_else(world):
         for name, calls in cases.items():
             for args in calls:
                 result = _tool(client, tok, name, args)
+                if name == "check_text_decisions":
+                    assert result["structuredContent"]["reason"] == "unverified_session"
                 assert not leaks(result), (
                     f"{name} showed a person's words: {json.dumps(result)[:400]}"
                 )
