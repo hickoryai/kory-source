@@ -69,8 +69,11 @@ of these cases:
   fetches a new metadata-server token before each call.
 - `concurrent_run`: another run moved the checkpoint.
 
-In all cases except `concurrent_run` the checkpoint stays before the row that could not
-finish, so the next run retries it.
+In all cases except `concurrent_run` the checkpoint does not move past the row
+that could not finish. A normal rerun retries that row when it lies after the
+stored checkpoint. When a `--from-start` run stops on a row still behind the
+stored checkpoint, the checkpoint keeps its value, so a normal rerun continues
+after it and only another `--from-start` run reaches that row again.
 
 ## What the command guarantees in its own process
 

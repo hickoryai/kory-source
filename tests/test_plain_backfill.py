@@ -758,3 +758,26 @@ def test_from_start_never_moves_the_checkpoint_backwards(registry, spans):
     assert len(seen) == 6
     assert _checkpoint(registry) == ids[3]
     _no_ids(report, ids)
+
+
+def test_from_start_stop_behind_the_checkpoint_is_retried_only_from_start(registry, spans):
+    ids = sorted(_decisions(registry, 4))
+    imports.record_cursor(registry, pb.CURSOR_SOURCE, rp.CORPUS, watermark=1, cursor=ids[2])
+    seen: list = []
+    report = _apply(registry, _vertex(lambda b: httpx.Response(503), seen=seen), from_start=True)
+    assert report["refused"] == "model_unavailable"
+    assert len(seen) == 1
+    assert _checkpoint(registry) == ids[2]  # Not rewound to the failed row.
+
+    # A normal rerun continues after the stored checkpoint, not at the failed row.
+    seen.clear()
+    ok = _vertex(lambda b: httpx.Response(200, json=_reply()), seen=seen)
+    assert _apply(registry, ok)["outcomes"] == {"written": 1}
+    assert registry.get(ids[3])["plain_summary"] == PAIR["plain_summary"]
+    assert registry.get(ids[0])["plain_summary"] == ""
+
+    # Only --from-start reaches the row that failed.
+    report = _apply(registry, ok, from_start=True)
+    assert report["outcomes"] == {"written": 3}
+    assert registry.get(ids[0])["plain_summary"] == PAIR["plain_summary"]
+    _no_ids(report, ids)
