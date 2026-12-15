@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -269,7 +268,6 @@ class _PgCursor:
 class AutoReviewStore:
     def __init__(self, db: AppDatabase) -> None:
         self._db = db
-        self._lock = threading.Lock()
         with self._cursor() as cur:
             for statement in SCHEMA.split(";"):
                 if statement.strip():
@@ -287,7 +285,8 @@ class AutoReviewStore:
         if self._db._backend == "sqlite":
             conn = self._db._sqlite_conn
             assert conn is not None
-            with self._lock:
+            # The worker API and judge use separate stores on one connection.
+            with self._db._sqlite_lock:
                 cur = conn.cursor()
                 try:
                     yield cur

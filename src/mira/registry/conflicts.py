@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from collections.abc import Awaitable, Callable
 from functools import cache
 from typing import Any
@@ -82,8 +83,12 @@ def parse_judgment(raw: str | dict) -> dict:
     relation = str(data.get("relation", "")).strip().lower()
     if relation not in (*CONFLICT_RELATIONS, "none"):
         raise ValueError(f"judge returned unknown relation {relation!r}")
-    new_clause = str(data.get("new_clause") or "").strip()
-    existing_clause = str(data.get("existing_clause") or "").strip()
+    new_clause = data.get("new_clause", "")
+    existing_clause = data.get("existing_clause", "")
+    if not isinstance(new_clause, str) or not isinstance(existing_clause, str):
+        raise ValueError("judge clauses must be strings")
+    new_clause = new_clause.strip()
+    existing_clause = existing_clause.strip()
     if relation != "none" and not (new_clause and existing_clause):
         raise ValueError("judge reported a conflict without both clauses")
     confidence = data.get("confidence", 0.0)
@@ -97,6 +102,11 @@ def parse_judgment(raw: str | dict) -> dict:
     }
 
 
+def _quotes_statement(clause: str, statement: str) -> bool:
+    """Match a literal quote with no adjacent alphanumeric character."""
+    return re.search(rf"(?<![^\W_]){re.escape(clause)}(?![^\W_])", statement) is not None
+
+
 def seat_judge(llm: Any) -> Judge:
     """Build a judge over any provider with ``complete(messages, json_mode=True)``."""
 
@@ -107,8 +117,8 @@ def seat_judge(llm: Any) -> Judge:
         except (TypeError, ValueError) as exc:
             raise UnreadableJudgment(str(exc)) from exc
         if verdict["relation"] != "none" and (
-            verdict["new_clause"] not in judge_statement(new)
-            or verdict["existing_clause"] not in judge_statement(existing)
+            not _quotes_statement(verdict["new_clause"], judge_statement(new))
+            or not _quotes_statement(verdict["existing_clause"], judge_statement(existing))
         ):
             raise UnreadableJudgment("judge quoted a clause absent from its statement")
         return verdict

@@ -1002,6 +1002,9 @@ async def test_registry_judge_uses_the_job_requester(env, monkeypatch, tmp_path)
         ("deadline", "failed", "timeout"),
         ("bad_answer", "failed", "unreadable_answer"),
         ("invented_clause", "failed", "unreadable_answer"),
+        ("empty_clause", "failed", "unreadable_answer"),
+        ("partial_word_clause", "failed", "unreadable_answer"),
+        ("non_string_clause", "failed", "unreadable_answer"),
     ],
 )
 async def test_put_decision_conflict_check_outside_review_job(
@@ -1015,6 +1018,12 @@ async def test_put_decision_conflict_check_outside_review_job(
 
     prompts = []
     private_words = "Keep the temporary lantern collection on the top shelf"
+    invalid_clauses = {
+        "invented_clause": "Keep items outdoors",
+        "empty_clause": "  ",
+        "partial_word_clause": "pper",
+        "non_string_clause": ["Use the upper shelf"],
+    }
     if mode == "deadline":
         monkeypatch.setattr("mira.registry.service.WRITE_JUDGE_TIMEOUT_SECONDS", 0.05)
 
@@ -1034,11 +1043,7 @@ async def test_put_decision_conflict_check_outside_review_job(
                     {
                         "relation": "unknown" if mode == "bad_answer" else "reverses",
                         "new_clause": "Use the lower shelf",
-                        "existing_clause": (
-                            "Keep items outdoors"
-                            if mode == "invented_clause"
-                            else "Use the upper shelf"
-                        ),
+                        "existing_clause": invalid_clauses.get(mode, "Use the upper shelf"),
                     }
                 ),
                 "actual_model": "example/model",
@@ -1110,7 +1115,9 @@ async def test_put_decision_conflict_check_outside_review_job(
     candidates, _ = registry.conflict_candidates(registry.get(result["object"]["id"]))
     assert protected["id"] in {candidate["id"] for candidate in candidates}
     assert env["relay_calls"] == []
-    if mode in {"server", "error", "router_timeout", "deadline", "bad_answer", "invented_clause"}:
+    if mode in {"server", "error", "router_timeout", "deadline", "bad_answer"} or (
+        mode in invalid_clauses
+    ):
         (prompt,) = prompts
         assert "Use the upper shelf" in prompt
         assert private_words not in prompt
@@ -1127,7 +1134,7 @@ async def test_put_decision_conflict_check_outside_review_job(
     else:
         assert result["conflicts"] == []
         assert result["conflict_check_reason"] == reason
-        if mode == "invented_clause":
+        if mode in invalid_clauses:
             assert result["judgments"] == []
             assert (
                 registry.relationships(
