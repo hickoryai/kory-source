@@ -901,3 +901,271 @@ def test_an_offered_option_is_a_prompt_answer_and_typed_text_is_the_persons_own(
         "Audit first": (HAND_TYPED, USER),
         "Wait a week": (HAND_TYPED, USER),
     }
+
+
+HANDOFF = (
+    "[router: candidate=example/planner, phase=implementation]\n"
+    "[planner-handoff] The user accepted the plan. Continue from the plan just presented."
+)
+
+
+def test_planner_handoff_is_relay_text_whatever_its_origin_says(setup):
+    """HAI-15520: the relay writes planner handoffs; a router header alone is not the relay's."""
+    tmp_path, _, registry, sources, transcript, _ = setup
+    _write_events(
+        transcript,
+        [
+            {"type": "user", "origin": "human", "content": "We decided to plan the export."},
+            {
+                "type": "user",
+                "origin": "human",
+                "content": HANDOFF + "\n\nWe decided the handoff is binding.",
+            },
+            {
+                "type": "user",
+                "origin": "human",
+                "content": "[router: switch=example/agent]\n\nWe decided to hold the release.",
+            },
+            {
+                "type": "user",
+                "origin": "human",
+                "content": "We decided a quoted [planner-handoff] tag stays mine.",
+            },
+        ],
+    )
+    _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
+    kinds = {body: row["author_kind"] for body, row in _decisions(registry).items()}
+    assert kinds == {
+        "We decided to plan the export.": "human",
+        "We decided the handoff is binding.": "agent",
+        "We decided to hold the release.": "human",
+        "We decided a quoted [planner-handoff] tag stays mine.": "human",
+    }
+
+
+def test_old_child_brief_logged_as_human_imports_as_agent_text(setup):
+    """HAI-15520: a child transcript from before 2026-12-06 logged its brief ``origin: human``."""
+    tmp_path, _, registry, sources, transcript, _ = setup
+    _write_events(
+        transcript,
+        [
+            {
+                "type": "user",
+                "origin": "human",
+                "ts": "2026-12-03T10:00:00Z",
+                "content": "[router: phase=planning]\n[kory-code] Authority. Your ticket body.\n\n"
+                "We decided this child owns exactly artifact one.",
+            },
+            {"type": "text", "content": "Working on it."},
+        ],
+        spawnedBy="parent-session",
+    )
+    _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
+    [row] = _decisions(registry).values()
+    assert (row["author_kind"], row["authority_tier"]) == ("agent", "agent_authored")
+
+
+def _origin_only_author(self, span):
+    """The author rule before HAI-15048 and HAI-15520: the origin tag alone."""
+    from mira.registry.attribution import Attribution
+
+    author = Attribution("decision_author", self.revision.evidence_id)
+    if span:
+        if span.kind == "text":
+            author.set("actor_kind", "bot", "stated", pointer="event.type")
+        elif span.origin in ("human", "relay"):
+            kind = "human" if span.origin == "human" else "automation"
+            author.set("actor_kind", kind, "stated", pointer="event.origin")
+    self._session_fields(author, include_model=bool(span and span.kind == "text"))
+    return author
+
+
+def _reattribute(registry, bundle, *, apply=False):
+    from mira.registry.session_reattribution import SessionReattribution
+
+    return SessionReattribution(registry, access=rp.operator(), user=USER, bundle=bundle).run(
+        apply=apply
+    )
+
+
+def test_reattribute_relabels_only_agent_text_an_old_importer_stored_as_a_person(
+    setup, monkeypatch
+):
+    from mira.registry.model import Actor
+    from mira.registry.session_history import BundleFile
+
+    tmp_path, _, registry, sources, transcript, _ = setup
+    events = [
+        {
+            "type": "user",
+            "origin": "human",
+            "content": "We decided the brief is binding.\n\nWe decided the brief is reviewed.",
+        },
+        {"type": "user", "origin": "human", "content": "We decided the owner can approve."},
+        {
+            "type": "user",
+            "origin": "human",
+            "content": HANDOFF + "\n\nWe decided the handoff is binding.",
+        },
+    ]
+    _write_events(transcript, events, spawnedBy="parent-session")
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", sources), OpeningClassifier()).run(apply=True)
+    rows = _decisions(registry)
+    assert {row["author_kind"] for row in rows.values()} == {"human"}
+    # A person reviewed one record since import; the repair leaves it to them.
+    reviewed = registry.get(rows["We decided the brief is reviewed."]["id"])
+    registry._lifecycle(reviewed, "reviewed", Actor("human", USER))
+
+    # The transcript grew after the old import; the stored revision is its prefix.
+    _write_events(
+        transcript,
+        [*events, {"type": "user", "origin": "human", "content": "Thanks."}],
+        spawnedBy="parent-session",
+    )
+    bundle = _bundle(tmp_path / "new", sources)
+    before = registry.db.execute("SELECT COUNT(*) FROM registry_decision_versions")
+    dry = _reattribute(registry, bundle)
+    assert registry.db.execute("SELECT COUNT(*) FROM registry_decision_versions") == before
+    assert dry["AFFECTED_ROWS"] == 2
+    assert dict(dry["by_rule"]) == {"spawn_brief": 1, "relay_directive": 1}
+    assert dry["counts"]["records_kept_human"] == 1
+    assert dry["counts"]["records_reviewed_skip"] == 1
+    assert {change["previous"]["authority_tier"] for change in dry["changes"]} == {"explicit_human"}
+
+    applied = _reattribute(registry, bundle, apply=True)
+    assert [c["id"] for c in applied["changes"]] == [c["id"] for c in dry["changes"]]
+    rows = _decisions(registry)
+    for body in ("We decided the brief is binding.", "We decided the handoff is binding."):
+        row = rows[body]
+        assert (row["author_kind"], row["authority_tier"], row["decision_revision"]) == (
+            "agent",
+            "agent_authored",
+            2,
+        )
+        kinds = registry.db.execute(
+            "SELECT actor_kind FROM registry_attributions"
+            " WHERE role = 'decision_author' AND object_id = ?",
+            (row["id"],),
+        )
+        assert kinds == [("automation",)]
+    for body in ("We decided the owner can approve.", "We decided the brief is reviewed."):
+        assert (rows[body]["author_kind"], rows[body]["authority_tier"]) == (
+            "human",
+            "explicit_human",
+        )
+    again = _reattribute(registry, bundle, apply=True)
+    assert again["AFFECTED_ROWS"] == 0
+
+
+def test_reattribute_leaves_records_it_cannot_verify(setup, monkeypatch):
+    from mira.registry.session_history import BundleFile
+
+    tmp_path, _, registry, sources, transcript, _ = setup
+    _write_events(
+        transcript,
+        [{"type": "user", "origin": "human", "content": "We decided the brief is binding."}],
+        spawnedBy="parent-session",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", sources), OpeningClassifier()).run(apply=True)
+    # The transcript's stored text no longer starts the bundle's text.
+    _write_events(
+        transcript,
+        [{"type": "user", "origin": "human", "content": "We decided something else."}],
+        spawnedBy="parent-session",
+    )
+    out = _reattribute(registry, _bundle(tmp_path / "new", sources), apply=True)
+    assert out["AFFECTED_ROWS"] == 0
+    assert out["counts"]["transcripts_unmatched"] == 1
+    [row] = _decisions(registry).values()
+    assert row["author_kind"] == "human"
+
+
+def test_cli_reattribute_dry_run_reads_only_and_apply_writes(setup, monkeypatch, capsys):
+    from mira.registry.session_history import BundleFile
+
+    tmp_path, path, registry, sources, transcript, _ = setup
+    _write_events(
+        transcript,
+        [{"type": "user", "origin": "human", "content": "We decided the brief is binding."}],
+        spawnedBy="parent-session",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", sources), OpeningClassifier()).run(apply=True)
+    bundle = _bundle(tmp_path / "new", sources)
+    monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
+    monkeypatch.setattr("mira.registry.db.default_location", lambda: ("", str(path)), raising=True)
+    monkeypatch.setattr("mira.registry.get_registry", lambda: registry)
+    assert main(["reattribute", "--user", USER, "--bundle", str(bundle)]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert (dry["apply"], dry["AFFECTED_ROWS"]) == (False, 1)
+    [row] = _decisions(registry).values()
+    assert row["author_kind"] == "human"
+    assert main(["reattribute", "--user", USER, "--bundle", str(bundle), "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["AFFECTED_ROWS"] == 1
+    [row] = _decisions(registry).values()
+    assert row["author_kind"] == "agent"
+
+
+def _old_import(registry, tmp_path, sources, transcript, monkeypatch, content):
+    from mira.registry.session_history import BundleFile
+
+    _write_events(
+        transcript,
+        [{"type": "user", "origin": "human", "content": content}],
+        spawnedBy="parent-session",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", sources), OpeningClassifier()).run(apply=True)
+    return _bundle(tmp_path / "new", sources)
+
+
+def test_reattribute_matches_non_ascii_transcripts(setup, monkeypatch):
+    """Prefixes compare as text, so a byte-counting LENGTH cannot hide a revision."""
+    tmp_path, _, registry, sources, transcript, _ = setup
+    bundle = _old_import(
+        registry, tmp_path, sources, transcript, monkeypatch, "We decided — “café” first."
+    )
+    execute = registry.db.execute
+
+    def mysql_length(sql, *args, **kwargs):
+        # SQLite counts characters; MySQL's LENGTH counts bytes. Count bytes here.
+        sql = sql.replace("LENGTH(original_text)", "LENGTH(CAST(original_text AS BLOB))")
+        return execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(registry.db, "execute", mysql_length)
+    out = _reattribute(registry, bundle, apply=True)
+    assert (out["counts"]["revisions_matched"], out["AFFECTED_ROWS"]) == (1, 1)
+
+
+def test_reattribute_failure_partway_leaves_the_record_unchanged(setup, monkeypatch):
+    tmp_path, _, registry, sources, transcript, _ = setup
+    bundle = _old_import(
+        registry, tmp_path, sources, transcript, monkeypatch, "We decided the brief is binding."
+    )
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("wording failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("mira.registry.wording.classify_ids", fail)
+        with pytest.raises(RuntimeError):
+            _reattribute(registry, bundle, apply=True)
+    [row] = _decisions(registry).values()
+    assert (row["author_kind"], row["authority_tier"], row["decision_revision"]) == (
+        "human",
+        "explicit_human",
+        1,
+    )
+    authors = registry.db.execute(
+        "SELECT actor_kind FROM registry_attributions"
+        " WHERE role = 'decision_author' AND object_id = ?",
+        (row["id"],),
+    )
+    assert authors == [("human",)]
+    assert _reattribute(registry, bundle, apply=True)["AFFECTED_ROWS"] == 1
