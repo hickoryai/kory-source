@@ -1109,3 +1109,55 @@ def test_cli_reattribute_dry_run_reads_only_and_apply_writes(setup, monkeypatch,
     assert json.loads(capsys.readouterr().out)["AFFECTED_ROWS"] == 1
     [row] = _decisions(registry).values()
     assert row["author_kind"] == "agent"
+
+
+def _old_import(registry, tmp_path, sources, transcript, monkeypatch, content):
+    from mira.registry.session_history import BundleFile
+
+    _write_events(
+        transcript,
+        [{"type": "user", "origin": "human", "content": content}],
+        spawnedBy="parent-session",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", sources), OpeningClassifier()).run(apply=True)
+    return _bundle(tmp_path / "new", sources)
+
+
+def test_reattribute_matches_non_ascii_transcripts(setup, monkeypatch):
+    """Prefixes compare as text, so a byte-counting LENGTH cannot hide a revision."""
+    tmp_path, _, registry, sources, transcript, _ = setup
+    bundle = _old_import(
+        registry, tmp_path, sources, transcript, monkeypatch, "We decided — “café” first."
+    )
+    out = _reattribute(registry, bundle, apply=True)
+    assert (out["counts"]["revisions_matched"], out["AFFECTED_ROWS"]) == (1, 1)
+
+
+def test_reattribute_failure_partway_leaves_the_record_unchanged(setup, monkeypatch):
+    tmp_path, _, registry, sources, transcript, _ = setup
+    bundle = _old_import(
+        registry, tmp_path, sources, transcript, monkeypatch, "We decided the brief is binding."
+    )
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("wording failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("mira.registry.wording.classify_ids", fail)
+        with pytest.raises(RuntimeError):
+            _reattribute(registry, bundle, apply=True)
+    [row] = _decisions(registry).values()
+    assert (row["author_kind"], row["authority_tier"], row["decision_revision"]) == (
+        "human",
+        "explicit_human",
+        1,
+    )
+    authors = registry.db.execute(
+        "SELECT actor_kind FROM registry_attributions"
+        " WHERE role = 'decision_author' AND object_id = ?",
+        (row["id"],),
+    )
+    assert authors == [("human",)]
+    assert _reattribute(registry, bundle, apply=True)["AFFECTED_ROWS"] == 1

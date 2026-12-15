@@ -122,18 +122,19 @@ class SessionReattribution:
         """
         rev = file.revision
         text = rev.original_text
+        # Compared in Python: MySQL's LENGTH counts bytes, not characters.
         rows = self.registry.db.execute(
-            "SELECT evidence_id, content_sha256, LENGTH(original_text)"
+            "SELECT evidence_id, content_sha256, original_text"
             " FROM registry_source_revisions WHERE source_system = ?"
             " AND source_type = 'transcript' AND source_id = ?",
             (rev.source_system, rev.source_id),
         )
         return {
             evidence_id
-            for evidence_id, checksum, size in rows
-            if size is not None
-            and int(size) <= len(text)
-            and sha256_text(text[: int(size)]) == checksum
+            for evidence_id, checksum, stored_text in rows
+            if stored_text is not None
+            and text.startswith(stored_text)
+            and sha256_text(stored_text) == checksum
         }
 
     def _person_records(self, stored: set[str]) -> list[str]:
@@ -186,6 +187,8 @@ class SessionReattribution:
         registry = self.registry
         if not apply:
             return self._change(registry.get(oid), rule)
+        # One transaction: ``_object_lock`` opens it, and the nested writes join it,
+        # so a failure partway through leaves the record as it was.
         with registry._object_lock(oid):
             obj = registry.get(oid)
             change = self._change(obj, rule)
