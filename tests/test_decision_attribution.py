@@ -86,10 +86,11 @@ async def put(reg: Registry, value: dict | None, **extra) -> dict:
 
 
 def assert_agent(obj: dict) -> None:
+    # An agent's own record names nobody; its token sub stays in attribution.
     assert (obj["author_kind"], obj["authority_tier"], obj["decided_by"]) == (
         "agent",
         "agent_authored",
-        AGENT.sub,
+        "",
     )
 
 

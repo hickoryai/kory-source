@@ -760,7 +760,43 @@ def _present(payload: dict, actor: Actor) -> dict:
     reg = get_registry()
     if reg is None:
         return payload
-    return present(reg.db, json.loads(json.dumps(payload, default=str)), viewer_for_actor(actor))
+    shown = present(reg.db, json.loads(json.dumps(payload, default=str)), viewer_for_actor(actor))
+    return _with_agent_names(reg, shown, actor)
+
+
+def _with_agent_names(reg: Any, payload: Any, actor: Actor) -> Any:
+    """Add ``agent_attribution`` to each agent's record, as the dashboard lists do.
+
+    ``who.name`` then reads the same agent label there and here.
+    """
+    from mira.registry.provenance import ProvenanceStore
+
+    rows: list[dict] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, dict):
+            if (
+                value.get("id")
+                and "author_kind" in value
+                and "agent_attribution" not in value
+                and (
+                    value.get("author_kind") == "agent"
+                    or value.get("authority_tier") == "agent_authored"
+                )
+            ):
+                rows.append(value)
+            for item in value.values():
+                walk(item)
+
+    walk(payload)
+    if rows:
+        summaries = ProvenanceStore(reg).agent_summaries(rows, context_for_actor(actor))
+        for row in rows:
+            row["agent_attribution"] = summaries.get(row["id"])
+    return payload
 
 
 def _result(msg_id: Any, result: Any) -> dict:

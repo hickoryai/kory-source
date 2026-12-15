@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import datetime as _dt
 import os
+import re
 from typing import Any
 
+from mira.registry.provenance import agent_name
 from mira.registry.service import work_status_label
 
 DASHBOARD_URL_ENV = "MIRA_DASHBOARD_URL"
@@ -29,6 +31,9 @@ COMMENT_CHARS = 500
 CONTEXT_COMMENTS = 20
 ANSWER_FINDINGS = 20
 QUOTE_CHARS = 200
+# A bare session id stored where a person's name belongs.
+SESSION_ID = re.compile(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$", re.I)
+UNNAMED_PERSON = "A person (name not recorded)"
 
 
 def wants_full(args: dict) -> bool:
@@ -69,7 +74,13 @@ def who(row: dict) -> dict:
         label = "agent"
     else:
         label = "unknown"
-    return {"kind": label, "name": str(row.get("decided_by") or row.get("author") or "")}
+    if label == "agent":
+        # The label the Decisions list shows; an agent's session id is not a name.
+        return {"kind": label, "name": agent_name(row.get("agent_attribution"))}
+    name = str(row.get("decided_by") or row.get("author") or "").strip()
+    if label == "person" and (not name or SESSION_ID.match(name)):
+        name = UNNAMED_PERSON
+    return {"kind": label, "name": name}
 
 
 def decision_row(row: dict, replaced_by: list[str] | None = None) -> dict:

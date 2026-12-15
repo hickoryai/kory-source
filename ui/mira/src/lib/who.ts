@@ -18,6 +18,16 @@ export function agentName(attr: AgentAttribution | null | undefined): string {
 
 export type Who = { kind: "person" | "agent" | "unknown"; name: string }
 
+/** A person record that stores no name, or only a session id, as older records do. */
+export const UNNAMED_PERSON = "A person (name not recorded)"
+const SESSION_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
+
+/** A stored author or decider as a person's name, never a bare session id. */
+export function personName(value: string | null | undefined): string {
+  const name = (value ?? "").trim()
+  return !name || SESSION_ID.test(name) ? UNNAMED_PERSON : name
+}
+
 /**
  * Who made a record. A person is a human author at the explicit_human tier.
  * An agent author or an agent_authored tier is an agent. Anything else is
@@ -30,9 +40,21 @@ export function whoOf(
     return { kind: "agent", name: agentName(obj.agent_attribution) }
   }
   if (obj.author_kind === "human" && obj.authority_tier === "explicit_human") {
-    return { kind: "person", name: obj.author || "A person" }
+    return { kind: "person", name: personName(obj.author) }
   }
   return { kind: "unknown", name: "Unknown author" }
+}
+
+/**
+ * Who decided a record: the agent's label for an agent's own record (it stores
+ * no name), else the stored decider as a person's name.
+ */
+export function decidedBy(
+  obj: Pick<RegistryObject, "author_kind" | "author" | "authority_tier" | "agent_attribution" | "decided_by">,
+): string {
+  const who = whoOf(obj)
+  if (!obj.decided_by && who.kind === "agent") return who.name
+  return personName(obj.decided_by)
 }
 
 /** One or two capital letters for an avatar: "Jordan Patel" → "JP", "pat.lee@x" → "PL". */

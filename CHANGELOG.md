@@ -192,6 +192,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Decision authors read as a name, never a session id (HAI-15623).** A
+  person's record from a session-history import now names the session's
+  owner (the admitted subject), and an agent's own write stores no name: every
+  reader shows the agent's label from its attribution rows, the same text the
+  Decisions list already showed, now also in MCP `who.name`, the registry page
+  and the review queue. A person record that stores no name, or only a session
+  id, reads "A person (name not recorded)". The session's owner can still answer
+  a conflict on their own session record from the dashboard.
+  `python -m mira.registry.session_history author-names [--apply]` repairs
+  stored records after `reattribute`: it changes only `author` and
+  `decided_by`, only where the value is that record's own session id, and
+  lists records whose owner it cannot find (`unresolved`) and values it cannot
+  place (`other`) without changing them. Without `--apply` it only reports. See
+  `docs/decision-history-import.md`.
 - **The plain wording backfill runs one at a time and ignores proxies.** Two
   overlapping `apply` runs, with or without `--from-start`, could send the same
   rows to the model. Each `apply` run now claims a private run lock beside its

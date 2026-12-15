@@ -189,7 +189,8 @@ def _with_agents(reg: Any, items: list[dict], ctx: AccessContext) -> list[dict]:
 
 @router.get("/queue")
 def queue(request: Request) -> list[dict]:
-    return _reg().queue(_access(request))
+    reg, ctx = _reg(), _access(request)
+    return _with_agents(reg, reg.queue(ctx), ctx)
 
 
 @router.get("/objects")
