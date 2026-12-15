@@ -1051,6 +1051,49 @@ def test_a_decision_page_ends_before_the_answer_size_limit(mcp_client, reg):
     assert len(seen) == len(set(seen)) == 450
 
 
+def test_decision_page_budgets_the_rpc_envelope_and_resumes_at_the_omitted_record(
+    mcp_client, reg, monkeypatch
+):
+    seed_garden_decisions(reg, 3, body='Set the label to "arrosage d’été".')
+    arguments = {"query": "garden", "limit": 2}
+
+    def search(**args):
+        return rpc(
+            mcp_client,
+            token("agent", "example-session", "example-model"),
+            "tools/call",
+            {"name": "search_decisions", "arguments": args},
+            msg_id="garden-request-" * 100,
+        )
+
+    full = search(**arguments)
+    original = full.json()["result"]["structuredContent"]
+    expected = [row["id"] for row in original["items"]]
+    last = search(**arguments, cursor=original["next_cursor"])
+    expected += [row["id"] for row in last.json()["result"]["structuredContent"]["items"]]
+    budget = len(full.content) - 1
+    monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
+
+    seen = []
+    cursor = None
+    while True:
+        response = search(**arguments, cursor=cursor)
+        result = response.json()["result"]
+        assert result["isError"] is False, result["content"]
+        assert len(response.content) <= budget
+        page = result["structuredContent"]
+        assert json.loads(result["content"][0]["text"]) == page
+        if not seen:
+            assert len(page["items"]) == 1
+        seen.extend(row["id"] for row in page["items"])
+        cursor = page["next_cursor"]
+        assert bool(cursor) is page["has_more"]
+        if not cursor:
+            break
+        assert len(seen) < len(expected)
+    assert seen == expected
+
+
 async def test_search_by_concept_and_symbol_without_prose(reg):
     obj = (
         await reg.put_object(claim(title="Zzz", body="Qqq", concepts=["App permissions"]), AGENT)
@@ -1139,7 +1182,7 @@ def token(kind: str, sub: str, model: str = "", exp: float | None = None) -> str
     return jwt.encode(claims, "test-secret-of-adequate-length-123", algorithm="HS256")
 
 
-def rpc(client, tok: str, method: str, params: dict | None = None, msg_id: int = 1):
+def rpc(client, tok: str, method: str, params: dict | None = None, msg_id: int | str = 1):
     return client.post(
         "/mcp",
         json={"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params or {}},

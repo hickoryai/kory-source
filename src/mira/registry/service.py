@@ -3173,14 +3173,8 @@ class Registry:
         offset: int,
         expected_view: str | None,
         grouped: bool,
-        max_bytes: int | None = None,
-    ) -> tuple[dict, int | None, str]:
-        """Read one bounded MCP page from the current ranked candidate view.
-
-        With ``max_bytes`` an ungrouped page also ends before its records' JSON
-        passes that size (always keeping one), and the cursor resumes at the
-        first record left out.
-        """
+    ) -> tuple[dict, int | None, str, list[int]]:
+        """Read one MCP page, with the original rank offsets for ungrouped rows."""
         with self.db.transaction(snapshot=True):
             built = self._search_where(
                 query,
@@ -3236,19 +3230,21 @@ class Registry:
                     records.extend(rows[:remaining])
                     break
                 records.extend(rows)
-            if max_bytes and not grouped:
-                # Measure records as the reader receives them, wording included.
-                shown = _wording.Redactor(self.db, viewer).present([dict(r) for r in records])
-                kept = _records_within(shown, max_bytes)
-                if kept < len(records):
-                    next_offset = candidates.index(records[kept]["id"], offset)
-                    records = records[:kept]
             has_more = next_offset is not None
             if grouped:
-                result = self._group_live_records(records, access, has_more=has_more)
-            else:
-                result = {"items": records, "has_more": has_more}
-            return result, next_offset, view
+                return (
+                    self._group_live_records(records, access, has_more=has_more),
+                    next_offset,
+                    view,
+                    [],
+                )
+            ranks = {record_id: i for i, record_id in enumerate(candidates[offset:end], offset)}
+            return (
+                {"items": records, "has_more": has_more},
+                next_offset,
+                view,
+                [ranks[row["id"]] for row in records],
+            )
 
     @staticmethod
     def _filters_readable(query: str, viewer: _wording.Viewer | None, table_kind: str) -> bool:
@@ -4826,16 +4822,3 @@ class Registry:
             (source_system,),
         )
         return [r[0] for r in rows]
-
-
-def _records_within(records: list[dict], max_bytes: int) -> int:
-    """How many records fit in both parts of the MCP reply, keeping at least one."""
-    size = 2
-    for count, record in enumerate(records):
-        text = json.dumps(record, default=str)
-        escaped_text = json.dumps(text)
-        structured = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-        size += len(escaped_text) + len(structured.encode("utf-8")) + 1
-        if size > max_bytes and count:
-            return count
-    return len(records)

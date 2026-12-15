@@ -146,7 +146,7 @@ async def test_cancelling_the_caller_keeps_its_slot_until_the_read_finishes(reg,
         await finish.wait()
         return {"items": []}
 
-    monkeypatch.setattr(mcp, "call_tool", slow_read)
+    monkeypatch.setattr(mcp, "_call_tool", slow_read)
     caller = asyncio.create_task(handle_message(_call("search_decisions", {}), AGENT))
     await asyncio.wait_for(started.wait(), timeout=5)
     caller.cancel()

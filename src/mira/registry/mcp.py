@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, Request, Response
@@ -443,7 +444,25 @@ def _decode_cursor(cursor: Any, filters_hash: str) -> tuple[int, str | None]:
     return offset, view
 
 
-def _decision_search(reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool) -> dict:
+def _encode_cursor(offset: int, filters_hash: str, view: str) -> str:
+    payload = {"offset": offset, "filters": filters_hash, "view": view}
+    return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+
+
+@dataclass
+class _DecisionPage:
+    payload: dict
+    offsets: list[int]
+    filters_hash: str
+    view: str
+
+    def cursor(self, offset: int) -> str:
+        return _encode_cursor(offset, self.filters_hash, self.view)
+
+
+def _decision_search(
+    reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
+) -> dict | _DecisionPage:
     if grouped and (ids := args.get("ids")) is not None:
         if not isinstance(ids, list) or not all(isinstance(record_id, str) for record_id in ids):
             raise RegistryError("ids must be a list of strings")
@@ -484,7 +503,7 @@ def _decision_search(reg: Any, args: dict, actor: Actor, access: Any, *, grouped
         ).encode()
     ).hexdigest()
     offset, expected_view = _decode_cursor(args.get("cursor"), filters_hash)
-    result, next_offset, view = reg.decision_search_page(
+    result, next_offset, view, offsets = reg.decision_search_page(
         **filters,
         limit=limit,
         offset=offset,
@@ -492,14 +511,11 @@ def _decision_search(reg: Any, args: dict, actor: Actor, access: Any, *, grouped
         viewer=viewer,
         expected_view=expected_view,
         grouped=grouped,
-        # Room under the answer limit for presentation and the page's other fields.
-        max_bytes=mcp_limits.max_response_bytes() * 9 // 10,
     )
-    result["next_cursor"] = None
-    if next_offset is not None:
-        payload = {"offset": next_offset, "filters": filters_hash, "view": view}
-        result["next_cursor"] = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
-    return result
+    result["next_cursor"] = (
+        _encode_cursor(next_offset, filters_hash, view) if next_offset is not None else None
+    )
+    return result if grouped else _DecisionPage(result, offsets, filters_hash, view)
 
 
 def _context(reg: Any, args: dict, access: Any) -> dict:
@@ -517,6 +533,11 @@ def _context(reg: Any, args: dict, access: Any) -> dict:
 
 
 async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
+    value = await _call_tool(name, args, actor, evidence)
+    return value.payload if isinstance(value, _DecisionPage) else value
+
+
+async def _call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None) -> Any:
     from mira.registry import get_registry
 
     if name in agent_network.TOOL_NAMES:
@@ -646,12 +667,12 @@ def _tool_evidence(name: str, params: Any, actor: Actor, claims: dict | None) ->
 
 
 async def _call_tool_reply(
-    msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None
+    msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None, limit: int
 ) -> dict:
     """Run one ``tools/call`` and build its JSON-RPC reply."""
     try:
         evidence = _tool_evidence(name, params, actor, claims)
-        value = await call_tool(name, params.get("arguments") or {}, actor, evidence)
+        value = await _call_tool(name, params.get("arguments") or {}, actor, evidence)
     except (RegistryError, KeyError, ValueError) as exc:
         if isinstance(exc, AccessDenied):
             text = "not found"  # uniform: says nothing about what exists
@@ -660,6 +681,8 @@ async def _call_tool_reply(
         else:
             text = f"invalid or missing argument {exc}"
         return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+    if isinstance(value, _DecisionPage):
+        return await asyncio.to_thread(_decision_page_reply, msg_id, value, actor, limit)
     payload = value if isinstance(value, dict) else {"items": value}
     if name == "get_context":
         from mira.registry import freshness, get_registry
@@ -669,6 +692,42 @@ async def _call_tool_reply(
         )
     if name != "list_missing_plain_summaries":
         payload = await asyncio.to_thread(_present, payload, actor)
+    return _tool_success(msg_id, payload)
+
+
+def _decision_page_reply(msg_id: Any, page: _DecisionPage, actor: Actor, limit: int) -> dict:
+    payload = _present(page.payload, actor)
+    items = payload["items"]
+    if len(items) < 2:
+        return _tool_success(msg_id, payload)
+
+    # Start with the actual empty envelopes, including the request ID. A trimmed
+    # page's URL-safe cursor adds its length once to each copy of the payload.
+    full_base = len(JSONResponse(_tool_success(msg_id, {**payload, "items": []})).body)
+    trimmed_base = len(
+        JSONResponse(_tool_success(msg_id, {"items": [], "has_more": True, "next_cursor": ""})).body
+    )
+    item_bytes = 0
+    kept = 1  # Let the common size check reject a single record that cannot fit.
+    cursor = page.cursor(page.offsets[1])
+    for count, row in enumerate(items, 1):
+        text = json.dumps(row, default=str)
+        item_bytes += len(json.dumps(text)) - 2  # Escape the text without adding outer quotes.
+        item_bytes += len(JSONResponse(row).body)
+        if count > 1:
+            item_bytes += 3  # A comma and space in text, a comma in structuredContent.
+        if count == len(items) and full_base + item_bytes <= limit:
+            return _tool_success(msg_id, payload)
+        if min(full_base, trimmed_base) + item_bytes > limit:
+            break
+        if count < len(items):
+            next_cursor = page.cursor(page.offsets[count])
+            if trimmed_base + 2 * len(next_cursor) + item_bytes <= limit:
+                kept, cursor = count, next_cursor
+    return _tool_success(msg_id, {"items": items[:kept], "has_more": True, "next_cursor": cursor})
+
+
+def _tool_success(msg_id: Any, payload: dict) -> dict:
     return _result(
         msg_id,
         {
@@ -687,9 +746,9 @@ async def _bounded_tool_reply(
     msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None
 ) -> dict:
     with tool_memory.measured(name) as measured:
-        reply = await _call_tool_reply(msg_id, name, params, actor, claims)
-        size = len(JSONResponse(reply).body)
         limit = mcp_limits.max_response_bytes()
+        reply = await _call_tool_reply(msg_id, name, params, actor, claims, limit)
+        size = len(JSONResponse(reply).body)
         if size > limit:
             logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
             reply = _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
