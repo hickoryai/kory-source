@@ -403,6 +403,7 @@ async def execute_request(
                             result,
                             snapshot.meta.head_sha,
                             lines_changed=changed_lines(snapshot.diff_text),
+                            diff_text=snapshot.diff_text,
                         )
                     else:
                         posted = await poster(

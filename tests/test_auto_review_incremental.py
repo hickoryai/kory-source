@@ -14,7 +14,7 @@ from mira.auto_review.runner import execute_request
 from mira.auto_review.store import AutoReviewStore
 from mira.config import MiraConfig
 from mira.core.engine import ReviewEngine
-from mira.exceptions import ProviderError, StaleReviewError
+from mira.exceptions import StaleReviewError, UnanchoredReviewError
 from mira.models import ReviewComment, ReviewResult, Severity
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta, SnapshotError, SnapshotReader
 from tests.server_db import BACKENDS, app_database
@@ -293,7 +293,7 @@ async def test_github_guard_checks_live_head_and_does_not_fall_back(monkeypatch)
     pull.create_review.assert_not_called()
     pull.head.sha = HEADS[0]
     pull.create_review.side_effect = GithubException(422, {"message": "invalid line"})
-    with pytest.raises(ProviderError, match="no individual fallback"):
+    with pytest.raises(UnanchoredReviewError):
         await provider.post_review(
             frozen(HEADS[0]).pr_info(),
             ReviewResult(summary="ready"),

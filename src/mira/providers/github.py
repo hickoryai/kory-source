@@ -17,7 +17,7 @@ from github.GithubRetry import GithubRetry
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 from urllib3 import Retry
 
-from mira.exceptions import ProviderError, StaleReviewError
+from mira.exceptions import ProviderError, StaleReviewError, UnanchoredReviewError
 from mira.llm.model_name import append_model_footer
 from mira.models import (
     BotThreadRecord,
@@ -44,6 +44,7 @@ from mira.providers.formatting import (
 from mira.providers.formatting import (
     format_key_issues as _format_key_issues,
 )
+from mira.providers.review_anchors import can_anchor, right_side_ranges, unanchored_section
 from mira.providers.review_classification import (
     classify_review_comment,
     is_own_review,
@@ -530,6 +531,7 @@ class GitHubProvider(BaseProvider):
         comment_prefix: str | None = None,
         require_current_head: bool = False,
         review_footer_suffix: str = "",
+        diff_text: str | None = None,
     ) -> list[int]:
         """Post one COMMENT review.
 
@@ -539,6 +541,13 @@ class GitHubProvider(BaseProvider):
         event is always COMMENT: this method never requests changes.
         ``review_body``, when set, replaces the default summary heading and
         is posted even when there are no inline comments.
+
+        ``diff_text``, when set, is the pull request diff at ``commit_sha``.
+        A comment outside its right-side hunks moves into the review body
+        before the first post. With ``require_current_head``, a 422 posts
+        once more on the same commit with every inline comment in the body;
+        it never posts comments one by one, which could land on a newer
+        commit. A second failure raises ``UnanchoredReviewError``.
         """
         self.last_review_id: int | None = None
         if not result.comments and review_body is None:
@@ -548,11 +557,16 @@ class GitHubProvider(BaseProvider):
         def _anchor(c: ReviewComment) -> int:
             return c.end_line if (c.end_line and c.end_line > c.line) else c.line
 
+        ranges = right_side_ranges(diff_text) if diff_text is not None else None
         review_comments: list[dict[str, str | int]] = []
         posted_index: list[int] = []
+        moved: list[ReviewComment] = []
         for index, comment in enumerate(result.comments):
             body = _format_comment_body(comment, bot_name=bot_name)
             if not body.strip():
+                continue
+            if ranges is not None and not can_anchor(comment, ranges):
+                moved.append(comment)
                 continue
             if comment_prefix:
                 body = f"{comment_prefix}\n\n{body}"
@@ -583,11 +597,21 @@ class GitHubProvider(BaseProvider):
                 review_body = f"{REVIEW_SUMMARY_HEADING}\n\n{summary}"
             if result.key_issues:
                 review_body += _format_key_issues(result.key_issues)
-        if not review_comments and not (review_body or "").strip():
+        base_body = review_body or ""
+
+        def _compose(unanchored: list[ReviewComment]) -> str:
+            section = unanchored_section(unanchored, bot_name)
+            body = "\n\n".join(part for part in (base_body, section) if part.strip())
+            body = append_model_footer(body, result.actual_models)
+            if review_footer_suffix:
+                body += f"  \n{review_footer_suffix}"
+            return body
+
+        if not review_comments and not base_body.strip() and not moved:
             return []
-        review_body = append_model_footer(review_body, result.actual_models)
-        if review_footer_suffix:
-            review_body += f"  \n{review_footer_suffix}"
+        review_body = _compose(moved)
+        if moved:
+            logger.warning("Moved %d comment(s) outside the diff into the review body", len(moved))
 
         token = await self._resolve_token()
         # The current-head path (the automatic reviewer) retries a failed
@@ -621,10 +645,42 @@ class GitHubProvider(BaseProvider):
             )
 
             if require_current_head:
-                pr.update()
-                if pr.head.sha != commit_sha:
-                    raise StaleReviewError("Pull request head changed before review submission")
+                _require_head(pr)
             return pr, latest_commit
+
+        def _require_head(pr: Any) -> None:
+            pr.update()
+            if pr.head.sha != commit_sha:
+                raise StaleReviewError("Pull request head changed before review submission")
+
+        def _post_body_only(pr: Any, latest_commit: Any, rejected: GithubException) -> list[int]:
+            # One review on the same commit, every finding in its body. The
+            # per-comment route is never used: it can attach to a newer head.
+            logger.warning(
+                "Current-head review rejected (422: %s); posting findings in the body",
+                rejected.data,
+            )
+            if not review_comments:
+                raise UnanchoredReviewError(
+                    "Current-head review was rejected with no inline comments to move"
+                ) from rejected
+            _retry_transient(_require_head)(pr)
+            inline = set(posted_index)
+            unanchored = [c for i, c in enumerate(result.comments) if i in inline or c in moved]
+            try:
+                review = pr.create_review(
+                    commit=latest_commit,
+                    body=_compose(unanchored),
+                    event="COMMENT",
+                    comments=[],
+                )
+            except GithubException as exc:
+                raise UnanchoredReviewError(
+                    f"Current-head review was rejected again with findings in the body "
+                    f"({exc.status})"
+                ) from exc
+            self.last_review_id = int(getattr(review, "id", 0) or 0)
+            return [0] * len(result.comments)
 
         def _create(pr: Any, latest_commit: Any) -> list[int]:
             # GitHub comment IDs aligned to result.comments (0 = unknown).
@@ -654,9 +710,7 @@ class GitHubProvider(BaseProvider):
                 return ids
             except GithubException as exc:
                 if require_current_head and exc.status == 422:
-                    raise ProviderError(
-                        "Current-head review was rejected; no individual fallback"
-                    ) from exc
+                    return _post_body_only(pr, latest_commit, exc)
                 if exc.status != 422:
                     raise
                 logger.warning(

@@ -148,6 +148,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A gate review always lands on its head.** When GitHub rejects a
+  current-head review because it cannot place an inline comment (HTTP 422),
+  the reviewer posts once more on the same commit with every finding in the
+  review body: path, lines, severity and full text. Comments outside the pull
+  request diff move into the body before the first post. A Blocker in the body
+  still counts. The head is checked before each post, and comments are never
+  posted one by one. If the second post also fails, the head is skipped as
+  `post_unanchored_failed`, which the next pull request event retries.
+
 - **A closed dashboard database connection reconnects (HAI-15524).** Once
   psycopg marked the app database connection closed, opening a cursor raised
   before the statement-level retry could run, so every later request,
