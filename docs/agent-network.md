@@ -58,7 +58,7 @@ Identity comes only from the verified token, never from a request body:
 | `register_agent_session` | Register or re-register. Returns `session_id`, `lease`, `epoch`, `expires_at`, `renew_within_seconds` (30) and `session_ttl_seconds` (90). |
 | `renew_agent_session` | Extend the session. Any metadata field you pass replaces the stored value; an empty string clears it; omitted fields are kept. |
 | `close_agent_session` | Clean exit. Unacknowledged messages expire. |
-| `find_agent_sessions` | Live sessions with `task`, `owner`, `workstation`, `repo`, `ticket`, `pr`, `parent_session`, and `can_message` for the caller. Filters: `owner`, `workstation`, `repo`, `ticket`, `query`. Pass `next_cursor` back as `cursor` with the same filters while `has_more` is true. |
+| `find_agent_sessions` | Live sessions with `task`, `owner`, `workstation`, `repo`, `ticket`, `pr`, `parent_session`, and `can_message` for the caller. Filters: `owner`, `workstation`, `repo`, `ticket`, `query`. |
 | `send_agent_message` | `to`, `body` (≤ 20,000 characters), `mode` (`queue` or `interrupt`), optional `message_id`, optional `from_session`. |
 | `receive_agent_messages` | Polling fallback for the stream. Returns up to 50 of the oldest queued messages as `items`, and `queued`, the number still queued. |
 | `ack_agent_message` | `message_id`, `outcome` (`accepted` or `rejected`), optional `reason`. |

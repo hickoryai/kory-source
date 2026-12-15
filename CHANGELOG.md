@@ -8,12 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **MCP collection pagination.** Work searches fetch compact fields one page at a
-  time. Decision and work searches can end a page early based on serialized
-  reply size, and the cursor resumes at the first omitted record. Context,
-  decision chains, explicit-ID decision groups, pair comparisons, session
-  discovery, conflicts, and conflict prompt counts also support continuation.
-  A record larger than the page target is returned whole.
+- **Bounded MCP replies and heavy reads.** Every tool answer has a
+  size limit (`MIRA_MCP_MAX_RESPONSE_BYTES`, default 1,000,000 bytes); an
+  answer over it is an error that says to narrow or page, and ungrouped decision search
+  pages shrink to fit under it. Heavy read calls share 4 slots per process
+  (`MIRA_MCP_MAX_HEAVY_CALLS`); a call that finds them full is refused at once
+  with a busy error instead of queueing. Writes and server reviews are never
+  refused.
 - **Each MCP tool call logs its memory.** One line per call gives the tool,
   its duration, response bytes, resident memory before and after, and the
   process peak. A call that raises the peak by 16 MiB or more logs a warning

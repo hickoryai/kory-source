@@ -967,7 +967,7 @@ def test_agent_decision_search_rejects_mismatched_or_invalid_cursors(mcp_client,
     for work in ({"work": True}, {"kind": "work"}):
         rejected = decision_search_rpc(mcp_client, tool, cursor=cursor, **work).json()["result"]
         assert rejected["isError"] is True
-        assert "does not match the search filters" in rejected["content"][0]["text"]
+        assert "cannot be used for work searches" in rejected["content"][0]["text"]
     for invalid in ("", "not a cursor", "bnVsbA==", {"offset": 1}):
         rejected = decision_search_rpc(mcp_client, tool, cursor=invalid).json()["result"]
         assert rejected["isError"] is True
@@ -995,6 +995,8 @@ def test_live_decision_id_reads_ignore_search_filters(mcp_client, reg):
         "get_live_decisions",
         ids=ids,
         kind="rule",
+        cursor="invalid",
+        limit=1,
     ).json()["result"]
     assert direct == filtered
     assert sum(group["count"] for group in direct["structuredContent"]["groups"]) == 2
@@ -1024,8 +1026,8 @@ def test_production_sized_decision_search_returns_a_bounded_page(mcp_client, reg
         assert len(response.content) < count * 20_000
 
 
-def test_a_decision_page_ends_at_its_byte_target(mcp_client, reg):
-    """The largest page shrinks to fit the page target; its cursor resumes at the
+def test_a_decision_page_ends_before_the_answer_size_limit(mcp_client, reg):
+    """The largest page shrinks to fit the answer limit; its cursor resumes at the
     first record left out, so a walk sees every record once."""
     body = ("Rotate the sprinklers between beds every morning. " * 43).strip()
     seed_garden_decisions(reg, 450, body=body)
@@ -1070,7 +1072,7 @@ def test_decision_page_budgets_the_rpc_envelope_and_resumes_at_the_omitted_recor
     last = search(**arguments, cursor=original["next_cursor"])
     expected += [row["id"] for row in last.json()["result"]["structuredContent"]["items"]]
     budget = len(full.content) - 1
-    monkeypatch.setattr("mira.registry.mcp._PAGE_TARGET_BYTES", budget)
+    monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
 
     seen = []
     cursor = None
@@ -1090,28 +1092,6 @@ def test_decision_page_budgets_the_rpc_envelope_and_resumes_at_the_omitted_recor
             break
         assert len(seen) < len(expected)
     assert seen == expected
-
-
-def test_single_decision_larger_than_page_target_is_returned_whole(mcp_client, reg, monkeypatch):
-    body = "Garden watering schedule. " * 300
-    seed_garden_decisions(reg, 2, body=body)
-    monkeypatch.setattr("mira.registry.mcp._PAGE_TARGET_BYTES", 1000)
-    cursor = None
-    seen = []
-    for _ in range(2):
-        response = decision_search_rpc(
-            mcp_client, "search_decisions", query="garden", cursor=cursor
-        )
-        result = response.json()["result"]
-        assert result["isError"] is False
-        assert len(response.content) > 1000
-        page = result["structuredContent"]
-        [record] = page["items"]
-        assert record["body"] == body
-        seen.append(record["id"])
-        cursor = page["next_cursor"]
-    assert cursor is None
-    assert len(set(seen)) == 2
 
 
 async def test_search_by_concept_and_symbol_without_prose(reg):

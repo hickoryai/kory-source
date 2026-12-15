@@ -18,13 +18,14 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
-from mira.registry import agent_network, tool_memory
+from mira.registry import agent_network, mcp_limits, tool_memory
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
 from mira.registry.auth import AuthError, ReceiveOnlyToken, verify_header
 from mira.registry.decision_evidence import (
@@ -47,7 +48,10 @@ from mira.registry.pair_comparisons import (
     get_pair_comparisons,
     save_pair_comparison,
 )
+from mira.registry.service import compact_work
 from mira.registry.wording import viewer_for_actor
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -58,21 +62,14 @@ _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
 _BOOL = {"type": "boolean"}
 _BACKFILL_TOOLS = {"list_missing_plain_summaries", "set_decision_plain_summary"}
-# An efficiency target for pages. A record that exceeds it gets its own page.
-_PAGE_TARGET_BYTES = 1_000_000
-_CURSOR = {"type": "string", "description": "The previous page's next_cursor."}
-_COLLECTION_PAGE = {
-    "limit": {"type": "integer", "default": 200, "description": "Requested records per page."},
-    "cursor": _CURSOR,
-}
 _DECISION_PAGE = {
     "kind": {"type": "string", "enum": ["decision", "work"]},
     "limit": {
         "type": "integer",
         "default": 20,
-        "description": "Requested page size, from 1 to 200. Work searches default to 200.",
+        "description": "Decision page size, clamped to 1–200.",
     },
-    "cursor": _CURSOR,
+    "cursor": {"type": "string", "description": "The previous page's next_cursor."},
 }
 _FOLLOW_CURSOR = (
     "has_more=true means this page is not the full result. Call again with next_cursor "
@@ -172,7 +169,7 @@ TOOLS = [
         "query matches any word and ranks by how many words match, then by "
         "confidence. Live records match unless status is set; each says whether a person "
         "or an agent said it. "
-        "Decision searches default to 20 records per page and work searches to 200. "
+        "Decision searches return a page of 20 by default, up to 200. "
         + _FOLLOW_CURSOR
         + "With work=true it "
         "searches work instead: each match has only id (the ticket key), ticket, title, "
@@ -196,9 +193,9 @@ TOOLS = [
         "Pass ids to ignore search filters. A decision search groups one page at a time. "
         + _FOLLOW_CURSOR
         + "A work=true "
-        "search returns compact items with id, ticket, title, "
+        "search returns items, not groups: every match with only id, ticket, title, "
         "status, status_name, team, updated_at and source_url. Pass ids for full "
-        "work items. Explicit IDs page through complete groups and history.",
+        "work items.",
         {
             "ids": _STRS,
             "query": _STR,
@@ -216,10 +213,8 @@ TOOLS = [
         "get_pair_comparisons",
         "Read saved pair comparisons for this reader. Use comparison_revision from "
         "get_live_decisions for each id. Returns matching current revisions only. "
-        "Any missing pair needs a fresh comparison. Needs approved complete-corpus access. "
-        + _FOLLOW_CURSOR,
+        "Any missing pair needs a fresh comparison. Needs approved complete-corpus access.",
         {
-            **_COLLECTION_PAGE,
             "pairs": {
                 "type": "array",
                 "items": {
@@ -256,9 +251,8 @@ TOOLS = [
     ),
     _tool(
         "get_decision_chain",
-        "The supersession chain through an object, oldest first, retired ones included. "
-        + _FOLLOW_CURSOR,
-        {"id": _STR, **_COLLECTION_PAGE},
+        "The supersession chain through an object, oldest first, retired ones included.",
+        {"id": _STR},
         ["id"],
     ),
     _tool(
@@ -274,9 +268,8 @@ TOOLS = [
         "evidence, and the ticket's comments. With repo plus paths, symbols, or concepts: "
         "live claims in play with who said each (a person or an agent), realization, and "
         "confidence. Every answer adds stale and stale_sources: stale is true when an in-scope "
-        "source input is behind its threshold or freshness could not be read. " + _FOLLOW_CURSOR,
+        "source input is behind its threshold or freshness could not be read.",
         {
-            **_COLLECTION_PAGE,
             "work_id": _STR,
             "ticket": _STR,
             "repo": _STR,
@@ -335,15 +328,15 @@ TOOLS = [
         "Does this session hold a conflict that still blocks push? True until this "
         "session's conflicting record is answered keep or supersede. Defer lets the session "
         "continue editing, but push and gh pr create stay blocked. A second session "
-        "does not inherit the answer. Call before git push or gh pr create. " + _FOLLOW_CURSOR,
-        {"session": _STR, **_COLLECTION_PAGE},
+        "does not inherit the answer. Call before git push or gh pr create.",
+        {"session": _STR},
         ["session"],
     ),
     _tool(
         "conflict_prompt_counts",
         "How many conflict-judge prompts have run, per session, and the keep / supersede / "
-        "defer split of answers recorded so far. " + _FOLLOW_CURSOR,
-        _COLLECTION_PAGE,
+        "defer split of answers recorded so far.",
+        {},
         [],
     ),
     _tool(
@@ -399,17 +392,7 @@ TOOLS = [
         },
         ["decision_ids", "tested_revision", "method", "result"],
     ),
-    *(
-        _tool(
-            tool["name"],
-            tool["description"] + " " + _FOLLOW_CURSOR,
-            {**tool["inputSchema"]["properties"], **_COLLECTION_PAGE},
-            tool["inputSchema"]["required"],
-        )
-        if tool["name"] == "find_agent_sessions"
-        else tool
-        for tool in agent_network.TOOLS
-    ),
+    *agent_network.TOOLS,
 ]
 
 
@@ -423,25 +406,41 @@ def _wants_work(args: dict) -> bool:
     return args.get("work") is True or kind == "work"
 
 
-def _decode_cursor(cursor: Any, filters_hash: str, *, label: str) -> tuple[int, str | None]:
+def _work_search(reg: Any, args: dict, access: Any, *, statuses: Any) -> dict:
+    """Return compact work matches with their ticket keys."""
+    items, has_more = reg.search_page(
+        str(args.get("query") or ""),
+        kind="work",
+        concept=args.get("concept") or None,
+        repo=args.get("repo") or None,
+        path=args.get("path") or None,
+        symbol=args.get("symbol") or None,
+        statuses=statuses,
+        access=access,
+        match="any",
+    )
+    return {"items": [compact_work(item) for item in items], "has_more": has_more}
+
+
+def _decode_cursor(cursor: Any, filters_hash: str) -> tuple[int, str | None]:
     if cursor is None:
         return 0, None
     if not isinstance(cursor, str) or len(cursor) > 256:
-        raise RegistryError(f"invalid {label} cursor")
+        raise RegistryError("invalid decision search cursor")
     try:
         payload = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
     except ValueError as exc:
-        raise RegistryError(f"invalid {label} cursor") from exc
+        raise RegistryError("invalid decision search cursor") from exc
     if not isinstance(payload, dict) or set(payload) != {"offset", "filters", "view"}:
-        raise RegistryError(f"invalid {label} cursor")
+        raise RegistryError("invalid decision search cursor")
     offset = payload["offset"]
     if type(offset) is not int or not 0 < offset < 2**63:
-        raise RegistryError(f"invalid {label} cursor")
+        raise RegistryError("invalid decision search cursor")
     if payload["filters"] != filters_hash:
-        raise RegistryError(f"{label} cursor does not match the search filters")
+        raise RegistryError("decision search cursor does not match the search filters")
     view = payload["view"]
     if not isinstance(view, str) or len(view) != 64:
-        raise RegistryError(f"invalid {label} cursor")
+        raise RegistryError("invalid decision search cursor")
     return offset, view
 
 
@@ -451,12 +450,11 @@ def _encode_cursor(offset: int, filters_hash: str, view: str) -> str:
 
 
 @dataclass
-class _Page:
+class _DecisionPage:
     payload: dict
-    offsets: list[int] | range
+    offsets: list[int]
     filters_hash: str
     view: str
-    fields: tuple[tuple[str, ...], ...] = (("items",),)
 
     def cursor(self, offset: int) -> str:
         return _encode_cursor(offset, self.filters_hash, self.view)
@@ -464,13 +462,25 @@ class _Page:
 
 def _decision_search(
     reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
-) -> dict | _Page:
+) -> dict | _DecisionPage:
     if grouped and (ids := args.get("ids")) is not None:
         if not isinstance(ids, list) or not all(isinstance(record_id, str) for record_id in ids):
             raise RegistryError("ids must be a list of strings")
         return reg.live_set(ids=ids, access=access)
-    work = _wants_work(args)
-    limit = _page_size(args, default=200 if work else 20)
+    if _wants_work(args):
+        if args.get("cursor") is not None:
+            raise RegistryError("decision search cursors cannot be used for work searches")
+        result = _work_search(
+            reg, args, access, statuses=args.get("status") or (STATUSES if grouped else None)
+        )
+        if grouped:
+            return {"scoped_by": "search", "omitted_count": 0, **result}
+        return result
+
+    limit = args.get("limit", 20)
+    if type(limit) is not int:
+        raise RegistryError("limit must be an integer")
+    limit = max(1, min(limit, 200))
     statuses = args.get("status")
     if statuses is not None and (
         not isinstance(statuses, list) or not all(isinstance(status, str) for status in statuses)
@@ -487,28 +497,25 @@ def _decision_search(
         }
     )
     viewer = viewer_for_actor(actor)
-    kind = "work" if work else "decision"
-    scope = [grouped, actor.kind, actor.sub, sorted(viewer.identities), filters]
-    if work:
-        scope.append(kind)
-    filters_hash = _digest(scope)
-    offset, expected_view = _decode_cursor(args.get("cursor"), filters_hash, label=f"{kind} search")
-    result, next_offset, view, offsets = reg.ranked_search_page(
+    filters_hash = hashlib.sha256(
+        json.dumps(
+            [grouped, actor.kind, actor.sub, sorted(viewer.identities), filters], sort_keys=True
+        ).encode()
+    ).hexdigest()
+    offset, expected_view = _decode_cursor(args.get("cursor"), filters_hash)
+    result, next_offset, view, offsets = reg.decision_search_page(
         **filters,
         limit=limit,
         offset=offset,
         access=access,
         viewer=viewer,
         expected_view=expected_view,
-        grouped=grouped and not work,
-        kind=kind,
+        grouped=grouped,
     )
     result["next_cursor"] = (
         _encode_cursor(next_offset, filters_hash, view) if next_offset is not None else None
     )
-    if grouped and work:
-        result = {"scoped_by": "search", "omitted_count": 0, **result}
-    return result if grouped and not work else _Page(result, offsets, filters_hash, view)
+    return result if grouped else _DecisionPage(result, offsets, filters_hash, view)
 
 
 def _context(reg: Any, args: dict, access: Any) -> dict:
@@ -527,7 +534,7 @@ def _context(reg: Any, args: dict, access: Any) -> dict:
 
 async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
     value = await _call_tool(name, args, actor, evidence)
-    return value.payload if isinstance(value, _Page) else value
+    return value.payload if isinstance(value, _DecisionPage) else value
 
 
 async def _call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None) -> Any:
@@ -606,7 +613,7 @@ async def _call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | N
             reg.session_conflicts, str(args.get("session") or ""), access
         )
     if name == "conflict_prompt_counts":
-        return await asyncio.to_thread(reg.conflict_prompt_counts)
+        return reg.conflict_prompt_counts()
     if name == "put_work":
         if args.get("id"):
             return reg.update_work(args["id"], args, actor, access)
@@ -660,14 +667,12 @@ def _tool_evidence(name: str, params: Any, actor: Actor, claims: dict | None) ->
 
 
 async def _call_tool_reply(
-    msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None
+    msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None, limit: int
 ) -> dict:
     """Run one ``tools/call`` and build its JSON-RPC reply."""
     try:
         evidence = _tool_evidence(name, params, actor, claims)
-        args = params.get("arguments") or {}
-        value = await _call_tool(name, args, actor, evidence)
-        return await asyncio.to_thread(_present_reply, msg_id, name, args, value, actor)
+        value = await _call_tool(name, params.get("arguments") or {}, actor, evidence)
     except (RegistryError, KeyError, ValueError) as exc:
         if isinstance(exc, AccessDenied):
             text = "not found"  # uniform: says nothing about what exists
@@ -676,149 +681,50 @@ async def _call_tool_reply(
         else:
             text = f"invalid or missing argument {exc}"
         return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-
-
-_COLLECTION_FIELDS = {
-    "get_decision_chain": (("items",),),
-    "get_pair_comparisons": (("items",),),
-    "find_agent_sessions": (("items",),),
-    "session_conflicts": (("conflicts",),),
-    "conflict_prompt_counts": (("by_session",),),
-}
-_ID_FIELDS = (("groups",), ("history",))
-_WORK_CONTEXT_FIELDS = (
-    ("decisions",),
-    ("children",),
-    ("dependencies", "blocks"),
-    ("dependencies", "blocked_by"),
-    ("dependencies", "relates"),
-    ("evidence",),
-    ("comments",),
-    ("documents",),
-)
-
-
-def _page_size(args: dict, *, default: int = 200) -> int:
-    limit = args.get("limit", default)
-    if type(limit) is not int:
-        raise RegistryError("limit must be an integer")
-    return max(1, min(limit, 200))
-
-
-def _digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-
-
-def _collection_fields(name: str, payload: dict) -> tuple[tuple[str, ...], ...]:
-    if name == "get_live_decisions" and payload["scoped_by"] == "ids":
-        return _ID_FIELDS
-    if name == "get_context":
-        return _WORK_CONTEXT_FIELDS if "work" in payload else (("items",),)
-    return _COLLECTION_FIELDS.get(name, ())
-
-
-def _field(payload: dict, path: tuple[str, ...]) -> list:
-    return (payload if len(path) == 1 else payload[path[0]])[path[-1]]
-
-
-def _replace_fields(payload: dict, fields: dict[tuple[str, ...], list]) -> dict:
-    result = dict(payload)
-    for path, rows in fields.items():
-        if len(path) == 1:
-            result[path[0]] = rows
-        else:
-            result[path[0]] = {**result[path[0]], path[1]: rows}
-    return result
-
-
-def _slice_collection(
-    name: str, args: dict, payload: dict, actor: Actor, fields: tuple[tuple[str, ...], ...]
-) -> _Page:
-    filters = {key: value for key, value in args.items() if key not in {"cursor", "limit"}}
-    if name == "get_live_decisions":
-        filters = {"ids": args["ids"]}
-    filters_hash = _digest(
-        [name, actor.kind, actor.sub, sorted(viewer_for_actor(actor).identities), filters]
-    )
-    offset, expected_view = _decode_cursor(args.get("cursor"), filters_hash, label=name)
-    # Hash the presented rows in order without making another full copy of the reply.
-    view_hash = hashlib.sha256()
-    for field in fields:
-        view_hash.update(bytes.fromhex(_digest(field)))
-        for row in _field(payload, field):
-            view_hash.update(bytes.fromhex(_digest(row)))
-    view = view_hash.hexdigest()
-    if expected_view is not None and expected_view != view:
-        raise RegistryError(f"{name} results changed; restart without a cursor")
-    end = offset + _page_size(args)
-    kept = {}
-    seen = 0
-    for field in fields:
-        rows = _field(payload, field)
-        kept[field] = rows[max(0, offset - seen) : max(0, end - seen)]
-        seen += len(rows)
-    if offset and offset >= seen:
-        raise RegistryError(f"invalid {name} cursor")
-    payload = _replace_fields(payload, kept)
-    payload["has_more"] = end < seen
-    payload["next_cursor"] = _encode_cursor(end, filters_hash, view) if end < seen else None
-    return _Page(payload, range(offset, min(end, seen)), filters_hash, view, fields)
-
-
-def _present_reply(msg_id: Any, name: str, args: dict, value: Any, actor: Actor) -> dict:
-    if isinstance(value, _Page):
-        value.payload = _present(value.payload, actor)
-        return _page_reply(msg_id, value)
+    if isinstance(value, _DecisionPage):
+        return await asyncio.to_thread(_decision_page_reply, msg_id, value, actor, limit)
     payload = value if isinstance(value, dict) else {"items": value}
     if name == "get_context":
         from mira.registry import freshness, get_registry
 
-        payload.update(freshness.for_context(get_registry(), context_for_actor(actor)))
+        payload.update(
+            await asyncio.to_thread(freshness.for_context, get_registry(), context_for_actor(actor))
+        )
     if name != "list_missing_plain_summaries":
-        payload = _present(payload, actor)
-    fields = _collection_fields(name, payload)
-    if fields:
-        return _page_reply(msg_id, _slice_collection(name, args, payload, actor, fields))
+        payload = await asyncio.to_thread(_present, payload, actor)
     return _tool_success(msg_id, payload)
 
 
-def _page_reply(msg_id: Any, page: _Page) -> dict:
-    payload = page.payload
-    if len(page.offsets) < 2:
+def _decision_page_reply(msg_id: Any, page: _DecisionPage, actor: Actor, limit: int) -> dict:
+    payload = _present(page.payload, actor)
+    items = payload["items"]
+    if len(items) < 2:
         return _tool_success(msg_id, payload)
 
-    # Measure the actual envelopes, including the request ID and both payload
-    # copies. URL-safe cursors add their length once to each copy.
-    empty = _replace_fields(payload, dict.fromkeys(page.fields, []))
-    continuation = {**empty, "has_more": True, "next_cursor": ""}
-    full_base = len(JSONResponse(_tool_success(msg_id, empty)).body)
-    continuation_base = len(JSONResponse(_tool_success(msg_id, continuation)).body)
-    rows = (
-        (index, row) for field in page.fields for index, row in enumerate(_field(payload, field))
+    # Start with the actual empty envelopes, including the request ID. A trimmed
+    # page's URL-safe cursor adds its length once to each copy of the payload.
+    full_base = len(JSONResponse(_tool_success(msg_id, {**payload, "items": []})).body)
+    trimmed_base = len(
+        JSONResponse(_tool_success(msg_id, {"items": [], "has_more": True, "next_cursor": ""})).body
     )
-    row_bytes = 0
-    kept = 1  # Even a record larger than the target is delivered whole.
+    item_bytes = 0
+    kept = 1  # Let the common size check reject a single record that cannot fit.
     cursor = page.cursor(page.offsets[1])
-    for count, (index, row) in enumerate(rows, 1):
-        encoded = json.dumps(row, default=str)
-        row_bytes += len(json.dumps(encoded)) - 2  # Escape the embedded text.
-        row_bytes += len(JSONResponse(row).body)
-        if index:
-            row_bytes += 3  # Two separator bytes in text and one in structuredContent.
-        if count == len(page.offsets) and full_base + row_bytes <= _PAGE_TARGET_BYTES:
+    for count, row in enumerate(items, 1):
+        text = json.dumps(row, default=str)
+        item_bytes += len(json.dumps(text)) - 2  # Escape the text without adding outer quotes.
+        item_bytes += len(JSONResponse(row).body)
+        if count > 1:
+            item_bytes += 3  # A comma and space in text, a comma in structuredContent.
+        if count == len(items) and full_base + item_bytes <= limit:
             return _tool_success(msg_id, payload)
-        if min(full_base, continuation_base) + row_bytes > _PAGE_TARGET_BYTES:
+        if min(full_base, trimmed_base) + item_bytes > limit:
             break
-        if count < len(page.offsets):
+        if count < len(items):
             next_cursor = page.cursor(page.offsets[count])
-            if continuation_base + 2 * len(next_cursor) + row_bytes <= _PAGE_TARGET_BYTES:
+            if trimmed_base + 2 * len(next_cursor) + item_bytes <= limit:
                 kept, cursor = count, next_cursor
-    trimmed = {}
-    for field in page.fields:
-        trimmed[field] = _field(payload, field)[:kept]
-        kept -= len(trimmed[field])
-    payload = _replace_fields(payload, trimmed)
-    return _tool_success(msg_id, {**payload, "has_more": True, "next_cursor": cursor})
+    return _tool_success(msg_id, {"items": items[:kept], "has_more": True, "next_cursor": cursor})
 
 
 def _tool_success(msg_id: Any, payload: dict) -> dict:
@@ -832,13 +738,44 @@ def _tool_success(msg_id: Any, payload: dict) -> dict:
     )
 
 
-async def _measured_tool_reply(
+def _tool_error(msg_id: Any, text: str) -> dict:
+    return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+
+
+async def _bounded_tool_reply(
     msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None
 ) -> dict:
     with tool_memory.measured(name) as measured:
-        reply = await _call_tool_reply(msg_id, name, params, actor, claims)
-        measured.response_bytes = len(JSONResponse(reply).body)
+        limit = mcp_limits.max_response_bytes()
+        reply = await _call_tool_reply(msg_id, name, params, actor, claims, limit)
+        size = len(JSONResponse(reply).body)
+        if size > limit:
+            logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
+            reply = _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
+            size = len(JSONResponse(reply).body)
+        measured.response_bytes = size
     return reply
+
+
+async def _heavy_tool_reply(
+    msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None
+) -> dict:
+    slots = mcp_limits.heavy_slots
+    if not slots.try_acquire():
+        logger.warning("MCP tool %s refused: heavy call slots full", name)
+        return _tool_error(msg_id, mcp_limits.busy_text(name))
+
+    # Some heavy reads use a worker thread, which keeps running after cancellation.
+    # Hold the slot until the work finishes, even if the caller has gone away.
+    task = asyncio.create_task(_bounded_tool_reply(msg_id, name, params, actor, claims))
+
+    def release_slot(done: asyncio.Task) -> None:
+        slots.release()
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(release_slot)
+    return await asyncio.shield(task)
 
 
 async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> dict | None:
@@ -875,7 +812,9 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot backfill decision wording"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-        return await _measured_tool_reply(msg_id, name, params, actor, claims)
+        if name in mcp_limits.HEAVY_TOOLS:
+            return await _heavy_tool_reply(msg_id, name, params, actor, claims)
+        return await _bounded_tool_reply(msg_id, name, params, actor, claims)
     return _error(msg_id, -32601, f"method not found: {method}")
 
 
