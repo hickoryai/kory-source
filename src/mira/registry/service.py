@@ -28,6 +28,7 @@ from typing import Any
 
 from mira.registry import access as _access
 from mira.registry import decision_evidence
+from mira.registry import search_rank as _search_rank
 from mira.registry import split as _split
 from mira.registry import tables as _tables
 from mira.registry import wording as _wording
@@ -3173,35 +3174,50 @@ class Registry:
         offset: int,
         expected_view: str | None,
         grouped: bool,
+        tickets: Iterable[str] | None = None,
+        session: str | None = None,
     ) -> tuple[dict, int | None, str, list[int]]:
-        """Read one MCP page, with the original rank offsets for ungrouped rows."""
+        """Read one MCP page, with the original rank offsets for ungrouped rows.
+
+        A word query is ranked by relevance (``search_rank``): common words
+        are dropped and a record must match enough of the rest.
+        """
+        terms = _search_rank.query_terms(query) if query.split() else []
+        query = " ".join(terms)
         with self.db.transaction(snapshot=True):
-            built = self._search_where(
-                query,
-                kind="decision",
-                kinds=None,
-                concept=concept,
-                repo=repo,
-                path=path,
-                symbol=symbol,
-                statuses=statuses,
-                who=None,
-                access=access,
-                match="any",
-                viewer=viewer,
-            )
+            scope: dict[str, Any] = {
+                "kind": "decision",
+                "kinds": None,
+                "concept": concept,
+                "repo": repo,
+                "path": path,
+                "symbol": symbol,
+                "statuses": statuses,
+                "who": None,
+                "access": access,
+                "match": "any",
+                "viewer": viewer,
+                "tickets": tickets,
+                "session": session,
+            }
+            built = self._search_where(query, **scope)
             candidates = []
             if built is not None:
                 where, params, order, order_params, _ = built
                 # Compare the ordered IDs in the same snapshot as the page. A
                 # changed order or membership would make the raw offset unsafe.
-                candidates = [
-                    row[0]
-                    for row in self.db.execute(
-                        f"SELECT id FROM registry_decisions WHERE {where} {order}",  # noqa: S608
-                        [*params, *order_params],
+                if terms:
+                    candidates = self._ranked_ids(
+                        terms, where, [*params, *order_params], order, scope, viewer
                     )
-                ]
+                else:
+                    candidates = [
+                        row[0]
+                        for row in self.db.execute(
+                            f"SELECT id FROM registry_decisions WHERE {where} {order}",  # noqa: S608
+                            [*params, *order_params],
+                        )
+                    ]
             view = hashlib.sha256(json.dumps(candidates).encode()).hexdigest()
             if expected_view is not None and expected_view != view:
                 raise RegistryError("decision search results changed; restart without a cursor")
@@ -3213,7 +3229,7 @@ class Registry:
             redact = bool(query)
             batch_size = 200
             end = min(len(candidates), offset + (2 * batch_size if redact else limit))
-            records = []
+            records: list[dict] = []
             next_offset = end if end < len(candidates) else None
             for start in range(offset, end, batch_size):
                 ids = candidates[start : min(end, start + batch_size)]
@@ -3245,6 +3261,54 @@ class Registry:
                 view,
                 [ranks[row["id"]] for row in records],
             )
+
+    def _ranked_ids(
+        self,
+        terms: list[str],
+        where: str,
+        params: list,
+        order: str,
+        scope: dict,
+        viewer: _wording.Viewer | None,
+    ) -> list[str]:
+        """Candidate ids in relevance order, read from the text this viewer may read."""
+        rows = self.db.execute(
+            "SELECT id, title, summary, body, plain_title, plain_summary, wording_source, "
+            "typed_by, author_kind, authority_tier, confidence, created_at "
+            f"FROM registry_decisions WHERE {where} {order} LIMIT ?",  # noqa: S608
+            [*params, _search_rank.CANDIDATE_CAP],
+        )
+        mine = set(viewer.identities) if viewer is not None else None
+        candidates = []
+        for row in rows:
+            (rid, title, summary, body, p_title, p_summary, source, typist, a_kind, tier) = row[:10]
+            # The same text the SQL statement in ``_search_where`` matches.
+            readable = (
+                mine is None
+                or source in ("bot_steering", "prompt_answer")
+                or (source == "hand_typed" and typist in mine)
+            )
+            full = f"{title} {summary} {body}" if readable else ""
+            candidates.append(
+                _search_rank.Candidate(
+                    id=rid,
+                    title=f"{title if readable else ''} {p_title or ''}",
+                    text=f"{full} {p_title or ''} {p_summary or ''}",
+                    person=a_kind == "human" and tier == "explicit_human",
+                    confidence=float(row[10] or 0),
+                    created_at=float(row[11] or 0),
+                )
+            )
+        everything = self._search_where("", **scope)
+        total = len(candidates)
+        if everything is not None:
+            all_where, all_params, *_ = everything
+            counted = self.db.execute(
+                f"SELECT COUNT(*) FROM registry_decisions WHERE {all_where}",  # noqa: S608
+                all_params,
+            )
+            total = int(counted[0][0]) if counted else total
+        return _search_rank.rank(candidates, terms, total)
 
     @staticmethod
     def _filters_readable(query: str, viewer: _wording.Viewer | None, table_kind: str) -> bool:
@@ -3332,6 +3396,8 @@ class Registry:
         access: AccessContext | None,
         match: str,
         viewer: _wording.Viewer | None = None,
+        tickets: Iterable[str] | None = None,
+        session: str | None = None,
     ) -> tuple[str, list, str, list, str] | None:
         """WHERE, its params, ORDER BY, its params and the kind whose table is read.
 
@@ -3371,6 +3437,22 @@ class Registry:
         params += st
         if who:
             where.append(WHO_FILTERS[who])
+        if (tickets is not None or session) and table_kind != "decision":
+            raise RegistryError("tickets and session filter decision searches only")
+        if tickets is not None:
+            keys = sorted({str(t).strip().upper() for t in tickets if str(t).strip()})
+            if not keys:
+                return None
+            marks = ", ".join("?" for _ in keys)
+            # The record names the ticket, or the ticket's work item records it.
+            where.append(
+                f"(UPPER(ticket) IN ({marks}) OR id IN (SELECT target_id FROM "
+                f"registry_relationships WHERE type = 'records' AND source_id IN ({marks})))"
+            )
+            params += [*keys, *(k.lower() for k in keys)]
+        if session:
+            where.append("session = ?")
+            params.append(str(session))
         if repo and not (path or symbol) and table_kind != "concept":
             where.append("(LOWER(repo) = ? OR scope = 'org')")
             params.append(repo.lower())

@@ -762,16 +762,17 @@ def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypa
             row = reg._blank("decision", AGENT)
             row.update(
                 title=f"Public release note {index}",
-                body="The schedule stays fixed.",
+                body="The harbor schedule stays fixed.",
                 wording_source=BOT_STEERING,
                 created_at=1,
             )
             reg._write(row, insert=True)
 
-    query = "harbor fixed"
+    # One word, so every match qualifies and the hidden ones (newer) rank first.
+    query = "harbor"
     viewer = Viewer(frozenset({OTHER}))
     expected, _ = reg.search_page(query, match="any", viewer=viewer)
-    assert len(expected) == 4
+    assert len(expected) == 3
     selections = []
     select = reg._select
 
@@ -783,7 +784,7 @@ def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypa
     _, client = _client(reg)
     arguments = {"query": query, "limit": 2}
     seen = []
-    for page_number, expected_count in enumerate((1, 2, 1)):
+    for page_number, expected_count in enumerate((0, 2, 1)):
         selections.clear()
         result = _tool(client, _token(OTHER), "search_decisions", arguments)
         assert result["isError"] is False and not leaks(result)
