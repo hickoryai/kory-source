@@ -6,8 +6,8 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Iterator
-from itertools import product
+from collections.abc import Callable, Iterable, Iterator
+from itertools import islice, product
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -53,6 +53,7 @@ class Failure(BaseModel):
 
 
 _ANSWERS = TypeAdapter(list[Completion | Failure])
+_BytesLeft = Callable[[dict], int] | None
 
 
 def _parts(text: str, size: int, overlap: int = 0) -> list[str]:
@@ -134,7 +135,13 @@ def _prune_expired_jobs(reg: Registry) -> None:
 
 
 def submit(
-    reg: Registry, args: dict, actor: Actor, evidence: Evidence | None, access: AccessContext
+    reg: Registry,
+    args: dict,
+    actor: Actor,
+    evidence: Evidence | None,
+    access: AccessContext,
+    *,
+    bytes_left: _BytesLeft = None,
 ) -> dict:
     text, session, kind = args["text"], args["session"], args.get("kind", "plan")
     if not isinstance(text, str) or not text.strip():
@@ -162,18 +169,25 @@ def submit(
         "decisions": {row["id"]: [row["author"], row["source_url"]] for row in candidates},
     }
     job_id = "txt_" + uuid.uuid4().hex
-    encoded = json.dumps(payload) if candidates else ""
-    now = time.time()
-    deadline = now + WORK_TIMEOUT_SECONDS
     if not candidates:
-        return _view(reg, actor, job_id, deadline, payload, {}, now=now)
+        return _result_page(job_id, _decision_check(reason="no_owner_decisions"), 0, bytes_left)
 
+    page = _work_page(job_id, payload, {}, WORK_TIMEOUT_SECONDS, bytes_left)
+    encoded = json.dumps(payload)
     reg.db.execute(
         "INSERT INTO registry_text_checks (id, principal, person, session, access_key, "
         "deadline_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (job_id, actor.sub, person, evidence.session, access.cache_key, deadline, encoded),
+        (
+            job_id,
+            actor.sub,
+            person,
+            evidence.session,
+            access.cache_key,
+            time.time() + WORK_TIMEOUT_SECONDS,
+            encoded,
+        ),
     )
-    return _view(reg, actor, job_id, deadline, payload, {}, now=now)
+    return page
 
 
 def _verdicts(raw: str, part: str, batch: dict[str, str]) -> dict:
@@ -221,40 +235,62 @@ def _prepare_answer(payload: dict, message: Completion | Failure) -> tuple[str, 
 
 
 def work(
-    reg: Registry, args: dict, actor: Actor, evidence: Evidence | None, access: AccessContext
+    reg: Registry,
+    args: dict,
+    actor: Actor,
+    evidence: Evidence | None,
+    access: AccessContext,
+    *,
+    bytes_left: _BytesLeft = None,
 ) -> dict:
     person = _verified_person(actor, evidence)
     job_id = args["job_id"]
     if not isinstance(job_id, str) or evidence is None or not person:
         raise NotFound("no such text check")
-    rows = reg.db.execute(
-        "SELECT payload FROM registry_text_checks WHERE id = ? "
-        "AND principal = ? AND person = ? AND session = ? AND access_key = ?",
-        (job_id, actor.sub, person, evidence.session, access.cache_key),
-    )
-    if not rows:
-        raise NotFound("no such text check")
-    [(encoded,)] = rows
-    payload = json.loads(encoded)
+    result_offset = args.get("result_offset", 0)
+    if type(result_offset) is not int or result_offset < 0:
+        raise RegistryError("result_offset must be a non-negative integer")
+    fragment_offset = args.get("fragment_offset", 0)
+    if type(fragment_offset) is not int or fragment_offset < 0:
+        raise RegistryError("fragment_offset must be a non-negative integer")
     try:
         messages = _ANSWERS.validate_python(args.get("answers", []), strict=True)
     except ValidationError:
         raise RegistryError("answers must each contain work_id and either text or error") from None
-    prepared = [_prepare_answer(payload, message) for message in messages]
     # Serialize completion and observation for this job. In particular, a
     # poll that sees a timeout cannot be followed by a newly accepted answer.
     with reg.db.transaction():
         lock = " FOR UPDATE" if reg.db.server else ""
-        deadlines = reg.db.execute(
-            "SELECT deadline_at FROM registry_text_checks WHERE id = ?" + lock, (job_id,)
+        rows = reg.db.execute(
+            "SELECT deadline_at, payload FROM registry_text_checks WHERE id = ? "
+            "AND principal = ? AND person = ? AND session = ? AND access_key = ?" + lock,
+            (job_id, actor.sub, person, evidence.session, access.cache_key),
         )
-        if not deadlines:
+        if not rows:
             raise NotFound("no such text check")
-        [(deadline,)] = deadlines
+        [(deadline, encoded)] = rows
+        payload = json.loads(encoded)
         now = time.time()
+        if "result" in payload:
+            if now >= deadline:
+                raise NotFound("no such text check")
+            page = _result_page(
+                job_id, payload["result"], result_offset, bytes_left, fragment_offset
+            )
+            if page["next_result_offset"] is None:
+                _delete_jobs(reg, [job_id])
+            else:
+                reg.db.execute(
+                    "UPDATE registry_text_checks SET deadline_at = ? WHERE id = ?",
+                    (time.time() + WORK_TIMEOUT_SECONDS, job_id),
+                )
+            return page
+        if result_offset:
+            raise RegistryError("result_offset is only valid after the check finishes")
         accepted = False
         if now < deadline:
-            for work_id, encoded_answer in prepared:
+            for message in messages:
+                work_id, encoded_answer = _prepare_answer(payload, message)
                 accepted |= (
                     reg.db.execute_rowcount(
                         "INSERT INTO registry_text_check_answers (job_id, work_id, answer) "
@@ -272,16 +308,28 @@ def work(
         }
         work_count = len(payload["parts"]) * len(payload["batches"])
         if now >= deadline or len(answers) == work_count:
-            result = _view(reg, actor, job_id, deadline, payload, answers, now=now)
-            _delete_jobs(reg, [job_id])
-            return result
+            result = _result(reg, actor, payload, answers)
+            page = _result_page(job_id, result, 0, bytes_left)
+            if page["next_result_offset"] is None:
+                _delete_jobs(reg, [job_id])
+            else:
+                # Freeze ordering for later pages and drop the submitted text
+                # and raw judge answers as soon as judging ends.
+                reg.db.execute(
+                    "UPDATE registry_text_checks SET payload = ?, deadline_at = ? WHERE id = ?",
+                    (json.dumps({"result": result}), time.time() + WORK_TIMEOUT_SECONDS, job_id),
+                )
+                reg.db.execute(
+                    "DELETE FROM registry_text_check_answers WHERE job_id = ?", (job_id,)
+                )
+            return page
         if accepted:
             now = time.time()
             deadline = now + WORK_TIMEOUT_SECONDS
             reg.db.execute(
                 "UPDATE registry_text_checks SET deadline_at = ? WHERE id = ?", (deadline, job_id)
             )
-    return _view(reg, actor, job_id, deadline, payload, answers, now=now)
+    return _work_page(job_id, payload, answers, deadline - now, bytes_left, fragment_offset)
 
 
 def _comparisons(payload: dict) -> Iterator[tuple[str, str, dict[str, str]]]:
@@ -291,43 +339,139 @@ def _comparisons(payload: dict) -> Iterator[tuple[str, str, dict[str, str]]]:
         yield f"wrk_{part_index:x}_{batch_index:x}", part, batch
 
 
-def _view(
-    reg: Registry,
-    actor: Actor,
+def _pending_work(payload: dict, answers: dict, remaining: float) -> Iterator[dict]:
+    for work_id, part, batch in _comparisons(payload):
+        if work_id in answers:
+            continue
+        prompt = json.dumps(
+            {"kind": payload["kind"], "text": part, "decisions": batch},
+            ensure_ascii=False,
+        )
+        yield {
+            "work_id": work_id,
+            "prompt": _INSTRUCTIONS + "\n\n" + prompt,
+            "model": "auto",
+            "timeout_seconds": remaining,
+        }
+
+
+def _fit_page(
+    rows: Iterable[dict],
+    total: int,
+    render: Callable[[list[dict], int], dict],
+    bytes_left: _BytesLeft,
+    fragment_offset: int,
+) -> dict:
+    if bytes_left is None:
+        return render(list(rows), 0)
+
+    kept = []
+    used = 0
+    for row in rows:
+        remaining = total - len(kept) - 1
+        empty_space = bytes_left(render([], remaining))
+        single_space = bytes_left(render([row], remaining))
+        # Each row separator takes one byte in each of the two MCP payload copies.
+        separator = 2 if kept else 0
+        if fragment_offset or used + separator > single_space:
+            if not kept:
+                return _fragment_page(row, total, render, bytes_left, fragment_offset)
+            break
+        used += empty_space - single_space + separator
+        kept.append(row)
+    page = render(kept, total - len(kept))
+    if fragment_offset:
+        raise RegistryError("invalid fragment_offset")
+    if not kept and bytes_left(page) < 0:
+        raise RegistryError("MCP byte limit is too small for the text-check reply")
+    return page
+
+
+def _fragment_page(
+    row: dict,
+    total: int,
+    render: Callable[[list[dict], int], dict],
+    bytes_left: Callable[[dict], int],
+    offset: int,
+) -> dict:
+    # Timeout changes between polls. Send it separately so the item JSON stays
+    # identical throughout retrieval of a fragmented work item.
+    fields = row.copy()
+    timeout = fields.pop("timeout_seconds", None)
+    item = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+    if offset >= len(item):
+        raise RegistryError("invalid fragment_offset")
+
+    def fragment(end: int) -> dict:
+        complete = end == len(item)
+        data = {"text": item[offset:end], "next_offset": None if complete else end}
+        if timeout is not None:
+            data["timeout_seconds"] = timeout
+        return {**render([], total - complete), "item_fragment": data}
+
+    last = fragment(len(item))
+    if bytes_left(last) >= 0:
+        return last
+    # Among partial fragments the rendered size increases with the end offset.
+    low, high = offset + 1, len(item) - 1
+    best = None
+    while low <= high:
+        end = (low + high) // 2
+        page = fragment(end)
+        if bytes_left(page) >= 0:
+            best = page
+            low = end + 1
+        else:
+            high = end - 1
+    if best is None:
+        raise RegistryError("MCP byte limit is too small for a text-check fragment")
+    return best
+
+
+def _work_page(
     job_id: str,
-    deadline: float,
     payload: dict,
     answers: dict,
-    *,
-    now: float,
+    remaining: float,
+    bytes_left: _BytesLeft,
+    fragment_offset: int = 0,
 ) -> dict:
-    pending = []
-    # Use the same time for every item in the reply.
-    remaining = max(0.0, deadline - now)
-    for work_id, part, batch in _comparisons(payload):
-        if work_id not in answers and remaining:
-            prompt = (
-                _INSTRUCTIONS
-                + "\n\n"
-                + json.dumps(
-                    {"kind": payload["kind"], "text": part, "decisions": batch},
-                    ensure_ascii=False,
-                )
-            )
-            pending.append(
-                {
-                    "work_id": work_id,
-                    "prompt": prompt,
-                    "model": "auto",
-                    "timeout_seconds": remaining,
-                }
-            )
-    return {
-        "id": job_id,
-        "state": "running" if pending else "succeeded",
-        "pending_work": pending,
-        "decision_check": None if pending else _result(reg, actor, payload, answers),
-    }
+    def render(rows: list[dict], omitted: int) -> dict:
+        return {
+            "id": job_id,
+            "state": "running",
+            "pending_work": rows,
+            "pending_work_remaining": omitted,
+            "decision_check": None,
+        }
+
+    total = len(payload["parts"]) * len(payload["batches"]) - len(answers)
+    return _fit_page(
+        _pending_work(payload, answers, remaining), total, render, bytes_left, fragment_offset
+    )
+
+
+def _result_page(
+    job_id: str, result: dict, offset: int, bytes_left: _BytesLeft, fragment_offset: int = 0
+) -> dict:
+    hits = result["contradictions"]
+    if offset and offset >= len(hits):
+        raise RegistryError("invalid result_offset")
+
+    def render(rows: list[dict], omitted: int) -> dict:
+        return {
+            "id": job_id,
+            "state": "succeeded",
+            "pending_work": [],
+            "pending_work_remaining": 0,
+            "decision_check": {**result, "contradictions": rows},
+            "contradictions_remaining": omitted,
+            "next_result_offset": len(hits) - omitted if omitted else None,
+        }
+
+    return _fit_page(
+        islice(hits, offset, None), len(hits) - offset, render, bytes_left, fragment_offset
+    )
 
 
 def _result(reg: Registry, actor: Actor, payload: dict, answers: dict) -> dict:

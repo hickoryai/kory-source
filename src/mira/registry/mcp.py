@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -188,7 +189,9 @@ TOOLS = [
         "check_text_decisions",
         "Check a ticket or plan against live owner decisions from a session and its "
         "verified parent sessions. Requires verified session evidence. Returns a requester job "
-        "whose pending_work the submitting client completes on its seats.",
+        "whose pending_work the submitting client completes on its seats. Submit answers "
+        "to receive more work when pending_work_remaining is nonzero. If item_fragment is "
+        "present, collect its JSON text using fragment_offset before answering.",
         {
             "text": _STR,
             "session": _STR,
@@ -199,9 +202,14 @@ TOOLS = [
     _tool(
         "complete_text_decision_check",
         "Read a ticket or plan check and optionally submit one or more judge answers. "
-        "Requires the submitting registry caller and verified session.",
+        "Requires the submitting registry caller and verified session. Pass next_result_offset "
+        "as result_offset to read the next page of contradictions. If item_fragment has "
+        "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
+        "and concatenate the fragment text before decoding the item.",
         {
             "job_id": _STR,
+            "result_offset": {"type": "integer", "minimum": 0},
+            "fragment_offset": {"type": "integer", "minimum": 0},
             "answers": {
                 "type": "array",
                 "items": {
@@ -639,7 +647,14 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
     return value.payload if isinstance(value, _DecisionPage) else value
 
 
-async def _call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None) -> Any:
+async def _call_tool(
+    name: str,
+    args: dict,
+    actor: Actor,
+    evidence: Evidence | None,
+    *,
+    bytes_left: Callable[[dict], int] | None = None,
+) -> Any:
     from mira.registry import get_registry
 
     if name in agent_network.TOOL_NAMES:
@@ -693,7 +708,9 @@ async def _call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | N
         from mira.registry import text_checks
 
         handler = text_checks.submit if name == "check_text_decisions" else text_checks.work
-        return await asyncio.to_thread(handler, reg, args, actor, evidence, access)
+        return await asyncio.to_thread(
+            handler, reg, args, actor, evidence, access, bytes_left=bytes_left
+        )
     if name in ("search_decisions", "get_live_decisions"):
         return await asyncio.to_thread(
             _decision_search, reg, args, actor, access, grouped=name == "get_live_decisions"
@@ -778,11 +795,17 @@ async def _call_tool_reply(
     msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None, limit: int
 ) -> dict:
     """Run one ``tools/call`` and build its JSON-RPC reply."""
+
+    def bytes_left(payload: dict) -> int:
+        return limit - len(JSONResponse(_tool_success(msg_id, payload)).body)
+
     try:
         evidence = _tool_evidence(name, params, actor, claims)
         if name in _DETAIL_TOOLS:
             compact_results.wants_full(params.get("arguments") or {})
-        value = await _call_tool(name, params.get("arguments") or {}, actor, evidence)
+        value = await _call_tool(
+            name, params.get("arguments") or {}, actor, evidence, bytes_left=bytes_left
+        )
     except (RegistryError, KeyError, ValueError) as exc:
         if isinstance(exc, AccessDenied):
             text = "not found"  # uniform: says nothing about what exists
@@ -931,8 +954,7 @@ async def _bounded_tool_reply(
         limit = mcp_limits.max_response_bytes()
         reply = await _call_tool_reply(msg_id, name, params, actor, claims, limit)
         size = len(JSONResponse(reply).body)
-        # Text checks must deliver every pending comparison and the full result.
-        if size > limit and name not in _TEXT_CHECK_TOOLS:
+        if size > limit:
             logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
             reply = _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
             size = len(JSONResponse(reply).body)

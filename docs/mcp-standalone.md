@@ -205,7 +205,7 @@ terminates TLS, the proxy's `X-Forwarded-Proto: https` is accepted.
   or page. Ungrouped decision search pages can shrink to fit, with `next_cursor`
   resuming at the first record left out. Broad work searches may require narrower
   filters. Set `MIRA_MCP_MAX_RESPONSE_BYTES` to change the limit. Ticket and
-  plan checks return all pending comparisons and their full results.
+  plan checks page pending comparisons and contradictions within the limit.
 - At most 4 heavy read calls run at once in each server process (searches,
   `get_context`, source questions, decision chains, session conflicts, pair
   comparisons). A heavy call that finds them all busy is refused at once with
