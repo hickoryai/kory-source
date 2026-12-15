@@ -134,6 +134,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A closed dashboard database connection reconnects (HAI-15524).** Once
+  psycopg marked the app database connection closed, opening a cursor raised
+  before the statement-level retry could run, so every later request,
+  including review-worker work polls, failed with HTTP 500 until a restart.
+  The next request now opens a fresh connection. The read, write and
+  contributor helpers that used the raw connection also reconnect now.
+
 - **Opening a decision no longer stalls on a large registry (HAI-15470).**
   Each new hand-typed record used to make the next reader rebuild the
   corpus-wide index of people's words, and every scrub copied that index. Now
