@@ -265,3 +265,25 @@ def judge_for_write(judge: Judge) -> Judge:
     if judge is requester_judge() and job_llm.get() is None:
         return _WORKER_WRITE_JUDGE if _worker_checks_enabled() else _SERVER_WRITE_JUDGE
     return judge
+
+
+def background_judging_enabled(judge: Judge | None) -> bool:
+    """Whether a judgment with no review job and no caller can reach a model.
+
+    The requester judge outside a job needs the worker flag or server execution
+    with server conflict checks on. Any other configured judge runs as it is.
+    """
+    if judge is None:
+        return False
+    if judge is not requester_judge():
+        return True
+    if _worker_checks_enabled():
+        return True
+    from mira.review_api.service import current
+
+    service = current()
+    return bool(
+        service is not None
+        and service.settings.server_execution
+        and service.settings.registry_server_conflict_checks
+    )
