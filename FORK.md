@@ -399,7 +399,9 @@ Fork-owned, with no upstream drift:
 - **`src/mira/registry/linear.py`** is the read-only Linear client, the
   inventory, and the resumable importer.
   - The client uses its own key, `LINEAR_SYNC_API_KEY`, so it is never counted
-    as an agent Linear call. It refuses GraphQL mutations.
+    as an agent Linear call. It refuses GraphQL mutations. The one write,
+    `LinearIssueWriter` (HAI-15569), is a person's edit of a ticket's title and
+    description on the Work page; see "Work page speed, markdown and editing".
   - Commands: `python -m mira.registry.linear inventory` and
     `python -m mira.registry.linear import [--apply]`. Both cover every team in
     the workspace and every state, archived and trashed included. `--team KEY`
@@ -776,3 +778,37 @@ privacy rules:
   original-wording field removed.
 - The UI files above mark an unwritten plain title or summary as a
   placeholder.
+
+## Work page speed, markdown and editing (HAI-15569)
+
+Fork-owned, with no upstream drift:
+
+- `src/mira/registry/service.py`: a ticket's page reads its links and linked
+  records in a fixed number of queries (`_linked_all`, `_get_many`, batched
+  `_evidence_for`); related tickets carry the list's row fields; the list's
+  status order works out the status group once per row, and its last page
+  needs no count query. `edit_work_text` saves a person's edit of a ticket's
+  title and description. Work filed here is stored here. A ticket copied from
+  Linear is a dual write: checked against Linear's current text, written to
+  Linear first, and stored only once Linear accepts it, as Linear stored it.
+  Each edit leaves a `registry` / `work_edit` source revision naming the
+  editor. Work from any other source is edited at its source.
+- `src/mira/registry/linear.py`: `LinearIssueWriter` reads one issue's title
+  and description and sends `issueUpdate` with only those two fields, once,
+  with no retry. `LinearClient.query` stays read-only.
+- `src/mira/registry/model.py`: `EditConflict` and `SourceWriteFailed`.
+- `src/mira/registry/api.py`: `PUT /api/registry/work/{id}/text` (409 with
+  the current text, 502 when Linear refuses or is not configured).
+- `ui/mira/src/components/dashboard/markdown.tsx` (new): sanitized markdown
+  with GitHub tables and task lists, and mermaid diagrams loaded on demand
+  with `securityLevel: "strict"`.
+- `ui/mira/src/components/dashboard/work-row.tsx` and
+  `ui/mira/src/lib/work-format.ts` (new): the Work list's row, shared by a
+  ticket's Relations.
+- `ui/mira/src/pages/work.tsx`: markdown descriptions and comments, the raw
+  markdown editor, grouped Relations, and no list read on a ticket's page.
+- `ui/mira/vitest.config.ts` and `*.test.tsx` (new): the UI's tests, run by
+  `npm test` in CI.
+- `scripts/bench_work_page.py` (new): times the Work page reads on a synthetic
+  database.
+- `tests/test_work_edit_and_speed.py` (new).

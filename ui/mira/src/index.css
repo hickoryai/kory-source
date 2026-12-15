@@ -162,3 +162,112 @@
     font-family: 'Inter Variable', Inter, system-ui, sans-serif;
     }
 }
+
+/* Ticket descriptions and comments rendered from markdown (components/dashboard/markdown.tsx). */
+@layer components {
+  .markdown {
+    line-height: 1.6;
+  }
+  .markdown > :first-child {
+    margin-top: 0;
+  }
+  .markdown > :last-child {
+    margin-bottom: 0;
+  }
+  .markdown :where(p, ul, ol, blockquote, pre, table) {
+    margin: 0.6em 0;
+  }
+  .markdown :where(h1, h2, h3, h4, h5, h6) {
+    margin: 1.1em 0 0.4em;
+    font-weight: 600;
+    line-height: 1.3;
+  }
+  .markdown h1 {
+    font-size: 1.35em;
+  }
+  .markdown h2 {
+    font-size: 1.2em;
+  }
+  .markdown h3 {
+    font-size: 1.07em;
+  }
+  .markdown :where(h4, h5, h6) {
+    font-size: 1em;
+  }
+  .markdown :where(ul, ol) {
+    padding-left: 1.4em;
+  }
+  .markdown ul {
+    list-style: disc;
+  }
+  .markdown ol {
+    list-style: decimal;
+  }
+  .markdown li + li {
+    margin-top: 0.2em;
+  }
+  .markdown li > :where(ul, ol) {
+    margin: 0.2em 0;
+  }
+  .markdown li:has(> input[type="checkbox"]) {
+    list-style: none;
+    margin-left: -1.3em;
+  }
+  .markdown input[type="checkbox"] {
+    margin-right: 0.4em;
+    vertical-align: -0.1em;
+  }
+  .markdown a {
+    color: var(--primary);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .markdown blockquote {
+    border-left: 3px solid var(--border);
+    padding-left: 0.8em;
+    color: var(--muted-foreground);
+  }
+  .markdown code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.9em;
+    background: var(--muted);
+    border-radius: 4px;
+    padding: 0.1em 0.3em;
+  }
+  .markdown pre {
+    background: var(--muted);
+    border-radius: 6px;
+    padding: 0.7em 0.9em;
+    overflow-x: auto;
+  }
+  .markdown pre code {
+    background: none;
+    padding: 0;
+    font-size: 0.88em;
+  }
+  .markdown table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    border-collapse: collapse;
+  }
+  .markdown :where(th, td) {
+    border: 1px solid var(--border);
+    padding: 0.3em 0.6em;
+    text-align: left;
+  }
+  .markdown th {
+    background: var(--muted);
+    font-weight: 600;
+  }
+  .markdown hr {
+    margin: 1em 0;
+    border-color: var(--border);
+  }
+  .markdown img {
+    max-width: 100%;
+  }
+  .markdown-compact :where(p, ul, ol, blockquote, pre, table) {
+    margin: 0.3em 0;
+  }
+}

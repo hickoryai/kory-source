@@ -353,6 +353,12 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ],
         ("GET", "/api/registry/work/{work_id}"): [("/api/registry/work/abc-1", None)],
         ("PATCH", "/api/registry/work/{work_id}"): [("/api/registry/work/abc-1", {"plan": "Ship"})],
+        ("PUT", "/api/registry/work/{work_id}/text"): [
+            (
+                "/api/registry/work/abc-1/text",
+                {"text": "Plan", "base_title": "Ship the cycle", "base_text": ""},
+            )
+        ],
         ("POST", "/api/registry/work/{work_id}/links"): [
             ("/api/registry/work/abc-1/links", {"target_id": h, "type": "records"})
         ],
