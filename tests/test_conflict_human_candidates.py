@@ -121,8 +121,14 @@ def test_cap_and_lookup_hold_with_ten_thousand_human_records(reg):
     human_id = _human(reg)
     row = reg.get(human_id)
     for i in range(10_000):
+        # Fewer shared words than the quote, so the quote ranks first.
         copy = dict(
-            row, id=f"dec_bulk{i:06d}", source_id=f"bulk-{i}", title=f"Payments ledger note {i}"
+            row,
+            id=f"dec_bulk{i:06d}",
+            source_id=f"bulk-{i}",
+            title=f"Payments ledger note {i}",
+            summary="",
+            body="",
         )
         reg._write(copy, insert=True)
     obj = reg._blank("decision", AGENT)
