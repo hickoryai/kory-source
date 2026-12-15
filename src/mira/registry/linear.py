@@ -462,6 +462,9 @@ mutation IssueTextUpdate($id: String!, $input: IssueUpdateInput!) {
 }
 """
 EDIT_TIMEOUT_SECONDS = 15.0
+# The edit holds its ticket's lock while it talks to Linear, so the pre-read's
+# backoff (exponential, or Linear's Retry-After) waits at most this long a try.
+EDIT_RETRY_WAIT_CAP_SECONDS = 2.0
 
 
 def _issue_text(node: dict | None) -> dict:
@@ -475,7 +478,9 @@ class LinearIssueWriter:
     It uses the sync's own key (``LINEAR_SYNC_API_KEY``): Linear shows that
     key's user as the editor, and Kory Source's history names the person. The
     write is sent once, never retried: a refusal or a timeout is an error, and
-    the caller stores nothing.
+    the caller stores nothing. The pre-read retries 429 and 5xx answers with
+    backoff. One HTTP client serves both, and ``close`` closes it if this
+    writer opened it.
     """
 
     def __init__(
@@ -484,15 +489,26 @@ class LinearIssueWriter:
         *,
         endpoint: str = DEFAULT_ENDPOINT,
         http: httpx.Client | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        self._reader = LinearClient(api_key, endpoint=endpoint, http=http, sleep=lambda _: None)
+        self._owns_http = http is None
         self._http = http or httpx.Client(timeout=EDIT_TIMEOUT_SECONDS)
+        self._reader = LinearClient(
+            api_key,
+            endpoint=endpoint,
+            http=self._http,
+            sleep=lambda seconds: sleep(min(seconds, EDIT_RETRY_WAIT_CAP_SECONDS)),
+        )
         self._endpoint = endpoint
         self._headers = {
             "Authorization": api_key,
             "Content-Type": "application/json",
             "User-Agent": "kory-source-work-edit",
         }
+
+    def close(self) -> None:
+        if self._owns_http:
+            self._http.close()
 
     @classmethod
     def from_env(cls) -> LinearIssueWriter:
@@ -541,7 +557,11 @@ class LinearIssueWriter:
         payload = (body.get("data") or {}).get("issueUpdate") or {}
         if not payload.get("success"):
             raise LinearError("Linear refused the edit")
-        return _issue_text(payload.get("issue") or {**update})
+        if not payload.get("issue"):
+            # Without Linear's copy, the text it stored is unknown; storing a
+            # guess could blank the untouched field.
+            raise LinearError("Linear accepted the edit but did not return the ticket")
+        return _issue_text(payload["issue"])
 
 
 # ── mapping ─────────────────────────────────────────────────────────────

@@ -557,15 +557,28 @@ def update_work(work_id: str, body: WorkBody, request: Request) -> dict:
     return _call(_reg().update_work, work_id, fields, _actor(request), _access(request))
 
 
+_LINEAR_WRITERS: dict[tuple[str, str], Any] = {}
+
+
 def _linear_writer() -> Any:
-    """The Linear writer for edits of tickets copied from Linear; ``None`` without a key."""
+    """The Linear writer for edits of tickets copied from Linear; ``None`` without a key.
+
+    One writer, and so one HTTP client, per key and endpoint for the process.
+    """
     import os
 
-    from mira.registry.linear import LinearIssueWriter
+    from mira.registry.linear import DEFAULT_ENDPOINT, LinearIssueWriter
 
-    if not os.environ.get("LINEAR_SYNC_API_KEY"):
+    key = os.environ.get("LINEAR_SYNC_API_KEY", "")
+    if not key:
         return None
-    return LinearIssueWriter.from_env()
+    endpoint = os.environ.get("LINEAR_SYNC_ENDPOINT", DEFAULT_ENDPOINT)
+    writer = _LINEAR_WRITERS.get((key, endpoint))
+    if writer is None:
+        writer = _LINEAR_WRITERS.setdefault(
+            (key, endpoint), LinearIssueWriter(key, endpoint=endpoint)
+        )
+    return writer
 
 
 @router.put("/work/{work_id}/text")
@@ -596,6 +609,10 @@ def edit_work_text(work_id: str, body: WorkTextBody, request: Request) -> Any:
         raise HTTPException(status_code=502, detail=str(exc)) from None
     except NotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
+    except AccessDenied:
+        raise HTTPException(status_code=404, detail="not found") from None
+    except Forbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
     except RegistryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     return {"work": work}

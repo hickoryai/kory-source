@@ -124,6 +124,8 @@ export interface WorkEdit {
   editor: string
   editor_kind: string
   field: string
+  /** What the edit changed: "title" and/or the text field ("body" or another). */
+  changed: string[]
   /** "linear" when the edit went to Linear first; "registry" when stored here only. */
   written_to: string
   at: number

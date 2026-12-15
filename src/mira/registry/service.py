@@ -1481,32 +1481,16 @@ class Registry:
         text_changed = new_text != base_text
         if not (title_changed or text_changed):
             return obj
-        if obj["source_system"] == "linear":
-            if linear is None:
-                raise SourceWriteFailed(
-                    "this ticket is copied from Linear, and Linear writes are not configured "
-                    "here (LINEAR_SYNC_API_KEY); nothing was saved"
-                )
-            from mira.registry.linear import LinearError
-
-            try:
-                now = linear.issue_text(obj["source_id"])
-            except LinearError as exc:
-                raise SourceWriteFailed(f"could not read the ticket from Linear: {exc}") from None
-            if now["description"] != base_text or now["title"] != base_title:
-                raise EditConflict(
-                    f"{obj['ticket']} changed in Linear since you opened the editor",
-                    {"title": now["title"], "text": now["description"]},
-                )
-            try:
-                stored = linear.update_issue_text(
-                    obj["source_id"],
-                    title=new_title if title_changed else None,
-                    description=new_text if text_changed else None,
-                )
-            except LinearError as exc:
-                raise SourceWriteFailed(str(exc)) from None
-            new_title, new_text = stored["title"] or new_title, stored["description"]
+        if obj["source_system"] == "linear" and linear is None:
+            raise SourceWriteFailed(
+                "this ticket is copied from Linear, and Linear writes are not configured "
+                "here (LINEAR_SYNC_API_KEY); nothing was saved"
+            )
+        # The lock is held through the Linear round trip, so a second save of the
+        # same ticket waits, then reads this one's text from Linear and gets
+        # EditConflict instead of overwriting it. A Linear ticket is compared
+        # with Linear, its source of truth: the copy here may lag until the
+        # next sync, and a retry from Linear's text must go through.
         with self._object_lock(obj["id"]):
             fresh = self.get(obj["id"])
             if obj["source_system"] != "linear" and (
@@ -1516,12 +1500,51 @@ class Registry:
                     "this ticket changed since you opened the editor",
                     {"title": fresh["title"], "text": fresh[field]},
                 )
+            if obj["source_system"] == "linear":
+                new_title, new_text = self._write_work_text_to_linear(
+                    obj,
+                    linear,
+                    title=new_title if title_changed else None,
+                    text=new_text if text_changed else None,
+                    base_title=base_title,
+                    base_text=base_text,
+                )
             before = {"title": fresh["title"], "text": fresh[field]}
             fresh["title"], fresh[field] = new_title, new_text
             self._validate(fresh)
             self._write(fresh)
             self._record_work_edit(fresh, field, before, actor)
         return fresh
+
+    @staticmethod
+    def _write_work_text_to_linear(
+        obj: dict,
+        linear: Any,
+        *,
+        title: str | None,
+        text: str | None,
+        base_title: str,
+        base_text: str,
+    ) -> tuple[str, str]:
+        """Check Linear still holds the editor's base, write the edit, return Linear's copy."""
+        from mira.registry.linear import LinearError
+
+        try:
+            now = linear.issue_text(obj["source_id"])
+        except LinearError as exc:
+            raise SourceWriteFailed(f"could not read the ticket from Linear: {exc}") from None
+        if now["description"] != base_text or now["title"] != base_title:
+            raise EditConflict(
+                f"{obj['ticket']} changed in Linear since you opened the editor",
+                {"title": now["title"], "text": now["description"]},
+            )
+        try:
+            stored = linear.update_issue_text(obj["source_id"], title=title, description=text)
+        except LinearError as exc:
+            raise SourceWriteFailed(str(exc)) from None
+        return stored["title"] or (title if title is not None else base_title), stored[
+            "description"
+        ]
 
     def _record_work_edit(self, obj: dict, field: str, before: dict, actor: Actor) -> None:
         """An immutable history row: the new text, who wrote it, and what it replaced."""
@@ -1538,6 +1561,14 @@ class Registry:
                     "editor": actor.sub,
                     "editor_kind": actor.kind,
                     "field": field,
+                    "changed": [
+                        name
+                        for name, was, now_ in (
+                            ("title", before["title"], obj["title"]),
+                            (field, before["text"], obj[field]),
+                        )
+                        if was != now_
+                    ],
                     "title": obj["title"],
                     "previous_title": before["title"],
                     "previous_sha256": sha256_text(before["text"]),
@@ -1569,6 +1600,7 @@ class Registry:
                     "editor": data.get("editor", ""),
                     "editor_kind": data.get("editor_kind", ""),
                     "field": data.get("field", ""),
+                    "changed": list(data.get("changed") or [data.get("field", "")]),
                     "written_to": data.get("written_to", ""),
                     "at": float(at or 0),
                 }

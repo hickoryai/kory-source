@@ -324,6 +324,135 @@ def test_text_changed_in_linear_writes_nothing_and_shows_linear_text(reg, linear
     assert saved["body"] == "Mine"
 
 
+def test_an_overlapping_save_of_the_same_text_conflicts_and_sends_no_second_write(
+    reg, linear_ticket
+):
+    work, fake = linear_ticket
+    _edit(reg, work, fake, "First save")
+    # A second editor opened the same text; it is rejected, not written over the first.
+    with pytest.raises(EditConflict) as err:
+        _edit(reg, work, fake, "Second save")
+    assert err.value.current["text"] == "First save"
+    assert len(fake.mutations) == 1
+    assert reg.get(work["id"])["body"] == "First save"
+
+
+def test_the_ticket_lock_is_held_while_linear_is_written(reg, linear_ticket, monkeypatch):
+    work, fake = linear_ticket
+    held: list[str] = []
+    lock = reg._object_lock
+
+    @contextmanager
+    def tracking(object_id):
+        with lock(object_id):
+            held.append(object_id)
+            try:
+                yield
+            finally:
+                held.remove(object_id)
+
+    monkeypatch.setattr(reg, "_object_lock", tracking)
+    writer = fake.writer()
+    seen: list[list[str]] = []
+    for name in ("issue_text", "update_issue_text"):
+        real = getattr(writer, name)
+
+        def spy(*a, _real=real, **k):
+            seen.append(list(held))
+            return _real(*a, **k)
+
+        monkeypatch.setattr(writer, name, spy)
+    reg.edit_work_text(
+        work["id"],
+        title=work["title"],
+        text="Locked",
+        base_title=work["title"],
+        base_text=work["body"],
+        actor=PERSON,
+        access=CTX,
+        linear=writer,
+    )
+    assert seen == [[work["id"]], [work["id"]]]
+
+
+def test_linear_accepting_without_the_ticket_stores_nothing(reg, linear_ticket):
+    work, fake = linear_ticket
+    handler = fake.handler
+
+    def no_issue(request):
+        if json.loads(request.content)["query"].lstrip().startswith("mutation"):
+            fake.requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"data": {"issueUpdate": {"success": True}}})
+        return handler(request)
+
+    writer = lin.LinearIssueWriter(
+        "lin_test_key", http=httpx.Client(transport=httpx.MockTransport(no_issue))
+    )
+    with pytest.raises(SourceWriteFailed, match="did not return the ticket"):
+        reg.edit_work_text(
+            work["id"],
+            title="Renamed only",
+            text=work["body"],
+            base_title=work["title"],
+            base_text=work["body"],
+            actor=PERSON,
+            access=CTX,
+            linear=writer,
+        )
+    stored = reg.get(work["id"])
+    assert (stored["title"], stored["body"]) == (work["title"], work["body"])
+    assert reg.work_edits(work["id"]) == []
+
+
+def test_the_pre_read_backs_off_on_429_within_the_cap():
+    answers = iter([httpx.Response(429, headers={"retry-after": "60"}), httpx.Response(503)])
+    issue = {"id": "uuid-LIN-1", "title": "T", "description": "D"}
+
+    def handler(request):
+        return next(answers, None) or httpx.Response(200, json={"data": {"issue": issue}})
+
+    waits: list[float] = []
+    writer = lin.LinearIssueWriter(
+        "lin_test_key",
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=waits.append,
+    )
+    assert writer.issue_text("uuid-LIN-1") == {"title": "T", "description": "D"}
+    assert waits == [lin.EDIT_RETRY_WAIT_CAP_SECONDS, 2.0]
+
+
+def test_a_writer_closes_only_the_client_it_opened():
+    shared = httpx.Client()
+    lin.LinearIssueWriter("lin_test_key", http=shared).close()
+    assert not shared.is_closed
+    own = lin.LinearIssueWriter("lin_test_key")
+    own.close()
+    assert own._http.is_closed
+    shared.close()
+
+
+def test_the_api_reuses_one_writer_per_key(monkeypatch):
+    monkeypatch.setattr(registry_api, "_LINEAR_WRITERS", {})
+    monkeypatch.setenv("LINEAR_SYNC_API_KEY", "lin_test_key")
+    first = registry_api._linear_writer()
+    assert first is registry_api._linear_writer()
+    first.close()
+    monkeypatch.delenv("LINEAR_SYNC_API_KEY")
+    assert registry_api._linear_writer() is None
+
+
+def test_edit_history_names_what_changed(reg):
+    work = local_work(reg, "HIST-1")
+    common = {"actor": PERSON, "access": CTX}
+    reg.edit_work_text(
+        work["id"], title="New name", text="", base_title=work["title"], base_text="", **common
+    )
+    reg.edit_work_text(
+        work["id"], title="New name", text="Body", base_title="New name", base_text="", **common
+    )
+    assert [e["changed"] for e in reg.work_edits(work["id"])] == [["title"], ["body"]]
+
+
 def test_without_a_linear_key_a_linear_ticket_is_not_saved(reg, linear_ticket):
     work, _ = linear_ticket
     with pytest.raises(SourceWriteFailed, match="not configured"):
@@ -412,3 +541,21 @@ def test_api_answers_409_with_the_current_text_and_502_on_a_linear_failure(reg, 
     assert resp.status_code == 502
     assert "Rate limited" in resp.json()["detail"]
     assert reg.get(work["id"])["body"] == work["body"]
+
+
+def test_api_hides_a_ticket_the_caller_may_not_read(reg, monkeypatch):
+    from mira.registry.access import AccessDenied
+
+    local_work(reg, "API-9")
+    client = _client(monkeypatch)
+
+    def denied(*a, **k):
+        raise AccessDenied("corpus access is not granted")
+
+    monkeypatch.setattr(reg, "edit_work_text", denied)
+    resp = client.put(
+        "/api/registry/work/api-9/text",
+        json={"title": "x", "text": "y", "base_title": "", "base_text": ""},
+    )
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "not found"

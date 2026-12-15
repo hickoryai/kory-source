@@ -71,6 +71,12 @@ const KIND_SHORT: Record<string, string> = {
   document: "Document",
 }
 
+/** "title", "description", or "title and description", for an Activity line. */
+function editedFields(changed: string[]): string {
+  const names = changed.map((f) => (f === "title" ? "title" : "description"))
+  return [...new Set(names)].join(" and ")
+}
+
 function commentWho(c: WorkComment): Who {
   if (c.author_kind === "agent") return { kind: "agent", name: agentName(c.agent_attribution) }
   if (c.author_kind === "human") return { kind: "person", name: c.author || "A person" }
@@ -594,7 +600,7 @@ function feed(view: WorkView): FeedEntry[] {
       who,
       text: (
         <>
-          <span className="font-medium">{e.editor}</span> edited the {e.field === "body" ? "description" : e.field}
+          <span className="font-medium">{e.editor}</span> edited the {editedFields(e.changed?.length ? e.changed : [e.field])}
           {e.written_to === "linear" ? " in Linear and here." : "."}
         </>
       ),
