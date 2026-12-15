@@ -99,8 +99,9 @@ The report lists:
 - `changes`: each decision with its old and new status, the PR, the merge
   commit and the record it came from (`source`);
 - `skipped`: decisions left as they are, with the `reason`
-  (`recorded_after_merge` or `no_merge_time`), the decision's `created_at`
-  and the PR's `merged_at`;
+  (`recorded_after_merge`, `no_merge_time`, or `other_pull_request` when the
+  decision is already tied to a different PR or merge commit, such as another
+  ticket's), the decision's `created_at` and the PR's `merged_at`;
 - `tickets_without_pr`: tickets with live decisions and no PR found, per
   `repo`;
 - `tickets_with_several_prs`: tickets holding more than one PR in a `repo`,

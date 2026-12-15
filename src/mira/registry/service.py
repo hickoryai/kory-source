@@ -3692,7 +3692,9 @@ class Registry:
         decision recorded after the merge, or any when no merge time is
         stored, is listed in ``skipped`` and left as it is, since that PR
         cannot have built it. An open PR moves ``stated`` and ``in_progress``
-        ones to ``submitted``. The change is the PR event's own
+        ones to ``submitted``. A decision already tied to a different pull
+        request or merge commit is never retargeted: it is listed in
+        ``skipped`` as ``other_pull_request``. The change is the PR event's own
         (``_pull_request_event``), so it is logged in each decision's history,
         marked with this ticket (``via_ticket``).
 
@@ -3745,21 +3747,20 @@ class Registry:
         for listed in group:
             if listed["realization"] not in moves or listed["kind"] not in CLAIM_KINDS:
                 continue
-            if merged:
-                reason = self._not_built_by(listed, found["merged_at"])
-                if reason:
-                    out["skipped"].append(
-                        {
-                            "ticket": key,
-                            "decision_id": listed["id"],
-                            "realization": listed["realization"],
-                            "reason": reason,
-                            "created_at": listed["created_at"],
-                            "merged_at": found["merged_at"],
-                            "source": found["source"],
-                        }
-                    )
-                    continue
+            reason = self._not_followed(listed, found)
+            if reason:
+                out["skipped"].append(
+                    {
+                        "ticket": key,
+                        "decision_id": listed["id"],
+                        "realization": listed["realization"],
+                        "reason": reason,
+                        "created_at": listed["created_at"],
+                        "merged_at": found["merged_at"],
+                        "source": found["source"],
+                    }
+                )
+                continue
             if not apply:
                 after = "submitted"
                 if merged:
@@ -3773,7 +3774,7 @@ class Registry:
                     or obj["realization"] not in moves
                     or obj["status"] not in LIVE_STATUSES
                     or obj["kind"] not in CLAIM_KINDS
-                    or (merged and self._not_built_by(obj, found["merged_at"]))
+                    or self._not_followed(obj, found)
                 ):
                     continue
                 before = dict(obj)
@@ -3790,6 +3791,21 @@ class Registry:
                     out["changes"].append(
                         self._follow_change(key, before, obj["realization"], found)
                     )
+
+    @classmethod
+    def _not_followed(cls, obj: dict, found: dict) -> str:
+        """Why ``obj`` must not follow ``found``, or ``""``.
+
+        A decision already tied to another pull request or merge commit keeps
+        it: another ticket's PR never retargets it (``other_pull_request``).
+        """
+        if (obj["pr"] and obj["pr"] != found["pr"]) or (
+            obj["merge_commit"] and obj["merge_commit"].lower() != found["merge_commit"].lower()
+        ):
+            return "other_pull_request"
+        if found["state"] == "merged":
+            return cls._not_built_by(obj, found["merged_at"])
+        return ""
 
     @staticmethod
     def _not_built_by(obj: dict, merged_at: float | None) -> str:

@@ -540,6 +540,30 @@ async def test_an_inherited_merge_does_not_count_as_another_tickets_pr(reg):
     )
 
 
+async def test_another_tickets_merge_does_not_retarget_a_decisions_pr(reg):
+    await put(reg, title="A built", body="Cache the list.", branch="feat/a", ticket="ABC-1")
+    shared = await put(reg, title="Shared", body="Log edits.", branch="feat/s", ticket="ABC-1")
+    await reg.put_work({"ticket": "ABC-2", "title": "B", "repo": REPO}, HUMAN)
+    reg.link_work("abc-2", shared["id"], "records", HUMAN)
+    await put(reg, title="B built", body="Page the list.", branch="feat/b", ticket="ABC-2")
+    observe("pull_request", pr_event("feat/a", action="opened", merged=False), reg)
+    assert (reg.get(shared["id"])["realization"], reg.get(shared["id"])["pr"]) == (
+        "submitted",
+        PR,
+    )
+    reg.clock.now += 60
+    changed = observe("pull_request", pr_event("feat/b", url=PR2, sha=SHA2), reg)
+    assert shared["id"] not in changed
+    after = reg.get(shared["id"])
+    assert (after["realization"], after["pr"], after["merge_commit"]) == ("submitted", PR, "")
+    skipped = reg.follow_ticket("ABC-2", apply=False)["skipped"]
+    assert [(s["decision_id"], s["reason"]) for s in skipped] == [
+        (shared["id"], "other_pull_request")
+    ]
+    found = reg.ticket_pull_request("ABC-1")
+    assert (found["state"], found["pull_requests"]) == ("open", [PR])
+
+
 async def test_two_directly_observed_prs_still_read_several(reg):
     await put(reg, title="One", body="Cache the list.", branch="feat/a", ticket="EPIC-1")
     await put(reg, title="Two", body="Page the list.", branch="feat/b", ticket="EPIC-1")
