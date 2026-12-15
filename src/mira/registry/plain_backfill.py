@@ -490,13 +490,15 @@ def plan(registry: Any, access: Any, *, max_records: int) -> dict:
     pending = 0
     for row in _corpus_rows(registry, access, max_records):
         sources[row["wording_source"]] += 1
-        pending += row["id"] > checkpoint
+    # A separate scan from the checkpoint, so rows before it cannot use up the limit.
+    for _ in _corpus_rows(registry, access, max_records, after=checkpoint):
+        pending += 1
     scanned = sum(sources.values())
     return {
         "mode": "plan",
         "missing": scanned,
         "pending_after_checkpoint": pending,
-        "scan_limit_reached": scanned >= max_records,
+        "scan_limit_reached": scanned >= max_records or pending >= max_records,
         "by_wording_source": dict(sorted(sources.items())),
     }
 
@@ -522,7 +524,8 @@ async def apply(
     filled or deleted meanwhile. After each row the checkpoint (a decision ID in
     ``registry_sync_state``, never printed) moves past it, including refusals,
     rejections and non-auth model errors, so a rerun continues with the next
-    row. ``from_start`` walks again from the first missing row. The run stops
+    row. ``from_start`` walks again from the first missing row and moves the
+    checkpoint only once it passes the stored one, never backwards. The run stops
     with the checkpoint unchanged, and no further model call, when access is
     withdrawn, Vertex rejects the token, or a token cannot be fetched.
     """
@@ -562,8 +565,11 @@ async def apply(
             if outcome == "ok" and pair is not None:
                 outcome = _write(registry, access, row, pair)
             outcomes[outcome] += 1
-            _advance(registry, corpus, stored, row["id"])
-            cursor = stored = row["id"]
+            # --from-start walks rows behind the checkpoint; never move it backwards.
+            if row["id"] > stored:
+                _advance(registry, corpus, stored, row["id"])
+                stored = row["id"]
+            cursor = row["id"]
         else:
             complete = not decision_backfill.list_missing(registry, access, after=cursor, limit=1)[
                 "items"

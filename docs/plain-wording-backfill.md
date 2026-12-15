@@ -52,7 +52,10 @@ source system, and the command never prints the checkpoint.
 The cursor is a stable key, not a count, so rows filled or deleted between runs
 cannot shift it. `complete: true` means the walk reached the end of the missing
 rows. `--from-start` walks again from the first missing row, which retries rows
-that an earlier run skipped. `plan` reports `pending_after_checkpoint`.
+that an earlier run skipped. It leaves the checkpoint where it is until the walk
+passes it, so the checkpoint never moves backwards. `plan` reports
+`pending_after_checkpoint` from its own scan that starts at the checkpoint, and
+`scan_limit_reached` is true if either scan stops at `--max-records`.
 
 **Stopping early.** The run stops at once, with no further model call, in any
 of these cases:

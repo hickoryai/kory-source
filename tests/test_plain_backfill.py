@@ -690,3 +690,38 @@ def test_checkpoint_is_read_once_so_an_interleaved_run_cannot_move_it_back(
     assert report["refused"] == "concurrent_run"
     assert len(seen) == 1
     assert real(registry, rp.CORPUS) == ids[2]
+
+
+def test_plan_counts_pending_rows_even_when_earlier_rows_fill_the_limit(registry, spans):
+    ids = sorted(_decisions(registry, 5))
+    imports.record_cursor(registry, pb.CURSOR_SOURCE, rp.CORPUS, watermark=1, cursor=ids[2])
+    report = pb.plan(registry, rp.operator(), max_records=2)
+    # The first scan stops at ids[1]; the pending scan starts after the checkpoint.
+    assert report["missing"] == 2
+    assert report["pending_after_checkpoint"] == 2
+    assert report["scan_limit_reached"] is True
+    report = pb.plan(registry, rp.operator(), max_records=3)
+    assert report["pending_after_checkpoint"] == 2
+    assert report["scan_limit_reached"] is True  # The full scan still hit the limit.
+    _no_ids(report, ids)
+
+
+def test_from_start_never_moves_the_checkpoint_backwards(registry, spans):
+    ids = sorted(_decisions(registry, 4))
+    imports.record_cursor(registry, pb.CURSOR_SOURCE, rp.CORPUS, watermark=1, cursor=ids[2])
+    seen: list = []
+    client = _vertex(lambda b: httpx.Response(200, json=_reply(stop="refusal", text="")), seen=seen)
+
+    report = _apply(registry, client, from_start=True, max_records=2)
+    # Two rows behind the checkpoint reached the model; the checkpoint stayed put.
+    assert report["outcomes"] == {"refused": 2}
+    assert len(seen) == 2
+    assert _checkpoint(registry) == ids[2]
+
+    # Walking past the stored checkpoint advances it as usual.
+    report = _apply(registry, client, from_start=True, max_records=4)
+    assert report["outcomes"] == {"refused": 4}
+    assert report["complete"] is True
+    assert len(seen) == 6
+    assert _checkpoint(registry) == ids[3]
+    _no_ids(report, ids)
