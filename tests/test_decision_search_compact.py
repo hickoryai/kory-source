@@ -1,0 +1,402 @@
+"""Decision reads are short and ranked by relevance; full records on request (HAI-15537)."""
+
+from __future__ import annotations
+
+import json
+import time
+
+import jwt
+import pytest
+
+from mira.registry import Actor, compact_results, search_rank, set_registry
+from mira.registry.db import RegistryDB
+from mira.registry.service import Registry
+from tests import decision_search_corpus as corpus
+from tests import registry_policy as rp
+
+SECRET = "test-secret-of-adequate-length-123"
+HUMAN = Actor("human", "importer")
+DASHBOARD = "https://source.example.com"
+SHORT_FIELDS = {"id", "title", "summary", "who", "date", "status", "ticket", "url"}
+# About 100 tokens at four bytes a token.
+ROW_BYTES = 400
+
+
+@pytest.fixture
+def reg(tmp_path):
+    registry = Registry(RegistryDB(path=str(tmp_path / "registry.db")))
+    set_registry(registry)
+    with rp.policy():
+        yield registry
+    set_registry(None)
+
+
+@pytest.fixture
+def client(reg, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from mira.registry import install
+
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", SECRET)
+    monkeypatch.setenv(compact_results.DASHBOARD_URL_ENV, DASHBOARD + "/")
+    app = FastAPI()
+    install(app)
+    return TestClient(app)
+
+
+def tool(client, name: str, arguments: dict) -> dict:
+    tok = jwt.encode(
+        {"kind": "agent", "sub": rp.READER_SUB, "model": "m", "exp": int(time.time() + 600)},
+        SECRET,
+        algorithm="HS256",
+    )
+    response = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert response.status_code == 200
+    return response.json()["result"]
+
+
+def ok(client, name: str, arguments: dict) -> dict:
+    result = tool(client, name, arguments)
+    assert result["isError"] is False, result
+    assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+    return result["structuredContent"]
+
+
+def repeated_texts(value, seen=None, repeats=None) -> list[str]:
+    """Strings over 40 characters that appear more than once in ``value``."""
+    seen = set() if seen is None else seen
+    repeats = [] if repeats is None else repeats
+    if isinstance(value, dict):
+        for v in value.values():
+            repeated_texts(v, seen, repeats)
+    elif isinstance(value, list):
+        for v in value:
+            repeated_texts(v, seen, repeats)
+    elif isinstance(value, str) and len(value) > 40:
+        if value in seen:
+            repeats.append(value)
+        seen.add(value)
+    return repeats
+
+
+# ── ranking ─────────────────────────────────────────────────────────
+
+
+def test_query_terms_drop_common_words_and_stem():
+    assert search_rank.query_terms("Show the titles, linked to IDs!") == [
+        "show",
+        "title",
+        "link",
+        "ids",
+    ]
+    assert search_rank.query_terms("imports never ask") == ["import", "never", "ask"]
+    # Only common words: still a search.
+    assert search_rank.query_terms("the and") == ["the", "and"]
+
+
+def test_a_stem_matches_word_starts_not_word_insides():
+    rows = [
+        search_rank.Candidate("a", "Task queue", "task queue retries", False, 1, 1),
+        search_rank.Candidate("b", "Never ask", "agents never ask", False, 1, 1),
+    ]
+    assert search_rank.rank(rows, ["ask"], total=2) == ["b"]
+
+
+def test_plural_and_past_forms_match_their_own_text():
+    for word, text in (("policies", "retry policies"), ("applied", "limits applied")):
+        rows = [search_rank.Candidate("a", text.capitalize(), text, False, 1, 1)]
+        assert search_rank.rank(rows, search_rank.query_terms(word), total=1) == ["a"]
+
+
+def test_stems_do_not_become_broad_prefixes():
+    assert search_rank.stem("apply") == "apply"
+    assert search_rank.stem("reply") == "reply"
+    assert search_rank.stem("supply") == "supply"
+    assert search_rank.stem("notes") == "note"
+    assert search_rank.stem("files") == "file"
+    assert search_rank.stem("caches") == "cach"
+    assert search_rank.stem("boxes") == "box"
+    assert search_rank.stem("quickly") == "quick"
+    assert not "approve".startswith(search_rank.stem("apply"))
+    assert not "nothing".startswith(search_rank.stem("notes"))
+    assert search_rank.stem("series") == "serie"
+    assert search_rank.stem("species") == "specie"
+    assert search_rank.stem("movies") == "movie"
+    assert search_rank.stem("cookies") == "cookie"
+    assert search_rank.stem("policies") == "polic"
+    assert search_rank.stem("applied") == "appl"
+    for word in ("service", "server", "serial", "serious"):
+        assert not word.startswith(search_rank.stem("series"))
+    for word in ("specific", "special", "specification"):
+        assert not word.startswith(search_rank.stem("species"))
+    for word in ("move", "moving"):
+        assert not word.startswith(search_rank.stem("movies"))
+    rows = [
+        search_rank.Candidate("svc", "Service status", "service status", False, 1, 1),
+        search_rank.Candidate("rel", "Release series", "release series", False, 1, 1),
+    ]
+    assert search_rank.rank(rows, search_rank.query_terms("series"), total=2) == ["rel"]
+
+
+def test_one_common_word_alone_does_not_qualify():
+    common = [search_rank.Candidate(f"c{i}", "Page", "page footer", False, 1, 1) for i in range(60)]
+    target = search_rank.Candidate("t", "Page titles link", "page titles link", False, 1, 1)
+    ranked = search_rank.rank([*common, target], ["page", "titl", "link"], total=100)
+    assert ranked == ["t"]
+
+
+def test_a_person_ranks_first_at_an_equal_match():
+    rows = [
+        search_rank.Candidate("agent", "Same words", "same words", False, 0.9, 5),
+        search_rank.Candidate("person", "Same words", "same words", True, 0.1, 1),
+    ]
+    assert search_rank.rank(rows, ["same", "word"], total=2) == ["person", "agent"]
+
+
+def test_fixed_query_set_puts_each_owner_decision_in_the_top_three(reg, client):
+    ids = corpus.seed(reg)
+    for query, key in corpus.QUERIES:
+        page = ok(client, "search_decisions", {"query": query})
+        top = [row["id"] for row in page["items"][:3]]
+        assert ids[key] in top, (query, [row["title"] for row in page["items"]])
+
+
+def test_get_live_decisions_ranks_like_search(reg, client):
+    ids = corpus.seed(reg)
+    query, key = corpus.QUERIES[1]
+    live = ok(client, "get_live_decisions", {"query": query})
+    found = ok(client, "search_decisions", {"query": query})
+    order = [group["representative"]["id"] for group in live["groups"]]
+    assert order == [row["id"] for row in found["items"]]
+    assert ids[key] in order[:3]
+
+
+# ── short rows and detail ───────────────────────────────────────────
+
+
+def test_search_rows_are_short_with_a_page_link_and_no_repeated_text(reg, client):
+    ids = corpus.seed(reg, fillers=40)
+    page = ok(client, "search_decisions", {"query": "merge upstream commit", "limit": 10})
+    assert 0 < len(page["items"]) <= 10
+    for row in page["items"]:
+        assert set(row) == SHORT_FIELDS
+        assert row["url"] == f"{DASHBOARD}/decisions/{row['id']}"
+        assert len(json.dumps(row, separators=(",", ":"))) <= ROW_BYTES
+    owner = next(row for row in page["items"] if row["id"] == ids["merge"])
+    assert owner["who"] == {"kind": "person", "name": "Example Owner"}
+    assert owner["ticket"] == "ENG-1"
+    assert owner["title"].startswith("Merge upstream with a merge commit")
+    assert repeated_texts(page) == []
+
+
+def test_without_a_dashboard_rows_have_no_link(reg, client, monkeypatch):
+    corpus.seed(reg, fillers=0)
+    monkeypatch.delenv(compact_results.DASHBOARD_URL_ENV)
+    page = ok(client, "search_decisions", {"query": "docs placeholder"})
+    assert page["items"] and all("url" not in row for row in page["items"])
+
+
+def test_full_detail_returns_whole_records_without_repeats(reg, client):
+    ids = corpus.seed(reg, fillers=0)
+    page = ok(client, "search_decisions", {"query": "sales board", "detail": "full"})
+    row = page["items"][0]
+    assert "body" in row and "confidence" in row
+    assert "plain_title" not in row  # equal to the title, so dropped
+    by_ids = ok(client, "get_live_decisions", {"ids": [ids["gate"]]})
+    assert "body" in by_ids["groups"][0]["representative"]
+
+
+def test_live_groups_are_a_short_representative_and_member_ids(reg, client):
+    corpus.seed(reg, fillers=0)
+    live = ok(client, "get_live_decisions", {"query": "sales board owner"})
+    group = live["groups"][0]
+    assert set(group) == {"count", "representative", "members"}
+    assert set(group["representative"]) == SHORT_FIELDS
+    assert set(group["members"][0]) == {"id", "status", "url"}
+
+
+def test_an_unknown_detail_is_refused(reg, client):
+    corpus.seed(reg, fillers=0)
+    result = tool(client, "search_decisions", {"query": "merge", "detail": "everything"})
+    assert result["isError"] is True and "detail must be" in result["content"][0]["text"]
+
+
+# ── ticket and session filters ──────────────────────────────────────
+
+
+def test_tickets_and_session_filter_decisions(reg, client):
+    ids = corpus.seed(reg, fillers=5)
+    owner = ok(client, "search_decisions", {"tickets": ["eng-1"], "limit": 50})
+    assert {row["id"] for row in owner["items"]} == set(ids.values())
+    both = ok(client, "search_decisions", {"tickets": ["ENG-1", "ENG-2"], "limit": 200})
+    assert len(both["items"]) == len(ids) + len(corpus.DISTRACTORS) + len(corpus.ADVERSARIAL) + 5
+    reg.db.execute("UPDATE registry_decisions SET session = 's-1' WHERE id = ?", (ids["gate"],))
+    session = ok(client, "search_decisions", {"session": "s-1", "query": "review gate"})
+    assert [row["id"] for row in session["items"]] == [ids["gate"]]
+    live = ok(client, "get_live_decisions", {"session": "s-1"})
+    assert [g["representative"]["id"] for g in live["groups"]] == [ids["gate"]]
+
+
+def test_a_ticket_filter_includes_records_its_work_item_records(reg, client):
+    ids = corpus.seed(reg, fillers=0)
+    reg.import_items(
+        "linear",
+        [
+            {
+                "source_id": "lin-ENG-9",
+                "source_version": 1,
+                "kind": "work",
+                "ticket": "ENG-9",
+                "title": "Epic",
+                "source_url": "https://tracker.example.com/ENG-9",
+            }
+        ],
+        HUMAN,
+        corpus=rp.CORPUS_TAG,
+    )
+    reg._add_rel("eng-9", ids["release"], "records", HUMAN)
+    page = ok(client, "search_decisions", {"tickets": ["ENG-9"]})
+    assert [row["id"] for row in page["items"]] == [ids["release"]]
+
+
+def test_ticket_filters_refuse_work_searches(reg, client):
+    result = tool(client, "search_decisions", {"work": True, "tickets": ["ENG-1"]})
+    assert result["isError"] is True
+
+
+# ── get_context and ask_source_question ─────────────────────────────
+
+
+def _epic(reg, children: int, comments: int) -> None:
+    items = [
+        {
+            "source_id": f"lin-ENG-{i}",
+            "source_version": 1,
+            "kind": "work",
+            "ticket": f"ENG-{i}",
+            "title": f"Ticket {i}",
+            "body": "A long ticket description. " * 80,
+            "source_url": f"https://tracker.example.com/ENG-{i}",
+        }
+        for i in range(100, 101 + children)
+    ]
+    reg.import_items("linear", items, HUMAN, corpus=rp.CORPUS_TAG)
+    for i in range(101, 101 + children):
+        reg._add_rel("eng-100", f"eng-{i}", "parent_of", HUMAN)
+    reg.import_comments(
+        "linear",
+        [
+            {
+                "source_id": f"c-{i}",
+                "parent_source_id": "lin-ENG-100",
+                "source_version": 1,
+                "author": "Example Person",
+                "body": f"Comment {i}. " + "Long discussion text. " * 60,
+                "source_created_at": 1_000 + i,
+            }
+            for i in range(comments)
+        ],
+        corpus_id=rp.CORPUS_TAG[0],
+    )
+
+
+def test_get_context_for_a_large_epic_stays_small(reg, client):
+    _epic(reg, children=300, comments=500)
+    result = tool(client, "get_context", {"ticket": "ENG-100"})
+    assert result["isError"] is False, result
+    context = result["structuredContent"]
+    assert len(json.dumps(result)) < 64 * 1024 * 2  # both copies of the answer
+    assert len(json.dumps(context)) < 64 * 1024
+    assert len(context["children"]) == 300
+    assert set(context["children"][0]) == {"id", "title", "status"}
+    assert len(context["comments"]) == compact_results.CONTEXT_COMMENTS
+    assert context["comments_total"] == 500 and context["comments_has_more"] is True
+    assert context["comments"][-1]["body"].startswith("Comment 499.")
+    assert all(len(c["body"]) <= compact_results.COMMENT_CHARS for c in context["comments"])
+    # The whole epic is still there on request; at this size the answer limit refuses it.
+    full = tool(client, "get_context", {"ticket": "ENG-100", "detail": "full"})
+    assert full["isError"] is True and "Narrow the query" in full["content"][0]["text"]
+
+
+def test_get_context_full_detail_returns_every_comment(reg, client):
+    _epic(reg, children=2, comments=30)
+    full = ok(client, "get_context", {"ticket": "ENG-100", "detail": "full"})
+    assert len(full["comments"]) == 30 and "body" in full["children"][0]
+
+
+def test_a_free_text_question_gets_short_matches(reg, client):
+    ids = corpus.seed(reg, fillers=20)
+    answer = ok(client, "ask_source_question", {"question": "history imports never expire"})
+    assert answer["kind"] == "needs_context"
+    assert ids["expiry"] in [row["id"] for row in answer["matches"][:3]]
+    assert all(set(row) == SHORT_FIELDS for row in answer["matches"])
+
+
+def test_a_question_with_no_words_gets_no_arbitrary_matches(reg, client):
+    corpus.seed(reg, fillers=5)
+    answer = ok(client, "ask_source_question", {"question": "???"})
+    assert answer["kind"] == "needs_context"
+    assert "matches" not in answer
+
+
+def test_a_failed_match_lookup_still_answers_needs_context(reg, client, monkeypatch):
+    from mira.registry import mcp
+    from mira.registry.model import RegistryError
+
+    corpus.seed(reg, fillers=5)
+
+    def broken(*_args, **_kwargs):
+        raise RegistryError("search unavailable")
+
+    monkeypatch.setattr(mcp, "_decision_search", broken)
+    answer = ok(client, "ask_source_question", {"question": "history imports never expire"})
+    assert answer["kind"] == "needs_context"
+    assert "matches" not in answer
+
+
+def test_a_cited_answer_is_short_and_full_on_request():
+    full = {
+        "kind": "pr_decisions",
+        "repo": "example/repo",
+        "pr": {"number": 7, "url": "u", "title": "t", "head_sha": "h", "changed_files": [1] * 50},
+        "verdict": "conflict",
+        "findings": [
+            {
+                "decision": {"id": "dec_000000000001", "title": "Keep the cycle"},
+                "verdict": "conflict",
+                "reasons": ["a", "b", "c"],
+                "anchors": ["x"] * 30,
+                "via": [],
+                "receipts": [],
+            }
+        ],
+        "graph": {"nodes": {"dec_000000000001": {}}, "history_order": []},
+        "citations": {
+            "dec_000000000001": {
+                "quotes": [{"evidence_id": "e", "quote": "Keep the release cycle."}],
+                "revisions": [{"source_url": "https://tracker.example.com/1"}],
+            }
+        },
+        "narrative": [{"text": "Verdict for PR #7: conflict.", "evidence": [], "receipts": []}],
+        "limits": [],
+        "read_only": True,
+    }
+    short = compact_results.answer(full)
+    assert "graph" not in short and "citations" not in short
+    assert short["answer"] == ["Verdict for PR #7: conflict."]
+    finding = short["findings"][0]
+    assert finding["decision"]["id"] == "dec_000000000001"
+    assert finding["decision"]["quote"] == "Keep the release cycle."
+    assert finding["decision"]["source_url"] == "https://tracker.example.com/1"
+    assert finding["reasons"] == ["a", "b"]
+    assert short["findings_total"] == 1

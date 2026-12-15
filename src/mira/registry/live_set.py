@@ -21,8 +21,17 @@ _MEMBER_FIELDS = (
     "confidence",
     "source_url",
 )
-_REPRESENTATIVE_FIELDS = (*_MEMBER_FIELDS, "kind", "title", "summary", "body", "basis", "repo")
-_HISTORY_FIELDS = (*_MEMBER_FIELDS, "kind", "title", "status_reason")
+_REPRESENTATIVE_FIELDS = (
+    *_MEMBER_FIELDS,
+    "kind",
+    "title",
+    "summary",
+    "body",
+    "basis",
+    "repo",
+    "ticket",
+)
+_HISTORY_FIELDS = (*_MEMBER_FIELDS, "kind", "title", "status_reason", "ticket")
 
 
 def _text_hash(record: dict) -> str:

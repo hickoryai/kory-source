@@ -25,7 +25,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
-from mira.registry import agent_network, mcp_limits, tool_memory
+from mira.registry import agent_network, compact_results, mcp_limits, search_rank, tool_memory
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
 from mira.registry.auth import AuthError, ReceiveOnlyToken, verify_header
 from mira.registry.decision_evidence import (
@@ -62,14 +62,34 @@ _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
 _BOOL = {"type": "boolean"}
 _BACKFILL_TOOLS = {"list_missing_plain_summaries", "set_decision_plain_summary"}
+DEFAULT_DECISION_LIMIT = 5
+# A free-text question with no repository still gets this many decision matches.
+QUESTION_MATCHES = 5
+_DETAIL_TOOLS = {"search_decisions", "get_live_decisions", "get_context", "ask_source_question"}
 _DECISION_PAGE = {
     "kind": {"type": "string", "enum": ["decision", "work"]},
     "limit": {
         "type": "integer",
-        "default": 20,
+        "default": DEFAULT_DECISION_LIMIT,
         "description": "Decision page size, clamped to 1–200.",
     },
     "cursor": {"type": "string", "description": "The previous page's next_cursor."},
+}
+_DETAIL = {
+    "type": "string",
+    "enum": list(compact_results.DETAILS),
+    "default": compact_results.DETAIL_SHORT,
+    "description": "short (default): short rows. full: whole records.",
+}
+_DECISION_FILTERS = {
+    "tickets": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Ticket keys such as ENG-12: records that name one, or that "
+        "its work item records. Pass a ticket and its parent epic together.",
+    },
+    "session": {"type": "string", "description": "Records from this session only."},
+    "detail": _DETAIL,
 }
 _FOLLOW_CURSOR = (
     "has_more=true means this page is not the full result. Call again with next_cursor "
@@ -165,11 +185,14 @@ TOOLS = [
     ),
     _tool(
         "search_decisions",
-        "Search by concept, file path, or symbol (and optionally words). A word "
-        "query matches any word and ranks by how many words match, then by "
-        "confidence. Live records match unless status is set; each says whether a person "
-        "or an agent said it. "
-        "Decision searches return a page of 20 by default, up to 200. "
+        "Search by words, concept, file path, symbol, tickets or session. Words are "
+        "ranked by relevance: common words are ignored, rare words and title words "
+        "count more, and a record must match more than one common word. At an equal "
+        "match a person's record ranks first. Live records match unless status is set. "
+        "Each result is a short row: id, title, summary, who (person or agent, and "
+        "name), date, status, ticket and url, the decision's page link to copy as is. "
+        'For the whole record pass detail="full", or read ids with get_live_decisions. '
+        "Decision searches return a page of 5 by default, up to 200. "
         + _FOLLOW_CURSOR
         + "With work=true it "
         "searches work instead: each match has only id (the ticket key), ticket, title, "
@@ -183,6 +206,7 @@ TOOLS = [
             "symbol": _STR,
             "work": _BOOL,
             "status": {"type": "array", "items": {"type": "string"}},
+            **_DECISION_FILTERS,
             **_DECISION_PAGE,
         },
         [],
@@ -190,7 +214,9 @@ TOOLS = [
     _tool(
         "get_live_decisions",
         "Read duplicate decision groups, history, and visible supersedes links. "
-        "Pass ids to ignore search filters. A decision search groups one page at a time. "
+        "Pass ids to ignore search filters and read whole records. A search groups one "
+        "page at a time, ranked like search_decisions: each group is a short "
+        'representative row and its members\' ids, unless detail="full". '
         + _FOLLOW_CURSOR
         + "A work=true "
         "search returns items, not groups: every match with only id, ticket, title, "
@@ -205,6 +231,7 @@ TOOLS = [
             "symbol": _STR,
             "work": _BOOL,
             "status": _STRS,
+            **_DECISION_FILTERS,
             **_DECISION_PAGE,
         },
         [],
@@ -212,7 +239,8 @@ TOOLS = [
     _tool(
         "get_pair_comparisons",
         "Read saved pair comparisons for this reader. Use comparison_revision from "
-        "get_live_decisions for each id. Returns matching current revisions only. "
+        'get_live_decisions ids (or detail="full") for each id. Returns matching current '
+        "revisions only. "
         "Any missing pair needs a fresh comparison. Needs approved complete-corpus access.",
         {
             "pairs": {
@@ -268,8 +296,11 @@ TOOLS = [
         "evidence, and the ticket's comments. With repo plus paths, symbols, or concepts: "
         "live claims in play with who said each (a person or an agent), realization, and "
         "confidence. Every answer adds stale and stale_sources: stale is true when an in-scope "
-        "source input is behind its threshold or freshness could not be read.",
+        "source input is behind its threshold or freshness could not be read. For a "
+        "ticket, records are short rows and only the newest comments come back, each "
+        'cut; pass detail="full" for whole records and every comment.',
         {
+            "detail": _DETAIL,
             "work_id": _STR,
             "ticket": _STR,
             "repo": _STR,
@@ -284,10 +315,14 @@ TOOLS = [
         "Read-only, cited answer about decision history: 'Does PR #12 override any prior "
         "decisions?', or the history behind a path or symbol. Cites the original source, "
         "exact quotes, and who authored, invoked and confirmed each decision, with unknowns "
-        "marked. Returns needs_context instead of guessing a repository. Never imports "
-        "or writes. Needs approved complete-corpus access.",
+        "marked. The answer is short: the verdict, its sentences, and each decision's "
+        'title, page link and one quote. Pass detail="full" for the graph and every '
+        "citation. Returns needs_context instead of guessing a repository, with the best "
+        "decision matches for the question. Never imports or writes. Needs approved "
+        "complete-corpus access.",
         {
             "question": _STR,
+            "detail": _DETAIL,
             "repo": {"type": "string", "description": "owner/name"},
             "pr_number": {"type": "integer"},
             "paths": _STRS,
@@ -455,6 +490,7 @@ class _DecisionPage:
     offsets: list[int]
     filters_hash: str
     view: str
+    full: bool = False
 
     def cursor(self, offset: int) -> str:
         return _encode_cursor(offset, self.filters_hash, self.view)
@@ -467,7 +503,18 @@ def _decision_search(
         if not isinstance(ids, list) or not all(isinstance(record_id, str) for record_id in ids):
             raise RegistryError("ids must be a list of strings")
         return reg.live_set(ids=ids, access=access)
+    full = compact_results.wants_full(args)
+    tickets = args.get("tickets")
+    if tickets is not None and (
+        not isinstance(tickets, list) or not all(isinstance(t, str) for t in tickets)
+    ):
+        raise RegistryError("tickets must be a list of strings")
+    session = args.get("session")
+    if session is not None and not isinstance(session, str):
+        raise RegistryError("session must be a string")
     if _wants_work(args):
+        if tickets is not None or session:
+            raise RegistryError("tickets and session filter decision searches only")
         if args.get("cursor") is not None:
             raise RegistryError("decision search cursors cannot be used for work searches")
         result = _work_search(
@@ -477,7 +524,7 @@ def _decision_search(
             return {"scoped_by": "search", "omitted_count": 0, **result}
         return result
 
-    limit = args.get("limit", 20)
+    limit = args.get("limit", DEFAULT_DECISION_LIMIT)
     if type(limit) is not int:
         raise RegistryError("limit must be an integer")
     limit = max(1, min(limit, 200))
@@ -487,6 +534,10 @@ def _decision_search(
     ):
         raise RegistryError("status must be a list of strings")
     filters = {key: args.get(key) or None for key in ("concept", "repo", "path", "symbol")}
+    filters["tickets"] = (
+        sorted({t.strip().upper() for t in tickets}) if tickets is not None else None
+    )
+    filters["session"] = session or None
     if filters["repo"]:
         filters["repo"] = str(filters["repo"]).lower()
     filters["query"] = " ".join(sorted(set(str(args.get("query") or "").lower().split())))
@@ -515,7 +566,7 @@ def _decision_search(
     result["next_cursor"] = (
         _encode_cursor(next_offset, filters_hash, view) if next_offset is not None else None
     )
-    return result if grouped else _DecisionPage(result, offsets, filters_hash, view)
+    return result if grouped else _DecisionPage(result, offsets, filters_hash, view, full)
 
 
 def _context(reg: Any, args: dict, access: Any) -> dict:
@@ -672,6 +723,8 @@ async def _call_tool_reply(
     """Run one ``tools/call`` and build its JSON-RPC reply."""
     try:
         evidence = _tool_evidence(name, params, actor, claims)
+        if name in _DETAIL_TOOLS:
+            compact_results.wants_full(params.get("arguments") or {})
         value = await _call_tool(name, params.get("arguments") or {}, actor, evidence)
     except (RegistryError, KeyError, ValueError) as exc:
         if isinstance(exc, AccessDenied):
@@ -692,11 +745,78 @@ async def _call_tool_reply(
         )
     if name != "list_missing_plain_summaries":
         payload = await asyncio.to_thread(_present, payload, actor)
+    payload = _shape(name, params.get("arguments") or {}, payload)
+    if name == "ask_source_question" and payload.get("kind") == "needs_context":
+        payload = await asyncio.to_thread(
+            _with_matches, payload, params.get("arguments") or {}, actor
+        )
     return _tool_success(msg_id, payload)
+
+
+def _shape(name: str, args: dict, payload: dict) -> dict:
+    """Short answers by default; whole records, with no text repeated, on request."""
+    if name not in _DETAIL_TOOLS:
+        return payload
+    full = compact_results.wants_full(args)
+    if name == "get_live_decisions" and "groups" in payload:
+        if full or args.get("ids") is not None:
+            return compact_results.dedupe_full(payload)
+        return compact_results.live_groups(payload)
+    if name == "get_context" and "work" in payload and "comments" in payload:
+        return (
+            compact_results.dedupe_full(payload) if full else compact_results.work_context(payload)
+        )
+    if name == "ask_source_question":
+        return payload if full else compact_results.answer(payload)
+    return payload
+
+
+def _with_matches(payload: dict, args: dict, actor: Actor) -> dict:
+    """A question with no repository still gets the best decision matches for its words."""
+    from mira.registry import get_registry
+
+    question = str(args.get("question") or "")
+    if not search_rank.query_terms(question):
+        return payload  # no words to match: no arbitrary records
+    reg = get_registry()
+    if reg is None:
+        return payload
+    try:
+        page = _decision_search(
+            reg,
+            {"query": question, "limit": QUESTION_MATCHES},
+            actor,
+            context_for_actor(actor),
+            grouped=False,
+        )
+        if not isinstance(page, _DecisionPage):
+            return payload
+        rows = _present(page.payload, actor)["items"]
+    except (RegistryError, KeyError, ValueError):
+        # The matches are an extra; the needs_context answer still stands.
+        logger.warning("ask_source_question matches failed", exc_info=True)
+        return payload
+    return {**payload, "matches": [compact_results.decision_row(row) for row in rows]}
+
+
+def _replaced_by(items: list[dict], actor: Actor) -> dict[str, list[str]]:
+    """Visible replacing records for each result that is no longer live."""
+    from mira.registry import get_registry
+
+    ids = [row["id"] for row in items if row.get("status") not in LIVE_STATUSES]
+    reg = get_registry()
+    if not ids or reg is None:
+        return {}
+    links = reg._live_links(ids, "target_id", "source_id", context_for_actor(actor))
+    return {record_id: [link["id"] for link in found] for record_id, found in links.items()}
 
 
 def _decision_page_reply(msg_id: Any, page: _DecisionPage, actor: Actor, limit: int) -> dict:
     payload = _present(page.payload, actor)
+    if page.full:
+        payload = compact_results.dedupe_full(payload)
+    else:
+        payload = compact_results.search_items(payload, _replaced_by(payload["items"], actor))
     items = payload["items"]
     if len(items) < 2:
         return _tool_success(msg_id, payload)
@@ -711,11 +831,11 @@ def _decision_page_reply(msg_id: Any, page: _DecisionPage, actor: Actor, limit: 
     kept = 1  # Let the common size check reject a single record that cannot fit.
     cursor = page.cursor(page.offsets[1])
     for count, row in enumerate(items, 1):
-        text = json.dumps(row, default=str)
+        text = _text(row)
         item_bytes += len(json.dumps(text)) - 2  # Escape the text without adding outer quotes.
         item_bytes += len(JSONResponse(row).body)
         if count > 1:
-            item_bytes += 3  # A comma and space in text, a comma in structuredContent.
+            item_bytes += 2  # A comma in the text and a comma in structuredContent.
         if count == len(items) and full_base + item_bytes <= limit:
             return _tool_success(msg_id, payload)
         if min(full_base, trimmed_base) + item_bytes > limit:
@@ -727,11 +847,16 @@ def _decision_page_reply(msg_id: Any, page: _DecisionPage, actor: Actor, limit: 
     return _tool_success(msg_id, {"items": items[:kept], "has_more": True, "next_cursor": cursor})
 
 
+def _text(value: Any) -> str:
+    """The text copy of a tool answer: the same JSON, without spaces between tokens."""
+    return json.dumps(value, default=str, separators=(",", ":"))
+
+
 def _tool_success(msg_id: Any, payload: dict) -> dict:
     return _result(
         msg_id,
         {
-            "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
+            "content": [{"type": "text", "text": _text(payload)}],
             "structuredContent": payload,
             "isError": False,
         },

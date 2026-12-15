@@ -145,7 +145,7 @@ def test_work_search_returns_all_16000_matches_with_short_fields_under_raised_ca
     assert full["groups"][0]["representative"]["body"] == BODY
 
 
-async def test_decision_search_keeps_full_records(reg, client):
+async def test_decision_search_is_short_and_full_on_request(reg, client):
     obj = (
         await reg.put_object(
             {
@@ -165,11 +165,17 @@ async def test_decision_search_keeps_full_records(reg, client):
     )
     reg.import_items("linear", [work(0)], HUMAN, corpus=rp.CORPUS_TAG)
 
-    _, found = call(client, "search_decisions", {"kind": "decision", "query": "garden"})
+    # Decision searches are short by default; detail=full returns the whole record.
+    _, short = call(client, "search_decisions", {"kind": "decision", "query": "garden"})
+    assert [row["id"] for row in short["items"]] == [obj["id"]]
+    assert "body" not in short["items"][0]
+
+    full = {"kind": "decision", "query": "garden", "detail": "full"}
+    _, found = call(client, "search_decisions", full)
     assert [row["id"] for row in found["items"]] == [obj["id"]]
     assert found["items"][0]["body"] == BODY
 
-    _, live = call(client, "get_live_decisions", {"kind": "decision", "query": "garden"})
+    _, live = call(client, "get_live_decisions", full)
     assert "items" not in live
     assert live["groups"][0]["representative"]["body"] == BODY
     assert json.dumps(live)

@@ -892,13 +892,15 @@ def seed_garden_decisions(reg, count, *, body=""):
     return records
 
 
-def test_decision_search_defaults_to_twenty_ranked_results(mcp_client, reg):
+def test_decision_search_defaults_to_five_ranked_short_results(mcp_client, reg):
     records = seed_garden_decisions(reg, 41)
     for arguments in ({"query": "garden garden irrigation"}, {}):
         ranked = sorted(
             records,
             key=lambda row: (
                 -("irrigation" in row["title"] and bool(arguments)),
+                # At an equal match a person's record ranks first.
+                -(row["authority_tier"] == "explicit_human" and bool(arguments)),
                 -row["confidence"],
                 -row["created_at"],
                 row["id"],
@@ -908,9 +910,10 @@ def test_decision_search_defaults_to_twenty_ranked_results(mcp_client, reg):
         assert result["isError"] is False
         payload = result["structuredContent"]
         assert set(payload) == {"items", "has_more", "next_cursor"}
-        assert [row["id"] for row in payload["items"]] == [row["id"] for row in ranked[:20]]
+        assert [row["id"] for row in payload["items"]] == [row["id"] for row in ranked[:5]]
         assert payload["has_more"] is True and payload["next_cursor"]
         assert json.loads(result["content"][0]["text"]) == payload
+        assert all("body" not in row for row in payload["items"])
 
 
 @pytest.mark.parametrize("tool", ["search_decisions", "get_live_decisions"])
@@ -1015,7 +1018,8 @@ def test_agent_decision_search_rejects_retired_and_unknown_kinds(mcp_client, too
 def test_production_sized_decision_search_returns_a_bounded_page(mcp_client, reg):
     body = ("Rotate the sprinklers between beds every morning. " * 43).strip()
     seed_garden_decisions(reg, 1_800, body=body)
-    for arguments, count in (({}, 20), ({"limit": -5}, 1)):
+    for arguments, count in (({"limit": 20}, 20), ({"limit": -5}, 1)):
+        arguments["detail"] = "full"
         response = decision_search_rpc(mcp_client, "search_decisions", query="garden", **arguments)
         result = response.json()["result"]
         assert result["isError"] is False
@@ -1035,7 +1039,7 @@ def test_a_decision_page_ends_before_the_answer_size_limit(mcp_client, reg):
     cursor = None
     sizes = []
     while True:
-        arguments = {"limit": 500} | ({"cursor": cursor} if cursor else {})
+        arguments = {"limit": 500, "detail": "full"} | ({"cursor": cursor} if cursor else {})
         response = decision_search_rpc(mcp_client, "search_decisions", query="garden", **arguments)
         result = response.json()["result"]
         assert result["isError"] is False

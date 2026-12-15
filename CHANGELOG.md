@@ -59,6 +59,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **MCP decision reads are short and ranked by relevance.**
+  `search_decisions` and `get_live_decisions` return short rows by default:
+  id, title, summary, who (person or agent), date, status, ticket and the
+  decision's page link (`url`, built from `MIRA_DASHBOARD_URL`). Whole records
+  come with `detail: "full"` or a read by `ids`. The default page is now 5
+  (it was 20). Word searches ignore common words, match word starts, weigh
+  rare and title words more, need more than one common word, and rank a
+  person's record first at an equal match. New `tickets` and `session`
+  filters. `get_context` for a ticket returns short rows and the newest 20
+  comments, and `ask_source_question` returns a short cited answer with the
+  graph only on request; a free-text question also gets its best matches.
+  The text copy of every answer has no spaces between tokens. On a synthetic
+  corpus, a 10-result search goes from about 5,500 to about 850 tokens. See
+  `docs/decision-search.md`.
 - **Registry JWTs with an empty `aud` are refused.** A token whose `aud` is
   `""` or `[]` used to verify as an ordinary token; now any present `aud`
   other than the stream audience is refused. Issuers omit `aud` on ordinary
