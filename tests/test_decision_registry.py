@@ -148,7 +148,8 @@ async def test_caller_confidence_and_provenance_are_ignored(reg):
     assert obj["status"] == "recorded"
     assert obj["authority_tier"] == "agent_authored"
     assert obj["realization"] == "stated"
-    assert obj["decided_by"] == AGENT.sub
+    # An agent's sub is its session id, not a name: its record names nobody (HAI-15623).
+    assert (obj["author"], obj["decided_by"]) == ("", "")
     assert obj["model"] == AGENT.model
     assert obj["pr"] == ""
     assert set(out["ignored_fields"]) == {"confidence", "status", "decided_by", "pr", "realization"}
@@ -1250,11 +1251,7 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
     ).json()["result"]
     obj = res["structuredContent"]["object"]
     assert res["isError"] is False
-    assert (obj["decided_by"], obj["model"], obj["author_kind"]) == (
-        "codex-session-9",
-        "gpt-5.5",
-        "agent",
-    )
+    assert (obj["decided_by"], obj["model"], obj["author_kind"]) == ("", "gpt-5.5", "agent")
     assert obj["confidence"] == pytest.approx(0.40)
 
     refused = rpc(

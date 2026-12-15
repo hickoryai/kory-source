@@ -1003,6 +1003,9 @@ class SessionHistoryImporter:
             if file.spans and span is None:
                 raise QuoteMismatch("quote must lie within one transcript event")
             author = file.author(span)
+            if author.values.get("actor_kind") == "human" and self.user:
+                # A person's words in a session are its owner's: the admitted subject.
+                author.set("original_identity", self.user, "stated", pointer="manifest.user")
             touch = rev.original_text[span.start : span.end] if span is not None else ""
             ids = materialize(
                 self.registry,
@@ -1048,6 +1051,24 @@ def _reattribute(access: AccessContext, user: str, bundle: Path, *, apply: bool)
         return SessionReattribution(Registry(db), access=access, user=user, bundle=bundle).run()
 
 
+def _author_names(*, apply: bool) -> dict:
+    from mira.registry.author_names import AuthorNames
+
+    if apply:
+        from mira.registry import get_registry
+
+        registry = get_registry()
+        if registry is None:
+            raise RegistryError("session history registry is unavailable")
+        return AuthorNames(registry).run(apply=True)
+    from mira.registry.db import RegistryDB, default_location
+    from mira.registry.service import Registry
+
+    url, path = default_location()
+    with closing(RegistryDB(url=url, path=path, read_only=True)) as db:
+        return AuthorNames(Registry(db)).run()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.session_history")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1065,6 +1086,12 @@ def main(argv: list[str] | None = None) -> int:
     importer.add_argument("--apply", action="store_true")
     importer.add_argument("--mark-cutover", action="store_true")
     reattribute.add_argument("--apply", action="store_true")
+    author_names = commands.add_parser(
+        "author-names",
+        help="replace session ids stored as decision authors with the owner's name, or nothing "
+        "(run after reattribute)",
+    )
+    author_names.add_argument("--apply", action="store_true")
     router = commands.add_parser(
         "export-kory",
         aliases=["export-router-acp"],
@@ -1100,6 +1127,8 @@ def main(argv: list[str] | None = None) -> int:
                 since=args.since,
                 dry_run=args.dry_run,
             )
+        elif args.command == "author-names":
+            out = _author_names(apply=args.apply)
         elif args.command == "export":
             sources = []
             for value in args.source:

@@ -148,6 +148,20 @@ def summarize_agent(rows: list[dict], record_model: str = "") -> dict[str, str |
     return {"owner": owner, "agent": agent, "where": where}
 
 
+def agent_name(summary: dict | None) -> str:
+    """The agent label readers show, word for word ``agentName`` in ui/mira/src/lib/who.ts.
+
+    "Owner's Claude agent in Kory Code". A missing owner reads "unknown owner";
+    a missing agent or place is left out, never guessed.
+    """
+    summary = summary or {}
+    where = f" in {summary['where']}" if summary.get("where") else ""
+    agent = summary.get("agent")
+    if summary.get("owner"):
+        return f"{summary['owner']}'s {f'{agent} agent' if agent else 'agent'}{where}"
+    return f"{f'{agent} agent' if agent else 'Agent'}{where}, unknown owner"
+
+
 EVIDENCE_ROLES = ("statement", "directive", "approval", "correction", "realization", "support")
 AVAILABILITY = ("available", "deleted", "unavailable")
 ANCHOR_STATUSES = (

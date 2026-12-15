@@ -1445,6 +1445,11 @@ class Registry:
             obj = self._blank(kind, actor, object_id=key)
         else:
             obj = self._blank(kind, actor)
+        if not actor.is_human:
+            # An agent's token sub is its session id, not a name. Its record
+            # names nobody; readers show the agent from its attribution rows
+            # (``provenance.agent_name``), which keep the session id.
+            obj.update(author="", decided_by="")
         for key in _CALLER_FIELDS & stored:
             if fields.get(key) not in (None, ""):
                 obj[key] = fields[key]
@@ -3241,6 +3246,21 @@ class Registry:
             return ""
         return ids[-1] if ids else ""
 
+    def _named_by_session(self, obj: dict) -> bool:
+        """Whether the record's author is its session's owner, as its import named them.
+
+        That owner answers the record's conflict. A person who took the record
+        as their own (``confirm``) wrote its author through the registry, so
+        they cannot answer it, as for any record they wrote.
+        """
+        if obj.get("source_system") not in _wording._session_systems():
+            return False
+        return not self.db.execute(
+            "SELECT 1 FROM registry_source_revisions WHERE source_system = 'registry'"
+            " AND source_type = 'registry_lifecycle_event' AND source_id = ? LIMIT 1",
+            (f"{obj['id']}:confirmed",),
+        )
+
     def resolve_conflict(
         self,
         object_id: str,
@@ -3262,7 +3282,7 @@ class Registry:
         object_id = self.current_id(object_id)
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
-            if actor.sub == obj["author"]:
+            if actor.sub == obj["author"] and not self._named_by_session(obj):
                 raise Forbidden("the author of a record cannot resolve its conflict")
             if choice not in ("keep", "supersede", "defer"):
                 raise RegistryError("choice must be keep, supersede, or defer")
