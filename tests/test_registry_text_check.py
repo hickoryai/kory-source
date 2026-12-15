@@ -94,7 +94,8 @@ async def test_filters_live_owner_decisions_and_respects_access(reg, monkeypatch
     access = AccessContext(corpus_ids=frozenset({"example"}))
     [item] = start(reg, access=access)["pending_work"]
     assert set(prompt(item)["decisions"]) == {expected, private}
-    assert any("USING INDEX registry_decisions_session" in row[-1] for row in plans)
+    # A keyed session lookup: the session index or the tier index (018).
+    assert any("USING INDEX" in row[-1] and "session=?" in row[-1] for row in plans)
 
 
 async def test_preserves_long_links_authors_and_quotes_and_blanks_inventions(reg):
