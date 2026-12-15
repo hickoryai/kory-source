@@ -138,6 +138,11 @@ def test_release_asks_for_a_deployment_only_after_publishing() -> None:
     assert "credentials_json" not in job_text
     # It starts the job as defined: no overrides, no publish or tag commands.
     assert "--data '{}'" in start["run"]
+    # The token goes only to a Cloud Run API address, checked before the call,
+    # and a failed call prints the error body.
+    run = start["run"]
+    assert run.index("run\\.googleapis\\.com/") < run.index("curl ")
+    assert "cat /tmp/run.json" in run
     for forbidden in ("overrides", "docker", "gh release", "git tag", "git push"):
         assert forbidden not in start["run"]
     # The publish job does not depend on the trigger.

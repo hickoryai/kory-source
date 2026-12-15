@@ -205,10 +205,20 @@ jobs:
           RUN_URL: ${{ vars.DEPLOY_TRIGGER_RUN_URL }}
         run: |
           set -euo pipefail
-          curl --silent --show-error --fail-with-body -X POST \
+          # The access token goes only to a Cloud Run API address.
+          host_re='^https://([a-z0-9-]+-)?run\.googleapis\.com/'
+          if [[ ! "$RUN_URL" =~ $host_re ]]; then
+            echo "::error::DEPLOY_TRIGGER_RUN_URL must be an https Cloud Run API address."
+            exit 1
+          fi
+          if ! curl --silent --show-error --fail-with-body -X POST \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             -H "Content-Type: application/json" \
             --data '{}' \
-            "$RUN_URL" > /tmp/run.json
+            "$RUN_URL" > /tmp/run.json; then
+            echo "::error::The deployment trigger request failed."
+            cat /tmp/run.json
+            exit 1
+          fi
           jq -r '"Started execution " + (.metadata.name // "unknown")' /tmp/run.json \
             | tee -a "$GITHUB_STEP_SUMMARY"
