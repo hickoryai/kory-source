@@ -8,6 +8,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Edit a Work ticket as raw markdown.** A ticket's page has an Edit button
+  for its title and description. Work filed in Kory Source saves here. A ticket
+  copied from Linear saves to Linear first and is stored here only once Linear
+  accepts it; if Linear refuses or does not answer, nothing is saved and the
+  text stays in the editor. If the text changed since the editor opened, both
+  versions are shown. Each edit's history names who made it. Linear edits use
+  the existing `LINEAR_SYNC_API_KEY`, which must be allowed to update issues.
+- **Work tickets render markdown.** Descriptions and comments show headings,
+  lists, tables, task lists, links and code, sanitized; ```` ```mermaid ````
+  blocks are drawn as diagrams.
+- **Relations look like the Work list.** Each related ticket is the list's own
+  row, with its status icon, grouped under Parent, Children, Blocks, Blocked by
+  and Related.
+
+
 - **A release can ask for its deployment at once.** After the image and the
   GitHub release are published, the Release workflow's `trigger-deploy` job
   signs in with workload identity (no key or secret) and starts a deployment
@@ -91,6 +106,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The Work page loads faster.** A ticket's page reads its relations in a
+  fixed number of queries (an epic with 60 relations: 178 queries before, 20
+  now), the list sorts without working out each status six times, and a
+  ticket's page no longer loads the list behind it.
 - **MCP decision reads are short and ranked by relevance.**
   `search_decisions` and `get_live_decisions` return short rows by default:
   id, title, summary, who (person or agent), date, status, ticket and the

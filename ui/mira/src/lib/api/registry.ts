@@ -1,4 +1,4 @@
-import { fetchJson, fetchPage, postJson } from "./http"
+import { API_BASE, fetchJson, fetchPage, postJson } from "./http"
 
 // Kory Source work and decision registry (fork-owned; see FORK.md).
 
@@ -115,6 +115,43 @@ export interface WorkItem extends RegistryObject {
   status_label: string
   decision_counts: { by_person: number; by_agent: number }
   blocked: boolean
+  /** On a ticket's page: the field shown and edited as its description. */
+  description_field?: "body" | "goal" | "summary"
+}
+
+/** Someone's edit of a ticket's title and description, from its history. */
+export interface WorkEdit {
+  editor: string
+  editor_kind: string
+  field: string
+  /** "linear" when the edit went to Linear first; "registry" when stored here only. */
+  written_to: string
+  at: number
+}
+
+/** The ticket changed since the editor loaded it; ``current`` is its text now. */
+export class WorkEditConflict extends Error {
+  current: { title: string; text: string }
+  constructor(message: string, current: { title: string; text: string }) {
+    super(message)
+    this.current = current
+  }
+}
+
+async function putWorkText(
+  workId: string,
+  body: { title: string; text: string; base_title: string; base_text: string },
+): Promise<{ work: WorkItem }> {
+  const res = await fetch(`${API_BASE}/api/registry/work/${encodeURIComponent(workId)}/text`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify(body),
+  })
+  if (res.ok) return res.json()
+  const data = await res.json().catch(() => ({}))
+  if (res.status === 409 && data.current) throw new WorkEditConflict(String(data.detail ?? ""), data.current)
+  throw new Error(typeof data.detail === "string" ? data.detail : `Saving failed (HTTP ${res.status})`)
 }
 
 export interface WorkComment {
@@ -179,6 +216,7 @@ export interface WorkView {
   evidence: RegistryObject[]
   comments: WorkComment[]
   documents: RegistryObject[]
+  edits?: WorkEdit[]
   delivery_state: string
   implementation: {
     realization_counts: Record<string, number>
@@ -418,6 +456,7 @@ export const registryApi = {
   workCounts: (query: WorkQuery) =>
     fetchJson<WorkCounts>(`${base}/work-counts?${workParams(query, false).toString()}`),
   work: (workId: string) => fetchJson<WorkView>(`${base}/work/${id(workId)}`),
+  editWorkText: putWorkText,
   evidence: (objectId: string) =>
     fetchJson<DecisionEvidence>(`${base}/objects/${id(objectId)}/evidence`),
   history: (objectId: string) => fetchJson<HistoryGraph>(`${base}/objects/${id(objectId)}/history`),

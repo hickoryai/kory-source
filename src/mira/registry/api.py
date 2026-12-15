@@ -31,7 +31,14 @@ from mira.registry.access import (
     AccessDenied,
     context_for_dashboard_user,
 )
-from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
+from mira.registry.model import (
+    Actor,
+    EditConflict,
+    Forbidden,
+    NotFound,
+    RegistryError,
+    SourceWriteFailed,
+)
 from mira.registry.wording import viewer_for_user
 
 
@@ -104,6 +111,19 @@ class WorkBody(BaseModel):
     scope: str = "org"
     repo: str = ""
     ticket: str = ""
+
+
+class WorkTextBody(BaseModel):
+    """A person's edit of a ticket's title and description (raw markdown).
+
+    ``base_title`` and ``base_text`` are what the editor loaded; ``None`` leaves
+    a field as it is.
+    """
+
+    title: str | None = None
+    text: str | None = None
+    base_title: str
+    base_text: str
 
 
 class LinkBody(BaseModel):
@@ -535,6 +555,50 @@ def work_view(work_id: str, request: Request) -> dict:
 def update_work(work_id: str, body: WorkBody, request: Request) -> dict:
     fields = body.model_dump(exclude_unset=True)
     return _call(_reg().update_work, work_id, fields, _actor(request), _access(request))
+
+
+def _linear_writer() -> Any:
+    """The Linear writer for edits of tickets copied from Linear; ``None`` without a key."""
+    import os
+
+    from mira.registry.linear import LinearIssueWriter
+
+    if not os.environ.get("LINEAR_SYNC_API_KEY"):
+        return None
+    return LinearIssueWriter.from_env()
+
+
+@router.put("/work/{work_id}/text")
+def edit_work_text(work_id: str, body: WorkTextBody, request: Request) -> Any:
+    """Save a person's edit of a ticket's title and description.
+
+    A ticket copied from Linear is written to Linear first and stored only once
+    Linear accepts it. 409: the text changed since the editor loaded it; the
+    body carries the current text. 502: Linear refused or did not answer, and
+    nothing was stored.
+    """
+    reg, ctx, actor = _reg(), _access(request), _actor(request)
+    try:
+        work_id = reg.work_id_for(work_id, ctx)
+        work = reg.edit_work_text(
+            work_id,
+            title=body.title,
+            text=body.text,
+            base_title=body.base_title,
+            base_text=body.base_text,
+            actor=actor,
+            access=ctx,
+            linear=_linear_writer(),
+        )
+    except EditConflict as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc), "current": exc.current})
+    except SourceWriteFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    except NotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except RegistryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"work": work}
 
 
 @router.post("/work/{work_id}/links")

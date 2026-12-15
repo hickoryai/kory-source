@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react"
+import { Suspense, lazy, useEffect, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 
 import { DecisionDetail, DecisionTitle } from "@/components/dashboard/decision-detail"
+import { Avatar, Pill, PriorityIcon, StatusIcon, WhoMark, WorkRow } from "@/components/dashboard/work-row"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -11,7 +12,9 @@ import {
   SelectTrigger,
 } from "@/components/ui/select"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
+import { Textarea } from "@/components/ui/textarea"
 import {
+  WorkEditConflict,
   registryApi,
   type RegistryObject,
   type WorkComment,
@@ -25,12 +28,24 @@ import { plainTitle, previewOf, titlePending } from "@/lib/decision-format"
 import { isTicketKey, workKey, workKeyLabel, workPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
-import { ROBOT, agentName, initials, whoOf, type Who } from "@/lib/who"
+import { PRIORITY_NAMES, STATUS_NAMES, TONES, dueDate, eventDate, priorityName } from "@/lib/work-format"
+import { agentName, whoOf, type Who } from "@/lib/who"
 
 // Kory Source Work page (fork-owned; see FORK.md). Work imported from a
 // tracker or filed by agents, grouped by status, Linear style. Each item has
 // its own page at /work/<ticket>, listing the decisions it records; a decision
 // slides in the Decisions page's own panel over it.
+
+// The markdown renderer loads with the first ticket page, not with the app.
+const LazyMarkdown = lazy(() => import("@/components/dashboard/markdown").then((m) => ({ default: m.Markdown })))
+
+function Markdown(props: { text: string; className?: string; compact?: boolean }) {
+  return (
+    <Suspense fallback={<div className={cn("text-[13px] whitespace-pre-wrap break-words", props.className)}>{props.text}</div>}>
+      <LazyMarkdown {...props} />
+    </Suspense>
+  )
+}
 
 const PAGE_SIZE = 50
 const ANY = "any"
@@ -43,17 +58,6 @@ const VIEWS: { value: WorkQuery["view"]; label: string }[] = [
 ]
 
 const STATUS_ORDER: WorkStatus[] = ["progress", "review", "todo", "backlog", "done", "canceled"]
-const STATUS_NAMES: Record<WorkStatus, string> = {
-  progress: "In Progress",
-  review: "In Review",
-  todo: "Todo",
-  backlog: "Backlog",
-  done: "Done",
-  canceled: "Canceled",
-}
-
-// Linear's priority numbers: 0 none, 1 urgent, 2 high, 3 medium, 4 low.
-const PRIORITY_NAMES = ["No priority", "Urgent", "High", "Medium", "Low"]
 
 const DECISION_STATUS: Record<string, string> = {
   recorded: "Live",
@@ -67,205 +71,10 @@ const KIND_SHORT: Record<string, string> = {
   document: "Document",
 }
 
-// ── icons ─────────────────────────────────────────────────────────────
-
-function StatusIcon({ status, className }: { status: WorkStatus; className?: string }) {
-  const common = { width: 14, height: 14, viewBox: "0 0 14 14", className: cn("shrink-0", className) }
-  switch (status) {
-    case "progress":
-      return (
-        <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="6" fill="none" stroke="#f2c94c" strokeWidth="1.6" />
-          <path d="M7 3a4 4 0 0 1 0 8z" fill="#f2c94c" />
-        </svg>
-      )
-    case "review":
-      return (
-        <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="6" fill="none" stroke="#0f9d58" strokeWidth="1.6" />
-          <path d="M7 3a4 4 0 1 1-4 4h4z" fill="#0f9d58" />
-        </svg>
-      )
-    case "todo":
-      return (
-        <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="6" fill="none" stroke="#8a8f98" strokeWidth="1.6" />
-        </svg>
-      )
-    case "backlog":
-      return (
-        <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="6" fill="none" stroke="#8a8f98" strokeWidth="1.6" strokeDasharray="2 2" />
-        </svg>
-      )
-    case "done":
-      return (
-        <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="7" fill="#5e6ad2" />
-          <path d="M4 7.2l2 2 4-4.2" stroke="#fff" strokeWidth="1.6" fill="none" />
-        </svg>
-      )
-    case "canceled":
-      return (
-        <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="7" fill="#8a8f98" />
-          <path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" stroke="#fff" strokeWidth="1.6" />
-        </svg>
-      )
-  }
-}
-
-function PriorityIcon({ priority, className }: { priority: number; className?: string }) {
-  const common = {
-    width: 14,
-    height: 14,
-    viewBox: "0 0 14 14",
-    className: cn("shrink-0 text-foreground", className),
-  }
-  if (priority === 1) {
-    return (
-      <svg {...common} aria-hidden="true">
-        <rect x="1" y="1" width="12" height="12" rx="3" fill="#f2994a" />
-        <rect x="6.2" y="3.5" width="1.6" height="4.5" fill="#fff" />
-        <rect x="6.2" y="9" width="1.6" height="1.6" fill="#fff" />
-      </svg>
-    )
-  }
-  if (priority >= 2 && priority <= 4) {
-    // High fills three bars, medium two, low one.
-    const filled = 5 - priority
-    return (
-      <svg {...common} aria-hidden="true">
-        {[
-          { x: 1, y: 8, h: 5 },
-          { x: 5.5, y: 5, h: 8 },
-          { x: 10, y: 2, h: 11 },
-        ].map((bar, i) => (
-          <rect
-            key={bar.x}
-            x={bar.x}
-            y={bar.y}
-            width="3"
-            height={bar.h}
-            fill="currentColor"
-            opacity={i < filled ? 1 : 0.3}
-          />
-        ))}
-      </svg>
-    )
-  }
-  return (
-    <svg {...common} aria-hidden="true">
-      {[1.5, 5.5, 9.5].map((x) => (
-        <rect key={x} x={x} y="6.2" width="3" height="1.6" rx=".8" fill="currentColor" opacity=".45" />
-      ))}
-    </svg>
-  )
-}
-
-function priorityName(item: Pick<RegistryObject, "priority" | "priority_label">): string {
-  const p = item.priority ?? 0
-  return item.priority_label || PRIORITY_NAMES[p] || PRIORITY_NAMES[0]
-}
-
-// ── people and agents ─────────────────────────────────────────────────
-
-function Avatar({ name, className }: { name: string; className?: string }) {
-  return (
-    <span
-      title={name}
-      className={cn(
-        "grid size-5 shrink-0 place-items-center rounded-full bg-[#5e6ad2] text-[10px] font-medium text-white",
-        className,
-      )}
-    >
-      {initials(name)}
-    </span>
-  )
-}
-
-function Robot({ name, className }: { name: string; className?: string }) {
-  return (
-    <span
-      role="img"
-      aria-label={name}
-      title={name}
-      className={cn("grid size-5 shrink-0 place-items-center text-[15px] leading-none", className)}
-    >
-      {ROBOT}
-    </span>
-  )
-}
-
-/** A person's avatar, the robot for an agent, or nothing when nobody is known. */
-function WhoMark({ who }: { who: Who }) {
-  if (who.kind === "agent") return <Robot name={who.name} />
-  if (who.kind === "person") return <Avatar name={who.name} />
-  return <span className="size-5 shrink-0" />
-}
-
-/** The row's avatar: its owner when it has one, else the agent that wrote it. */
-function RowWho({ item }: { item: WorkItem }) {
-  if (item.owner) return <Avatar name={item.owner} />
-  const who = whoOf(item)
-  return who.kind === "agent" ? <Robot name={who.name} /> : <span className="size-5" />
-}
-
 function commentWho(c: WorkComment): Who {
   if (c.author_kind === "agent") return { kind: "agent", name: agentName(c.agent_attribution) }
   if (c.author_kind === "human") return { kind: "person", name: c.author || "A person" }
   return { kind: "unknown", name: c.author || "Unknown author" }
-}
-
-// ── dates ─────────────────────────────────────────────────────────────
-
-const SHORT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
-const LONG = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  day: "numeric",
-  year: "numeric",
-  timeZone: "UTC",
-})
-const EASTERN = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  day: "numeric",
-  timeZone: "America/New_York",
-})
-
-/** A due date is a calendar date (``2026-12-12``), shown as written. */
-function dueDate(iso: string | undefined, long = false): string {
-  if (!iso) return ""
-  const d = new Date(`${iso.slice(0, 10)}T00:00:00Z`)
-  return Number.isNaN(d.getTime()) ? iso : (long ? LONG : SHORT).format(d)
-}
-
-function eventDate(epoch: number | undefined): string {
-  return epoch && epoch > 0 ? EASTERN.format(new Date(epoch * 1000)) : ""
-}
-
-// ── small parts ───────────────────────────────────────────────────────
-
-const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-px text-[11px]"
-const TONES = {
-  neutral: "border text-muted-foreground",
-  ok: "bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-400",
-  agent: "bg-yellow-100 text-yellow-700 dark:bg-yellow-950 dark:text-yellow-400",
-  bad: "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-400",
-}
-
-function Pill({ tone = "neutral", children }: { tone?: keyof typeof TONES; children: React.ReactNode }) {
-  return <span className={cn(PILL, TONES[tone])}>{children}</span>
-}
-
-function DecisionPills({ item }: { item: WorkItem }) {
-  const { by_person, by_agent } = item.decision_counts
-  return (
-    <span className="flex items-center gap-1">
-      {by_person > 0 && <Pill tone="ok">{by_person === 1 ? "1 decision" : `${by_person} decisions`}</Pill>}
-      {by_agent > 0 && <Pill tone="agent">{`${by_agent} by agents`}</Pill>}
-      {item.blocked && <Pill>blocked</Pill>}
-    </span>
-  )
 }
 
 function decisionTone(status: string): keyof typeof TONES {
@@ -351,9 +160,11 @@ export function WorkPage() {
     limit: PAGE_SIZE,
     offset,
   }
-  const deps = [q, view, team, status, priority, owner, hasDecisions, repo]
-  const counts = useAsync(() => registryApi.workCounts(query), deps)
-  const page = useAsync(() => registryApi.workPage(query), [...deps, offset])
+  // A ticket's own page reads only that ticket; the list loads when it is shown.
+  const onList = !routeKey
+  const deps = [onList, q, view, team, status, priority, owner, hasDecisions, repo]
+  const counts = useAsync(() => (onList ? registryApi.workCounts(query) : Promise.resolve(null)), deps)
+  const page = useAsync(() => (onList ? registryApi.workPage(query) : Promise.resolve(null)), [...deps, offset])
 
   if (routeKey) return <WorkTicketPage key={routeKey} routeKey={routeKey} />
 
@@ -481,27 +292,7 @@ export function WorkPage() {
               </span>
             </div>
             {group.rows.map((item) => (
-              <Link
-                key={item.id}
-                to={workPath(item)}
-                className="grid w-full grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-2.5 border-b px-4 py-1.5 text-left text-[13px] hover:bg-indigo-50 md:grid-cols-[18px_74px_16px_minmax(0,1fr)_auto_auto_64px] dark:hover:bg-indigo-950/40"
-              >
-                <PriorityIcon priority={item.priority ?? 0} className="hidden md:block" />
-                <span className="hidden truncate text-muted-foreground tabular-nums md:block">
-                  {item.ticket || item.id}
-                </span>
-                <span title={item.status_label}>
-                  <StatusIcon status={item.status_group} />
-                </span>
-                <span className="truncate">{item.title}</span>
-                <span className="hidden md:block">
-                  <DecisionPills item={item} />
-                </span>
-                <span className="hidden md:block">
-                  <RowWho item={item} />
-                </span>
-                <span className="text-right text-xs text-muted-foreground">{dueDate(item.due_date)}</span>
-              </Link>
+              <WorkRow key={item.id} item={item} />
             ))}
           </div>
         ))}
@@ -580,7 +371,11 @@ function WorkTicketPage({ routeKey }: { routeKey: string }) {
         ) : !detail.data ? (
           <p className="p-4 text-sm text-destructive">{detail.error ?? "Not found"}</p>
         ) : (
-          <WorkDetail view={detail.data} onOpenDecision={setDecisionId} />
+          <WorkDetail
+            view={detail.data}
+            onOpenDecision={setDecisionId}
+            onSaved={() => setRefreshKey((key) => key + 1)}
+          />
         )}
       </div>
 
@@ -678,13 +473,6 @@ function RelationLink({
       <span className="min-w-0 flex-1 truncate">{workLabel(obj)}</span>
     </>
   )
-  if (obj.kind === "work") {
-    return (
-      <Link to={workPath(obj)} className={LINK_ROW}>
-        {inner}
-      </Link>
-    )
-  }
   if (obj.kind === "document") {
     return obj.source_url ? (
       <a href={obj.source_url} target="_blank" rel="noreferrer" className={LINK_ROW}>
@@ -703,6 +491,41 @@ function RelationLink({
     >
       {inner}
     </button>
+  )
+}
+
+export type RelationGroup = { kind: string; items: RegistryObject[] }
+
+/** A ticket's relations, one group per kind. A related ticket is the Work list's own row. */
+export function Relations({ groups, onOpen }: { groups: RelationGroup[]; onOpen: (id: string) => void }) {
+  const shown = groups.filter((g) => g.items.length > 0)
+  return (
+    <div className="border-b py-3">
+      <h3 className="mb-2 px-[18px] text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
+        Relations
+      </h3>
+      {shown.length === 0 ? (
+        <p className="px-[18px] text-[13px] text-muted-foreground">No parent, blockers or related work.</p>
+      ) : (
+        shown.map((group) => (
+          <div key={group.kind} data-relation-kind={group.kind}>
+            <div className="flex items-center gap-2 border-y bg-muted px-4 py-1 text-xs font-semibold">
+              {group.kind}
+              <span className="font-normal text-muted-foreground">{group.items.length}</span>
+            </div>
+            {group.items.map((obj) =>
+              obj.kind === "work" && "status_group" in obj ? (
+                <WorkRow key={obj.id} item={obj as WorkItem} className="last:border-b-0" />
+              ) : (
+                <div key={obj.id} className="px-2.5 py-0.5">
+                  <RelationLink kind={KIND_SHORT[obj.kind] ?? obj.kind} obj={obj} onOpen={onOpen} />
+                </div>
+              ),
+            )}
+          </div>
+        ))
+      )}
+    </div>
   )
 }
 
@@ -751,17 +574,28 @@ function feed(view: WorkView): FeedEntry[] {
   })
   for (const c of view.comments) {
     const who = commentWho(c)
-    const excerpt = c.body.length > 280 ? `${c.body.slice(0, 280)}…` : c.body
     entries.push({
       key: `c:${c.id}`,
       at: c.created_at,
       who,
       text: (
         <>
-          <span className="font-medium">
-              {who.name}
-          </span>{" "}
-          commented: <span className="whitespace-pre-wrap">{excerpt}</span>
+          <span className="font-medium">{who.name}</span> commented:
+          <Markdown text={c.body} compact className="mt-1" />
+        </>
+      ),
+    })
+  }
+  for (const [i, e] of (view.edits ?? []).entries()) {
+    const who: Who = e.editor_kind === "agent" ? { kind: "agent", name: e.editor } : { kind: "person", name: e.editor }
+    entries.push({
+      key: `edit:${i}`,
+      at: e.at,
+      who,
+      text: (
+        <>
+          <span className="font-medium">{e.editor}</span> edited the {e.field === "body" ? "description" : e.field}
+          {e.written_to === "linear" ? " in Linear and here." : "."}
         </>
       ),
     })
@@ -786,21 +620,32 @@ function feed(view: WorkView): FeedEntry[] {
 }
 
 /** A ticket's page body; ``onOpenDecision`` slides in a decision. */
-function WorkDetail({ view, onOpenDecision }: { view: WorkView; onOpenDecision: (id: string) => void }) {
+function WorkDetail({
+  view,
+  onOpenDecision,
+  onSaved,
+}: {
+  view: WorkView
+  onOpenDecision: (id: string) => void
+  onSaved: () => void
+}) {
   const work = view.work
   const parent = view.dependencies.parent
   const writer = whoOf(work)
   const prs = prLinks([...view.implementation.prs, work.pr].filter(Boolean), work.repo)
-  const description = work.goal || work.summary || work.body
-  const relations: { kind: string; obj: RegistryObject }[] = [
-    ...(parent ? [{ kind: "Parent", obj: parent }] : []),
-    ...view.children.map((obj) => ({ kind: "Child", obj })),
-    ...view.dependencies.blocks.map((obj) => ({ kind: "Blocks", obj })),
-    ...view.dependencies.blocked_by.map((obj) => ({ kind: "Blocked by", obj })),
-    ...view.dependencies.relates.map((obj) => ({ kind: "Relates", obj })),
-    ...view.documents.map((obj) => ({ kind: "Document", obj })),
+  const field = work.description_field ?? "body"
+  const description = work[field] ?? ""
+  const relations: RelationGroup[] = [
+    { kind: "Parent", items: parent ? [parent] : [] },
+    { kind: "Children", items: view.children },
+    { kind: "Blocks", items: view.dependencies.blocks },
+    { kind: "Blocked by", items: view.dependencies.blocked_by },
+    { kind: "Related", items: view.dependencies.relates },
+    { kind: "Documents", items: view.documents },
   ]
   const isLinear = work.source_system === "linear"
+  const editable = work.source_system === "" || isLinear
+  const [editing, setEditing] = useState(false)
 
   return (
     <div className="grid lg:grid-cols-[minmax(0,1fr)_300px]">
@@ -816,7 +661,28 @@ function WorkDetail({ view, onOpenDecision }: { view: WorkView; onOpenDecision: 
           {" › "}
           {work.ticket || work.id}
         </div>
-        <h1 className="mt-1.5 text-xl font-semibold">{work.title}</h1>
+        {editing ? (
+          <WorkEditor
+            workKey={workKey(work)}
+            title={work.title}
+            text={description}
+            isLinear={isLinear}
+            onCancel={() => setEditing(false)}
+            onSaved={() => {
+              setEditing(false)
+              onSaved()
+            }}
+          />
+        ) : (
+          <div className="mt-1.5 flex items-start gap-3">
+            <h1 className="min-w-0 flex-1 text-xl font-semibold break-words">{work.title}</h1>
+            {editable && (
+              <Button variant="outline" size="sm" onClick={() => setEditing(true)}>
+                Edit
+              </Button>
+            )}
+          </div>
+        )}
       </div>
 
       <dl className="grid content-start grid-cols-[110px_minmax(0,1fr)] gap-x-2.5 gap-y-1.5 border-b px-[18px] py-3 text-[13px] lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:border-b-0 lg:border-l">
@@ -866,13 +732,15 @@ function WorkDetail({ view, onOpenDecision }: { view: WorkView; onOpenDecision: 
       </dl>
 
       <div className="min-w-0 lg:col-start-1 lg:row-start-2">
-        <Section title={work.goal ? "Goal" : "Description"}>
-          {description ? (
-            <p className="text-[13px] whitespace-pre-wrap break-words">{description}</p>
-          ) : (
-            <p className="text-[13px] text-muted-foreground">No goal recorded.</p>
-          )}
-        </Section>
+        {!editing && (
+          <Section title={field === "goal" ? "Goal" : field === "summary" ? "Summary" : "Description"}>
+            {description ? (
+              <Markdown text={description} />
+            ) : (
+              <p className="text-[13px] text-muted-foreground">No description yet.</p>
+            )}
+          </Section>
+        )}
 
         <Section title="Decisions">
           {view.decisions.length === 0 ? (
@@ -902,13 +770,7 @@ function WorkDetail({ view, onOpenDecision }: { view: WorkView; onOpenDecision: 
           )}
         </Section>
 
-        <Section title="Relations">
-          {relations.length === 0 ? (
-            <p className="text-[13px] text-muted-foreground">No parent, blockers or related work.</p>
-          ) : (
-            relations.map((r) => <RelationLink key={`${r.kind}:${r.obj.id}`} kind={r.kind} obj={r.obj} onOpen={onOpenDecision} />)
-          )}
-        </Section>
+        <Relations groups={relations} onOpen={onOpenDecision} />
 
         <Section title="Pull requests">
           {prs.length === 0 ? (
@@ -936,5 +798,147 @@ function WorkDetail({ view, onOpenDecision }: { view: WorkView; onOpenDecision: 
         </Section>
       </div>
     </div>
+  )
+}
+
+// ── the editor ────────────────────────────────────────────────────────
+
+/**
+ * A ticket's title and description as raw markdown. A ticket copied from
+ * Linear is saved to Linear first and stored here only once Linear accepts it.
+ * If the text changed since the editor opened, both versions are shown and
+ * nothing is saved until the person chooses.
+ */
+export function WorkEditor({
+  workKey: key,
+  title,
+  text,
+  isLinear,
+  onCancel,
+  onSaved,
+}: {
+  workKey: string
+  title: string
+  text: string
+  isLinear: boolean
+  onCancel: () => void
+  onSaved: () => void
+}) {
+  const [draftTitle, setDraftTitle] = useState(title)
+  const [draftText, setDraftText] = useState(text)
+  const [base, setBase] = useState({ title, text })
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [conflict, setConflict] = useState<{ title: string; text: string } | null>(null)
+  const where = isLinear ? "Linear" : "Kory Source"
+
+  async function save(against = base) {
+    setSaving(true)
+    setError(null)
+    try {
+      await registryApi.editWorkText(key, {
+        title: draftTitle,
+        text: draftText,
+        base_title: against.title,
+        base_text: against.text,
+      })
+      onSaved()
+    } catch (err) {
+      if (err instanceof WorkEditConflict) {
+        setConflict(err.current)
+      } else {
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <form
+      className="mt-2 space-y-2"
+      onSubmit={(e) => {
+        e.preventDefault()
+        void save()
+      }}
+    >
+      <Input
+        aria-label="Title"
+        value={draftTitle}
+        onChange={(e) => setDraftTitle(e.target.value)}
+        className="text-base font-semibold"
+      />
+      <Textarea
+        aria-label="Description (markdown)"
+        value={draftText}
+        onChange={(e) => setDraftText(e.target.value)}
+        spellCheck
+        className="min-h-[320px] font-mono text-[13px] leading-relaxed"
+      />
+      {conflict && (
+        <div role="alert" className="space-y-2 rounded-md border border-amber-400 bg-amber-50 p-3 text-[13px] dark:bg-amber-950/40">
+          <p className="font-medium">
+            This ticket changed in {where} since you opened the editor. Nothing was saved.
+          </p>
+          <div className="grid gap-2 md:grid-cols-2">
+            <div className="min-w-0">
+              <p className="mb-1 text-xs text-muted-foreground">Now in {where}</p>
+              {conflict.title !== base.title && <p className="mb-1 font-medium">{conflict.title}</p>}
+              <pre className="max-h-64 overflow-auto rounded bg-background p-2 text-xs whitespace-pre-wrap">{conflict.text}</pre>
+            </div>
+            <div className="min-w-0">
+              <p className="mb-1 text-xs text-muted-foreground">Your text (still in the editor)</p>
+              <pre className="max-h-64 overflow-auto rounded bg-background p-2 text-xs whitespace-pre-wrap">{draftText}</pre>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              size="sm"
+              disabled={saving}
+              onClick={() => {
+                const now = conflict
+                setBase(now)
+                setConflict(null)
+                void save(now)
+              }}
+            >
+              Save mine over it
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={saving}
+              onClick={() => {
+                setBase(conflict)
+                setDraftTitle(conflict.title)
+                setDraftText(conflict.text)
+                setConflict(null)
+              }}
+            >
+              Start from theirs
+            </Button>
+          </div>
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="text-[13px] text-destructive">
+          {error}
+        </p>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="submit" size="sm" disabled={saving || !draftTitle.trim() || conflict !== null}>
+          {saving ? "Saving…" : "Save"}
+        </Button>
+        <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={onCancel}>
+          Cancel
+        </Button>
+        <span className="text-xs text-muted-foreground">
+          Markdown.{" "}
+          {isLinear ? "Saved to Linear first, then here; if Linear refuses, nothing is saved." : "Saved here."}
+        </span>
+      </div>
+    </form>
   )
 }

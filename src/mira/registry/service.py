@@ -59,9 +59,11 @@ from mira.registry.model import (
     STATUSES,
     WORK_LINKS,
     Actor,
+    EditConflict,
     Forbidden,
     NotFound,
     RegistryError,
+    SourceWriteFailed,
     compute_confidence,
     normalize_status,
 )
@@ -262,6 +264,24 @@ def work_status_label(obj: dict) -> str:
     return _STATUS_LABELS[work_status(obj)]
 
 
+# History rows of a person's edit of a work's title and description.
+WORK_EDIT_SOURCE_TYPE = "work_edit"
+
+
+def work_text_field(obj: dict) -> str:
+    """The field a work's page shows and edits as its description.
+
+    A ticket copied from Linear keeps Linear's description in ``body``. Work
+    filed here shows ``body`` when it has one, else its goal, else its summary.
+    """
+    if obj.get("source_system") == "linear" or obj.get("body"):
+        return "body"
+    for field in ("goal", "summary"):
+        if obj.get(field):
+            return field
+    return "body"
+
+
 def work_team(obj: dict) -> str:
     """The team key of a ticket id such as ``ENG-12``; empty for work with no ticket."""
     ticket = str(obj.get("ticket") or "")
@@ -308,9 +328,11 @@ def _work_status_sql(prefix: str = "") -> str:
 
 # Module constants only, so inlining them in SQL is not an injection path.
 _WORK_STATUS_SQL = _work_status_sql()
+# A simple CASE works out the status group once per row; a searched CASE
+# (``WHEN <group> = 'progress'``) worked it out again for every group.
 _WORK_STATUS_RANK_SQL = (
-    "(CASE "
-    + " ".join(f"WHEN {_WORK_STATUS_SQL} = '{g}' THEN {i}" for i, g in enumerate(WORK_STATUSES))
+    f"(CASE {_WORK_STATUS_SQL} "
+    + " ".join(f"WHEN '{g}' THEN {i}" for i, g in enumerate(WORK_STATUSES))
     + f" ELSE {len(WORK_STATUSES)} END)"
 )
 _TICKET_KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
@@ -858,6 +880,76 @@ class Registry:
                 out.append(obj)
         return out
 
+    def _get_many(self, object_ids: Iterable[str]) -> dict[str, dict]:
+        """``get`` for many ids at once: one query per kind, by the id each was asked by.
+
+        An id found in no table directly (an earlier id, a record not yet moved
+        out of ``registry_objects``) falls back to ``get``. Missing ids are left out.
+        """
+        wanted = list(dict.fromkeys(str(i or "") for i in object_ids))
+        by_kind: dict[str, dict[str, str]] = {}
+        for object_id in wanted:
+            kind = _tables.kind_of_id(object_id)
+            if kind is not None:
+                key = _tables.work_key(object_id) if kind == "work" else object_id
+                by_kind.setdefault(kind, {})[key] = object_id
+        found: dict[str, dict] = {}
+        for kind, keys in by_kind.items():
+            names = list(keys)
+            for start in range(0, len(names), _IN_BATCH):
+                batch = names[start : start + _IN_BATCH]
+                marks = ", ".join("?" for _ in batch)
+                for row in self.db.execute(
+                    f"SELECT {_tables.select_list(kind)} FROM {_tables.table(kind)} "
+                    f"WHERE id IN ({marks})",
+                    batch,
+                ):
+                    obj = self._row(kind, row)
+                    found[keys[obj["id"]]] = obj
+        for object_id in wanted:
+            if object_id not in found:
+                try:
+                    found[object_id] = self.get(object_id)
+                except NotFound:
+                    continue
+        return found
+
+    def _linked_all(
+        self, object_id: str, wanted: Iterable[tuple[str, str]], access: Any = _UNFILTERED
+    ) -> dict[tuple[str, str], list[dict]]:
+        """``_linked`` for several ``(type, direction)`` pairs in two queries.
+
+        Each list keeps ``_linked``'s order (the link's ``created_at``, then id).
+        """
+        pairs = list(dict.fromkeys(wanted))
+        types = sorted({t for t, _ in pairs})
+        out: dict[tuple[str, str], list[dict]] = {pair: [] for pair in pairs}
+        if not types:
+            return out
+        marks = ", ".join("?" for _ in types)
+        rels = [
+            self._rel(r)
+            for r in self.db.execute(
+                f"SELECT {', '.join(_REL_COLS)} FROM registry_relationships "
+                f"WHERE (source_id = ? OR target_id = ?) AND type IN ({marks}) "
+                "ORDER BY created_at, id",
+                (object_id, object_id, *types),
+            )
+        ]
+        ends: list[tuple[tuple[str, str], str]] = []
+        for rel in rels:
+            if rel["source_id"] == object_id and (rel["type"], "out") in out:
+                ends.append(((rel["type"], "out"), rel["target_id"]))
+            if rel["target_id"] == object_id and (rel["type"], "in") in out:
+                ends.append(((rel["type"], "in"), rel["source_id"]))
+        objs = self._get_many(other for _, other in ends)
+        for pair, other in ends:
+            obj = objs.get(other)
+            if obj is not None and (access is _UNFILTERED or _access.visible(obj, access)):
+                # Each list gets its own copy: callers add fields per list.
+                out[pair].append(dict(obj))
+        return out
+
     def visible_relationships(self, object_id: str, access: AccessContext | None) -> list[dict]:
         """Relationships of a visible object whose other endpoint is visible too."""
         out = []
@@ -1320,6 +1412,142 @@ class Registry:
                 obj[key] = fields[key]
         self._validate(obj)
         return self._write(obj)
+
+    def edit_work_text(
+        self,
+        work_id: str,
+        *,
+        title: str | None,
+        text: str | None,
+        base_title: str,
+        base_text: str,
+        actor: Actor,
+        access: AccessContext | None = None,
+        linear: Any = None,
+    ) -> dict:
+        """A person's edit of a ticket's title and description (raw markdown).
+
+        ``base_title`` and ``base_text`` are what the editor loaded. If the text
+        there now differs, nothing is written and ``EditConflict`` carries the
+        current text, so the person can compare and retry.
+
+        Work created here is stored here. Work copied from Linear is a dual
+        write: the edit goes to Linear first (``linear`` is a
+        ``LinearIssueWriter``), checked against Linear's current text, and is
+        stored only once Linear accepts it, as Linear stored it. Linear stays
+        the source of truth: the next sync brings the same text. If Linear
+        refuses or does not answer, nothing is stored (``SourceWriteFailed``).
+
+        Each edit leaves an immutable history row naming who made it.
+        """
+        obj = self.get_visible(self.current_id(work_id), access)
+        if obj["kind"] != "work":
+            raise RegistryError(f"{work_id} is not a work object")
+        if obj["source_system"] not in ("", "linear"):
+            # Only Linear has a write-back; a copy edited here would be two sources of truth.
+            raise RegistryError(f"{work_id} is copied from {obj['source_system']}; edit it there")
+        field = work_text_field(obj)
+        new_title = obj["title"] if title is None else str(title).strip()
+        new_text = obj[field] if text is None else str(text)
+        if not new_title:
+            raise RegistryError("title is required")
+        title_changed = new_title != base_title
+        text_changed = new_text != base_text
+        if not (title_changed or text_changed):
+            return obj
+        if obj["source_system"] == "linear":
+            if linear is None:
+                raise SourceWriteFailed(
+                    "this ticket is copied from Linear, and Linear writes are not configured "
+                    "here (LINEAR_SYNC_API_KEY); nothing was saved"
+                )
+            from mira.registry.linear import LinearError
+
+            try:
+                now = linear.issue_text(obj["source_id"])
+            except LinearError as exc:
+                raise SourceWriteFailed(f"could not read the ticket from Linear: {exc}") from None
+            if now["description"] != base_text or now["title"] != base_title:
+                raise EditConflict(
+                    f"{obj['ticket']} changed in Linear since you opened the editor",
+                    {"title": now["title"], "text": now["description"]},
+                )
+            try:
+                stored = linear.update_issue_text(
+                    obj["source_id"],
+                    title=new_title if title_changed else None,
+                    description=new_text if text_changed else None,
+                )
+            except LinearError as exc:
+                raise SourceWriteFailed(str(exc)) from None
+            new_title, new_text = stored["title"] or new_title, stored["description"]
+        with self._object_lock(obj["id"]):
+            fresh = self.get(obj["id"])
+            if obj["source_system"] != "linear" and (
+                fresh[field] != base_text or fresh["title"] != base_title
+            ):
+                raise EditConflict(
+                    "this ticket changed since you opened the editor",
+                    {"title": fresh["title"], "text": fresh[field]},
+                )
+            before = {"title": fresh["title"], "text": fresh[field]}
+            fresh["title"], fresh[field] = new_title, new_text
+            self._validate(fresh)
+            self._write(fresh)
+            self._record_work_edit(fresh, field, before, actor)
+        return fresh
+
+    def _record_work_edit(self, obj: dict, field: str, before: dict, actor: Actor) -> None:
+        """An immutable history row: the new text, who wrote it, and what it replaced."""
+        from mira.registry.provenance import ProvenanceStore, SourceRevision, sha256_text
+
+        now = self.clock()
+        ProvenanceStore(self).record_revision(
+            SourceRevision(
+                "registry",
+                WORK_EDIT_SOURCE_TYPE,
+                obj["id"],
+                original_text=obj[field],
+                source_labels={
+                    "editor": actor.sub,
+                    "editor_kind": actor.kind,
+                    "field": field,
+                    "title": obj["title"],
+                    "previous_title": before["title"],
+                    "previous_sha256": sha256_text(before["text"]),
+                    "written_to": obj["source_system"] or "registry",
+                    "at": now,
+                    "nonce": secrets.token_hex(4),
+                },
+                source_updated_at=now,
+            ),
+            corpus=(obj["corpus_id"], obj["policy_version"]),
+        )
+
+    def work_edits(self, work_id: str) -> list[dict]:
+        """Who edited this work's title or description here, and when, oldest first."""
+        rows = self.db.execute(
+            "SELECT source_labels, observed_at FROM registry_source_revisions "
+            "WHERE source_system = 'registry' AND source_type = ? AND source_id = ? "
+            "ORDER BY observed_at, evidence_id",
+            (WORK_EDIT_SOURCE_TYPE, work_id),
+        )
+        out = []
+        for labels, at in rows:
+            try:
+                data = json.loads(labels) if labels else {}
+            except ValueError:
+                data = {}
+            out.append(
+                {
+                    "editor": data.get("editor", ""),
+                    "editor_kind": data.get("editor_kind", ""),
+                    "field": data.get("field", ""),
+                    "written_to": data.get("written_to", ""),
+                    "at": float(at or 0),
+                }
+            )
+        return out
 
     def link_work(
         self,
@@ -3764,35 +3992,63 @@ class Registry:
             raise RegistryError(f"{work_id} is not a work object")
         work_id = work["id"]
         a = access
-        decisions = self._linked(work_id, "records", access=a)
-        parent = self._linked(work_id, "parent_of", direction="in", access=a)
+        # One read of the links and one per kind of linked record, however many
+        # there are: a page used to cost a query or more per related record.
+        linked = self._linked_all(
+            work_id,
+            [
+                ("records", "out"),
+                ("parent_of", "in"),
+                ("parent_of", "out"),
+                ("blocks", "out"),
+                ("blocks", "in"),
+                ("relates", "out"),
+                ("relates", "in"),
+            ],
+            access=a,
+        )
+        decisions = linked[("records", "out")]
+        parent = linked[("parent_of", "in")]
         return {
             "work": work,
             "decisions": decisions,
-            "children": self._linked(work_id, "parent_of", access=a),
+            "children": linked[("parent_of", "out")],
             "dependencies": {
                 "parent": parent[0] if parent else None,
-                "blocks": self._linked(work_id, "blocks", access=a),
-                "blocked_by": self._linked(work_id, "blocks", direction="in", access=a),
-                "relates": self._linked(work_id, "relates", access=a),
+                "blocks": linked[("blocks", "out")],
+                "blocked_by": linked[("blocks", "in")],
+                "relates": linked[("relates", "out")],
             },
             "evidence": self._evidence_for(decisions, a),
             "comments": self.comments_for(work),
             # Imported documents attached to this ticket. Each document owns its link.
-            "documents": [
-                o
-                for o in self._linked(work_id, "relates", direction="in", access=a)
-                if o["kind"] == "document"
-            ],
+            "documents": [o for o in linked[("relates", "in")] if o["kind"] == "document"],
         }
 
     def _evidence_for(self, decisions: list[dict], access: AccessContext | None) -> list[dict]:
-        """Verification evidence for these decisions, each naming the decision it verifies."""
+        """Verification evidence for these decisions, each naming the decision it verifies.
+
+        Ordered by decision, then by link, in one read of the links and one per kind.
+        """
+        ids = list(dict.fromkeys(d["id"] for d in decisions))
+        links: dict[str, list[str]] = {i: [] for i in ids}
+        for start in range(0, len(ids), _IN_BATCH):
+            batch = ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            for source, target in self.db.execute(
+                "SELECT source_id, target_id FROM registry_relationships "
+                f"WHERE type = 'verifies' AND target_id IN ({marks}) ORDER BY created_at, id",
+                batch,
+            ):
+                links[target].append(source)
+        objs = self._get_many(s for sources in links.values() for s in sources)
         evidence: list[dict] = []
-        for decision in decisions:
-            for ev in self._linked(decision["id"], "verifies", direction="in", access=access):
-                ev["decision_id"] = decision["id"]
-                evidence.append(ev)
+        for decision_id in ids:
+            for source in links[decision_id]:
+                obj = objs.get(source)
+                if obj is None or not _access.visible(obj, access):
+                    continue
+                evidence.append({**obj, "decision_id": decision_id})
         return evidence
 
     def work_view(self, work_id: str, access: AccessContext | None = None) -> dict:
@@ -3814,13 +4070,19 @@ class Registry:
             ctx["decisions"] += named
             ctx["evidence"] += self._evidence_for(named, access)
         self._work_rows([ctx["work"]], access)
+        ctx["work"]["description_field"] = work_text_field(ctx["work"])
+        ctx["edits"] = self.work_edits(ctx["work"]["id"])
         deps = ctx["dependencies"]
         related = [*ctx["children"], *deps["blocks"], *deps["blocked_by"], *deps["relates"]]
-        for item in [*related, *([deps["parent"]] if deps["parent"] else [])]:
-            if item["kind"] == "work":
-                item["team"] = work_team(item)
-                item["status_group"] = work_status(item)
-                item["status_label"] = work_status_label(item)
+        # Related tickets carry the Work list's row fields, read in one batch.
+        self._work_rows(
+            [
+                i
+                for i in [*related, *([deps["parent"]] if deps["parent"] else [])]
+                if i["kind"] == "work"
+            ],
+            access,
+        )
         records = ctx["decisions"]
         counts: dict[str, int] = {}
         for rec in records:
@@ -3999,15 +4261,21 @@ class Registry:
         ``blocked``.
         """
         where, params = self._work_where(**filters)
+        limit, offset = max(1, int(limit)), max(0, int(offset))
         rows = self._select(
             f"{where} ORDER BY {_WORK_STATUS_RANK_SQL}, "
             "CASE WHEN priority BETWEEN 1 AND 4 THEN priority ELSE 5 END, "
             "updated_at DESC, id LIMIT ? OFFSET ?",
-            [*params, max(1, int(limit)), max(0, int(offset))],
+            [*params, limit, offset],
             kind="work",
         )
-        count = self.db.execute(f"SELECT COUNT(*) FROM registry_work WHERE {where}", params)
-        return self._work_rows(rows, filters.get("access")), int(count[0][0]) if count else 0
+        if 0 < len(rows) < limit or (not rows and offset == 0):
+            # The last page: its rows end the count, so the filters need no second scan.
+            total = offset + len(rows)
+        else:
+            count = self.db.execute(f"SELECT COUNT(*) FROM registry_work WHERE {where}", params)
+            total = int(count[0][0]) if count else 0
+        return self._work_rows(rows, filters.get("access")), total
 
     def work_counts(self, **filters: Any) -> dict:
         """Group counts under the page's filters (status aside) and the filter choices.
