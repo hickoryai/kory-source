@@ -1378,7 +1378,7 @@ def _record_text_decision(reg, *, session: str = _TEXT_PARENT, title: str = _TEX
     return result["object"]["id"]
 
 
-def _submit_text(client: TestClient, tok: str, evidence: dict, kind: str = "plan") -> dict:
+def _text_rpc(client, tok, evidence, name, args):
     response = client.post(
         "/mcp",
         headers=_auth(tok),
@@ -1387,32 +1387,44 @@ def _submit_text(client: TestClient, tok: str, evidence: dict, kind: str = "plan
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "check_text_decisions",
-                "arguments": {"session": _TEXT_SESSION, "text": _SUBMITTED_TEXT, "kind": kind},
+                "name": name,
+                "arguments": args,
                 "_meta": {"example/decisionEvidence": evidence},
             },
         },
     )
     assert response.status_code == 200
-    return response.json()["result"]["structuredContent"]
+    return response.json()["result"]
 
 
-def _answer_text(client: TestClient, job: str, item: dict, tok: str) -> httpx.Response:
-    return client.post(
-        f"/api/reviews/{job}/work/{item['work_id']}",
-        json={
-            "text": json.dumps(
-                {
-                    "relation": "reverses",
-                    "new_clause": _SUBMITTED_TEXT,
-                    "existing_clause": _TEXT_RULE,
-                    "confidence": 1,
-                }
-            ),
-            "actual_model": "example-seat",
-        },
-        headers=_auth(tok),
+def _submit_text(client, tok, evidence, kind="plan", text=_SUBMITTED_TEXT):
+    result = _text_rpc(
+        client,
+        tok,
+        evidence,
+        "check_text_decisions",
+        {"session": _TEXT_SESSION, "text": text, "kind": kind},
     )
+    return result["structuredContent"]
+
+
+def _work_text(client, tok, evidence, job, answers=None):
+    args = {"job_id": job}
+    if answers is not None:
+        args["answers"] = answers
+    return _text_rpc(client, tok, evidence, "complete_text_decision_check", args)
+
+
+def _answer_text(item, decision_id, *, clause=_TEXT_SUMMARY):
+    prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
+    verdicts = {key: {"relation": "none"} for key in prompt["decisions"]}
+    verdicts[decision_id] = {
+        "relation": "reverses",
+        "new_clause": _SUBMITTED_TEXT,
+        "existing_clause": clause,
+        "confidence": 1,
+    }
+    return {"work_id": item["work_id"], "text": json.dumps(verdicts)}
 
 
 @pytest.mark.parametrize("kind", ["ticket", "plan"])
@@ -1425,7 +1437,6 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
     _record_text_decision(text_registry, session="unrelated-session")
     evidence = _text_evidence()
     tok = _text_token(evidence)
-
     with _client() as client:
         changed = {**evidence, "events": []}
         assert _submit_text(client, tok, changed, kind)["reason"] == "unverified_session"
@@ -1436,22 +1447,34 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
         )
         created = _submit_text(client, tok, evidence, kind)
         job = created["id"]
-        assert created["status_url"].endswith(f"/api/reviews/{job}")
-        assert created["state"] == "queued"
-        _, item = _first_pending(client, job, tok)
-        assert f"NEW:\n[decision] {kind.capitalize()}\n{_SUBMITTED_TEXT}" in item["prompt"]
-        assert decision in item["prompt"]
-        assert _TEXT_SUMMARY in item["prompt"]
+        assert created["state"] == "running"
+        [item] = created["pending_work"]
+        prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
+        assert (prompt["kind"], prompt["text"]) == (kind, _SUBMITTED_TEXT)
+        assert list(prompt["decisions"]) == [decision]
+        assert _TEXT_SUMMARY in prompt["decisions"][decision]
         assert _TEXT_RULE not in item["prompt"]
-        assert _answer_text(client, job, item, tok).status_code == 200
-        done = _wait(client, job, tok, answer=False)
+        assert client.get(f"/api/reviews/{job}", headers=_auth(tok)).status_code == 401
+        assert (
+            client.post(
+                f"/api/reviews/{job}/work/{item['work_id']}",
+                headers=_auth(tok),
+                json={"text": "{}", "actual_model": "example-seat"},
+            ).status_code
+            == 401
+        )
+        assert client.get(f"/api/reviews/{job}", headers=_auth()).status_code == 404
+        done = _work_text(client, tok, evidence, job, [_answer_text(item, decision)])[
+            "structuredContent"
+        ]
     assert done["state"] == "succeeded"
-    assert done["models"]["actual"] == ["example-seat"]
+    assert done["pending_work"] == []
     check = done["decision_check"]
     assert (check["status"], check["checked"]) == ("ran", 1)
     [hit] = check["contradictions"]
     assert hit["decision_id"] == decision
     assert hit["text_clause"] == _SUBMITTED_TEXT
+    assert hit["decision_clause"] == _TEXT_SUMMARY
     _assert_no_side_effects(env)
 
 
@@ -1466,53 +1489,105 @@ def test_text_work_is_isolated_by_verified_caller_and_corpus(env, text_registry)
     evidence = _text_evidence()
     reader = _text_token(evidence)
     other = _text_token(evidence, subject="caller-two")
-    same_subject_other_evidence = _text_token({**evidence, "events": []})
+    other_person = {**evidence, "subject": "different@example.com"}
+    other_session = {**evidence, "session": "other-session"}
     with (
         policy(manifest(readers=[{"namespace": "registry-jwt", "id": "caller-one"}])),
         _client() as client,
     ):
-        job = _submit_text(client, reader, evidence)["id"]
-        _, work = _first_pending(client, job, reader)
-        assert private in work["prompt"]
-        for token in (other, same_subject_other_evidence, ENGINEER_TOKEN):
-            assert client.get(f"/api/reviews/{job}", headers=_auth(token)).status_code == 404
-            assert _answer_text(client, job, work, token).status_code == 404
-        assert _answer_text(client, job, work, reader).status_code == 200
-        _, public_work = _first_pending(client, job, reader)
-        assert public in public_work["prompt"]
-        assert _answer_text(client, job, public_work, reader).status_code == 200
-        assert _wait(client, job, reader, answer=False)["decision_check"]["checked"] == 2
-
-        other_job = _submit_text(client, other, evidence)["id"]
-        _, other_work = _first_pending(client, other_job, other)
-        assert public in other_work["prompt"]
-        assert private not in other_work["prompt"]
-        assert _answer_text(client, other_job, other_work, other).status_code == 200
-        check = _wait(client, other_job, other, answer=False)["decision_check"]
+        created = _submit_text(client, reader, evidence)
+        job = created["id"]
+        [item] = created["pending_work"]
+        assert private in item["prompt"]
+        for token, chain in (
+            (other, evidence),
+            (reader, {**evidence, "events": []}),
+            (_text_token(other_person), other_person),
+            (_text_token(other_session), other_session),
+        ):
+            assert _work_text(client, token, chain, job)["isError"]
+            assert _work_text(client, token, chain, job, [_answer_text(item, private)])["isError"]
+        other_job = _submit_text(client, other, evidence)
+        [other_item] = other_job["pending_work"]
+        assert public in other_item["prompt"]
+        assert private not in other_item["prompt"]
+        check = _work_text(
+            client, other, evidence, other_job["id"], [_answer_text(other_item, public)]
+        )["structuredContent"]["decision_check"]
         assert check["checked"] == 1
         assert [hit["decision_id"] for hit in check["contradictions"]] == [public]
+
+    # Changing corpus policy prevents even the original caller from retrieving
+    # previously built work containing protected decisions.
+    with _client() as client:
+        assert _work_text(client, reader, evidence, job)["isError"]
+
+
+def test_reissued_text_token_can_complete_its_session_job(env, text_registry):
+    decision = _record_text_decision(text_registry)
+    evidence = _text_evidence()
+    grown = {
+        **evidence,
+        "events": [
+            *evidence["events"],
+            {"session": _TEXT_SESSION, "event": "event-2", "text": "A later message."},
+        ],
+    }
+    with _client() as client:
+        created = _submit_text(client, _text_token(evidence), evidence)
+        token = _text_token(grown)
+        assert token != _text_token(evidence)
+        resumed = _work_text(client, token, grown, created["id"])["structuredContent"]
+        [item] = resumed["pending_work"]
+        assert item["work_id"] == created["pending_work"][0]["work_id"]
+        finished = _work_text(client, token, grown, created["id"], [_answer_text(item, decision)])[
+            "structuredContent"
+        ]
+        assert finished["decision_check"]["status"] == "ran"
 
 
 @pytest.mark.parametrize("client_reports_timeout", [False, True])
 def test_text_check_timeout(env, text_registry, monkeypatch, client_reports_timeout):
-    monkeypatch.setattr("mira.review_api.text_checks.WORK_TIMEOUT_SECONDS", 1)
+    from unittest.mock import Mock
+
+    from mira.registry import text_checks
+
+    clock = Mock(return_value=1_000)
+    monkeypatch.setattr(text_checks, "time", Mock(time=clock))
     _record_text_decision(text_registry)
     evidence = _text_evidence()
     tok = _text_token(evidence)
     with _client() as client:
-        job = _submit_text(client, tok, evidence)["id"]
-        _, item = _first_pending(client, job, tok)
+        created = _submit_text(client, tok, evidence)
+        job = created["id"]
+        [item] = created["pending_work"]
         if client_reports_timeout:
-            response = client.post(
-                f"/api/reviews/{job}/work/{item['work_id']}",
-                json={"error": "timeout"},
-                headers=_auth(tok),
-            )
-            assert response.status_code == 200
-        done = _wait(client, job, tok, answer=False)
-        assert _answer_text(client, job, item, tok).status_code == 409
+            answers = [{"work_id": item["work_id"], "error": "timeout"}]
+        else:
+            clock.return_value += text_checks.WORK_TIMEOUT_SECONDS + 1
+            answers = []
+        done = _work_text(client, tok, evidence, job, answers)["structuredContent"]
+        late = _work_text(client, tok, evidence, job, [_answer_text(item, "dec_late")])[
+            "structuredContent"
+        ]
+        assert late == done
     assert done["state"] == "succeeded"
     check = done["decision_check"]
     assert (check["status"], check["checked"]) == ("not_run", 0)
     assert check["reason"] == ("judge_timeout" if client_reports_timeout else "no_judge")
-    assert done["model_calls"][0]["state"] == "timeout"
+
+
+def test_text_checks_work_without_the_review_executor(env, text_registry, monkeypatch):
+    monkeypatch.setenv("MIRA_REVIEW_API_ENABLED", "0")
+    monkeypatch.setenv("MIRA_REVIEW_API_MAX_QUEUED", "0")
+    decision = _record_text_decision(text_registry)
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+    with _client() as client:
+        assert review_service.current().executor is None
+        created = _submit_text(client, tok, evidence)
+        [item] = created["pending_work"]
+        done = _work_text(client, tok, evidence, created["id"], [_answer_text(item, decision)])[
+            "structuredContent"
+        ]
+        assert done["decision_check"]["status"] == "ran"

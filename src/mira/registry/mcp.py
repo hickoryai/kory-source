@@ -60,6 +60,7 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
 _BOOL = {"type": "boolean"}
+_TEXT_CHECK_TOOLS = {"check_text_decisions", "complete_text_decision_check"}
 _BACKFILL_TOOLS = {"list_missing_plain_summaries", "set_decision_plain_summary"}
 _DECISION_PAGE = {
     "kind": {"type": "string", "enum": ["decision", "work"]},
@@ -173,6 +174,44 @@ TOOLS = [
             "kind": {"type": "string", "enum": ["ticket", "plan"], "default": "plan"},
         },
         ["text", "session"],
+    ),
+    _tool(
+        "complete_text_decision_check",
+        "Read a ticket or plan check and optionally submit one or more judge answers. "
+        "Requires the submitting registry caller and verified session.",
+        {
+            "job_id": _STR,
+            "answers": {
+                "type": "array",
+                "items": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {"work_id": _STR, "text": _STR},
+                            "required": ["work_id", "text"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "work_id": _STR,
+                                "error": {
+                                    "enum": [
+                                        "seat_exhausted",
+                                        "workstation_outage",
+                                        "model_mismatch",
+                                        "timeout",
+                                    ],
+                                },
+                            },
+                            "required": ["work_id", "error"],
+                            "additionalProperties": False,
+                        },
+                    ],
+                },
+            },
+        },
+        ["job_id"],
     ),
     _tool(
         "search_decisions",
@@ -526,9 +565,7 @@ def _context(reg: Any, args: dict, access: Any) -> dict:
     )
 
 
-async def call_tool(
-    name: str, args: dict, actor: Actor, evidence: Evidence | None = None, *, evidence_key: str = ""
-) -> Any:
+async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
     from mira.registry import get_registry
 
     if name in agent_network.TOOL_NAMES:
@@ -578,10 +615,11 @@ async def call_tool(
         )
     if name == "put_decision":
         return await reg.put_object(args, actor, evidence=evidence, access=access)
-    if name == "check_text_decisions":
-        from mira.review_api.text_checks import submit_text_check
+    if name in _TEXT_CHECK_TOOLS:
+        from mira.registry import text_checks
 
-        return submit_text_check(args, actor, evidence, access, evidence_key)
+        handler = text_checks.submit if name == "check_text_decisions" else text_checks.work
+        return await asyncio.to_thread(handler, reg, args, actor, evidence, access)
     if name in ("search_decisions", "get_live_decisions"):
         return await asyncio.to_thread(
             _decision_search, reg, args, actor, access, grouped=name == "get_live_decisions"
@@ -650,7 +688,7 @@ def _tool_evidence(name: str, params: Any, actor: Actor, claims: dict | None) ->
     message is stored as the approval. A token without the claim (a Kory chat
     confirmation, a dashboard session) is unchanged.
     """
-    if name in {"put_decision", "check_text_decisions"}:
+    if name == "put_decision" or name in _TEXT_CHECK_TOOLS:
         return trusted_evidence(params, claims)
     if name not in OWNER_TOOLS or not (claims or {}).get(CLAIM):
         return None
@@ -691,7 +729,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name in agent_network.TOOL_NAMES and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot use the agent network"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-        if name == "check_text_decisions" and "repos" in (claims or {}):
+        if name in _TEXT_CHECK_TOOLS and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot check session text"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
@@ -699,14 +737,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         try:
             evidence = _tool_evidence(name, params, actor, claims)
-            key = (claims or {}).get(CLAIM) if name == "check_text_decisions" else None
-            value = await call_tool(
-                name,
-                params.get("arguments") or {},
-                actor,
-                evidence,
-                evidence_key=key.lower() if isinstance(key, str) else "",
-            )
+            value = await call_tool(name, params.get("arguments") or {}, actor, evidence)
         except (RegistryError, KeyError, ValueError) as exc:
             if isinstance(exc, AccessDenied):
                 text = "not found"  # uniform: says nothing about what exists
@@ -724,7 +755,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
                     freshness.for_context, get_registry(), context_for_actor(actor)
                 )
             )
-        if name != "list_missing_plain_summaries":
+        if name != "list_missing_plain_summaries" and name not in _TEXT_CHECK_TOOLS:
             payload = await asyncio.to_thread(_present, payload, actor)
         return _result(
             msg_id,

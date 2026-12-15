@@ -22,7 +22,7 @@ import re
 import secrets
 import time
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -167,24 +167,6 @@ _EXPLICIT_HUMAN = "authority_tier = 'explicit_human'"
 _SCOPED_CLAIM = f"({_LIVE} AND {_EXPLICIT_HUMAN})"
 # A live decision a review or conflict check may read across corpora.
 _TOUCH_LIVE = f"{_LIVE} AND ({_LEGACY_ONLY} OR {_EXPLICIT_HUMAN})"
-TEXT_CHECK_LIMIT = 20_000
-_TEXT_CHECK_CANDIDATES = 8
-_TEXT_CHECK_CONCURRENCY = 2
-_TEXT_CHECK_FIELD_LIMIT = 300
-
-
-def text_check_result(text: str, *, reason: str = "", chain_trusted: bool = True) -> dict:
-    return {
-        "status": "not_run" if reason else "ran",
-        "reason": reason,
-        "checked": 0,
-        "omitted": 0,
-        "truncated": len(text) > TEXT_CHECK_LIMIT,
-        "chain_trusted": chain_trusted,
-        "contradictions": [],
-    }
-
-
 # ``_linked`` without filtering: internal callers that never return rows.
 _UNFILTERED: Any = object()
 
@@ -2070,92 +2052,15 @@ class Registry:
             return {"status": "not_run", "hits": hits}
         return {"status": "ran", "hits": hits}
 
-    async def text_decision_check(
-        self,
-        text: str,
-        sessions: tuple[str, ...],
-        *,
-        owner: str,
-        judge: Callable[[dict, dict], Awaitable[dict | str]],
-        access: AccessContext,
-        viewer: _wording.Viewer,
-        kind: str,
-    ) -> dict:
-        """Compare text with the verified owner's live decisions, using the job's judge."""
-        result = text_check_result(text)
-        candidates = await asyncio.to_thread(self._text_check_candidates, sessions, owner, access)
-        if not candidates:
-            return {**result, "reason": "no_owner_decisions"}
-        omitted = len(candidates) > _TEXT_CHECK_CANDIDATES
-        candidates = candidates[:_TEXT_CHECK_CANDIDATES]
-        result["omitted"] = int(omitted)
-
-        text = text[:TEXT_CHECK_LIMIT]
-        synthetic = {"id": "", "kind": "decision", "title": kind.capitalize(), "body": text}
-        slots = asyncio.Semaphore(_TEXT_CHECK_CONCURRENCY)
-
-        async def compare(candidate: dict) -> dict | str:
-            async with slots:
-                return await judge(synthetic, candidate)
-
-        public_candidates = await asyncio.to_thread(_wording.public_records, self.db, candidates)
-        judgments = await asyncio.gather(*(compare(candidate) for candidate in public_candidates))
-        hits = []
-        for candidate, verdict in zip(candidates, judgments, strict=True):
-            if isinstance(verdict, str):
-                result["status"] = "not_run"
-                result["reason"] = result["reason"] or verdict
-                continue
-            result["checked"] += 1
-            if verdict["relation"] != "none":
-                hits.append(
-                    {
-                        "existing_id": candidate["id"],
-                        "existing_title": candidate["title"],
-                        "existing_clause": verdict["existing_clause"],
-                        "relation": verdict["relation"],
-                        "confidence": verdict["confidence"],
-                        # A judge only gets to quote text the caller supplied here.
-                        "text_clause": verdict["new_clause"]
-                        if verdict["new_clause"] in text
-                        else "",
-                        "author": candidate["author"],
-                        "source_url": candidate["source_url"],
-                    }
-                )
-        if judgments and all(verdict == "unanswered" for verdict in judgments):
-            result["reason"] = "no_judge"
-        elif result["reason"] == "unanswered":
-            result["reason"] = "judge_timeout"
-        if omitted:
-            result["status"] = "not_run"
-            result["reason"] = result["reason"] or "candidates_omitted"
-        presented = await asyncio.to_thread(_wording.present, self.db, hits, viewer)
-        result["contradictions"] = [
-            {
-                "decision_id": hit["existing_id"],
-                "relation": hit["relation"],
-                "confidence": hit["confidence"],
-                "text_clause": hit["text_clause"][:_TEXT_CHECK_FIELD_LIMIT],
-                "decision_clause": hit["existing_clause"][:_TEXT_CHECK_FIELD_LIMIT],
-                "decision_title": hit["existing_title"][:_TEXT_CHECK_FIELD_LIMIT],
-                "author": hit["author"][:_TEXT_CHECK_FIELD_LIMIT],
-                "source_url": hit["source_url"][:_TEXT_CHECK_FIELD_LIMIT],
-            }
-            for hit in presented
-        ]
-        return result
-
-    def _text_check_candidates(
+    def text_check_candidates(
         self, sessions: tuple[str, ...], owner: str, access: AccessContext | None
     ) -> list[dict]:
         session_slots = ", ".join("?" for _ in sessions)
-        # Use the session index and fetch one extra row to report an incomplete check.
         return self._select_visible(
             access,
             f"session IN ({session_slots}) AND {_LIVE} AND {_PERSON_SQL} "
-            "AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?",
-            (*sessions, owner, f"registry-actor:{owner}", _TEXT_CHECK_CANDIDATES + 1),
+            "AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at, id",
+            (*sessions, owner, f"registry-actor:{owner}"),
         )
 
     def _review_candidates(

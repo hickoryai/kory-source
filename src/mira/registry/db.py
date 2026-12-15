@@ -184,6 +184,25 @@ SCHEMA = [
         ingested_at DOUBLE PRECISION NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS registry_text_checks (
+        id TEXT PRIMARY KEY,
+        principal TEXT NOT NULL,
+        person TEXT NOT NULL,
+        session TEXT NOT NULL,
+        access_key TEXT NOT NULL,
+        deadline_at DOUBLE PRECISION NOT NULL,
+        payload TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS registry_text_check_answers (
+        job_id TEXT NOT NULL,
+        work_id TEXT NOT NULL,
+        answer TEXT NOT NULL,
+        PRIMARY KEY (job_id, work_id)
+    )
+    """,
 ]
 
 

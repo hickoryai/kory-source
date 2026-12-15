@@ -94,33 +94,50 @@ The gateway must bind the session chain and owner to the call with verified
 `decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
 with reason `unverified_session` and `chain_trusted: false`.
 
-A successful submission returns the requester review job's `id`, `state`,
-`execution_mode`, and `status_url`. Resolve a relative `status_url` against the
-MCP server's origin. The submitting client polls that URL with its
-evidence-bound registry bearer token, runs each `pending_work` prompt on its
-own requester seats, and posts each answer to
-`/api/reviews/{id}/work/{work_id}` using the
-[review work protocol](review-api.md#requester-work). Send the prompt as
-provided. This check uses `auto` with a 60-second deadline per work item.
-Only the submitting registry identity with the same session evidence and
-registry access scope can poll or answer. The completed check is available
-in `decision_check` on the job.
+The submitting agent judges the comparisons on its own seat. Both submission
+and completion use the existing registry `POST /mcp` connection and its
+evidence-bound registry credential. Use the current signed
+`decisionEvidence` on each call. A refreshed credential may contain more
+session events. It can still access the job when the registry caller,
+verified person and session, and registry access scope match.
 
-Each contradiction reports the `dec_` ID, relation (`narrows`, `widens`, or
-`reverses`), confidence, and excerpts subject to the usual wording privacy
-rules. The check reads the first 20,000 characters (`truncated` signals a cut),
-compares at most the eight newest candidates, and returns excerpts of up to 300
-characters. `checked` counts completed comparisons. `omitted` is 1 when at
-least one additional candidate exists and 0 otherwise. An empty candidate set
-returns `ran` with `reason: no_owner_decisions`.
+- `check_text_decisions({text, session, kind?})` creates a job and returns its
+  pending judge work in `structuredContent`.
+- `complete_text_decision_check({job_id, answers?})` gets the current job
+  without submitting answers when `answers` is omitted. Otherwise pass an
+  array of `{work_id, text}` completions or
+  `{work_id, error}` failures. The accepted failure values are
+  `timeout`, `seat_exhausted`, `workstation_outage`, and `model_mismatch`.
+  Failed or duplicate submissions cannot replace an answer already recorded.
 
-When a candidate is omitted or a comparison fails, the check returns `not_run`
-and includes any contradictions it found. Up to two comparisons can wait for
-answers at once. If every work item expires without a client answer, the
-check reports `no_judge`. A client-reported timeout or a timeout after a
-partial answer reports `judge_timeout`. The job itself retains the review
-API's deadline and interruption states. The tool reports
-`review_execution_unavailable` or `review_queue_full` if submission fails.
+Both tools return `{id, state, pending_work, decision_check}` for a job.
+`state` is `running` or `succeeded`. Every work item is
+`{work_id, prompt, model, timeout_seconds}`. Run the prompt as provided and
+send its JSON output as the answer's `text`. The prompt specifies a verdict
+for each decision ID, including compatible decisions. The work deadline is
+60 seconds from submission and `timeout_seconds` is the time remaining.
+An unknown or unauthorized job produces an MCP tool error.
+
+A completed job has an empty `pending_work` array and a `decision_check` of
+`{status, reason, checked, chain_trusted, contradictions}`. While work is
+pending, `decision_check` is null. Invalid session evidence on submission
+returns the check object directly with `status: not_run` and
+`chain_trusted: false`.
+
+Decisions are grouped into prompts by size. Long text is split into
+overlapping parts, and each part is compared with every decision batch.
+No decision or portion of the text is discarded. `checked` counts decisions
+with a valid verdict for every required comparison. An empty scope returns
+`ran` with reason `no_owner_decisions`. Missing or failed comparisons yield
+`not_run` and keep any contradictions already found. If the agent submits no
+answers, the result is `no_judge`. A reported timeout or unanswered work
+after a partial submission yields `judge_timeout`, when there is no other
+judge error.
+
+Each contradiction contains `decision_id`, `relation` (`narrows`, `widens`,
+or `reverses`), `confidence`, `text_clause`, `decision_clause`,
+`decision_title`, `author`, and `source_url`. Quotes must appear in the
+corresponding prompt statement and follow the registry's wording privacy rules.
 
 ## Never
 

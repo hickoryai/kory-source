@@ -134,7 +134,7 @@ def _job_view(job: ReviewJob, base: str, store: ReviewJobStore | None = None) ->
         "id": job.id,
         "state": job.state,
         "stage": job.stage,
-        "repo": None if job.text_check_json else f"{job.owner}/{job.repo}",
+        "repo": f"{job.owner}/{job.repo}",
         "pr_number": job.pr_number,
         "requested_head_sha": job.requested_head_sha,
         "reviewed_head_sha": job.reviewed_head_sha or None,
@@ -150,11 +150,11 @@ def _job_view(job: ReviewJob, base: str, store: ReviewJobStore | None = None) ->
         "finished_at": job.finished_at or None,
         "deadline_at": job.deadline_at or None,
         # null until the review succeeded; [] means a clean review.
-        "findings": result.get("findings") if result else None,
-        "key_issues": result.get("key_issues") if result else None,
-        "summary": result.get("summary") if result else None,
+        "findings": result["findings"] if result else None,
+        "key_issues": result["key_issues"] if result else None,
+        "summary": result["summary"] if result else None,
         "walkthrough": result.get("walkthrough") if result else None,
-        "coverage": result.get("coverage") if result else None,
+        "coverage": result["coverage"] if result else None,
         # Approved decisions this change contradicts. Notes, never findings.
         "decision_check": result.get("decision_check") if result else None,
         "models": _models(calls),
@@ -163,7 +163,7 @@ def _job_view(job: ReviewJob, base: str, store: ReviewJobStore | None = None) ->
         # Model calls waiting for the submitting client to run them.
         "pending_work": _pending_work(job, store),
         "status_url": f"{base}/api/reviews/{job.id}",
-        "report_url": None if job.text_check_json else f"{base}/api/reviews/{job.id}/report",
+        "report_url": f"{base}/api/reviews/{job.id}/report",
     }
 
 
@@ -190,13 +190,6 @@ def _parse_submit(raw: Any) -> SubmitReview | SubmitLocal | JSONResponse:
 
 
 def _visible(request: Request, job: ReviewJob) -> bool:
-    identity = getattr(request.state, "text_review_identity", None)
-    if job.text_check_json:
-        from mira.review_api.text_checks import owns_text_check
-
-        return identity is not None and owns_text_check(job, *identity)
-    if identity is not None:
-        return False
     principal = _principal(request)
     if principal is not None:
         return job.principal == principal.name and principal.allows(job.owner, job.repo)
@@ -348,7 +341,7 @@ async def answer_work(job_id: str, work_id: str, request: Request) -> JSONRespon
     if isinstance(loaded, JSONResponse):
         return loaded
     svc, job = loaded
-    if not job.text_check_json and _principal(request) is None:
+    if _principal(request) is None:
         return _error(403, "token_required", "Answer work with the submitting review token.")
     work = svc.store.get_work(work_id)
     if work is None or work.job_id != job.id:

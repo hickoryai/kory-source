@@ -394,12 +394,6 @@ Each attempt of each logical model call is one work item:
 - Anyone who can read the job can read the prompts. Only the submitting
   token can answer them. The HTML report does not show prompts.
 
-MCP [ticket and plan checks](source-questions.md#check-a-ticket-or-plan) use
-the same polling and work completion protocol. They submit through MCP, use
-the submitting evidence-bound registry credential for status and completion,
-and have a 60-second timeout per prompt. Text-check prompts have no review
-skill line and their jobs have no HTML report.
-
 ### `POST /api/reviews/{id}/work/{work_id}`
 
 Send exactly one of these bodies. Extra fields are rejected.

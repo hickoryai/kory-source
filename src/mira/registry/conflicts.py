@@ -40,7 +40,7 @@ _SYSTEM = (
 )
 
 
-def _statement(obj: dict) -> str:
+def judge_statement(obj: dict) -> str:
     parts = [f"[{obj['kind']}] {obj['title']}"]
     if obj.get("summary"):
         parts.append(obj["summary"])
@@ -54,8 +54,8 @@ def judge_messages(new: dict, existing: dict) -> list[dict[str, str]]:
         {"role": "system", "content": _SYSTEM},
         {
             "role": "user",
-            "content": f"EXISTING ({existing['id']}):\n{_statement(existing)}\n\n"
-            f"NEW:\n{_statement(new)}",
+            "content": f"EXISTING ({existing['id']}):\n{judge_statement(existing)}\n\n"
+            f"NEW:\n{judge_statement(new)}",
         },
     ]
 

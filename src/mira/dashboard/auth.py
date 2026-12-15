@@ -39,7 +39,6 @@ _PUBLIC_PATHS = {
 }
 # The badge SVG must be public so GitHub can embed it as an image
 _PUBLIC_SVG = re.compile(r"/api/repos/[^/]+/[^/]+/blast-radius\.svg")
-_TEXT_REVIEW_API = re.compile(r"/api/reviews/[^/]+(?:/work/[^/]+)?")
 _REVIEW_API = re.compile(r"/api/reviews(?:/[^/]+(?:/report|/work/[^/]+)?)?")
 # Seat-worker bearer. It does not authenticate any other dashboard route.
 _AUTO_REVIEW_WORK = re.compile(r"/api/auto-review/work(?:/[^/]+)?")
@@ -335,20 +334,6 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 )
             principal = authenticate(bearer)
             if principal is None:
-                # Registry JWTs can only poll and answer their own text checks.
-                from mira.registry.auth import AuthError, verify_header
-                from mira.registry.decision_evidence import CLAIM
-
-                if _TEXT_REVIEW_API.fullmatch(request.url.path):
-                    try:
-                        actor, claims = verify_header(authorization)
-                    except AuthError:
-                        pass
-                    else:
-                        evidence_key = claims.get(CLAIM)
-                        if "repos" not in claims and isinstance(evidence_key, str) and evidence_key:
-                            request.state.text_review_identity = (actor, evidence_key.lower())
-                            return await call_next(request)
                 return JSONResponse(status_code=401, content={"error": "Invalid review token"})
             request.state.review_principal = principal
             return await call_next(request)

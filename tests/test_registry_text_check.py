@@ -1,16 +1,17 @@
-"""Read-only checks of synthetic ticket and plan text against owner decisions."""
+"""Checks of synthetic ticket and plan text through the registry workload."""
 
 from __future__ import annotations
 
-import asyncio
+import json
 
 import pytest
 
-from mira.registry import Actor, set_registry
+from mira.registry import Actor
 from mira.registry.access import DENIED, AccessContext
 from mira.registry.db import RegistryDB
+from mira.registry.decision_evidence import Evidence
 from mira.registry.service import Registry
-from mira.registry.wording import HIDDEN, NOBODY, viewer_for_actor
+from mira.registry.text_checks import submit, work
 
 OWNER = Actor("human", "pat@example.com")
 OTHER = Actor("human", "sam@example.com")
@@ -22,13 +23,10 @@ PLAN = "Delete all backups after one day."
 
 @pytest.fixture
 def reg(tmp_path):
-    registry = Registry(RegistryDB(path=str(tmp_path / "registry.db")))
-    set_registry(registry)
-    yield registry
-    set_registry(None)
+    return Registry(RegistryDB(path=str(tmp_path / "registry.db")))
 
 
-async def record(reg, session=SESSION, *, author=OWNER, body=RULE, evidence=None):
+async def record(reg, session=SESSION, *, author=OWNER, body=RULE):
     result = await reg.put_object(
         {
             "title": body,
@@ -38,24 +36,35 @@ async def record(reg, session=SESSION, *, author=OWNER, body=RULE, evidence=None
             "repo": "example/backups",
         },
         author,
-        evidence=evidence,
     )
     return result["object"]["id"]
 
 
-async def reverse(statement, candidate):
+def start(reg, *, text=PLAN, actor=AGENT, access=DENIED, person=OWNER.sub):
+    evidence = Evidence(SESSION, person, ())
+    return submit(reg, {"session": SESSION, "text": text}, actor, evidence, access)
+
+
+def complete(reg, job, answers, *, actor=AGENT, access=DENIED, person=OWNER.sub):
+    evidence = Evidence(SESSION, person, ())
+    return work(reg, {"job_id": job["id"], "answers": answers}, actor, evidence, access)
+
+
+def prompt(item):
+    return json.loads(item["prompt"].split("\n\n", 1)[1])
+
+
+def respond(item, verdicts):
+    return {"work_id": item["work_id"], "text": json.dumps(verdicts)}
+
+
+def reverse(new=PLAN, existing=RULE):
     return {
         "relation": "reverses",
         "confidence": 0.9,
-        "new_clause": statement["body"],
-        "existing_clause": RULE * 20,
+        "new_clause": new,
+        "existing_clause": existing,
     }
-
-
-async def check(reg, text=PLAN, *, judge=reverse, access=DENIED, viewer=NOBODY, kind="plan"):
-    return await reg.text_decision_check(
-        text, (SESSION,), owner=OWNER.sub, judge=judge, access=access, viewer=viewer, kind=kind
-    )
 
 
 async def test_filters_live_owner_decisions_and_respects_access(reg, monkeypatch):
@@ -74,90 +83,103 @@ async def test_filters_live_owner_decisions_and_respects_access(reg, monkeypatch
     plans = []
 
     def explain(sql, params=()):
-        if "ORDER BY created_at DESC, id DESC LIMIT" in sql:
+        if "AND LOWER(TRIM(author)) IN (?, ?)" in sql:
             plans.extend(execute(f"EXPLAIN QUERY PLAN {sql}", params))
         return execute(sql, params)
 
     monkeypatch.setattr(reg.db, "execute", explain)
-    result = await check(reg)
-    assert result["status"] == "ran"
-    assert result["checked"] == 1
-    assert [hit["decision_id"] for hit in result["contradictions"]] == [expected]
+    [item] = start(reg)["pending_work"]
+    assert list(prompt(item)["decisions"]) == [expected]
     access = AccessContext(corpus_ids=frozenset({"example"}))
-    with_access = await check(reg, access=access)
-    assert {hit["decision_id"] for hit in with_access["contradictions"]} == {expected, private}
+    [item] = start(reg, access=access)["pending_work"]
+    assert set(prompt(item)["decisions"]) == {expected, private}
     assert any("USING INDEX registry_decisions_session" in row[-1] for row in plans)
 
 
-async def test_returns_bounded_clauses_with_viewer_privacy(reg):
-    decision = await record(reg, body=RULE * 20)
-    visible = await check(reg, PLAN * 1000, viewer=viewer_for_actor(AGENT))
-    assert visible["truncated"]
-    assert visible["contradictions"] == [
-        {
-            "decision_id": decision,
-            "relation": "reverses",
-            "confidence": 0.9,
-            "text_clause": (PLAN * 1000)[:300],
-            "decision_clause": (RULE * 20)[:300],
-            "decision_title": (RULE * 20)[:300],
-            "author": OWNER.sub,
-            "source_url": "",
-        }
-    ]
-    hidden = await check(reg, viewer=viewer_for_actor(OTHER))
-    [hit] = hidden["contradictions"]
-    assert hit["decision_clause"] == HIDDEN
-    assert RULE not in hit["decision_title"]
+async def test_preserves_long_links_authors_and_quotes_and_blanks_inventions(reg):
+    long_owner = Actor("human", "x" * 350 + "@example.com")
+    clause = "Keep each local archive for the full retention period. " * 10
+    clause = clause.strip()
+    link = "https://example.com/decisions/" + "x" * 350
+    decision = await record(reg, author=long_owner)
+    reg.db.execute(
+        "UPDATE registry_decisions SET plain_summary = ?, source_url = ? WHERE id = ?",
+        (clause, link, decision),
+    )
+    job = start(reg, text=clause, actor=long_owner, person=long_owner.sub)
+    [item] = job["pending_work"]
+    answer = respond(item, {decision: reverse(clause, clause)})
+    result = complete(reg, job, [answer], actor=long_owner, person=long_owner.sub)
+    [hit] = result["decision_check"]["contradictions"]
+    assert hit["author"] == long_owner.sub
+    assert hit["source_url"] == link
+    assert hit["text_clause"] == hit["decision_clause"] == clause
 
-    async def hallucinated_quote(statement, candidate):
-        assert RULE not in candidate["summary"]
-        return {**await reverse(statement, candidate), "new_clause": RULE}
-
-    hidden = await check(reg, judge=hallucinated_quote, viewer=viewer_for_actor(OTHER))
-    assert hidden["contradictions"][0]["text_clause"] == ""
+    job = start(reg, actor=long_owner, person=long_owner.sub)
+    [item] = job["pending_work"]
+    answer = respond(item, {decision: reverse("Invented text.", "Invented decision.")})
+    result = complete(reg, job, [answer], actor=long_owner, person=long_owner.sub)
+    [hit] = result["decision_check"]["contradictions"]
+    assert hit["text_clause"] == hit["decision_clause"] == ""
 
 
-@pytest.mark.parametrize("reason", ["judge_error", "judge_timeout"])
-async def test_a_failed_comparison_preserves_partial_results(reg, reason):
+async def test_checks_all_thirty_decisions_including_the_oldest(reg):
+    decisions = [await record(reg) for _ in range(30)]
+    oldest = decisions[0]
+    job = start(reg)
+    seen = []
+    answers = []
+    for item in job["pending_work"]:
+        included = prompt(item)["decisions"]
+        seen.extend(included)
+        answers.append(
+            respond(
+                item,
+                {key: reverse() if key == oldest else {"relation": "none"} for key in included},
+            )
+        )
+    assert seen == decisions
+    assert len(answers) < len(decisions)
+    result = complete(reg, job, answers)["decision_check"]
+    assert (result["status"], result["checked"]) == ("ran", 30)
+    assert [hit["decision_id"] for hit in result["contradictions"]] == [oldest]
+
+
+async def test_checks_contradiction_after_twenty_thousand_characters(reg):
+    decision = await record(reg)
+    # The contradiction is beyond both the old cut and the first prompt part.
+    text = "Ordinary context. " * 4200 + PLAN
+    job = start(reg, text=text)
+    answers = []
+    for item in job["pending_work"]:
+        part = prompt(item)["text"]
+        answers.append(
+            respond(item, {decision: reverse() if PLAN in part else {"relation": "none"}})
+        )
+    assert len(answers) > 1
+    partial = complete(reg, job, answers[:1])
+    assert partial["state"] == "running"
+    assert partial["decision_check"] is None
+    assert len(partial["pending_work"]) == len(answers) - 1
+    result = complete(reg, job, answers)["decision_check"]
+    assert (result["status"], result["checked"]) == ("ran", 1)
+    assert result["contradictions"][0]["text_clause"] == PLAN
+
+
+async def test_missing_batch_verdict_preserves_findings_but_is_incomplete(reg):
     good = await record(reg)
-    bad = await record(reg)
-
-    async def judge(statement, candidate):
-        if candidate["id"] == bad:
-            return reason
-        return await reverse(statement, candidate)
-
-    result = await check(reg, judge=judge)
-    assert (result["status"], result["reason"], result["checked"]) == ("not_run", reason, 1)
+    await record(reg)
+    job = start(reg)
+    [item] = job["pending_work"]
+    result = complete(reg, job, [respond(item, {good: reverse()})])["decision_check"]
+    assert (result["status"], result["reason"], result["checked"]) == ("not_run", "judge_error", 1)
     assert [hit["decision_id"] for hit in result["contradictions"]] == [good]
 
 
-async def test_reports_empty_scope(reg):
-    empty = await check(reg)
-    assert (empty["status"], empty["reason"], empty["checked"]) == ("ran", "no_owner_decisions", 0)
-
-
-async def test_caps_candidates_and_concurrency(reg):
-    ids = [await record(reg) for _ in range(10)]
-    seen = set()
-    active = 0
-    peak = 0
-
-    async def compatible(statement, candidate):
-        nonlocal active, peak
-        assert statement["title"] == "Ticket"
-        assert len(statement["body"]) == 20_000
-        active += 1
-        peak = max(peak, active)
-        await asyncio.sleep(0)
-        active -= 1
-        seen.add(candidate["id"])
-        return {"relation": "none"}
-
-    result = await check(reg, PLAN * 1000, judge=compatible, kind="ticket")
-    assert (result["status"], result["reason"]) == ("not_run", "candidates_omitted")
-    assert (result["checked"], result["omitted"], result["truncated"]) == (8, 1, True)
-    assert result["contradictions"] == []
-    assert seen == set(ids[-8:])
-    assert peak == 2
+def test_reports_empty_scope(reg):
+    result = start(reg)["decision_check"]
+    assert (result["status"], result["reason"], result["checked"]) == (
+        "ran",
+        "no_owner_decisions",
+        0,
+    )

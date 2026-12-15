@@ -405,11 +405,6 @@ def _failed_call(calls: list[dict[str, Any]]) -> JobFailure | None:
 async def run_job(
     job: ReviewJob, reader_factory: ReaderFactory | None, set_stage: StageCallback
 ) -> JobOutcome:
-    if job.text_check_json:
-        from mira.review_api.text_checks import run_text_check
-
-        return await run_text_check(job, _work_store(), set_stage)
-
     from mira.auto_review.config import DEFAULT_ROLE, ROLE_SKILL, skill_line
     from mira.llm.kory import call_observer, job_llm, review_skill_line
     from mira.registry.review_gate import decision_check_sink

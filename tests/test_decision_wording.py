@@ -475,6 +475,7 @@ def _tool_cases(w) -> dict[str, list[dict]]:
             }
         ],
         "check_text_decisions": [{"session": "sess-1", "text": "Release once a month."}],
+        "complete_text_decision_check": [{"job_id": "txt_missing"}],
         "search_decisions": [{"query": CANARY}, {"query": "release cycle"}, {}],
         "list_missing_plain_summaries": [{}],
         "set_decision_plain_summary": [
