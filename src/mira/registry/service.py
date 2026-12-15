@@ -1914,11 +1914,11 @@ class Registry:
         """Live claims to judge against ``obj`` and how many were left out.
 
         Shared-anchor and shared-concept candidates come first and count toward
-        the cap. Org-scope candidates only fill the remaining slots, ranked by
-        word overlap, so a large org rulebook does not cap every check.
+        the cap. Live explicit_human records the caller may read fill the
+        remaining slots next, ranked by word overlap, so an agent record that
+        contradicts a person is judged even with no anchor or concept. Legacy
+        org rules take any slots still free, also ranked by word overlap.
         """
-        # Org-wide word overlap stays on legacy rows. A shared anchor or concept
-        # can surface a live human decision, including an imported one.
         legacy_live = f"{_LIVE} AND {_LEGACY_ONLY}"
         own = self.anchors(obj["id"])
         anchor_ids: list[str] = []
@@ -1948,8 +1948,11 @@ class Registry:
             ranked += sorted(batch, key=_candidate_rank)
         remainder = max(0, len(ranked) - MAX_CANDIDATES)
         ranked = ranked[:MAX_CANDIDATES]
+        mine = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
+        humans = self._human_word_candidates(mine, seen, MAX_CANDIDATES - len(ranked), access)
+        seen.update(c["id"] for c in humans)
+        ranked += humans
         if len(ranked) < MAX_CANDIDATES:
-            mine = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
             org = [
                 c for c in self._select(f"scope = 'org' AND {legacy_live}") if c["id"] not in seen
             ]
@@ -2689,16 +2692,59 @@ class Registry:
             return {"status": "not_run", "hits": hits}
         return {"status": "ran", "hits": hits}
 
+    def _live_human_where(self, access: Any) -> tuple[str, list]:
+        """Live explicit_human decisions ``access`` may read, as a WHERE fragment.
+
+        The write-time conflict check and the ticket and plan text checks share
+        it. ``_UNFILTERED`` (internal callers) skips the access filter.
+        """
+        where = f"{_LIVE} AND {_EXPLICIT_HUMAN}"
+        if access is _UNFILTERED:
+            return where, []
+        pred, params = _access.visible_sql(access)
+        return f"{pred} AND {where}", list(params)
+
     def text_check_candidates(
         self, sessions: tuple[str, ...], owner: str, access: AccessContext | None
     ) -> list[dict]:
         session_slots = ", ".join("?" for _ in sessions)
-        return self._select_visible(
-            access,
-            f"session IN ({session_slots}) AND {_LIVE} AND {_PERSON_SQL} "
+        where, params = self._live_human_where(access)
+        return self._select(
+            f"{where} AND session IN ({session_slots}) AND {_PERSON_SQL} "
             "AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at, id",
-            (*sessions, owner, f"registry-actor:{owner}"),
+            (*params, *sessions, owner, f"registry-actor:{owner}"),
         )
+
+    def _human_word_candidates(
+        self, mine: set[str], seen: set[str], slots: int, access: Any
+    ) -> list[dict]:
+        """Up to ``slots`` live explicit_human records sharing words with ``mine``.
+
+        Ranked by how many words they share, then confidence. Only the columns
+        ranking needs are read for every record; full rows only for the winners.
+        """
+        if slots <= 0 or not mine:
+            return []
+        where, params = self._live_human_where(access)
+        rows = self.db.execute(
+            f"SELECT id, title, summary, body, confidence FROM {_tables.table('decision')} "
+            f"WHERE {where}",
+            tuple(params),
+        )
+        scored = []
+        for oid, title, summary, body, confidence in rows:
+            if oid in seen:
+                continue
+            shared = len(mine & _words(f"{title} {summary} {body}"))
+            if shared:
+                scored.append((-shared, -float(confidence or 0), oid))
+        scored.sort()
+        ids = [oid for _, _, oid in scored[:slots]]
+        if not ids:
+            return []
+        marks = ", ".join("?" for _ in ids)
+        by_id = {c["id"]: c for c in self._select(f"{where} AND id IN ({marks})", (*params, *ids))}
+        return [by_id[oid] for oid in ids if oid in by_id]
 
     def _review_candidates(
         self,
