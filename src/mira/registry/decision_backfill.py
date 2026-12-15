@@ -19,6 +19,11 @@ def _corpus(access: AccessContext) -> str:
     return policy.corpus_id
 
 
+def authorize(access: AccessContext) -> str:
+    """Recheck the import operator against live policy; return its corpus."""
+    return _corpus(access)
+
+
 def list_missing(
     registry: Any, access: AccessContext, *, after: str = "", limit: int = MAX_PAGE
 ) -> dict:

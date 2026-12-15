@@ -42,6 +42,9 @@ INTERRUPT_CAP_MESSAGE = (
 
 # A transient GitHub write failure that outlasted the posting retry window.
 POST_TRANSIENT_FAILED_CODE = "post_transient_failed"
+# GitHub rejected a current-head review with its inline comments and again
+# with them moved into the review body.
+UNANCHORED_POST_FAILED_CODE = "post_unanchored_failed"
 # The review stopped on a model provider outage, exhaustion or timeout.
 PROVIDER_ERROR_CODE = "provider_error"
 
@@ -54,6 +57,7 @@ PROVIDER_ERROR_CODE = "provider_error"
 RETRYABLE_SKIP_CODES = frozenset(
     {
         POST_TRANSIENT_FAILED_CODE,
+        UNANCHORED_POST_FAILED_CODE,
         # Posting or head adoption lost a race with a push within its budget.
         "post_retry_exhausted",
         # A GitHub read failed with a 5xx, rate limit or connection error.

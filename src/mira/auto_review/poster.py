@@ -18,8 +18,12 @@ from mira.auto_review.activity import record_posted_review
 from mira.auto_review.config import REVIEW_EVENT, review_preamble
 from mira.auto_review.result_codec import dump_result
 from mira.auto_review.reviewer_routing import ReviewerRouting
-from mira.auto_review.store import POST_TRANSIENT_FAILED_CODE, AutoReviewStore
-from mira.exceptions import StaleReviewError
+from mira.auto_review.store import (
+    POST_TRANSIENT_FAILED_CODE,
+    UNANCHORED_POST_FAILED_CODE,
+    AutoReviewStore,
+)
+from mira.exceptions import StaleReviewError, UnanchoredReviewError
 from mira.models import PRInfo, ReviewResult, Severity
 from mira.providers.formatting import format_key_issues
 from mira.review_text import any_ci_config, strip_check_status
@@ -172,11 +176,17 @@ async def post_secondary_review(
     head_sha: str,
     role: str = "opinion",
     routing: dict[str, Any] | None = None,
+    diff_text: str | None = None,
 ) -> int:
-    """Post the frozen review. The provider must accept ``commit_sha``."""
+    """Post the frozen review. The provider must accept ``commit_sha``.
+
+    ``diff_text`` is the pull request diff at ``head_sha``. When given, the
+    provider moves comments outside it into the review body before posting.
+    """
     if REVIEW_EVENT != "COMMENT":
         raise RuntimeError("secondary review event must stay COMMENT")
     preamble = review_preamble(head_sha, role)
+    extra: dict[str, Any] = {} if diff_text is None else {"diff_text": diff_text}
     review_id_list = await provider.post_review(  # type: ignore[attr-defined]
         pr_info,
         result,
@@ -186,6 +196,7 @@ async def post_secondary_review(
         review_footer_suffix=_routing_footer(routing),
         comment_prefix=preamble,
         require_current_head=True,
+        **extra,
     )
     _ = review_id_list
     return int(getattr(provider, "last_review_id", 0) or 0)
@@ -220,6 +231,7 @@ async def post_if_current(
     head_sha: str,
     *,
     lines_changed: int = 0,
+    diff_text: str | None = None,
 ) -> int | None:
     """Post at most once. Superseded and already-posted heads do not write again.
 
@@ -268,11 +280,17 @@ async def post_if_current(
             lines_changed,
         )
     try:
-        review_id = await post_secondary_review(provider, pr_info, result, head_sha, role, routing)
+        review_id = await post_secondary_review(
+            provider, pr_info, result, head_sha, role, routing, diff_text=diff_text
+        )
     except StaleReviewError:
         store.cancel_post(request_id)
         return None
     except Exception as exc:
+        if isinstance(exc, UnanchoredReviewError) and not is_transient_post_error(exc):
+            # Retryable: the next pull request event queues this head again.
+            store.mark_skipped(request_id, UNANCHORED_POST_FAILED_CODE, str(exc))
+            raise
         if not is_transient_post_error(exc):
             store.mark_skipped(request_id, "post_failed", str(exc))
             raise

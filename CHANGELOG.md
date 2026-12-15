@@ -20,6 +20,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   repairs older decisions and lists the skipped decisions and the
   `tickets_with_several_prs`; without `--apply` it only reports. See
   `docs/merge-reporting.md`.
+- **A release can ask for its deployment at once.** After the image and the
+  GitHub release are published, the Release workflow's `trigger-deploy` job
+  signs in with workload identity (no key or secret) and starts a deployment
+  trigger job without overrides. It is skipped until the repository variables
+  `DEPLOY_TRIGGER_WORKLOAD_IDENTITY_PROVIDER`, `DEPLOY_TRIGGER_SERVICE_ACCOUNT`
+  and `DEPLOY_TRIGGER_RUN_URL` are set, and it runs in the
+  `prod-deploy-trigger` environment. A failed trigger fails the run but never
+  changes the published image or release.
 - **Bounded MCP replies and heavy reads.** Every tool answer has a
   size limit (`MIRA_MCP_MAX_RESPONSE_BYTES`, default 1,000,000 bytes); an
   answer over it is an error that says to narrow or page, and ungrouped decision search
@@ -31,6 +39,30 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   its duration, response bytes, resident memory before and after, and the
   process peak. A call that raises the peak by 16 MiB or more logs a warning
   naming the tools in flight with it to help diagnose memory spikes.
+- **One-time plain wording backfill through Vertex AI.** An explicit,
+  dormant import command, `python -m mira.registry.plain_backfill`.
+  - **Subcommands:** `plan` (counts only, no model), `preflight` and
+    `apply --max-records N`.
+  - **Writing:** `apply` fills missing plain titles and summaries through the
+    guarded operator setter.
+  - **Model call:** one private Claude `rawPredict` call per decision, as the
+    import identity. Nothing is queued or stored, and traces carry metadata
+    only.
+  - **Non-retention checks:** each run first reads back an explicit
+    `enabled: false` request-response logging config for the model (a 404 is
+    not proof) and checks that project Data Access audit logs are off.
+  - **Attestations:** the evidence the identity cannot read (inherited audit
+    configs, CVP enrollment) comes from fresh `--evidence` attestations bound
+    to the project, location, model and import identity.
+  - **Refusal:** if any check fails, the command refuses before calling the
+    model.
+  - **One row at a time:** `apply` rechecks the operator's access right before
+    every model call.
+  - **Resuming:** a private keyset checkpoint in the existing import cursor
+    table lets a rerun continue with the next row (`--from-start` walks again
+    from the first row). Output stays counts-only.
+  - See `docs/plain-wording-backfill.md`.
+
 - **Receive-only agent-stream tokens.** A registry JWT whose `aud` is
   `kory-source:agent-stream` opens `/mcp/agent-stream` for its own session,
   and can acknowledge what that stream delivers. `/mcp` and every other route
@@ -159,6 +191,34 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Release images omit build attestations.** The Release workflow builds with provenance and SBOM disabled. It still audits every candidate layer before pushing that image.
 
 ### Fixed
+
+- **The plain wording backfill runs one at a time and ignores proxies.** Two
+  overlapping `apply` runs, with or without `--from-start`, could send the same
+  rows to the model. Each `apply` run now claims a private run lock beside its
+  checkpoint, through the same compare-and-set, before its first model call; a
+  second run stops with `concurrent_run` and calls no model. The lock is
+  renewed before each call, released when the run ends, and expires after
+  15 minutes or 3× `--timeout` if a run crashes. The command's HTTP client no
+  longer reads proxy, `SSL_CERT_FILE` or `.netrc` settings from the
+  environment, so the access token and model calls never go through a proxy.
+- **Session reattribution finds records from any export folder.** A
+  transcript's source id names the folder its bundle was exported from, so
+  `session_history reattribute` matched nothing when a later bundle came from
+  another folder (such as a staging copy). It now finds the session's stored
+  revisions under any folder of the same user, and the bundle's text must still
+  reproduce them exactly. A person's record that cites one of the bundle's
+  sessions but cannot be verified is listed in the new `unverified` report field
+  with its reason and is left unchanged. The new `revisions_unreproduced` count
+  is the number of stored revisions the bundle's text does not reproduce.
+
+- **A gate review always lands on its head.** When GitHub rejects a
+  current-head review because it cannot place an inline comment (HTTP 422),
+  the reviewer posts once more on the same commit with every finding in the
+  review body: path, lines, severity and full text. Comments outside the pull
+  request diff move into the body before the first post. A Blocker in the body
+  still counts. The head is checked before each post, and comments are never
+  posted one by one. If the second post also fails, the head is skipped as
+  `post_unanchored_failed`, which the next pull request event retries.
 
 - **A closed dashboard database connection reconnects (HAI-15524).** Once
   psycopg marked the app database connection closed, opening a cursor raised

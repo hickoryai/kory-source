@@ -772,10 +772,12 @@ async def test_custom_rules_hook_reaches_the_prompt(env, monkeypatch):
 # ── requester work: protocol, auth, clocks ─────────────────────────
 
 
-def _first_pending(client: TestClient, job_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _first_pending(
+    client: TestClient, job_id: str, token: str = ENGINEER_TOKEN
+) -> tuple[dict[str, Any], dict[str, Any]]:
     deadline = time.time() + 10
     while time.time() < deadline:
-        body = client.get(f"/api/reviews/{job_id}", headers=_auth()).json()
+        body = client.get(f"/api/reviews/{job_id}", headers=_auth(token)).json()
         if body["pending_work"]:
             return body, body["pending_work"][0]
         assert body["state"] in {"queued", "running"}, body["error"]
@@ -959,11 +961,15 @@ async def test_cancelled_waiter_expires_its_item_without_a_failure(env):
     assert store.get_work(work.id).state == "expired"  # type: ignore[union-attr]
 
 
-async def test_registry_judge_uses_the_job_requester(env):
+async def test_registry_judge_uses_the_job_requester(env, monkeypatch, tmp_path):
+    from mira import registry
     from mira.exceptions import LLMError
     from mira.llm.kory import job_llm
     from mira.registry.conflicts import default_judge
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
 
+    monkeypatch.setattr(registry, "_registry", Registry(RegistryDB(path=str(tmp_path / "r.db"))))
     judge = default_judge()
     assert judge is not None
     new = {"id": "", "kind": "rule", "title": "New", "summary": "", "body": ""}
@@ -1300,3 +1306,409 @@ def test_advisory_sits_beside_a_contradiction_blocker(env, monkeypatch):
     assert '"Divide before returning"' in advisory["body"]
     assert "reg_aaaaaaaaaaaa" not in advisory["body"]
     assert not any(finding["severity"] == "blocker" for finding in done["findings"])
+
+
+_TEXT_OWNER = "owner@example.com"
+_TEXT_RULE = "Keep backups for thirty days."
+_TEXT_SUMMARY = "Retain each backup for at least 30 days."
+_SUBMITTED_TEXT = "Delete backups after one day."
+_TEXT_KEY = "synthetic-registry-test-key-for-text-checks"
+_TEXT_SESSION = "session-child"
+_TEXT_PARENT = "session-parent"
+
+
+@pytest.fixture
+def text_registry(env, monkeypatch):
+    from mira import registry
+    from mira.registry.db import RegistryDB
+    from mira.registry.service import Registry
+
+    reg = Registry(RegistryDB(path=str(env["tmp"] / "text-registry.db")))
+    monkeypatch.setattr(registry, "_registry", reg)
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", _TEXT_KEY)
+    # The text job must also work when the deployment's ordinary review model
+    # uses a non-Kory provider.
+    monkeypatch.setattr(mira.config, "_global_defaults", {"llm": {"provider": "openrouter"}})
+    return reg
+
+
+def _text_token(evidence: dict, subject: str = "caller-one") -> str:
+    import jwt
+
+    from mira.registry.decision_evidence import CLAIM, canonical_sha256
+
+    return jwt.encode(
+        {
+            "kind": "agent",
+            "sub": subject,
+            "model": "example-model",
+            "owner": _TEXT_OWNER,
+            "session": _TEXT_SESSION,
+            "exp": int(time.time()) + 120,
+            CLAIM: canonical_sha256(evidence),
+        },
+        _TEXT_KEY,
+        algorithm="HS256",
+    )
+
+
+def _text_evidence() -> dict:
+    return {
+        "session": _TEXT_SESSION,
+        "subject": _TEXT_OWNER,
+        "events": [{"session": _TEXT_PARENT, "event": "event-1", "text": _TEXT_RULE}],
+    }
+
+
+def _record_text_decision(reg, *, session: str = _TEXT_PARENT, title: str = _TEXT_RULE) -> str:
+    from mira.registry.model import Actor
+
+    result = asyncio.run(
+        reg.put_object(
+            {
+                "title": title,
+                "body": title,
+                "session": session,
+                "repo": "example/backups",
+                "branch": "main",
+            },
+            Actor("human", _TEXT_OWNER),
+        )
+    )
+    return result["object"]["id"]
+
+
+def _text_rpc(client, tok, evidence, name, args, *, budget=None):
+    response = client.post(
+        "/mcp",
+        headers=_auth(tok),
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": args,
+                "_meta": {"example/decisionEvidence": evidence},
+            },
+        },
+    )
+    assert response.status_code == 200
+    if budget is not None:
+        assert len(response.content) <= budget
+    return response.json()["result"]
+
+
+def _submit_text(client, tok, evidence, kind="plan", text=_SUBMITTED_TEXT):
+    result = _text_rpc(
+        client,
+        tok,
+        evidence,
+        "check_text_decisions",
+        {"session": _TEXT_SESSION, "text": text, "kind": kind},
+    )
+    return result["structuredContent"]
+
+
+def _work_text(client, tok, evidence, job, answers=None):
+    args = {"job_id": job}
+    if answers is not None:
+        args["answers"] = answers
+    return _text_rpc(client, tok, evidence, "complete_text_decision_check", args)
+
+
+def _answer_text(item, decision_id, *, clause=_TEXT_SUMMARY):
+    prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
+    verdicts = {key: {"relation": "none"} for key in prompt["decisions"]}
+    verdicts[decision_id] = {
+        "relation": "reverses",
+        "new_clause": _SUBMITTED_TEXT,
+        "existing_clause": clause,
+        "confidence": 1,
+    }
+    return {"work_id": item["work_id"], "text": json.dumps(verdicts)}
+
+
+@pytest.mark.parametrize("kind", ["ticket", "plan"])
+def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
+    decision = _record_text_decision(text_registry)
+    text_registry.db.execute(
+        "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
+        ("Backup retention", _TEXT_SUMMARY, decision),
+    )
+    _record_text_decision(text_registry, session="unrelated-session")
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+    with _client() as client:
+        changed = {**evidence, "events": []}
+        assert _submit_text(client, tok, changed, kind)["reason"] == "unverified_session"
+        other_session = {**evidence, "session": "other-session"}
+        assert (
+            _submit_text(client, _text_token(other_session), other_session, kind)["reason"]
+            == "unverified_session"
+        )
+        created = _submit_text(client, tok, evidence, kind)
+        job = created["id"]
+        assert created["state"] == "running"
+        [item] = created["pending_work"]
+        prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
+        assert (prompt["kind"], prompt["text"]) == (kind, _SUBMITTED_TEXT)
+        assert list(prompt["decisions"]) == [decision]
+        assert _TEXT_SUMMARY in prompt["decisions"][decision]
+        assert _TEXT_RULE not in item["prompt"]
+        assert client.get(f"/api/reviews/{job}", headers=_auth(tok)).status_code == 401
+        assert (
+            client.post(
+                f"/api/reviews/{job}/work/{item['work_id']}",
+                headers=_auth(tok),
+                json={"text": "{}", "actual_model": "example-seat"},
+            ).status_code
+            == 401
+        )
+        assert client.get(f"/api/reviews/{job}", headers=_auth()).status_code == 404
+        done = _work_text(client, tok, evidence, job, [_answer_text(item, decision)])[
+            "structuredContent"
+        ]
+    assert done["state"] == "succeeded"
+    assert done["pending_work"] == []
+    check = done["decision_check"]
+    assert (check["status"], check["checked"]) == ("ran", 1)
+    [hit] = check["contradictions"]
+    assert hit["decision_id"] == decision
+    assert hit["decision_title"] == "Backup retention"
+    assert hit["text_clause"] == _SUBMITTED_TEXT
+    assert hit["decision_clause"] == _TEXT_SUMMARY
+    _assert_no_side_effects(env)
+
+
+def test_text_work_is_isolated_by_verified_caller_and_corpus(env, text_registry):
+    from tests.registry_policy import CORPUS, manifest, policy
+
+    public = _record_text_decision(text_registry)
+    private = _record_text_decision(text_registry, title="Archive records for a year.")
+    text_registry.db.execute(
+        "UPDATE registry_decisions SET corpus_id = ? WHERE id = ?", (CORPUS, private)
+    )
+    evidence = _text_evidence()
+    reader = _text_token(evidence)
+    other = _text_token(evidence, subject="caller-two")
+    other_person = {**evidence, "subject": "different@example.com"}
+    other_session = {**evidence, "session": "other-session"}
+    with (
+        policy(manifest(readers=[{"namespace": "registry-jwt", "id": "caller-one"}])),
+        _client() as client,
+    ):
+        created = _submit_text(client, reader, evidence)
+        job = created["id"]
+        [item] = created["pending_work"]
+        assert private in item["prompt"]
+        for token, chain in (
+            (other, evidence),
+            (reader, {**evidence, "events": []}),
+            (_text_token(other_person), other_person),
+            (_text_token(other_session), other_session),
+        ):
+            assert _work_text(client, token, chain, job)["isError"]
+            assert _work_text(client, token, chain, job, [_answer_text(item, private)])["isError"]
+        other_job = _submit_text(client, other, evidence)
+        [other_item] = other_job["pending_work"]
+        assert public in other_item["prompt"]
+        assert private not in other_item["prompt"]
+        check = _work_text(
+            client, other, evidence, other_job["id"], [_answer_text(other_item, public)]
+        )["structuredContent"]["decision_check"]
+        assert check["checked"] == 1
+        assert [hit["decision_id"] for hit in check["contradictions"]] == [public]
+
+    # Changing corpus policy prevents even the original caller from retrieving
+    # previously built work containing protected decisions.
+    with _client() as client:
+        assert _work_text(client, reader, evidence, job)["isError"]
+
+
+def test_reissued_text_token_can_complete_its_session_job(env, text_registry):
+    decision = _record_text_decision(text_registry)
+    evidence = _text_evidence()
+    grown = {
+        **evidence,
+        "events": [
+            *evidence["events"],
+            {"session": _TEXT_SESSION, "event": "event-2", "text": "A later message."},
+        ],
+    }
+    with _client() as client:
+        created = _submit_text(client, _text_token(evidence), evidence)
+        token = _text_token(grown)
+        assert token != _text_token(evidence)
+        resumed = _work_text(client, token, grown, created["id"])["structuredContent"]
+        [item] = resumed["pending_work"]
+        assert item["work_id"] == created["pending_work"][0]["work_id"]
+        finished = _work_text(client, token, grown, created["id"], [_answer_text(item, decision)])[
+            "structuredContent"
+        ]
+        assert finished["decision_check"]["status"] == "ran"
+
+
+@pytest.mark.parametrize("client_reports_timeout", [False, True])
+def test_text_check_timeout(env, text_registry, monkeypatch, client_reports_timeout):
+    from unittest.mock import Mock
+
+    from mira.registry import text_checks
+
+    clock = Mock(return_value=1_000)
+    monkeypatch.setattr(text_checks, "time", Mock(time=clock))
+    _record_text_decision(text_registry)
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+    with _client() as client:
+        created = _submit_text(client, tok, evidence)
+        job = created["id"]
+        [item] = created["pending_work"]
+        if client_reports_timeout:
+            answers = [{"work_id": item["work_id"], "error": "timeout"}]
+        else:
+            clock.return_value += text_checks.WORK_TIMEOUT_SECONDS + 1
+            answers = []
+        done = _work_text(client, tok, evidence, job, answers)["structuredContent"]
+        late = _work_text(client, tok, evidence, job, [_answer_text(item, "dec_late")])
+        assert late["isError"]
+        assert not text_registry.db.execute(
+            "SELECT id FROM registry_text_checks WHERE id = ?", (job,)
+        )
+        assert not text_registry.db.execute(
+            "SELECT work_id FROM registry_text_check_answers WHERE job_id = ?", (job,)
+        )
+    assert done["state"] == "succeeded"
+    check = done["decision_check"]
+    assert (check["status"], check["checked"]) == ("not_run", 0)
+    assert check["reason"] == ("judge_timeout" if client_reports_timeout else "no_judge")
+
+
+def test_text_checks_work_without_the_review_executor(env, text_registry, monkeypatch):
+    monkeypatch.setenv("MIRA_REVIEW_API_ENABLED", "0")
+    monkeypatch.setenv("MIRA_REVIEW_API_MAX_QUEUED", "0")
+    decision = _record_text_decision(text_registry)
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+    with _client() as client:
+        assert review_service.current().executor is None
+        created = _submit_text(client, tok, evidence)
+        [item] = created["pending_work"]
+        done = _work_text(client, tok, evidence, created["id"], [_answer_text(item, decision)])[
+            "structuredContent"
+        ]
+        assert done["decision_check"]["status"] == "ran"
+
+
+def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_registry, monkeypatch):
+    from mira.registry import text_checks
+
+    budget = 5_000
+    monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
+    monkeypatch.setattr(text_checks, "_DECISION_BATCH_BYTES", 1_200)
+    decisions = {}
+    for idx in range(21):
+        summary = f"Example {idx} 🔒 " + "Keep each backup for thirty days. " * 11
+        decision = _record_text_decision(text_registry, title=f"Backup rule {idx}")
+        text_registry.db.execute(
+            "UPDATE registry_decisions SET plain_summary = ? WHERE id = ?", (summary, decision)
+        )
+        decisions[decision] = summary.strip()
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+
+    def call(client, name, args):
+        return _text_rpc(client, tok, evidence, name, args, budget=budget)["structuredContent"]
+
+    with _client() as client:
+        page = call(
+            client, "check_text_decisions", {"session": _TEXT_SESSION, "text": _SUBMITTED_TEXT}
+        )
+        assert page["pending_work_remaining"] > 0
+        first_page_count = len(page["pending_work"]) + page["pending_work_remaining"]
+        args = {"job_id": page["id"]}
+        seen = set()
+        delivered = 0
+        while page["state"] == "running":
+            answers = []
+            for item in page["pending_work"]:
+                prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
+                verdicts = {}
+                for decision_id, statement in prompt["decisions"].items():
+                    assert decision_id not in seen
+                    seen.add(decision_id)
+                    assert decisions[decision_id] in statement
+                    verdicts[decision_id] = json.loads(
+                        _answer_text(item, decision_id, clause=decisions[decision_id])["text"]
+                    )[decision_id]
+                answers.append({"work_id": item["work_id"], "text": json.dumps(verdicts)})
+            assert answers
+            delivered += len(answers)
+            assert delivered + page["pending_work_remaining"] == first_page_count
+            page = call(client, "complete_text_decision_check", {**args, "answers": answers})
+        assert seen == decisions.keys()
+        assert page["contradictions_remaining"] > 0
+        assert not text_registry.db.execute("SELECT work_id FROM registry_text_check_answers")
+        assert _work_text(client, _text_token(evidence, subject="other"), evidence, page["id"])[
+            "isError"
+        ]
+        hits = []
+        while True:
+            check = page["decision_check"]
+            assert (check["status"], check["checked"]) == ("ran", len(decisions))
+            hits.extend(hit["decision_id"] for hit in check["contradictions"])
+            assert len(hits) + page["contradictions_remaining"] == len(decisions)
+            offset = page["next_result_offset"]
+            if offset is None:
+                break
+            assert offset == len(hits)
+            page = call(client, "complete_text_decision_check", {**args, "result_offset": offset})
+        assert hits == list(decisions)
+        assert not text_registry.db.execute("SELECT id FROM registry_text_checks")
+
+
+def test_text_check_can_deliver_one_oversized_item_in_fragments(env, text_registry, monkeypatch):
+    budget = 950
+    monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
+    text = _SUBMITTED_TEXT + " Trailing context. 📝" * 70
+    summary = "Keep the backup for thirty days. 🔒 " * 16
+    decision = _record_text_decision(text_registry)
+    text_registry.db.execute(
+        "UPDATE registry_decisions SET plain_summary = ? WHERE id = ?", (summary, decision)
+    )
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+
+    with _client() as client:
+
+        def call(name, args):
+            return _text_rpc(client, tok, evidence, name, args, budget=budget)["structuredContent"]
+
+        def join(page):
+            parts = []
+            while True:
+                fragment = page["item_fragment"]
+                parts.append(fragment["text"])
+                if fragment["next_offset"] is None:
+                    return json.loads("".join(parts))
+                page = call(
+                    "complete_text_decision_check",
+                    {"job_id": page["id"], "fragment_offset": fragment["next_offset"]},
+                )
+
+        created = call("check_text_decisions", {"session": _TEXT_SESSION, "text": text})
+        item = join(created)
+        prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
+        assert prompt["text"] == text
+        assert summary.strip() in prompt["decisions"][decision]
+        done = call(
+            "complete_text_decision_check",
+            {
+                "job_id": created["id"],
+                "answers": [_answer_text(item, decision, clause=summary.strip())],
+            },
+        )
+        hit = join(done)
+        assert hit["decision_id"] == decision
+        assert hit["decision_clause"] == summary.strip()
+        assert not text_registry.db.execute("SELECT id FROM registry_text_checks")

@@ -160,3 +160,65 @@ jobs:
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
               --notes-file /tmp/release-notes.md
           fi
+
+  # Asks the deployment to pick up this release now instead of at its next
+  # scheduled check. It runs only after the image and the GitHub release are
+  # published, and it never changes either one. The deployment side still runs
+  # all of its own checks. A failure here fails the run, and the deployment's
+  # own schedule still picks the release up.
+  #
+  # Org-neutral: nothing about a deployment is in this repository. Set these
+  # repository variables to turn it on. While any of them is unset, the job is
+  # skipped.
+  #   DEPLOY_TRIGGER_WORKLOAD_IDENTITY_PROVIDER  projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
+  #   DEPLOY_TRIGGER_SERVICE_ACCOUNT             <name>@<project>.iam.gserviceaccount.com
+  #   DEPLOY_TRIGGER_RUN_URL                     https://<region>-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/<project>/jobs/<job>:run
+  # The `prod-deploy-trigger` environment should allow only version tags, so only
+  # a release run can request the token its identity provider trusts.
+  trigger-deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: >-
+      startsWith(github.ref, 'refs/tags/v')
+      && vars.DEPLOY_TRIGGER_WORKLOAD_IDENTITY_PROVIDER != ''
+      && vars.DEPLOY_TRIGGER_SERVICE_ACCOUNT != ''
+      && vars.DEPLOY_TRIGGER_RUN_URL != ''
+    environment: prod-deploy-trigger
+    permissions:
+      contents: read
+      id-token: write # workload identity sign-in; no key or secret
+    steps:
+      - name: Sign in with workload identity
+        id: auth
+        # Pinned to a commit: this action handles the sign-in credential.
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.DEPLOY_TRIGGER_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.DEPLOY_TRIGGER_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+
+      # Starts the job as it is defined, with no overrides.
+      - name: Start the deployment trigger
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          RUN_URL: ${{ vars.DEPLOY_TRIGGER_RUN_URL }}
+        run: |
+          set -euo pipefail
+          # The access token goes only to a Cloud Run API address.
+          host_re='^https://([a-z0-9-]+-)?run\.googleapis\.com/'
+          if [[ ! "$RUN_URL" =~ $host_re ]]; then
+            echo "::error::DEPLOY_TRIGGER_RUN_URL must be an https Cloud Run API address."
+            exit 1
+          fi
+          if ! curl --silent --show-error --fail-with-body -X POST \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data '{}' \
+            "$RUN_URL" > /tmp/run.json; then
+            echo "::error::The deployment trigger request failed."
+            cat /tmp/run.json
+            exit 1
+          fi
+          jq -r '"Started execution " + (.metadata.name // "unknown")' /tmp/run.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
