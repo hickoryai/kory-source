@@ -180,6 +180,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The plain wording backfill runs one at a time and ignores proxies.** Two
+  overlapping `apply` runs, with or without `--from-start`, could send the same
+  rows to the model. Each `apply` run now claims a private run lock beside its
+  checkpoint, through the same compare-and-set, before its first model call; a
+  second run stops with `concurrent_run` and calls no model. The lock is
+  renewed before each call, released when the run ends, and expires after
+  15 minutes or 3× `--timeout` if a run crashes. The command's HTTP client no
+  longer reads proxy, `SSL_CERT_FILE` or `.netrc` settings from the
+  environment, so the access token and model calls never go through a proxy.
 - **Session reattribution finds records from any export folder.** A
   transcript's source id names the folder its bundle was exported from, so
   `session_history reattribute` matched nothing when a later bundle came from

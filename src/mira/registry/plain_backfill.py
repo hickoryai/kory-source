@@ -14,7 +14,8 @@ Dormant: nothing imports this module. It runs only through
   and writes the reply through the guarded ``decision_backfill.set_plain``.
   Each row is read alone right before its call, which rechecks the operator's
   access. A private checkpoint in ``registry_sync_state`` lets a rerun continue
-  after the last finished row.
+  after the last finished row. One run at a time: a private run lock, beside
+  the checkpoint, stops a second overlapping run before its first model call.
 
 Every identity check comes from ``REGISTRY_IMPORT_OPERATOR`` and the live
 corpus policy, exactly as the operator MCP tools do. The model call uses the
@@ -41,6 +42,7 @@ import logging
 import re
 import sys
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -141,6 +143,16 @@ def metadata_token(client: httpx.Client) -> str:
     if not isinstance(token, str) or not token:
         raise BackfillRefused("token_unavailable")
     return token
+
+
+def http_client(timeout: float) -> httpx.Client:
+    """The backfill's only HTTP client. It ignores the environment.
+
+    ``trust_env=False``: no ``HTTP(S)_PROXY``/``ALL_PROXY`` can route the access
+    token or the model calls through a proxy, and ``SSL_CERT_FILE`` and
+    ``.netrc`` are not read. Google endpoints verify against the default bundle.
+    """
+    return httpx.Client(timeout=timeout, trust_env=False)
 
 
 def quiet_client_logs() -> None:
@@ -473,6 +485,78 @@ def _corpus_rows(registry: Any, access: Any, limit: int, after: str = ""):
         after = page["next_cursor"]
 
 
+# The run lock is a second private cursor beside the checkpoint, written with the
+# same compare-and-set. Its value is ``<owner>@<expiry epoch>``; empty is free.
+LOCK_MIN_TTL = 15 * 60.0
+
+
+def _lock_stream(corpus: str) -> str:
+    return f"{corpus}:run_lock"
+
+
+def lock_ttl(timeout: float) -> float:
+    """How long a lock outlives its last renewal: 15 minutes or 3x the timeout."""
+    return max(LOCK_MIN_TTL, 3 * timeout)
+
+
+def _lock_expiry(value: str) -> float:
+    """A value this module did not write counts as expired, so it cannot wedge runs."""
+    try:
+        return float(value.rpartition("@")[2])
+    except ValueError:
+        return 0.0
+
+
+class RunLock:
+    """One backfill run per corpus, claimed after preflight, before any model call.
+
+    Every write is a compare-and-set against the value this run last saw, so of
+    two runs that find the same free or expired lock, only one takes it.
+    """
+
+    def __init__(self, registry: Any, corpus: str, ttl: float) -> None:
+        self.registry = registry
+        self.corpus = corpus
+        self.ttl = ttl
+        self.owner = uuid.uuid4().hex
+        self.held = ""
+
+    def _set(self, expected: str, value: str) -> bool:
+        return imports.record_cursor(
+            self.registry,
+            CURSOR_SOURCE,
+            _lock_stream(self.corpus),
+            watermark=self.registry.clock(),
+            cursor=value,
+            expected_cursor=expected,
+        )
+
+    def _value(self) -> str:
+        return f"{self.owner}@{self.registry.clock() + self.ttl:.3f}"
+
+    def claim(self) -> None:
+        streams = imports.read_cursors(self.registry, CURSOR_SOURCE)
+        current = streams.get(_lock_stream(self.corpus), {}).get("cursor", "")
+        if current and _lock_expiry(current) > self.registry.clock():
+            raise BackfillRefused("concurrent_run")
+        value = self._value()
+        if not self._set(current, value):
+            raise BackfillRefused("concurrent_run")
+        self.held = value
+
+    def renew(self) -> None:
+        """Before each model call; a run whose lock was taken over stops."""
+        value = self._value()
+        if not self._set(self.held, value):
+            self.held = ""
+            raise BackfillRefused("concurrent_run")
+        self.held = value
+
+    def release(self) -> None:
+        if self.held and self._set(self.held, ""):
+            self.held = ""
+
+
 def read_checkpoint(registry: Any, corpus: str) -> str:
     """The last decision ID a previous run finished, from the private import cursor."""
     return imports.read_cursors(registry, CURSOR_SOURCE).get(corpus, {}).get("cursor", "")
@@ -522,6 +606,7 @@ async def apply(
     *,
     max_records: int,
     from_start: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
     tracer: Callable | None = None,
     now: float | None = None,
 ) -> dict:
@@ -537,6 +622,12 @@ async def apply(
     with the checkpoint unchanged, and no further model call, when access is
     withdrawn, Vertex rejects the token or answers 429 or 5xx, the call times
     out or fails in transport, or a token cannot be fetched.
+
+    Only one run works on a corpus at a time. After preflight and before its
+    first model call the run claims a private lock; a run that finds it held
+    stops with ``concurrent_run`` and calls no model. The lock is renewed before
+    each model call and released when the run ends. A crashed run's lock
+    expires ``lock_ttl(timeout)`` after its last renewal.
     """
     checks, tracer = preflight(
         client, target, token_source(), member, evidence, tracer=tracer, now=now
@@ -548,8 +639,11 @@ async def apply(
         return report
     outcomes: Counter[str] = Counter()
     complete = False
+    lock: RunLock | None = None
     try:
         corpus = decision_backfill.authorize(access)
+        lock = RunLock(registry, corpus, lock_ttl(timeout))
+        lock.claim()
         # One read: the starting cursor and the compare-and-set value must agree.
         stored = read_checkpoint(registry, corpus)
         cursor = "" if from_start else stored
@@ -564,6 +658,7 @@ async def apply(
                 complete = True
                 break
             row = page["items"][0]
+            lock.renew()
             outcome, pair = await _traced_call(
                 tracer, client, target, token, row["original_wording"]
             )
@@ -591,6 +686,9 @@ async def apply(
         report["refused"] = "access_revoked"
     except BackfillRefused as exc:
         report["refused"] = exc.reason
+    finally:
+        if lock is not None:
+            lock.release()
     report["outcomes"] = dict(sorted(outcomes.items()))
     report["attempted"] = sum(outcomes.values())
     report["complete"] = complete and "refused" not in report
@@ -675,7 +773,7 @@ def _run(args: argparse.Namespace) -> dict:
     member = access.principal.removeprefix("operator:")
     evidence = load_evidence(args.evidence)
     timeout = getattr(args, "timeout", DEFAULT_TIMEOUT)
-    with httpx.Client(timeout=timeout) as client:
+    with http_client(timeout) as client:
         token = metadata_token(client)
         if args.command == "preflight":
             checks, tracer = preflight(client, target, token, member, evidence)
@@ -695,6 +793,7 @@ def _run(args: argparse.Namespace) -> dict:
                 evidence,
                 max_records=args.max_records,
                 from_start=args.from_start,
+                timeout=timeout,
             )
         )
 
