@@ -153,6 +153,25 @@ def test_app_database_recovers_after_idle_drop_without_restart() -> None:
     assert len(connections) == 2
 
 
+def test_app_database_recovers_when_the_connection_is_already_closed() -> None:
+    """Work-poll 500s: psycopg marks a broken handle closed, so ``cursor()``
+    itself raises before any statement. The next call must reconnect."""
+    with _fake_connections() as connections:
+        with patch.object(AppDatabase, "_ensure_default_admin", lambda self: None):
+            db = AppDatabase("postgresql://example/db", admin_password="admin")
+
+        connections[0].close()
+        first = db.authenticate("admin", "admin")
+        second = db.authenticate("admin", "admin")
+        rows = db._rows("SELECT name FROM repos")
+
+    assert first is not None and first.username == "admin"
+    assert second is not None
+    assert rows == []
+    assert len(connections) == 2
+    assert not connections[1].closed
+
+
 def test_org_wide_query_recovers_after_idle_drop() -> None:
     """Background pollers using pg_store module helpers must also recover."""
     _reset_pg_store()

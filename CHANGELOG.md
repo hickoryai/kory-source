@@ -134,6 +134,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A closed dashboard database connection reconnects (HAI-15524).** Once
+  psycopg marked the app database connection closed, opening a cursor raised
+  before the statement-level retry could run, so every later request,
+  including review-worker work polls, failed with HTTP 500 until a restart.
+  The next request now opens a fresh connection. The read, write and
+  contributor helpers that used the raw connection also reconnect now.
 - **Session import no longer stores relay prompts as a person's words (HAI-15520).**
   A prompt that opens with `[planner-handoff]`, after any `[router: ...]`
   headers, is agent text even when the transcript logged it `origin: human`,
