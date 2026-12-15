@@ -107,7 +107,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - **Rejected inline batches:** GitHub and Forgejo post one body-only review
     on the reviewed commit with every finding, instead of comment by comment.
     GitLab uses all three SHAs of the reviewed diff version, and a failed
-    review note now raises.
+    review note or versions list now raises.
   - **`review_pr` (CLI and webhook handlers):** posts one review on the
     commit it reviewed, with the walkthrough in its body. The "Reviewing
     this PR…" placeholder and separate walkthrough comment are gone, and

@@ -58,7 +58,8 @@ same commit with the walkthrough and every finding
 (`RenderedReview.body_with_all_findings`), and raises if that fails too.
 Findings are never posted one by one. GitLab anchors discussions with the
 base, start and head SHAs of the one diff version whose head is the reviewed
-commit; with no such version, every finding goes in the note.
+commit; with no such version, every finding goes in the note. A failure to
+list the versions raises instead.
 
 `review_pr` posts one review with the walkthrough in its body. It no longer
 posts a "Reviewing this PR…" placeholder or a separate walkthrough comment.

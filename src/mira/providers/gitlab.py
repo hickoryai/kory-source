@@ -398,7 +398,8 @@ class GitLabProvider(BaseProvider):
 
         The current ``diff_refs`` when ``commit_sha`` is empty or is the
         current head. Otherwise the matching entry of the merge request's
-        diff versions, or None when there is none.
+        diff versions, or None when the list has none. A failure to read the
+        list raises ``ProviderError``; it is not the same as no match.
         """
         try:
             data = await self._changes(pr_info)
@@ -410,8 +411,7 @@ class GitLabProvider(BaseProvider):
         try:
             versions = await self._paginate(f"{self._mr(pr_info)}/versions")
         except Exception as e:
-            logger.warning("GitLab: could not list MR diff versions: %s", e)
-            return None
+            raise ProviderError(f"Failed to list MR diff versions: {e}") from e
         for version in versions:
             if version.get("head_commit_sha") == commit_sha:
                 return {

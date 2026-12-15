@@ -586,6 +586,22 @@ class TestPostReviewReviewedVersion:
         assert "inline finding" in notes[0][2]["body"]
 
     @pytest.mark.asyncio
+    async def test_versions_list_failure_raises_and_writes_nothing(self):
+        calls: list = []
+        base = self._handler(calls, [])
+
+        def handler(method, url, **kw):
+            if "/versions" in url:
+                calls.append((method, url, None))
+                return _FakeResp(status=500)
+            return base(method, url, **kw)
+
+        with _patch(handler), pytest.raises(ProviderError, match="diff versions"):
+            await GitLabProvider("tok").post_review(_PR, rendered(_one_finding(), commit_sha="old"))
+
+        assert not [c for c in calls if c[1].endswith(("/notes", "/discussions"))]
+
+    @pytest.mark.asyncio
     async def test_failed_review_body_note_raises(self):
         """A body-only review (finding outside the diff) must not vanish silently."""
         calls: list = []
