@@ -26,6 +26,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import copy_context
+from functools import partial
 from threading import BoundedSemaphore
 from typing import Any, TypeVar
 
@@ -47,10 +48,13 @@ from mira.registry.authority import (
 )
 from mira.registry.conflicts import (
     MAX_CANDIDATES,
+    RECHECK_JUDGE_TIMEOUT_SECONDS,
     WRITE_JUDGE_TIMEOUT_SECONDS,
     Judge,
     ServerJudgeDisabled,
     UnreadableJudgment,
+    background_judging_enabled,
+    defers_from_write,
     judge_for_write,
 )
 from mira.registry.db import SEARCH_SECONDS, RegistryDB, is_unique_violation
@@ -139,8 +143,17 @@ _CALLER_BASES = ("statement", "repository_analysis")
 _OPEN_CHECKS = ("pending", "partial", "failed")
 # Admission is shared across registries and event loops. Writes never queue.
 _write_judge_slots = BoundedSemaphore(2)
-_WRITE_CHECK_SECONDS = 20
-_WRITE_CHECK_SAVE_SECONDS = 2
+# The whole write-time check: candidate lookup, any in-process judgment
+# (``WRITE_JUDGE_TIMEOUT_SECONDS``) and the save. A write never waits longer;
+# what it could not judge is saved ``pending`` with reason ``queued`` for the
+# background recheck.
+_WRITE_CHECK_SECONDS = 2.0
+_WRITE_CHECK_SAVE_SECONDS = 0.5
+QUEUED = "queued"
+# A write's own ``pending`` (blank reason) lasts at most ``_WRITE_CHECK_SECONDS``.
+# One older than this was never saved (a failed save or an error), so the
+# recheck takes it like a queued one.
+STALE_PENDING_SECONDS = 60.0
 # The background recheck judges one candidate at a time per process, on its own
 # slot, and never on a write slot.
 _recheck_slot = BoundedSemaphore(1)
@@ -199,6 +212,8 @@ async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
 
 def _check_status(reason: str, judged: bool, remainder: int) -> tuple[str, str]:
     """The saved ``conflict_check`` and its reason after a judge run."""
+    if reason == QUEUED:
+        return "pending", QUEUED
     if reason in {"capacity_exhausted", "disabled"}:
         return ("partial" if judged else "not_run"), reason
     if reason:
@@ -217,6 +232,13 @@ def _foreground_busy() -> bool:
     from mira.registry import mcp
 
     return _in_use(_write_judge_slots) or _in_use(mcp._search_slots)
+
+
+def _wake_recheck() -> None:
+    """Start the background recheck now rather than at its next interval."""
+    from mira.registry import wake_recheck
+
+    wake_recheck()
 
 
 class _ForegroundGate:
@@ -2146,16 +2168,32 @@ class Registry:
     async def check_conflicts(
         self, obj: dict, actor: Actor, *, access: AccessContext | None = None
     ) -> tuple[dict, list[dict], str]:
+        """The write-time check. It never waits on a seat model turn.
+
+        An in-process judge gets ``WRITE_JUDGE_TIMEOUT_SECONDS`` in total. A seat
+        judge is not called. Anything left unjudged is saved ``pending`` with
+        reason ``queued``, and the background recheck, woken now, records the
+        verdicts on the decision.
+        """
         deadline = time.monotonic() + _WRITE_CHECK_SECONDS
         object_id = obj["id"]
         judgments: list[dict] = []
         reason = ""
         remainder = False
+        # Hand over only to a recheck that can reach a model; otherwise say
+        # the check timed out, as the write always did.
+        can_queue = self.judge is not None and background_judging_enabled(self.judge)
+        late = QUEUED if can_queue else "timeout"
+        overrun = ("pending", QUEUED) if can_queue else ("partial", "timeout")
         try:
-            # Candidate lookup and prompt receipts share the judge budget. Leave
-            # time at the end to persist any verdicts already returned.
             async with asyncio.timeout(
-                max(0, deadline - _WRITE_CHECK_SAVE_SECONDS - time.monotonic())
+                max(
+                    0,
+                    min(
+                        WRITE_JUDGE_TIMEOUT_SECONDS,
+                        deadline - _WRITE_CHECK_SAVE_SECONDS - time.monotonic(),
+                    ),
+                )
             ):
                 candidates, remainder = await _decision_db_call(
                     self.conflict_candidates, obj, access
@@ -2165,16 +2203,25 @@ class Registry:
                     logger.info(
                         "Registry conflict judge count=0 outcome=no_model_available duration_s=0"
                     )
+                elif candidates and self.judge is not None and defers_from_write(self.judge):
+                    reason = QUEUED
                 elif candidates:
                     reason = await self._judge_write_candidates(obj, candidates, judgments)
+                    if reason == "timeout":
+                        reason = late
         except TimeoutError:
-            status, reason = "partial", "timeout"
-        else:
-            status, reason = _check_status(reason, bool(judgments), remainder)
+            reason = late
+        status, reason = _check_status(reason, bool(judgments), remainder)
 
         save = asyncio.create_task(
             _decision_db_call(
-                self._save_conflict_check, object_id, actor, judgments, status, deadline, reason
+                partial(self._save_conflict_check, overrun=overrun),
+                object_id,
+                actor,
+                judgments,
+                status,
+                deadline,
+                reason,
             )
         )
         try:
@@ -2186,13 +2233,17 @@ class Registry:
             def log_failure(done: asyncio.Task) -> None:
                 if not done.cancelled() and (error := done.exception()) is not None:
                     logger.error("Could not save conflict check for %s", object_id, exc_info=error)
+                elif not done.cancelled():
+                    _wake_recheck()
 
             save.add_done_callback(log_failure)
-            return {**obj, "conflict_check": "partial"}, judgments, "timeout"
+            return {**obj, "conflict_check": overrun[0]}, judgments, overrun[1]
         # Without ``expect`` the save always writes a row.
         assert saved is not None
         if saved["conflict_check"] != status:
-            reason = "timeout"
+            reason = overrun[1]
+        if reason == QUEUED:
+            _wake_recheck()
         return saved, judgments, reason
 
     async def _judge_write_candidates(
@@ -2204,12 +2255,16 @@ class Registry:
         slots: Any = None,
         refused: str = "capacity_exhausted",
         db_call: Callable[..., Any] = _decision_db_call,
+        timeout: float | None = None,
     ) -> str:
         """Judge ``candidates`` in order, one admission from ``slots`` each.
 
         Writes use the shared write slots. The background recheck passes its own
         gate and ``refused="yielded"``, so it stops whenever foreground work runs.
+        Each judgment may take ``timeout`` seconds; a write's default comes from
+        ``WRITE_JUDGE_TIMEOUT_SECONDS`` and the recheck passes its own budget.
         """
+        budget = WRITE_JUDGE_TIMEOUT_SECONDS if timeout is None else timeout
         assert self.judge is not None
         judge = judge_for_write(self.judge)
         slots = _write_judge_slots if slots is None else slots
@@ -2226,7 +2281,7 @@ class Registry:
                 await db_call(
                     self._record_prompt, str(obj.get("session") or ""), object_id, cand["id"]
                 )
-                async with asyncio.timeout(WRITE_JUDGE_TIMEOUT_SECONDS):
+                async with asyncio.timeout(budget):
                     verdict = await judge(obj, cand)
                 # Write responses have always omitted the model's confidence.
                 judgments.append(
@@ -2271,6 +2326,7 @@ class Registry:
         deadline: float,
         reason: str = "",
         expect: Callable[[dict], bool] | None = None,
+        overrun: tuple[str, str] = ("pending", QUEUED),
     ) -> dict | None:
         """Save the verdicts' ``conflicts_with`` links, then the check and its reason.
 
@@ -2293,7 +2349,8 @@ class Registry:
                         existing_clause=judgment["existing_clause"],
                     )
             if time.monotonic() >= deadline:
-                status, reason = "partial", "timeout"
+                # The write ran out of time: the recheck judges it again.
+                status, reason = overrun
             saved = self._set_conflict_check(object_id, status, reason)
         # Ticket realization depends on the saved check. Follow after releasing
         # this decision's lock because the ticket can also update other decisions.
@@ -2329,11 +2386,24 @@ class Registry:
         skipped = set(_recheck_skip_until)
         checks = ", ".join("?" for _ in _RECHECK_STATUSES)
         reasons = ", ".join("?" for _ in RECHECK_REASONS)
+        # A write's ``pending`` with blank reason may still be in flight; only
+        # ``queued`` marks a check the write handed over.
         rows = self.db.execute(
             f"SELECT id FROM registry_decisions WHERE {_LIVE} "  # noqa: S608
-            f"AND conflict_check IN ({checks}) AND conflict_check_reason IN ({reasons}) "
-            "ORDER BY created_at, id LIMIT ?",
-            (*_RECHECK_STATUSES, *RECHECK_REASONS, limit + len(skipped)),
+            f"AND ((conflict_check IN ({checks}) AND conflict_check_reason IN ({reasons})) "
+            "OR (conflict_check = 'pending' AND conflict_check_reason = ?) "
+            "OR (conflict_check = 'pending' AND conflict_check_reason = '' "
+            "AND updated_at < ?)) "
+            # Fresh writes first, so a backlog of retries never delays them.
+            "ORDER BY CASE WHEN conflict_check = 'pending' THEN 0 ELSE 1 END, "
+            "created_at, id LIMIT ?",
+            (
+                *_RECHECK_STATUSES,
+                *RECHECK_REASONS,
+                QUEUED,
+                self.clock() - STALE_PENDING_SECONDS,
+                limit + len(skipped),
+            ),
         )
         ids = [r[0] for r in rows if r[0] not in skipped][:limit]
         found = []
@@ -2404,6 +2474,7 @@ class Registry:
                 slots=_ForegroundGate(),
                 refused="yielded",
                 db_call=asyncio.to_thread,
+                timeout=RECHECK_JUDGE_TIMEOUT_SECONDS,
             )
         if reason == "yielded":
             # Verdicts from a cut-short record are judged again on the next pass.
@@ -2547,18 +2618,35 @@ class Registry:
         Keep and supersede clear this session. Defer leaves the conflict in
         the list with ``answer`` ``defer`` and ``unresolved`` true, so push
         and PR creation stay blocked while the session continues editing.
-        Another session's answer does not clear this one.
+        Another session's answer does not clear this one. ``pending_checks``
+        names this session's live records whose conflict check the background
+        recheck has not finished yet; a conflict it finds appears here later.
+        ``unfinished_checks`` names records whose judging stopped without a
+        full verdict (``partial``, ``failed`` or ``not_run``, with the reason),
+        so a caller can tell a clean check from one that gave up.
         """
         session = str(session or "").strip()
         if not session:
             raise RegistryError("session is required")
         conflicts = []
+        pending = []
+        unfinished = []
         rows = self._select_visible(
             access,
             f"session = ? AND {_LIVE}",
             (session,),
         )
         for obj in rows:
+            if obj["conflict_check"] == "pending":
+                pending.append(obj["id"])
+            elif obj["conflict_check"] in ("partial", "failed", "not_run"):
+                unfinished.append(
+                    {
+                        "object_id": obj["id"],
+                        "conflict_check": obj["conflict_check"],
+                        "reason": self.conflict_check_reason(obj["id"]),
+                    }
+                )
             answer = self._answer(obj["id"], session)
             if answer is not None and answer["choice"] in ("keep", "supersede"):
                 continue
@@ -2580,7 +2668,13 @@ class Registry:
                         "answer": None if answer is None else answer["choice"],
                     }
                 )
-        return {"session": session, "unresolved": bool(conflicts), "conflicts": conflicts}
+        return {
+            "session": session,
+            "unresolved": bool(conflicts),
+            "conflicts": conflicts,
+            "pending_checks": pending,
+            "unfinished_checks": unfinished,
+        }
 
     def conflict_prompt_counts(self) -> dict:
         """Judge prompts per session, and the keep / supersede / defer split."""

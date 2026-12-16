@@ -8,6 +8,7 @@ Fork-owned package (see ``FORK.md``). Upstream Mira touches it only through
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
@@ -248,16 +249,51 @@ async def _recheck_conflicts_once() -> dict | None:
     return await registry.recheck_conflicts()
 
 
+# A pass that yielded to a write or search tries again this soon.
+RECHECK_YIELD_RETRY_SECONDS = 5.0
+# The running loop's wake-up, set by a decision write that queued its check.
+_recheck_wake: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+
+
+def wake_recheck() -> None:
+    """Run the conflict recheck now. Safe from any thread; a no-op without a loop."""
+    state = _recheck_wake
+    if state is None:
+        return
+    loop, event = state
+    with contextlib.suppress(RuntimeError):  # the loop already closed
+        loop.call_soon_threadsafe(event.set)
+
+
 async def _recheck_conflicts_loop(interval: float = RECHECK_INTERVAL_SECONDS) -> None:
-    """Re-judge skipped or cut-short decision conflict checks every ``interval``."""
-    while True:
-        try:
-            await _recheck_conflicts_once()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Registry conflict recheck failed: %s", exc)
-        await asyncio.sleep(interval)
+    """Re-judge queued, skipped or cut-short decision conflict checks.
+
+    A pass runs every ``interval``, as soon as a write queues its check, and
+    again shortly after a pass that yielded to foreground work.
+    """
+    global _recheck_wake
+    event = asyncio.Event()
+    _recheck_wake = (asyncio.get_running_loop(), event)
+    try:
+        while True:
+            event.clear()
+            wait = interval
+            try:
+                counts = await _recheck_conflicts_once()
+                if counts and counts.get("yielded"):
+                    wait = min(interval, RECHECK_YIELD_RETRY_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Registry conflict recheck failed: %s", exc)
+            try:
+                async with asyncio.timeout(wait):
+                    await event.wait()
+            except TimeoutError:
+                pass
+    finally:
+        if _recheck_wake is not None and _recheck_wake[1] is event:
+            _recheck_wake = None
 
 
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:

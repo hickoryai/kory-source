@@ -141,6 +141,13 @@ CREATE TABLE IF NOT EXISTS auto_review_seat_owners (
 # A seat worker's claim on one call. Each poll renews the claims of the calls
 # that worker still runs, so a worker that stops polling loses them.
 WORK_LEASE_SECONDS = 30.0
+# A standalone answer that arrived after its caller left is kept this long past
+# its deadline: longer than the conflict recheck's one-hour backoff plus its
+# 5-minute interval, so the retry can reuse it. A live caller reads its answer
+# within one poll, so an answer still here ``LATE_ANSWER_GRACE_SECONDS`` after
+# its deadline has no caller left.
+LATE_ANSWER_KEEP_SECONDS = 7200.0
+LATE_ANSWER_GRACE_SECONDS = 10.0
 # Polls that name no worker share this identity.
 LEGACY_WORKER = "legacy"
 _CLAIM_ATTEMPTS = 8
@@ -1120,8 +1127,9 @@ class AutoReviewStore:
         with self._cursor() as cur:
             if not request_id:
                 cur.execute(
-                    "DELETE FROM auto_review_work WHERE request_id = '' AND deadline_at < ?",
-                    (now - WORK_LEASE_SECONDS,),
+                    "DELETE FROM auto_review_work WHERE request_id = '' AND ("
+                    "(state <> 'answered' AND deadline_at < ?) OR deadline_at < ?)",
+                    (now - WORK_LEASE_SECONDS, now - LATE_ANSWER_KEEP_SECONDS),
                 )
             cur.execute(
                 f"INSERT INTO auto_review_work ({_WORK_COLUMNS}) VALUES "
@@ -1144,6 +1152,32 @@ class AutoReviewStore:
     def delete_standalone_work(self, work_id: str) -> None:
         with self._cursor() as cur:
             cur.execute("DELETE FROM auto_review_work WHERE id = ? AND request_id = ''", (work_id,))
+
+    def take_late_answer(self, prompt: str, model: str) -> AutoReviewWork | None:
+        """Claim and delete a standalone answer that arrived after its caller left.
+
+        A decision write stops waiting before a slow worker answers. Its call
+        stays open until its own deadline, so the answer is kept. The next
+        caller with the same prompt and model takes it instead of asking again.
+        The prompt carries both statements, so an edited record never matches.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT {_WORK_COLUMNS} FROM auto_review_work WHERE request_id = '' "
+                "AND state = 'answered' AND close = 0 AND deadline_at < ? "
+                "AND model = ? AND prompt = ? ORDER BY created_at DESC, id LIMIT 1",
+                (time.time() - LATE_ANSWER_GRACE_SECONDS, model, prompt),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            work = AutoReviewWork(*row)
+            cur.execute(
+                "DELETE FROM auto_review_work WHERE id = ? AND request_id = '' "
+                "AND state = 'answered'",
+                (work.id,),
+            )
+            return work if cur.rowcount == 1 else None
 
     def work_for_request(self, request_id: str) -> list[AutoReviewWork]:
         """Seat calls for one head, oldest first."""
