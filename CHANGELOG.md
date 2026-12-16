@@ -294,6 +294,29 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   batches after deploy; until it first completes, searches scan as before.
   Results and their order are unchanged.
 
+- **The writer of a record still cannot answer its conflict (HAI-15674).** An
+  agent's record stores no author, so `resolve_conflict` now also refuses the
+  token subject that wrote the record, read from its `registry_write`
+  revision. The import-named session owner may still answer. An agent's
+  author and decider are cleared after its caller fields are copied.
+- **A conflict check that left out a person's matching records says so
+  (HAI-15674).** Live explicit_human records past the candidate cap that
+  share words with the new decision now count as left out, so the check is
+  saved `partial` with reason `candidate_limit`, not `done`.
+- **The conflict check no longer reads every person's record text
+  (HAI-15674).** Word overlap is ranked from the decision word index that
+  searches read (`registry_search_words`, migration 020), which returns ids and
+  counts only. Full rows are read for the winners alone, all in one read
+  snapshot, and the check never writes. A person's record the caller may read
+  that the index has not reached at its current version (copied by the table
+  split or written by an older release) never ranks on its old words and counts
+  once as left out, so the check is saved `partial` until the registry jobs
+  index it. Ranking is one statement however long the decision is. An
+  identifier such as `get_acl` is looked up by all of its parts. A run of more
+  than 48 letters and digits with no underscore, such as a digest, is not in
+  the index and cannot match. On a synthetic Postgres database with 250,000
+  records, 50,000 of them people's, the lookup takes about 0.35 s at p50 and
+  0.39 s at p95, down from 1.7 s and 1.9 s.
 - **Decision authors read as a name, never a session id (HAI-15623).** A
   person's record from a session-history import now names the session's
   owner (the admitted subject), and an agent's own write stores no name: every

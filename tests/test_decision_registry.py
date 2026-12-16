@@ -155,6 +155,15 @@ async def test_caller_confidence_and_provenance_are_ignored(reg):
     assert set(out["ignored_fields"]) == {"confidence", "status", "decided_by", "pr", "realization"}
 
 
+async def test_an_agent_cannot_name_another_author_through_its_fields(reg):
+    out = await reg.put_object(claim(author=OTHER_HUMAN.sub, decided_by=OTHER_HUMAN.sub), AGENT)
+    obj = reg.get(out["object"]["id"])
+    assert (obj["author"], obj["decided_by"]) == ("", "")
+    assert {"author", "decided_by"} <= set(out["ignored_fields"])
+    # The person it tried to name can still answer the record's conflict.
+    assert reg._wrote_record(OTHER_HUMAN, obj) is False
+
+
 def test_every_persons_record_outranks_every_agents_record():
     """Only a human author at the explicit_human tier gets the person weight."""
     realizations = ("stated", "in_progress", "submitted", "merged", "merged_with_conflict")
@@ -613,6 +622,20 @@ async def test_resolve_conflict_keep_and_supersede(reg):
     assert (won["status"], won["decided_by"]) == ("recorded", OTHER_HUMAN.sub)
     assert reg.get(existing["id"])["status"] == "superseded"
     assert [o["id"] for o in reg.chain(b["id"])] == [existing["id"], b["id"]]
+
+
+async def test_the_writer_of_an_agent_record_cannot_resolve_its_conflict(reg):
+    await approved(reg, branch="feat/old")
+    a = (await reg.put_object(claim(body="only admins may edit"), AGENT))["object"]
+    assert reg.get(a["id"])["author"] == ""
+    with pytest.raises(Forbidden):
+        reg.resolve_conflict(a["id"], "keep", AGENT)
+    # A person token whose subject is the writing agent's is still the writer.
+    with pytest.raises(Forbidden, match="author"):
+        reg.resolve_conflict(a["id"], "keep", Actor("human", AGENT.sub))
+    assert reg.get(a["id"])["status"] == "recorded"
+    kept = reg.resolve_conflict(a["id"], "keep", OTHER_HUMAN)
+    assert kept["status"] == "retired"
 
 
 async def test_an_agent_record_supersedes_an_agent_record_at_once(reg):
