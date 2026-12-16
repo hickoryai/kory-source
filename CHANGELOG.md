@@ -8,6 +8,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The session record relabel report says why it left each record alone.**
+  `reattribute` now lists the records it checked and kept a person's
+  (`kept_human`, with the rule and quote that kept them), the records it
+  skipped because someone acted on them (`reviewed_skip`), and the person's
+  records whose stored session has no transcript in the bundle, so they were
+  never checked (`not_in_bundle`). Which records it relabels is unchanged.
+- **Skipped decision conflict checks run again.** Every 5 minutes, a background
+  pass judges again the decisions whose write-time check was skipped for
+  capacity, timed out, or failed on the model. It runs only when judging is
+  already turned on, never uses a decision write's judge capacity, and stops as
+  soon as a write or a decision search is running. The reason a check did not
+  finish is now stored with the record (migration 018). A check turned off with
+  `disabled`, or one that hit the candidate limit, is not retried.
 - **Edit a Work ticket as raw markdown.** A ticket's page has an Edit button
   for its title and description. Work filed in Kory Source saves here. A ticket
   copied from Linear saves to Linear first and is stored here only once Linear
@@ -220,8 +233,23 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without `merged_at`, or a merge recorded before this, still moves its own
   matched claims but not the ticket's other decisions (`no_merge_time`). A PR
   a decision got by following one ticket no longer counts as a second PR on
-  another ticket that records it. The repair report lists tickets without a
-  PR and with several PRs per `repo`.
+  another ticket that records it, and another ticket's merge never retargets a
+  decision already tied to a different PR (`other_pull_request`). The repair
+  report lists tickets without a PR and with several PRs per `repo`.
+- **Decision authors read as a name, never a session id (HAI-15623).** A
+  person's record from a session-history import now names the session's
+  owner (the admitted subject), and an agent's own write stores no name: every
+  reader shows the agent's label from its attribution rows, the same text the
+  Decisions list already showed, now also in MCP `who.name`, the registry page
+  and the review queue. A person record that stores no name, or only a session
+  id, reads "A person (name not recorded)". The session's owner can still answer
+  a conflict on their own session record from the dashboard.
+  `python -m mira.registry.session_history author-names [--apply]` repairs
+  stored records after `reattribute`: it changes only `author` and
+  `decided_by`, only where the value is that record's own session id, and
+  lists records whose owner it cannot find (`unresolved`) and values it cannot
+  place (`other`) without changing them. Without `--apply` it only reports. See
+  `docs/decision-history-import.md`.
 - **The plain wording backfill runs one at a time and ignores proxies.** Two
   overlapping `apply` runs, with or without `--from-start`, could send the same
   rows to the model. Each `apply` run now claims a private run lock beside its

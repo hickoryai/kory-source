@@ -679,6 +679,47 @@ longer starts with the cited revision), `quote_mismatch`, `no_evidence`, or
 `rule_unknown`. Those records are not changed. A second run reports
 `AFFECTED_ROWS` 0.
 
+The report says why every other person's record was left as it is:
+
+- `kept_human` lists each checked record the current rule still gives to a
+  person, with the rule (`human_origin`: the quote's event is logged
+  `origin: human` and no agent rule applies) and the `evidence_id` and
+  `quote_start` of the quote that decided it.
+- `reviewed_skip` lists each record a person or reviewer acted on since import.
+- `not_in_bundle` lists each person's record whose stored session has no
+  transcript in the bundle, with the session's system and path. Those records
+  were never checked; export a bundle that holds those sessions to check them.
+  Only sessions stored for `--user` are read.
+
+Each list has a matching count in `counts`.
+
+### Author names (HAI-15623)
+
+Before HAI-15623 a person's record from a session-history import stored the
+session's id as its `author` and `decided_by`, and an agent's own write stored
+its token's `sub`, which is its session id. New records name the session's
+owner, or for an agent's write nobody: readers show the agent's label from its
+attribution rows. `author-names` repairs stored records. Run it after
+`reattribute`:
+
+```bash
+# Dry run: counts by path, kind and outcome, and each change it would make.
+python -m mira.registry.session_history author-names
+# Apply, after the dry run is reviewed.
+python -m mira.registry.session_history author-names --apply
+```
+
+A value changes only when it is the record's own session id: the session a
+person's record was imported from (`session_import`, which becomes the
+admitted subject whose history the quote came from) or the agent token `sub`
+its registry write recorded (`agent_write`, which becomes empty). Each change
+is applied under the record's lock and touches only `author` and
+`decided_by`: no revision, no lifecycle version, and no change to who counts
+as a person or to the authority tier. `unresolved` lists each session record
+whose owner it cannot find; it keeps its value and reads "A person (name not
+recorded)". `other` lists every session-id value it cannot place; those are
+not changed. A second run reports `AFFECTED_ROWS` 0.
+
 ## AGENTS.md hard rules (HAI-14726)
 
 `mira.registry.agent_rules` mirrors hard rules written in `AGENTS.md` files

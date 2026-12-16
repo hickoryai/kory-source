@@ -26,6 +26,7 @@ import {
 import { useAuth } from "@/lib/auth"
 import { plainTitle } from "@/lib/decision-format"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
+import { decidedBy, whoOf } from "@/lib/who"
 
 function ago(epoch: number): string {
   const days = Math.floor((Date.now() / 1000 - epoch) / 86400)
@@ -82,7 +83,7 @@ function ObjectRow({
           {obj.title}
         </button>
         <p className="font-mono text-xs text-muted-foreground">
-          {obj.id} · {obj.author_kind} {obj.author}
+          {obj.id} · {whoOf(obj).name}
           {obj.model ? ` (${obj.model})` : ""} · {ago(obj.created_at)}
           {obj.branch ? ` · ${obj.repo}@${obj.branch}` : ""}
         </p>
@@ -281,7 +282,7 @@ function ObjectPanel({ objectId, onOpen }: { objectId: string; onOpen: (id: stri
               </>
             )}
             <p className="text-xs text-muted-foreground">
-              Decided by {obj.decided_by} · basis {obj.basis} · conflict check {obj.conflict_check}
+              Decided by {decidedBy(obj)} · basis {obj.basis} · conflict check {obj.conflict_check}
               {obj.status_reason ? ` · ${obj.status_reason}` : ""}
             </p>
             {obj.pr && (
