@@ -258,20 +258,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **Decisions follow only their own repository's pull request, dated by the
-  merge.** A merge in one repository no longer moves a decision on the same
-  ticket in another repository, so a CI key scoped to one repository cannot
-  change decisions elsewhere. The merge time used to tell which decisions a
-  merge built is now the source's (GitHub's `merged_at`, or the new optional
-  `merged_at` on `POST /api/registry/observe-merge` and `--merged-at` on
-  `mira registry observe-merge`), not when the event arrived: a decision
-  recorded between a merge and its late webhook stays as it is. A report
-  without `merged_at`, or a merge recorded before this, still moves its own
-  matched claims but not the ticket's other decisions (`no_merge_time`). A PR
-  a decision got by following one ticket no longer counts as a second PR on
-  another ticket that records it, and another ticket's merge never retargets a
-  decision already tied to a different PR (`other_pull_request`). The repair
-  report lists tickets without a PR and with several PRs per `repo`.
+- **Source questions leave the HTTP event loop available.** `ask_source_question`
+  moves database work off the HTTP event loop. Question work runs on a pool of
+  two threads with dedicated read-only connections. Excess questions return
+  `insufficient_evidence` when the workers are busy. A 25 s response deadline
+  also applies during a blocked query. At most 200 prior decisions are judged per
+  question. Incomplete coverage is named in `limits` and keeps the overall
+  verdict at `insufficient_evidence`. Import coverage is read only for
+  the asked repository. Each question logs its time per stage. The remaining
+  synchronous MCP writes (supersede, links, conflict resolution, work and
+  evidence updates) also left the event loop.
+- **A retried `put_decision` returns the stored record.** The key includes the
+  authenticated writer, decision content, destination, attachments, and source
+  evidence. Distinct decisions can cite the same quote. A readable retry returns
+  `existing: true` and the stored check status (migration 021).
+- **A blocked event loop is logged.** A probe warns with the delay and the MCP
+  tools in flight whenever the loop answers more than 1 s late.
+- **Decision search can find current text while postings catch up.** Ranked
+  search ignores older postings and reads current text for scoped decisions
+  whose index entry is stale or missing.
 
 - **A request refused at sign-in keeps its route name in the timing line
   (HAI-15684).** Newer FastAPI wraps each included router in a route with no
@@ -332,6 +337,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the index and cannot match. On a synthetic Postgres database with 250,000
   records, 50,000 of them people's, the lookup takes about 0.35 s at p50 and
   0.39 s at p95, down from 1.7 s and 1.9 s.
+- **Decisions follow only their own repository's pull request, dated by the
+  merge.** A merge in one repository no longer moves a decision on the same
+  ticket in another repository, so a CI key scoped to one repository cannot
+  change decisions elsewhere. The merge time used to tell which decisions a
+  merge built is now the source's (GitHub's `merged_at`, or the new optional
+  `merged_at` on `POST /api/registry/observe-merge` and `--merged-at` on
+  `mira registry observe-merge`), not when the event arrived: a decision
+  recorded between a merge and its late webhook stays as it is. A report
+  without `merged_at`, or a merge recorded before this, still moves its own
+  matched claims but not the ticket's other decisions (`no_merge_time`). A PR
+  a decision got by following one ticket no longer counts as a second PR on
+  another ticket that records it, and another ticket's merge never retargets a
+  decision already tied to a different PR (`other_pull_request`). The repair
+  report lists tickets without a PR and with several PRs per `repo`.
+
 - **Decision authors read as a name, never a session id (HAI-15623).** A
   person's record from a session-history import now names the session's
   owner (the admitted subject), and an agent's own write stores no name: every

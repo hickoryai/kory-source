@@ -431,9 +431,9 @@ class _DecisionReads:
     async def execute(self, name: str, args: dict[str, Any]) -> str:
         try:
             if name == "explain_pr_decisions":
-                payload: Any = await self._explain(args)
-            elif name == "search_decisions":
-                payload = self._search(args)
+                return json.dumps(await self._explain(args), default=str)
+            if name == "search_decisions":
+                payload: Any = self._search(args)
             elif name == "get_decision_chain":
                 payload = self._chain(args)
             elif name == "get_context":
@@ -460,7 +460,9 @@ class _DecisionReads:
             expected: str | None = self.head
         else:
             expected = sent if isinstance(sent, str) else str(sent)
-        return await QuestionService(self.registry).explain_pr_decisions(
+        return await QuestionService(
+            self.registry, present_answer=lambda reader, payload: present(reader.db, payload)
+        ).explain_pr_decisions(
             str(repo),
             int(number),
             self.access,

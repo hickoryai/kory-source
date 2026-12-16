@@ -352,14 +352,14 @@ class RegistryDB:
             raise DecisionSearchTimeout()
 
     @contextmanager
-    def search_reader(self, deadline: float) -> Iterator[RegistryDB]:
+    def search_reader(self, deadline: float, *, pooled: bool = True) -> Iterator[RegistryDB]:
         """A read-only connection with no access to the writer lock.
 
-        Connections come from a small pool, so a read does not wait to connect.
-        Each use gets its own deadline. A connection that raised is closed,
-        not reused.
+        Search and ID reads reuse idle connections. A caller with separate
+        admission slots can use an unpooled connection to leave those idle
+        readers available. Each use gets its own deadline.
         """
-        reader = self._checkout_reader(deadline)
+        reader = self._checkout_reader(deadline, pooled=pooled)
         healthy = False
         try:
             reader.wording_cache_key = self.wording_cache_key or self
@@ -378,12 +378,15 @@ class RegistryDB:
                 raise DecisionSearchTimeout() from exc
             raise
         finally:
-            self._checkin_reader(reader, healthy)
+            self._checkin_reader(reader, healthy and pooled)
 
-    def _checkout_reader(self, deadline: float) -> RegistryDB:
+    def _checkout_reader(self, deadline: float, *, pooled: bool) -> RegistryDB:
         while True:
-            with self._readers_lock:
-                reader, idle_since = self._readers.pop() if self._readers else (None, 0.0)
+            reader, idle_since = None, 0.0
+            if pooled:
+                with self._readers_lock:
+                    if self._readers:
+                        reader, idle_since = self._readers.pop()
             if reader is None:
                 try:
                     return RegistryDB(

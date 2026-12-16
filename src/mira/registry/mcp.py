@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import json
 import logging
@@ -843,7 +844,9 @@ async def _call_tool(
     if name == "ask_source_question":
         from mira.registry.questions import QuestionService
 
-        return await QuestionService(reg).ask(
+        answer = await QuestionService(
+            reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
+        ).ask(
             str(args.get("question") or ""),
             access,
             repo=args.get("repo") or None,
@@ -852,15 +855,19 @@ async def _call_tool(
             symbols=list(args.get("symbols") or []),
             as_of_commit=args.get("as_of_commit") or None,
         )
+        return _Presented(answer)
     if name == "explain_pr_decisions":
         from mira.registry.questions import QuestionService
 
-        return await QuestionService(reg).explain_pr_decisions(
+        answer = await QuestionService(
+            reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
+        ).explain_pr_decisions(
             str(args["repo"]),
             int(args["pr_number"]),
             access,
             expected_head_sha=args.get("expected_head_sha") or None,
         )
+        return _Presented(answer)
     if name == "put_decision":
         return await reg.put_object(args, actor, evidence=evidence, access=access)
     if name in _TEXT_CHECK_TOOLS:
@@ -885,36 +892,57 @@ async def _call_tool(
     if name == "get_pair_comparisons":
         return await asyncio.to_thread(get_pair_comparisons, reg, args.get("pairs"), access)
     if name == "save_pair_comparison":
-        return save_pair_comparison(reg, args, actor, access)
+        return await asyncio.to_thread(save_pair_comparison, reg, args, actor, access)
     if name == "supersede_decision":
-        return reg.supersede(args["new_id"], args["old_id"], actor, access, owner=evidence)
+        return await asyncio.to_thread(
+            functools.partial(
+                reg.supersede, args["new_id"], args["old_id"], actor, access, owner=evidence
+            )
+        )
     if name == "get_decision_chain":
         return await asyncio.to_thread(reg.chain, args["id"], access)
     if name == "link_anchor":
         anchor = {k: v for k, v in args.items() if k != "id"}
-        return reg.link_anchor(args["id"], anchor, actor, access, owner=evidence)
+        return await asyncio.to_thread(
+            functools.partial(reg.link_anchor, args["id"], anchor, actor, access, owner=evidence)
+        )
     if name == "get_context":
         return await asyncio.to_thread(_context, reg, args, access)
     if name == "resolve_conflict":
-        return reg.resolve_conflict(
-            args["id"], str(args.get("choice") or ""), actor, access, owner=evidence
+        return await asyncio.to_thread(
+            functools.partial(
+                reg.resolve_conflict,
+                args["id"],
+                str(args.get("choice") or ""),
+                actor,
+                access,
+                owner=evidence,
+            )
         )
     if name == "session_conflicts":
         return await asyncio.to_thread(
             reg.session_conflicts, str(args.get("session") or ""), access
         )
     if name == "conflict_prompt_counts":
-        return reg.conflict_prompt_counts()
+        return await asyncio.to_thread(reg.conflict_prompt_counts)
     if name == "put_work":
         if args.get("id"):
-            return reg.update_work(args["id"], args, actor, access)
+            return await asyncio.to_thread(reg.update_work, args["id"], args, actor, access)
         return await reg.put_work(args, actor)
     if name == "link_work":
-        return reg.link_work(
-            args["work_id"], args["target_id"], str(args["type"]), actor, access, owner=evidence
+        return await asyncio.to_thread(
+            functools.partial(
+                reg.link_work,
+                args["work_id"],
+                args["target_id"],
+                str(args["type"]),
+                actor,
+                access,
+                owner=evidence,
+            )
         )
     if name == "put_evidence":
-        return reg.put_evidence(args, actor, access)
+        return await asyncio.to_thread(reg.put_evidence, args, actor, access)
     raise RegistryError(f"unknown tool {name}")
 
 
@@ -922,11 +950,14 @@ def _present(payload: dict, actor: Actor) -> dict:
     """Every tool's output as the caller may read it: a person's hand-typed wording
     only for that person, or an agent whose token names them as its owner."""
     from mira.registry import get_registry
-    from mira.registry.wording import present, viewer_for_actor
 
     reg = get_registry()
     if reg is None:
         return payload
+    return _present_for(reg, payload, actor)
+
+
+def _present_for(reg: Any, payload: dict, actor: Actor) -> dict:
     shown = present(reg.db, json.loads(json.dumps(payload, default=str)), viewer_for_actor(actor))
     return _with_agent_names(reg, shown, actor)
 
@@ -1024,7 +1055,10 @@ async def _call_tool_reply(
             _reply_executor, _decision_page_reply, msg_id, value, limit
         )
     if isinstance(value, _Presented):
-        return _tool_success(msg_id, _shape(name, params.get("arguments") or {}, value.payload))
+        payload = value.payload
+        if name == "ask_source_question" and payload.get("kind") == "needs_context":
+            payload = await _with_matches(payload, args, actor)
+        return _tool_success(msg_id, _shape(name, args, payload))
     payload = value if isinstance(value, dict) else {"items": value}
     if name == "get_context":
         from mira.registry import freshness, get_registry
@@ -1035,8 +1069,6 @@ async def _call_tool_reply(
     if name != "list_missing_plain_summaries" and name not in _TEXT_CHECK_TOOLS:
         payload = await asyncio.to_thread(_present, payload, actor)
     payload = _shape(name, params.get("arguments") or {}, payload)
-    if name == "ask_source_question" and payload.get("kind") == "needs_context":
-        payload = await _with_matches(payload, params.get("arguments") or {}, actor)
     return _tool_success(msg_id, payload)
 
 

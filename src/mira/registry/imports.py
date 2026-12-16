@@ -257,8 +257,17 @@ class ImportRuns:
         )
         return self.get(run["run_id"])
 
-    def coverage(self, ctx: AccessContext | None, *, unfinished_stream: str = "") -> list[dict]:
-        """Runs in corpora the caller may read; nothing (not even a count) otherwise."""
+    def coverage(
+        self,
+        ctx: AccessContext | None,
+        *,
+        unfinished_stream: str = "",
+        streams: tuple[str, ...] = (),
+    ) -> list[dict]:
+        """Runs in corpora the caller may read; nothing (not even a count) otherwise.
+
+        ``streams`` keeps only those streams, read in SQL instead of every run.
+        """
         if ctx is None or not ctx.has_corpus:
             return []
         marks = ", ".join("?" for _ in ctx.corpus_ids)
@@ -267,6 +276,9 @@ class ImportRuns:
         if unfinished_stream:
             unfinished = "AND stream = ? AND status IN ('running', 'incomplete') "
             params += (unfinished_stream,)
+        if streams:
+            unfinished += f"AND stream IN ({', '.join('?' for _ in streams)}) "
+            params += tuple(streams)
         rows = self.db.execute(
             f"SELECT {', '.join(self._COLS)} FROM registry_import_runs WHERE corpus_id IN "
             f"({marks}) {unfinished}ORDER BY started_at DESC",
