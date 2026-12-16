@@ -229,6 +229,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A decision write never waits on the conflict judge (HAI-15659).** Worker
+  judgments take 11 s at the median and up to 25 s, but a write cut each one off
+  at 8 s, so only about 7% reached a verdict and writes took up to 20 s. A write
+  now returns within 2 s. It does not call a seat judge at all: it saves
+  `conflict_check: pending` with reason `queued` and wakes the background
+  recheck, which judges the record within seconds and records any conflict on
+  the decision. An in-process judge gets 1.5 s, and what it cannot finish is
+  queued the same way. The recheck takes queued records first and waits up to
+  45 s per judgment. A worker answer that arrives after the recheck stopped
+  waiting is kept instead of refused with `409`, and the next pass reuses it.
+  Read the decision again, or check the new `pending_checks` list in
+  `session_conflicts`, to see the verdict. Its new `unfinished_checks` list
+  names records whose judging gave up, so an empty conflict list is never
+  mistaken for a clean check. A write is queued only when the recheck can reach
+  a model, and the recheck also takes a write whose own save failed.
+
 - **Decision searches and reads by id answer within their budget (HAI-15663).**
   A word search now reads a word index (`registry_search_words`, migration 020)
   instead of scanning every decision's text. On a 40,000-decision synthetic

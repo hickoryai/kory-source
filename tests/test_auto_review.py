@@ -1464,6 +1464,67 @@ async def test_seat_transport_round_trip(db: AppDatabase) -> None:
     assert payload["conversation"] == {"id": "conv-1", "opened": True}
 
 
+async def _abandoned_standalone_call(store: AutoReviewStore, prompt: str, timeout: int) -> str:
+    """A standalone call whose caller stopped waiting, as a timed-out write judge does."""
+    transport = seat_transport(store)
+    body = {"prompt": prompt, "model": ROUTEABLE_MODEL, "timeout_seconds": timeout}
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(transport({"body": body}), timeout=0.3)
+    work = store.next_pending()
+    assert work is not None and work.prompt == prompt
+    return work.id
+
+
+async def test_late_standalone_answer_is_kept_and_reused(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HAI-15659: a worker answering after the write judge left is stored, not refused."""
+    import mira.auto_review.store as store_module
+
+    store = _store(db)
+    work_id = await _abandoned_standalone_call(store, "judge these", timeout=45)
+    assert store.get_work(work_id).state == "pending"
+    assert store.answer_work(work_id, text='{"relation": "none"}', actual_model=ROUTEABLE_MODEL)
+
+    # Inside the grace window a live caller might still read it.
+    assert store.take_late_answer("judge these", ROUTEABLE_MODEL) is None
+    monkeypatch.setattr(store_module, "LATE_ANSWER_GRACE_SECONDS", -60.0)
+    assert store.take_late_answer("other prompt", ROUTEABLE_MODEL) is None
+    assert store.take_late_answer("judge these", "other/model") is None
+
+    body = {"prompt": "judge these", "model": ROUTEABLE_MODEL, "timeout_seconds": 45}
+    payload = await asyncio.wait_for(seat_transport(store)({"body": body}), timeout=1)
+    assert payload == {"text": '{"relation": "none"}', "actual_model": ROUTEABLE_MODEL}
+    # Reused once, then gone, and no new call was queued for a worker.
+    assert store.get_work(work_id) is None
+    assert store.next_pending() is None
+
+
+async def test_standalone_answer_after_its_deadline_is_still_refused(db: AppDatabase) -> None:
+    store = _store(db)
+    work_id = await _abandoned_standalone_call(store, "judge these", timeout=45)
+    with store._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_work SET deadline_at = ? WHERE id = ?", (time.time() - 1, work_id)
+        )
+    assert not store.answer_work(work_id, text="late", actual_model=ROUTEABLE_MODEL)
+
+
+async def test_queue_cleanup_keeps_late_answers_for_the_recheck(db: AppDatabase) -> None:
+    store = _store(db)
+    answered = store.create_work("", prompt="a", model=ROUTEABLE_MODEL, timeout_seconds=1)
+    assert store.answer_work(answered, text="kept", actual_model=ROUTEABLE_MODEL)
+    abandoned = store.create_work("", prompt="b", model=ROUTEABLE_MODEL, timeout_seconds=1)
+    with store._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_work SET deadline_at = ? WHERE id IN (?, ?)",
+            (time.time() - 600, answered, abandoned),
+        )
+    store.create_work("", prompt="c", model=ROUTEABLE_MODEL, timeout_seconds=1)
+    assert store.get_work(answered) is not None
+    assert store.get_work(abandoned) is None
+
+
 async def test_post_review_pins_commit_and_comment_event() -> None:
     provider = GitHubProvider.__new__(GitHubProvider)
 
