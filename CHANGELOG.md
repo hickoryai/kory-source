@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Every request writes a route timing line.** The server prints one JSON
+  line to stdout per HTTP request (`event` `route_timing`, with `route` as the
+  route template, `method`, `status_class`, `outcome` and `duration_ms`), so a
+  log-based metric can time each dashboard API route and alert on slow ones.
+  Static assets and `/health` are not logged. No setting, endpoint or token is
+  needed, and the line never changes a response. See "Route timing log" in the
+  README.
 - **The session record relabel report says why it left each record alone.**
   `reattribute` now lists the records it checked and kept a person's
   (`kept_human`, with the rule and quote that kept them), the records it
@@ -234,6 +241,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   waiting is kept instead of refused with `409`, and the next pass reuses it.
   Read the decision again, or check the new `pending_checks` list in
   `session_conflicts`, to see the verdict.
+
+- **Decision searches and reads by id answer within their budget (HAI-15663).**
+  A word search now reads a word index (`registry_search_words`, migration 020)
+  instead of scanning every decision's text. On a 40,000-decision synthetic
+  corpus a 14-word search went from 5.0 seconds (timed out) to 0.7. Reads by
+  id (`get_live_decisions` with `ids`) and searches now use their own pooled
+  read connections and threads. They no longer wait behind writes, imports,
+  split passes or agent-network calls on the shared registry connection, and
+  they no longer take the heavy-call slots that questions use. Reads by id
+  have a three-second budget. The registry jobs backfill the index in short
+  batches after deploy; until it first completes, searches scan as before.
+  Results and their order are unchanged.
 
 - **Decision authors read as a name, never a session id (HAI-15623).** A
   person's record from a session-history import now names the session's

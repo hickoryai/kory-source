@@ -33,6 +33,7 @@ from mira.exceptions import LLMError
 from mira.registry import access as _access
 from mira.registry import decision_evidence
 from mira.registry import search_rank as _search_rank
+from mira.registry import search_words as _search_words
 from mira.registry import split as _split
 from mira.registry import tables as _tables
 from mira.registry import wording as _wording
@@ -179,6 +180,22 @@ _JUDGE_ERROR_REASONS = {
     "kory_empty_response": "unreadable_answer",
     "codex_empty_response": "unreadable_answer",
 }
+
+
+def _search_words_readable(viewer: _wording.Viewer | None) -> tuple[str, list[str]]:
+    """SQL true for a decision whose original wording this viewer may read.
+
+    The same rule as the word predicate of ``Registry._search_where``.
+    """
+    if viewer is None:
+        return "1 = 1", []
+    mine = sorted(viewer.identities)
+    typist = f"typed_by IN ({', '.join('?' for _ in mine)})" if mine else "1 = 0"
+    return (
+        "(wording_source IN ('bot_steering', 'prompt_answer') "
+        f"OR (wording_source = 'hand_typed' AND {typist}))",
+        mine,
+    )
 
 
 async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
@@ -809,6 +826,9 @@ class Registry:
         else:
             sets = ", ".join(f"{c} = ?" for c in cols[1:])
             self.db.execute(f"UPDATE {name} SET {sets} WHERE id = ?", [*values[1:], obj["id"]])
+        if obj["kind"] == "decision":
+            # The word index commits with the write that changed the text.
+            _search_words.reindex(self.db, [obj["id"]])
         return obj
 
     def _blank(self, kind: str, actor: Actor, *, object_id: str = "") -> dict:
@@ -4279,12 +4299,17 @@ class Registry:
                 "tickets": tickets,
                 "session": session,
             }
-            built = self._search_where(query, **scope)
+            # With the word index ready, words are matched there; the scope
+            # (visibility, status, repo, tickets) is the same SQL without words.
+            indexed = bool(terms) and _search_words.ready(self.db)
+            built = self._search_where("" if indexed else query, **scope)
             candidates = []
             if built is not None:
                 where, params, order, order_params, _ = built
                 # Compute the cursor's ordered IDs from a coherent snapshot.
-                if terms:
+                if indexed:
+                    candidates = self._indexed_ranked_ids(terms, where, params, viewer)
+                elif terms:
                     candidates = self._ranked_ids(
                         terms, where, [*params, *order_params], order, scope, viewer
                     )
@@ -4343,6 +4368,47 @@ class Registry:
             view,
             [ranks[row["id"]] for row in records],
         )
+
+    def _indexed_ranked_ids(
+        self,
+        terms: list[str],
+        where: str,
+        params: list,
+        viewer: _wording.Viewer | None,
+    ) -> list[str]:
+        """Candidate ids in relevance order, matched in the word index.
+
+        The same ranking as :meth:`_ranked_ids`, over the same readable text:
+        the index returns, for each of the best-matching decisions, the words
+        that start with a query stem, which is all the ranking reads.
+        """
+        readable, readable_params = _search_words_readable(viewer)
+        timer = _search_words.Timer()
+        found = _search_words.candidates(
+            self.db, terms, where, params, readable, readable_params, _search_rank.CANDIDATE_CAP
+        )
+        timer.mark("candidates")
+        rows = [
+            _search_rank.Candidate(
+                id=row["id"],
+                title=" ".join(row["title_words"]),
+                text=" ".join(row["words"]),
+                person=row["person"],
+                confidence=row["confidence"],
+                created_at=row["created_at"],
+            )
+            for row in found
+        ]
+        counted = self.db.execute(
+            f"SELECT COUNT(*) FROM registry_decisions WHERE {where}",  # noqa: S608
+            params,
+        )
+        timer.mark("count")
+        total = int(counted[0][0]) if counted else len(rows)
+        ranked = _search_rank.rank(rows, terms, total)
+        timer.mark("rank")
+        timer.log(terms=len(terms), candidates=len(rows), ranked=len(ranked), total=total)
+        return ranked
 
     def _ranked_ids(
         self,

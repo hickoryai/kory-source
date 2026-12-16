@@ -63,7 +63,21 @@ LEDGER_CHECKSUMS: dict[tuple[int, str], str] = {
 logger = logging.getLogger(__name__)
 
 
-STEPS: dict[int, Callable[[Any], None]] = {}
+def _search_words_on_empty(db: Any) -> None:
+    """A registry with no records yet has a complete word index (migration 020).
+
+    Every later write indexes itself, so searches use the index at once. A
+    registry with records leaves this to the registry jobs' backfill.
+    """
+    from mira.registry import search_words
+
+    for table in ("registry_decisions", "registry_objects"):
+        if db.execute(f"SELECT 1 FROM {table} LIMIT 1"):  # noqa: S608 - fixed names
+            return
+    search_words.mark_ready(db, 0.0)
+
+
+STEPS: dict[int, Callable[[Any], None]] = {20: _search_words_on_empty}
 _FILE = re.compile(r"^(?P<version>\d{3})_(?P<name>[a-z0-9_]+)\.sql$")
 
 
