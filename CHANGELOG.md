@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Every request writes a route timing line.** The server prints one JSON
+  line to stdout per HTTP request (`event` `route_timing`, with `route` as the
+  route template, `method`, `status_class`, `outcome` and `duration_ms`), so a
+  log-based metric can time each dashboard API route and alert on slow ones.
+  Static assets and `/health` are not logged. No setting, endpoint or token is
+  needed, and the line never changes a response. See "Route timing log" in the
+  README.
 - **The session record relabel report says why it left each record alone.**
   `reattribute` now lists the records it checked and kept a person's
   (`kept_human`, with the rule and quote that kept them), the records it

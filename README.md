@@ -299,6 +299,31 @@ changes that MySQL cannot run in one transaction are applied one statement at
 a time and are safe to rerun after an interrupted startup. The one-off
 `review-feedback repair` tool reads Postgres only.
 
+### Route timing log
+
+The server writes one JSON line to stdout for each HTTP request it answers, so
+a log pipeline can build a request-duration metric without an agent, endpoint
+or token. Cloud Logging, for example, reads the line as `jsonPayload`:
+
+```json
+{"event":"route_timing","route":"/api/registry/work/{work_id}","method":"GET","status_class":"2xx","outcome":"ok","duration_ms":12.4}
+```
+
+| Field | Value |
+| --- | --- |
+| `event` | Always `route_timing`. Filter on it. |
+| `route` | The matched route template, never the raw path, query or ids, also for a request that sign-in refuses before it reaches the route. The single-page app's catch-all is `spa_shell`, and a path no route matches is `unmatched`. |
+| `method` | The HTTP method, or `OTHER` for a nonstandard one. |
+| `status_class` | `1xx` to `5xx`. A request that raised, or that sent no response, is `5xx`. |
+| `outcome` | `ok`, `client_error`, `server_error`, `exception` (unhandled, still raised), or `disconnected` (the client left first). |
+| `duration_ms` | A number: milliseconds from the request arriving to the response finishing. |
+
+Static assets (`/assets/*`) and `/health` are not logged. The line is always
+written and cannot change a response; a failed write is dropped. Pages of the
+dashboard itself render in the browser, so a page's wait shows up as the API
+routes it calls. The field set above is a contract: a log-based metric that
+reads it must change with it.
+
 ### Automatic review throughput
 
 Automatic reviews have no concurrency cap. The service starts every queued
