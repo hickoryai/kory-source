@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import ExitStack
 
 import pytest
 
@@ -17,6 +18,7 @@ from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
 from mira.registry.service import Registry
 from tests import registry_policy as rp
+from tests.server_db import BACKENDS, fresh_database
 from tests.test_import_provenance import _session_run, _store_quote
 
 AGENT = Actor("agent", "writer", "example/model")
@@ -312,17 +314,52 @@ def test_only_unindexed_records_the_caller_may_read_count(reg):
     assert reg.conflict_candidates(obj, rp.reader()) == ([], 1)
 
 
-def test_a_decision_with_more_words_than_one_statement_binds(reg, monkeypatch):
+def test_a_decision_with_more_words_than_any_driver_binds(reg):
     humans = _over_cap(reg)
-    _human(reg, "Use tabs in the build scripts always.", "tabs")
     obj = reg._blank("decision", AGENT)
-    filler = " ".join(f"zq{i:05d}" for i in range(2000))
+    filler = " ".join(f"zq{i:05d}" for i in range(40_000))
     obj.update(title=CONTRADICTS["title"], body=f"{CONTRADICTS['body']} {filler}")
-    chunked = reg.conflict_candidates(obj, rp.reader())
-    monkeypatch.setattr(svc, "_WORD_MATCH_BINDS", 10_000)
-    assert reg.conflict_candidates(obj, rp.reader()) == chunked
-    ranked, remainder = chunked
+    seen = _statements(reg)
+    ranked, remainder = reg.conflict_candidates(obj, rp.reader())
     assert len(ranked) == MAX_CANDIDATES and remainder == len(humans) - MAX_CANDIDATES
+    # One ranking statement, whatever the length.
+    assert len([sql for sql in seen if "COUNT(*) OVER ()" in sql]) == 1
+
+
+def test_identifier_parts_match_even_when_short(reg):
+    human_id = _human(reg, "Never call get_acl from the request path.", "acl")
+    obj = reg._blank("decision", AGENT)
+    obj.update(title="Cache get_acl", body="")
+    assert [c["id"] for c in reg.conflict_candidates(obj, rp.reader())[0]] == [human_id]
+    long_id = "load_" + "_".join(["segment"] * 7)  # 60 characters, parts under 48
+    other = _human(reg, f"Keep {long_id} out of startup.", "long")
+    obj.update(title=f"Call {long_id} at startup", body="")
+    assert other in [c["id"] for c in reg.conflict_candidates(obj, rp.reader())[0]]
+
+
+def test_a_stale_record_counts_once_and_not_when_already_seen(reg):
+    stale = _human(reg)
+    reg.db.execute(
+        "UPDATE registry_decisions SET updated_at = updated_at + 1 WHERE id = ?", (stale,)
+    )
+    mine = svc._words(f"{CONTRADICTS['title']} {CONTRADICTS['body']}")
+    assert reg._human_word_candidates(mine, set(), 0, rp.reader()) == ([], 1)
+    assert reg._human_word_candidates(mine, set(), 3, rp.reader()) == ([], 1)
+    assert reg._human_word_candidates(mine, {stale}, 0, rp.reader()) == ([], 0)
+
+
+def test_many_stale_records_rank_by_version_instead(reg, monkeypatch):
+    monkeypatch.setattr(svc, "_STALE_WORD_IDS", 1)
+    current = _human(reg, "Export the payments ledger weekly.", "weekly")
+    stale = [_human(reg, identity=f"s{i}") for i in range(3)]
+    for oid in stale:
+        reg.db.execute(
+            "UPDATE registry_decisions SET updated_at = updated_at + 1 WHERE id = ?", (oid,)
+        )
+    obj = reg._blank("decision", AGENT)
+    obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
+    ranked, remainder = reg.conflict_candidates(obj, rp.reader())
+    assert [c["id"] for c in ranked] == [current] and remainder == len(stale)
 
 
 def test_a_stale_winner_gives_its_slot_to_a_current_record(reg):
@@ -336,3 +373,39 @@ def test_a_stale_winner_gives_its_slot_to_a_current_record(reg):
     )
     ranked, remainder = reg.conflict_candidates(obj, rp.reader())
     assert [c["id"] for c in ranked] == [current] and remainder == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_ranking_and_winners_read_one_snapshot(backend, tmp_path, monkeypatch):
+    with ExitStack() as stack:
+        connection = (
+            {"path": str(tmp_path / "registry.db")}
+            if backend == "sqlite"
+            else {"url": stack.enter_context(fresh_database(backend))}
+        )
+        stack.enter_context(rp.policy())
+        reg = Registry(RegistryDB(**connection), judge=None, clock=lambda: 1.7e9)
+        stack.callback(reg.db.close)
+        other = Registry(RegistryDB(**connection), judge=None, clock=lambda: 1.7e9)
+        stack.callback(other.db.close)
+        human_id = _human(reg)
+        title = reg.get(human_id)["title"]
+        obj = reg._blank("decision", AGENT)
+        obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
+        real = Registry._stale_word_ids
+
+        def then_an_old_release_edits(self, *args):
+            found = real(self, *args)
+            # Committed on another connection between the stale check and ranking.
+            other.db.execute(
+                "UPDATE registry_decisions SET title = ?, body = ?, "
+                "updated_at = updated_at + 1 WHERE id = ?",
+                ("Use tabs in the build scripts", "Always.", human_id),
+            )
+            return found
+
+        monkeypatch.setattr(Registry, "_stale_word_ids", then_an_old_release_edits)
+        ranked, remainder = reg.conflict_candidates(obj, rp.reader())
+        # The winner is the version its indexed words came from, not the later edit.
+        assert [(c["id"], c["title"]) for c in ranked] == [(human_id, title)]
+        assert remainder == 0

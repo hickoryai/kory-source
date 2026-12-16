@@ -12,6 +12,9 @@ live records, ``H`` of them at the explicit_human tier, then times
 index, migration 020) until the index is ready, then
 ``Registry.conflict_candidates`` for new agent
 decisions with no anchor and no concept, so only the word-overlap paths run.
+Each timed call is the whole lookup: the stale-record check, the ranking
+statement and the winners' row reads. The script then prints ``EXPLAIN`` for
+each word-index statement one representative call issued, with its binds.
 Every id and text is generated.
 """
 
@@ -132,15 +135,28 @@ def main() -> None:
             f"p95={p95:.3f}s max={times[-1]:.3f}s candidates={sorted(sizes)} "
             f"cap={MAX_CANDIDATES} budget={_WRITE_CHECK_SECONDS}s"
         )
-        plan = db.execute(
-            "EXPLAIN SELECT w.object_id, COUNT(*) OVER () FROM registry_search_words w "
-            "JOIN (SELECT id, confidence FROM registry_decisions "
-            "WHERE status = 'recorded' AND authority_tier = 'explicit_human') d "
-            "ON d.id = w.object_id WHERE w.word IN (?, ?, ?) AND w.original > 0 "
-            "GROUP BY w.object_id, d.confidence ORDER BY COUNT(*) DESC LIMIT 8",
-            tuple(_WORDS[:3]),
-        )
-        print("plan:", " | ".join(row[0].strip() for row in plan))
+        # EXPLAIN the statements one representative call issues, with its binds.
+        issued: list[tuple[str, tuple]] = []
+        real = db.execute
+
+        def capture(sql, params=()):
+            issued.append((sql, tuple(params)))
+            return real(sql, params)
+
+        obj = reg._blank("decision", agent)
+        obj.update(title=f"{_WORDS[0]} {_WORDS[1]} change", body=f"Turn the {_WORDS[2]} on.")
+        db.execute = capture
+        try:
+            reg.conflict_candidates(obj, access)
+        finally:
+            db.execute = real
+        for sql, params in issued:
+            if sql.lstrip().upper().startswith("SELECT") and (
+                search_words.WORDS in sql or search_words.DOCS in sql
+            ):
+                plan = db.execute(f"EXPLAIN {sql}", params)
+                print("statement:", " ".join(sql.split())[:300])
+                print("plan:", " | ".join(row[0].strip() for row in plan))
     finally:
         db.close()
 
