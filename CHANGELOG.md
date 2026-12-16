@@ -269,9 +269,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   synchronous MCP writes (supersede, links, conflict resolution, work and
   evidence updates) also left the event loop.
 - **A retried `put_decision` returns the stored record.** The key includes the
-  authenticated writer and destination along with the kind, session, source and
-  quote. A readable retry returns `existing: true` and the stored check status
-  (migration 021). Writes without a quote are unchanged.
+  authenticated writer, decision content, destination, attachments, and source
+  evidence. Distinct decisions can cite the same quote. A readable retry returns
+  `existing: true` and the stored check status (migration 021).
 - **A blocked event loop is logged.** A probe warns with the delay and the MCP
   tools in flight whenever the loop answers more than 1 s late.
 - **Decision search can find current text while postings catch up.** Ranked

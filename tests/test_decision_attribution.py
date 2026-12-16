@@ -576,12 +576,37 @@ async def test_a_different_quote_source_or_session_is_a_new_write(reg):
     other_quote = await reg.put_object(
         claim(quote="A different quote entirely.", source=SOURCE), AGENT, access=rp.reader()
     )
-    other_source = await _put(reg, source_url="https://example.test/other")
+    other_source = await reg.put_object(
+        claim(quote=OWNER_WORDS, source=f"session:{CHILD}#in-2"), AGENT, access=rp.reader()
+    )
     other_session = await _put(reg, session="child-0002")
-    ids = {r["object"]["id"] for r in (base, other_quote, other_session)}
-    assert len(ids) == 3
-    # source wins over source_url in the key, so this one is the same write.
-    assert other_source["object"]["id"] == base["object"]["id"]
+    ids = {r["object"]["id"] for r in (base, other_quote, other_source, other_session)}
+    assert len(ids) == 4
+
+
+async def test_distinct_and_corrected_decisions_can_reuse_a_quote(reg):
+    ev = evidence(chain((CHILD, "in-1", OWNER_WORDS)))
+
+    async def record(**changes):
+        return await reg.put_object(
+            claim(quote=OWNER_WORDS, source=SOURCE, **changes),
+            AGENT,
+            evidence=ev,
+            access=rp.reader(),
+        )
+
+    first = await record()
+    distinct = await record(title="Record rejected alternatives")
+    correction = {"body": "Record the decision after its scope is confirmed."}
+    corrected = await record(**correction)
+    assert len({r["object"]["id"] for r in (first, distinct, corrected)}) == 3
+    assert all("existing" not in r for r in (first, distinct, corrected))
+    assert distinct["object"]["title"] == "Record rejected alternatives"
+    assert corrected["object"]["body"] == correction["body"]
+    assert all(r["object"]["author_kind"] == "human" for r in (first, distinct, corrected))
+    retry = await record(**correction)
+    assert retry["existing"] and retry["object"]["id"] == corrected["object"]["id"]
+    assert _count(reg) == 3
 
 
 async def test_a_write_without_a_quote_is_never_deduplicated(reg):
