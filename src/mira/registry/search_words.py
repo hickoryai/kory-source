@@ -24,7 +24,8 @@ Every write of a decision's text reindexes it in the same transaction. The
 registry jobs index rows nothing reindexed (rows copied by the table split,
 rows an older release wrote during a rolling deploy) by comparing
 ``registry_search_docs.updated_at`` with the decision's. Until the first full
-pass completes, searches use the former scan (:func:`ready`).
+pass completes, searches use the former scan (:func:`ready`). After that,
+searches read current text for any rows that still need indexing.
 """
 
 from __future__ import annotations
@@ -32,13 +33,18 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from heapq import nsmallest
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 WORDS = "registry_search_words"
 DOCS = "registry_search_docs"
+_CURRENT_DOC = (
+    f"SELECT 1 FROM {DOCS} s WHERE s.object_id = registry_decisions.id "
+    "AND s.updated_at = registry_decisions.updated_at"
+)
 # State row in ``registry_split_state`` once every decision has been indexed.
 READY = "search_words_ready_at"
 # Longer tokens (digests, encoded blobs) are not words anyone searches for.
@@ -251,11 +257,13 @@ def candidates(
         "SELECT m.object_id, COUNT(DISTINCT m.term) AS hits "
         f"FROM ({union}) m JOIN registry_decisions ON registry_decisions.id = m.object_id "  # noqa: S608
         f"WHERE (m.plain > 0 OR (m.original > 0 AND ({readable}))) AND ({where}) "
+        f"AND EXISTS ({_CURRENT_DOC}) "
         "GROUP BY m.object_id ORDER BY hits DESC, MAX(registry_decisions.confidence) DESC, "
         "MAX(registry_decisions.created_at) DESC, m.object_id LIMIT ?",
         [*branch_params, *readable_params, *params, cap],
     )
-    ids = [r[0] for r in top]
+    hits = dict(top)
+    ids = list(hits)
     found: dict[str, dict] = {}
     ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in terms)
     range_params = [v for term in terms for v in word_range(term)]
@@ -273,6 +281,7 @@ def candidates(
                 "person": a_kind == "human" and tier == "explicit_human",
                 "confidence": float(confidence or 0),
                 "created_at": float(created_at or 0),
+                "hits": hits[rid],
                 "title_words": [],
                 "words": [],
             }
@@ -290,4 +299,60 @@ def candidates(
                 row["words"].append(word)
             if original == 2 or plain == 2:
                 row["title_words"].append(word)
-    return [found[i] for i in ids if i in found]
+    # The index and the fallback are disjoint and read in the same snapshot.
+    # Apply the candidate cap across both so stale postings cannot crowd out
+    # stronger current matches or influence the final rank.
+    dirty = _unindexed_matches(db, terms, where, params, readable, readable_params)
+    return nsmallest(
+        cap,
+        (*found.values(), *nsmallest(cap, dirty, key=_candidate_order)),
+        key=_candidate_order,
+    )
+
+
+def _candidate_order(row: dict) -> tuple:
+    return (-row["hits"], -row["confidence"], -row["created_at"], row["id"])
+
+
+def _unindexed_matches(
+    db: Any,
+    terms: Sequence[str],
+    where: str,
+    params: Sequence[Any],
+    readable: str,
+    readable_params: Sequence[Any],
+) -> Iterator[dict]:
+    after = ""
+    while True:
+        rows = db.execute(
+            f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END, author_kind, "  # noqa: S608
+            "authority_tier, confidence, created_at, title, summary, body, plain_title, "
+            "plain_summary FROM registry_decisions "
+            f"WHERE id > ? AND ({where}) AND NOT EXISTS ({_CURRENT_DOC}) ORDER BY id LIMIT ?",
+            [*readable_params, after, *params, _BATCH],
+        )
+        for rid, may_read, author, tier, confidence, created, title, summary, body, pt, ps in rows:
+            db.check_search_deadline()
+            if not may_read:
+                title = summary = body = ""
+            words, title_words, hits = [], [], set()
+            for word, (original, plain) in word_parts(title, summary, body, pt, ps).items():
+                stems = {term for term in terms if word.startswith(term)}
+                if stems:
+                    hits.update(stems)
+                    words.append(word)
+                    if original == 2 or plain == 2:
+                        title_words.append(word)
+            if hits:
+                yield {
+                    "id": rid,
+                    "person": author == "human" and tier == "explicit_human",
+                    "confidence": float(confidence or 0),
+                    "created_at": float(created or 0),
+                    "hits": len(hits),
+                    "title_words": title_words,
+                    "words": words,
+                }
+        if len(rows) < _BATCH:
+            return
+        after = rows[-1][0]

@@ -9,12 +9,14 @@ import asyncio
 import hashlib
 import json
 import time
+from contextlib import ExitStack
 
 import jwt
 import pytest
 
 from mira.registry import Actor, set_registry
 from mira.registry import attribution as attr
+from mira.registry.access import DENIED
 from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import (
     CLAIM,
@@ -24,10 +26,12 @@ from mira.registry.decision_evidence import (
     quoted_spans,
     trusted_evidence,
 )
+from mira.registry.model import NotFound
 from mira.registry.prompt import registry_rule
 from mira.registry.provenance import ProvenanceStore, SourceRevision
 from mira.registry.service import Registry
 from tests import registry_policy as rp
+from tests.server_db import BACKENDS, fresh_database
 
 REPO = "example/widget"
 AGENT = Actor("agent", "child-session-token", "model-x")
@@ -499,11 +503,6 @@ def test_an_imported_claim_takes_the_author_its_source_states(reg):
 
 
 # ── retried writes (HAI-15663) ─────────────────────────────────────────
-# Production, 2026-12-16: clients timed out at 30 s on writes the server then
-# stored, and their retries stored a second copy (dec_d542b70872a4 and
-# dec_9f0839ebf37d). A write is the same write when its kind, session, source
-# and quote match.
-
 SOURCE = f"session:{CHILD}#in-1"
 
 
@@ -525,10 +524,51 @@ async def test_a_retried_write_returns_the_first_record(reg):
     assert _count(reg) == 1
 
 
-async def test_concurrent_retries_store_one_record(reg):
-    results = await asyncio.gather(*(_put(reg) for _ in range(4)))
-    assert len({r["object"]["id"] for r in results}) == 1
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_concurrent_retries_store_one_record(backend, tmp_path):
+    with ExitStack() as stack:
+        connection = (
+            {"path": str(tmp_path / "registry.db")}
+            if backend == "sqlite"
+            else {"url": stack.enter_context(fresh_database(backend))}
+        )
+        stack.enter_context(rp.policy())
+        first = Registry(RegistryDB(**connection))
+        stack.callback(first.db.close)
+        other = Registry(RegistryDB(**connection))
+        stack.callback(other.db.close)
+        results = await asyncio.gather(_put(first), _put(other), _put(first), _put(other))
+        assert len({r["object"]["id"] for r in results}) == 1
+        assert _count(first) == 1
+
+
+async def test_a_retry_must_still_be_visible_to_the_writer(reg):
+    first = await _put(reg)
+    object_id = first["object"]["id"]
+    reg.db.execute(
+        "UPDATE registry_decisions SET corpus_id = ? WHERE id = ?", (rp.CORPUS, object_id)
+    )
+    with pytest.raises(NotFound):
+        await reg.put_object(claim(quote=OWNER_WORDS, source=SOURCE), AGENT, access=DENIED)
+    retry = await _put(reg)
+    assert retry["existing"] and retry["object"]["id"] == object_id
     assert _count(reg) == 1
+
+
+async def test_spoofed_session_and_source_cannot_replay_another_writers_record(reg):
+    first = await _put(reg)
+    other_actor = Actor("agent", "another-token")
+    other = await _put(reg, other_actor)
+    other_destination = await _put(reg, repo="example/other")
+    assert len({result["object"]["id"] for result in (first, other, other_destination)}) == 3
+    assert "existing" not in other and "existing" not in other_destination
+    for actor, result in ((AGENT, first), (other_actor, other)):
+        rows = reg.db.execute(
+            "SELECT original_identity FROM registry_attributions "
+            "WHERE object_id = ? AND role = 'decision_author'",
+            (result["object"]["id"],),
+        )
+        assert rows == [(actor.sub,)]
 
 
 async def test_a_different_quote_source_or_session_is_a_new_write(reg):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from mira import loop_lag
-from mira.registry import Actor, questions, set_registry
+from mira.registry import Actor, mcp, questions, set_registry
 from mira.registry.access import AccessDenied
 from mira.registry.attribution import github_account
 from mira.registry.db import RegistryDB
@@ -293,6 +294,14 @@ async def test_incomplete_import_coverage_forbids_a_global_no_override(reg, worl
     out = await _explain(reg)
     assert out["verdict"] == "insufficient_evidence"
     assert any("not complete" in limit for limit in out["limits"])
+
+
+async def test_partial_coverage_preserves_findings_without_a_complete_verdict(reg, world):
+    reg.supersede(world["N"], world["D"], HUMAN, rp.reader())
+    reg.db.execute("UPDATE registry_import_runs SET status = 'incomplete'")
+    out = await _explain(reg)
+    assert out["verdict"] == "insufficient_evidence"
+    assert _finding(out, world["D"])["verdict"] == "confirmed_supersession"
 
 
 async def test_renamed_file_matches_the_old_anchor(reg, world):
@@ -849,10 +858,6 @@ async def test_a_source_question_reports_the_agent_record_as_an_agents(reg, worl
 
 
 # ── the event loop (HAI-15663) ─────────────────────────────────────────
-# Production, 2026-12-16 05:15-05:45Z: questions about a large PR ran their
-# synchronous database work on the HTTP event loop for 89-260 s. Every other
-# request on the instance waited, and slow requests finished in bursts of
-# 70-110 when the question returned.
 
 
 async def _max_lag(task: asyncio.Future, interval: float = 0.02) -> float:
@@ -904,6 +909,54 @@ async def test_a_question_past_its_budget_is_insufficient_evidence(reg, world, m
     out = await _explain(reg)
     assert out["verdict"] == "insufficient_evidence"
     assert "budget at graph" in out["limits"][0]
+
+
+async def test_blocked_question_workers_do_not_delay_decision_reads(reg, world, monkeypatch):
+    monkeypatch.setattr(questions, "QUESTION_SECONDS", 0.5)
+    loop = asyncio.get_running_loop()
+    arrived = asyncio.Queue()
+    release = threading.Event()
+    record = reg.get(world["D"])
+    record["plain_title"] = "Session expiration policy"
+    reg._write(record)
+
+    def blocked(reader, *_args, **_kwargs):
+        loop.call_soon_threadsafe(arrived.put_nowait, reader.db)
+        assert release.wait(5)
+        reader.db.check_search_deadline()
+        raise AssertionError("released before the question deadline")
+
+    monkeypatch.setattr(questions, "walk", blocked)
+    access = rp.reader()
+    svc = QuestionService(reg, snapshot=snapshot())
+    pr = asyncio.create_task(_explain(reg))
+    history = asyncio.create_task(svc.ask("why?", access, repo=REPO, paths=["src/app/auth.py"]))
+    try:
+        readers = [await asyncio.wait_for(arrived.get(), 2) for _ in range(2)]
+        assert len(set(readers)) == 2
+        assert all(reader is not reg.db and not reader.can_write for reader in readers)
+        pr_answer, history_answer = await asyncio.wait_for(asyncio.gather(pr, history), 1)
+        for answer in (pr_answer, history_answer):
+            assert answer["verdict"] == "insufficient_evidence"
+            assert "budget at graph" in answer["limits"][0]
+            assert not answer["citations"]
+
+        extra = await _explain(reg)
+        assert extra["verdict"] == "insufficient_evidence"
+        assert "workers are busy" in extra["limits"][0]
+
+        actor = Actor("human", rp.READER_SUB)
+        page, by_id = await asyncio.gather(
+            mcp._bounded_decision_search(
+                reg, {"query": "expiration"}, actor, access, grouped=False
+            ),
+            mcp._bounded_id_read(reg, {"ids": [world["D"]]}, actor, access),
+        )
+        assert any(item["id"] == world["D"] for item in page.payload["items"])
+        assert by_id.payload["omitted_count"] == 0
+    finally:
+        release.set()
+        await asyncio.gather(pr, history, return_exceptions=True)
 
 
 async def test_a_snapshot_past_the_budget_is_insufficient_evidence(reg, world, monkeypatch):

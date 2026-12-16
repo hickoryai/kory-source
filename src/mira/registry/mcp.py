@@ -844,7 +844,9 @@ async def _call_tool(
     if name == "ask_source_question":
         from mira.registry.questions import QuestionService
 
-        return await QuestionService(reg).ask(
+        answer = await QuestionService(
+            reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
+        ).ask(
             str(args.get("question") or ""),
             access,
             repo=args.get("repo") or None,
@@ -853,15 +855,19 @@ async def _call_tool(
             symbols=list(args.get("symbols") or []),
             as_of_commit=args.get("as_of_commit") or None,
         )
+        return _Presented(answer)
     if name == "explain_pr_decisions":
         from mira.registry.questions import QuestionService
 
-        return await QuestionService(reg).explain_pr_decisions(
+        answer = await QuestionService(
+            reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
+        ).explain_pr_decisions(
             str(args["repo"]),
             int(args["pr_number"]),
             access,
             expected_head_sha=args.get("expected_head_sha") or None,
         )
+        return _Presented(answer)
     if name == "put_decision":
         return await reg.put_object(args, actor, evidence=evidence, access=access)
     if name in _TEXT_CHECK_TOOLS:
@@ -944,11 +950,14 @@ def _present(payload: dict, actor: Actor) -> dict:
     """Every tool's output as the caller may read it: a person's hand-typed wording
     only for that person, or an agent whose token names them as its owner."""
     from mira.registry import get_registry
-    from mira.registry.wording import present, viewer_for_actor
 
     reg = get_registry()
     if reg is None:
         return payload
+    return _present_for(reg, payload, actor)
+
+
+def _present_for(reg: Any, payload: dict, actor: Actor) -> dict:
     shown = present(reg.db, json.loads(json.dumps(payload, default=str)), viewer_for_actor(actor))
     return _with_agent_names(reg, shown, actor)
 
@@ -1046,7 +1055,10 @@ async def _call_tool_reply(
             _reply_executor, _decision_page_reply, msg_id, value, limit
         )
     if isinstance(value, _Presented):
-        return _tool_success(msg_id, _shape(name, params.get("arguments") or {}, value.payload))
+        payload = value.payload
+        if name == "ask_source_question" and payload.get("kind") == "needs_context":
+            payload = await _with_matches(payload, args, actor)
+        return _tool_success(msg_id, _shape(name, args, payload))
     payload = value if isinstance(value, dict) else {"items": value}
     if name == "get_context":
         from mira.registry import freshness, get_registry
@@ -1057,8 +1069,6 @@ async def _call_tool_reply(
     if name != "list_missing_plain_summaries" and name not in _TEXT_CHECK_TOOLS:
         payload = await asyncio.to_thread(_present, payload, actor)
     payload = _shape(name, params.get("arguments") or {}, payload)
-    if name == "ask_source_question" and payload.get("kind") == "needs_context":
-        payload = await _with_matches(payload, params.get("arguments") or {}, actor)
     return _tool_success(msg_id, payload)
 
 

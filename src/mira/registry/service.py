@@ -210,17 +210,29 @@ async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
     )
 
 
-def _write_key(kind: str, fields: dict, obj: dict) -> str:
+def _write_key(kind: str, fields: dict, obj: dict, actor: Actor) -> str:
     """The idempotency key of a claim write, or ``""`` when it quotes nothing.
 
-    The same kind, session, source and quote is the same write retried: the
-    client that timed out on the first call never saw its answer.
+    Deduplicate a session/source/quote within the authenticated writer and
+    destination. The submitted session and source are not proof of identity.
     """
     quote = str(fields.get("quote") or "").strip()
     if not quote:
         return ""
     source = str(fields.get("source") or fields.get("source_url") or "").strip()
-    value = [kind, str(obj.get("session") or "").strip(), source, quote]
+    value = [
+        actor.kind,
+        actor.sub,
+        actor.owner,
+        actor.client,
+        actor.session,
+        kind,
+        obj["scope"],
+        obj["repo"].lower(),
+        str(obj["session"]).strip(),
+        source,
+        quote,
+    ]
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
@@ -1523,25 +1535,23 @@ class Registry:
             raise RegistryError(f"a {kind} needs both session and branch")
         if obj["basis"] not in _CALLER_BASES:
             raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
-        key = _write_key(kind, fields, obj) if kind in CLAIM_KINDS else ""
+        key = _write_key(kind, fields, obj, actor) if kind in CLAIM_KINDS else ""
         if not key:
             return self._store_new(kind, fields, actor, evidence, access, obj), ignored, False
-        # The connection lock serializes this block, so two retries of one
-        # write cannot both miss the key.
+        # Claim the key and save the decision and its provenance atomically.
+        # The unique key also serializes competing writes on other connections.
         with self.db.transaction():
-            rows = self.db.execute(
-                "SELECT object_id FROM registry_write_keys WHERE key_sha256 = ?", (key,)
-            )
-            prior = self._get_direct(rows[0][0]) if rows else None
-            if prior is not None:
-                return prior, ignored, True
-            stored_obj = self._store_new(kind, fields, actor, evidence, access, obj)
-            self.db.execute(
+            claimed = self.db.execute_rowcount(
                 "INSERT INTO registry_write_keys (key_sha256, object_id, created_at) "
-                "VALUES (?, ?, ?) ON CONFLICT (key_sha256) DO UPDATE SET "
-                "object_id = excluded.object_id, created_at = excluded.created_at",
-                (key, stored_obj["id"], time.time()),
+                "VALUES (?, ?, ?) ON CONFLICT (key_sha256) DO NOTHING",
+                (key, obj["id"], time.time()),
             )
+            if not claimed:
+                [(object_id,)] = self.db.execute(
+                    "SELECT object_id FROM registry_write_keys WHERE key_sha256 = ?", (key,)
+                )
+                return self.get_visible(object_id, access), ignored, True
+            stored_obj = self._store_new(kind, fields, actor, evidence, access, obj)
         return stored_obj, ignored, False
 
     def _store_new(
@@ -4328,8 +4338,8 @@ class Registry:
         return rows[:limit_n], len(rows) > limit_n
 
     @contextmanager
-    def decision_search_reader(self, deadline: float) -> Iterator[Registry]:
-        with self.db.search_reader(deadline) as db:
+    def decision_search_reader(self, deadline: float, *, pooled: bool = True) -> Iterator[Registry]:
+        with self.db.search_reader(deadline, pooled=pooled) as db:
             yield Registry(db, anchor_lookup=self.anchor_lookup, clock=self.clock)
 
     def decision_search_page(

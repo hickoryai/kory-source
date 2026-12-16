@@ -42,17 +42,18 @@ is the same uniform denial for every PR.
 from __future__ import annotations
 
 import asyncio
-import functools
 import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from typing import Any, TypeVar
+from threading import BoundedSemaphore
+from typing import Any
 
 from mira.registry import access as _access
 from mira.registry.access import AccessContext, AccessDenied
+from mira.registry.db import DecisionSearchTimeout
 from mira.registry.history_graph import walk
 from mira.registry.imports import ImportRuns
 from mira.registry.model import CLAIM_KINDS, LIVE_STATUSES, NotFound, RegistryError
@@ -94,10 +95,12 @@ logger = logging.getLogger(__name__)
 QUESTION_SECONDS = 25.0
 # Prior decisions judged per PR. ``history_graph.walk`` keeps 200 nodes as well.
 MAX_START_DECISIONS = 200
-# Questions run here, off the event loop. Two at once: each is database-bound.
-_question_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="question")
-
-_T = TypeVar("_T")
+# Questions get neither the decision read workers nor their database connections.
+_QUESTION_CONCURRENCY = 2
+_question_executor = ThreadPoolExecutor(
+    max_workers=_QUESTION_CONCURRENCY, thread_name_prefix="question"
+)
+_question_slots = BoundedSemaphore(_QUESTION_CONCURRENCY)
 
 
 class QuestionTimeout(Exception):
@@ -114,7 +117,7 @@ class _Budget:
     def __init__(self, seconds: float) -> None:
         self.started = time.monotonic()
         self.deadline = self.started + seconds
-        self.seconds = seconds
+        self.stage = "snapshot"
         self.stages: dict[str, float] = {}
         self._mark = self.started
 
@@ -122,6 +125,7 @@ class _Budget:
         return max(0.0, self.deadline - time.monotonic())
 
     def check(self, stage: str) -> None:
+        self.stage = stage
         if time.monotonic() > self.deadline:
             raise QuestionTimeout(stage)
 
@@ -133,14 +137,8 @@ class _Budget:
 
     def summary(self) -> str:
         total = time.monotonic() - self.started
-        parts = ", ".join(f"{k} {v:.2f}s" for k, v in self.stages.items())
+        parts = ", ".join(f"{k} {v:.2f}s" for k, v in self.stages.copy().items())
         return f"{total:.2f}s ({parts})"
-
-
-async def _off_loop(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
-    """Run ``fn`` on the question pool with this call's context (access policy)."""
-    call = functools.partial(copy_context().run, fn, *args, **kwargs)
-    return await asyncio.get_running_loop().run_in_executor(_question_executor, call)
 
 
 class CitationError(RegistryError):
@@ -193,10 +191,48 @@ async def default_snapshot(repo: str, number: int) -> dict:
 
 
 class QuestionService:
-    def __init__(self, registry: Any, *, snapshot: SnapshotSource | None = None) -> None:
+    def __init__(
+        self,
+        registry: Any,
+        *,
+        snapshot: SnapshotSource | None = None,
+        present_answer: Callable[[Any, dict], dict] | None = None,
+    ) -> None:
         self.registry = registry
         self.store = ProvenanceStore(registry)
         self.snapshot = snapshot or default_snapshot
+        self.present_answer = present_answer
+
+    async def _off_loop(self, budget: _Budget, answer: Callable[[QuestionService], dict]) -> dict:
+        budget.check("worker admission")
+        if not _question_slots.acquire(blocking=False):
+            raise QuestionTimeout("worker admission (all question workers are busy)")
+
+        def work() -> dict:
+            budget.check("database connection")
+            with self.registry.decision_search_reader(budget.deadline, pooled=False) as reader:
+                result = answer(QuestionService(reader))
+                if self.present_answer is not None:
+                    budget.check("presentation")
+                    result = self.present_answer(reader, result)
+                    budget.done("presentation")
+                return result
+
+        try:
+            future = _question_executor.submit(copy_context().run, work)
+        except BaseException:
+            _question_slots.release()
+            raise
+        # A timed-out caller cannot stop a running thread. Keep its slot until
+        # the worker exits so retries never build an executor queue.
+        future.add_done_callback(lambda _: _question_slots.release())
+        try:
+            async with asyncio.timeout(budget.remaining()):
+                result = await asyncio.wrap_future(future)
+            budget.check(budget.stage)
+            return result
+        except (TimeoutError, DecisionSearchTimeout) as exc:
+            raise QuestionTimeout(budget.stage) from exc
 
     # ── entry points ──────────────────────────────────────────────────
 
@@ -226,15 +262,17 @@ class QuestionService:
         if (paths or symbols) and repo:
             budget = _Budget(QUESTION_SECONDS)
             try:
-                return await _off_loop(
-                    self.decision_history,
-                    repo,
-                    paths or [],
-                    symbols or [],
-                    access,
-                    question=question,
-                    as_of_commit=as_of_commit,
-                    budget=budget,
+                return await self._off_loop(
+                    budget,
+                    lambda service: service.decision_history(
+                        repo,
+                        paths or [],
+                        symbols or [],
+                        access,
+                        question=question,
+                        as_of_commit=as_of_commit,
+                        budget=budget,
+                    ),
                 )
             except QuestionTimeout as exc:
                 logger.warning("Source question timed out: %s", budget.summary())
@@ -266,8 +304,11 @@ class QuestionService:
             return self._insufficient(repo, pr_number, f"PR snapshot unavailable: {exc}")
         try:
             budget.done("snapshot")
-            answer = await _off_loop(
-                self._explain_snapshot, repo, pr_number, access, snap, expected_head_sha, budget
+            answer = await self._off_loop(
+                budget,
+                lambda service: service._explain_snapshot(
+                    repo, pr_number, access, snap, expected_head_sha, budget
+                ),
             )
         except QuestionTimeout as exc:
             logger.warning("Source question timed out: %s", budget.summary())
@@ -305,8 +346,10 @@ class QuestionService:
             {f["filename"] for f in files}
             | {f["previous_filename"] for f in files if f.get("previous_filename")}
         )
+        budget.check("anchored")
         prior, anchored = self._anchored(repo, paths, access)
         budget.done("anchored")
+        budget.check("stated")
         stated, stale_stated, import_limit = self._stated_in_pr(repo, pr_number, snap, access)
         if import_limit:
             revision_limits.append(import_limit)
@@ -324,8 +367,10 @@ class QuestionService:
                 "were examined, so narrow the question with paths or symbols"
             )
             prior = {oid: prior[oid] for oid in keep[:MAX_START_DECISIONS]}
+        budget.check("graph")
         graph = walk(self.registry, sorted({*prior, *stated}), access)
         budget.done("graph")
+        budget.check("coverage")
         # A retired, superseded or rejected record no longer holds. It stays a
         # finding only when an edge ties it to a decision this PR states, so a
         # supersession by this PR is still explained.
@@ -345,6 +390,7 @@ class QuestionService:
         coverage = self._coverage(repo, access)
         if not coverage["github_complete"]:
             limits.append("GitHub history import for this repository is not complete")
+        budget.done("coverage")
         receipts: dict[str, dict] = {}
         findings = []
         for oid, info in prior.items():
@@ -352,8 +398,9 @@ class QuestionService:
             findings.append(self._judge(oid, info, stated, graph, anchored, access, receipts))
         budget.done("judge")
         findings.sort(key=lambda f: (_RANK[f["verdict"]], f["decision"]["id"]))
-        verdict = self._overall(findings, limits + revision_limits, bool(revision_limits))
+        verdict = self._overall(findings, limits + revision_limits)
         limits = revision_limits + limits
+        budget.check("citations")
         citations = self._citations(
             [f["decision"]["id"] for f in findings] + sorted(stated), access
         )
@@ -398,6 +445,7 @@ class QuestionService:
     ) -> dict:
         self._require(access)
         budget = budget or _Budget(QUESTION_SECONDS)
+        budget.check("anchored")
         prior, _ = self._anchored(repo, paths, access, symbols)
         budget.done("anchored")
         limits: list[str] = []
@@ -407,13 +455,14 @@ class QuestionService:
                 f"{MAX_START_DECISIONS} were examined, so narrow the paths or symbols"
             )
             prior = {oid: prior[oid] for oid in sorted(prior)[:MAX_START_DECISIONS]}
+        budget.check("graph")
         graph = walk(self.registry, sorted(prior), access)
         budget.done("graph")
         limits += graph["truncated"]
         if graph["hidden_links"]:
             limits.append("some related decisions are outside your readable corpus")
         ids = list(graph["history_order"])
-        verdict = "insufficient_evidence" if not ids else "history"
+        verdict = "insufficient_evidence" if not ids or limits else "history"
         if as_of_commit:
             # Not supported yet: the registry answers about its current state, so
             # presenting that as the history at a past commit would be false proof.
@@ -423,6 +472,7 @@ class QuestionService:
                 f"as_of_commit {as_of_commit[:12]} is not supported: these are current "
                 "registry records, not proof of what held at that commit",
             )
+        budget.check("citations")
         answer = {
             "kind": "decision_history",
             "question": question,
@@ -445,7 +495,7 @@ class QuestionService:
     @staticmethod
     def _timeout_limit(stage: str) -> str:
         return (
-            f"the question ran past its {QUESTION_SECONDS:.0f}s budget at {stage}; "
+            f"the question could not finish within its {QUESTION_SECONDS:.0f}s budget at {stage}; "
             "narrow it with paths or symbols, or ask again"
         )
 
@@ -491,7 +541,7 @@ class QuestionService:
             "citations": {},
             "read_only": True,
         }
-        answer["narrative"] = render_narrative(answer, self._public_titles(answer))
+        answer["narrative"] = render_narrative(answer, {})
         return answer
 
     def _anchored(
@@ -830,15 +880,15 @@ class QuestionService:
         }
 
     @staticmethod
-    def _overall(findings: list[dict], limits: list[str], revision_unbound: bool = False) -> str:
-        """Strongest finding, but never affirmative on evidence not bound to the head."""
-        if revision_unbound:
+    def _overall(findings: list[dict], limits: list[str]) -> str:
+        """A complete verdict needs coverage. Individual findings remain visible."""
+        if limits:
             return "insufficient_evidence"
         if not findings:
-            return "insufficient_evidence" if limits else "no_supported_override_found"
+            return "no_supported_override_found"
         best = min(findings, key=lambda f: _RANK[f["verdict"]])["verdict"]
-        if best == "no_supported_override_found" and (
-            limits or any(f["verdict"] == "insufficient_evidence" for f in findings)
+        if best == "no_supported_override_found" and any(
+            f["verdict"] == "insufficient_evidence" for f in findings
         ):
             return "insufficient_evidence"
         return best

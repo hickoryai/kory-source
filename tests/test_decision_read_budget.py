@@ -151,6 +151,10 @@ def test_the_registry_jobs_index_rows_written_without_the_index(backend, tmp_pat
             ("Zebra crossings get a release audit", ids["release"]),
         )
         assert search_words.pending(reg.db, 10) == [ids["release"]]
+        assert ids["release"] in _search("zebra")
+        reg.db.execute(f"DELETE FROM {search_words.WORDS} WHERE object_id = ?", (ids["release"],))
+        reg.db.execute(f"DELETE FROM {search_words.DOCS} WHERE object_id = ?", (ids["release"],))
+        assert ids["release"] in _search("zebra")
         assert search_words.catch_up(reg.db)["indexed"] == 1
         assert ids["release"] in _search("zebra")
 
@@ -207,6 +211,35 @@ def test_a_twelve_word_search_answers_within_its_budget(big_reg):
     assert reg.db.execute("SELECT COUNT(*) FROM registry_decisions")[0][0] >= CORPUS_SIZE
     assert len(LONG_QUERY.split()) >= 12
     assert _worst(lambda: _search(LONG_QUERY, limit=10)) < SEARCH_BUDGET
+
+
+def test_current_text_is_searchable_with_stale_or_missing_postings_at_corpus_size(big_reg):
+    reg, ids = big_reg
+    stale, missing = ids["release"], ids["gate"]
+    original = {object_id: reg.get(object_id) for object_id in (stale, missing)}
+    before = _search("audit image", limit=10)
+    assert stale in before
+    try:
+        reg.db.execute(
+            "UPDATE registry_decisions SET plain_title = ?, plain_summary = '', "
+            "updated_at = updated_at + 1 WHERE id = ?",
+            ("Zebra quokka migration", stale),
+        )
+        reg.db.execute(
+            "UPDATE registry_decisions SET plain_title = ? WHERE id = ?",
+            ("Zebra quokka migration", missing),
+        )
+        reg.db.execute(f"DELETE FROM {search_words.WORDS} WHERE object_id = ?", (missing,))
+        reg.db.execute(f"DELETE FROM {search_words.DOCS} WHERE object_id = ?", (missing,))
+
+        def search():
+            assert set(_search("zebra quokka migration")) == {stale, missing}
+
+        assert _worst(search) < SEARCH_BUDGET
+        assert stale not in _search("audit image", limit=10)
+    finally:
+        for row in original.values():
+            reg._write(row)
 
 
 def test_a_ticket_filtered_read_answers_within_its_budget(big_reg):

@@ -258,24 +258,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **A source question no longer stalls every other call (HAI-15663).** In
-  production on 2026-12-16, `ask_source_question` about a large PR ran its
-  database work on the HTTP event loop for 89-260 s and grew memory by up to
-  3.8 GiB. Every request on the instance waited, and slow requests finished in
-  bursts of 70-110 when it returned. Question work now runs on its own pool of
-  two threads, inside a 25 s budget that ends in `insufficient_evidence` and
-  names the stage it stopped at. At most 200 prior decisions are judged per
-  question; a larger set is named in `limits`. Import coverage is read only for
+- **Source questions leave the HTTP event loop available.** `ask_source_question`
+  moves database work off the HTTP event loop. Question work runs on a pool of
+  two threads with dedicated read-only connections. Excess questions return
+  `insufficient_evidence` when the workers are busy. A 25 s response deadline
+  also applies during a blocked query. At most 200 prior decisions are judged per
+  question. Incomplete coverage is named in `limits` and keeps the overall
+  verdict at `insufficient_evidence`. Import coverage is read only for
   the asked repository. Each question logs its time per stage. The remaining
   synchronous MCP writes (supersede, links, conflict resolution, work and
   evidence updates) also left the event loop.
-- **A retried `put_decision` returns the stored record.** A write with the same
-  kind, session, source and quote as a stored one returns that record with
-  `existing: true` and runs no second conflict check (migration 021). Writes
-  without a quote are unchanged. Records stored before this release keep their
-  duplicates.
+- **A retried `put_decision` returns the stored record.** The key includes the
+  authenticated writer and destination along with the kind, session, source and
+  quote. A readable retry returns `existing: true` and the stored check status
+  (migration 021). Writes without a quote are unchanged.
 - **A blocked event loop is logged.** A probe warns with the delay and the MCP
   tools in flight whenever the loop answers more than 1 s late.
+- **Decision search can find current text while postings catch up.** Ranked
+  search ignores older postings and reads current text for scoped decisions
+  whose index entry is stale or missing.
 
 - **A request refused at sign-in keeps its route name in the timing line
   (HAI-15684).** Newer FastAPI wraps each included router in a route with no
