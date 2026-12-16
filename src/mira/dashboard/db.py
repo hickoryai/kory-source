@@ -496,6 +496,9 @@ CREATE TABLE IF NOT EXISTS custom_edges (
 _RELATIONSHIPS_IMPORTED = "relationships_imported"
 
 SESSION_DURATION = 86400 * 7  # 7 days
+# How often an IAP user's last sign-in time is rewritten. IAP verifies every
+# request, so this bounds the writes to one per user per interval.
+IAP_SEEN_SECONDS = 600
 
 
 @dataclass
@@ -996,6 +999,43 @@ class AppDatabase:
                     raise
         return None
 
+    def iap_user(self, subject: str, email: str, is_admin: bool) -> User | None:
+        """Resolve an IAP-verified Google account on each request.
+
+        IAP's Google account ID is the Google ``sub``, so it binds and resolves
+        exactly as :meth:`google_user` does. A returning account whose admin flag
+        is current and whose last sign-in was recorded within
+        ``IAP_SEEN_SECONDS`` is read without writing.
+        """
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            row = self._sqlite_conn.execute(
+                "SELECT id, username, is_admin, theme, last_login_at "
+                "FROM users WHERE google_sub = ?",
+                (subject,),
+            ).fetchone()
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute(
+                    "SELECT id, username, is_admin, theme, last_login_at "
+                    "FROM users WHERE google_sub = %s",
+                    (subject,),
+                )
+                row = cur.fetchone()
+        if (
+            row is not None
+            and bool(row[2]) == is_admin
+            and time.time() - float(row[4] or 0) < IAP_SEEN_SECONDS
+        ):
+            return User(
+                id=row[0],
+                username=row[1],
+                is_admin=is_admin,
+                theme=row[3],
+                last_login_at=float(row[4] or 0),
+            )
+        return self.google_user(subject, email, is_admin)
+
     def _google_user(self, subject: str, email: str, is_admin: bool) -> User | None:
         now = time.time()
 
@@ -1033,7 +1073,9 @@ class AppDatabase:
                 "UPDATE users SET is_admin = ?, last_login_at = ? WHERE id = ?",
                 (is_admin, now, row[0]),
             )
-            return User(id=row[0], username=row[1], theme=row[2], is_admin=is_admin)
+            return User(
+                id=row[0], username=row[1], theme=row[2], is_admin=is_admin, last_login_at=now
+            )
 
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None

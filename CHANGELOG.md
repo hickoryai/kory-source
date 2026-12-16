@@ -313,6 +313,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rules and coverage gaps. Budgets: `MIRA_REPOSITORY_RULE_CHARS` and
   `MIRA_REPOSITORY_RULE_LINK_CHARS`. See `docs/repository-rules.md`.
 
+- **The dashboard can sign in through Google Identity-Aware Proxy.** With
+  `AUTH_PROVIDER=iap` and `AUTH_IAP_AUDIENCE`, Kory Source verifies IAP's
+  signed assertion on every dashboard API request (ES256, Google's rotating
+  IAP keys, the exact audience) and shows no sign-in page of its own. Only
+  Google accounts are accepted, and an account that already signed in with
+  Google keeps its dashboard user. `AUTH_ADMIN_EMAILS` still grants admin.
+  Session cookies and IAP's unsigned identity headers are never accepted in
+  place of the assertion. When IAP's session expires the page reloads once
+  through IAP; a failed write is not sent again. Sign out ends only this
+  site's IAP session. Password stays the default, and health checks, MCP,
+  webhooks and API tokens are unchanged. See "Identity-Aware Proxy" in
+  `docs/sign-in.md`.
+
 - **Every request writes a route timing line.** The server prints one JSON
   line to stdout per HTTP request (`event` `route_timing`, with `route` as the
   route template, `method`, `status_class`, `outcome` and `duration_ms`), so a

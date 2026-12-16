@@ -52,7 +52,9 @@ describe("requests under a base path", () => {
 
   afterEach(() => {
     delete window.__BASE_PATH__
+    window.sessionStorage.clear()
     vi.unstubAllGlobals()
+    vi.restoreAllMocks()
   })
 
   it("sends the session check, login config, login and logout through the prefix", async () => {
@@ -90,19 +92,25 @@ describe("requests under a base path", () => {
   })
 
   it("redirects a 401 to the prefixed login page", async () => {
-    const assign = vi.fn()
-    const original = window.location
-    Object.defineProperty(window, "location", {
-      configurable: true,
-      value: { ...original, set href(v: string) { assign(v) } },
-    })
-    try {
-      const { fetchJson } = await import("@/lib/api/http")
-      vi.stubGlobal("fetch", vi.fn(async () => new Response("no", { status: 401 })))
-      await expect(fetchJson("/api/repos")).rejects.toThrow()
-      expect(assign).toHaveBeenCalledWith("/source/login")
-    } finally {
-      Object.defineProperty(window, "location", { configurable: true, value: original })
-    }
+    const { fetchJson, navigation } = await import("@/lib/api/http")
+    const assign = vi.spyOn(navigation, "assign").mockImplementation(() => {})
+    await expect(fetchJson("/api/auth/me")).rejects.toThrow()
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/source/login"))
+  })
+
+  it("reloads for IAP expiry without replaying a prefixed write", async () => {
+    const { fetchJson, navigation, postJson } = await import("@/lib/api/http")
+    const reload = vi.spyOn(navigation, "reload").mockImplementation(() => {})
+    const assign = vi.spyOn(navigation, "assign").mockImplementation(() => {})
+    const fetch = vi.fn(async (_url: string) => new Response("expired", { status: 401 }))
+    vi.stubGlobal("fetch", fetch)
+
+    await expect(postJson("/api/write", { enabled: false })).rejects.toThrow("API error 401")
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1))
+    expect(fetch.mock.calls.filter(([path]) => path === "/source/api/write")).toHaveLength(1)
+
+    await expect(fetchJson("/api/repos")).rejects.toThrow()
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/source/login"))
+    expect(reload).toHaveBeenCalledTimes(1)
   })
 })

@@ -33,8 +33,8 @@ def _refresh_seconds(cache_control: str | None) -> float:
     return seconds if seconds > 0 else _DEFAULT_REFRESH_SECONDS
 
 
-def _fetch_keys() -> tuple[dict[str, jwt.PyJWK], float]:
-    with urllib.request.urlopen(_KEYS_ENDPOINT, timeout=8) as response:
+def _fetch_keys(endpoint: str = _KEYS_ENDPOINT) -> tuple[dict[str, jwt.PyJWK], float]:
+    with urllib.request.urlopen(endpoint, timeout=8) as response:
         data = json.load(response)
         cache_control = response.headers.get("Cache-Control")
     keys = {key.key_id: key for key in jwt.PyJWKSet.from_dict(data).keys if key.key_id}
@@ -42,7 +42,7 @@ def _fetch_keys() -> tuple[dict[str, jwt.PyJWK], float]:
 
 
 class GoogleKeys:
-    """Google's signing keys, shared in memory and refreshed off the request path.
+    """A Google signing-key set, shared in memory and refreshed off the request path.
 
     A background thread fetches the key set and refetches when Google's
     Cache-Control expiry passes. Requests only read the current set, so a token
@@ -50,9 +50,12 @@ class GoogleKeys:
     """
 
     def __init__(
-        self, fetch: Callable[[], tuple[dict[str, jwt.PyJWK], float]] = _fetch_keys
+        self,
+        fetch: Callable[[], tuple[dict[str, jwt.PyJWK], float]] = _fetch_keys,
+        name: str = "google-signing-keys",
     ) -> None:
         self._fetch = fetch
+        self._name = name
         self._keys: dict[str, jwt.PyJWK] = {}
         self._loaded = threading.Event()
         self._stopped = threading.Event()
@@ -62,9 +65,7 @@ class GoogleKeys:
     def start(self) -> None:
         with self._lock:
             if self._thread is None:
-                self._thread = threading.Thread(
-                    target=self._run, name="google-signing-keys", daemon=True
-                )
+                self._thread = threading.Thread(target=self._run, name=self._name, daemon=True)
                 self._thread.start()
 
     def stop(self) -> None:
@@ -85,7 +86,7 @@ class GoogleKeys:
             try:
                 delay = self.refresh()
             except Exception:
-                logger.warning("Could not refresh Google signing keys", exc_info=True)
+                logger.warning("Could not refresh %s", self._name, exc_info=True)
                 delay = _RETRY_SECONDS
 
     def signing_key(self, credential: str) -> jwt.PyJWK:
