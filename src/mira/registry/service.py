@@ -26,6 +26,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import copy_context
+from functools import partial
 from threading import BoundedSemaphore
 from typing import Any, TypeVar
 
@@ -33,6 +34,7 @@ from mira.exceptions import LLMError
 from mira.registry import access as _access
 from mira.registry import decision_evidence
 from mira.registry import search_rank as _search_rank
+from mira.registry import search_words as _search_words
 from mira.registry import split as _split
 from mira.registry import tables as _tables
 from mira.registry import wording as _wording
@@ -46,10 +48,13 @@ from mira.registry.authority import (
 )
 from mira.registry.conflicts import (
     MAX_CANDIDATES,
+    RECHECK_JUDGE_TIMEOUT_SECONDS,
     WRITE_JUDGE_TIMEOUT_SECONDS,
     Judge,
     ServerJudgeDisabled,
     UnreadableJudgment,
+    background_judging_enabled,
+    defers_from_write,
     judge_for_write,
 )
 from mira.registry.db import SEARCH_SECONDS, RegistryDB, is_unique_violation
@@ -138,8 +143,17 @@ _CALLER_BASES = ("statement", "repository_analysis")
 _OPEN_CHECKS = ("pending", "partial", "failed")
 # Admission is shared across registries and event loops. Writes never queue.
 _write_judge_slots = BoundedSemaphore(2)
-_WRITE_CHECK_SECONDS = 20
-_WRITE_CHECK_SAVE_SECONDS = 2
+# The whole write-time check: candidate lookup, any in-process judgment
+# (``WRITE_JUDGE_TIMEOUT_SECONDS``) and the save. A write never waits longer;
+# what it could not judge is saved ``pending`` with reason ``queued`` for the
+# background recheck.
+_WRITE_CHECK_SECONDS = 2.0
+_WRITE_CHECK_SAVE_SECONDS = 0.5
+QUEUED = "queued"
+# A write's own ``pending`` (blank reason) lasts at most ``_WRITE_CHECK_SECONDS``.
+# One older than this was never saved (a failed save or an error), so the
+# recheck takes it like a queued one.
+STALE_PENDING_SECONDS = 60.0
 # The background recheck judges one candidate at a time per process, on its own
 # slot, and never on a write slot.
 _recheck_slot = BoundedSemaphore(1)
@@ -174,6 +188,22 @@ _JUDGE_ERROR_REASONS = {
 }
 
 
+def _search_words_readable(viewer: _wording.Viewer | None) -> tuple[str, list[str]]:
+    """SQL true for a decision whose original wording this viewer may read.
+
+    The same rule as the word predicate of ``Registry._search_where``.
+    """
+    if viewer is None:
+        return "1 = 1", []
+    mine = sorted(viewer.identities)
+    typist = f"typed_by IN ({', '.join('?' for _ in mine)})" if mine else "1 = 0"
+    return (
+        "(wording_source IN ('bot_steering', 'prompt_answer') "
+        f"OR (wording_source = 'hand_typed' AND {typist}))",
+        mine,
+    )
+
+
 async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
     return await asyncio.get_running_loop().run_in_executor(
         _decision_db_executor, copy_context().run, fn, *args
@@ -182,6 +212,8 @@ async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
 
 def _check_status(reason: str, judged: bool, remainder: int) -> tuple[str, str]:
     """The saved ``conflict_check`` and its reason after a judge run."""
+    if reason == QUEUED:
+        return "pending", QUEUED
     if reason in {"capacity_exhausted", "disabled"}:
         return ("partial" if judged else "not_run"), reason
     if reason:
@@ -200,6 +232,13 @@ def _foreground_busy() -> bool:
     from mira.registry import mcp
 
     return _in_use(_write_judge_slots) or _in_use(mcp._search_slots)
+
+
+def _wake_recheck() -> None:
+    """Start the background recheck now rather than at its next interval."""
+    from mira.registry import wake_recheck
+
+    wake_recheck()
 
 
 class _ForegroundGate:
@@ -258,13 +297,6 @@ _SCOPED_CLAIM = f"({_LIVE} AND {_EXPLICIT_HUMAN})"
 _TOUCH_LIVE = f"{_LIVE} AND ({_LEGACY_ONLY} OR {_EXPLICIT_HUMAN})"
 # ``_linked`` without filtering: internal callers that never return rows.
 _UNFILTERED: Any = object()
-# The conflict check's word index (migration 020).
-_DECISION_WORDS = "registry_decision_words"
-_DECISION_WORD_ROWS = "registry_decision_word_rows"
-_WORD_BATCH = 500
-_WORD_INSERT_ROWS = 400
-# Arbitrary constant: the advisory lock that serializes word indexing on a server.
-_WORD_INDEX_LOCK = 1282_5020
 
 AnchorLookup = Callable[[str, str], "dict | None"]
 
@@ -468,6 +500,22 @@ def new_id(prefix: str) -> str:
 
 def _words(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9_]+", text.lower()) if len(w) > 3}
+
+
+def _index_words(words: set[str]) -> list[str]:
+    """``_words`` as the decision word index stores them: ``[a-z0-9]+``.
+
+    An identifier such as ``can_edit`` is indexed as its parts, so it matches
+    on its parts longer than three letters (``edit``).
+    """
+    return sorted(
+        {
+            part
+            for word in words
+            for part in word.split("_")
+            if len(part) > 3 and len(part) <= _search_words.MAX_WORD
+        }
+    )
 
 
 _TICKET_RE = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
@@ -800,11 +848,9 @@ class Registry:
         else:
             sets = ", ".join(f"{c} = ?" for c in cols[1:])
             self.db.execute(f"UPDATE {name} SET {sets} WHERE id = ?", [*values[1:], obj["id"]])
-            if obj["kind"] == "decision":
-                # Its text may have changed: the next conflict check indexes it again.
-                self.db.execute(
-                    f"DELETE FROM {_DECISION_WORD_ROWS} WHERE decision_id = ?", (obj["id"],)
-                )
+        if obj["kind"] == "decision":
+            # The word index commits with the write that changed the text.
+            _search_words.reindex(self.db, [obj["id"]])
         return obj
 
     def _blank(self, kind: str, actor: Actor, *, object_id: str = "") -> dict:
@@ -2142,16 +2188,32 @@ class Registry:
     async def check_conflicts(
         self, obj: dict, actor: Actor, *, access: AccessContext | None = None
     ) -> tuple[dict, list[dict], str]:
+        """The write-time check. It never waits on a seat model turn.
+
+        An in-process judge gets ``WRITE_JUDGE_TIMEOUT_SECONDS`` in total. A seat
+        judge is not called. Anything left unjudged is saved ``pending`` with
+        reason ``queued``, and the background recheck, woken now, records the
+        verdicts on the decision.
+        """
         deadline = time.monotonic() + _WRITE_CHECK_SECONDS
         object_id = obj["id"]
         judgments: list[dict] = []
         reason = ""
         remainder = False
+        # Hand over only to a recheck that can reach a model; otherwise say
+        # the check timed out, as the write always did.
+        can_queue = self.judge is not None and background_judging_enabled(self.judge)
+        late = QUEUED if can_queue else "timeout"
+        overrun = ("pending", QUEUED) if can_queue else ("partial", "timeout")
         try:
-            # Candidate lookup and prompt receipts share the judge budget. Leave
-            # time at the end to persist any verdicts already returned.
             async with asyncio.timeout(
-                max(0, deadline - _WRITE_CHECK_SAVE_SECONDS - time.monotonic())
+                max(
+                    0,
+                    min(
+                        WRITE_JUDGE_TIMEOUT_SECONDS,
+                        deadline - _WRITE_CHECK_SAVE_SECONDS - time.monotonic(),
+                    ),
+                )
             ):
                 candidates, remainder = await _decision_db_call(
                     self.conflict_candidates, obj, access
@@ -2161,16 +2223,25 @@ class Registry:
                     logger.info(
                         "Registry conflict judge count=0 outcome=no_model_available duration_s=0"
                     )
+                elif candidates and self.judge is not None and defers_from_write(self.judge):
+                    reason = QUEUED
                 elif candidates:
                     reason = await self._judge_write_candidates(obj, candidates, judgments)
+                    if reason == "timeout":
+                        reason = late
         except TimeoutError:
-            status, reason = "partial", "timeout"
-        else:
-            status, reason = _check_status(reason, bool(judgments), remainder)
+            reason = late
+        status, reason = _check_status(reason, bool(judgments), remainder)
 
         save = asyncio.create_task(
             _decision_db_call(
-                self._save_conflict_check, object_id, actor, judgments, status, deadline, reason
+                partial(self._save_conflict_check, overrun=overrun),
+                object_id,
+                actor,
+                judgments,
+                status,
+                deadline,
+                reason,
             )
         )
         try:
@@ -2182,13 +2253,17 @@ class Registry:
             def log_failure(done: asyncio.Task) -> None:
                 if not done.cancelled() and (error := done.exception()) is not None:
                     logger.error("Could not save conflict check for %s", object_id, exc_info=error)
+                elif not done.cancelled():
+                    _wake_recheck()
 
             save.add_done_callback(log_failure)
-            return {**obj, "conflict_check": "partial"}, judgments, "timeout"
+            return {**obj, "conflict_check": overrun[0]}, judgments, overrun[1]
         # Without ``expect`` the save always writes a row.
         assert saved is not None
         if saved["conflict_check"] != status:
-            reason = "timeout"
+            reason = overrun[1]
+        if reason == QUEUED:
+            _wake_recheck()
         return saved, judgments, reason
 
     async def _judge_write_candidates(
@@ -2200,12 +2275,16 @@ class Registry:
         slots: Any = None,
         refused: str = "capacity_exhausted",
         db_call: Callable[..., Any] = _decision_db_call,
+        timeout: float | None = None,
     ) -> str:
         """Judge ``candidates`` in order, one admission from ``slots`` each.
 
         Writes use the shared write slots. The background recheck passes its own
         gate and ``refused="yielded"``, so it stops whenever foreground work runs.
+        Each judgment may take ``timeout`` seconds; a write's default comes from
+        ``WRITE_JUDGE_TIMEOUT_SECONDS`` and the recheck passes its own budget.
         """
+        budget = WRITE_JUDGE_TIMEOUT_SECONDS if timeout is None else timeout
         assert self.judge is not None
         judge = judge_for_write(self.judge)
         slots = _write_judge_slots if slots is None else slots
@@ -2222,7 +2301,7 @@ class Registry:
                 await db_call(
                     self._record_prompt, str(obj.get("session") or ""), object_id, cand["id"]
                 )
-                async with asyncio.timeout(WRITE_JUDGE_TIMEOUT_SECONDS):
+                async with asyncio.timeout(budget):
                     verdict = await judge(obj, cand)
                 # Write responses have always omitted the model's confidence.
                 judgments.append(
@@ -2267,6 +2346,7 @@ class Registry:
         deadline: float,
         reason: str = "",
         expect: Callable[[dict], bool] | None = None,
+        overrun: tuple[str, str] = ("pending", QUEUED),
     ) -> dict | None:
         """Save the verdicts' ``conflicts_with`` links, then the check and its reason.
 
@@ -2289,7 +2369,8 @@ class Registry:
                         existing_clause=judgment["existing_clause"],
                     )
             if time.monotonic() >= deadline:
-                status, reason = "partial", "timeout"
+                # The write ran out of time: the recheck judges it again.
+                status, reason = overrun
             saved = self._set_conflict_check(object_id, status, reason)
         # Ticket realization depends on the saved check. Follow after releasing
         # this decision's lock because the ticket can also update other decisions.
@@ -2325,11 +2406,24 @@ class Registry:
         skipped = set(_recheck_skip_until)
         checks = ", ".join("?" for _ in _RECHECK_STATUSES)
         reasons = ", ".join("?" for _ in RECHECK_REASONS)
+        # A write's ``pending`` with blank reason may still be in flight; only
+        # ``queued`` marks a check the write handed over.
         rows = self.db.execute(
             f"SELECT id FROM registry_decisions WHERE {_LIVE} "  # noqa: S608
-            f"AND conflict_check IN ({checks}) AND conflict_check_reason IN ({reasons}) "
-            "ORDER BY created_at, id LIMIT ?",
-            (*_RECHECK_STATUSES, *RECHECK_REASONS, limit + len(skipped)),
+            f"AND ((conflict_check IN ({checks}) AND conflict_check_reason IN ({reasons})) "
+            "OR (conflict_check = 'pending' AND conflict_check_reason = ?) "
+            "OR (conflict_check = 'pending' AND conflict_check_reason = '' "
+            "AND updated_at < ?)) "
+            # Fresh writes first, so a backlog of retries never delays them.
+            "ORDER BY CASE WHEN conflict_check = 'pending' THEN 0 ELSE 1 END, "
+            "created_at, id LIMIT ?",
+            (
+                *_RECHECK_STATUSES,
+                *RECHECK_REASONS,
+                QUEUED,
+                self.clock() - STALE_PENDING_SECONDS,
+                limit + len(skipped),
+            ),
         )
         ids = [r[0] for r in rows if r[0] not in skipped][:limit]
         found = []
@@ -2400,6 +2494,7 @@ class Registry:
                 slots=_ForegroundGate(),
                 refused="yielded",
                 db_call=asyncio.to_thread,
+                timeout=RECHECK_JUDGE_TIMEOUT_SECONDS,
             )
         if reason == "yielded":
             # Verdicts from a cut-short record are judged again on the next pass.
@@ -2543,18 +2638,35 @@ class Registry:
         Keep and supersede clear this session. Defer leaves the conflict in
         the list with ``answer`` ``defer`` and ``unresolved`` true, so push
         and PR creation stay blocked while the session continues editing.
-        Another session's answer does not clear this one.
+        Another session's answer does not clear this one. ``pending_checks``
+        names this session's live records whose conflict check the background
+        recheck has not finished yet; a conflict it finds appears here later.
+        ``unfinished_checks`` names records whose judging stopped without a
+        full verdict (``partial``, ``failed`` or ``not_run``, with the reason),
+        so a caller can tell a clean check from one that gave up.
         """
         session = str(session or "").strip()
         if not session:
             raise RegistryError("session is required")
         conflicts = []
+        pending = []
+        unfinished = []
         rows = self._select_visible(
             access,
             f"session = ? AND {_LIVE}",
             (session,),
         )
         for obj in rows:
+            if obj["conflict_check"] == "pending":
+                pending.append(obj["id"])
+            elif obj["conflict_check"] in ("partial", "failed", "not_run"):
+                unfinished.append(
+                    {
+                        "object_id": obj["id"],
+                        "conflict_check": obj["conflict_check"],
+                        "reason": self.conflict_check_reason(obj["id"]),
+                    }
+                )
             answer = self._answer(obj["id"], session)
             if answer is not None and answer["choice"] in ("keep", "supersede"):
                 continue
@@ -2576,7 +2688,13 @@ class Registry:
                         "answer": None if answer is None else answer["choice"],
                     }
                 )
-        return {"session": session, "unresolved": bool(conflicts), "conflicts": conflicts}
+        return {
+            "session": session,
+            "unresolved": bool(conflicts),
+            "conflicts": conflicts,
+            "pending_checks": pending,
+            "unfinished_checks": unfinished,
+        }
 
     def conflict_prompt_counts(self) -> dict:
         """Judge prompts per session, and the keep / supersede / defer split."""
@@ -2744,27 +2862,30 @@ class Registry:
         Ranked by how many words they share, then confidence, then id. Returns
         those records and how many sharing records it left out, so a check that
         could not read them all is saved as partial (``candidate_limit``). The
-        ranking reads ids and counts from the word index (migration 020), never
-        every record's text; full rows are read only for the winners.
+        ranking reads ids and counts from the decision word index
+        (``search_words``, migration 020), never every record's text; full rows
+        are read only for the winners. Records the index has not reached at
+        their current version (rows copied by the table split or written by an
+        older release, until the registry jobs index them) count as left out.
         """
-        if not mine:
+        words = _index_words(mine)
+        if not words:
             return [], 0
-        unindexed = self._refresh_decision_words()
+        unindexed = self._unindexed_human_count()
         where, params = self._live_human_where(access)
-        words = sorted(mine)
         skip = sorted(seen)
-        skip_sql = f" AND w.decision_id NOT IN ({', '.join('?' for _ in skip)})" if skip else ""
+        skip_sql = f" AND w.object_id NOT IN ({', '.join('?' for _ in skip)})" if skip else ""
         matched = (
-            f"FROM {_DECISION_WORDS} w JOIN (SELECT id, confidence FROM "
-            f"{_tables.table('decision')} WHERE {where}) d ON d.id = w.decision_id "
-            f"WHERE w.word IN ({', '.join('?' for _ in words)}){skip_sql}"
+            f"FROM {_search_words.WORDS} w JOIN (SELECT id, confidence FROM "
+            f"{_tables.table('decision')} WHERE {where}) d ON d.id = w.object_id "
+            f"WHERE w.word IN ({', '.join('?' for _ in words)}) AND w.original > 0{skip_sql}"
         )
         args = (*params, *words, *skip)
         # One pass: the winners, and (window total) how many records share a word.
         rows = self.db.execute(
-            f"SELECT w.decision_id, COUNT(*) OVER () {matched} "
-            "GROUP BY w.decision_id, d.confidence "
-            "ORDER BY COUNT(*) DESC, COALESCE(d.confidence, 0) DESC, w.decision_id "
+            f"SELECT w.object_id, COUNT(*) OVER () {matched} "
+            "GROUP BY w.object_id, d.confidence "
+            "ORDER BY COUNT(*) DESC, COALESCE(d.confidence, 0) DESC, w.object_id "
             f"LIMIT {max(int(slots), 1)}",
             args,
         )
@@ -2777,97 +2898,17 @@ class Registry:
         found = [by_id[oid] for oid in ids if oid in by_id]
         return found, total - len(found) + unindexed
 
-    def _stale_word_ids(self, limit: int = 0) -> list[str]:
-        """Live explicit_human decisions whose words are not indexed at their version."""
+    def _unindexed_human_count(self) -> int:
+        """Live explicit_human decisions the word index has not indexed at their version."""
         table = _tables.table("decision")
         where, params = self._live_human_where(_UNFILTERED)
-        sql = (
-            f"SELECT id FROM {table} WHERE {where} AND NOT EXISTS (SELECT 1 FROM "
-            f"{_DECISION_WORD_ROWS} s WHERE s.decision_id = {table}.id "
-            f"AND s.updated_at = {table}.updated_at) ORDER BY id"
+        rows = self.db.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE {where} AND NOT EXISTS (SELECT 1 FROM "
+            f"{_search_words.DOCS} s WHERE s.object_id = {table}.id "
+            f"AND s.updated_at = {table}.updated_at)",
+            tuple(params),
         )
-        if limit:
-            sql += f" LIMIT {int(limit)}"
-        return [r[0] for r in self.db.execute(sql, tuple(params))]
-
-    def _refresh_decision_words(self) -> int:
-        """Index every stale live explicit_human decision. Returns how many stay unindexed.
-
-        The background job (``index_decision_words``) keeps this to a few rows.
-        A connection that cannot write, or a failed write, leaves them
-        unindexed; the caller counts them as records the check could not read.
-        """
-        stale = self._stale_word_ids()
-        if not stale:
-            return 0
-        if not self.db.can_write:
-            return len(stale)
-        try:
-            self._index_words(stale)
-        except Exception:
-            logger.warning("Registry decision word index refresh failed", exc_info=True)
-            return len(self._stale_word_ids())
-        return 0
-
-    def index_decision_words(self, *, batch: int = _WORD_BATCH) -> int:
-        """Index stale live explicit_human decisions in short committed batches.
-
-        Run after startup and hourly, so a conflict check rarely indexes more
-        than the records written since. Returns how many it indexed.
-        """
-        if not self.db.can_write:
-            return 0
-        done = 0
-        while True:
-            ids = self._stale_word_ids(batch)
-            if not ids:
-                return done
-            self._index_words(ids)
-            done += len(ids)
-            if len(ids) < batch:
-                return done
-
-    def _index_words(self, ids: list[str]) -> None:
-        """Replace the indexed words of ``ids`` with those of their stored text."""
-        table = _tables.table("decision")
-        for at in range(0, len(ids), _WORD_BATCH):
-            chunk = ids[at : at + _WORD_BATCH]
-            marks = ", ".join("?" for _ in chunk)
-            with self.db.transaction():
-                if self.db.server:
-                    # One indexer at a time, so the plain inserts below never collide.
-                    self.db.execute("SELECT pg_advisory_xact_lock(?)", (_WORD_INDEX_LOCK,))
-                rows = self.db.execute(
-                    f"SELECT id, title, summary, body, updated_at FROM {table} "
-                    f"WHERE id IN ({marks})",
-                    tuple(chunk),
-                )
-                self.db.execute(
-                    f"DELETE FROM {_DECISION_WORDS} WHERE decision_id IN ({marks})", tuple(chunk)
-                )
-                self.db.execute(
-                    f"DELETE FROM {_DECISION_WORD_ROWS} WHERE decision_id IN ({marks})",
-                    tuple(chunk),
-                )
-                pairs = [
-                    (oid, word)
-                    for oid, title, summary, body, _ in rows
-                    for word in sorted(_words(f"{title} {summary} {body}"))
-                ]
-                for i in range(0, len(pairs), _WORD_INSERT_ROWS):
-                    part = pairs[i : i + _WORD_INSERT_ROWS]
-                    self.db.execute(
-                        f"INSERT INTO {_DECISION_WORDS} (decision_id, word) VALUES "
-                        + ", ".join("(?, ?)" for _ in part),
-                        tuple(v for pair in part for v in pair),
-                    )
-                versions = [(oid, float(updated_at or 0)) for oid, *_, updated_at in rows]
-                if versions:
-                    self.db.execute(
-                        f"INSERT INTO {_DECISION_WORD_ROWS} (decision_id, updated_at) VALUES "
-                        + ", ".join("(?, ?)" for _ in versions),
-                        tuple(v for pair in versions for v in pair),
-                    )
+        return int(rows[0][0]) if rows else 0
 
     def _review_candidates(
         self,
@@ -4371,12 +4412,17 @@ class Registry:
                 "tickets": tickets,
                 "session": session,
             }
-            built = self._search_where(query, **scope)
+            # With the word index ready, words are matched there; the scope
+            # (visibility, status, repo, tickets) is the same SQL without words.
+            indexed = bool(terms) and _search_words.ready(self.db)
+            built = self._search_where("" if indexed else query, **scope)
             candidates = []
             if built is not None:
                 where, params, order, order_params, _ = built
                 # Compute the cursor's ordered IDs from a coherent snapshot.
-                if terms:
+                if indexed:
+                    candidates = self._indexed_ranked_ids(terms, where, params, viewer)
+                elif terms:
                     candidates = self._ranked_ids(
                         terms, where, [*params, *order_params], order, scope, viewer
                     )
@@ -4435,6 +4481,47 @@ class Registry:
             view,
             [ranks[row["id"]] for row in records],
         )
+
+    def _indexed_ranked_ids(
+        self,
+        terms: list[str],
+        where: str,
+        params: list,
+        viewer: _wording.Viewer | None,
+    ) -> list[str]:
+        """Candidate ids in relevance order, matched in the word index.
+
+        The same ranking as :meth:`_ranked_ids`, over the same readable text:
+        the index returns, for each of the best-matching decisions, the words
+        that start with a query stem, which is all the ranking reads.
+        """
+        readable, readable_params = _search_words_readable(viewer)
+        timer = _search_words.Timer()
+        found = _search_words.candidates(
+            self.db, terms, where, params, readable, readable_params, _search_rank.CANDIDATE_CAP
+        )
+        timer.mark("candidates")
+        rows = [
+            _search_rank.Candidate(
+                id=row["id"],
+                title=" ".join(row["title_words"]),
+                text=" ".join(row["words"]),
+                person=row["person"],
+                confidence=row["confidence"],
+                created_at=row["created_at"],
+            )
+            for row in found
+        ]
+        counted = self.db.execute(
+            f"SELECT COUNT(*) FROM registry_decisions WHERE {where}",  # noqa: S608
+            params,
+        )
+        timer.mark("count")
+        total = int(counted[0][0]) if counted else len(rows)
+        ranked = _search_rank.rank(rows, terms, total)
+        timer.mark("rank")
+        timer.log(terms=len(terms), candidates=len(rows), ranked=len(ranked), total=total)
+        return ranked
 
     def _ranked_ids(
         self,

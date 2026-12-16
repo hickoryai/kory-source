@@ -17,6 +17,7 @@ from mira.core.engine import ReviewEngine
 from mira.exceptions import StaleReviewError, UnanchoredReviewError
 from mira.models import ReviewComment, ReviewResult, Severity
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta, SnapshotError, SnapshotReader
+from tests.review_render import rendered
 from tests.server_db import BACKENDS, app_database
 
 BASE = "0" * 40
@@ -178,7 +179,7 @@ async def test_push_during_post_preparation_reuses_finished_result(store):
             current = HEADS[1]
             enqueue(store, current)
             raise StaleReviewError("push before submission")
-        written.append(kwargs["commit_sha"])
+        written.append(args[1].commit_sha)
         return []
 
     writer.post_review = write
@@ -285,10 +286,9 @@ async def test_github_guard_checks_live_head_and_does_not_fall_back(monkeypatch)
     with pytest.raises(StaleReviewError):
         await provider.post_review(
             frozen(HEADS[0]).pr_info(),
-            ReviewResult(summary="ready"),
-            commit_sha=HEADS[0],
-            review_body="ready",
-            require_current_head=True,
+            rendered(
+                ReviewResult(), commit_sha=HEADS[0], heading="ready", require_current_head=True
+            ),
         )
     pull.create_review.assert_not_called()
     pull.head.sha = HEADS[0]
@@ -296,10 +296,9 @@ async def test_github_guard_checks_live_head_and_does_not_fall_back(monkeypatch)
     with pytest.raises(UnanchoredReviewError):
         await provider.post_review(
             frozen(HEADS[0]).pr_info(),
-            ReviewResult(summary="ready"),
-            commit_sha=HEADS[0],
-            review_body="ready",
-            require_current_head=True,
+            rendered(
+                ReviewResult(), commit_sha=HEADS[0], heading="ready", require_current_head=True
+            ),
         )
     pull.create_review.assert_called_once()
     pull.create_review_comment.assert_not_called()
@@ -473,7 +472,7 @@ async def test_refused_post_terminates_without_duplicate_delivery(store, monkeyp
     posts = []
 
     async def write(*args, **kwargs):
-        posts.append(kwargs["commit_sha"])
+        posts.append(args[1].commit_sha)
         return []
 
     writer = SimpleNamespace(post_review=write, last_review_id=31)
@@ -547,10 +546,10 @@ async def test_lagging_head_read_can_adopt_a_discarded_queue_row(store, monkeypa
     posts = []
 
     async def write(*args, **kwargs):
-        if kwargs["commit_sha"] == HEADS[0]:
+        if args[1].commit_sha == HEADS[0]:
             assert store.get(newer.id).state == "superseded"
             raise StaleReviewError("head advanced")
-        posts.append(kwargs["commit_sha"])
+        posts.append(args[1].commit_sha)
         return []
 
     writer = SimpleNamespace(post_review=write, last_review_id=33)

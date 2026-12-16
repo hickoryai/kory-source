@@ -1,0 +1,89 @@
+# One route for every pull request review
+
+Every review Kory Source builds is finished by one step and published by one
+route. A rule added there applies to every review.
+
+## Who calls it
+
+| Entry point | Builds the result with | Publishes with |
+| --- | --- | --- |
+| Automatic gate and opinion reviews (`auto_review/runner.py`, `auto_review/poster.py`) | `ReviewEngine.review_snapshot` | `publish_review` |
+| `ReviewEngine.review_pr`: the `mira review <url>` CLI and the platform webhook handlers (`platforms/handlers.py`) | `ReviewEngine.review_pr` | `publish_review` |
+| Review API (`review_api/runner.py`) | `ReviewEngine.review_snapshot` | Returns JSON; nothing is posted. It runs `finish_review` |
+| `mira review --stdin` | `ReviewEngine.review_diff` | Prints. It runs `finish_review` |
+
+## Finishing: `mira/core/review_finish.py`
+
+`finish_review(result, diff_text)` runs after the last change to the findings,
+for example after decision Blockers are attached. It is idempotent.
+
+- **Confidence ceiling.** The walkthrough rates confidence before the findings
+  exist. Any Blocker holds the score at 2 or below ("Do not merge"); three or
+  more Warnings hold it at 3 or below ("Needs review"). The score is never
+  raised.
+- **Anchoring.** A comment outside every right-side hunk of the pull request
+  diff is never dropped. It goes in the review body under "Findings GitHub
+  could not anchor", so it still counts toward the score.
+
+## Publishing: `mira/review_publish.py`
+
+`render_review(result, diff_text, options)` builds one review body, in this
+order:
+
+1. heading: the automatic reviewer's head preamble, or the review summary heading;
+2. decisions section;
+3. summary, with check-status wording removed;
+4. key issues;
+5. walkthrough, with its confidence;
+6. findings that could not be anchored;
+7. model footer, then any routing footer.
+
+It calls `finish_review` itself, so the score it shows comes from the findings
+it carries. `publish_review` is the only caller of a provider's `post_review`.
+The GitHub, GitLab and Forgejo providers only transport the `RenderedReview`,
+anchored to the reviewed commit (`options.commit_sha`), never to whatever
+commit is newest.
+
+The automatic reviewer stores `posted_confidence` from the same rendered
+review it posts, so a head whose review has a Blocker is never treated as a
+final 5/5 review. That score is the clamped walkthrough score, and only when
+the walkthrough's own confidence field was rendered; text such as
+"Confidence: 5/5" in a summary or finding is ignored, and a review with no
+rendered field stores 0. When the gate adopts a review already on the pull
+request, it stores the lower of the score that review shows (read with the
+provider's `get_review_body`) and this result's clamped score, or 0 when that
+score cannot be verified. When this result has no score, a verified adopted
+score of 2/5 or below is kept and a higher one records 0. A body with more than one walkthrough marker cannot
+be verified. An adopted review at 2/5 or below reports `failure` on the gate
+commit status.
+
+When a provider rejects the inline batch, it posts one body-only review on the
+same commit with the walkthrough and every finding
+(`RenderedReview.body_with_all_findings`), and raises if that fails too.
+Findings are never posted one by one. GitLab anchors discussions with the
+base, start and head SHAs of the one diff version whose head is the reviewed
+commit; with no such version, every finding goes in the note. A failure to
+list the versions raises instead. GitLab writes the review note before any
+discussion, so a failed note leaves no discussion for a retry to duplicate,
+and an inline finding that fails even as a plain note raises. Before writing,
+GitLab reads the merge request's discussions and skips a note, or an inline
+note at the same path, line and head, only when the token user wrote it with
+exactly the same body. Another user's note, or a different note on the same
+line, never stands in for a finding. When the token user is unknown, nothing
+is skipped.
+
+`review_pr` posts one review with the walkthrough in its body. It no longer
+posts a "Reviewing this PR…" placeholder or a separate walkthrough comment.
+The description summary block, when `review.pr_summary` is on, is written by
+`publish_review` after the review.
+
+The uncited-decision advisory (`registry/uncited.py`) is a separate PR
+conversation comment, not a review, and is outside this route.
+
+## Guard
+
+`tests/test_review_route.py` fails when any module other than
+`review_publish.py` calls `post_review`, or `review_publish.py` calls it more
+than once, when a provider's `post_review` builds
+body text, or when anything other than `review_finish.py` applies the
+confidence ceiling.

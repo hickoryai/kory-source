@@ -64,7 +64,7 @@ RULES = {
     "event.type": "agent_reply",
 }
 # The author rule that kept the quote a person's, by attribution pointer.
-HUMAN_RULES = {"event.origin": "human_origin"}
+HUMAN_RULES = {"event.origin": "human_origin", "event.owner_relayed": "owner_relayed"}
 KEPT = "kept_human"
 _PREVIOUS = ("author_kind", "author", "decided_by", "authority_tier", "basis", "model")
 _CHUNK = 500
@@ -298,7 +298,7 @@ class SessionReattribution:
                 return UNVERIFIED + "revision_not_reproduced", {}
             if span is None or text[start:end] != quote:
                 return UNVERIFIED + "quote_mismatch", {}
-            author = file.author(span)
+            author = file.author(span, start, end)
             pointer = author.states.get("actor_kind", {}).get("pointer", "")
             if author.values.get("actor_kind") == "human":
                 kept = HUMAN_RULES.get(pointer, pointer or "unknown")

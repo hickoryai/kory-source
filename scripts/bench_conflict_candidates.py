@@ -8,8 +8,9 @@ Usage::
 The database must be empty and disposable. The script opens the registry
 (applying every migration), fills ``registry_decisions`` with ``N`` synthetic
 live records, ``H`` of them at the explicit_human tier, then times
-``Registry.index_decision_words`` (the background job that fills the word
-index, migration 020), then ``Registry.conflict_candidates`` for new agent
+``search_words.catch_up`` (the registry job that fills the decision word
+index, migration 020) until the index is ready, then
+``Registry.conflict_candidates`` for new agent
 decisions with no anchor and no concept, so only the word-overlap paths run.
 Every id and text is generated.
 """
@@ -21,6 +22,7 @@ import statistics
 import time
 
 from mira.registry import access as _access
+from mira.registry import search_words
 from mira.registry.conflicts import MAX_CANDIDATES
 from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
@@ -99,8 +101,18 @@ def main() -> None:
         )[0][0]
         print(f"records: {args.records}, live explicit_human: {live_humans}")
         started = time.monotonic()
-        indexed = reg.index_decision_words()
-        print(f"word index job: {indexed} records in {time.monotonic() - started:.1f}s")
+        indexed = passes = 0
+        while True:
+            done = search_words.catch_up(db)
+            indexed += done.get("indexed", 0)
+            passes += 1
+            if not done.get("pending"):
+                break
+        assert search_words.ready(db)
+        print(
+            f"word index job: {indexed} records in {passes} passes, "
+            f"{time.monotonic() - started:.1f}s"
+        )
         times = []
         sizes = set()
         for run in range(args.runs):
@@ -121,11 +133,11 @@ def main() -> None:
             f"cap={MAX_CANDIDATES} budget={_WRITE_CHECK_SECONDS}s"
         )
         plan = db.execute(
-            "EXPLAIN SELECT w.decision_id, COUNT(*) FROM registry_decision_words w "
+            "EXPLAIN SELECT w.object_id, COUNT(*) OVER () FROM registry_search_words w "
             "JOIN (SELECT id, confidence FROM registry_decisions "
             "WHERE status = 'recorded' AND authority_tier = 'explicit_human') d "
-            "ON d.id = w.decision_id WHERE w.word IN (?, ?, ?) "
-            "GROUP BY w.decision_id, d.confidence ORDER BY COUNT(*) DESC LIMIT 8",
+            "ON d.id = w.object_id WHERE w.word IN (?, ?, ?) AND w.original > 0 "
+            "GROUP BY w.object_id, d.confidence ORDER BY COUNT(*) DESC LIMIT 8",
             tuple(_WORDS[:3]),
         )
         print("plan:", " | ".join(row[0].strip() for row in plan))

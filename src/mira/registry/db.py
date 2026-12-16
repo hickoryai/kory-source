@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,11 @@ from mira.registry.model import RegistryError
 _READ_ONLY = "SET default_transaction_read_only = on"
 SEARCH_SECONDS = 5
 SEARCH_STATEMENT_MS = 3000
+# Idle read connections kept for decision reads, per registry.
+READER_POOL_SIZE = 4
+# An idle server connection older than this is checked with ``SELECT 1``
+# before reuse; one that fails is replaced.
+READER_PING_AFTER_SECONDS = 30.0
 
 
 class DecisionSearchTimeout(RegistryError):
@@ -246,6 +251,9 @@ class RegistryDB:
         self._read_only = read_only
         self.search_deadline = search_deadline
         self.wording_cache_key: RegistryDB | None = None
+        # Idle read connections for ``search_reader``: (connection, idle since).
+        self._readers: list[tuple[RegistryDB, float]] = []
+        self._readers_lock = threading.Lock()
         if url:
             from mira.db.postgres import connect
 
@@ -281,8 +289,13 @@ class RegistryDB:
             self._conn.execute("PRAGMA busy_timeout=30000")
             if search_deadline is not None:
                 self._conn.execute(f"PRAGMA busy_timeout={SEARCH_STATEMENT_MS}")
+                # Reads the current deadline, so a pooled reader honours each use's own.
                 self._conn.set_progress_handler(
-                    lambda: int(time.monotonic() >= search_deadline), 1000
+                    lambda: int(
+                        self.search_deadline is not None
+                        and time.monotonic() >= self.search_deadline
+                    ),
+                    1000,
                 )
             if not read_only:
                 self._enable_wal()
@@ -340,13 +353,18 @@ class RegistryDB:
 
     @contextmanager
     def search_reader(self, deadline: float) -> Iterator[RegistryDB]:
-        """Use a disposable read connection, with no access to the writer lock."""
+        """A read-only connection with no access to the writer lock.
+
+        Connections come from a small pool, so a read does not wait to connect.
+        Each use gets its own deadline. A connection that raised is closed,
+        not reused.
+        """
+        reader = self._checkout_reader(deadline)
+        healthy = False
         try:
-            with closing(
-                RegistryDB(url=self._url, path=self._path, read_only=True, search_deadline=deadline)
-            ) as reader:
-                reader.wording_cache_key = self.wording_cache_key or self
-                yield reader
+            reader.wording_cache_key = self.wording_cache_key or self
+            yield reader
+            healthy = True
         except Exception as exc:
             code = getattr(exc, "sqlstate", None)
             mysql_code = exc.args[0] if self.mysql and exc.args else None
@@ -359,6 +377,46 @@ class RegistryDB:
             ):
                 raise DecisionSearchTimeout() from exc
             raise
+        finally:
+            self._checkin_reader(reader, healthy)
+
+    def _checkout_reader(self, deadline: float) -> RegistryDB:
+        while True:
+            with self._readers_lock:
+                reader, idle_since = self._readers.pop() if self._readers else (None, 0.0)
+            if reader is None:
+                try:
+                    return RegistryDB(
+                        url=self._url, path=self._path, read_only=True, search_deadline=deadline
+                    )
+                except Exception as exc:
+                    if time.monotonic() >= deadline:
+                        raise DecisionSearchTimeout() from exc
+                    raise
+            reader.search_deadline = deadline
+            if reader.server and time.monotonic() - idle_since > READER_PING_AFTER_SECONDS:
+                try:
+                    reader.execute("SELECT 1")
+                except Exception:
+                    # A server may close an idle socket: replace it.
+                    reader.close_quietly()
+                    continue
+            return reader
+
+    def _checkin_reader(self, reader: RegistryDB, healthy: bool) -> None:
+        reader.search_deadline = None
+        reader.wording_cache_key = None
+        if healthy and not reader.in_transaction:
+            with self._readers_lock:
+                if len(self._readers) < READER_POOL_SIZE:
+                    self._readers.append((reader, time.monotonic()))
+                    return
+        reader.close_quietly()
+
+    def close_quietly(self) -> None:
+        # A dead socket has nothing left to close.
+        with suppress(Exception):
+            self.close()
 
     def execute(self, sql: str, params: tuple | list = ()) -> list[tuple]:
         return self._run(sql, params)[0]
@@ -497,6 +555,10 @@ class RegistryDB:
                 yield True
 
     def close(self) -> None:
+        with self._readers_lock:
+            readers, self._readers = self._readers, []
+        for reader, _ in readers:
+            reader.close_quietly()
         with self._lock:
             self._conn.close()
 

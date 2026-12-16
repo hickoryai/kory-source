@@ -22,6 +22,7 @@ from mira.providers.review_anchors import (
     right_side_ranges,
 )
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta
+from tests.review_render import rendered
 from tests.server_db import BACKENDS, app_database
 
 BASE = "0" * 40
@@ -89,12 +90,14 @@ def live_pull(head=HEAD):
 async def post(provider, result, *, diff_text=DIFF):
     return await provider.post_review(
         snapshot().pr_info(),
-        result,
-        bot_name="kory-source",
-        commit_sha=HEAD,
-        review_body="**Kory Source**\n\nReviewed head `x`\nRole: gate\n\nConfidence: 3/5",
-        require_current_head=True,
-        diff_text=diff_text,
+        rendered(
+            result,
+            bot_name="kory-source",
+            commit_sha=HEAD,
+            heading="**Kory Source**\n\nReviewed head `x`\nRole: gate\n\nConfidence: 3/5",
+            require_current_head=True,
+            diff_text=diff_text,
+        ),
     )
 
 

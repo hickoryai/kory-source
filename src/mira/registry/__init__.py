@@ -8,6 +8,7 @@ Fork-owned package (see ``FORK.md``). Upstream Mira touches it only through
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
@@ -181,19 +182,44 @@ def _classify_wording(registry: Any) -> None:
         logger.info("Decision wording classified: %s", counts)
 
 
-def _index_decision_words(registry: Any) -> None:
-    """Index the words of person records written since the last pass (migration 020).
+SEARCH_WORDS_INTERVAL_SECONDS = 60.0
 
-    A conflict check indexes what is left itself; this keeps that to a few rows.
-    """
+
+def _index_search_words(registry: Any) -> dict | None:
+    """Index decisions whose word-index rows are missing or stale (``search_words``)."""
     if registry is None or not registry.db.can_write:
-        return
+        return None
+    from mira.registry import search_words
+
     started = time.monotonic()
-    done = registry.index_decision_words()
-    if done:
+    was_ready = search_words.ready(registry.db)
+    done = search_words.catch_up(registry.db)
+    if done.get("indexed") or not was_ready:
         logger.info(
-            "Decision words indexed for %d records in %.1fs", done, time.monotonic() - started
+            "Decision word index: %d indexed in %.1fs, %d decisions, %s",
+            done.get("indexed", 0),
+            time.monotonic() - started,
+            done.get("total", 0),
+            "more pending" if done.get("pending") else "complete",
         )
+    return done
+
+
+async def _search_words_loop(interval: float = SEARCH_WORDS_INTERVAL_SECONDS) -> None:
+    """Keep the word index complete: rows copied or written by an older release."""
+    while True:
+        try:
+            registry = get_registry(create=False)
+            done = await asyncio.to_thread(_index_search_words, registry)
+            # A long backfill continues at once; a complete index waits.
+            if done and done.get("pending") and not done.get("locked"):
+                await asyncio.sleep(1.0)
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Decision word index pass failed: %s", exc)
+        await asyncio.sleep(interval)
 
 
 async def _split_after_startup(registry: Any) -> None:
@@ -203,7 +229,6 @@ async def _split_after_startup(registry: Any) -> None:
     await asyncio.to_thread(_split_catch_up, registry)
     await asyncio.to_thread(_settle_approved_tiers, registry)
     await asyncio.to_thread(_classify_wording, registry)
-    await asyncio.to_thread(_index_decision_words, registry)
     fixed = await asyncio.to_thread(registry.refresh_confidence)
     if fixed:
         logger.info("Registry confidence refreshed on %d copied rows", fixed)
@@ -224,16 +249,51 @@ async def _recheck_conflicts_once() -> dict | None:
     return await registry.recheck_conflicts()
 
 
+# A pass that yielded to a write or search tries again this soon.
+RECHECK_YIELD_RETRY_SECONDS = 5.0
+# The running loop's wake-up, set by a decision write that queued its check.
+_recheck_wake: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+
+
+def wake_recheck() -> None:
+    """Run the conflict recheck now. Safe from any thread; a no-op without a loop."""
+    state = _recheck_wake
+    if state is None:
+        return
+    loop, event = state
+    with contextlib.suppress(RuntimeError):  # the loop already closed
+        loop.call_soon_threadsafe(event.set)
+
+
 async def _recheck_conflicts_loop(interval: float = RECHECK_INTERVAL_SECONDS) -> None:
-    """Re-judge skipped or cut-short decision conflict checks every ``interval``."""
-    while True:
-        try:
-            await _recheck_conflicts_once()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Registry conflict recheck failed: %s", exc)
-        await asyncio.sleep(interval)
+    """Re-judge queued, skipped or cut-short decision conflict checks.
+
+    A pass runs every ``interval``, as soon as a write queues its check, and
+    again shortly after a pass that yielded to foreground work.
+    """
+    global _recheck_wake
+    event = asyncio.Event()
+    _recheck_wake = (asyncio.get_running_loop(), event)
+    try:
+        while True:
+            event.clear()
+            wait = interval
+            try:
+                counts = await _recheck_conflicts_once()
+                if counts and counts.get("yielded"):
+                    wait = min(interval, RECHECK_YIELD_RETRY_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Registry conflict recheck failed: %s", exc)
+            try:
+                async with asyncio.timeout(wait):
+                    await event.wait()
+            except TimeoutError:
+                pass
+    finally:
+        if _recheck_wake is not None and _recheck_wake[1] is event:
+            _recheck_wake = None
 
 
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:
@@ -285,6 +345,14 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
     except Exception as exc:
         logger.warning("Refreshing registry confidence at startup failed: %s", exc)
     await asyncio.sleep(initial_delay)
+    search_words_task = asyncio.create_task(_search_words_loop())
+    search_words_task.add_done_callback(
+        lambda t: (
+            logger.warning("Decision word index stopped: %s", t.exception())
+            if not t.cancelled() and t.exception()
+            else None
+        )
+    )
     recheck_task = asyncio.create_task(_recheck_conflicts_loop())
     recheck_task.add_done_callback(
         lambda t: (
@@ -301,7 +369,6 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
                 await asyncio.to_thread(_split_catch_up, registry)
                 await asyncio.to_thread(_settle_approved_tiers, registry)
                 await asyncio.to_thread(_classify_wording, registry)
-                await asyncio.to_thread(_index_decision_words, registry)
                 revived = await asyncio.to_thread(_recover_expired, registry)
                 await asyncio.to_thread(registry.settle_waiting_links)
                 repos = await asyncio.to_thread(_known_repos)
@@ -319,6 +386,7 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
             await asyncio.sleep(interval)
     finally:
         recheck_task.cancel()
+        search_words_task.cancel()
 
 
 def _known_repos() -> list[tuple[str, str, str]]:

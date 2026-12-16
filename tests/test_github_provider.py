@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib
 import os
@@ -25,6 +26,7 @@ from mira.providers.github import (
     _normalize_permission,
     parse_pr_url,
 )
+from tests.review_render import rendered
 
 
 class TestParsePRUrl:
@@ -272,7 +274,7 @@ class TestGitHubRetry:
         mock_gh.get_repo.return_value = mock_repo
 
         with patch("mira.providers.github.Github", return_value=mock_gh):
-            await provider.post_review(pr_info, result)
+            await provider.post_review(pr_info, rendered(result))
         assert call_count == 2
         mock_pr.create_review.assert_called_once()
 
@@ -312,7 +314,7 @@ class TestGitHubRetry:
             patch("mira.providers.github.Github", return_value=mock_gh),
             pytest.raises(ProviderError, match="PR has no commits"),
         ):
-            await provider.post_review(pr_info, result)
+            await provider.post_review(pr_info, rendered(result))
 
         # Should have been called only once — no retries for ProviderError
         mock_repo.get_pull.assert_called_once()
@@ -326,74 +328,25 @@ class TestPostReviewGracefulDegradation:
     drops the review entirely — see PR#41 where the bot posted nothing
     despite producing 5 valid findings."""
 
-    @pytest.mark.asyncio
-    async def test_individual_failures_still_post_summary(self):
-        """All inline comments 422 → summary still gets posted on its own."""
+    @staticmethod
+    def _post(result: ReviewResult, create_review) -> tuple[MagicMock, MagicMock]:
         provider = GitHubProvider.__new__(GitHubProvider)
         provider._token_supplier = _async_constant("test-token")
-
-        pr_info = _make_pr_info()
-        result = ReviewResult(
-            comments=[
-                ReviewComment(
-                    path="a.py",
-                    line=1,
-                    end_line=None,
-                    severity=Severity.WARNING,
-                    category="bug",
-                    title="Issue",
-                    body="desc",
-                    confidence=0.9,
-                ),
-            ],
-            summary="Found issues",
-        )
-
-        gh_422 = GithubException(
-            status=422,
-            data={"errors": ["An internal error occurred, please try again."]},
-        )
-        review_calls: list[dict] = []
-
-        def _create_review(**kwargs):
-            review_calls.append(kwargs)
-            comments = kwargs.get("comments") or []
-            # Batch fails; summary-only (empty comments) succeeds.
-            if comments:
-                raise gh_422
-
         mock_commit = MagicMock()
         mock_pr = MagicMock()
         mock_pr.get_commits.return_value = [mock_commit]
-        mock_pr.create_review.side_effect = _create_review
-        mock_pr.create_review_comment.side_effect = gh_422
-
+        mock_pr.create_review.side_effect = create_review
         mock_repo = MagicMock()
         mock_repo.get_pull.return_value = mock_pr
-
         mock_gh = MagicMock()
         mock_gh.get_repo.return_value = mock_repo
-
         with patch("mira.providers.github.Github", return_value=mock_gh):
-            await provider.post_review(pr_info, result)
+            asyncio.run(provider.post_review(_make_pr_info(), rendered(result)))
+        return mock_pr, mock_commit
 
-        # 1 batch /reviews call + 1 individual /comments call + 1 summary-
-        # only /reviews call.
-        assert len(review_calls) == 2  # batch + summary-only
-        assert mock_pr.create_review_comment.call_count == 1
-        # Summary-only call is the last /reviews call and has comments=[].
-        final = review_calls[-1]
-        assert final.get("comments") == []
-        assert "Kory Source Review Summary" in final.get("body", "")
-
-    @pytest.mark.asyncio
-    async def test_partial_individual_success(self):
-        """One bad line, one good line — the good one still posts."""
-        provider = GitHubProvider.__new__(GitHubProvider)
-        provider._token_supplier = _async_constant("test-token")
-
-        pr_info = _make_pr_info()
-        result = ReviewResult(
+    @staticmethod
+    def _result() -> ReviewResult:
+        return ReviewResult(
             comments=[
                 ReviewComment(
                     path="a.py",
@@ -401,7 +354,7 @@ class TestPostReviewGracefulDegradation:
                     end_line=None,
                     severity=Severity.WARNING,
                     category="bug",
-                    title="Bad line",
+                    title="Inline issue",
                     body="desc",
                     confidence=0.9,
                 ),
@@ -409,9 +362,9 @@ class TestPostReviewGracefulDegradation:
                     path="b.py",
                     line=2,
                     end_line=None,
-                    severity=Severity.WARNING,
+                    severity=Severity.BLOCKER,
                     category="bug",
-                    title="Good line",
+                    title="Second issue",
                     body="desc",
                     confidence=0.9,
                 ),
@@ -419,36 +372,35 @@ class TestPostReviewGracefulDegradation:
             summary="Found issues",
         )
 
+    def test_batch_422_posts_one_body_only_review_with_every_finding(self):
+        """A rejected batch never posts comments one by one; the body carries all."""
+        gh_422 = GithubException(status=422, data={"message": "bad line"})
+        calls: list[dict] = []
+
+        def _create_review(**kwargs):
+            calls.append(kwargs)
+            if kwargs.get("comments"):
+                raise gh_422
+
+        mock_pr, mock_commit = self._post(self._result(), _create_review)
+
+        assert len(calls) == 2
+        mock_pr.create_review_comment.assert_not_called()
+        final = calls[-1]
+        assert final["comments"] == []
+        assert final["commit"] is mock_commit
+        assert "Kory Source Review Summary" in final["body"]
+        assert "Inline issue" in final["body"]
+        assert "Second issue" in final["body"]
+
+    def test_body_only_retry_failure_raises(self):
         gh_422 = GithubException(status=422, data={"message": "bad line"})
 
         def _create_review(**kwargs):
-            # Batch /reviews fails to trigger fallback.
             raise gh_422
 
-        def _create_review_comment(**kwargs):
-            # Individual /comments: a.py fails, b.py succeeds.
-            if kwargs.get("path") == "a.py":
-                raise gh_422
-
-        mock_commit = MagicMock()
-        mock_pr = MagicMock()
-        mock_pr.get_commits.return_value = [mock_commit]
-        mock_pr.create_review.side_effect = _create_review
-        mock_pr.create_review_comment.side_effect = _create_review_comment
-
-        mock_repo = MagicMock()
-        mock_repo.get_pull.return_value = mock_pr
-
-        mock_gh = MagicMock()
-        mock_gh.get_repo.return_value = mock_repo
-
-        with patch("mira.providers.github.Github", return_value=mock_gh):
-            await provider.post_review(pr_info, result)
-
-        # 1 batch (failed) + 2 individual /comments calls.
-        # No summary-only fallback because b.py posted.
-        assert mock_pr.create_review.call_count == 1
-        assert mock_pr.create_review_comment.call_count == 2
+        with pytest.raises(ProviderError, match="rejected again"):
+            self._post(self._result(), _create_review)
 
 
 class TestFormatCommentBody:

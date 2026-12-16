@@ -91,16 +91,17 @@ def seat_transport(
             return await asyncio.to_thread(method, *args, **kwargs)
         return method(*args, **kwargs)
 
-    def expire_standalone(work_id: str) -> None:
-        try:
-            store.expire_work(work_id)
-        except Exception:
-            logger.exception("Could not expire standalone seat call %s", work_id)
-
     async def transport(request: dict[str, Any]) -> dict[str, Any]:
         body = request.get("body") or {}
         close = bool(body.get("close"))
         timeout = int(body.get("timeout_seconds") or request.get("timeout") or CALL_TIMEOUT_SECONDS)
+        if not request_id and not close:
+            late = await db_call(
+                store.take_late_answer, str(body.get("prompt") or ""), str(body.get("model") or "")
+            )
+            if late is not None:
+                logger.info("auto review seat call work=%s reused a late answer", late.id)
+                return _answered_payload(late)
         create = db_call(
             store.create_work,
             request_id,
@@ -114,18 +115,11 @@ def seat_transport(
         if request_id:
             work_id = await create
         else:
-            pending = asyncio.create_task(create)
-            loop = asyncio.get_running_loop()
-            try:
-                work_id = await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                # A DB thread can finish inserting after the write deadline.
-                def expire_when_created(done: asyncio.Task) -> None:
-                    if not done.cancelled() and done.exception() is None:
-                        loop.run_in_executor(None, expire_standalone, done.result())
-
-                pending.add_done_callback(expire_when_created)
-                raise
+            # A DB thread can finish inserting after the write deadline. That
+            # call stays open like any abandoned standalone call (see below).
+            inserting = asyncio.ensure_future(create)
+            inserting.add_done_callback(_log_insert_failure)
+            work_id = await asyncio.shield(inserting)
         started = time.monotonic()
         try:
             while True:
@@ -152,10 +146,11 @@ def seat_transport(
                     raise RouterTransportError("no answer before the work deadline", kind="timeout")
                 await asyncio.sleep(WORK_POLL_SECONDS)
         except asyncio.CancelledError:
+            # A standalone caller (a decision write's judge) gave up first. Its
+            # call stays open until its own deadline so a slow worker's answer
+            # is kept for ``take_late_answer`` instead of refused with 409.
             if request_id:
                 store.expire_work(work_id)
-            else:
-                asyncio.get_running_loop().run_in_executor(None, expire_standalone, work_id)
             raise
         finally:
             logger.info(
@@ -167,6 +162,11 @@ def seat_transport(
             )
 
     return transport
+
+
+def _log_insert_failure(done: asyncio.Future) -> None:
+    if not done.cancelled() and (error := done.exception()) is not None:
+        logger.warning("Could not queue standalone seat call: %s", error)
 
 
 def _answered_payload(work: AutoReviewWork) -> dict[str, Any]:

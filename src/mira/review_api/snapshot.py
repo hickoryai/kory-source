@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 
 from mira.exceptions import MiraError, ProviderError
-from mira.models import FileHistoryEntry, PRInfo, ReviewResult
+from mira.models import FileHistoryEntry, PRInfo
 from mira.providers.base import BaseProvider
 from mira.providers.github import _file_to_diff
 
@@ -435,9 +435,7 @@ class ReadOnlySnapshotProvider(BaseProvider):
 
     # ── writes ──
 
-    async def post_review(
-        self, pr_info: PRInfo, result: ReviewResult, bot_name: str = "miracodeai"
-    ) -> list[int]:
+    async def post_review(self, pr_info: PRInfo, rendered: object) -> list[int]:
         raise self._deny("post_review")
 
     async def post_comment(self, pr_info: PRInfo, body: str) -> None:

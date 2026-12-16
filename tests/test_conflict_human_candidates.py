@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+from mira.registry import search_words
 from mira.registry import service as svc
 from mira.registry.conflicts import MAX_CANDIDATES
 from mira.registry.db import RegistryDB
@@ -133,19 +134,17 @@ def test_cap_and_lookup_hold_with_ten_thousand_human_records(reg):
         reg._write(copy, insert=True)
     obj = reg._blank("decision", AGENT)
     obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
-    # The first check indexes every record the background job has not reached.
+    # Each write indexed its record; the check reads the index and writes nothing.
     started = time.monotonic()
     ranked, remainder = reg.conflict_candidates(obj, rp.reader())
-    assert time.monotonic() - started < svc._WRITE_CHECK_SECONDS / 4
+    elapsed = time.monotonic() - started
     # Every sharing record past the cap is counted, so the check reads as partial.
     assert len(ranked) == MAX_CANDIDATES and remainder == 10_001 - MAX_CANDIDATES
     assert ranked[0]["id"] == human_id
-    started = time.monotonic()
-    assert reg.conflict_candidates(obj, rp.reader()) == (ranked, remainder)
-    assert time.monotonic() - started < 1
+    assert elapsed < svc.WRITE_JUDGE_TIMEOUT_SECONDS
 
 
-async def test_a_slow_lookup_ends_partial_and_never_blocks_the_write(reg, monkeypatch):
+async def test_a_slow_lookup_is_queued_and_never_blocks_the_write(reg, monkeypatch):
     _human(reg)
     monkeypatch.setattr(svc, "_WRITE_CHECK_SECONDS", 0.3)
     monkeypatch.setattr(svc, "_WRITE_CHECK_SAVE_SECONDS", 0.1)
@@ -165,7 +164,8 @@ async def test_a_slow_lookup_ends_partial_and_never_blocks_the_write(reg, monkey
         reg.put_object(dict(CONTRADICTS), AGENT, access=rp.reader()), timeout=5
     )
     assert result["object"]["status"] == "recorded"
-    assert result["object"]["conflict_check"] in {"partial", "not_run"}
+    assert result["object"]["conflict_check"] == "pending"
+    assert result["conflict_check_reason"] == "queued"
 
 
 async def _none(statement: dict, cand: dict) -> dict:
@@ -232,14 +232,13 @@ def _statements(reg: Registry) -> list[str]:
 async def test_a_check_reads_ids_and_counts_not_every_persons_text(reg):
     humans = [_human(reg, f"{QUOTE} Note {i} applies.", f"h{i}") for i in range(30)]
     _human(reg, "Use tabs in the build scripts always.", "tabs")
-    assert reg.index_decision_words() == 31
-    assert reg.index_decision_words() == 0
+    search_words.catch_up(reg.db)
     obj = reg._blank("decision", AGENT)
     obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
     seen = _statements(reg)
     ranked, remainder = reg.conflict_candidates(obj, rp.reader())
     assert len(ranked) == MAX_CANDIDATES and remainder == len(humans) - MAX_CANDIDATES
-    text_reads = [s for s in seen if "body" in s and "registry_decision_words" not in s]
+    text_reads = [s for s in seen if "body" in s and search_words.WORDS not in s]
     # Only the winners' full rows, read by id.
     assert text_reads and all(" id IN (" in s for s in text_reads)
 
@@ -250,7 +249,7 @@ async def test_the_index_follows_an_edit_and_matches_the_old_ranking(reg):
     obj = reg._blank("decision", AGENT)
     obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
     assert [c["id"] for c in reg.conflict_candidates(obj, rp.reader())[0]] == [first]
-    # Same clock, new text: the write itself marks the row for indexing again.
+    # Same clock, new text: the write reindexes the row in its own transaction.
     row = reg.get(second)
     reg._write(dict(row, title="Nightly export for the payments ledger", body=""))
     ids = [c["id"] for c in reg.conflict_candidates(obj, rp.reader())[0]]
@@ -265,15 +264,23 @@ async def test_the_index_follows_an_edit_and_matches_the_old_ranking(reg):
     assert ids == want
 
 
-def test_a_read_only_check_counts_unindexed_records_as_unread(tmp_path):
-    path = str(tmp_path / "registry.db")
-    with rp.policy():
-        writer = Registry(RegistryDB(path=path), judge=None, clock=lambda: 1.7e9)
-        _human(writer)
-        reader = Registry(RegistryDB(path=path, read_only=True), judge=None)
-        obj = reader._blank("decision", AGENT)
-        obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
-        assert reader.conflict_candidates(obj, rp.reader()) == ([], 1)
-        writer.index_decision_words()
-        ranked, remainder = reader.conflict_candidates(obj, rp.reader())
-        assert len(ranked) == 1 and remainder == 0
+def test_records_the_index_has_not_reached_count_as_unread(reg):
+    human_id = _human(reg)
+    # A row copied in or written by an older release: no index rows yet.
+    reg.db.execute(f"DELETE FROM {search_words.WORDS} WHERE object_id = ?", (human_id,))
+    reg.db.execute(f"DELETE FROM {search_words.DOCS} WHERE object_id = ?", (human_id,))
+    obj = reg._blank("decision", AGENT)
+    obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
+    assert reg.conflict_candidates(obj, rp.reader()) == ([], 1)
+    # The registry jobs' pass indexes it.
+    search_words.catch_up(reg.db)
+    ranked, remainder = reg.conflict_candidates(obj, rp.reader())
+    assert [c["id"] for c in ranked] == [human_id] and remainder == 0
+
+
+def test_an_identifier_matches_on_its_indexed_parts(reg):
+    human_id = _human(reg, "Keep can_edit false for ledger viewers.", "ident")
+    search_words.catch_up(reg.db)
+    obj = reg._blank("decision", AGENT)
+    obj.update(title="Set can_edit for ledger viewers", body="")
+    assert [c["id"] for c in reg.conflict_candidates(obj, rp.reader())[0]] == [human_id]
