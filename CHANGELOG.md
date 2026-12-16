@@ -307,13 +307,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (HAI-15674).** Word overlap is ranked from the decision word index that
   searches read (`registry_search_words`, migration 020), which returns ids and
   counts only. Full rows are read for the winners alone, and the check never
-  writes. A person's record the index has not reached yet (copied by the table
-  split or written by an older release) counts as left out, so the check is
-  saved `partial` until the registry jobs index it. An identifier
-  such as `can_edit` now matches on its indexed parts longer than three letters
-  (`edit`). On a synthetic Postgres database with 250,000 records, 50,000 of
-  them people's, the lookup takes about 0.32 s at p50 and 0.62 s at p95,
-  down from 1.7 s and 1.9 s.
+  writes. A person's record the caller may read that the index has not reached
+  at its current version (copied by the table split or written by an older
+  release) is never a winner and counts as left out, so the check is saved
+  `partial` until the registry jobs index it. A decision with more than 400
+  distinct words is ranked in chunks, so no statement passes the driver's bind
+  limit. An identifier such as `can_edit` now matches on its indexed parts
+  longer than three letters (`edit`). On a synthetic Postgres database with
+  250,000 records, 50,000 of them people's, the lookup takes about 0.5 s at p50
+  and 0.7 s at p95 on a loaded host, down from 1.7 s and 1.9 s.
 - **Decision authors read as a name, never a session id (HAI-15623).** A
   person's record from a session-history import now names the session's
   owner (the admitted subject), and an agent's own write stores no name: every

@@ -284,3 +284,55 @@ def test_an_identifier_matches_on_its_indexed_parts(reg):
     obj = reg._blank("decision", AGENT)
     obj.update(title="Set can_edit for ledger viewers", body="")
     assert [c["id"] for c in reg.conflict_candidates(obj, rp.reader())[0]] == [human_id]
+
+
+def test_words_from_an_older_version_never_rank(reg):
+    human_id = _human(reg)
+    obj = reg._blank("decision", AGENT)
+    obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
+    assert [c["id"] for c in reg.conflict_candidates(obj, rp.reader())[0]] == [human_id]
+    # An older release rewrites the text without reindexing: the old words stay indexed.
+    reg.db.execute(
+        "UPDATE registry_decisions SET title = ?, summary = '', body = ?, "
+        "updated_at = updated_at + 1 WHERE id = ?",
+        ("Use tabs in the build scripts", "Always.", human_id),
+    )
+    # Not ranked on its old words, and counted once as unread.
+    assert reg.conflict_candidates(obj, rp.reader()) == ([], 1)
+    search_words.catch_up(reg.db)
+    assert reg.conflict_candidates(obj, rp.reader()) == ([], 0)
+
+
+def test_only_unindexed_records_the_caller_may_read_count(reg):
+    human_id = _human(reg)
+    reg.db.execute(f"DELETE FROM {search_words.DOCS} WHERE object_id = ?", (human_id,))
+    obj = reg._blank("decision", AGENT)
+    obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
+    assert reg.conflict_candidates(obj, rp.reader("stranger-uuid")) == ([], 0)
+    assert reg.conflict_candidates(obj, rp.reader()) == ([], 1)
+
+
+def test_a_decision_with_more_words_than_one_statement_binds(reg, monkeypatch):
+    humans = _over_cap(reg)
+    _human(reg, "Use tabs in the build scripts always.", "tabs")
+    obj = reg._blank("decision", AGENT)
+    filler = " ".join(f"zq{i:05d}" for i in range(2000))
+    obj.update(title=CONTRADICTS["title"], body=f"{CONTRADICTS['body']} {filler}")
+    chunked = reg.conflict_candidates(obj, rp.reader())
+    monkeypatch.setattr(svc, "_WORD_MATCH_BINDS", 10_000)
+    assert reg.conflict_candidates(obj, rp.reader()) == chunked
+    ranked, remainder = chunked
+    assert len(ranked) == MAX_CANDIDATES and remainder == len(humans) - MAX_CANDIDATES
+
+
+def test_a_stale_winner_gives_its_slot_to_a_current_record(reg):
+    stale = _human(reg)
+    current = _human(reg, "Export the payments ledger weekly.", "weekly")
+    obj = reg._blank("decision", AGENT)
+    obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
+    assert [c["id"] for c in reg.conflict_candidates(obj, rp.reader())[0]] == [stale, current]
+    reg.db.execute(
+        "UPDATE registry_decisions SET updated_at = updated_at + 1 WHERE id = ?", (stale,)
+    )
+    ranked, remainder = reg.conflict_candidates(obj, rp.reader())
+    assert [c["id"] for c in ranked] == [current] and remainder == 1

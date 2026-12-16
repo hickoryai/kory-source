@@ -297,6 +297,8 @@ _SCOPED_CLAIM = f"({_LIVE} AND {_EXPLICIT_HUMAN})"
 _TOUCH_LIVE = f"{_LIVE} AND ({_LEGACY_ONLY} OR {_EXPLICIT_HUMAN})"
 # ``_linked`` without filtering: internal callers that never return rows.
 _UNFILTERED: Any = object()
+# Words bound per word-overlap ranking statement, within every driver's bind limit.
+_WORD_MATCH_BINDS = 400
 
 AnchorLookup = Callable[[str, str], "dict | None"]
 
@@ -2864,44 +2866,105 @@ class Registry:
         could not read them all is saved as partial (``candidate_limit``). The
         ranking reads ids and counts from the decision word index
         (``search_words``, migration 020), never every record's text; full rows
-        are read only for the winners. Records the index has not reached at
-        their current version (rows copied by the table split or written by an
-        older release, until the registry jobs index them) count as left out.
+        are read only for the winners. A record ``access`` may read that the
+        index has not reached at its current ``updated_at`` (copied by the
+        table split or written by an older release, until the registry jobs
+        index it) is never a winner and counts as left out. Its old words may
+        still match, so it can be counted twice; that happens only while such
+        records exist, and the check is partial then either way.
         """
         words = _index_words(mine)
         if not words:
             return [], 0
-        unindexed = self._unindexed_human_count()
         where, params = self._live_human_where(access)
-        skip = sorted(seen)
-        skip_sql = f" AND w.object_id NOT IN ({', '.join('?' for _ in skip)})" if skip else ""
-        matched = (
-            f"FROM {_search_words.WORDS} w JOIN (SELECT id, confidence FROM "
-            f"{_tables.table('decision')} WHERE {where}) d ON d.id = w.object_id "
-            f"WHERE w.word IN ({', '.join('?' for _ in words)}) AND w.original > 0{skip_sql}"
-        )
-        args = (*params, *words, *skip)
-        # One pass: the winners, and (window total) how many records share a word.
-        rows = self.db.execute(
-            f"SELECT w.object_id, COUNT(*) OVER () {matched} "
-            "GROUP BY w.object_id, d.confidence "
-            "ORDER BY COUNT(*) DESC, COALESCE(d.confidence, 0) DESC, w.object_id "
-            f"LIMIT {max(int(slots), 1)}",
-            args,
-        )
-        total = int(rows[0][1]) if rows else 0
+        unindexed = self._unindexed_human_count(where, params)
+        # Up to ``unindexed`` winners may be stale and are dropped below. The
+        # extra rows are capped to stay within one statement's binds; past that
+        # cap a check may fill fewer slots, and it is partial either way.
+        wanted = max(int(slots), 0) + min(unindexed, _WORD_MATCH_BINDS)
+        if len(words) <= _WORD_MATCH_BINDS:
+            ids, total = self._rank_word_matches(words, seen, wanted, where, params)
+        else:
+            ids, total = self._rank_word_matches_chunked(words, seen, wanted, where, params)
         if slots <= 0 or not total:
             return [], total + unindexed
-        ids = [r[0] for r in rows]
+        if unindexed:
+            current = self._indexed_at_current_version(ids)
+            stale = [oid for oid in ids if oid not in current]
+            ids = [oid for oid in ids if oid in current]
+            total -= len(stale)
+        ids = ids[:slots]
+        if not ids:
+            return [], total + unindexed
         marks = ", ".join("?" for _ in ids)
         by_id = {c["id"]: c for c in self._select(f"{where} AND id IN ({marks})", (*params, *ids))}
         found = [by_id[oid] for oid in ids if oid in by_id]
         return found, total - len(found) + unindexed
 
-    def _unindexed_human_count(self) -> int:
-        """Live explicit_human decisions the word index has not indexed at their version."""
+    def _indexed_at_current_version(self, ids: list[str]) -> set[str]:
+        """Those of ``ids`` whose word-index rows match their current ``updated_at``."""
+        if not ids:
+            return set()
         table = _tables.table("decision")
-        where, params = self._live_human_where(_UNFILTERED)
+        marks = ", ".join("?" for _ in ids)
+        rows = self.db.execute(
+            f"SELECT d.id FROM {table} d JOIN {_search_words.DOCS} s ON s.object_id = d.id "
+            f"AND s.updated_at = d.updated_at WHERE d.id IN ({marks})",
+            tuple(ids),
+        )
+        return {r[0] for r in rows}
+
+    def _word_matches_sql(self, words: list[str], where: str) -> str:
+        """Word-index rows for ``words`` of the live human records ``where`` selects."""
+        return (
+            f"FROM {_search_words.WORDS} w JOIN (SELECT id, confidence FROM "
+            f"{_tables.table('decision')} WHERE {where}) d ON d.id = w.object_id "
+            f"WHERE w.word IN ({', '.join('?' for _ in words)}) AND w.original > 0"
+        )
+
+    def _rank_word_matches(
+        self, words: list[str], seen: set[str], slots: int, where: str, params: list
+    ) -> tuple[list[str], int]:
+        """The top ``slots`` ids sharing ``words``, and how many share any, in one query."""
+        skip = sorted(seen)
+        skip_sql = f" AND w.object_id NOT IN ({', '.join('?' for _ in skip)})" if skip else ""
+        # One pass: the winners, and (window total) how many records share a word.
+        rows = self.db.execute(
+            f"SELECT w.object_id, COUNT(*) OVER () {self._word_matches_sql(words, where)}"
+            f"{skip_sql} GROUP BY w.object_id, d.confidence "
+            "ORDER BY COUNT(*) DESC, COALESCE(d.confidence, 0) DESC, w.object_id "
+            f"LIMIT {max(int(slots), 1)}",
+            (*params, *words, *skip),
+        )
+        return [r[0] for r in rows], int(rows[0][1]) if rows else 0
+
+    def _rank_word_matches_chunked(
+        self, words: list[str], seen: set[str], slots: int, where: str, params: list
+    ) -> tuple[list[str], int]:
+        """``_rank_word_matches`` for a decision with more words than one statement binds.
+
+        Counts per record are summed across word chunks here, so every
+        statement stays within the driver's bind limit. Same order and total.
+        """
+        shared: dict[str, int] = {}
+        confidence: dict[str, float] = {}
+        for at in range(0, len(words), _WORD_MATCH_BINDS):
+            chunk = words[at : at + _WORD_MATCH_BINDS]
+            for oid, count, conf in self.db.execute(
+                f"SELECT w.object_id, COUNT(*), d.confidence {self._word_matches_sql(chunk, where)}"
+                " GROUP BY w.object_id, d.confidence",
+                (*params, *chunk),
+            ):
+                if oid in seen:
+                    continue
+                shared[oid] = shared.get(oid, 0) + int(count)
+                confidence[oid] = float(conf or 0)
+        order = sorted(shared, key=lambda oid: (-shared[oid], -confidence[oid], oid))
+        return order[: max(int(slots), 1)], len(order)
+
+    def _unindexed_human_count(self, where: str, params: list) -> int:
+        """Live human records matching ``where`` not indexed at their current version."""
+        table = _tables.table("decision")
         rows = self.db.execute(
             f"SELECT COUNT(*) FROM {table} WHERE {where} AND NOT EXISTS (SELECT 1 FROM "
             f"{_search_words.DOCS} s WHERE s.object_id = {table}.id "
