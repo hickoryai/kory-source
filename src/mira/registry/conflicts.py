@@ -24,7 +24,16 @@ logger = logging.getLogger(__name__)
 Judge = Callable[[dict, dict], Awaitable[dict]]
 
 MAX_CANDIDATES = 8
-WRITE_JUDGE_TIMEOUT_SECONDS = 8
+# Production worker judgments took p50 11.3 s, p95 15.0 s, p99 19.3 s and at
+# most 24.8 s (404 answered calls, 2026-12-15 12:00Z to 2026-12-16 01:30Z). The
+# old 8 s budget fit 30 of them. A write waits at most WRITE_JUDGE_TIMEOUT_SECONDS
+# for one candidate, which fits p95 inside the 20 s write deadline. The
+# background recheck waits RECHECK_JUDGE_TIMEOUT_SECONDS, about twice p99. The
+# seat call itself always gets the recheck budget, so a worker that answers
+# after a write stopped waiting still lands its answer for the recheck to reuse.
+WRITE_JUDGE_TIMEOUT_SECONDS = 15
+RECHECK_JUDGE_TIMEOUT_SECONDS = 45
+SEAT_JUDGE_TIMEOUT_SECONDS = RECHECK_JUDGE_TIMEOUT_SECONDS
 _WORKER_FLAG = "MIRA_REGISTRY_WORKER_CONFLICT_CHECKS"
 
 
@@ -213,7 +222,7 @@ async def _judge_on_server(new: dict, existing: dict) -> dict:
             update={
                 "model": "auto",
                 "kory_timeout_seconds": min(
-                    config.kory_timeout_seconds, WRITE_JUDGE_TIMEOUT_SECONDS
+                    config.kory_timeout_seconds, SEAT_JUDGE_TIMEOUT_SECONDS
                 ),
                 "kory_max_retries": 0,
             }
@@ -242,7 +251,7 @@ async def _judge_on_worker(new: dict, existing: dict) -> dict:
         raise LLMError("seat_provider_unconfigured", detail="review worker queue is unavailable")
     config = trial_mira_config().llm.model_copy(
         update={
-            "kory_timeout_seconds": WRITE_JUDGE_TIMEOUT_SECONDS,
+            "kory_timeout_seconds": SEAT_JUDGE_TIMEOUT_SECONDS,
             "kory_max_retries": 0,
             "kory_conversations": False,
         }

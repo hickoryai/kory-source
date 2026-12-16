@@ -46,6 +46,7 @@ from mira.registry.authority import (
 )
 from mira.registry.conflicts import (
     MAX_CANDIDATES,
+    RECHECK_JUDGE_TIMEOUT_SECONDS,
     WRITE_JUDGE_TIMEOUT_SECONDS,
     Judge,
     ServerJudgeDisabled,
@@ -2184,12 +2185,16 @@ class Registry:
         slots: Any = None,
         refused: str = "capacity_exhausted",
         db_call: Callable[..., Any] = _decision_db_call,
+        timeout: float | None = None,
     ) -> str:
         """Judge ``candidates`` in order, one admission from ``slots`` each.
 
         Writes use the shared write slots. The background recheck passes its own
         gate and ``refused="yielded"``, so it stops whenever foreground work runs.
+        Each judgment may take ``timeout`` seconds; a write's default comes from
+        ``WRITE_JUDGE_TIMEOUT_SECONDS`` and the recheck passes its own budget.
         """
+        budget = WRITE_JUDGE_TIMEOUT_SECONDS if timeout is None else timeout
         assert self.judge is not None
         judge = judge_for_write(self.judge)
         slots = _write_judge_slots if slots is None else slots
@@ -2206,7 +2211,7 @@ class Registry:
                 await db_call(
                     self._record_prompt, str(obj.get("session") or ""), object_id, cand["id"]
                 )
-                async with asyncio.timeout(WRITE_JUDGE_TIMEOUT_SECONDS):
+                async with asyncio.timeout(budget):
                     verdict = await judge(obj, cand)
                 # Write responses have always omitted the model's confidence.
                 judgments.append(
@@ -2384,6 +2389,7 @@ class Registry:
                 slots=_ForegroundGate(),
                 refused="yielded",
                 db_call=asyncio.to_thread,
+                timeout=RECHECK_JUDGE_TIMEOUT_SECONDS,
             )
         if reason == "yielded":
             # Verdicts from a cut-short record are judged again on the next pass.

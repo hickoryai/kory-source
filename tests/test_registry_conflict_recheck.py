@@ -264,3 +264,54 @@ async def test_background_pass_runs_only_with_judging_enabled(monkeypatch, tmp_p
         "still_pending": 0,
         "yielded": False,
     }
+
+
+async def test_slow_judge_times_out_on_write_and_finishes_on_recheck(db, monkeypatch):
+    """HAI-15659: the recheck waits longer than a write, so a slow seat gets a verdict."""
+    reg, judge, old_id = await _registry(db)
+    monkeypatch.setattr(registry_service, "WRITE_JUDGE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 2.0)
+
+    async def slow(new: dict, existing: dict) -> dict:
+        await asyncio.sleep(0.3)
+        return await judge(new, existing)
+
+    reg.judge = slow
+    written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    new_id = written["object"]["id"]
+    assert written["conflict_check"] == "failed"
+    assert reg.conflict_check_reason(new_id) == "timeout"
+
+    counts = await reg.recheck_conflicts()
+
+    assert counts == {"pending": 1, "judged": 1, "still_pending": 0, "yielded": False}
+    assert reg.get(new_id)["conflict_check"] == "done"
+    links = reg.relationships(new_id, direction="out", type="conflicts_with")
+    assert [link["target_id"] for link in links] == [old_id]
+
+
+async def test_recheck_slower_than_its_own_budget_stays_pending(db, monkeypatch):
+    reg, judge, _ = await _registry(db)
+    monkeypatch.setattr(registry_service, "WRITE_JUDGE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+
+    async def stuck(new: dict, existing: dict) -> dict:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    reg.judge = stuck
+    new_id = (await reg.put_object({**FIELDS, "title": NEW}, AGENT))["object"]["id"]
+    counts = await reg.recheck_conflicts()
+    assert counts == {"pending": 1, "judged": 0, "still_pending": 1, "yielded": False}
+    assert reg.conflict_check_reason(new_id) == "timeout"
+    assert new_id in registry_service._recheck_skip_until
+
+
+def test_budgets_fit_measured_worker_latency():
+    from mira.registry import conflicts
+
+    # Measured p95 15.0 s, p99 19.3 s, max 24.8 s (HAI-15659).
+    assert conflicts.WRITE_JUDGE_TIMEOUT_SECONDS >= 15
+    assert conflicts.WRITE_JUDGE_TIMEOUT_SECONDS < registry_service._WRITE_CHECK_SECONDS
+    assert conflicts.RECHECK_JUDGE_TIMEOUT_SECONDS >= 2 * 19.3
+    assert conflicts.SEAT_JUDGE_TIMEOUT_SECONDS >= conflicts.RECHECK_JUDGE_TIMEOUT_SECONDS

@@ -1011,7 +1011,7 @@ async def test_put_decision_conflict_check_outside_review_job(
     env, monkeypatch, mode, expected, reason
 ):
     from mira.registry import Actor
-    from mira.registry.conflicts import default_judge
+    from mira.registry.conflicts import SEAT_JUDGE_TIMEOUT_SECONDS, default_judge
     from mira.registry.db import RegistryDB
     from mira.registry.mcp import handle_message
     from mira.registry.service import Registry
@@ -1030,7 +1030,7 @@ async def test_put_decision_conflict_check_outside_review_job(
     class LocalSeat:
         async def complete(self, body, timeout):
             prompts.append(body["prompt"])
-            assert 0 < body["timeout_seconds"] <= 8
+            assert 0 < body["timeout_seconds"] <= SEAT_JUDGE_TIMEOUT_SECONDS
             assert timeout == body["timeout_seconds"]
             if mode == "deadline":
                 await asyncio.Event().wait()
@@ -1569,27 +1569,31 @@ async def test_standalone_decision_uses_review_worker_with_default_model_config(
     assert "Registry conflict judge failed" not in caplog.text
 
 
-async def test_cancelled_standalone_seat_call_expires_a_late_queue_insert():
+async def test_cancelled_standalone_seat_call_keeps_a_late_queue_insert():
+    """A call inserted after its caller left stays open for a late answer (HAI-15659)."""
     import threading
 
     from mira.auto_review.runner import seat_transport
 
     loop = asyncio.get_running_loop()
     inserting = asyncio.Event()
-    expired = asyncio.Event()
+    inserted = asyncio.Event()
     release = threading.Event()
-    work_id = "example-work"
+    expired: list[str] = []
 
     class SlowQueue:
+        def take_late_answer(self, prompt, model):
+            return None
+
         def create_work(self, request_id, **kwargs):
             assert request_id == ""
             loop.call_soon_threadsafe(inserting.set)
             assert release.wait(2)
-            return work_id
+            loop.call_soon_threadsafe(inserted.set)
+            return "example-work"
 
         def expire_work(self, item_id):
-            assert item_id == work_id
-            loop.call_soon_threadsafe(expired.set)
+            expired.append(item_id)
 
     call = asyncio.create_task(seat_transport(SlowQueue())({"body": {"prompt": "example"}}))
     try:
@@ -1600,7 +1604,9 @@ async def test_cancelled_standalone_seat_call_expires_a_late_queue_insert():
     finally:
         release.set()
         await asyncio.gather(call, return_exceptions=True)
-    await asyncio.wait_for(expired.wait(), timeout=0.5)
+    await asyncio.wait_for(inserted.wait(), timeout=0.5)
+    await asyncio.sleep(0.05)
+    assert expired == []
 
 
 async def test_webhook_review_fails_before_any_github_write(env, monkeypatch):
