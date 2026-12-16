@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from mira import __version__
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase, RepoRecord
+from mira.dashboard.route_timing import RouteTimingMiddleware
 from mira.index.relationships import RelationshipStore
 from mira.index.store import IndexStore
 
@@ -44,6 +45,8 @@ def register_dashboard(app: FastAPI) -> None:
         expose_headers=["X-Total-Count"],
     )
     app.add_middleware(AuthMiddleware, db=_app_db)
+    # Added last so it runs first: the timing covers CORS, auth and the route.
+    app.add_middleware(RouteTimingMiddleware)
     app.include_router(create_auth_router(_app_db))
     app.include_router(router)
 
