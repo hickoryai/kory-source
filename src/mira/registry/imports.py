@@ -600,7 +600,7 @@ def materialize(
     ``touch_text`` names paths and concepts to attach. It does not replace
     the stored quote.
     """
-    from mira.registry import plain_text, wording
+    from mira.registry import plain_text, search_words, wording
     from mira.registry.attribution import tool_attribution
     from mira.registry.authority import classify
     from mira.registry.model import Actor
@@ -902,4 +902,6 @@ def materialize(
             "WHERE id = ? AND plain_title = '' AND plain_summary = ''",
             (pair["plain_title"], pair["plain_summary"], oid),
         )
+    if plain_by_id:
+        search_words.reindex(registry.db, list(plain_by_id))
     return ids

@@ -1390,7 +1390,8 @@ async def test_search_slot_wait_keeps_health_and_writes_available(env, monkeypat
     release = threading.Event()
     readers = []
     lock = threading.Lock()
-    rank = Registry._ranked_ids
+    # A fresh registry ranks from the word index.
+    rank = Registry._indexed_ranked_ids
 
     def slow_rank(reader, *args):
         assert reader.db is not registry.db
@@ -1403,7 +1404,7 @@ async def test_search_slot_wait_keeps_health_and_writes_available(env, monkeypat
         release.wait(timeout=4)
         return rank(reader, *args)
 
-    monkeypatch.setattr(Registry, "_ranked_ids", slow_rank)
+    monkeypatch.setattr(Registry, "_indexed_ranked_ids", slow_rank)
     app = create_app(app_auth=None, webhook_secret="", bot_name="example")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://testserver"

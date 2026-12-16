@@ -222,6 +222,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Decision searches and reads by id answer within their budget (HAI-15663).**
+  A word search now reads a word index (`registry_search_words`, migration 020)
+  instead of scanning every decision's text. On a 40,000-decision synthetic
+  corpus a 14-word search went from 5.0 seconds (timed out) to 0.7. Reads by
+  id (`get_live_decisions` with `ids`) and searches now use their own pooled
+  read connections and threads. They no longer wait behind writes, imports,
+  split passes or agent-network calls on the shared registry connection, and
+  they no longer take the heavy-call slots that questions use. Reads by id
+  have a three-second budget. The registry jobs backfill the index in short
+  batches after deploy; until it first completes, searches scan as before.
+  Results and their order are unchanged.
+
 - **Decision authors read as a name, never a session id (HAI-15623).** A
   person's record from a session-history import now names the session's
   owner (the admitted subject), and an agent's own write stores no name: every
