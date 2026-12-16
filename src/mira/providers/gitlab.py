@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 from mira.providers.review_classification import (
     classify_review_comment,
     is_own_review,
+    normalize_login,
 )
 
 logger = logging.getLogger(__name__)
@@ -337,7 +338,9 @@ class GitLabProvider(BaseProvider):
         is written before any discussion. A failed note write, or an inline
         finding whose plain-note fallback also fails, raises ``ProviderError``.
         A retry of the same review skips the note and the discussions an
-        earlier attempt already left on the merge request.
+        earlier attempt already left on the merge request: only this token
+        user's notes, matched by exact body (and path, line and head for an
+        inline note).
         """
         ids = [0] * rendered.comment_count
         if rendered.is_empty:
@@ -368,7 +371,7 @@ class GitLabProvider(BaseProvider):
                 else comment.line
             )
             head = refs.get("head_sha", "")
-            if (comment.path, line, head) in anchors or body.strip() in bodies:
+            if (comment.path, line, head, body.strip()) in anchors:
                 posted += 1
                 continue
             position = {
@@ -402,25 +405,39 @@ class GitLabProvider(BaseProvider):
         logger.info("GitLab: posted %d/%d review notes", posted, len(rendered.inline))
         return ids
 
-    async def _posted_marks(self, pr_info: PRInfo) -> tuple[set[str], set[tuple[str, int, str]]]:
-        """Note bodies and inline anchors already on the merge request.
+    async def _posted_marks(
+        self, pr_info: PRInfo
+    ) -> tuple[set[str], set[tuple[str, int, str, str]]]:
+        """This reviewer's own note bodies and inline notes already on the MR.
 
-        Anchors are ``(path, new_line, head_sha)`` of diff notes. A failure to
-        read them raises ``ProviderError`` before anything is written.
+        Only notes written by the token user count, matched exactly: a note
+        by anyone else, or a different note on the same line, never stands
+        in for a finding. Inline notes are ``(path, new_line, head_sha,
+        body)``. When the token user cannot be resolved nothing counts, so
+        every write happens. A failure to list the discussions raises
+        ``ProviderError`` before anything is written.
         """
+        own = normalize_login(await self._self_username())
         try:
             discussions = await self._paginate(f"{self._mr(pr_info)}/discussions")
         except Exception as e:
             raise ProviderError(f"Failed to list MR discussions: {e}") from e
         bodies: set[str] = set()
-        anchors: set[tuple[str, int, str]] = set()
+        anchors: set[tuple[str, int, str, str]] = set()
+        if not own:
+            logger.warning("GitLab: bot identity unknown; a retry may repeat review notes")
+            return bodies, anchors
         for discussion in discussions:
             if not isinstance(discussion, dict):
                 continue
             for note in discussion.get("notes") or []:
                 if not isinstance(note, dict):
                     continue
-                bodies.add(str(note.get("body") or "").strip())
+                author = str((note.get("author") or {}).get("username") or "")
+                if normalize_login(author) != own:
+                    continue
+                text = str(note.get("body") or "").strip()
+                bodies.add(text)
                 position = note.get("position") or {}
                 if position.get("new_path") and position.get("new_line"):
                     anchors.add(
@@ -428,6 +445,7 @@ class GitLabProvider(BaseProvider):
                             str(position["new_path"]),
                             int(position["new_line"]),
                             str(position.get("head_sha") or ""),
+                            text,
                         )
                     )
         return bodies, anchors

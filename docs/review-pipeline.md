@@ -66,8 +66,11 @@ commit; with no such version, every finding goes in the note. A failure to
 list the versions raises instead. GitLab writes the review note before any
 discussion, so a failed note leaves no discussion for a retry to duplicate,
 and an inline finding that fails even as a plain note raises. Before writing,
-GitLab reads the merge request's discussions and skips a note body or an
-inline anchor (path, line, head) that an earlier attempt already posted.
+GitLab reads the merge request's discussions and skips a note, or an inline
+note at the same path, line and head, only when the token user wrote it with
+exactly the same body. Another user's note, or a different note on the same
+line, never stands in for a finding. When the token user is unknown, nothing
+is skipped.
 
 `review_pr` posts one review with the walkthrough in its body. It no longer
 posts a "Reviewing this PR…" placeholder or a separate walkthrough comment.

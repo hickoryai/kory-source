@@ -143,8 +143,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     on the reviewed commit with every finding, instead of comment by comment.
     GitLab uses all three SHAs of the reviewed diff version, posts the review
     note before any discussion, and raises on a failed note, versions list or
-    inline finding that cannot be posted even as a note. A retry skips the
-    note and discussions an earlier attempt already posted.
+    inline finding that cannot be posted even as a note. A retry skips only
+    the bot's own notes and discussions an earlier attempt posted, matched by
+    exact body; another user's note never stands in for one.
   - **`review_pr` (CLI and webhook handlers):** posts one review on the
     commit it reviewed, with the walkthrough in its body. The "Reviewing
     this PR…" placeholder and separate walkthrough comment are gone, and

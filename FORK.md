@@ -825,7 +825,7 @@ expect merge conflicts:
     diff version whose head is the reviewed commit (new
     `_reviewed_diff_refs`); with no such version every finding goes in the
     note. The review note is written before the discussions, and a retry
-    skips what is already posted (new `_posted_marks`). A failed note write,
+    skips the token user's own identical notes (new `_posted_marks`). A failed note write,
     or a finding whose plain-note fallback fails, now raises;
   - `forgejo.py`: a rejected review is retried once as a body-only review on
     the same commit, replacing the per-comment conversation fallback;

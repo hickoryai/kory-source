@@ -661,6 +661,8 @@ async def test_retry_after_partial_failure_does_not_duplicate_what_landed():
                     "changes": [],
                 }
             )
+        if method == "GET" and url.endswith("/user"):
+            return _FakeResp(json_data={"username": "review-bot"})
         if method == "GET" and "/discussions" in url:
             return _FakeResp(json_data=list(posted_discussions))
         if url.endswith("/discussions"):
@@ -672,6 +674,7 @@ async def test_retry_after_partial_failure_does_not_duplicate_what_landed():
                     "notes": [
                         {
                             "body": data["body"],
+                            "author": {"username": "review-bot"},
                             "position": {
                                 "new_path": data["position[new_path]"],
                                 "new_line": int(data["position[new_line]"]),
@@ -688,7 +691,9 @@ async def test_retry_after_partial_failure_does_not_duplicate_what_landed():
                 writes.append(("fallback", "b.py"))
                 return _FakeResp(status=403, text="denied")
             writes.append(("note", ""))
-            posted_discussions.append({"notes": [{"body": body}]})
+            posted_discussions.append(
+                {"notes": [{"body": body, "author": {"username": "review-bot"}}]}
+            )
             return _FakeResp(status=201, json_data={"id": 2})
         return _FakeResp(status=201, json_data={"id": 1})
 
@@ -717,3 +722,82 @@ async def test_retry_after_partial_failure_does_not_duplicate_what_landed():
     assert writes.count(("note", "")) == 1
     assert writes.count(("discussion", "a.py")) == 1
     assert writes.count(("fallback", "b.py")) == 2
+
+
+def _seeded_handler(writes, seeded):
+    """A merge request that already carries ``seeded`` discussions; every write lands."""
+
+    def handler(method, url, **kw):
+        data = kw.get("data") or {}
+        if url.endswith("/changes"):
+            return _FakeResp(
+                json_data={
+                    "diff_refs": {"base_sha": "b", "start_sha": "s", "head_sha": "new"},
+                    "changes": [],
+                }
+            )
+        if method == "GET" and url.endswith("/user"):
+            return _FakeResp(json_data={"username": "review-bot"})
+        if method == "GET" and "/discussions" in url:
+            return _FakeResp(json_data=seeded)
+        if url.endswith("/discussions"):
+            writes.append(("discussion", data["body"]))
+        elif url.endswith("/notes"):
+            writes.append(("note", data.get("body", "")))
+        return _FakeResp(status=201, json_data={"id": 1})
+
+    return handler
+
+
+def _diff_note(author: str, body: str) -> dict:
+    return {
+        "notes": [
+            {
+                "body": body,
+                "author": {"username": author},
+                "position": {"new_path": "a.py", "new_line": 10, "head_sha": "new"},
+            }
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_other_users_notes_never_suppress_a_review_write():
+    result = ReviewResult(comments=_one_finding().comments, summary="Found issues")
+    review = rendered(result, commit_sha="new")
+    (item,) = review.inline
+    seeded = [
+        _diff_note("participant", item.body),
+        {"notes": [{"body": review.body, "author": {"username": "participant"}}]},
+    ]
+    writes: list = []
+    with _patch(_seeded_handler(writes, seeded)):
+        await GitLabProvider("tok").post_review(_PR, review)
+
+    assert ("note", review.body) in writes
+    assert ("discussion", item.body) in writes
+
+
+@pytest.mark.asyncio
+async def test_a_different_own_note_on_the_same_line_does_not_stand_in():
+    result = ReviewResult(comments=_one_finding().comments, summary="")
+    review = rendered(result, commit_sha="new")
+    (item,) = review.inline
+    writes: list = []
+    seeded = [_diff_note("review-bot", "an earlier, different finding")]
+    with _patch(_seeded_handler(writes, seeded)):
+        await GitLabProvider("tok").post_review(_PR, review)
+
+    assert writes.count(("discussion", item.body)) == 1
+
+
+@pytest.mark.asyncio
+async def test_own_identical_note_is_skipped_on_retry():
+    result = ReviewResult(comments=_one_finding().comments, summary="")
+    review = rendered(result, commit_sha="new")
+    (item,) = review.inline
+    writes: list = []
+    with _patch(_seeded_handler(writes, [_diff_note("review-bot", item.body)])):
+        await GitLabProvider("tok").post_review(_PR, review)
+
+    assert ("discussion", item.body) not in writes

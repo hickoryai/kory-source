@@ -513,6 +513,7 @@ async def test_forgejo_and_gitlab_summaries_use_walkthrough_ci_files() -> None:
     assert _DEFECT not in (bodies[1] or "")
 
     gitlab = GitLabProvider.__new__(GitLabProvider)
+    gitlab._username = "review-bot"
     notes: list[str] = []
 
     async def _changes(_pr: PRInfo) -> dict[str, dict[str, str]]:
