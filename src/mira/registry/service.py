@@ -297,6 +297,10 @@ _SCOPED_CLAIM = f"({_LIVE} AND {_EXPLICIT_HUMAN})"
 _TOUCH_LIVE = f"{_LIVE} AND ({_LEGACY_ONLY} OR {_EXPLICIT_HUMAN})"
 # ``_linked`` without filtering: internal callers that never return rows.
 _UNFILTERED: Any = object()
+# Stale records excluded from conflict ranking by id; past this many the
+# ranking joins the word index's versions instead (slower, same result).
+_STALE_WORD_IDS = 400
+_INDEX_WORD = re.compile(r"[a-z0-9]+")
 
 AnchorLookup = Callable[[str, str], "dict | None"]
 
@@ -500,6 +504,39 @@ def new_id(prefix: str) -> str:
 
 def _words(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9_]+", text.lower()) if len(w) > 3}
+
+
+def _index_words(words: set[str]) -> list[str]:
+    """``_words`` as the decision word index stores them: ``[a-z0-9]+``.
+
+    A plain word is looked up as itself. An identifier such as ``get_acl`` is
+    indexed as its parts, so it is looked up by every part, short ones
+    included (``get``, ``acl``). A run of more than ``MAX_WORD`` letters and
+    digits with no underscore (a digest or encoded blob) is not indexed, so
+    it cannot match.
+    """
+    out: set[str] = set()
+    for word in words:
+        parts = word.split("_")
+        if len(parts) == 1:
+            if len(word) <= _search_words.MAX_WORD:
+                out.add(word)
+            continue
+        out.update(p for p in parts if p and len(p) <= _search_words.MAX_WORD)
+    return sorted(out)
+
+
+def _word_literals(words: list[str]) -> str:
+    """``words`` as SQL string literals, for an ``IN`` list of any length.
+
+    Inlined, not bound, so a long decision stays one statement within every
+    driver's bind limit. Only ``[a-z0-9]+`` words are accepted, so a literal
+    can hold nothing but letters and digits.
+    """
+    for word in words:
+        if not _INDEX_WORD.fullmatch(word):
+            raise ValueError(f"not an index word: {word!r}")
+    return ", ".join(f"'{word}'" for word in words)
 
 
 _TICKET_RE = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
@@ -1487,14 +1524,15 @@ class Registry:
             obj = self._blank(kind, actor, object_id=key)
         else:
             obj = self._blank(kind, actor)
-        if not actor.is_human:
-            # An agent's token sub is its session id, not a name. Its record
-            # names nobody; readers show the agent from its attribution rows
-            # (``provenance.agent_name``), which keep the session id.
-            obj.update(author="", decided_by="")
         for key in _CALLER_FIELDS & stored:
             if fields.get(key) not in (None, ""):
                 obj[key] = fields[key]
+        if not actor.is_human:
+            # An agent's token sub is its session id, not a name. Its record
+            # names nobody; readers show the agent from its attribution rows
+            # (``provenance.agent_name``), which keep the session id. Cleared
+            # after the caller fields, so no caller field can name an author.
+            obj.update(author="", decided_by="")
         if isinstance(obj["alternatives"], str):
             obj["alternatives"] = [obj["alternatives"]]
         self._validate(obj)
@@ -1996,7 +2034,10 @@ class Registry:
         remainder = max(0, len(ranked) - MAX_CANDIDATES)
         ranked = ranked[:MAX_CANDIDATES]
         mine = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
-        humans = self._human_word_candidates(mine, seen, MAX_CANDIDATES - len(ranked), access)
+        humans, dropped = self._human_word_candidates(
+            mine, seen, MAX_CANDIDATES - len(ranked), access
+        )
+        remainder += dropped
         seen.update(c["id"] for c in humans)
         ranked += humans
         if len(ranked) < MAX_CANDIDATES:
@@ -2836,34 +2877,103 @@ class Registry:
 
     def _human_word_candidates(
         self, mine: set[str], seen: set[str], slots: int, access: Any
-    ) -> list[dict]:
+    ) -> tuple[list[dict], int]:
         """Up to ``slots`` live explicit_human records sharing words with ``mine``.
 
-        Ranked by how many words they share, then confidence. Only the columns
-        ranking needs are read for every record; full rows only for the winners.
+        Ranked by how many index words they share, then confidence, then id.
+        Returns those records and how many records it left out, so a check
+        that could not read them all is saved as partial (``candidate_limit``).
+        The ranking reads ids and counts from the decision word index
+        (``search_words``, migration 020), never every record's text; full rows
+        are read only for the winners.
+
+        A record ``access`` may read, not in ``seen``, whose index rows are not
+        at its current ``updated_at`` (copied by the table split or written by
+        an older release, until the registry jobs index it) never ranks: its
+        indexed words may be old. It counts once as left out. Every statement
+        reads one snapshot, so a catch-up between them cannot mix versions.
         """
-        if slots <= 0 or not mine:
-            return []
+        words = _index_words(mine)
+        if not words:
+            return [], 0
         where, params = self._live_human_where(access)
-        rows = self.db.execute(
-            f"SELECT id, title, summary, body, confidence FROM {_tables.table('decision')} "
-            f"WHERE {where}",
-            tuple(params),
+        with self.db.transaction(snapshot=True):
+            stale = self._stale_word_ids(where, params, seen)
+            if len(stale) > _STALE_WORD_IDS:
+                unread = self._stale_word_count(where, params, seen)
+                ids, total = self._rank_word_matches(
+                    words, seen, slots, where, params, versioned=True
+                )
+            else:
+                unread = len(stale)
+                ids, total = self._rank_word_matches(words, seen | set(stale), slots, where, params)
+            if slots <= 0 or not total:
+                return [], total + unread
+            marks = ", ".join("?" for _ in ids)
+            by_id = {
+                c["id"]: c for c in self._select(f"{where} AND id IN ({marks})", (*params, *ids))
+            }
+        found = [by_id[oid] for oid in ids if oid in by_id]
+        return found, total - len(found) + unread
+
+    def _rank_word_matches(
+        self,
+        words: list[str],
+        skip: set[str],
+        slots: int,
+        where: str,
+        params: list,
+        *,
+        versioned: bool = False,
+    ) -> tuple[list[str], int]:
+        """The top ``slots`` ids sharing ``words``, and how many share any, in one query.
+
+        ``versioned`` ranks only records indexed at their current
+        ``updated_at``, for when too many are stale to exclude by id.
+        """
+        table = _tables.table("decision")
+        docs = (
+            f"JOIN {_search_words.DOCS} s ON s.object_id = d.id AND s.updated_at = d.updated_at "
+            if versioned
+            else ""
         )
-        scored = []
-        for oid, title, summary, body, confidence in rows:
-            if oid in seen:
-                continue
-            shared = len(mine & _words(f"{title} {summary} {body}"))
-            if shared:
-                scored.append((-shared, -float(confidence or 0), oid))
-        scored.sort()
-        ids = [oid for _, _, oid in scored[:slots]]
-        if not ids:
-            return []
-        marks = ", ".join("?" for _ in ids)
-        by_id = {c["id"]: c for c in self._select(f"{where} AND id IN ({marks})", (*params, *ids))}
-        return [by_id[oid] for oid in ids if oid in by_id]
+        skipped = sorted(skip)
+        skip_sql = f" AND w.object_id NOT IN ({', '.join('?' for _ in skipped)})" if skipped else ""
+        # One pass: the winners, and (window total) how many records share a word.
+        rows = self.db.execute(
+            f"SELECT w.object_id, COUNT(*) OVER () FROM {_search_words.WORDS} w "
+            f"JOIN (SELECT id, confidence, updated_at FROM {table} WHERE {where}) d "
+            f"ON d.id = w.object_id {docs}"
+            f"WHERE w.word IN ({_word_literals(words)}) AND w.original > 0{skip_sql} "
+            "GROUP BY w.object_id, d.confidence "
+            "ORDER BY COUNT(*) DESC, COALESCE(d.confidence, 0) DESC, w.object_id "
+            f"LIMIT {max(int(slots), 1)}",
+            (*params, *skipped),
+        )
+        return [r[0] for r in rows], int(rows[0][1]) if rows else 0
+
+    def _stale_word_sql(self, where: str, seen: set[str]) -> tuple[str, list[str]]:
+        table = _tables.table("decision")
+        skipped = sorted(seen)
+        skip_sql = f" AND id NOT IN ({', '.join('?' for _ in skipped)})" if skipped else ""
+        return (
+            f"FROM {table} WHERE {where}{skip_sql} AND NOT EXISTS (SELECT 1 FROM "
+            f"{_search_words.DOCS} s WHERE s.object_id = {table}.id "
+            f"AND s.updated_at = {table}.updated_at)",
+            skipped,
+        )
+
+    def _stale_word_ids(self, where: str, params: list, seen: set[str]) -> list[str]:
+        """Up to ``_STALE_WORD_IDS + 1`` records ``where`` selects not indexed at their version."""
+        sql, skipped = self._stale_word_sql(where, seen)
+        rows = self.db.execute(f"SELECT id {sql} LIMIT {_STALE_WORD_IDS + 1}", (*params, *skipped))
+        return [r[0] for r in rows]
+
+    def _stale_word_count(self, where: str, params: list, seen: set[str]) -> int:
+        """How many records ``where`` selects are not indexed at their version."""
+        sql, skipped = self._stale_word_sql(where, seen)
+        rows = self.db.execute(f"SELECT COUNT(*) {sql}", (*params, *skipped))
+        return int(rows[0][0]) if rows else 0
 
     def _review_candidates(
         self,
@@ -3382,6 +3492,35 @@ class Registry:
             (f"{obj['id']}:confirmed",),
         )
 
+    def _wrote_record(self, actor: Actor, obj: dict) -> bool:
+        """Whether ``actor`` wrote ``obj``, so it may not answer the record's conflict.
+
+        The stored author counts, except a session record's owner as its import
+        named them (``_named_by_session``). So does the token subject on the
+        record's ``registry_write`` revision: an agent's record stores no
+        author, and its writer is known only from that revision.
+        """
+        if not actor.sub:
+            return False
+        if actor.sub == obj["author"] and not self._named_by_session(obj):
+            return True
+        ids = [obj["id"], *_split.old_ids(self.db, obj["id"])]
+        marks = ", ".join("?" for _ in ids)
+        rows = self.db.execute(
+            "SELECT source_labels FROM registry_source_revisions WHERE source_system = 'registry'"
+            f" AND source_type = 'registry_write' AND source_id IN ({marks})",
+            tuple(ids),
+        )
+        for (raw,) in rows:
+            try:
+                labels = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except ValueError:
+                continue
+            writer = str(labels.get("actor") or "") if isinstance(labels, dict) else ""
+            if writer.partition(":")[2] == actor.sub:
+                return True
+        return False
+
     def resolve_conflict(
         self,
         object_id: str,
@@ -3403,7 +3542,7 @@ class Registry:
         object_id = self.current_id(object_id)
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
-            if actor.sub == obj["author"] and not self._named_by_session(obj):
+            if self._wrote_record(actor, obj):
                 raise Forbidden("the author of a record cannot resolve its conflict")
             if choice not in ("keep", "supersede", "defer"):
                 raise RegistryError("choice must be keep, supersede, or defer")
