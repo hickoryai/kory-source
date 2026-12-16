@@ -33,12 +33,14 @@ Mira is a self-hostable, fully open-source AI code reviewer. Everything below is
 - Per-repo CVE badges inline with package listings
 - Dashboard "Security alerts" widget showing org-wide open vulnerabilities by severity
 
-## Custom rules
+## Repository rules from Git
 
-- Per-repo custom rules with full CRUD (unlimited)
-- Global rules that apply to every repo in the org
-- Both inject into the review prompt automatically
-- Rules UI at `/rules` in the dashboard
+- Reviews use the root and nested `AGENTS.md` rules merged on the default branch, scoped by folder
+- Documents a rule file tells readers to follow are read too, one level deep, with every unread link listed
+- One pinned default-branch revision per review; a PR's own rule edits apply only after merge
+- Read-only Rules browser at `/rules`: rules by repository and scope, with links to each file and revision, freshness, and coverage gaps
+- Dashboard rules are read-only and keep applying until each one has a whole-repository Git equivalent
+- See [docs/repository-rules.md](docs/repository-rules.md)
 
 ## Learning from feedback
 

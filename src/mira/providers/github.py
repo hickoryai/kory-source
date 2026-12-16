@@ -1121,10 +1121,14 @@ class GitHubProvider(BaseProvider):
         assert content is not None
         return content
 
-    async def get_default_branch_file(self, pr_info: PRInfo, path: str) -> str | None:
-        return await self._read_content(pr_info, path, None)
+    async def get_default_branch_file(
+        self, pr_info: PRInfo, path: str, *, ref: str | None = None
+    ) -> str | None:
+        return await self._read_content(pr_info, path, ref, missing_ok=True)
 
-    async def _read_content(self, pr_info: PRInfo, path: str, ref: str | None) -> str | None:
+    async def _read_content(
+        self, pr_info: PRInfo, path: str, ref: str | None, *, missing_ok: bool = False
+    ) -> str | None:
         url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/contents/{path}"
         token = await self._resolve_token()
         headers = {
@@ -1141,7 +1145,7 @@ class GitHubProvider(BaseProvider):
                     params=None if ref is None else {"ref": ref},
                     follow_redirects=True,
                 )
-                if ref is None and resp.status_code == 404:
+                if (ref is None or missing_ok) and resp.status_code == 404:
                     return None
                 resp.raise_for_status()
                 data = resp.json()

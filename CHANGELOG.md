@@ -8,6 +8,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Reviews use the rules merged in Git, and the Rules page browses them.**
+  Each review applies the root `AGENTS.md`, every `AGENTS.md` in a folder above
+  each changed file (never a sibling folder's), and the documents those files
+  tell readers to follow, all at one default-branch revision the server reads
+  itself. A pull request's own edits to rule files apply only after merge, and
+  a moved file keeps its old folder's rules. Snapshots stay current through an
+  hourly sync, the push webhook and each review (table
+  `repository_rule_sources`). The Rules page is now a read-only browser by
+  repository and scope, with each rule's file, line, revision, freshness and
+  every link or section it left unread. Reviews print stale or unavailable
+  rules and coverage gaps. Budgets: `MIRA_REPOSITORY_RULE_CHARS` and
+  `MIRA_REPOSITORY_RULE_LINK_CHARS`. See `docs/repository-rules.md`.
+
 - **Every request writes a route timing line.** The server prints one JSON
   line to stdout per HTTP request (`event` `route_timing`, with `route` as the
   route template, `method`, `status_class`, `outcome` and `duration_ms`), so a
@@ -135,6 +148,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A later owner correction supersedes the earlier record with no click.** The corpus policy accepts `owner_corrections: {mode, identities}`. `mode` is `off` (the default), `preview` or `apply`. `identities` lists the owner's verified ids per source: `session` emails, `linear` user ids and `github` node ids. A display name never maps to the owner. A new pass, `python -m mira.registry.owner_corrections run --apply` (also the `owner_corrections` source importer), runs in the import job after the Linear, GitHub and session imports. It pages the corpus's imported records by id and judges each live owner record against every earlier live record that shares an anchor, ticket or concept, with no cap, reading candidates 200 ids per query. A record is the owner's only when every statement in it comes from an owner identity, and "earlier" is when the source said the text, never when a person approved it. An imported record with no source time is never ordered, so its pairs are not judged and are counted as `pairs_undated`. It uses the existing contradiction judge on a worker-answered seat, under the existing import admission. When the judge finds a reversal with confidence of at least 0.8, the owner's own earlier record and any agent record are superseded. A teammate's record gets a proposed `conflicts_with` link for a person to review. Agent-marked text, and text from an unknown or unverified account, never supersedes anything. `preview` records what the pass would do and changes no record. `report` prints the outcome counts, and the count of each relation (narrows and widens apart) at and below the 0.8 threshold. Every judged pair is kept in `registry_owner_corrections` (migration `014`), and a rerun skips pairs already judged at the same revisions. Both a supersede and a conflict link lock and re-read both records first: a pair whose record stopped holding is not acted on, and one whose record changed revision or author while it was judged is judged again. A policy change of mode or owner ids during a run stops it before the judged batch is written, and a run resumes only under the same manifest, operator and judge model. A failed judge call or a changed pair is retried by the next run even if a later page fails, and an incomplete run exits nonzero.
 
 ### Changed
+
+- **Dashboard rules are read-only.** Creating, editing, toggling or deleting
+  global rules, repository rules or repository review context returns `410
+  Gone`. Active ones keep applying until the repository's Git rules contain a
+  whole-repository equivalent of every one; then it switches to Git-only rules
+  for good. The Rules page lists each dashboard rule as in Git, only in a
+  folder, past the rule budget, partly in Git or not in Git. Learned rules and
+  their approvals are unchanged.
 
 - **Every pull request review is finished and posted through one route.**
   The automatic gate posted "Confidence: 5/5, Safe to merge" over Blockers

@@ -29,7 +29,7 @@ Mira reviews your pull requests using your choice of LLM (via [OpenRouter](https
 - **Model agnostic** — Run Claude, GPT, Gemini, DeepSeek, Llama, or any OpenAI-compatible endpoint: OpenRouter, vLLM, Ollama, Together, Groq, Fireworks, or AWS Bedrock direct. Per-provider quirks are config, not code, so adding a provider is a one-line entry.
 - **Zero markup on LLM costs** — Bring your own key. You pay the model provider directly; Mira never proxies your spend or adds a multiplier. The dashboard shows real per-repo, per-model cost — not estimates.
 - **Learns from your context** — Mira synthesizes rules from your merged PRs: rejected comments and human review patterns become team rules that shape future reviews.
-- **You set the rules** — Define custom and org-wide review rules in plain language, per-repo via `.mira.yaml` or from the dashboard.
+- **Your rules, from Git** — Reviews use the `AGENTS.md` rules merged on each repository's default branch, scoped by folder, and the dashboard's Rules page lets anyone browse them. See [Repository rules from Git](docs/repository-rules.md).
 - **Privacy first** — Self-hosted by default. Diffs, indexes, review history, and CVE data live in your SQLite, Postgres or MySQL, on infra you own. No phone-home, no required telemetry, no "is this used for training?"
 - **Low-noise reviews** — Confidence thresholds, dedup, a self-critique pass, and per-PR caps mean every comment is one worth reading — and Mira is the fastest tool on the public [Code Review Bench](#benchmark).
 - **Catches PRs stepping on each other** — While reviewing, Mira checks the repo's other open PRs and flags merge-conflict risk and duplicate effort right in the walkthrough.

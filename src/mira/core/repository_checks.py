@@ -212,12 +212,21 @@ async def repository_review_pass(
     *,
     incremental: bool = False,
     audit: list[dict] | None = None,
+    revision: str | None = None,
 ) -> tuple[list[ReviewComment], list[dict[str, str]]]:
-    """Load one default-branch blob. Never interpret PR content as runtime rules."""
+    """Load one default-branch blob. Never interpret PR content as runtime rules.
+
+    ``revision`` is the default-branch commit pinned for the whole review; the
+    pack is read there so every rule in the review comes from one revision.
+    """
     if provider is None or info is None or not info.head_sha:
         return [], []
     try:
-        raw_pack = await provider.get_default_branch_file(info, RULE_PACK_PATH)
+        raw_pack = (
+            await provider.get_default_branch_file(info, RULE_PACK_PATH, ref=revision)
+            if revision
+            else await provider.get_default_branch_file(info, RULE_PACK_PATH)
+        )
         if raw_pack is None:
             logger.debug(
                 "No repository review rule pack on the default branch; skipping optional pass"

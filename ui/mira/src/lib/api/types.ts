@@ -274,6 +274,109 @@ export interface RuleModel {
   updated_at: number
 }
 
+// ── Git repository rules (read-only) ──
+
+export interface RuleFreshness {
+  status: "never" | "fresh" | "catching_up" | "stale" | "unavailable"
+  reason: string
+}
+
+export interface RuleRepositorySummary {
+  platform: string
+  owner: string
+  repo: string
+  revision: string
+  synced_at: number
+  checked_at: number
+  error: string
+  freshness: RuleFreshness
+  state: "git_only" | "preparing"
+  cutover_revision: string
+  cutover_at: number
+  summary: {
+    rule_files?: number
+    linked_documents?: number
+    rules?: number
+    gaps?: number
+  }
+  unmatched: number
+  inventory_error: string
+}
+
+export interface GitRule {
+  id: string
+  title: string
+  section: string
+  line: number
+  text: string
+  url: string
+}
+
+export interface GitRuleSource {
+  path: string
+  kind: "agents" | "import" | "reference"
+  section: string
+  line: number
+  via: string[]
+  url: string
+  rules: GitRule[]
+}
+
+export interface GitRuleScope {
+  scope: string
+  label: string
+  sources: GitRuleSource[]
+}
+
+export interface GitRuleLink {
+  path: string
+  line: number
+  target: string
+  kind: "illustrative" | "external" | "scope"
+  resolved: string
+  section: string
+  url: string
+}
+
+export interface GitRuleGap {
+  path: string
+  line: number
+  target: string
+  reason: string
+  detail: string
+  description: string
+  scopes: string[]
+  url: string
+}
+
+export interface DashboardRuleMatch {
+  kind: "global" | "repo"
+  id: number
+  title: string
+  content: string
+  status: "verified" | "scope_mismatch" | "beyond_budget" | "partial" | "missing"
+  missing: string[]
+  locations: {
+    path: string
+    line: number
+    section: string
+    scopes: string[]
+    url: string
+  }[]
+}
+
+export interface RuleRepositoryDetail extends RuleRepositorySummary {
+  scopes: GitRuleScope[]
+  links: GitRuleLink[]
+  gaps: GitRuleGap[]
+  inventory: {
+    parity: boolean
+    error: string
+    revision: string
+    matches: DashboardRuleMatch[]
+  }
+}
+
 // ── Contributors ──
 
 export interface ContributorListItem {

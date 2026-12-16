@@ -84,6 +84,8 @@ EXPECTED_ROUTES = {
     ("/api/repos/{owner:path}/{repo}/rules/{rule_id}", "PUT"),
     ("/api/repos/{owner:path}/{repo}/vulnerabilities", "GET"),
     ("/api/rules/global", "GET"),
+    ("/api/rules/repositories", "GET"),
+    ("/api/rules/repositories/{owner:path}/{repo}", "GET"),
     ("/api/rules/global", "POST"),
     ("/api/rules/global/{rule_id}", "DELETE"),
     ("/api/rules/global/{rule_id}", "PUT"),

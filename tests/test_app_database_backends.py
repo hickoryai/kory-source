@@ -110,6 +110,28 @@ def _workload(db: AppDatabase) -> dict[str, Any]:
     db.delete_global_rule(rule.id)
     out["rules_after"] = [r.title for r in db.list_global_rules()]
 
+    db.save_rule_source(
+        {
+            "platform": "github",
+            "owner": "acme",
+            "repo": "api",
+            "revision": "r1",
+            "synced_at": 10.0,
+            "checked_at": 11.0,
+            "ruleset": '{"revision": "r1"}',
+            "summary": '{"rules": 1}',
+        }
+    )
+    db.save_rule_source({"platform": "github", "owner": "acme", "repo": "api", "revision": "r2"})
+    db.record_rule_source_pending("acme", "api", "r3", 12.0)
+    db.update_rule_source("acme", "api", {"checked_at": 15.0, "cutover_revision": "ignored"})
+    db.latch_rule_cutover("acme", "api", "r2", 13.0)
+    db.latch_rule_cutover("acme", "api", "r9", 14.0)  # set once, never moved
+    out["rule_source"] = db.get_rule_source("acme", "api")
+    out["rule_source_light"] = db.get_rule_source("acme", "api", full=False)
+    out["rule_sources"] = db.list_rule_sources()
+    out["rule_source_missing"] = db.get_rule_source("acme", "nope")
+
     progress = PRReviewProgress("acme", "api", 3, ["a.py", "b.py"], ["a.py"], ["c.lock"], 1)
     db.upsert_pr_review_progress(progress)
     db.upsert_pr_review_progress(
@@ -241,3 +263,17 @@ def test_mysql_keeps_epoch_precision(tmp_path: Path, monkeypatch) -> None:
         (row,) = db.get_open_pr_reviewers()
         assert row["requested_at"] == T0 + 0.25
         assert row["responded_at"] == T0 + 50.5
+
+
+def test_rule_source_rows_on_sqlite(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    with app_database("sqlite", str(tmp_path / "app.db"), admin_password="admin") as db:
+        out = _workload(db)
+    row = out["rule_source"]
+    assert row["revision"] == "r2" and row["ruleset"] == ""  # a save replaces the row
+    assert row["pending_revision"] == "r3" and row["pending_since"] == 12.0
+    assert (row["cutover_revision"], row["cutover_at"]) == ("r2", 13.0)
+    assert row["checked_at"] == 15.0
+    assert "ruleset" not in out["rule_source_light"]
+    assert [r["repo"] for r in out["rule_sources"]] == ["api"]
+    assert out["rule_source_missing"] is None

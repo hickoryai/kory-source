@@ -1,0 +1,319 @@
+"""Git rule snapshots: sync, merge refresh, freshness, inventory and the Git-only latch."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Generator
+from pathlib import Path
+
+import pytest
+
+from mira.dashboard import api
+from mira.dashboard.db import AppDatabase
+from mira.index.store import IndexStore
+from mira.registry.repo_rules import inventory, mirror
+from mira.registry.repo_rules import review as rules_review
+from mira.registry.repo_rules.resolve import TreeEntry
+
+ROOT = "# Rules\n\n- Every change needs a test.\n- Never leave print statements.\n"
+
+
+class FakeReader:
+    """GitHub as a dict. Counts calls so tests can prove nothing was read."""
+
+    def __init__(self, files: dict[str, str], head: str = "1" * 40) -> None:
+        self.files = dict(files)
+        self.head_sha = head
+        self.calls: list[str] = []
+        self.fail_head = False
+        self.fail_blob: set[str] = set()
+
+    def commit(self, files: dict[str, str], head: str) -> None:
+        self.files = dict(files)
+        self.head_sha = head
+
+    def head(self, repo: str) -> str:
+        self.calls.append(f"head {repo}")
+        if self.fail_head:
+            raise mirror.RulesReadError("GitHub returned HTTP 502")
+        return self.head_sha
+
+    def tree(self, repo: str, commit: str) -> dict[str, TreeEntry]:
+        self.calls.append(f"tree {repo}")
+        return {p: TreeEntry(hashlib.sha1(t.encode()).hexdigest()) for p, t in self.files.items()}
+
+    def blob(self, repo: str, sha: str) -> str:
+        self.calls.append(f"blob {sha[:7]}")
+        for path, text in self.files.items():
+            if hashlib.sha1(text.encode()).hexdigest() == sha:
+                if path in self.fail_blob:
+                    raise mirror.RulesReadError("GitHub returned HTTP 500")
+                return text
+        raise mirror.RulesReadError("GitHub returned HTTP 404")
+
+
+@pytest.fixture
+def db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[AppDatabase, None, None]:
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("MIRA_GITHUB_APP_ID", raising=False)
+    database = AppDatabase(url="", admin_password="pw")
+    monkeypatch.setattr(api, "_app_db", database)
+    database.register_repo("acme", "svc", installation_id=1)
+    database.register_repo("acme", "web", installation_id=1)
+    yield database
+    database.close()
+
+
+def repo_rule(owner: str, repo: str, title: str, content: str) -> None:
+    store = IndexStore.open(owner, repo)
+    try:
+        store.upsert_review_context(title=title, content=content)
+    finally:
+        store.close()
+
+
+def row(db: AppDatabase, repo: str = "svc") -> dict:
+    got = db.get_rule_source("acme", repo)
+    assert got is not None
+    return got
+
+
+def sources(db: AppDatabase, repo: str = "svc") -> list[str]:
+    return [s["path"] for s in json.loads(row(db, repo)["ruleset"])["sources"]]
+
+
+# ── sync and merge refresh ──────────────────────────────────────────────
+
+
+def test_sync_stores_the_default_branch_rules_at_its_head(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT, "api/AGENTS.md": "- Validate input.\n"})
+    result = mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
+    assert result.status == "synced" and result.revision == "1" * 40
+    got = row(db)
+    assert got["revision"] == "1" * 40 and got["synced_at"] == 1000.0
+    assert sources(db) == ["AGENTS.md", "api/AGENTS.md"]
+    assert json.loads(got["summary"])["rule_files"] == 2
+
+
+def test_merged_adds_edits_moves_and_removals_replace_the_snapshot(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT, "api/AGENTS.md": "- Validate input.\n"})
+    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    reader.commit(
+        {
+            "AGENTS.md": ROOT + "- Added after merge.\n",  # edit
+            "server/api/AGENTS.md": "- Validate input.\n",  # move
+            "web/AGENTS.md": "- New folder rule.\n",  # add
+        },
+        "2" * 40,
+    )
+    result = mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    assert result.status == "synced"
+    assert sources(db) == ["AGENTS.md", "web/AGENTS.md", "server/api/AGENTS.md"]  # broadest first
+    rules = json.loads(row(db)["ruleset"])["rules"]
+    assert "Added after merge" in [r["title"] for r in rules]
+    assert row(db)["revision"] == "2" * 40
+    reader.commit({"AGENTS.md": ROOT}, "3" * 40)  # removals
+    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    assert sources(db) == ["AGENTS.md"]
+
+
+def test_an_unchanged_head_reads_nothing_more_and_unchanged_blobs_are_reused(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT, "api/AGENTS.md": "- Validate input.\n"})
+    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    reader.calls.clear()
+    assert mirror.sync_repo("acme", "svc", db=db, reader=reader).status == "unchanged"
+    assert reader.calls == ["head acme/svc"]
+    reader.commit({"AGENTS.md": ROOT, "api/AGENTS.md": "- Changed.\n"}, "2" * 40)
+    reader.calls.clear()
+    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    assert [c for c in reader.calls if c.startswith("blob")] == [
+        f"blob {hashlib.sha1(b'- Changed.' + bytes([10])).hexdigest()[:7]}"
+    ]
+
+
+def test_a_rule_file_read_failure_keeps_the_old_snapshot_and_records_the_error(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT})
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
+    reader.commit({"AGENTS.md": ROOT, "api/AGENTS.md": "- New.\n"}, "2" * 40)
+    reader.fail_blob = {"api/AGENTS.md"}
+    result = mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 2000.0)
+    assert result.status == "failed"
+    got = row(db)
+    assert got["revision"] == "1" * 40 and sources(db) == ["AGENTS.md"]
+    assert "HTTP 500" in got["error"] and got["error_since"] == 2000.0
+
+
+def test_unregistered_repositories_are_refused_before_any_github_call(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT})
+    assert mirror.sync_repo("other", "repo", db=db, reader=reader).status == "refused"
+    assert mirror.sync_repo("acme", "svc", db=db, reader=reader, platform="gitlab").status == (
+        "refused"
+    )
+    assert reader.calls == []
+    assert db.get_rule_source("other", "repo") is None
+
+
+def test_push_to_the_default_branch_marks_pending_and_syncs(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT}, head="4" * 40)
+    payload = {
+        "ref": "refs/heads/main",
+        "after": "4" * 40,
+        "repository": {"name": "svc", "owner": {"login": "acme"}, "default_branch": "main"},
+    }
+    mirror.on_push(payload, db=db, reader=reader)
+    got = row(db)
+    assert got["revision"] == "4" * 40 and got["pending_revision"] == ""
+    reader.calls.clear()
+    mirror.on_push({**payload, "ref": "refs/heads/feature"}, db=db, reader=reader)
+    mirror.on_push(
+        {**payload, "repository": {**payload["repository"], "name": "unknown"}},
+        db=db,
+        reader=reader,
+    )
+    assert reader.calls == []
+
+
+# ── freshness ───────────────────────────────────────────────────────────
+
+
+def test_freshness_states():
+    assert mirror.freshness(None, 0).status == "never"
+    base = {"revision": "a" * 40, "checked_at": 1000.0}
+    assert mirror.freshness(base, 1000.0 + 60).status == "fresh"
+    assert mirror.freshness(base, 1000.0 + mirror.CHECK_SECONDS + 1).status == "stale"
+    failing = {**base, "error": "GitHub returned HTTP 502", "error_since": 1000.0}
+    assert mirror.freshness(failing, 1000.0 + 60).status == "catching_up"
+    stale = mirror.freshness(failing, 1000.0 + mirror.CATCH_UP_SECONDS + 1)
+    assert stale.status == "stale" and "HTTP 502" in stale.reason
+    pending = {**base, "pending_revision": "b" * 40, "pending_since": 1000.0}
+    assert mirror.freshness(pending, 1000.0 + 60).status == "catching_up"
+    assert mirror.freshness(pending, 1000.0 + mirror.CATCH_UP_SECONDS + 1).status == "stale"
+    assert mirror.freshness({**pending, "pending_revision": "a" * 40}, 1060.0).status == "fresh"
+
+
+# ── inventory and the Git-only latch ────────────────────────────────────
+
+
+def test_no_dashboard_rules_means_parity_and_git_only_at_once(db: AppDatabase):
+    mirror.sync_repo("acme", "svc", db=db, reader=FakeReader({"AGENTS.md": ROOT}))
+    got = row(db)
+    assert got["cutover_revision"] == "1" * 40
+    assert json.loads(got["inventory"])["parity"] is True
+
+
+def test_unmatched_dashboard_rules_keep_the_repository_in_preparation(db: AppDatabase):
+    db.upsert_global_rule("No prints", "Never leave print statements.")
+    repo_rule("acme", "svc", "Tests", "Every change needs a test.")
+    repo_rule("acme", "svc", "Docs", "Document every public function.")
+    reader = FakeReader({"AGENTS.md": ROOT})
+    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    got = row(db)
+    assert got["cutover_revision"] == ""
+    report = inventory.from_json(json.loads(got["inventory"]))
+    assert report is not None and not report.parity
+    assert [(m.kind, m.title, m.status) for m in report.matches] == [
+        ("global", "No prints", inventory.VERIFIED),
+        ("repo", "Tests", inventory.VERIFIED),
+        ("repo", "Docs", inventory.MISSING),
+    ]
+    assert report.matches[0].locations[0].path == "AGENTS.md"
+    assert report.matches[0].locations[0].line == 4
+
+    # A merged Git rule covering the last one switches the repository over.
+    reader.commit({"AGENTS.md": ROOT + "- Document every public function.\n"}, "2" * 40)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 5000.0)
+    got = row(db)
+    assert got["cutover_revision"] == "2" * 40 and got["cutover_at"] == 5000.0
+
+
+def test_the_latch_is_never_cleared(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT})
+    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    assert row(db)["cutover_revision"] == "1" * 40
+    reader.commit({"AGENTS.md": "- Something else.\n"}, "2" * 40)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    db.latch_rule_cutover("acme", "svc", "9" * 40, 1.0)
+    assert row(db)["cutover_revision"] == "1" * 40
+
+
+def test_a_global_rule_missing_from_one_repository_blocks_only_that_repository(db: AppDatabase):
+    db.upsert_global_rule("No prints", "Never leave print statements.")
+    mirror.sync_repo("acme", "svc", db=db, reader=FakeReader({"AGENTS.md": ROOT}))
+    mirror.sync_repo("acme", "web", db=db, reader=FakeReader({"AGENTS.md": "- Other.\n"}))
+    assert row(db, "svc")["cutover_revision"] == "1" * 40
+    assert row(db, "web")["cutover_revision"] == ""
+
+
+def test_a_nested_only_equivalent_is_a_scope_mismatch_not_parity(db: AppDatabase):
+    db.upsert_global_rule("No prints", "Never leave print statements.")
+    reader = FakeReader(
+        {"AGENTS.md": "- Other.\n", "api/AGENTS.md": "- Never leave print statements.\n"}
+    )
+    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    got = row(db)
+    assert got["cutover_revision"] == ""
+    (match,) = inventory.from_json(json.loads(got["inventory"])).matches
+    assert match.status == inventory.SCOPE_MISMATCH
+    assert match.locations[0].scopes == ("api",)
+
+
+def test_a_disabled_global_rule_does_not_count(db: AppDatabase):
+    rule = db.upsert_global_rule("Old", "Something nobody wants.")
+    db.toggle_global_rule(rule.id)
+    mirror.sync_repo("acme", "svc", db=db, reader=FakeReader({"AGENTS.md": ROOT}))
+    assert row(db)["cutover_revision"] == "1" * 40
+
+
+def test_an_unreadable_dashboard_blocks_parity(db: AppDatabase, monkeypatch: pytest.MonkeyPatch):
+    def broken(*_a, **_k):
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(inventory, "active_dashboard_rules", broken)
+    mirror.sync_repo("acme", "svc", db=db, reader=FakeReader({"AGENTS.md": ROOT}))
+    got = row(db)
+    assert got["cutover_revision"] == ""
+    assert "store down" in json.loads(got["inventory"])["error"]
+
+
+# ── one pinned revision per review ──────────────────────────────────────
+
+
+def test_review_load_is_current_after_syncing_a_head_that_moved(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT})
+    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    reader.commit({"AGENTS.md": ROOT, "api/AGENTS.md": "- Validate.\n"}, "2" * 40)
+    rules = rules_review.load_sync("acme", "svc", db=db, reader=reader)
+    assert rules.status == rules_review.CURRENT and rules.revision == "2" * 40
+    assert rules.ruleset is not None and rules.ruleset.revision == "2" * 40
+
+
+def test_review_load_falls_back_to_a_stale_snapshot_and_says_so(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT})
+    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    reader.fail_head = True
+    rules = rules_review.load_sync("acme", "svc", db=db, reader=reader)
+    assert rules.status == rules_review.STALE and rules.revision == "1" * 40
+    section = rules.section(["x.py"], [])
+    assert "may be stale" in section and "HTTP 502" in section
+
+
+def test_review_load_with_no_snapshot_is_unavailable(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT})
+    reader.fail_head = True
+    rules = rules_review.load_sync("acme", "svc", db=db, reader=reader)
+    assert rules.status == rules_review.UNAVAILABLE and rules.ruleset is None
+    assert "Repository rules unavailable" in rules.section(["x.py"], [])
+    assert rules_review.load_sync("acme", "svc", "gitlab", db=db).status == (
+        rules_review.UNAVAILABLE
+    )
+    unregistered = rules_review.load_sync("nobody", "repo", db=db, reader=reader)
+    assert unregistered.status == rules_review.UNAVAILABLE
+    assert unregistered.section(["x.py"], ["AGENTS.md"]) == ""  # never expected, so quiet
+
+
+def test_without_github_credentials_a_stored_snapshot_is_used_as_stale(db: AppDatabase):
+    mirror.sync_repo("acme", "svc", db=db, reader=FakeReader({"AGENTS.md": ROOT}))
+    rules = rules_review.load_sync("acme", "svc", db=db)
+    assert rules.status == rules_review.STALE and rules.ruleset is not None

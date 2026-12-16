@@ -1369,8 +1369,15 @@ def _diff_lines(path: str) -> int | None:
 # relationship store when edge resolution fails (try/finally). engine.py
 # measures 633 (239 insertions, 394 deletions), and the cap moves by exactly
 # that 1, to 634.
+# HAI-15772 reviews with the rules merged in Git: engine.py pins one
+# default-branch revision per review, gives each chunk and the critic the Git
+# rule blocks for their files, reads the rule pack at that revision, drops
+# dashboard rules once a repository is Git-only, and prints the rules note. The
+# logic lives in mira.registry.repo_rules; engine.py carries 9 call sites.
+# engine.py measures 647 (249 insertions, 398 deletions), and the cap moves to
+# 648, one past that measurement, so the next edit still fails.
 @pytest.mark.parametrize(
-    ("path", "cap"), [("src/mira/core/engine.py", 634), ("src/mira/platforms/server.py", 31)]
+    ("path", "cap"), [("src/mira/core/engine.py", 648), ("src/mira/platforms/server.py", 31)]
 )
 def test_upstream_edit_stays_under_cap(path, cap):
     changed = _diff_lines(path)

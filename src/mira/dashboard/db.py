@@ -25,6 +25,10 @@ from mira.db.url import backend
 
 logger = logging.getLogger(__name__)
 
+_RULE_SOURCE_NUMBERS = frozenset(
+    {"synced_at", "checked_at", "attempt_at", "error_since", "pending_since", "cutover_at"}
+)
+
 _SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,6 +92,30 @@ CREATE TABLE IF NOT EXISTS pending_uninstalls (
     installation_id INTEGER PRIMARY KEY,
     owner TEXT NOT NULL,
     created_at REAL NOT NULL DEFAULT 0
+);
+
+-- One snapshot of each repository's Git rules at its default-branch head.
+-- See mira.registry.repo_rules.mirror. cutover_revision is set once, when every active
+-- dashboard rule has a verified Git equivalent, and never cleared.
+CREATE TABLE IF NOT EXISTS repository_rule_sources (
+    platform TEXT NOT NULL DEFAULT 'github',
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    revision TEXT NOT NULL DEFAULT '',
+    synced_at REAL NOT NULL DEFAULT 0,
+    checked_at REAL NOT NULL DEFAULT 0,
+    attempt_at REAL NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    error_since REAL NOT NULL DEFAULT 0,
+    pending_revision TEXT NOT NULL DEFAULT '',
+    pending_since REAL NOT NULL DEFAULT 0,
+    ruleset TEXT NOT NULL DEFAULT '',
+    files TEXT NOT NULL DEFAULT '',
+    inventory TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    cutover_revision TEXT NOT NULL DEFAULT '',
+    cutover_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (platform, owner, repo)
 );
 
 CREATE TABLE IF NOT EXISTS global_rules (
@@ -282,6 +310,30 @@ CREATE TABLE IF NOT EXISTS pending_uninstalls (
     installation_id INTEGER PRIMARY KEY,
     owner TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- One snapshot of each repository's Git rules at its default-branch head.
+-- See mira.registry.repo_rules.mirror. cutover_revision is set once, when every active
+-- dashboard rule has a verified Git equivalent, and never cleared.
+CREATE TABLE IF NOT EXISTS repository_rule_sources (
+    platform TEXT NOT NULL DEFAULT 'github',
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    revision TEXT NOT NULL DEFAULT '',
+    synced_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    checked_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    attempt_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    error_since DOUBLE PRECISION NOT NULL DEFAULT 0,
+    pending_revision TEXT NOT NULL DEFAULT '',
+    pending_since DOUBLE PRECISION NOT NULL DEFAULT 0,
+    ruleset TEXT NOT NULL DEFAULT '',
+    files TEXT NOT NULL DEFAULT '',
+    inventory TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    cutover_revision TEXT NOT NULL DEFAULT '',
+    cutover_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    PRIMARY KEY (platform, owner, repo)
 );
 
 CREATE TABLE IF NOT EXISTS global_rules (
@@ -2705,6 +2757,125 @@ class AppDatabase:
                     return cur
 
                 return copy(run)
+
+    # ── Repository rule snapshots (mira.registry.repo_rules.mirror) ──
+
+    _RULE_SOURCE_COLUMNS = (
+        "platform",
+        "owner",
+        "repo",
+        "revision",
+        "synced_at",
+        "checked_at",
+        "attempt_at",
+        "error",
+        "error_since",
+        "pending_revision",
+        "pending_since",
+        "ruleset",
+        "files",
+        "inventory",
+        "summary",
+        "cutover_revision",
+        "cutover_at",
+    )
+    _RULE_SOURCE_LIGHT = tuple(c for c in _RULE_SOURCE_COLUMNS if c not in ("ruleset", "files"))
+
+    def _rule_source_query(self, sql: str, params: tuple) -> list[tuple]:
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            with self._sqlite_lock:
+                return self._sqlite_conn.execute(sql.replace("%s", "?"), params).fetchall()
+        with self._pg_cursor() as cur:
+            cur.execute(sql, params)
+            return list(cur.fetchall())
+
+    def _rule_source_write(self, sql: str, params: tuple) -> None:
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            with self._sqlite_lock:
+                self._sqlite_conn.execute(sql.replace("%s", "?"), params)
+                self._sqlite_conn.commit()
+            return
+        with self._pg_cursor() as cur:
+            cur.execute(sql, params)
+
+    def get_rule_source(
+        self, owner: str, repo: str, platform: str = "github", *, full: bool = True
+    ) -> dict[str, Any] | None:
+        """The stored rule snapshot row, or None. ``full=False`` skips the large columns."""
+        cols = self._RULE_SOURCE_COLUMNS if full else self._RULE_SOURCE_LIGHT
+        rows = self._rule_source_query(
+            f"SELECT {', '.join(cols)} FROM repository_rule_sources "
+            "WHERE platform=%s AND owner=%s AND repo=%s",
+            (platform, owner, repo),
+        )
+        return dict(zip(cols, rows[0], strict=True)) if rows else None
+
+    def list_rule_sources(self) -> list[dict[str, Any]]:
+        """Every snapshot row without the large columns, sorted by repository."""
+        cols = self._RULE_SOURCE_LIGHT
+        rows = self._rule_source_query(
+            f"SELECT {', '.join(cols)} FROM repository_rule_sources ORDER BY platform, owner, repo",
+            (),
+        )
+        return [dict(zip(cols, r, strict=True)) for r in rows]
+
+    def save_rule_source(self, row: dict[str, Any]) -> None:
+        """Insert or replace one snapshot row. Never touches the cutover columns."""
+        cols = [c for c in self._RULE_SOURCE_COLUMNS if c not in ("cutover_revision", "cutover_at")]
+        values = tuple(row.get(c, "" if c not in _RULE_SOURCE_NUMBERS else 0) for c in cols)
+        updates = ", ".join(
+            f"{c}=excluded.{c}" for c in cols if c not in ("platform", "owner", "repo")
+        )
+        self._rule_source_write(
+            f"INSERT INTO repository_rule_sources ({', '.join(cols)}) "
+            f"VALUES ({', '.join(['%s'] * len(cols))}) "
+            f"ON CONFLICT (platform, owner, repo) DO UPDATE SET {updates}",
+            values,
+        )
+
+    def update_rule_source(
+        self, owner: str, repo: str, fields: dict[str, Any], platform: str = "github"
+    ) -> None:
+        """Update named columns of an existing row (never the cutover or key columns)."""
+        allowed = set(self._RULE_SOURCE_COLUMNS) - {
+            "platform",
+            "owner",
+            "repo",
+            "cutover_revision",
+            "cutover_at",
+        }
+        cols = [c for c in fields if c in allowed]
+        if not cols:
+            return
+        self._rule_source_write(
+            f"UPDATE repository_rule_sources SET {', '.join(f'{c}=%s' for c in cols)} "
+            "WHERE platform=%s AND owner=%s AND repo=%s",
+            (*(fields[c] for c in cols), platform, owner, repo),
+        )
+
+    def record_rule_source_pending(
+        self, owner: str, repo: str, revision: str, at: float, platform: str = "github"
+    ) -> None:
+        """A merge to the default branch was seen; it counts as catching up until synced."""
+        self._rule_source_write(
+            "INSERT INTO repository_rule_sources (platform, owner, repo, pending_revision, "
+            "pending_since) VALUES (%s, %s, %s, %s, %s) ON CONFLICT (platform, owner, repo) "
+            "DO UPDATE SET pending_revision=excluded.pending_revision, "
+            "pending_since=excluded.pending_since",
+            (platform, owner, repo, revision, at),
+        )
+
+    def latch_rule_cutover(
+        self, owner: str, repo: str, revision: str, at: float, platform: str = "github"
+    ) -> None:
+        """Switch a repository to Git-only rules. Set once; a later call changes nothing."""
+        self._rule_source_write(
+            "UPDATE repository_rule_sources SET cutover_revision=%s, cutover_at=%s "
+            "WHERE platform=%s AND owner=%s AND repo=%s AND cutover_revision=''",
+            (revision, at, platform, owner, repo),
+        )
 
     def close(self) -> None:
         if self._sqlite_conn:

@@ -270,8 +270,8 @@ class SnapshotReader:
         content = resp.json().get("content", "")
         return base64.b64decode(content).decode("utf-8")
 
-    async def default_branch_file(self, path: str) -> str | None:
-        response = await self._get(f"/contents/{path}")
+    async def default_branch_file(self, path: str, *, ref: str | None = None) -> str | None:
+        response = await self._get(f"/contents/{path}", params={"ref": ref} if ref else None)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -408,10 +408,12 @@ class ReadOnlySnapshotProvider(BaseProvider):
             raise ProviderError("Old-side file read is outside the frozen comparison")
         return await self._reader.file_content(path, ref)
 
-    async def get_default_branch_file(self, pr_info: PRInfo, path: str) -> str | None:
+    async def get_default_branch_file(
+        self, pr_info: PRInfo, path: str, *, ref: str | None = None
+    ) -> str | None:
         if self._reader is None or not self._enable_repository_rules:
             return None
-        return await self._reader.default_branch_file(path)
+        return await self._reader.default_branch_file(path, ref=ref)
 
     async def get_review_merge_base(self, pr_info: PRInfo, base: str) -> str:
         return self._comparison_base_sha

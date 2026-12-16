@@ -1,4 +1,4 @@
-import { deleteJson, fetchJson, postJson, putJson } from "./http"
+import { deleteJson, fetchJson, postJson } from "./http"
 import type {
   DependencyGraph,
   ExternalRefModel,
@@ -85,29 +85,4 @@ export const reposApi = {
   listContext: (owner: string, repo: string) =>
     fetchJson<ReviewContextModel[]>(`/api/repos/${owner}/${repo}/context`),
 
-  createContext: (
-    owner: string,
-    repo: string,
-    title: string,
-    content: string
-  ) =>
-    postJson<ReviewContextModel>(`/api/repos/${owner}/${repo}/context`, {
-      title,
-      content,
-    }),
-
-  updateContext: (
-    owner: string,
-    repo: string,
-    id: number,
-    title: string,
-    content: string
-  ) =>
-    putJson<ReviewContextModel>(`/api/repos/${owner}/${repo}/context/${id}`, {
-      title,
-      content,
-    }),
-
-  deleteContext: (owner: string, repo: string, id: number) =>
-    deleteJson(`/api/repos/${owner}/${repo}/context/${id}`),
 }
