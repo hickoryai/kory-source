@@ -333,8 +333,9 @@ class GitLabProvider(BaseProvider):
         anchors a discussion through one merge request diff version: its
         base, start and head SHAs always come together, from the version whose
         head is ``rendered.commit_sha``. When that version cannot be found,
-        no discussion is posted and the note carries every finding. A failed
-        note write raises ``ProviderError``.
+        no discussion is posted and the note carries every finding. The note
+        is written before any discussion. A failed note write, or an inline
+        finding whose plain-note fallback also fails, raises ``ProviderError``.
         """
         ids = [0] * rendered.comment_count
         if rendered.is_empty:
@@ -349,6 +350,11 @@ class GitLabProvider(BaseProvider):
             )
             await self.post_comment(pr_info, rendered.body_with_all_findings)
             return ids
+
+        # The note goes first: if it fails, no discussion exists yet, so a
+        # retry cannot post the same discussions twice.
+        if rendered.body.strip():
+            await self.post_comment(pr_info, rendered.body)
 
         posted = 0
         for item in rendered.inline:
@@ -381,14 +387,9 @@ class GitLabProvider(BaseProvider):
                     "Inline note failed for %s:%s (%s); posting as a note", comment.path, line, exc
                 )
                 note = f"**`{comment.path}:{line}`**\n\n{body}"
-                try:
-                    await self.post_comment(pr_info, note)
-                    posted += 1
-                except ProviderError:
-                    logger.warning("Plain-note fallback also failed for %s:%s", comment.path, line)
-
-        if rendered.body.strip():
-            await self.post_comment(pr_info, rendered.body)
+                # A finding that cannot be posted at all fails the review.
+                await self.post_comment(pr_info, note)
+                posted += 1
 
         logger.info("GitLab: posted %d/%d review notes", posted, len(rendered.inline))
         return ids

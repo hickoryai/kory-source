@@ -602,6 +602,40 @@ class TestPostReviewReviewedVersion:
         assert not [c for c in calls if c[1].endswith(("/notes", "/discussions"))]
 
     @pytest.mark.asyncio
+    async def test_failed_summary_note_raises_before_any_discussion(self):
+        calls: list = []
+        result = ReviewResult(
+            comments=_one_finding().comments,
+            summary="Found issues",
+            key_issues=[],
+        )
+        with _patch(self._handler(calls, [], note_status=403)), pytest.raises(ProviderError):
+            await GitLabProvider("tok").post_review(_PR, rendered(result, commit_sha="new"))
+
+        assert not [c for c in calls if c[1].endswith("/discussions")]
+
+    @pytest.mark.asyncio
+    async def test_inline_finding_that_cannot_be_posted_at_all_raises(self):
+        calls: list = []
+        base = self._handler(calls, [])
+        notes = 0
+
+        def handler(method, url, **kw):
+            nonlocal notes
+            if url.endswith("/discussions"):
+                calls.append((method, url, kw.get("data")))
+                return _FakeResp(status=400, text="line not in diff")
+            if url.endswith("/notes"):
+                notes += 1
+                if notes > 1:  # the summary note lands; the finding's fallback fails
+                    return _FakeResp(status=403, text="denied")
+            return base(method, url, **kw)
+
+        result = ReviewResult(comments=_one_finding().comments, summary="Found issues")
+        with _patch(handler), pytest.raises(ProviderError):
+            await GitLabProvider("tok").post_review(_PR, rendered(result, commit_sha="new"))
+
+    @pytest.mark.asyncio
     async def test_failed_review_body_note_raises(self):
         """A body-only review (finding outside the diff) must not vanish silently."""
         calls: list = []

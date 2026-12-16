@@ -46,13 +46,14 @@ _CONFIDENCE_FIELD = re.compile(
 def walkthrough_confidence(body: str) -> int:
     """The score of the one walkthrough confidence field in ``body``, else 0.
 
-    Only the walkthrough section (after the last ``WALKTHROUGH_MARKER``) is
-    read. A field whose circles disagree with its score, or more than one
-    field, cannot be verified and gives 0.
+    Only the walkthrough section (after ``WALKTHROUGH_MARKER``) is read. A
+    body with no marker or more than one (model text can carry a forged one),
+    a field whose circles disagree with its score, or more than one field
+    cannot be verified and gives 0.
     """
-    at = body.rfind(WALKTHROUGH_MARKER)
-    if at == -1:
+    if body.count(WALKTHROUGH_MARKER) != 1:
         return 0
+    at = body.find(WALKTHROUGH_MARKER)
     found = [
         int(m.group(1))
         for m in _CONFIDENCE_FIELD.finditer(body, at)

@@ -23,6 +23,7 @@ from mira.auto_review.store import (
     UNANCHORED_POST_FAILED_CODE,
     AutoReviewStore,
 )
+from mira.core.review_finish import BLOCKER_CEILING
 from mira.exceptions import StaleReviewError, UnanchoredReviewError
 from mira.models import PRInfo, ReviewResult, Severity
 from mira.review_publish import (
@@ -124,12 +125,17 @@ async def find_posted_review(
     return int(found) if found else None
 
 
-async def adopted_confidence(provider: object, pr_info: PRInfo, review_id: int) -> int:
-    """The walkthrough score the adopted review itself shows, or 0.
+async def adopted_confidence(
+    provider: object, pr_info: PRInfo, review_id: int, local_confidence: int
+) -> int:
+    """The score to record for an adopted review: never above either reading.
 
-    The local rendering is not what that review posted, so its score is never
-    used. 0 when the provider cannot read the review or the score cannot be
-    verified, which leaves the head eligible for another review.
+    The lower of the walkthrough score the adopted review itself shows and
+    ``local_confidence``, the clamped score of this result. A lower adopted
+    score wins over a higher local one, and text forged into the adopted body
+    cannot lift the score above what the findings allow. 0 when the provider
+    cannot read the review or its score cannot be verified, which leaves the
+    head eligible for another review.
     """
     read = getattr(provider, "get_review_body", None)
     if read is None:
@@ -139,7 +145,7 @@ async def adopted_confidence(provider: object, pr_info: PRInfo, review_id: int) 
     except Exception as exc:
         logger.warning("auto review: could not read adopted review %s: %s", review_id, exc)
         return 0
-    return walkthrough_confidence(body or "")
+    return min(walkthrough_confidence(body or ""), local_confidence)
 
 
 review_routing_context: ContextVar[ReviewerRouting | None] = ContextVar(
@@ -298,6 +304,7 @@ async def post_if_current(
             adopted,
             routing,
             lines_changed,
+            rendered.confidence,
         )
     try:
         review_id = await post_secondary_review(
@@ -338,6 +345,7 @@ async def post_if_current(
                 adopted,
                 routing,
                 lines_changed,
+                rendered.confidence,
             )
         _defer(store, existing, result, exc)
     _mark_posted(
@@ -378,8 +386,9 @@ async def _adopt(
     review_id: int,
     routing: dict[str, Any] | None,
     lines_changed: int,
+    local_confidence: int,
 ) -> int:
-    confidence = await adopted_confidence(provider, pr_info, review_id)
+    confidence = await adopted_confidence(provider, pr_info, review_id, local_confidence)
     logger.info(
         "auto review: adopted review %s already on GitHub request=%s head=%s role=%s",
         review_id,
@@ -389,7 +398,9 @@ async def _adopt(
     )
     _mark_posted(store, existing, pr_info, result, review_id, routing, lines_changed, confidence)
     if role == "gate":
-        await publish_gate_status(provider, pr_info, result, head_sha)
+        await publish_gate_status(
+            provider, pr_info, result, head_sha, adopted_confidence=confidence
+        )
     return review_id
 
 
@@ -431,13 +442,23 @@ def commit_status_enabled() -> bool:
 
 
 async def publish_gate_status(
-    provider: object, pr_info: PRInfo, result: ReviewResult, head_sha: str
+    provider: object,
+    pr_info: PRInfo,
+    result: ReviewResult,
+    head_sha: str,
+    *,
+    adopted_confidence: int | None = None,
 ) -> bool:
     """Opt-in GitHub commit status for a gate review. Never raises.
 
     ``failure`` when the review has a Blocker, ``success`` otherwise. The review
     itself stays a ``COMMENT``; whether the status is required is the
     repository's branch protection, which Kory Source never changes.
+
+    ``adopted_confidence`` is the score recorded for a review already on the
+    pull request, which this result did not post. A score at the Blocker
+    ceiling or below reports ``failure`` even when the local findings have no
+    Blocker. An unverified score (0) leaves the local findings to decide.
     """
     if not commit_status_enabled() or not head_sha:
         return False
@@ -450,6 +471,9 @@ async def publish_gate_status(
     description = (
         f"{blockers} blocker(s), {warnings} warning(s)" if blockers or warnings else "No blockers"
     )
+    if not blockers and adopted_confidence and adopted_confidence <= BLOCKER_CEILING:
+        state = "failure"
+        description = f"Posted review scored {adopted_confidence}/5"
     try:
         await post(pr_info, head_sha, state, description, GATE_STATUS_CONTEXT, pr_info.url)
     except Exception as exc:
