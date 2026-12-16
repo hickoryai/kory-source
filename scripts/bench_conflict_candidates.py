@@ -8,8 +8,10 @@ Usage::
 The database must be empty and disposable. The script opens the registry
 (applying every migration), fills ``registry_decisions`` with ``N`` synthetic
 live records, ``H`` of them at the explicit_human tier, then times
-``Registry.conflict_candidates`` for new agent decisions with no anchor and no
-concept, so only the word-overlap paths run. Every id and text is generated.
+``Registry.index_decision_words`` (the background job that fills the word
+index, migration 020), then ``Registry.conflict_candidates`` for new agent
+decisions with no anchor and no concept, so only the word-overlap paths run.
+Every id and text is generated.
 """
 
 from __future__ import annotations
@@ -96,6 +98,9 @@ def main() -> None:
             "WHERE status = 'recorded' AND authority_tier = 'explicit_human'"
         )[0][0]
         print(f"records: {args.records}, live explicit_human: {live_humans}")
+        started = time.monotonic()
+        indexed = reg.index_decision_words()
+        print(f"word index job: {indexed} records in {time.monotonic() - started:.1f}s")
         times = []
         sizes = set()
         for run in range(args.runs):
@@ -116,8 +121,12 @@ def main() -> None:
             f"cap={MAX_CANDIDATES} budget={_WRITE_CHECK_SECONDS}s"
         )
         plan = db.execute(
-            "EXPLAIN SELECT id, title, summary, body, confidence FROM registry_decisions "
-            "WHERE status = 'recorded' AND authority_tier = 'explicit_human'"
+            "EXPLAIN SELECT w.decision_id, COUNT(*) FROM registry_decision_words w "
+            "JOIN (SELECT id, confidence FROM registry_decisions "
+            "WHERE status = 'recorded' AND authority_tier = 'explicit_human') d "
+            "ON d.id = w.decision_id WHERE w.word IN (?, ?, ?) "
+            "GROUP BY w.decision_id, d.confidence ORDER BY COUNT(*) DESC LIMIT 8",
+            tuple(_WORDS[:3]),
         )
         print("plan:", " | ".join(row[0].strip() for row in plan))
     finally:

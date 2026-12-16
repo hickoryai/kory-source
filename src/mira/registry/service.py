@@ -258,6 +258,13 @@ _SCOPED_CLAIM = f"({_LIVE} AND {_EXPLICIT_HUMAN})"
 _TOUCH_LIVE = f"{_LIVE} AND ({_LEGACY_ONLY} OR {_EXPLICIT_HUMAN})"
 # ``_linked`` without filtering: internal callers that never return rows.
 _UNFILTERED: Any = object()
+# The conflict check's word index (migration 020).
+_DECISION_WORDS = "registry_decision_words"
+_DECISION_WORD_ROWS = "registry_decision_word_rows"
+_WORD_BATCH = 500
+_WORD_INSERT_ROWS = 400
+# Arbitrary constant: the advisory lock that serializes word indexing on a server.
+_WORD_INDEX_LOCK = 1282_5020
 
 AnchorLookup = Callable[[str, str], "dict | None"]
 
@@ -793,6 +800,11 @@ class Registry:
         else:
             sets = ", ".join(f"{c} = ?" for c in cols[1:])
             self.db.execute(f"UPDATE {name} SET {sets} WHERE id = ?", [*values[1:], obj["id"]])
+            if obj["kind"] == "decision":
+                # Its text may have changed: the next conflict check indexes it again.
+                self.db.execute(
+                    f"DELETE FROM {_DECISION_WORD_ROWS} WHERE decision_id = ?", (obj["id"],)
+                )
         return obj
 
     def _blank(self, kind: str, actor: Actor, *, object_id: str = "") -> dict:
@@ -1445,14 +1457,15 @@ class Registry:
             obj = self._blank(kind, actor, object_id=key)
         else:
             obj = self._blank(kind, actor)
-        if not actor.is_human:
-            # An agent's token sub is its session id, not a name. Its record
-            # names nobody; readers show the agent from its attribution rows
-            # (``provenance.agent_name``), which keep the session id.
-            obj.update(author="", decided_by="")
         for key in _CALLER_FIELDS & stored:
             if fields.get(key) not in (None, ""):
                 obj[key] = fields[key]
+        if not actor.is_human:
+            # An agent's token sub is its session id, not a name. Its record
+            # names nobody; readers show the agent from its attribution rows
+            # (``provenance.agent_name``), which keep the session id. Cleared
+            # after the caller fields, so no caller field can name an author.
+            obj.update(author="", decided_by="")
         if isinstance(obj["alternatives"], str):
             obj["alternatives"] = [obj["alternatives"]]
         self._validate(obj)
@@ -1954,7 +1967,10 @@ class Registry:
         remainder = max(0, len(ranked) - MAX_CANDIDATES)
         ranked = ranked[:MAX_CANDIDATES]
         mine = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
-        humans = self._human_word_candidates(mine, seen, MAX_CANDIDATES - len(ranked), access)
+        humans, dropped = self._human_word_candidates(
+            mine, seen, MAX_CANDIDATES - len(ranked), access
+        )
+        remainder += dropped
         seen.update(c["id"] for c in humans)
         ranked += humans
         if len(ranked) < MAX_CANDIDATES:
@@ -2722,34 +2738,136 @@ class Registry:
 
     def _human_word_candidates(
         self, mine: set[str], seen: set[str], slots: int, access: Any
-    ) -> list[dict]:
+    ) -> tuple[list[dict], int]:
         """Up to ``slots`` live explicit_human records sharing words with ``mine``.
 
-        Ranked by how many words they share, then confidence. Only the columns
-        ranking needs are read for every record; full rows only for the winners.
+        Ranked by how many words they share, then confidence, then id. Returns
+        those records and how many sharing records it left out, so a check that
+        could not read them all is saved as partial (``candidate_limit``). The
+        ranking reads ids and counts from the word index (migration 020), never
+        every record's text; full rows are read only for the winners.
         """
-        if slots <= 0 or not mine:
-            return []
+        if not mine:
+            return [], 0
+        unindexed = self._refresh_decision_words()
         where, params = self._live_human_where(access)
-        rows = self.db.execute(
-            f"SELECT id, title, summary, body, confidence FROM {_tables.table('decision')} "
-            f"WHERE {where}",
-            tuple(params),
+        words = sorted(mine)
+        skip = sorted(seen)
+        skip_sql = f" AND w.decision_id NOT IN ({', '.join('?' for _ in skip)})" if skip else ""
+        matched = (
+            f"FROM {_DECISION_WORDS} w JOIN (SELECT id, confidence FROM "
+            f"{_tables.table('decision')} WHERE {where}) d ON d.id = w.decision_id "
+            f"WHERE w.word IN ({', '.join('?' for _ in words)}){skip_sql}"
         )
-        scored = []
-        for oid, title, summary, body, confidence in rows:
-            if oid in seen:
-                continue
-            shared = len(mine & _words(f"{title} {summary} {body}"))
-            if shared:
-                scored.append((-shared, -float(confidence or 0), oid))
-        scored.sort()
-        ids = [oid for _, _, oid in scored[:slots]]
-        if not ids:
-            return []
+        args = (*params, *words, *skip)
+        # One pass: the winners, and (window total) how many records share a word.
+        rows = self.db.execute(
+            f"SELECT w.decision_id, COUNT(*) OVER () {matched} "
+            "GROUP BY w.decision_id, d.confidence "
+            "ORDER BY COUNT(*) DESC, COALESCE(d.confidence, 0) DESC, w.decision_id "
+            f"LIMIT {max(int(slots), 1)}",
+            args,
+        )
+        total = int(rows[0][1]) if rows else 0
+        if slots <= 0 or not total:
+            return [], total + unindexed
+        ids = [r[0] for r in rows]
         marks = ", ".join("?" for _ in ids)
         by_id = {c["id"]: c for c in self._select(f"{where} AND id IN ({marks})", (*params, *ids))}
-        return [by_id[oid] for oid in ids if oid in by_id]
+        found = [by_id[oid] for oid in ids if oid in by_id]
+        return found, total - len(found) + unindexed
+
+    def _stale_word_ids(self, limit: int = 0) -> list[str]:
+        """Live explicit_human decisions whose words are not indexed at their version."""
+        table = _tables.table("decision")
+        where, params = self._live_human_where(_UNFILTERED)
+        sql = (
+            f"SELECT id FROM {table} WHERE {where} AND NOT EXISTS (SELECT 1 FROM "
+            f"{_DECISION_WORD_ROWS} s WHERE s.decision_id = {table}.id "
+            f"AND s.updated_at = {table}.updated_at) ORDER BY id"
+        )
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        return [r[0] for r in self.db.execute(sql, tuple(params))]
+
+    def _refresh_decision_words(self) -> int:
+        """Index every stale live explicit_human decision. Returns how many stay unindexed.
+
+        The background job (``index_decision_words``) keeps this to a few rows.
+        A connection that cannot write, or a failed write, leaves them
+        unindexed; the caller counts them as records the check could not read.
+        """
+        stale = self._stale_word_ids()
+        if not stale:
+            return 0
+        if not self.db.can_write:
+            return len(stale)
+        try:
+            self._index_words(stale)
+        except Exception:
+            logger.warning("Registry decision word index refresh failed", exc_info=True)
+            return len(self._stale_word_ids())
+        return 0
+
+    def index_decision_words(self, *, batch: int = _WORD_BATCH) -> int:
+        """Index stale live explicit_human decisions in short committed batches.
+
+        Run after startup and hourly, so a conflict check rarely indexes more
+        than the records written since. Returns how many it indexed.
+        """
+        if not self.db.can_write:
+            return 0
+        done = 0
+        while True:
+            ids = self._stale_word_ids(batch)
+            if not ids:
+                return done
+            self._index_words(ids)
+            done += len(ids)
+            if len(ids) < batch:
+                return done
+
+    def _index_words(self, ids: list[str]) -> None:
+        """Replace the indexed words of ``ids`` with those of their stored text."""
+        table = _tables.table("decision")
+        for at in range(0, len(ids), _WORD_BATCH):
+            chunk = ids[at : at + _WORD_BATCH]
+            marks = ", ".join("?" for _ in chunk)
+            with self.db.transaction():
+                if self.db.server:
+                    # One indexer at a time, so the plain inserts below never collide.
+                    self.db.execute("SELECT pg_advisory_xact_lock(?)", (_WORD_INDEX_LOCK,))
+                rows = self.db.execute(
+                    f"SELECT id, title, summary, body, updated_at FROM {table} "
+                    f"WHERE id IN ({marks})",
+                    tuple(chunk),
+                )
+                self.db.execute(
+                    f"DELETE FROM {_DECISION_WORDS} WHERE decision_id IN ({marks})", tuple(chunk)
+                )
+                self.db.execute(
+                    f"DELETE FROM {_DECISION_WORD_ROWS} WHERE decision_id IN ({marks})",
+                    tuple(chunk),
+                )
+                pairs = [
+                    (oid, word)
+                    for oid, title, summary, body, _ in rows
+                    for word in sorted(_words(f"{title} {summary} {body}"))
+                ]
+                for i in range(0, len(pairs), _WORD_INSERT_ROWS):
+                    part = pairs[i : i + _WORD_INSERT_ROWS]
+                    self.db.execute(
+                        f"INSERT INTO {_DECISION_WORDS} (decision_id, word) VALUES "
+                        + ", ".join("(?, ?)" for _ in part),
+                        tuple(v for pair in part for v in pair),
+                    )
+                versions = [(oid, float(updated_at or 0)) for oid, *_, updated_at in rows]
+                if versions:
+                    self.db.execute(
+                        f"INSERT INTO {_DECISION_WORD_ROWS} (decision_id, updated_at) VALUES "
+                        + ", ".join("(?, ?)" for _ in versions),
+                        tuple(v for pair in versions for v in pair),
+                    )
 
     def _review_candidates(
         self,
@@ -3261,6 +3379,35 @@ class Registry:
             (f"{obj['id']}:confirmed",),
         )
 
+    def _wrote_record(self, actor: Actor, obj: dict) -> bool:
+        """Whether ``actor`` wrote ``obj``, so it may not answer the record's conflict.
+
+        The stored author counts, except a session record's owner as its import
+        named them (``_named_by_session``). So does the token subject on the
+        record's ``registry_write`` revision: an agent's record stores no
+        author, and its writer is known only from that revision.
+        """
+        if not actor.sub:
+            return False
+        if actor.sub == obj["author"] and not self._named_by_session(obj):
+            return True
+        ids = [obj["id"], *_split.old_ids(self.db, obj["id"])]
+        marks = ", ".join("?" for _ in ids)
+        rows = self.db.execute(
+            "SELECT source_labels FROM registry_source_revisions WHERE source_system = 'registry'"
+            f" AND source_type = 'registry_write' AND source_id IN ({marks})",
+            tuple(ids),
+        )
+        for (raw,) in rows:
+            try:
+                labels = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except ValueError:
+                continue
+            writer = str(labels.get("actor") or "") if isinstance(labels, dict) else ""
+            if writer.partition(":")[2] == actor.sub:
+                return True
+        return False
+
     def resolve_conflict(
         self,
         object_id: str,
@@ -3282,7 +3429,7 @@ class Registry:
         object_id = self.current_id(object_id)
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
-            if actor.sub == obj["author"] and not self._named_by_session(obj):
+            if self._wrote_record(actor, obj):
                 raise Forbidden("the author of a record cannot resolve its conflict")
             if choice not in ("keep", "supersede", "defer"):
                 raise RegistryError("choice must be keep, supersede, or defer")

@@ -133,12 +133,16 @@ def test_cap_and_lookup_hold_with_ten_thousand_human_records(reg):
         reg._write(copy, insert=True)
     obj = reg._blank("decision", AGENT)
     obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
+    # The first check indexes every record the background job has not reached.
     started = time.monotonic()
     ranked, remainder = reg.conflict_candidates(obj, rp.reader())
-    elapsed = time.monotonic() - started
-    assert len(ranked) == MAX_CANDIDATES and remainder == 0
+    assert time.monotonic() - started < svc._WRITE_CHECK_SECONDS / 4
+    # Every sharing record past the cap is counted, so the check reads as partial.
+    assert len(ranked) == MAX_CANDIDATES and remainder == 10_001 - MAX_CANDIDATES
     assert ranked[0]["id"] == human_id
-    assert elapsed < svc._WRITE_CHECK_SECONDS / 4
+    started = time.monotonic()
+    assert reg.conflict_candidates(obj, rp.reader()) == (ranked, remainder)
+    assert time.monotonic() - started < 1
 
 
 async def test_a_slow_lookup_ends_partial_and_never_blocks_the_write(reg, monkeypatch):
@@ -162,3 +166,114 @@ async def test_a_slow_lookup_ends_partial_and_never_blocks_the_write(reg, monkey
     )
     assert result["object"]["status"] == "recorded"
     assert result["object"]["conflict_check"] in {"partial", "not_run"}
+
+
+async def _none(statement: dict, cand: dict) -> dict:
+    return {"relation": "none", "new_clause": "", "existing_clause": ""}
+
+
+def _over_cap(reg: Registry) -> list[str]:
+    return [_human(reg, f"{QUOTE} Extra {i} applies.", f"x{i}") for i in range(MAX_CANDIDATES + 2)]
+
+
+async def test_human_matches_past_the_cap_save_the_check_as_partial(reg):
+    _over_cap(reg)
+    reg.judge = _none
+    out = await reg.put_object(dict(CONTRADICTS), AGENT, access=rp.reader())
+    row = reg.get(out["object"]["id"])
+    assert (row["conflict_check"], reg.conflict_check_reason(row["id"])) == (
+        "partial",
+        "candidate_limit",
+    )
+    ranked, remainder = reg.conflict_candidates(row, rp.reader())
+    assert len(ranked) == MAX_CANDIDATES and remainder == 2
+
+
+async def test_human_matches_with_every_slot_taken_still_count(reg):
+    humans = _over_cap(reg)
+    mine = svc._words(f"{CONTRADICTS['title']} {CONTRADICTS['body']}")
+    assert reg._human_word_candidates(mine, set(), 0, rp.reader()) == ([], len(humans))
+    assert reg._human_word_candidates(mine, set(humans), 3, rp.reader()) == ([], 0)
+
+
+async def test_a_recheck_with_human_matches_past_the_cap_ends_partial(reg):
+    humans = _over_cap(reg)
+    obj = (await reg.put_object(dict(CONTRADICTS), AGENT, access=rp.reader()))["object"]
+    # The recheck reads only the record's own corpus: put it in the people's.
+    reg.db.execute(
+        "UPDATE registry_decisions SET conflict_check = 'partial', "
+        "conflict_check_reason = 'timeout', corpus_id = ? WHERE id = ?",
+        (reg.get(humans[0])["corpus_id"], obj["id"]),
+    )
+    svc._recheck_skip_until.clear()
+    reg.judge = _none
+    counts = await reg.recheck_conflicts()
+    assert (counts["pending"], counts["still_pending"]) == (1, 1)
+    row = reg.get(obj["id"])
+    assert (row["conflict_check"], reg.conflict_check_reason(row["id"])) == (
+        "partial",
+        "candidate_limit",
+    )
+    svc._recheck_skip_until.clear()
+
+
+def _statements(reg: Registry) -> list[str]:
+    seen: list[str] = []
+    real = reg.db.execute
+
+    def execute(sql, params=()):
+        seen.append(sql)
+        return real(sql, params)
+
+    reg.db.execute = execute
+    return seen
+
+
+async def test_a_check_reads_ids_and_counts_not_every_persons_text(reg):
+    humans = [_human(reg, f"{QUOTE} Note {i} applies.", f"h{i}") for i in range(30)]
+    _human(reg, "Use tabs in the build scripts always.", "tabs")
+    assert reg.index_decision_words() == 31
+    assert reg.index_decision_words() == 0
+    obj = reg._blank("decision", AGENT)
+    obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
+    seen = _statements(reg)
+    ranked, remainder = reg.conflict_candidates(obj, rp.reader())
+    assert len(ranked) == MAX_CANDIDATES and remainder == len(humans) - MAX_CANDIDATES
+    text_reads = [s for s in seen if "body" in s and "registry_decision_words" not in s]
+    # Only the winners' full rows, read by id.
+    assert text_reads and all(" id IN (" in s for s in text_reads)
+
+
+async def test_the_index_follows_an_edit_and_matches_the_old_ranking(reg):
+    first = _human(reg, identity="a")
+    second = _human(reg, "Use tabs in the build scripts always.", "b")
+    obj = reg._blank("decision", AGENT)
+    obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
+    assert [c["id"] for c in reg.conflict_candidates(obj, rp.reader())[0]] == [first]
+    # Same clock, new text: the write itself marks the row for indexing again.
+    row = reg.get(second)
+    reg._write(dict(row, title="Nightly export for the payments ledger", body=""))
+    ids = [c["id"] for c in reg.conflict_candidates(obj, rp.reader())[0]]
+    assert set(ids) == {first, second}
+    mine = svc._words(f"{obj['title']} {obj['summary']} {obj['body']}")
+
+    def shared(oid: str) -> int:
+        c = reg.get(oid)
+        return len(mine & svc._words(f"{c['title']} {c['summary']} {c['body']}"))
+
+    want = sorted(ids, key=lambda oid: (-shared(oid), -reg.get(oid)["confidence"], oid))
+    assert ids == want
+
+
+def test_a_read_only_check_counts_unindexed_records_as_unread(tmp_path):
+    path = str(tmp_path / "registry.db")
+    with rp.policy():
+        writer = Registry(RegistryDB(path=path), judge=None, clock=lambda: 1.7e9)
+        _human(writer)
+        reader = Registry(RegistryDB(path=path, read_only=True), judge=None)
+        obj = reader._blank("decision", AGENT)
+        obj.update(title=CONTRADICTS["title"], body=CONTRADICTS["body"])
+        assert reader.conflict_candidates(obj, rp.reader()) == ([], 1)
+        writer.index_decision_words()
+        ranked, remainder = reader.conflict_candidates(obj, rp.reader())
+        assert len(ranked) == 1 and remainder == 0

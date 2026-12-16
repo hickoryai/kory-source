@@ -181,6 +181,21 @@ def _classify_wording(registry: Any) -> None:
         logger.info("Decision wording classified: %s", counts)
 
 
+def _index_decision_words(registry: Any) -> None:
+    """Index the words of person records written since the last pass (migration 020).
+
+    A conflict check indexes what is left itself; this keeps that to a few rows.
+    """
+    if registry is None or not registry.db.can_write:
+        return
+    started = time.monotonic()
+    done = registry.index_decision_words()
+    if done:
+        logger.info(
+            "Decision words indexed for %d records in %.1fs", done, time.monotonic() - started
+        )
+
+
 async def _split_after_startup(registry: Any) -> None:
     """The split's first pass, then the startup jobs again over the rows it copied."""
     if registry is None:
@@ -188,6 +203,7 @@ async def _split_after_startup(registry: Any) -> None:
     await asyncio.to_thread(_split_catch_up, registry)
     await asyncio.to_thread(_settle_approved_tiers, registry)
     await asyncio.to_thread(_classify_wording, registry)
+    await asyncio.to_thread(_index_decision_words, registry)
     fixed = await asyncio.to_thread(registry.refresh_confidence)
     if fixed:
         logger.info("Registry confidence refreshed on %d copied rows", fixed)
@@ -285,6 +301,7 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
                 await asyncio.to_thread(_split_catch_up, registry)
                 await asyncio.to_thread(_settle_approved_tiers, registry)
                 await asyncio.to_thread(_classify_wording, registry)
+                await asyncio.to_thread(_index_decision_words, registry)
                 revived = await asyncio.to_thread(_recover_expired, registry)
                 await asyncio.to_thread(registry.settle_waiting_links)
                 repos = await asyncio.to_thread(_known_repos)

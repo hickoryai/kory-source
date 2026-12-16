@@ -222,6 +222,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The writer of a record still cannot answer its conflict (HAI-15674).** An
+  agent's record stores no author, so `resolve_conflict` now also refuses the
+  token subject that wrote the record, read from its `registry_write`
+  revision. The import-named session owner may still answer. An agent's
+  author and decider are cleared after its caller fields are copied.
+- **A conflict check that left out a person's matching records says so
+  (HAI-15674).** Live explicit_human records past the candidate cap that
+  share words with the new decision now count as left out, so the check is
+  saved `partial` with reason `candidate_limit`, not `done`.
+- **The conflict check no longer reads every person's record text
+  (HAI-15674).** Word overlap is ranked from a word index (migration 020,
+  `registry_decision_words`), which returns ids and counts only. Full rows are
+  read for the winners alone. The registry jobs fill the index after startup
+  and hourly, and a check indexes any records added since. A read-only
+  connection counts unindexed records as left out. On a synthetic Postgres
+  database with 250,000 records, 50,000 of them people's, the lookup takes
+  about 0.34 s at p50 and 0.45 s at p95, down from 1.7 s and 1.9 s. The
+  first index pass over those 50,000 records takes about 20 s in the
+  background, in committed batches of 500.
 - **Decision authors read as a name, never a session id (HAI-15623).** A
   person's record from a session-history import now names the session's
   owner (the admitted subject), and an agent's own write stores no name: every
