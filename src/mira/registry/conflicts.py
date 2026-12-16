@@ -31,11 +31,12 @@ MAX_CANDIDATES = 8
 # WRITE_JUDGE_TIMEOUT_SECONDS in total, and hands seat judges (worker or server)
 # to the background recheck without calling them. The recheck waits
 # RECHECK_JUDGE_TIMEOUT_SECONDS per judgment, about twice p99. Its seat call
-# gets the same budget, so a worker that answers after the recheck stopped
-# waiting still lands its answer for the next pass to reuse.
+# stays open SEAT_JUDGE_TIMEOUT_SECONDS, longer than that, so a worker that
+# answers after the recheck stopped waiting still lands its answer for the next
+# pass to reuse.
 WRITE_JUDGE_TIMEOUT_SECONDS = 1.5
 RECHECK_JUDGE_TIMEOUT_SECONDS = 45
-SEAT_JUDGE_TIMEOUT_SECONDS = RECHECK_JUDGE_TIMEOUT_SECONDS
+SEAT_JUDGE_TIMEOUT_SECONDS = RECHECK_JUDGE_TIMEOUT_SECONDS + 15
 _WORKER_FLAG = "MIRA_REGISTRY_WORKER_CONFLICT_CHECKS"
 
 

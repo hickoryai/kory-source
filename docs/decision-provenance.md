@@ -193,7 +193,10 @@ reachable server seat is the judge, the write does not call it: it saves
 recheck, which judges the record within seconds and records any conflict on
 it. A judge that runs in-process (a configured review provider other than
 Kory, or a running review job's seat) gets 1.5 seconds in total; what it does
-not finish is queued the same way. The whole write-time check, including
+not finish is queued the same way. A write is queued only when the recheck can
+reach a model. Otherwise a timed-out write saves `partial` or `failed` with
+`timeout`, as before, and a seat that is switched off or not configured fails
+at once with its reason. The whole write-time check, including
 candidate lookup and the save, ends within two seconds. Each check covers up to
 eight candidates, one at a time. The write-time judge admits up to two
 simultaneous calls per process and skips additional calls immediately.
@@ -228,9 +231,11 @@ delay, as soon as a write queues its check, and again 5 seconds after a pass tha
 yielded. It judges the live decisions whose check is `pending` with `queued`, then
 those whose check is `not_run`, `partial` or `failed` for `capacity_exhausted`,
 `timeout`, `no_model_available`, `judge_error` or `unreadable_answer`, oldest
-first within each group, up to 20 per pass. Each judgment may take 45 seconds,
-about twice the measured worker p99. A worker answer that arrives after the pass
-stopped waiting is kept, and the next pass reuses it instead of asking again. It never retries `disabled` or
+first within each group, up to 20 per pass. It also takes a `pending` record with
+an empty reason that has not changed for a minute: a write whose own save failed.
+Each judgment may take 45 seconds, about twice the measured worker p99. The seat
+call stays open 15 seconds longer. A worker answer that arrives in that window is
+kept for two hours, and the record's next retry reuses it instead of asking again. It never retries `disabled` or
 `candidate_limit`, because those would end the same way again. Rows saved before
 reasons were stored have an empty reason. They are retried once and then keep the
 reason that retry saves.

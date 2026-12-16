@@ -142,10 +142,11 @@ CREATE TABLE IF NOT EXISTS auto_review_seat_owners (
 # that worker still runs, so a worker that stops polling loses them.
 WORK_LEASE_SECONDS = 30.0
 # A standalone answer that arrived after its caller left is kept this long past
-# its deadline, so the hourly-backoff conflict recheck (every 5 minutes) can
-# reuse it. A live caller reads its answer within one poll, so an answer still
-# here ``LATE_ANSWER_GRACE_SECONDS`` after its deadline has no caller left.
-LATE_ANSWER_KEEP_SECONDS = 3600.0
+# its deadline: longer than the conflict recheck's one-hour backoff plus its
+# 5-minute interval, so the retry can reuse it. A live caller reads its answer
+# within one poll, so an answer still here ``LATE_ANSWER_GRACE_SECONDS`` after
+# its deadline has no caller left.
+LATE_ANSWER_KEEP_SECONDS = 7200.0
 LATE_ANSWER_GRACE_SECONDS = 10.0
 # Polls that name no worker share this identity.
 LEGACY_WORKER = "legacy"

@@ -240,7 +240,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   45 s per judgment. A worker answer that arrives after the recheck stopped
   waiting is kept instead of refused with `409`, and the next pass reuses it.
   Read the decision again, or check the new `pending_checks` list in
-  `session_conflicts`, to see the verdict.
+  `session_conflicts`, to see the verdict. Its new `unfinished_checks` list
+  names records whose judging gave up, so an empty conflict list is never
+  mistaken for a clean check. A write is queued only when the recheck can reach
+  a model, and the recheck also takes a write whose own save failed.
 
 - **Decision searches and reads by id answer within their budget (HAI-15663).**
   A word search now reads a word index (`registry_search_words`, migration 020)

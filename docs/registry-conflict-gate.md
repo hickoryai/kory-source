@@ -50,7 +50,10 @@ Response `structuredContent`:
       "answer": null
     }
   ],
-  "pending_checks": ["reg_…"]
+  "pending_checks": ["reg_…"],
+  "unfinished_checks": [
+    { "object_id": "reg_…", "conflict_check": "failed", "reason": "timeout" }
+  ]
 }
 ```
 
@@ -59,6 +62,11 @@ not finished. A decision write returns before a seat judge answers, and the
 background recheck records the verdict within seconds to a minute. A conflict it
 finds appears in `conflicts` then. A hook that must not push before every check
 finished polls until `pending_checks` is empty.
+
+`unfinished_checks` lists records whose judging stopped without a full verdict
+(`partial`, `failed` or `not_run`, with the stored reason). An empty
+`conflicts` next to an entry here means the record was not fully checked, not
+that it was checked clean. The recheck retries retryable reasons after an hour.
 
 `unresolved` is the bit the hook blocks on. It stays true after `defer`:
 the conflict remains in the list with `answer` set to `defer`. It becomes

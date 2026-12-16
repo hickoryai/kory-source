@@ -390,3 +390,89 @@ def test_writes_stay_fast_and_the_recheck_fits_measured_worker_latency():
     # Measured worker p99 19.3 s, max 24.8 s (HAI-15659).
     assert conflicts.RECHECK_JUDGE_TIMEOUT_SECONDS >= 2 * 19.3
     assert conflicts.SEAT_JUDGE_TIMEOUT_SECONDS >= conflicts.RECHECK_JUDGE_TIMEOUT_SECONDS
+
+
+async def test_job_seat_write_without_a_background_recheck_is_not_queued(db, monkeypatch):
+    """No recheck can reach the requester judge outside a job, so nothing is queued."""
+    from mira.llm.kory import job_llm
+    from mira.registry import conflicts
+
+    reg, _, _ = await _registry(db)
+    monkeypatch.delenv(conflicts._WORKER_FLAG, raising=False)
+    monkeypatch.setattr("mira.review_api.service.current", lambda: None)
+    monkeypatch.setattr("mira.registry.get_registry", lambda create=True: reg)
+    reg.judge = conflicts.requester_judge()
+
+    class SlowSeat:
+        async def complete(self, messages, json_mode=True):  # type: ignore[no-untyped-def]
+            await asyncio.sleep(30)
+
+    token = job_llm.set(SlowSeat())
+    try:
+        started = time.monotonic()
+        written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    finally:
+        job_llm.reset(token)
+    assert time.monotonic() - started < 2
+    assert written["conflict_check"] == "failed"
+    assert written["conflict_check_reason"] == "timeout"
+    assert reg.session_conflicts(FIELDS["session"])["pending_checks"] == []
+
+
+async def test_slow_lookup_without_a_judge_is_not_queued(db, monkeypatch):
+    reg, _, _ = await _registry(db)
+    reg.judge = None
+    monkeypatch.setattr(registry_service, "WRITE_JUDGE_TIMEOUT_SECONDS", 0.05)
+    real = reg.conflict_candidates
+
+    def slow(*args):
+        time.sleep(0.3)
+        return real(*args)
+
+    monkeypatch.setattr(reg, "conflict_candidates", slow)
+    written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    assert written["conflict_check"] == "failed"
+    assert written["conflict_check_reason"] == "timeout"
+
+
+async def test_a_never_saved_pending_check_is_rechecked_once_stale(db):
+    reg, judge, old_id = await _registry(db)
+    new_id = (await reg.put_object({**FIELDS, "title": NEW}, AGENT))["object"]["id"]
+    # A write whose save failed leaves its own blank ``pending`` behind.
+    reg._set_conflict_check(new_id, "pending", "")
+    assert reg._recheck_queue(5) == []
+    clock = reg.clock
+    reg.clock = lambda: clock() + registry_service.STALE_PENDING_SECONDS + 1
+    try:
+        assert [obj["id"] for obj in reg._recheck_queue(5)] == [new_id]
+        counts = await reg.recheck_conflicts()
+    finally:
+        reg.clock = clock
+    assert counts["judged"] == 1
+    assert reg.get(new_id)["conflict_check"] == "done"
+
+
+async def test_session_conflicts_tells_a_given_up_check_from_a_clean_one(db, monkeypatch):
+    reg, judge, _ = await _registry(db)
+    judge.fail = True
+    written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    new_id = written["object"]["id"]
+    session = reg.session_conflicts(FIELDS["session"])
+    assert session["pending_checks"] == []
+    assert session["unfinished_checks"] == [
+        {"object_id": new_id, "conflict_check": "failed", "reason": "judge_error"}
+    ]
+    assert session["unresolved"] is False
+
+
+def test_late_worker_answers_outlive_the_recheck_wait_and_its_backoff():
+    from mira import registry as registry_pkg
+    from mira.auto_review import store as auto_store
+    from mira.registry import conflicts
+
+    # The seat call stays open past the recheck's wait, so a late answer is stored.
+    assert conflicts.SEAT_JUDGE_TIMEOUT_SECONDS >= conflicts.RECHECK_JUDGE_TIMEOUT_SECONDS + 10
+    # The stored answer survives until the backed-off retry reuses it.
+    assert auto_store.LATE_ANSWER_KEEP_SECONDS > (
+        registry_service.RECHECK_BACKOFF_SECONDS + registry_pkg.RECHECK_INTERVAL_SECONDS
+    )
