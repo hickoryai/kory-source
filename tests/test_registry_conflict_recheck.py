@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Iterator
 from threading import BoundedSemaphore
 
@@ -229,7 +230,7 @@ async def test_edited_record_is_not_overwritten(db):
     assert reg.relationships(new_id, direction="out", type="conflicts_with") == []
 
 
-async def test_write_time_timeout_saves_its_reason(db, monkeypatch):
+async def test_write_time_timeout_queues_the_check(db, monkeypatch):
     reg, judge, _ = await _registry(db)
 
     async def slow(new, existing):
@@ -239,9 +240,10 @@ async def test_write_time_timeout_saves_its_reason(db, monkeypatch):
     monkeypatch.setattr(registry_service, "_WRITE_CHECK_SECONDS", 0.3)
     monkeypatch.setattr(registry_service, "_WRITE_CHECK_SAVE_SECONDS", 0.1)
     result = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
-    assert result["conflict_check_reason"] == "timeout"
+    assert result["conflict_check"] == "pending"
+    assert result["conflict_check_reason"] == "queued"
     await asyncio.sleep(0.2)
-    assert reg.conflict_check_reason(result["object"]["id"]) == "timeout"
+    assert reg.conflict_check_reason(result["object"]["id"]) == "queued"
 
 
 async def test_background_pass_runs_only_with_judging_enabled(monkeypatch, tmp_path):
@@ -264,3 +266,213 @@ async def test_background_pass_runs_only_with_judging_enabled(monkeypatch, tmp_p
         "still_pending": 0,
         "yielded": False,
     }
+
+
+async def test_slow_judge_write_returns_pending_and_recheck_stores_the_verdict(db, monkeypatch):
+    """HAI-15659: a write never waits on a slow judge; the recheck records its verdict."""
+    from mira import registry as registry_pkg
+
+    woken: list[bool] = []
+    monkeypatch.setattr(registry_pkg, "wake_recheck", lambda: woken.append(True))
+    reg, judge, old_id = await _registry(db)
+    slow = asyncio.Event()
+    slow.set()
+
+    async def judge_slowly_on_write(new: dict, existing: dict) -> dict:
+        if slow.is_set():
+            await asyncio.sleep(30)
+        return await judge(new, existing)
+
+    reg.judge = judge_slowly_on_write
+    started = time.monotonic()
+    written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    assert time.monotonic() - started < 2
+    new_id = written["object"]["id"]
+    assert written["conflict_check"] == "pending"
+    assert written["conflict_check_reason"] == "queued"
+    assert written["conflicts"] == []
+    assert woken == [True]
+    assert reg.session_conflicts(FIELDS["session"])["pending_checks"] == [new_id]
+
+    slow.clear()
+    counts = await reg.recheck_conflicts()
+
+    assert counts == {"pending": 1, "judged": 1, "still_pending": 0, "yielded": False}
+    stored = reg.detail(new_id)
+    assert stored["conflict_check"] == "done"
+    (conflict,) = stored["conflicts"]
+    assert conflict["target_id"] == old_id
+    assert conflict["relation"] == "narrows"
+    assert conflict["new_clause"] == NEW_CLAUSE
+    assert conflict["existing_clause"] == OLD_CLAUSE
+    session = reg.session_conflicts(FIELDS["session"])
+    assert session["pending_checks"] == []
+    assert session["unresolved"] is True
+
+
+async def test_write_never_calls_a_seat_judge(db, monkeypatch):
+    """A worker seat judgment takes a model turn; the write leaves it to the recheck."""
+    from mira.registry import conflicts
+
+    reg, judge, old_id = await _registry(db)
+    monkeypatch.setenv(conflicts._WORKER_FLAG, "1")
+    monkeypatch.setattr(conflicts, "_WORKER_WRITE_JUDGE", judge)
+    reg.judge = conflicts.requester_judge()
+
+    written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    assert written["conflict_check"] == "pending"
+    assert written["conflict_check_reason"] == "queued"
+    assert judge.calls == []
+
+    counts = await reg.recheck_conflicts()
+    assert counts["judged"] == 1
+    assert [existing for _, existing in judge.calls] == [old_id]
+    assert reg.get(written["object"]["id"])["conflict_check"] == "done"
+
+
+async def test_queued_checks_are_rechecked_before_older_retries(db):
+    reg, judge, _ = await _registry(db)
+    older = await _skipped_write(reg, "Only the upper shelf holds twelve widgets.")
+    reg.judge = None
+    queued = (await reg.put_object({**FIELDS, "title": NEW}, AGENT))["object"]["id"]
+    reg._set_conflict_check(queued, "pending", "queued")
+    assert [obj["id"] for obj in reg._recheck_queue(2)] == [queued, older]
+
+
+async def test_a_queued_write_wakes_the_recheck_loop(monkeypatch):
+    from mira import registry as registry_pkg
+
+    passes: list[int] = []
+
+    async def once():
+        passes.append(1)
+
+    monkeypatch.setattr(registry_pkg, "_recheck_conflicts_once", once)
+    loop_task = asyncio.create_task(registry_pkg._recheck_conflicts_loop(interval=3600))
+    try:
+        async with asyncio.timeout(2):
+            while not passes:
+                await asyncio.sleep(0.01)
+            registry_pkg.wake_recheck()
+            while len(passes) < 2:
+                await asyncio.sleep(0.01)
+    finally:
+        loop_task.cancel()
+        await asyncio.gather(loop_task, return_exceptions=True)
+    assert registry_pkg._recheck_wake is None
+
+
+async def test_recheck_slower_than_its_own_budget_stays_pending(db, monkeypatch):
+    reg, judge, _ = await _registry(db)
+    monkeypatch.setattr(registry_service, "WRITE_JUDGE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+
+    async def stuck(new: dict, existing: dict) -> dict:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    reg.judge = stuck
+    written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    new_id = written["object"]["id"]
+    assert written["conflict_check_reason"] == "queued"
+    counts = await reg.recheck_conflicts()
+    assert counts == {"pending": 1, "judged": 0, "still_pending": 1, "yielded": False}
+    assert reg.conflict_check_reason(new_id) == "timeout"
+    assert new_id in registry_service._recheck_skip_until
+
+
+def test_writes_stay_fast_and_the_recheck_fits_measured_worker_latency():
+    from mira.registry import conflicts
+
+    # Datadog pages at 3 s; a write's whole check must end well before that.
+    assert conflicts.WRITE_JUDGE_TIMEOUT_SECONDS <= 2
+    assert registry_service._WRITE_CHECK_SECONDS <= 2
+    # Measured worker p99 19.3 s, max 24.8 s (HAI-15659).
+    assert conflicts.RECHECK_JUDGE_TIMEOUT_SECONDS >= 2 * 19.3
+    assert conflicts.SEAT_JUDGE_TIMEOUT_SECONDS >= conflicts.RECHECK_JUDGE_TIMEOUT_SECONDS
+
+
+async def test_job_seat_write_without_a_background_recheck_is_not_queued(db, monkeypatch):
+    """No recheck can reach the requester judge outside a job, so nothing is queued."""
+    from mira.llm.kory import job_llm
+    from mira.registry import conflicts
+
+    reg, _, _ = await _registry(db)
+    monkeypatch.delenv(conflicts._WORKER_FLAG, raising=False)
+    monkeypatch.setattr("mira.review_api.service.current", lambda: None)
+    monkeypatch.setattr("mira.registry.get_registry", lambda create=True: reg)
+    reg.judge = conflicts.requester_judge()
+
+    class SlowSeat:
+        async def complete(self, messages, json_mode=True):  # type: ignore[no-untyped-def]
+            await asyncio.sleep(30)
+
+    token = job_llm.set(SlowSeat())
+    try:
+        started = time.monotonic()
+        written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    finally:
+        job_llm.reset(token)
+    assert time.monotonic() - started < 2
+    assert written["conflict_check"] == "failed"
+    assert written["conflict_check_reason"] == "timeout"
+    assert reg.session_conflicts(FIELDS["session"])["pending_checks"] == []
+
+
+async def test_slow_lookup_without_a_judge_is_not_queued(db, monkeypatch):
+    reg, _, _ = await _registry(db)
+    reg.judge = None
+    monkeypatch.setattr(registry_service, "WRITE_JUDGE_TIMEOUT_SECONDS", 0.05)
+    real = reg.conflict_candidates
+
+    def slow(*args):
+        time.sleep(0.3)
+        return real(*args)
+
+    monkeypatch.setattr(reg, "conflict_candidates", slow)
+    written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    assert written["conflict_check"] == "failed"
+    assert written["conflict_check_reason"] == "timeout"
+
+
+async def test_a_never_saved_pending_check_is_rechecked_once_stale(db):
+    reg, judge, old_id = await _registry(db)
+    new_id = (await reg.put_object({**FIELDS, "title": NEW}, AGENT))["object"]["id"]
+    # A write whose save failed leaves its own blank ``pending`` behind.
+    reg._set_conflict_check(new_id, "pending", "")
+    assert reg._recheck_queue(5) == []
+    clock = reg.clock
+    reg.clock = lambda: clock() + registry_service.STALE_PENDING_SECONDS + 1
+    try:
+        assert [obj["id"] for obj in reg._recheck_queue(5)] == [new_id]
+        counts = await reg.recheck_conflicts()
+    finally:
+        reg.clock = clock
+    assert counts["judged"] == 1
+    assert reg.get(new_id)["conflict_check"] == "done"
+
+
+async def test_session_conflicts_tells_a_given_up_check_from_a_clean_one(db, monkeypatch):
+    reg, judge, _ = await _registry(db)
+    judge.fail = True
+    written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    new_id = written["object"]["id"]
+    session = reg.session_conflicts(FIELDS["session"])
+    assert session["pending_checks"] == []
+    assert session["unfinished_checks"] == [
+        {"object_id": new_id, "conflict_check": "failed", "reason": "judge_error"}
+    ]
+    assert session["unresolved"] is False
+
+
+def test_late_worker_answers_outlive_the_recheck_wait_and_its_backoff():
+    from mira import registry as registry_pkg
+    from mira.auto_review import store as auto_store
+    from mira.registry import conflicts
+
+    # The seat call stays open past the recheck's wait, so a late answer is stored.
+    assert conflicts.SEAT_JUDGE_TIMEOUT_SECONDS >= conflicts.RECHECK_JUDGE_TIMEOUT_SECONDS + 10
+    # The stored answer survives until the backed-off retry reuses it.
+    assert auto_store.LATE_ANSWER_KEEP_SECONDS > (
+        registry_service.RECHECK_BACKOFF_SECONDS + registry_pkg.RECHECK_INTERVAL_SECONDS
+    )

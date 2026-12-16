@@ -1,0 +1,293 @@
+"""The word index that decision word searches read (migration 020).
+
+A word search used to match each query stem with ``LIKE '%stem%'`` over every
+decision's whole text. No index can serve that, so the database computed the
+text of every row, and a long query (more stems, more matches) filled the
+candidate cap with whole bodies. At a production-sized corpus that took longer
+than the search deadline.
+
+Instead each decision's words are stored once, in ``registry_search_words``:
+one row per (decision, word), saying where the word appears:
+
+- ``original``: 2 in the title, 1 in the summary or body, 0 absent.
+- ``plain``: 2 in the plain title, 1 in the plain summary, 0 absent.
+
+A query stem matches a word that starts with it (``search_rank``), which is a
+range on the ``word`` index: ``stem <= word <= stem || 'zzz…'``. Words are
+``[a-z0-9]+``, so that range holds exactly the words with that prefix under a
+binary collation and under the usual language collations alike.
+
+Whose words a viewer may read is decided at query time from the decision row
+(``wording_source``, ``typed_by``), so a wording change needs no reindex.
+
+Every write of a decision's text reindexes it in the same transaction. The
+registry jobs index rows nothing reindexed (rows copied by the table split,
+rows an older release wrote during a rolling deploy) by comparing
+``registry_search_docs.updated_at`` with the decision's. Until the first full
+pass completes, searches use the former scan (:func:`ready`).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+WORDS = "registry_search_words"
+DOCS = "registry_search_docs"
+# State row in ``registry_split_state`` once every decision has been indexed.
+READY = "search_words_ready_at"
+# Longer tokens (digests, encoded blobs) are not words anyone searches for.
+MAX_WORD = 48
+# The top of a stem's word range: higher than any word that starts with it.
+_TOP = "z" * MAX_WORD
+_WORD = re.compile(r"[a-z0-9]+")
+# Decisions reindexed per statement batch, and index rows per INSERT.
+_BATCH = 100
+_ROWS_PER_INSERT = 400
+# Arbitrary constant: the advisory lock that keeps one catch-up pass at a time.
+LOCK_KEY = 1282_5020
+
+_ready_cache: dict[int, bool] = {}
+
+
+class Timer:
+    """Step times of one indexed search, logged as one line."""
+
+    def __init__(self) -> None:
+        self._last = self._start = time.monotonic()
+        self.steps: dict[str, float] = {}
+
+    def mark(self, step: str) -> None:
+        now = time.monotonic()
+        self.steps[step] = now - self._last
+        self._last = now
+
+    def log(self, **counts: int) -> None:
+        steps = ", ".join(f"{k} {v:.3f}s" for k, v in self.steps.items())
+        facts = ", ".join(f"{k}={v}" for k, v in counts.items())
+        logger.info(
+            "Decision word search: %.3fs (%s); %s", time.monotonic() - self._start, steps, facts
+        )
+
+
+def word_parts(
+    title: str, summary: str, body: str, plain_title: str, plain_summary: str
+) -> dict[str, tuple[int, int]]:
+    """Each word of a decision's text -> (original, plain) place codes."""
+    out: dict[str, list[int]] = {}
+
+    def add(text: str, slot: int, rank: int) -> None:
+        for word in _WORD.findall(str(text or "").lower()):
+            if len(word) > MAX_WORD:
+                continue
+            places = out.setdefault(word, [0, 0])
+            if places[slot] < rank:
+                places[slot] = rank
+
+    add(title, 0, 2)
+    add(summary, 0, 1)
+    add(body, 0, 1)
+    add(plain_title, 1, 2)
+    add(plain_summary, 1, 1)
+    return {word: (places[0], places[1]) for word, places in out.items()}
+
+
+def word_range(term: str) -> tuple[str, str]:
+    """The ``word`` range a stem matches: every indexed word that starts with it."""
+    term = term[:MAX_WORD]
+    return term, term + _TOP
+
+
+def _marks(count: int) -> str:
+    return ", ".join("?" for _ in range(count))
+
+
+def reindex(db: Any, ids: Iterable[str]) -> int:
+    """Rewrite the index rows of these decisions from their stored text.
+
+    Run inside the caller's transaction, so a write and its index commit
+    together. A decision that no longer exists loses its rows. Returns how
+    many decisions were indexed.
+    """
+    wanted = list(dict.fromkeys(i for i in ids if i))
+    done = 0
+    for start in range(0, len(wanted), _BATCH):
+        batch = wanted[start : start + _BATCH]
+        marks = _marks(len(batch))
+        with db.transaction():
+            lock = " FOR UPDATE" if db.server else ""
+            rows = db.execute(
+                "SELECT id, title, summary, body, plain_title, plain_summary, updated_at "
+                f"FROM registry_decisions WHERE id IN ({marks}){lock}",  # noqa: S608
+                batch,
+            )
+            db.execute(f"DELETE FROM {WORDS} WHERE object_id IN ({marks})", batch)  # noqa: S608
+            db.execute(f"DELETE FROM {DOCS} WHERE object_id IN ({marks})", batch)  # noqa: S608
+            values: list[tuple[str, str, int, int]] = []
+            for rid, title, summary, body, p_title, p_summary, _ in rows:
+                for word, (original, plain) in word_parts(
+                    title, summary, body, p_title, p_summary
+                ).items():
+                    values.append((rid, word, original, plain))
+            for at in range(0, len(values), _ROWS_PER_INSERT):
+                chunk = values[at : at + _ROWS_PER_INSERT]
+                db.execute(
+                    f"INSERT INTO {WORDS} (object_id, word, original, plain) VALUES "  # noqa: S608
+                    + ", ".join("(?, ?, ?, ?)" for _ in chunk),
+                    [v for row in chunk for v in row],
+                )
+            if rows:
+                db.execute(
+                    f"INSERT INTO {DOCS} (object_id, updated_at) VALUES "  # noqa: S608
+                    + ", ".join("(?, ?)" for _ in rows),
+                    [v for row in rows for v in (row[0], float(row[6] or 0))],
+                )
+            done += len(rows)
+    return done
+
+
+def pending(db: Any, limit: int) -> list[str]:
+    """Decisions whose index rows are missing or older than the decision."""
+    rows = db.execute(
+        f"SELECT d.id FROM registry_decisions d LEFT JOIN {DOCS} s "  # noqa: S608
+        "ON s.object_id = d.id "
+        "WHERE s.object_id IS NULL OR s.updated_at <> d.updated_at LIMIT ?",
+        (limit,),
+    )
+    return [r[0] for r in rows]
+
+
+def ready(db: Any) -> bool:
+    """Whether every decision has been indexed once, so searches may use the index."""
+    key = id(getattr(db, "wording_cache_key", None) or db)
+    if _ready_cache.get(key):
+        return True
+    try:
+        rows = db.execute("SELECT value FROM registry_split_state WHERE name = ?", (READY,))
+    except Exception:  # noqa: BLE001 - a database without migration 020 scans as before
+        logger.debug("search word index state unreadable", exc_info=True)
+        return False
+    found = bool(rows and float(rows[0][0] or 0) > 0)
+    if found:
+        _ready_cache[key] = True
+    return found
+
+
+def mark_ready(db: Any, now: float) -> None:
+    """Record that every decision is indexed; searches then read the index."""
+    with db.transaction():
+        if not db.execute("SELECT 1 FROM registry_split_state WHERE name = ?", (READY,)):
+            # Any positive value; a fresh registry records the earliest one.
+            db.execute(
+                "INSERT INTO registry_split_state (name, value) VALUES (?, ?)",
+                (READY, max(now, 1.0)),
+            )
+
+
+def catch_up(db: Any, *, budget_seconds: float = 20.0, now: float | None = None) -> dict:
+    """Index decisions nothing reindexed yet, in short committed batches.
+
+    One instance at a time. Marks the index ready once a pass finds nothing
+    left. Returns ``{"indexed": n, "pending": more_left, "total": decisions}``.
+    """
+    started = time.monotonic()
+    indexed = 0
+    more = False
+    with db.import_lock(LOCK_KEY) as locked:
+        if not locked:
+            return {"indexed": 0, "pending": True, "locked": True}
+        while True:
+            ids = pending(db, _BATCH)
+            if not ids:
+                break
+            indexed += reindex(db, ids)
+            if time.monotonic() - started >= budget_seconds:
+                more = bool(pending(db, 1))
+                break
+        if not more and not ready(db):
+            mark_ready(db, time.time() if now is None else now)
+    total = db.execute("SELECT COUNT(*) FROM registry_decisions")
+    return {"indexed": indexed, "pending": more, "total": int(total[0][0]) if total else 0}
+
+
+def candidates(
+    db: Any,
+    terms: Sequence[str],
+    where: str,
+    params: Sequence[Any],
+    readable: str,
+    readable_params: Sequence[Any],
+    cap: int,
+) -> list[dict]:
+    """The best-matching decisions in scope, with the words that matched.
+
+    ``where`` is the search's scope over ``registry_decisions`` with no word
+    predicate. ``readable`` is true for a row whose original wording the viewer
+    may read. The decisions that match the most query stems in text the viewer
+    may read come first, up to ``cap``. Each comes back as a dict with ``id``,
+    ``words`` (readable words that match a stem), ``title_words`` (those in a
+    title), ``person``, ``confidence`` and ``created_at``.
+    """
+    if not terms:
+        return []
+    branches: list[str] = []
+    branch_params: list[Any] = []
+    for i, term in enumerate(terms):
+        low, high = word_range(term)
+        branches.append(
+            f"SELECT object_id, {i} AS term, original, plain FROM {WORDS} "  # noqa: S608
+            "WHERE word >= ? AND word <= ?"
+        )
+        branch_params.extend((low, high))
+    union = " UNION ALL ".join(branches)
+    # The readable test reads the joined decision row; an unreadable original
+    # match counts only where the plain wording has the word too.
+    top = db.execute(
+        "SELECT m.object_id, COUNT(DISTINCT m.term) AS hits "
+        f"FROM ({union}) m JOIN registry_decisions ON registry_decisions.id = m.object_id "  # noqa: S608
+        f"WHERE (m.plain > 0 OR (m.original > 0 AND ({readable}))) AND ({where}) "
+        "GROUP BY m.object_id ORDER BY hits DESC, MAX(registry_decisions.confidence) DESC, "
+        "MAX(registry_decisions.created_at) DESC, m.object_id LIMIT ?",
+        [*branch_params, *readable_params, *params, cap],
+    )
+    ids = [r[0] for r in top]
+    found: dict[str, dict] = {}
+    ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in terms)
+    range_params = [v for term in terms for v in word_range(term)]
+    for start in range(0, len(ids), 500):
+        batch = ids[start : start + 500]
+        marks = _marks(len(batch))
+        for rid, may_read, a_kind, tier, confidence, created_at in db.execute(
+            f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END, author_kind, "  # noqa: S608
+            f"authority_tier, confidence, created_at FROM registry_decisions WHERE id IN ({marks})",
+            [*readable_params, *batch],
+        ):
+            found[rid] = {
+                "id": rid,
+                "readable": bool(may_read),
+                "person": a_kind == "human" and tier == "explicit_human",
+                "confidence": float(confidence or 0),
+                "created_at": float(created_at or 0),
+                "title_words": [],
+                "words": [],
+            }
+        for object_id, word, original, plain in db.execute(
+            f"SELECT object_id, word, original, plain FROM {WORDS} "  # noqa: S608
+            f"WHERE object_id IN ({marks}) AND ({ranges})",
+            [*batch, *range_params],
+        ):
+            row = found.get(object_id)
+            if row is None:
+                continue
+            original = int(original) if row["readable"] else 0
+            plain = int(plain)
+            if original or plain:
+                row["words"].append(word)
+            if original == 2 or plain == 2:
+                row["title_words"].append(word)
+    return [found[i] for i in ids if i in found]

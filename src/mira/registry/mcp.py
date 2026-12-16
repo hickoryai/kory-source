@@ -77,6 +77,19 @@ _SEARCH_CONCURRENCY = 2
 _SEARCH_SLOT_WAIT_SECONDS = 1.5
 _search_slots = BoundedSemaphore(_SEARCH_CONCURRENCY)
 _search_executor = ThreadPoolExecutor(max_workers=_SEARCH_CONCURRENCY, thread_name_prefix="search")
+# Reads of decisions by id: primary-key lookups on their own pooled read
+# connections and threads, so they never wait on a write, a search, an import
+# or the agent network's use of the registry connection.
+ID_READ_SECONDS = 3.0
+_ID_READ_CONCURRENCY = 4
+_ID_READ_SLOT_WAIT_SECONDS = 1.0
+_id_read_slots = BoundedSemaphore(_ID_READ_CONCURRENCY)
+_id_read_executor = ThreadPoolExecutor(
+    max_workers=_ID_READ_CONCURRENCY, thread_name_prefix="decision-read"
+)
+# Decision replies are sized and serialized here, not on the shared default
+# executor, where threads can wait on the registry connection.
+_reply_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="decision-reply")
 _DECISION_PAGE = {
     "kind": {"type": "string", "enum": ["decision", "work"]},
     "limit": {
@@ -143,8 +156,10 @@ TOOLS = [
         "server labels the record as a person's or as yours. Without source, it searches "
         "every quoted span in the title, summary, body, and rationale against what a "
         "person typed or picked in this session and the sessions that spawned it. With "
-        "quote and source, it checks only that pair. Returns any conflict with a live "
-        "object, with the quoted clause on each side.",
+        "quote and source, it checks only that pair. Returns at once with any conflict "
+        "already judged, with the quoted clause on each side. When conflict_check is "
+        "pending, a background check records conflicts on the decision within about a "
+        "minute: read the decision again or call session_conflicts.",
         {
             "title": _STR,
             "summary": _STR,
@@ -566,6 +581,30 @@ class _DecisionPage:
         return _encode_cursor(offset, self.filters_hash, self.view)
 
 
+class DecisionReadTimeout(RegistryError):
+    def __init__(self) -> None:
+        super().__init__("Decision read timed out. Retry the read.")
+
+
+@dataclass
+class _Presented:
+    """A tool answer already presented to its viewer on a read connection."""
+
+    payload: dict
+
+
+def _bounded_read_call(name: str, args: dict) -> bool:
+    """A decision search or read by id: bounded by its own slots and deadline."""
+    if name not in ("search_decisions", "get_live_decisions"):
+        return False
+    if name == "get_live_decisions" and args.get("ids") is not None:
+        return True
+    try:
+        return not _wants_work(args)
+    except RegistryError:
+        return False
+
+
 def _decision_search(
     reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
 ) -> dict | _DecisionPage:
@@ -639,21 +678,50 @@ def _decision_search(
     return _DecisionPage(result, offsets, filters_hash, view, full, grouped)
 
 
+async def _bounded_read(
+    work: Callable[[], Any],
+    *,
+    deadline: float,
+    admission_seconds: float,
+    slots: BoundedSemaphore,
+    executor: ThreadPoolExecutor,
+    busy: str,
+    timeout: Callable[[], RegistryError],
+) -> Any:
+    """Run ``work`` on ``executor`` under ``slots``, answering by ``deadline``."""
+    started = time.monotonic()
+    admission_deadline = min(deadline, started + admission_seconds)
+    while not slots.acquire(blocking=False):
+        remaining = admission_deadline - time.monotonic()
+        if remaining <= 0:
+            raise RegistryError(busy)
+        # The worker releases the process-wide slot. Suspend this caller without
+        # using a thread or adding work to the executor.
+        await asyncio.sleep(min(remaining, 0.025))
+        if time.monotonic() >= admission_deadline:
+            raise RegistryError(busy)
+    try:
+        future = executor.submit(copy_context().run, work)
+    except BaseException:
+        slots.release()
+        raise
+    # An HTTP timeout or cancellation cannot stop a running thread. Hold its
+    # slot until it exits so new callers cannot accumulate behind slow queries.
+    # The thread's read connection stops at its next statement after the deadline.
+    future.add_done_callback(lambda _: slots.release())
+    result = asyncio.wrap_future(future)
+    result.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    try:
+        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+            return await asyncio.shield(result)
+    except TimeoutError as exc:
+        raise timeout() from exc
+
+
 async def _bounded_decision_search(
     reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
 ) -> _DecisionPage:
-    started = time.monotonic()
-    deadline = started + SEARCH_SECONDS
-    admission_deadline = min(deadline, started + _SEARCH_SLOT_WAIT_SECONDS)
-    while not _search_slots.acquire(blocking=False):
-        remaining = admission_deadline - time.monotonic()
-        if remaining <= 0:
-            raise RegistryError("Decision search is busy. Retry with a narrower query.")
-        # The worker releases the process-wide slot. Suspend this caller without
-        # using a thread or adding work to the search executor.
-        await asyncio.sleep(min(remaining, 0.025))
-        if time.monotonic() >= admission_deadline:
-            raise RegistryError("Decision search is busy. Retry with a narrower query.")
+    deadline = time.monotonic() + SEARCH_SECONDS
 
     def read() -> _DecisionPage:
         with reg.decision_search_reader(deadline) as reader:
@@ -675,21 +743,48 @@ async def _bounded_decision_search(
             reader.db.check_search_deadline()
             return page
 
-    try:
-        future = _search_executor.submit(copy_context().run, read)
-    except BaseException:
-        _search_slots.release()
-        raise
-    # An HTTP timeout or cancellation cannot stop a running thread. Hold its
-    # slot until it exits so new callers cannot accumulate behind slow queries.
-    future.add_done_callback(lambda _: _search_slots.release())
-    result = asyncio.wrap_future(future)
-    result.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-    try:
-        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
-            return await asyncio.shield(result)
-    except TimeoutError as exc:
-        raise DecisionSearchTimeout() from exc
+    page = await _bounded_read(
+        read,
+        deadline=deadline,
+        admission_seconds=_SEARCH_SLOT_WAIT_SECONDS,
+        slots=_search_slots,
+        executor=_search_executor,
+        busy="Decision search is busy. Retry with a narrower query.",
+        timeout=DecisionSearchTimeout,
+    )
+    assert isinstance(page, _DecisionPage)
+    return page
+
+
+async def _bounded_id_read(reg: Any, args: dict, actor: Actor, access: Any) -> _Presented:
+    """Decisions by id, presented to the caller, all on a pooled read connection."""
+    deadline = time.monotonic() + ID_READ_SECONDS
+
+    def read() -> _Presented:
+        try:
+            with reg.decision_search_reader(deadline) as reader:
+                payload = _decision_search(reader, args, actor, access, grouped=True)
+                assert isinstance(payload, dict)
+                shown = present(
+                    reader.db, json.loads(json.dumps(payload, default=str)), viewer_for_actor(actor)
+                )
+                shown = _with_agent_names(reader, shown, actor)
+                reader.db.check_search_deadline()
+                return _Presented(shown)
+        except DecisionSearchTimeout as exc:
+            raise DecisionReadTimeout() from exc
+
+    presented = await _bounded_read(
+        read,
+        deadline=deadline,
+        admission_seconds=_ID_READ_SLOT_WAIT_SECONDS,
+        slots=_id_read_slots,
+        executor=_id_read_executor,
+        busy="Decision reads are busy. Retry the read.",
+        timeout=DecisionReadTimeout,
+    )
+    assert isinstance(presented, _Presented)
+    return presented
 
 
 def _context(reg: Any, args: dict, access: Any) -> dict:
@@ -708,7 +803,7 @@ def _context(reg: Any, args: dict, access: Any) -> dict:
 
 async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
     value = await _call_tool(name, args, actor, evidence)
-    return value.payload if isinstance(value, _DecisionPage) else value
+    return value.payload if isinstance(value, (_DecisionPage, _Presented)) else value
 
 
 async def _call_tool(
@@ -777,7 +872,10 @@ async def _call_tool(
         )
     if name in ("search_decisions", "get_live_decisions"):
         grouped = name == "get_live_decisions"
-        if (grouped and args.get("ids") is not None) or _wants_work(args):
+        if grouped and args.get("ids") is not None:
+            # A read by id ignores the search filters, as before.
+            return await _bounded_id_read(reg, args, actor, access)
+        if _wants_work(args):
             # These paths return dicts. The standard MCP reply presents them
             # to the viewer; ranked pages are presented on their read connection.
             return await asyncio.to_thread(
@@ -922,7 +1020,11 @@ async def _call_tool_reply(
             text = f"invalid or missing argument {exc}"
         return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
     if isinstance(value, _DecisionPage):
-        return await asyncio.to_thread(_decision_page_reply, msg_id, value, limit)
+        return await asyncio.get_running_loop().run_in_executor(
+            _reply_executor, _decision_page_reply, msg_id, value, limit
+        )
+    if isinstance(value, _Presented):
+        return _tool_success(msg_id, _shape(name, params.get("arguments") or {}, value.payload))
     payload = value if isinstance(value, dict) else {"items": value}
     if name == "get_context":
         from mira.registry import freshness, get_registry
@@ -1118,7 +1220,11 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot backfill decision wording"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-        if name in mcp_limits.HEAVY_TOOLS:
+        # Decision searches and reads by id have their own slots and deadline:
+        # a long question or context read never makes them wait or refuses them.
+        if name in mcp_limits.HEAVY_TOOLS and not _bounded_read_call(
+            name, params.get("arguments") or {}
+        ):
             return await _heavy_tool_reply(msg_id, name, params, actor, claims)
         return await _bounded_tool_reply(msg_id, name, params, actor, claims)
     return _error(msg_id, -32601, f"method not found: {method}")

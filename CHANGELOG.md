@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Every request writes a route timing line.** The server prints one JSON
+  line to stdout per HTTP request (`event` `route_timing`, with `route` as the
+  route template, `method`, `status_class`, `outcome` and `duration_ms`), so a
+  log-based metric can time each dashboard API route and alert on slow ones.
+  Static assets and `/health` are not logged. No setting, endpoint or token is
+  needed, and the line never changes a response. See "Route timing log" in the
+  README.
 - **The session record relabel report says why it left each record alone.**
   `reattribute` now lists the records it checked and kept a person's
   (`kept_human`, with the rule and quote that kept them), the records it
@@ -129,6 +136,35 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Every pull request review is finished and posted through one route.**
+  The automatic gate posted "Confidence: 5/5, Safe to merge" over Blockers
+  because only `review_pr` lowered the score once findings were in.
+  - **Finishing:** `mira.core.review_finish.finish_review` now holds the score
+    at 2 or below with any Blocker and at 3 or below with three or more
+    Warnings, on every route, after decision Blockers are attached.
+  - **Publishing:** `mira.review_publish.publish_review` is the only caller of
+    a provider's `post_review`. The GitHub, GitLab and Forgejo providers
+    only transport the rendered review.
+  - **Gate:** the stored `posted_confidence` is the clamped walkthrough score
+    of the posted review, so a head with a Blocker is never a final 5/5.
+    Confidence text in a summary is ignored. An adopted review records the
+    lower of its own score and the local clamped score (0 when its score
+    cannot be verified). With no local score, a verified adopted 1/5 or 2/5
+    is kept and a higher score records 0. A 1/5 or 2/5 adopted review fails
+    the gate commit status.
+  - **Rejected inline batches:** GitHub and Forgejo post one body-only review
+    on the reviewed commit with every finding, instead of comment by comment.
+    GitLab uses all three SHAs of the reviewed diff version, posts the review
+    note before any discussion, and raises on a failed note, versions list or
+    inline finding that cannot be posted even as a note. A retry skips only
+    the bot's own notes and discussions an earlier attempt posted, matched by
+    exact body; another user's note never stands in for one.
+  - **`review_pr` (CLI and webhook handlers):** posts one review on the
+    commit it reviewed, with the walkthrough in its body. The "Reviewing
+    this PR…" placeholder and separate walkthrough comment are gone, and
+    findings outside the diff move into the body instead of being dropped.
+  - **Model footer:** GitLab and Forgejo reviews now carry it too.
+  - See `docs/review-pipeline.md`.
 - **The Work page loads faster.** A ticket's page reads its relations in a
   fixed number of queries (an epic with 60 relations: 178 queries before, 20
   now), the list sorts without working out each status six times, and a
@@ -236,6 +272,35 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   another ticket that records it, and another ticket's merge never retargets a
   decision already tied to a different PR (`other_pull_request`). The repair
   report lists tickets without a PR and with several PRs per `repo`.
+
+- **A decision write never waits on the conflict judge (HAI-15659).** Worker
+  judgments take 11 s at the median and up to 25 s, but a write cut each one off
+  at 8 s, so only about 7% reached a verdict and writes took up to 20 s. A write
+  now returns within 2 s. It does not call a seat judge at all: it saves
+  `conflict_check: pending` with reason `queued` and wakes the background
+  recheck, which judges the record within seconds and records any conflict on
+  the decision. An in-process judge gets 1.5 s, and what it cannot finish is
+  queued the same way. The recheck takes queued records first and waits up to
+  45 s per judgment. A worker answer that arrives after the recheck stopped
+  waiting is kept instead of refused with `409`, and the next pass reuses it.
+  Read the decision again, or check the new `pending_checks` list in
+  `session_conflicts`, to see the verdict. Its new `unfinished_checks` list
+  names records whose judging gave up, so an empty conflict list is never
+  mistaken for a clean check. A write is queued only when the recheck can reach
+  a model, and the recheck also takes a write whose own save failed.
+
+- **Decision searches and reads by id answer within their budget (HAI-15663).**
+  A word search now reads a word index (`registry_search_words`, migration 020)
+  instead of scanning every decision's text. On a 40,000-decision synthetic
+  corpus a 14-word search went from 5.0 seconds (timed out) to 0.7. Reads by
+  id (`get_live_decisions` with `ids`) and searches now use their own pooled
+  read connections and threads. They no longer wait behind writes, imports,
+  split passes or agent-network calls on the shared registry connection, and
+  they no longer take the heavy-call slots that questions use. Reads by id
+  have a three-second budget. The registry jobs backfill the index in short
+  batches after deploy; until it first completes, searches scan as before.
+  Results and their order are unchanged.
+
 - **Decision authors read as a name, never a session id (HAI-15623).** A
   person's record from a session-history import now names the session's
   owner (the admitted subject), and an agent's own write stores no name: every
@@ -288,6 +353,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   including review-worker work polls, failed with HTTP 500 until a restart.
   The next request now opens a fresh connection. The read, write and
   contributor helpers that used the raw connection also reconnect now.
+- **Session import no longer stores Kory Code's own prompts as the owner's words (HAI-15672).**
+  A user event that opens with `[kory-code]`, after any `[router: ...]`
+  headers, is agent text even when the transcript logged it `origin: human`:
+  a coordinator re-brief, a plan approval or a change request. In a change
+  request the owner's own words stay theirs, and `reattribute` lists them in
+  `kept_human` with rule `owner_relayed`. A `[Kory Code]` restart message with a
+  person's card answers, and a `[kory-code]` tag later in a person's text, stay
+  the person's. `reattribute` relabels records an older import stored from
+  these prompts.
 - **Session import no longer stores relay prompts as a person's words (HAI-15520).**
   A prompt that opens with `[planner-handoff]`, after any `[router: ...]`
   headers, is agent text even when the transcript logged it `origin: human`,

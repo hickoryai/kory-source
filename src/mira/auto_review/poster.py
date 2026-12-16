@@ -1,4 +1,4 @@
-"""The only GitHub write on the secondary-review path.
+"""The secondary reviewer's GitHub write, through ``mira.review_publish``.
 
 One ``COMMENT`` review, anchored to the frozen head. The body and every
 inline comment carry the secondary-reviewer label and that sha. A second
@@ -23,10 +23,16 @@ from mira.auto_review.store import (
     UNANCHORED_POST_FAILED_CODE,
     AutoReviewStore,
 )
+from mira.core.review_finish import BLOCKER_CEILING
 from mira.exceptions import StaleReviewError, UnanchoredReviewError
 from mira.models import PRInfo, ReviewResult, Severity
-from mira.providers.formatting import format_key_issues
-from mira.review_text import any_ci_config, strip_check_status
+from mira.review_publish import (
+    PublishOptions,
+    RenderedReview,
+    publish_review,
+    render_review,
+    walkthrough_confidence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -119,42 +125,69 @@ async def find_posted_review(
     return int(found) if found else None
 
 
+async def adopted_confidence(
+    provider: object, pr_info: PRInfo, review_id: int, local_confidence: int
+) -> int:
+    """The score to record for an adopted review.
+
+    ``shown`` is the walkthrough score the adopted review itself shows (0 when
+    the provider cannot read it or it cannot be verified) and
+    ``local_confidence`` is the clamped score of this result (0 when it has
+    none). With a local score, the lower of the two: a lower adopted score
+    wins, and text forged into the adopted body cannot lift the score above
+    what the findings allow. With no local score, a verified score at the
+    Blocker ceiling or below is kept, so it still fails the gate status, and
+    any higher score is 0, so the head is never final on the adopted body
+    alone. 0 leaves the head eligible for another review.
+    """
+    read = getattr(provider, "get_review_body", None)
+    if read is None:
+        return 0
+    try:
+        body = await read(pr_info, review_id)
+    except Exception as exc:
+        logger.warning("auto review: could not read adopted review %s: %s", review_id, exc)
+        return 0
+    shown = walkthrough_confidence(body or "")
+    if local_confidence > 0:
+        return min(shown, local_confidence)
+    return shown if 0 < shown <= BLOCKER_CEILING else 0
+
+
 review_routing_context: ContextVar[ReviewerRouting | None] = ContextVar(
     "auto_review_routing", default=None
 )
 
 
-def _review_body(result: ReviewResult, head_sha: str, role: str) -> str:
-    parts = [review_preamble(head_sha, role)]
-    if result.decisions_section:
-        parts.append(result.decisions_section)
-    summary = strip_check_status(
-        result.summary or "",
-        keep_file_defects=any_ci_config(c.path for c in result.comments)
-        or (
-            result.walkthrough is not None
-            and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
-        ),
+def _publish_options(head_sha: str, role: str, routing: dict[str, Any] | None) -> PublishOptions:
+    """The secondary reviewer's labels: head preamble, comment prefix, routing footer."""
+    preamble = review_preamble(head_sha, role)
+    return PublishOptions(
+        bot_name="kory-source",
+        heading=preamble,
+        comment_prefix=preamble,
+        footer_suffix=_routing_footer(routing),
+        commit_sha=head_sha,
+        require_current_head=True,
     )
-    if summary:
-        parts.append(summary)
-    if result.key_issues:
-        parts.append(format_key_issues(result.key_issues).strip())
-    if result.walkthrough is not None:
-        try:
-            parts.append(result.walkthrough.to_markdown(bot_name="kory-source"))
-        except Exception:
-            logger.warning("auto review: walkthrough markdown skipped", exc_info=True)
-    return "\n\n".join(part for part in parts if part)
 
 
-_CONFIDENCE = re.compile(r"Confidence: ([0-5])/5")
+def render_secondary_review(
+    result: ReviewResult,
+    head_sha: str,
+    role: str = "opinion",
+    routing: dict[str, Any] | None = None,
+    diff_text: str | None = None,
+) -> RenderedReview:
+    """The exact review the secondary reviewer posts, through the shared renderer."""
+    return render_review(result, diff_text, _publish_options(head_sha, role, routing))
 
 
-def posted_confidence(result: ReviewResult, head_sha: str, role: str) -> int:
-    """The ``Confidence: N/5`` the review body shows, or 0 when it shows none."""
-    match = _CONFIDENCE.search(_review_body(result, head_sha, role))
-    return int(match.group(1)) if match else 0
+def posted_confidence(
+    result: ReviewResult, head_sha: str, role: str, diff_text: str | None = None
+) -> int:
+    """The ``Confidence: N/5`` the posted body shows, or 0 when it shows none."""
+    return render_secondary_review(result, head_sha, role, diff_text=diff_text).confidence
 
 
 def _routing_footer(routing: dict[str, Any] | None) -> str:
@@ -177,29 +210,26 @@ async def post_secondary_review(
     role: str = "opinion",
     routing: dict[str, Any] | None = None,
     diff_text: str | None = None,
+    *,
+    rendered: RenderedReview | None = None,
 ) -> int:
-    """Post the frozen review. The provider must accept ``commit_sha``.
+    """Post the frozen review through ``publish_review`` on ``head_sha``.
 
-    ``diff_text`` is the pull request diff at ``head_sha``. When given, the
-    provider moves comments outside it into the review body before posting.
+    ``diff_text`` is the pull request diff at ``head_sha``. Comments outside
+    it go in the review body. ``rendered`` is the review already rendered for
+    this result, so the posted body and the recorded confidence are the same.
     """
     if REVIEW_EVENT != "COMMENT":
         raise RuntimeError("secondary review event must stay COMMENT")
-    preamble = review_preamble(head_sha, role)
-    extra: dict[str, Any] = {} if diff_text is None else {"diff_text": diff_text}
-    review_id_list = await provider.post_review(  # type: ignore[attr-defined]
+    published = await publish_review(
+        provider,
         pr_info,
         result,
-        bot_name="kory-source",
-        commit_sha=head_sha,
-        review_body=_review_body(result, head_sha, role),
-        review_footer_suffix=_routing_footer(routing),
-        comment_prefix=preamble,
-        require_current_head=True,
-        **extra,
+        diff_text,
+        _publish_options(head_sha, role, routing),
+        rendered=rendered,
     )
-    _ = review_id_list
-    return int(getattr(provider, "last_review_id", 0) or 0)
+    return published.review_id
 
 
 def actual_models_from_work(store: AutoReviewStore, request_id: str) -> list[str]:
@@ -256,6 +286,8 @@ async def post_if_current(
     preference = review_routing_context.get()
     routing = preference.audit(result.actual_models) if preference else None
     role = existing.role or "opinion"
+    # Rendered once: the posted body and the stored confidence come from it.
+    rendered = render_secondary_review(result, head_sha, role, routing, diff_text)
     try:
         adopted = await find_posted_review(provider, pr_info, head_sha, role)
     except Exception as exc:
@@ -278,10 +310,18 @@ async def post_if_current(
             adopted,
             routing,
             lines_changed,
+            rendered.confidence,
         )
     try:
         review_id = await post_secondary_review(
-            provider, pr_info, result, head_sha, role, routing, diff_text=diff_text
+            provider,
+            pr_info,
+            result,
+            head_sha,
+            role,
+            routing,
+            diff_text=diff_text,
+            rendered=rendered,
         )
     except StaleReviewError:
         store.cancel_post(request_id)
@@ -311,10 +351,11 @@ async def post_if_current(
                 adopted,
                 routing,
                 lines_changed,
+                rendered.confidence,
             )
         _defer(store, existing, result, exc)
     _mark_posted(
-        store, existing, pr_info, result, head_sha, role, review_id, routing, lines_changed
+        store, existing, pr_info, result, review_id, routing, lines_changed, rendered.confidence
     )
     if role == "gate":
         await publish_gate_status(provider, pr_info, result, head_sha)
@@ -326,16 +367,17 @@ def _mark_posted(
     existing: Any,
     pr_info: PRInfo,
     result: ReviewResult,
-    head_sha: str,
-    role: str,
     review_id: int,
     routing: dict[str, Any] | None,
     lines_changed: int,
+    confidence: int,
 ) -> None:
-    """Record the post; only the call that moves the request to posted records its event."""
-    if store.mark_posted(
-        existing.id, review_id, routing, posted_confidence(result, head_sha, role)
-    ):
+    """Record the post; only the call that moves the request to posted records its event.
+
+    ``confidence`` is the score the rendered body shows, so a head whose
+    review carries a Blocker is never stored as a final 5/5.
+    """
+    if store.mark_posted(existing.id, review_id, routing, confidence):
         record_posted_review(existing, pr_info, result, lines_changed=lines_changed)
 
 
@@ -350,7 +392,9 @@ async def _adopt(
     review_id: int,
     routing: dict[str, Any] | None,
     lines_changed: int,
+    local_confidence: int,
 ) -> int:
+    confidence = await adopted_confidence(provider, pr_info, review_id, local_confidence)
     logger.info(
         "auto review: adopted review %s already on GitHub request=%s head=%s role=%s",
         review_id,
@@ -358,11 +402,11 @@ async def _adopt(
         head_sha,
         role,
     )
-    _mark_posted(
-        store, existing, pr_info, result, head_sha, role, review_id, routing, lines_changed
-    )
+    _mark_posted(store, existing, pr_info, result, review_id, routing, lines_changed, confidence)
     if role == "gate":
-        await publish_gate_status(provider, pr_info, result, head_sha)
+        await publish_gate_status(
+            provider, pr_info, result, head_sha, adopted_confidence=confidence
+        )
     return review_id
 
 
@@ -404,13 +448,23 @@ def commit_status_enabled() -> bool:
 
 
 async def publish_gate_status(
-    provider: object, pr_info: PRInfo, result: ReviewResult, head_sha: str
+    provider: object,
+    pr_info: PRInfo,
+    result: ReviewResult,
+    head_sha: str,
+    *,
+    adopted_confidence: int | None = None,
 ) -> bool:
     """Opt-in GitHub commit status for a gate review. Never raises.
 
     ``failure`` when the review has a Blocker, ``success`` otherwise. The review
     itself stays a ``COMMENT``; whether the status is required is the
     repository's branch protection, which Kory Source never changes.
+
+    ``adopted_confidence`` is the score recorded for a review already on the
+    pull request, which this result did not post. A score at the Blocker
+    ceiling or below reports ``failure`` even when the local findings have no
+    Blocker. An unverified score (0) leaves the local findings to decide.
     """
     if not commit_status_enabled() or not head_sha:
         return False
@@ -423,6 +477,9 @@ async def publish_gate_status(
     description = (
         f"{blockers} blocker(s), {warnings} warning(s)" if blockers or warnings else "No blockers"
     )
+    if not blockers and adopted_confidence and adopted_confidence <= BLOCKER_CEILING:
+        state = "failure"
+        description = f"Posted review scored {adopted_confidence}/5"
     try:
         await post(pr_info, head_sha, state, description, GATE_STATUS_CONTEXT, pr_info.url)
     except Exception as exc:

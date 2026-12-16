@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from mira.registry import plain_text, wording
+from mira.registry import plain_text, search_words, wording
 from mira.registry.access import AccessContext, operator_context, require_import
 from mira.registry.model import NotFound, RegistryError
 
@@ -67,4 +67,5 @@ def set_plain(registry: Any, access: AccessContext, decision_id: str, fields: di
                 "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
                 (pair["plain_title"], pair["plain_summary"], decision_id),
             )
+            search_words.reindex(registry.db, [decision_id])
     return {"decision_id": decision_id, **pair}

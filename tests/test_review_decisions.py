@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from mira.auto_review.config import review_preamble
-from mira.auto_review.poster import _review_body
+from mira.auto_review.poster import render_secondary_review
 from mira.auto_review.runner import build_trial_engine
 from mira.core.engine import ReviewEngine
 from mira.exceptions import ProviderError
@@ -76,6 +76,11 @@ _WRITE_TOOLS = {
     "put_work",
     "link_work",
 }
+
+
+def _review_body(result, head_sha, role):
+    """The body the shared renderer gives the secondary reviewer."""
+    return render_secondary_review(result, head_sha, role).body
 
 
 def review(rows: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:

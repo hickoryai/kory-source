@@ -644,8 +644,14 @@ Two kinds of prompt are agent text even when the transcript logs them
 `spawnedBy`), which is the spawning agent's brief, and a prompt that opens with
 `[planner-handoff]` after any `[router: ...]` headers, which the relay writes
 after a person picks a plan. The person's pick is imported separately as their
-structured answer. A `[router: ...]` header alone, or a tag later in the text,
-leaves a prompt the person's.
+structured answer. A prompt that opens with `[kory-code]` after any
+`[router: ...]` headers is also agent text: Kory Code writes it into a child
+session as a coordinator brief, a plan approval or a change request, and adds
+its own notes only after a person's text. A change request passes on the owner's
+own words between its opening line and its "Revise the plan" line; a quote
+wholly inside them stays the owner's. A `[Kory Code]` restart message carries a
+person's card answers and stays theirs. A `[router: ...]` header alone, or a tag
+later in the text, leaves a prompt the person's.
 
 An import from before these rules may have stored such text as a person's
 record. Importing the same bundle again does not change it, because its text is
@@ -683,7 +689,8 @@ The report says why every other person's record was left as it is:
 
 - `kept_human` lists each checked record the current rule still gives to a
   person, with the rule (`human_origin`: the quote's event is logged
-  `origin: human` and no agent rule applies) and the `evidence_id` and
+  `origin: human` and no agent rule applies; `owner_relayed`: the quote is
+  the owner's words inside a change request) and the `evidence_id` and
   `quote_start` of the quote that decided it.
 - `reviewed_skip` lists each record a person or reviewer acted on since import.
 - `not_in_bundle` lists each person's record whose stored session has no

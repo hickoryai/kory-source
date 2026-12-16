@@ -1,0 +1,165 @@
+"""One structured stdout line per HTTP request, timing its route.
+
+Each line is a single JSON object that a log collector (for example Cloud
+Logging, which reads it as ``jsonPayload``) can turn into a duration metric:
+
+    {"event": "route_timing", "route": "/api/registry/work/{work_id}",
+     "method": "GET", "status_class": "2xx", "outcome": "ok", "duration_ms": 12.4}
+
+``ROUTE_TIMING_FIELDS`` is the contract a log-based metric filters on. Change
+it only together with whatever reads it.
+
+``route`` is the matched route template, never the raw path, query or ids.
+Static assets and the health check are not logged. Timing never changes a
+response: any failure to build or write the line is swallowed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+import time
+from typing import Any
+
+from starlette.requests import ClientDisconnect
+from starlette.routing import Match
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+logger = logging.getLogger(__name__)
+
+EVENT = "route_timing"
+ROUTE_TIMING_FIELDS = ("event", "route", "method", "status_class", "outcome", "duration_ms")
+
+SPA_SHELL = "spa_shell"
+UNMATCHED = "unmatched"
+_SPA_TEMPLATE = "/{full_path:path}"
+_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+
+_write_failed = False
+
+
+def _skipped(path: str) -> bool:
+    return path == "/health" or path == "/assets" or path.startswith("/assets/")
+
+
+def _match_route(scope: Scope) -> Any:
+    """The app route this request matches, for a request answered before routing.
+
+    Auth or CORS middleware can answer (401, preflight) before the router sets
+    ``scope["route"]``; matching here keeps those requests on their template.
+    """
+    routes = getattr(getattr(scope.get("app"), "router", None), "routes", None) or ()
+    partial = None
+    for route in routes:
+        match, _ = route.matches(scope)
+        if match is Match.FULL:
+            return route
+        if match is Match.PARTIAL and partial is None:
+            partial = route
+    return partial
+
+
+def route_template(scope: Scope) -> str:
+    """The matched route's template, ``spa_shell`` for the SPA catch-all, else ``unmatched``."""
+    route = scope.get("route")
+    if route is None:
+        try:
+            route = _match_route(scope)
+        except Exception:
+            route = None
+    template = getattr(route, "path", None)
+    if not isinstance(template, str) or not template:
+        return UNMATCHED
+    if template == _SPA_TEMPLATE:
+        return SPA_SHELL
+    return template
+
+
+def _outcome(status: int | None, error: BaseException | None, disconnected: bool) -> str:
+    if isinstance(error, (asyncio.CancelledError, ClientDisconnect)):
+        return "disconnected"
+    if error is not None:
+        return "exception"
+    if disconnected:
+        return "disconnected"
+    if status is None or status >= 500:
+        return "server_error"
+    if status >= 400:
+        return "client_error"
+    return "ok"
+
+
+def _status_class(status: int | None) -> str:
+    if status is None or not 100 <= status <= 599:
+        return "5xx"
+    return f"{status // 100}xx"
+
+
+def _emit(record: dict[str, Any]) -> None:
+    global _write_failed
+    try:
+        sys.stdout.write(json.dumps(record, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+    except Exception:
+        if not _write_failed:
+            _write_failed = True
+            logger.debug("route timing line not written", exc_info=True)
+
+
+class RouteTimingMiddleware:
+    """Pure ASGI middleware: time each HTTP request and write one ``route_timing`` line."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or _skipped(scope.get("path", "")):
+            await self.app(scope, receive, send)
+            return
+
+        start = time.perf_counter()
+        status: int | None = None
+        finished = False
+        disconnected = False
+
+        async def timed_receive() -> Message:
+            nonlocal disconnected
+            message = await receive()
+            if message.get("type") == "http.disconnect" and not finished:
+                disconnected = True
+            return message
+
+        async def timed_send(message: Message) -> None:
+            nonlocal status, finished
+            kind = message.get("type")
+            if kind == "http.response.start":
+                status = message.get("status")
+            elif kind == "http.response.body" and not message.get("more_body", False):
+                finished = True
+            await send(message)
+
+        error: BaseException | None = None
+        try:
+            await self.app(scope, timed_receive, timed_send)
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            try:
+                method = str(scope.get("method", "")).upper()
+                outcome = _outcome(status, error, disconnected)
+                _emit(
+                    {
+                        "event": EVENT,
+                        "route": route_template(scope),
+                        "method": method if method in _METHODS else "OTHER",
+                        # An unhandled exception is a server error whatever was sent.
+                        "status_class": _status_class(None if outcome == "exception" else status),
+                        "outcome": outcome,
+                        "duration_ms": round((time.perf_counter() - start) * 1000, 1),
+                    }
+                )
+            except Exception:
+                logger.debug("route timing skipped", exc_info=True)
