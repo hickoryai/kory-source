@@ -46,7 +46,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from threading import BoundedSemaphore
 from typing import Any
@@ -226,13 +226,22 @@ class QuestionService:
         # A timed-out caller cannot stop a running thread. Keep its slot until
         # the worker exits so retries never build an executor queue.
         future.add_done_callback(lambda _: _question_slots.release())
+        pending = asyncio.wrap_future(future)
+
+        def log_late_failure(done: Future[dict]) -> None:
+            if not done.cancelled() and (error := done.exception()) is not None:
+                logger.warning("Source question worker failed after the wait ended", exc_info=error)
+
         try:
             async with asyncio.timeout(budget.remaining()):
-                result = await asyncio.wrap_future(future)
+                result = await pending
             budget.check(budget.stage)
             return result
         except (TimeoutError, DecisionSearchTimeout) as exc:
             raise QuestionTimeout(budget.stage) from exc
+        finally:
+            if pending.cancelled():
+                future.add_done_callback(log_late_failure)
 
     # ── entry points ──────────────────────────────────────────────────
 
@@ -462,16 +471,15 @@ class QuestionService:
         if graph["hidden_links"]:
             limits.append("some related decisions are outside your readable corpus")
         ids = list(graph["history_order"])
-        verdict = "insufficient_evidence" if not ids or limits else "history"
         if as_of_commit:
             # Not supported yet: the registry answers about its current state, so
             # presenting that as the history at a past commit would be false proof.
-            verdict = "insufficient_evidence"
             limits.insert(
                 0,
                 f"as_of_commit {as_of_commit[:12]} is not supported: these are current "
                 "registry records, not proof of what held at that commit",
             )
+        verdict = "insufficient_evidence" if not ids or limits else "history"
         budget.check("citations")
         answer = {
             "kind": "decision_history",

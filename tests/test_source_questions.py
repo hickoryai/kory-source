@@ -673,7 +673,9 @@ async def test_legacy_decided_by_alone_is_not_approval_proof(reg, world):
 
 async def test_as_of_commit_is_reported_unsupported_not_echoed_as_proof(reg, world):
     svc = QuestionService(reg, snapshot=snapshot())
-    out = svc.decision_history(REPO, ["src/app/auth.py"], [], rp.reader(), as_of_commit="abc123")
+    out = await svc.ask(
+        "why?", rp.reader(), repo=REPO, paths=["src/app/auth.py"], as_of_commit="abc123"
+    )
     assert out["verdict"] == "insufficient_evidence"
     assert out["as_of_supported"] is False
     assert "not supported" in out["limits"][0]
@@ -911,11 +913,15 @@ async def test_a_question_past_its_budget_is_insufficient_evidence(reg, world, m
     assert "budget at graph" in out["limits"][0]
 
 
-async def test_blocked_question_workers_do_not_delay_decision_reads(reg, world, monkeypatch):
+async def test_blocked_question_workers_do_not_delay_decision_reads(
+    reg, world, monkeypatch, caplog
+):
     monkeypatch.setattr(questions, "QUESTION_SECONDS", 0.5)
     loop = asyncio.get_running_loop()
     arrived = asyncio.Queue()
     release = threading.Event()
+    late_failures = asyncio.Queue()
+    warn = questions.logger.warning
     record = reg.get(world["D"])
     record["plain_title"] = "Session expiration policy"
     reg._write(record)
@@ -923,10 +929,15 @@ async def test_blocked_question_workers_do_not_delay_decision_reads(reg, world, 
     def blocked(reader, *_args, **_kwargs):
         loop.call_soon_threadsafe(arrived.put_nowait, reader.db)
         assert release.wait(5)
-        reader.db.check_search_deadline()
-        raise AssertionError("released before the question deadline")
+        raise RuntimeError("synthetic failure after the question deadline")
+
+    def record_warning(*args, **kwargs):
+        warn(*args, **kwargs)
+        if kwargs.get("exc_info"):
+            loop.call_soon_threadsafe(late_failures.put_nowait, None)
 
     monkeypatch.setattr(questions, "walk", blocked)
+    monkeypatch.setattr(questions.logger, "warning", record_warning)
     access = rp.reader()
     svc = QuestionService(reg, snapshot=snapshot())
     pr = asyncio.create_task(_explain(reg))
@@ -957,6 +968,9 @@ async def test_blocked_question_workers_do_not_delay_decision_reads(reg, world, 
     finally:
         release.set()
         await asyncio.gather(pr, history, return_exceptions=True)
+    for _ in range(2):
+        await asyncio.wait_for(late_failures.get(), 2)
+    assert "RuntimeError: synthetic failure after the question deadline" in caplog.text
 
 
 async def test_a_snapshot_past_the_budget_is_insufficient_evidence(reg, world, monkeypatch):

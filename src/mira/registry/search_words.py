@@ -322,6 +322,7 @@ def _unindexed_matches(
     readable: str,
     readable_params: Sequence[Any],
 ) -> Iterator[dict]:
+    ranges = [(term, *word_range(term)) for term in terms]
     after = ""
     while True:
         rows = db.execute(
@@ -337,7 +338,7 @@ def _unindexed_matches(
                 title = summary = body = ""
             words, title_words, hits = [], [], set()
             for word, (original, plain) in word_parts(title, summary, body, pt, ps).items():
-                stems = {term for term in terms if word.startswith(term)}
+                stems = {term for term, low, high in ranges if low <= word <= high}
                 if stems:
                     hits.update(stems)
                     words.append(word)

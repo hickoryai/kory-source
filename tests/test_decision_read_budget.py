@@ -175,6 +175,28 @@ def test_word_ranges_hold_exactly_the_words_with_that_prefix():
     assert parts["x"] == (1, 0)
 
 
+def test_unindexed_candidates_use_the_same_word_range_as_postings(tmp_path):
+    with ExitStack() as stack:
+        reg = _registry(stack, "sqlite", tmp_path)
+        token = "a" * search_words.MAX_WORD
+        row = reg._blank("decision", AGENT)
+        row.update(title=token, plain_title=token)
+        reg._write(row, insert=True)
+
+        def candidates():
+            return [
+                (candidate["id"], candidate["hits"], candidate["title_words"])
+                for candidate in search_words.candidates(
+                    reg.db, [token + "extra"], "1=1", [], "1=1", [], 10
+                )
+            ]
+
+        expected = [(row["id"], 1, [token])]
+        assert candidates() == expected
+        reg.db.execute(f"DELETE FROM {search_words.DOCS} WHERE object_id = ?", (row["id"],))
+        assert candidates() == expected
+
+
 # ── budgets on a production-sized corpus ─────────────────────────────
 
 
