@@ -484,7 +484,8 @@ def owner_relayed(content: str) -> tuple[int, int] | None:
     if not content.startswith(_OWNER_RELAY_OPEN, start):
         return None
     start += len(_OWNER_RELAY_OPEN)
-    end = content.rfind(_OWNER_RELAY_CLOSE)
+    # The owner's words end at the first closing line; anything after is the relay's.
+    end = content.find(_OWNER_RELAY_CLOSE, start)
     return (start, end) if end > start else None
 
 
@@ -652,12 +653,13 @@ class BundleFile:
             content = self.revision.original_text[span.start : span.end]
             if span.kind == "text":
                 author.set("actor_kind", "bot", "stated", pointer="event.type")
+            elif span.kind == "user" and self._owner_relayed(span, content, start, end):
+                # The owner's own words, passed on inside a relay change request,
+                # even when that request is a spawned session's first prompt.
+                author.set("actor_kind", "human", "stated", pointer="event.owner_relayed")
             elif self.meta.get("spawned") and span is self._first_user_span():
                 # The spawning agent wrote this brief, whatever its origin tag says.
                 author.set("actor_kind", "automation", "stated", pointer="meta.spawned")
-            elif span.kind == "user" and self._owner_relayed(span, content, start, end):
-                # The owner's own words, passed on inside a relay change request.
-                author.set("actor_kind", "human", "stated", pointer="event.owner_relayed")
             elif span.kind == "user" and relay_directive(content):
                 # The relay wrote this prompt, whatever its origin tag says.
                 author.set("actor_kind", "automation", "stated", pointer="event.relay_directive")

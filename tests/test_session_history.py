@@ -1480,6 +1480,11 @@ def test_owner_relayed_span_needs_the_whole_template():
 
     start, end = owner_relayed(CHANGE_REQUEST)
     assert CHANGE_REQUEST[start:end] == "We decided the export stays weekly."
+    # The owner's words end at the first closing line, even if it repeats.
+    close = "\n\nRevise the plan, report it again with `POST /api/agent/report`."
+    twice = CHANGE_REQUEST + "\n\nWe decided the middle note is binding." + close
+    start, end = owner_relayed(twice)
+    assert twice[start:end] == "We decided the export stays weekly."
     # Without the relay's closing line, nothing is the owner's.
     assert owner_relayed(CHANGE_REQUEST.split("\n\nRevise")[0]) is None
     assert owner_relayed("We decided [kory-code] The owner asked for changes.") is None
@@ -1507,3 +1512,24 @@ def test_reattribute_relabels_kory_code_prompts_and_keeps_relayed_owner_words(se
     kinds = {body: row["author_kind"] for body, row in _decisions(registry).items()}
     assert kinds == KORY_CODE_KINDS
     assert _reattribute(registry, bundle)["AFFECTED_ROWS"] == 0
+
+
+def test_change_request_as_a_spawned_sessions_first_prompt_keeps_owner_words(setup):
+    """HAI-15672: the owner span outranks the spawn-brief rule; the rest is still the brief."""
+    tmp_path, _, registry, sources, transcript, _ = setup
+    close = "\n\nRevise the plan, report it again with `POST /api/agent/report`."
+    content = CHANGE_REQUEST + "\n\nWe decided the middle note is binding." + close
+    _write_events(
+        transcript,
+        [{"type": "user", "origin": "human", "content": content}],
+        spawnedBy="parent-session",
+    )
+    _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
+    rows = _decisions(registry)
+    kinds = {body: row["author_kind"] for body, row in rows.items()}
+    assert kinds == {
+        "We decided the export stays weekly.": "human",
+        "We decided the revision note is binding.": "agent",
+        "We decided the middle note is binding.": "agent",
+    }
+    assert rows["We decided the export stays weekly."]["authority_tier"] == "explicit_human"
