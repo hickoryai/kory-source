@@ -265,3 +265,63 @@ def test_dashboard_wires_timing_outermost():
     from mira.dashboard.api import app
 
     assert app.user_middleware[0].cls is RouteTimingMiddleware
+
+
+@pytest.mark.parametrize("ui_build", [False, True], ids=["api_only", "with_ui_build"])
+def test_production_app_refused_at_sign_in_keeps_its_template(
+    tmp_path, monkeypatch, capsys, ui_build
+):
+    """HAI-15684: the production app logs a sign-in refusal on its route's template.
+
+    Newer FastAPI wraps each ``include_router`` in a container route with no
+    path. The pre-routing match must look inside it, not log ``unmatched``.
+    """
+    from mira.platforms import server
+
+    if ui_build:
+        dist = tmp_path / "dist"
+        (dist / "assets").mkdir(parents=True)
+        (dist / "index.html").write_text("<!doctype html>")
+        monkeypatch.setenv("MIRA_UI_DIST", str(dist))
+    else:
+        # Every UI build candidate resolves to a folder that does not exist.
+        missing = tmp_path / "a" / "b" / "c" / "d" / "missing"
+        monkeypatch.delenv("MIRA_UI_DIST", raising=False)
+        monkeypatch.setattr(server, "Path", lambda *_: missing)
+    app = server.create_app()
+    client = TestClient(app)
+    capsys.readouterr()
+
+    assert client.get("/api/registry/work").status_code == 401
+    assert client.get("/api/registry/work/TST-9").status_code == 401
+    client.get("/api/not-a-route")
+    got = lines(capsys)
+    assert [(g["route"], g["status_class"]) for g in got] == [
+        ("/api/registry/work", "4xx"),
+        ("/api/registry/work/{work_id}", "4xx"),
+        ("spa_shell" if ui_build else "unmatched", "4xx"),
+    ]
+
+
+def test_refused_request_inside_a_pathless_container_keeps_its_template(capsys):
+    """A route nested in a container with no path of its own keeps the leaf template."""
+    from starlette.responses import JSONResponse
+    from starlette.routing import Mount, Route
+
+    async def work_view(request):
+        return JSONResponse({})
+
+    app = FastAPI()
+    app.router.routes.append(
+        Mount("", routes=[Mount("", routes=[Route("/api/registry/work/{work_id}", work_view)])])
+    )
+
+    @app.middleware("http")
+    async def refuse(request: Request, call_next):
+        return JSONResponse({"detail": "sign in"}, status_code=401)
+
+    app.add_middleware(RouteTimingMiddleware)
+    client = TestClient(app)
+    client.get("/api/registry/work/TST-9")
+    client.get("/api/elsewhere")
+    assert [g["route"] for g in lines(capsys)] == ["/api/registry/work/{work_id}", "unmatched"]

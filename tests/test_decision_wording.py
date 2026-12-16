@@ -383,16 +383,31 @@ def _call(client, method: str, url: str, body: dict | None, user: str):
     return client.request(method, url, json=body, headers=headers)
 
 
+def _leaf_routes(routes):
+    """Every route with a path, including those inside FastAPI's pathless
+    include_router wrapper (newer FastAPI keeps them on ``original_router``)."""
+    for route in routes:
+        if isinstance(getattr(route, "path", None), str):
+            yield route
+            continue
+        inner = getattr(route, "routes", None)
+        if inner is None:
+            inner = getattr(getattr(route, "original_router", None), "routes", None)
+        yield from _leaf_routes(inner or ())
+
+
 def test_no_rest_route_shows_a_persons_words_to_anyone_else(world):
     app, client = _client(world["reg"])
     cases = _rest_cases(world)
     routes = {
         (method, route.path)
-        for route in app.routes
+        for route in _leaf_routes(app.routes)
         if route.path.startswith("/api/registry")
         for method in getattr(route, "methods", ()) or ()
         if method != "HEAD"
     }
+    # A walk that misses nested routes would pass on an empty set.
+    assert len(routes) >= len(cases)
     missing = routes - set(cases) - NO_DECISION_TEXT
     assert not missing, f"add a privacy case for each new route: {sorted(missing)}"
     answered = 0
