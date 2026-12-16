@@ -1,0 +1,346 @@
+"""Dashboard sign-in through Google Identity-Aware Proxy (simulated assertions).
+
+These tests sign assertions with local keys and never reach Google or IAP.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from mira.dashboard import db as db_module
+from mira.dashboard import iap_auth
+from mira.dashboard.auth import AuthMiddleware, create_auth_router
+from mira.dashboard.db import AppDatabase
+from tests.server_db import BACKENDS, app_database
+
+ORIGIN = "https://source.example.com"
+AUDIENCE = "/projects/123456789/global/backendServices/987654321"
+CONFIG = {
+    "AUTH_PROVIDER": "iap",
+    "AUTH_IAP_AUDIENCE": AUDIENCE,
+    "AUTH_ADMIN_EMAILS": "owner@example.com",
+}
+ENV = (*CONFIG, "AUTH_IAP_ALLOWED_DOMAINS", "AUTH_GOOGLE_CLIENT_ID")
+HEADER = iap_auth.ASSERTION_HEADER
+OMIT = object()
+
+
+@pytest.fixture(autouse=True)
+def clean_auth_env(monkeypatch):
+    for name in ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def db(tmp_path):
+    return AppDatabase(str(tmp_path / "app.db"), admin_password="existing-password")
+
+
+def make_client(db):
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware, db=db)
+    app.include_router(create_auth_router(db))
+
+    @app.get("/health")
+    @app.get("/mcp")
+    @app.get("/webhook/github")
+    @app.get("/assets/app.js")
+    def service_route():
+        return {"ok": True}
+
+    @app.post("/api/registry/token")
+    def registry_token():
+        return {"ok": True}
+
+    return TestClient(app, base_url=ORIGIN)
+
+
+def ec_key():
+    return ec.generate_private_key(ec.SECP256R1())
+
+
+def jwk_for(private_key, kid):
+    public = private_key.public_key()
+    if isinstance(public, ec.EllipticCurvePublicKey):
+        data = jwt.algorithms.ECAlgorithm.to_jwk(public, as_dict=True)
+    else:
+        data = jwt.algorithms.RSAAlgorithm.to_jwk(public, as_dict=True)
+    data["kid"] = kid
+    return jwt.PyJWK.from_dict(data)
+
+
+@pytest.fixture(scope="module")
+def signing_key():
+    return ec_key()
+
+
+class KeySet:
+    """A stub IAP key endpoint whose served keys a test can rotate."""
+
+    def __init__(self, keys):
+        self.keys = keys
+        self.fetches = 0
+
+    def __call__(self):
+        self.fetches += 1
+        return dict(self.keys), 3600
+
+
+@pytest.fixture
+def key_set(signing_key, monkeypatch):
+    served = KeySet({"iap-key": jwk_for(signing_key, "iap-key")})
+    keys = iap_auth.GoogleKeys(served, name="test-iap-keys")
+    monkeypatch.setattr(iap_auth, "_KEYS", keys)
+    yield served, keys
+    keys.stop()
+
+
+@pytest.fixture
+def iap_client(db, monkeypatch, key_set):
+    for key, value in CONFIG.items():
+        monkeypatch.setenv(key, value)
+    client = make_client(db)
+    key_set[1].start()
+    assert key_set[1].wait_loaded(5)
+    return client
+
+
+def assertion(key, kid="iap-key", algorithm="ES256", **overrides):
+    now = int(time.time())
+    claims = {
+        "iss": "https://cloud.google.com/iap",
+        "aud": AUDIENCE,
+        "sub": "accounts.google.com:1001",
+        "email": "Owner@Example.com",
+        "hd": "example.com",
+        "iat": now,
+        "exp": now + 600,
+        **overrides,
+    }
+    claims = {name: value for name, value in claims.items() if value is not OMIT}
+    return jwt.encode(claims, key, algorithm=algorithm, headers={"kid": kid})
+
+
+def me(client, token=None, **headers):
+    if token is not None:
+        headers[HEADER] = token
+    return client.get("/api/auth/me", headers=headers)
+
+
+def test_config_and_other_sign_ins_are_closed(iap_client):
+    assert iap_client.get("/api/auth/config").json() == {"provider": "iap", "configured": True}
+    credentials = {"username": "admin", "password": "existing-password"}
+    assert iap_client.post("/api/auth/login", json=credentials).status_code == 404
+    assert iap_client.post("/api/auth/google", json={"credential": "unused"}).status_code == 404
+    assert iap_client.post("/api/auth/google/nonce").status_code == 404
+
+
+def test_verified_assertion_signs_in_without_a_session(iap_client, db, signing_key):
+    response = me(iap_client, assertion(signing_key))
+    assert response.status_code == 200
+    assert response.json()["username"] == "owner@example.com"
+    assert response.json()["is_admin"] is True
+    assert "set-cookie" not in response.headers
+    member = me(
+        iap_client,
+        assertion(signing_key, sub="accounts.google.com:1002", email="member@example.com"),
+    )
+    assert member.status_code == 200
+    assert member.json()["is_admin"] is False
+    # Each request stands on its own assertion.
+    assert me(iap_client).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"aud": "/projects/123456789/global/backendServices/1"},
+        {"aud": OMIT},
+        {"iss": "https://accounts.google.com"},
+        {"iss": OMIT},
+        {"exp": int(time.time()) - 60},
+        {"exp": OMIT},
+        {"iat": OMIT},
+        {"iat": int(time.time()) + 3600},
+        {"sub": OMIT},
+        {"sub": "1001"},
+        {"sub": "securetoken.google.com/example-project:1001"},
+        {"sub": "accounts.google.com:"},
+        {"sub": 1001},
+        {"email": OMIT},
+        {"email": "not-an-email"},
+        {"email": "accounts.google.com:owner@example.com"},
+    ],
+)
+def test_invalid_claims_are_refused(iap_client, signing_key, overrides):
+    assert me(iap_client, assertion(signing_key, **overrides)).status_code == 401
+
+
+def test_wrong_signatures_and_algorithms_are_refused(iap_client, signing_key, key_set):
+    served, _ = key_set
+    assert me(iap_client, assertion(ec_key())).status_code == 401
+    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    assert me(iap_client, assertion(rsa_key, algorithm="RS256")).status_code == 401
+    unsigned = jwt.encode({"sub": "accounts.google.com:1001"}, "", algorithm="none")
+    assert me(iap_client, unsigned).status_code == 401
+    assert me(iap_client, "not-a-jwt").status_code == 401
+    # An unknown key id is refused from the cached set, without a fetch.
+    for _ in range(3):
+        assert me(iap_client, assertion(signing_key, kid="unknown")).status_code == 401
+    assert served.fetches == 1
+
+
+def test_key_rotation(iap_client, signing_key, key_set):
+    served, keys = key_set
+    rotated = ec_key()
+    served.keys = {"rotated": jwk_for(rotated, "rotated")}
+    keys.refresh()
+    assert me(iap_client, assertion(rotated, kid="rotated")).status_code == 200
+    assert me(iap_client, assertion(signing_key)).status_code == 401
+
+
+def test_keys_not_loaded_is_unavailable(db, signing_key, monkeypatch):
+    for key, value in CONFIG.items():
+        monkeypatch.setenv(key, value)
+
+    def fetch():
+        raise OSError("keys unavailable")
+
+    keys = iap_auth.GoogleKeys(fetch, name="test-iap-keys")
+    monkeypatch.setattr(iap_auth, "_KEYS", keys)
+    try:
+        assert me(make_client(db), assertion(signing_key)).status_code == 503
+    finally:
+        keys.stop()
+
+
+def test_cookies_and_unsigned_headers_never_substitute(iap_client, db, signing_key):
+    admin = db.authenticate("admin", "existing-password")
+    assert admin is not None
+    iap_client.cookies.set("mira_session", db.create_session(admin.id))
+    assert me(iap_client).status_code == 401
+    iap_client.cookies.set("mira_session", db.create_session(admin.id, google=True))
+    assert me(iap_client).status_code == 401
+    unsigned = {
+        "x-goog-authenticated-user-email": "accounts.google.com:owner@example.com",
+        "x-goog-authenticated-user-id": "accounts.google.com:1001",
+    }
+    assert me(iap_client, **unsigned).status_code == 401
+    # A valid assertion is the identity even when a cookie names someone else.
+    response = me(
+        iap_client,
+        assertion(signing_key, sub="accounts.google.com:1003", email="third@example.com"),
+    )
+    assert response.json()["username"] == "third@example.com"
+
+
+def test_machine_routes_and_assets_keep_their_own_authentication(iap_client):
+    for path in ("/health", "/mcp", "/webhook/github", "/assets/app.js"):
+        assert iap_client.get(path).status_code == 200
+    assert iap_client.post("/api/registry/token").status_code == 200
+    bearer = iap_client.get("/api/auth/me", headers={"Authorization": "Bearer unused"})
+    assert bearer.json() == {"error": "Bearer tokens are for /api/reviews only"}
+
+
+def test_existing_google_account_is_reused_and_conflicts_refused(iap_client, db, signing_key):
+    google = db.google_user("1001", "owner@example.com", False)
+    assert google is not None
+    response = me(iap_client, assertion(signing_key))
+    assert response.json()["id"] == google.id
+    # The same address presented by another Google account is refused.
+    other = assertion(signing_key, sub="accounts.google.com:2002")
+    response = me(iap_client, other)
+    assert response.status_code == 403
+    assert response.json()["error"] == "This email belongs to a different Google account"
+
+
+def test_unbound_password_account_binds_once(iap_client, db, signing_key):
+    existing = db.create_user("member@example.com", "password")
+    token = assertion(signing_key, sub="accounts.google.com:3003", email="member@example.com")
+    assert me(iap_client, token).json()["id"] == existing.id
+    renamed = assertion(signing_key, sub="accounts.google.com:3003", email="new@example.com")
+    assert me(iap_client, renamed).json()["id"] == existing.id
+
+
+def test_admin_list_changes_apply_on_the_next_request(iap_client, db, signing_key, monkeypatch):
+    assert me(iap_client, assertion(signing_key)).json()["is_admin"] is True
+    monkeypatch.setenv("AUTH_ADMIN_EMAILS", "someone@example.com")
+    client = make_client(db)
+    assert me(client, assertion(signing_key)).json()["is_admin"] is False
+    assert db.list_users()[-1].is_admin is False
+
+
+def test_logout_returns_the_iap_sign_out_url(iap_client, signing_key):
+    response = iap_client.post("/api/auth/logout", headers={HEADER: assertion(signing_key)})
+    assert response.json() == {"ok": True, "redirect": "/?gcp-iap-mode=CLEAR_LOGIN_COOKIE"}
+    assert iap_client.post("/api/auth/logout").status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("AUTH_IAP_AUDIENCE", ""),
+        ("AUTH_IAP_AUDIENCE", "12345-example.apps.googleusercontent.com"),
+        ("AUTH_IAP_AUDIENCE", "/projects/example/global/backendServices/1"),
+        ("AUTH_IAP_AUDIENCE", "/projects/1/global/backend services/1"),
+        ("AUTH_ADMIN_EMAILS", "owner"),
+        ("AUTH_IAP_ALLOWED_DOMAINS", "example.com"),
+    ],
+)
+def test_incomplete_settings_fail_closed(db, iap_client, signing_key, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    client = make_client(db)
+    assert client.get("/api/auth/config").json() == {"provider": "iap", "configured": False}
+    assert me(client, assertion(signing_key)).status_code == 503
+    assert client.get("/health").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "audience",
+    [
+        "/projects/123456789/apps/example-project",
+        "/projects/123456789/locations/us-central1/services/source",
+        "/projects/123456789/locations/us-central1/backendServices/42",
+    ],
+)
+def test_documented_audience_forms_are_accepted(monkeypatch, audience):
+    monkeypatch.setenv("AUTH_IAP_AUDIENCE", audience)
+    settings = iap_auth.IapSettings.load()
+    assert settings is not None and settings.audience == audience
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_iap_user_writes_at_most_once_per_interval(backend, tmp_path, monkeypatch):
+    with app_database(backend, str(tmp_path / "app.db")) as db:
+        first = db.iap_user("4004", "seen@example.com", False)
+        assert first is not None and first.last_login_at > 0
+        writes = []
+        original = db.google_user
+        monkeypatch.setattr(db, "google_user", lambda *a: writes.append(a) or original(*a))
+        again = db.iap_user("4004", "seen@example.com", False)
+        assert again is not None and again.id == first.id and writes == []
+        promoted = db.iap_user("4004", "seen@example.com", True)
+        assert promoted is not None and promoted.is_admin and len(writes) == 1
+        real_time = time.time
+        monkeypatch.setattr(
+            db_module.time, "time", lambda: real_time() + db_module.IAP_SEEN_SECONDS + 1
+        )
+        later = db.iap_user("4004", "seen@example.com", True)
+        assert later is not None and later.last_login_at > promoted.last_login_at
+        assert len(writes) == 2
+        assert db.iap_user("5005", "seen@example.com", False) is None
+
+
+def test_sources_and_docs_are_organization_neutral():
+    root = Path(__file__).resolve().parents[1]
+    for path in (root / "src/mira/dashboard/iap_auth.py", root / "docs/sign-in.md"):
+        content = path.read_text().lower()
+        assert "hickory" + ".ai" not in content
+        assert ".apps." + "googleusercontent.com" not in content

@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react"
 
-const API_BASE = import.meta.env.VITE_API_URL || ""
+import { apiFetch, loadAuthConfig, navigation, type AuthConfig } from "@/lib/api/http"
 
 export interface AuthUser {
   id: number
@@ -12,6 +12,8 @@ export interface AuthUser {
 interface AuthContextType {
   user: AuthUser | null
   loading: boolean
+  /** The deployment's sign-in provider, once known. */
+  provider: AuthConfig["provider"] | null
   login: (username: string, password: string) => Promise<string | null>
   loginWithGoogle: (credential: string, nonce: string) => Promise<string | null>
   logout: () => Promise<void>
@@ -40,9 +42,11 @@ function errorMessage(data: unknown): string {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null)
   const [loading, setLoading] = useState(true)
+  const [provider, setProvider] = useState<AuthConfig["provider"] | null>(null)
 
   useEffect(() => {
-    fetch(`${API_BASE}/api/auth/me`, { credentials: "include" })
+    void loadAuthConfig().then((config) => setProvider(config.provider))
+    apiFetch("/api/auth/me")
       .then((res) => {
         if (res.ok) return res.json()
         return null
@@ -53,14 +57,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           applyTheme(data.theme)
         }
       })
+      .catch(() => {})
       .finally(() => setLoading(false))
   }, [])
 
   const signIn = useCallback(async (route: string, body: object): Promise<string | null> => {
-    const res = await fetch(`${API_BASE}/api/auth/${route}`, {
+    const res = await apiFetch(`/api/auth/${route}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      credentials: "include",
       body: JSON.stringify(body),
     })
     const data = await res.json().catch(() => null)
@@ -79,15 +83,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   const logout = async () => {
-    await fetch(`${API_BASE}/api/auth/logout`, {
-      method: "POST",
-      credentials: "include",
-    })
+    const res = await apiFetch("/api/auth/logout", { method: "POST" })
+    const data: unknown = await res.json().catch(() => null)
+    const redirect = (data as { redirect?: unknown } | null)?.redirect
+    // Behind IAP only IAP can end the session: it clears this site's IAP
+    // sign-in and shows Google's account picker on the next visit.
+    if (typeof redirect === "string" && /^\/(?![/\\])/.test(redirect)) {
+      navigation.assign(redirect)
+      return
+    }
     setUser(null)
   }
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, loginWithGoogle, logout }}>
+    <AuthContext.Provider value={{ user, loading, provider, login, loginWithGoogle, logout }}>
       {children}
     </AuthContext.Provider>
   )
