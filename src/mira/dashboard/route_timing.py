@@ -44,6 +44,50 @@ def _skipped(path: str) -> bool:
     return path == "/health" or path == "/assets" or path.startswith("/assets/")
 
 
+_MAX_NESTING = 8
+
+
+def _template(route: Any) -> str | None:
+    template = getattr(route, "path", None)
+    return template if isinstance(template, str) and template else None
+
+
+def _child_routes(route: Any) -> Any:
+    """The routes inside a container route that has no path of its own.
+
+    Starlette's ``Mount("")`` lists them in ``routes``. Newer FastAPI wraps
+    each ``include_router`` in a pathless route that keeps them on its
+    ``original_router``.
+    """
+    routes = getattr(route, "routes", None)
+    if routes is None:
+        routes = getattr(getattr(route, "original_router", None), "routes", None)
+    return routes or ()
+
+
+def _match_in(routes: Any, scope: Scope, depth: int) -> tuple[Match, Any]:
+    """The best match in ``routes``: the first FULL, else the first PARTIAL.
+
+    A match on a pathless container counts only through a route inside it.
+    """
+    partial = None
+    for route in routes:
+        match, _ = route.matches(scope)
+        if match is Match.NONE:
+            continue
+        if _template(route) is None:
+            if depth >= _MAX_NESTING:
+                continue
+            match, route = _match_in(_child_routes(route), scope, depth + 1)
+            if route is None:
+                continue
+        if match is Match.FULL:
+            return match, route
+        if match is Match.PARTIAL and partial is None:
+            partial = route
+    return (Match.PARTIAL, partial) if partial is not None else (Match.NONE, None)
+
+
 def _match_route(scope: Scope) -> Any:
     """The app route this request matches, for a request answered before routing.
 
@@ -51,14 +95,7 @@ def _match_route(scope: Scope) -> Any:
     ``scope["route"]``; matching here keeps those requests on their template.
     """
     routes = getattr(getattr(scope.get("app"), "router", None), "routes", None) or ()
-    partial = None
-    for route in routes:
-        match, _ = route.matches(scope)
-        if match is Match.FULL:
-            return route
-        if match is Match.PARTIAL and partial is None:
-            partial = route
-    return partial
+    return _match_in(routes, scope, 0)[1]
 
 
 def route_template(scope: Scope) -> str:
@@ -69,8 +106,8 @@ def route_template(scope: Scope) -> str:
             route = _match_route(scope)
         except Exception:
             route = None
-    template = getattr(route, "path", None)
-    if not isinstance(template, str) or not template:
+    template = _template(route)
+    if template is None:
         return UNMATCHED
     if template == _SPA_TEMPLATE:
         return SPA_SHELL

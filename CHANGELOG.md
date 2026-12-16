@@ -229,6 +229,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A request refused at sign-in keeps its route name in the timing line
+  (HAI-15684).** Newer FastAPI wraps each included router in a route with no
+  path of its own, so a request answered before routing, such as a 401 from
+  sign-in, logged `route` as `unmatched`. The timing middleware now looks
+  inside such a route for the real one. A path no route matches is still
+  `unmatched`. The lockfile moves to FastAPI 0.168.1 and Starlette 1.10.0, the
+  versions the image already installs, so the tests run what production runs.
 - **Decision searches and reads by id answer within their budget (HAI-15663).**
   A word search now reads a word index (`registry_search_words`, migration 020)
   instead of scanning every decision's text. On a 40,000-decision synthetic

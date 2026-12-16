@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -23,15 +24,23 @@ async def _raw_get(app, path: str) -> tuple[int, bytes]:
     body = bytearray()
     status = {"code": 0}
     messages = [{"type": "http.request", "body": b"", "more_body": False}]
+    sent = asyncio.Event()
 
     async def receive():
-        return messages.pop(0)
+        # Like a real connection: after the request, wait until the response
+        # is sent, then report the disconnect (newer Starlette listens for it).
+        if messages:
+            return messages.pop(0)
+        await sent.wait()
+        return {"type": "http.disconnect"}
 
     async def send(message):
         if message["type"] == "http.response.start":
             status["code"] = message["status"]
         elif message["type"] == "http.response.body":
             body.extend(message.get("body", b""))
+            if not message.get("more_body", False):
+                sent.set()
 
     await app(scope, receive, send)
     return status["code"], bytes(body)
