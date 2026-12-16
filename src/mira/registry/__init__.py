@@ -181,6 +181,46 @@ def _classify_wording(registry: Any) -> None:
         logger.info("Decision wording classified: %s", counts)
 
 
+SEARCH_WORDS_INTERVAL_SECONDS = 60.0
+
+
+def _index_search_words(registry: Any) -> dict | None:
+    """Index decisions whose word-index rows are missing or stale (``search_words``)."""
+    if registry is None or not registry.db.can_write:
+        return None
+    from mira.registry import search_words
+
+    started = time.monotonic()
+    was_ready = search_words.ready(registry.db)
+    done = search_words.catch_up(registry.db)
+    if done.get("indexed") or not was_ready:
+        logger.info(
+            "Decision word index: %d indexed in %.1fs, %d decisions, %s",
+            done.get("indexed", 0),
+            time.monotonic() - started,
+            done.get("total", 0),
+            "more pending" if done.get("pending") else "complete",
+        )
+    return done
+
+
+async def _search_words_loop(interval: float = SEARCH_WORDS_INTERVAL_SECONDS) -> None:
+    """Keep the word index complete: rows copied or written by an older release."""
+    while True:
+        try:
+            registry = get_registry(create=False)
+            done = await asyncio.to_thread(_index_search_words, registry)
+            # A long backfill continues at once; a complete index waits.
+            if done and done.get("pending") and not done.get("locked"):
+                await asyncio.sleep(1.0)
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Decision word index pass failed: %s", exc)
+        await asyncio.sleep(interval)
+
+
 async def _split_after_startup(registry: Any) -> None:
     """The split's first pass, then the startup jobs again over the rows it copied."""
     if registry is None:
@@ -269,6 +309,14 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
     except Exception as exc:
         logger.warning("Refreshing registry confidence at startup failed: %s", exc)
     await asyncio.sleep(initial_delay)
+    search_words_task = asyncio.create_task(_search_words_loop())
+    search_words_task.add_done_callback(
+        lambda t: (
+            logger.warning("Decision word index stopped: %s", t.exception())
+            if not t.cancelled() and t.exception()
+            else None
+        )
+    )
     recheck_task = asyncio.create_task(_recheck_conflicts_loop())
     recheck_task.add_done_callback(
         lambda t: (
@@ -302,6 +350,7 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
             await asyncio.sleep(interval)
     finally:
         recheck_task.cancel()
+        search_words_task.cancel()
 
 
 def _known_repos() -> list[tuple[str, str, str]]:

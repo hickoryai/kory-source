@@ -1,0 +1,273 @@
+"""Decision searches and reads by id answer within a firm budget (HAI-15663).
+
+Word searches read the word index (``search_words``) instead of scanning every
+decision's text, and reads by id use their own pooled read connections, so
+neither waits on a write, an import or the agent network.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from contextlib import ExitStack
+
+import pytest
+
+from mira.registry import Actor, mcp, mcp_limits, search_words, set_registry
+from mira.registry.db import RegistryDB
+from mira.registry.service import Registry
+from tests import decision_search_corpus as corpus
+from tests import registry_policy as rp
+from tests.server_db import BACKENDS, fresh_database
+
+AGENT = Actor("agent", rp.READER_SUB, model="m")
+HUMAN = Actor("human", corpus.PERSON)
+# A production-sized corpus for the budget tests, in decisions.
+CORPUS_SIZE = 20_000
+SEARCH_BUDGET = 1.0
+TICKET_READ_BUDGET = 0.5
+ID_READ_BUDGET = 0.2
+LONG_QUERY = (
+    "decision searches and reads by id must return within a firm budget every time for agents"
+)
+
+
+def _registry(stack: ExitStack, backend: str, tmp_path) -> Registry:
+    connection = (
+        {"path": str(tmp_path / "registry.db")}
+        if backend == "sqlite"
+        else {"url": stack.enter_context(fresh_database(backend))}
+    )
+    reg = Registry(RegistryDB(**connection))
+    stack.callback(reg.db.close)
+    set_registry(reg)
+    stack.callback(set_registry, None)
+    stack.enter_context(rp.policy())
+    return reg
+
+
+def _search(query: str, **extra) -> list[str]:
+    result = asyncio.run(mcp.call_tool("search_decisions", {"query": query, **extra}, AGENT))
+    return [row["id"] for row in result["items"]]
+
+
+def _scanned(reg: Registry, monkeypatch, query: str, **extra) -> list[str]:
+    """The same search with the word index switched off: the former scan."""
+    with monkeypatch.context() as patch:
+        patch.setattr(search_words, "ready", lambda db: False)
+        return _search(query, **extra)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_fresh_registry_searches_the_word_index_with_the_same_results(
+    backend, tmp_path, monkeypatch
+):
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+        assert search_words.ready(reg.db)
+        corpus.seed(reg, fillers=300)
+        for query, _key in corpus.QUERIES:
+            indexed = _search(query, limit=10)
+            assert indexed == _scanned(reg, monkeypatch, query, limit=10), query
+        assert _search(LONG_QUERY, limit=10)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_write_reindexes_its_words_in_the_same_transaction(backend, tmp_path):
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+        corpus.seed(reg, fillers=20)
+        record_id = reg.db.execute(
+            "SELECT id FROM registry_decisions WHERE wording_source = 'bot_steering' "
+            "ORDER BY id LIMIT 1"
+        )[0][0]
+        record = reg.get(record_id)
+        old_word = corpus.filler(1)[0][0].split()[0].lower()
+        record.update(
+            title="Ship quarterly zeppelins",
+            summary="Zeppelins ship each quarter.",
+            body="Zeppelins ship each quarter.",
+            plain_title="Ship quarterly zeppelins",
+            plain_summary="Zeppelins ship each quarter.",
+        )
+        with reg.db.transaction():
+            reg._write(record)
+        assert _search("quarterly zeppelins") == [record_id]
+        words = {
+            row[0]
+            for row in reg.db.execute(
+                f"SELECT word FROM {search_words.WORDS} WHERE object_id = ?", (record_id,)
+            )
+        }
+        assert words == {"ship", "quarterly", "zeppelins", "each", "quarter"}
+        assert old_word not in words
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_words_only_in_text_the_viewer_may_not_read_never_match(backend, tmp_path):
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+        with reg.db.transaction():
+            row = reg._blank("decision", HUMAN)
+            row.update(
+                title="Quokka rollout stays private",
+                summary="Typed by a person.",
+                body="Typed by a person.",
+                plain_title="Rollout plan is private",
+                plain_summary="A person's plan for a rollout.",
+                wording_source="hand_typed",
+                typed_by=corpus.PERSON,
+                author_kind="human",
+                authority_tier="explicit_human",
+            )
+            reg._write(row, insert=True)
+        assert _search("quokka") == []
+        assert _search("rollout private") == [row["id"]]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_the_registry_jobs_index_rows_written_without_the_index(backend, tmp_path):
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+        ids = corpus.seed(reg, fillers=50)
+        # As after the table split or an older release's writes: no index rows.
+        reg.db.execute(f"DELETE FROM {search_words.WORDS}")
+        reg.db.execute(f"DELETE FROM {search_words.DOCS}")
+        reg.db.execute("DELETE FROM registry_split_state WHERE name = ?", (search_words.READY,))
+        search_words._ready_cache.clear()
+        assert not search_words.ready(reg.db)
+        # Until the backfill completes, searches scan as before.
+        assert ids["release"] in _search("audit image")
+        done = search_words.catch_up(reg.db)
+        assert done["indexed"] >= len(ids)
+        assert not done["pending"]
+        assert search_words.ready(reg.db)
+        assert ids["release"] in _search("audit image")
+        # A row whose updated_at moved is indexed again by the next pass.
+        reg.db.execute(
+            "UPDATE registry_decisions SET plain_title = ?, updated_at = updated_at + 1 "
+            "WHERE id = ?",
+            ("Zebra crossings get a release audit", ids["release"]),
+        )
+        assert search_words.pending(reg.db, 10) == [ids["release"]]
+        assert search_words.catch_up(reg.db)["indexed"] == 1
+        assert ids["release"] in _search("zebra")
+
+
+def test_word_ranges_hold_exactly_the_words_with_that_prefix():
+    low, high = search_words.word_range("time")
+    words = ["tim", "time", "timeout", "time9", "timf", "timezzzz", "timea"]
+    assert [w for w in words if low <= w <= high] == [
+        "time",
+        "timeout",
+        "time9",
+        "timezzzz",
+        "timea",
+    ]
+    parts = search_words.word_parts("Fix Timeout", "a b", "timeout x", "Plain fix", "")
+    assert parts["timeout"] == (2, 0)
+    assert parts["fix"] == (2, 2)
+    assert parts["x"] == (1, 0)
+
+
+# ── budgets on a production-sized corpus ─────────────────────────────
+
+
+@pytest.fixture(scope="module")
+def big(tmp_path_factory):
+    path = tmp_path_factory.mktemp("budget") / "registry.db"
+    reg = Registry(RegistryDB(path=str(path)))
+    with rp.policy():
+        ids = corpus.seed(reg, fillers=CORPUS_SIZE)
+    yield reg, ids
+    reg.db.close()
+
+
+@pytest.fixture
+def big_reg(big):
+    reg, ids = big
+    set_registry(reg)
+    with rp.policy():
+        yield reg, ids
+    set_registry(None)
+
+
+def _worst(seconds_of, runs: int = 3) -> float:
+    worst = 0.0
+    for _ in range(runs):
+        started = time.perf_counter()
+        seconds_of()
+        worst = max(worst, time.perf_counter() - started)
+    return worst
+
+
+def test_a_twelve_word_search_answers_within_its_budget(big_reg):
+    reg, ids = big_reg
+    assert reg.db.execute("SELECT COUNT(*) FROM registry_decisions")[0][0] >= CORPUS_SIZE
+    assert len(LONG_QUERY.split()) >= 12
+    assert _worst(lambda: _search(LONG_QUERY, limit=10)) < SEARCH_BUDGET
+
+
+def test_a_ticket_filtered_read_answers_within_its_budget(big_reg):
+    def read():
+        result = asyncio.run(mcp.call_tool("get_live_decisions", {"tickets": ["ENG-1"]}, AGENT))
+        assert result["groups"] or result.get("history") is not None
+
+    assert _worst(read) < TICKET_READ_BUDGET
+
+
+def test_a_read_of_ten_ids_answers_within_its_budget(big_reg):
+    _, ids = big_reg
+    wanted = list(ids.values())[:10]
+
+    def read():
+        result = asyncio.run(mcp.call_tool("get_live_decisions", {"ids": wanted}, AGENT))
+        assert result["omitted_count"] == 0
+
+    assert _worst(read) < ID_READ_BUDGET
+
+
+def test_a_read_by_id_does_not_wait_for_a_write_holding_the_registry_connection(big_reg):
+    reg, ids = big_reg
+    holding = threading.Event()
+    release = threading.Event()
+
+    def writer():
+        with reg.db.transaction():
+            holding.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        assert holding.wait(5)
+        started = time.perf_counter()
+        result = asyncio.run(mcp.call_tool("get_live_decisions", {"ids": [ids["release"]]}, AGENT))
+        assert time.perf_counter() - started < ID_READ_BUDGET
+        assert result["omitted_count"] == 0
+    finally:
+        release.set()
+        thread.join()
+
+
+def test_decision_reads_never_wait_for_heavy_call_slots(big_reg, monkeypatch):
+    _, ids = big_reg
+    monkeypatch.setenv(mcp_limits.MAX_HEAVY_CALLS_ENV, "1")
+    monkeypatch.setattr(mcp_limits, "heavy_slots", mcp_limits.HeavySlots())
+    assert mcp_limits.heavy_slots.try_acquire()
+    try:
+        for name, args in (
+            ("search_decisions", {"query": "audit image"}),
+            ("get_live_decisions", {"ids": [ids["release"]]}),
+        ):
+            message = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+            reply = asyncio.run(mcp.handle_message(message, AGENT))
+            assert reply["result"]["isError"] is False, reply
+    finally:
+        mcp_limits.heavy_slots.release()

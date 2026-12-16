@@ -149,13 +149,17 @@ async def test_cancelling_the_caller_keeps_its_slot_until_the_read_finishes(reg,
         return {"items": []}
 
     monkeypatch.setattr(mcp, "_call_tool", slow_read)
-    caller = asyncio.create_task(handle_message(_call("search_decisions", {}), AGENT))
+    caller = asyncio.create_task(
+        handle_message(_call("get_context", {"repo": "acme/widgets", "paths": []}), AGENT)
+    )
     await asyncio.wait_for(started.wait(), timeout=5)
     caller.cancel()
     with pytest.raises(asyncio.CancelledError):
         await caller
     try:
-        reply = await handle_message(_call("search_decisions", {}), AGENT)
+        reply = await handle_message(
+            _call("get_context", {"repo": "acme/widgets", "paths": []}), AGENT
+        )
         assert "Kory Source is busy" in _text(reply)
     finally:
         finish.set()
@@ -163,5 +167,5 @@ async def test_cancelling_the_caller_keeps_its_slot_until_the_read_finishes(reg,
     async with asyncio.timeout(5):
         while mcp_limits.heavy_slots.in_flight:
             await asyncio.sleep(0)
-    reply = await handle_message(_call("search_decisions", {}), AGENT)
+    reply = await handle_message(_call("get_context", {"repo": "acme/widgets", "paths": []}), AGENT)
     assert reply["result"]["isError"] is False
