@@ -24,14 +24,16 @@ logger = logging.getLogger(__name__)
 Judge = Callable[[dict, dict], Awaitable[dict]]
 
 MAX_CANDIDATES = 8
-# Production worker judgments took p50 11.3 s, p95 15.0 s, p99 19.3 s and at
-# most 24.8 s (404 answered calls, 2026-12-15 12:00Z to 2026-12-16 01:30Z). The
-# old 8 s budget fit 30 of them. A write waits at most WRITE_JUDGE_TIMEOUT_SECONDS
-# for one candidate, which fits p95 inside the 20 s write deadline. The
-# background recheck waits RECHECK_JUDGE_TIMEOUT_SECONDS, about twice p99. The
-# seat call itself always gets the recheck budget, so a worker that answers
-# after a write stopped waiting still lands its answer for the recheck to reuse.
-WRITE_JUDGE_TIMEOUT_SECONDS = 15
+# A decision write never waits on a seat model turn. Production
+# worker judgments took p50 11.3 s, p95 15.0 s, p99 19.3 s and at most 24.8 s
+# (404 answered calls, 2026-12-15 12:00Z to 2026-12-16 01:30Z), and a write must
+# return well under 3 s. A write gives an in-process judge at most
+# WRITE_JUDGE_TIMEOUT_SECONDS in total, and hands seat judges (worker or server)
+# to the background recheck without calling them. The recheck waits
+# RECHECK_JUDGE_TIMEOUT_SECONDS per judgment, about twice p99. Its seat call
+# gets the same budget, so a worker that answers after the recheck stopped
+# waiting still lands its answer for the next pass to reuse.
+WRITE_JUDGE_TIMEOUT_SECONDS = 1.5
 RECHECK_JUDGE_TIMEOUT_SECONDS = 45
 SEAT_JUDGE_TIMEOUT_SECONDS = RECHECK_JUDGE_TIMEOUT_SECONDS
 _WORKER_FLAG = "MIRA_REGISTRY_WORKER_CONFLICT_CHECKS"
@@ -274,6 +276,21 @@ def judge_for_write(judge: Judge) -> Judge:
     if judge is requester_judge() and job_llm.get() is None:
         return _WORKER_WRITE_JUDGE if _worker_checks_enabled() else _SERVER_WRITE_JUDGE
     return judge
+
+
+def defers_from_write(judge: Judge) -> bool:
+    """Whether a write hands this judge's work to the background recheck.
+
+    Seat judges (the review worker queue or the local server seat) take a full
+    model turn, far longer than a write may wait, so a write never calls them.
+    A seat the recheck cannot reach (switched off or not configured) stays on
+    the write path, where it fails at once with its reason instead of leaving
+    the record pending forever.
+    """
+    return judge_for_write(judge) in (
+        _WORKER_WRITE_JUDGE,
+        _SERVER_WRITE_JUDGE,
+    ) and background_judging_enabled(judge)
 
 
 def background_judging_enabled(judge: Judge | None) -> bool:

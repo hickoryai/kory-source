@@ -222,14 +222,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **Decision conflict checks wait long enough for the review worker to answer.**
-  Worker judgments took 11 s at the median and up to 25 s, but each one was cut
-  off at 8 s. Only about 7% reached a verdict, and the background re-check used
-  the same 8 s limit, so it never finished either. A decision write now waits
-  up to 15 s for one judgment, still inside its 20 s write limit. The re-check
-  waits up to 45 s. A worker answer that arrives after a write stopped waiting
-  is now stored instead of refused with `409`, and the re-check reuses it rather
-  than asking the model again.
+- **A decision write never waits on the conflict judge (HAI-15659).** Worker
+  judgments take 11 s at the median and up to 25 s, but a write cut each one off
+  at 8 s, so only about 7% reached a verdict and writes took up to 20 s. A write
+  now returns within 2 s. It does not call a seat judge at all: it saves
+  `conflict_check: pending` with reason `queued` and wakes the background
+  recheck, which judges the record within seconds and records any conflict on
+  the decision. An in-process judge gets 1.5 s, and what it cannot finish is
+  queued the same way. The recheck takes queued records first and waits up to
+  45 s per judgment. A worker answer that arrives after the recheck stopped
+  waiting is kept instead of refused with `409`, and the next pass reuses it.
+  Read the decision again, or check the new `pending_checks` list in
+  `session_conflicts`, to see the verdict.
 
 - **Decision authors read as a name, never a session id (HAI-15623).** A
   person's record from a session-history import now names the session's

@@ -138,10 +138,10 @@ def test_cap_and_lookup_hold_with_ten_thousand_human_records(reg):
     elapsed = time.monotonic() - started
     assert len(ranked) == MAX_CANDIDATES and remainder == 0
     assert ranked[0]["id"] == human_id
-    assert elapsed < svc._WRITE_CHECK_SECONDS / 4
+    assert elapsed < svc.WRITE_JUDGE_TIMEOUT_SECONDS
 
 
-async def test_a_slow_lookup_ends_partial_and_never_blocks_the_write(reg, monkeypatch):
+async def test_a_slow_lookup_is_queued_and_never_blocks_the_write(reg, monkeypatch):
     _human(reg)
     monkeypatch.setattr(svc, "_WRITE_CHECK_SECONDS", 0.3)
     monkeypatch.setattr(svc, "_WRITE_CHECK_SAVE_SECONDS", 0.1)
@@ -161,4 +161,5 @@ async def test_a_slow_lookup_ends_partial_and_never_blocks_the_write(reg, monkey
         reg.put_object(dict(CONTRADICTS), AGENT, access=rp.reader()), timeout=5
     )
     assert result["object"]["status"] == "recorded"
-    assert result["object"]["conflict_check"] in {"partial", "not_run"}
+    assert result["object"]["conflict_check"] == "pending"
+    assert result["conflict_check_reason"] == "queued"

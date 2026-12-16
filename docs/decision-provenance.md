@@ -187,22 +187,32 @@ review. The worker receives only public decision wording.
 Deployments that use a local server seat can enable
 `MIRA_REGISTRY_SERVER_CONFLICT_CHECKS=1` alongside
 `MIRA_REVIEW_API_SERVER_EXECUTION=1`. Worker mode takes precedence when enabled.
-Each write checks up to eight candidates, one at a time, with an eight-second
-budget per call and a twenty-second budget for the full check, including
-database work. The write-time judge admits up to two simultaneous calls per
-process and skips additional calls immediately. Standalone seat calls have no
-retries. Service logs record call count, outcome and duration.
+A decision write never waits on a seat model turn. When the worker or a
+reachable server seat is the judge, the write does not call it: it saves
+`conflict_check: pending` with reason `queued` and wakes the background
+recheck, which judges the record within seconds and records any conflict on
+it. A judge that runs in-process (a configured review provider other than
+Kory, or a running review job's seat) gets 1.5 seconds in total; what it does
+not finish is queued the same way. The whole write-time check, including
+candidate lookup and the save, ends within two seconds. Each check covers up to
+eight candidates, one at a time. The write-time judge admits up to two
+simultaneous calls per process and skips additional calls immediately.
+Standalone seat calls have no retries. Service logs record call count, outcome
+and duration.
 Decision writes and their conflict-check database work run on two dedicated
 threads, leaving the HTTP event loop and the shared thread pool available
 to unrelated requests while a write waits for the database.
 
-`put_decision` stores the decision and returns any completed judgments.
+`put_decision` stores the decision and returns at once with any completed
+judgments. A caller that needs the verdict reads the decision again (its
+`conflicts` and `conflict_check`) or calls `session_conflicts`, whose
+`pending_checks` lists the session's records still being judged.
 Capacity skips return `capacity_exhausted`, and the server-seat switch returns
 `disabled` when it prevents a check. A skip before the first judgment saves
 `conflict_check: not_run` and leaves merge realization at `merged` when no
 other conflict is open. A skip after a completed judgment saves `partial`
-and leaves merge realization at `merged_with_conflict`. Reaching the full
-check deadline returns `partial` with `timeout`. Reaching the per-write
+and leaves merge realization at `merged_with_conflict`. Running out of the
+write's budget returns `pending` with `queued`. Reaching the per-write
 candidate limit returns `partial` with `candidate_limit`.
 Checks that stop on a failure return `no_model_available`, `timeout`,
 `unreadable_answer` or `judge_error` in `conflict_check_reason`. A check that
@@ -213,10 +223,14 @@ The reason is stored with the record in `registry_decisions.conflict_check_reaso
 
 ### Background conflict recheck
 
-Every 5 minutes, starting after the registry jobs' startup delay, a background pass
-judges again the live decisions whose check is `not_run`, `partial` or `failed` for
-`capacity_exhausted`, `timeout`, `no_model_available`, `judge_error` or
-`unreadable_answer`, oldest first, up to 20 per pass. It never retries `disabled` or
+A background pass runs every 5 minutes, starting after the registry jobs' startup
+delay, as soon as a write queues its check, and again 5 seconds after a pass that
+yielded. It judges the live decisions whose check is `pending` with `queued`, then
+those whose check is `not_run`, `partial` or `failed` for `capacity_exhausted`,
+`timeout`, `no_model_available`, `judge_error` or `unreadable_answer`, oldest
+first within each group, up to 20 per pass. Each judgment may take 45 seconds,
+about twice the measured worker p99. A worker answer that arrives after the pass
+stopped waiting is kept, and the next pass reuses it instead of asking again. It never retries `disabled` or
 `candidate_limit`, because those would end the same way again. Rows saved before
 reasons were stored have an empty reason. They are retried once and then keep the
 reason that retry saves.

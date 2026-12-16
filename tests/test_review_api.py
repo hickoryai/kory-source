@@ -1025,7 +1025,9 @@ async def test_put_decision_conflict_check_outside_review_job(
         "non_string_clause": ["Use the upper shelf"],
     }
     if mode == "deadline":
-        monkeypatch.setattr("mira.registry.service.WRITE_JUDGE_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr("mira.registry.service.RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    # A reachable seat is judged by the background recheck, never by the write.
+    deferred = mode not in {"server_disabled", "checks_disabled"}
 
     class LocalSeat:
         async def complete(self, body, timeout):
@@ -1111,9 +1113,21 @@ async def test_put_decision_conflict_check_outside_review_job(
 
     assert not response["result"]["isError"]
     result = response["result"]["structuredContent"]
-    assert result["conflict_check"] == expected
-    candidates, _ = registry.conflict_candidates(registry.get(result["object"]["id"]))
+    record_id = result["object"]["id"]
+    candidates, _ = registry.conflict_candidates(registry.get(record_id))
     assert protected["id"] in {candidate["id"] for candidate in candidates}
+    assert result["conflicts"] == []
+    if deferred:
+        assert result["conflict_check"] == "pending"
+        assert result["conflict_check_reason"] == "queued"
+        assert result["judgments"] == []
+        assert prompts == []
+        await registry.recheck_conflicts()
+    else:
+        assert result["conflict_check_reason"] == reason
+    stored = registry.detail(record_id)
+    assert stored["conflict_check"] == expected
+    assert registry.conflict_check_reason(record_id) == (reason or "")
     assert env["relay_calls"] == []
     if mode in {"server", "error", "router_timeout", "deadline", "bad_answer"} or (
         mode in invalid_clauses
@@ -1124,24 +1138,17 @@ async def test_put_decision_conflict_check_outside_review_job(
         assert protected["id"] not in prompt
     else:
         assert prompts == []
+    links = registry.relationships(record_id, direction="out", type="conflicts_with")
     if mode == "server":
-        assert result["conflicts"][0]["existing_id"] == old["object"]["id"]
-        assert result["conflicts"][0]["relation"] == "reverses"
-        assert result["conflicts"][0]["existing_title"] == "Use the upper shelf"
-        assert result["judgments"][0]["existing_title"] == "Use the upper shelf"
-        assert private_words not in json.dumps(response["result"])
-        assert "conflict_check_reason" not in result
+        # A later read shows the recheck's verdict on the decision.
+        (link,) = links
+        assert link["target_id"] == old["object"]["id"]
+        assert link["relation"] == "reverses"
+        (conflict,) = stored["conflicts"]
+        assert conflict["target_id"] == old["object"]["id"]
+        assert private_words not in json.dumps(stored["conflicts"])
     else:
-        assert result["conflicts"] == []
-        assert result["conflict_check_reason"] == reason
-        if mode in invalid_clauses:
-            assert result["judgments"] == []
-            assert (
-                registry.relationships(
-                    result["object"]["id"], direction="out", type="conflicts_with"
-                )
-                == []
-            )
+        assert links == []
 
 
 @pytest.mark.parametrize("slow_step", ["judge", "candidate_lookup"])
@@ -1203,8 +1210,9 @@ async def test_put_decision_bounds_the_whole_conflict_check(env, monkeypatch, sl
     assert not reply["result"]["isError"]
     result = reply["result"]["structuredContent"]
     record_id = result["object"]["id"]
-    assert result["conflict_check"] == registry.get(record_id)["conflict_check"] == "partial"
-    assert result["conflict_check_reason"] == "timeout"
+    # What the write could not judge in time waits for the background recheck.
+    assert result["conflict_check"] == registry.get(record_id)["conflict_check"] == "pending"
+    assert result["conflict_check_reason"] == "queued"
     links = registry.relationships(record_id, direction="out", type="conflicts_with")
     if slow_step == "judge":
         assert len(calls) == 2
@@ -1536,15 +1544,23 @@ async def test_standalone_decision_uses_review_worker_with_default_model_config(
             ),
         }
 
-    write = asyncio.create_task(
-        reg.put_object({**base, "title": "Use the lower shelf"}, Actor("agent", "example-agent"))
+    started = time.monotonic()
+    result = await reg.put_object(
+        {**base, "title": "Use the lower shelf"}, Actor("agent", "example-agent")
     )
+    # The write never waits on the worker: the recheck judges it.
+    assert time.monotonic() - started < 2
+    assert result["conflict_check"] == "pending"
+    assert result["conflict_check_reason"] == "queued"
+    assert store.work_for_request("") == []
+    record_id = result["object"]["id"]
+    recheck = asyncio.create_task(reg.recheck_conflicts())
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="https://testserver"
         ) as client:
             async with asyncio.timeout(3):
-                while not write.done():
+                while not recheck.done():
                     response = await client.post("/api/auto-review/work", json={}, headers=headers)
                     if response.status_code == 204:
                         await asyncio.sleep(0.01)
@@ -1555,17 +1571,20 @@ async def test_standalone_decision_uses_review_worker_with_default_model_config(
                         client, "https://testserver", complete, item, "example-worker"
                     )
                     break
-            result = await write
-            assert result["conflict_check"] == "done"
+            counts = await recheck
+            assert counts["judged"] == 1
             assert response.status_code == 200
             assert store.get_work(item["work_id"]) is None
     finally:
-        if not write.done():
-            write.cancel()
-            await asyncio.gather(write, return_exceptions=True)
+        if not recheck.done():
+            recheck.cancel()
+            await asyncio.gather(recheck, return_exceptions=True)
     assert env["relay_calls"] == []
-    assert result["conflicts"][0]["existing_id"] == old["object"]["id"]
-    assert result["conflicts"][0]["relation"] == "reverses"
+    stored = reg.detail(record_id)
+    assert stored["conflict_check"] == "done"
+    (conflict,) = stored["conflicts"]
+    assert conflict["target_id"] == old["object"]["id"]
+    assert conflict["relation"] == "reverses"
     assert "Registry conflict judge failed" not in caplog.text
 
 
