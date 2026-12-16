@@ -281,6 +281,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   including review-worker work polls, failed with HTTP 500 until a restart.
   The next request now opens a fresh connection. The read, write and
   contributor helpers that used the raw connection also reconnect now.
+- **Session import no longer stores Kory Code's own prompts as the owner's words (HAI-15672).**
+  A user event that opens with `[kory-code]`, after any `[router: ...]`
+  headers, is agent text even when the transcript logged it `origin: human`:
+  a coordinator re-brief, a plan approval or a change request. In a change
+  request the owner's own words stay theirs, and `reattribute` lists them in
+  `kept_human` with rule `owner_relayed`. A `[Kory Code]` restart message with a
+  person's card answers, and a `[kory-code]` tag later in a person's text, stay
+  the person's. `reattribute` relabels records an older import stored from
+  these prompts.
 - **Session import no longer stores relay prompts as a person's words (HAI-15520).**
   A prompt that opens with `[planner-handoff]`, after any `[router: ...]`
   headers, is agent text even when the transcript logged it `origin: human`,

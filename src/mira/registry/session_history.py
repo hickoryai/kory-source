@@ -450,7 +450,20 @@ def _answer_choice(entry: Any, raw: bytes) -> str:
 # can follow one, so a header alone never makes a prompt the relay's.
 _ROUTER_HEADERS = re.compile(r"\A(?:\s*\[router:[^\]\n]*\])*\s*")
 # Prompts only the relay writes. The relay logged some of them ``origin: human``.
-RELAY_DIRECTIVES = ("[planner-handoff]",)
+# Kory Code appends its own ``[kory-code]`` notes after a person's text, so a
+# prompt that opens with the tag is the relay's: a coordinator brief, a plan
+# approval or a change request. Its ``[Kory Code]`` restart message,
+# which carries a person's card answers, is a different tag and stays theirs.
+RELAY_DIRECTIVES = ("[planner-handoff]", "[kory-code]")
+# A change request quotes the owner's own words between this opening and closing.
+_OWNER_RELAY_OPEN = "[kory-code] The owner asked for changes to your plan before you build:\n\n"
+_OWNER_RELAY_CLOSE = "\n\nRevise the plan, report it again with `POST /api/agent/report`"
+
+
+def _directive_body(content: str) -> int:
+    """The offset of the text after any leading router headers."""
+    headers = _ROUTER_HEADERS.match(content)
+    return headers.end() if headers else 0
 
 
 def relay_directive(content: str) -> bool:
@@ -459,9 +472,20 @@ def relay_directive(content: str) -> bool:
     Only a prompt that opens with a relay directive tag, after any router
     headers, counts. A tag later in the text, which a person can quote, does not.
     """
-    headers = _ROUTER_HEADERS.match(content)
-    body = content[headers.end() :] if headers else content
-    return body.startswith(RELAY_DIRECTIVES)
+    return content.startswith(RELAY_DIRECTIVES, _directive_body(content))
+
+
+def owner_relayed(content: str) -> tuple[int, int] | None:
+    """The span of the owner's own words a relay change request passes on, if any.
+
+    Offsets are into ``content``. The relay writes the text around them.
+    """
+    start = _directive_body(content)
+    if not content.startswith(_OWNER_RELAY_OPEN, start):
+        return None
+    start += len(_OWNER_RELAY_OPEN)
+    end = content.rfind(_OWNER_RELAY_CLOSE)
+    return (start, end) if end > start else None
 
 
 @dataclass(frozen=True)
@@ -616,17 +640,25 @@ class BundleFile:
             0, len(text), text, "user", "recorded structured answer", extractor_name=IMPORTER
         )
 
-    def author(self, span: EventSpan | None) -> Attribution:
+    def author(
+        self, span: EventSpan | None, start: int | None = None, end: int | None = None
+    ) -> Attribution:
+        """The author of a quote at ``start:end`` inside ``span``.
+
+        Without the quote's offsets, the author of the whole event.
+        """
         author = Attribution("decision_author", self.revision.evidence_id)
         if span:
+            content = self.revision.original_text[span.start : span.end]
             if span.kind == "text":
                 author.set("actor_kind", "bot", "stated", pointer="event.type")
             elif self.meta.get("spawned") and span is self._first_user_span():
                 # The spawning agent wrote this brief, whatever its origin tag says.
                 author.set("actor_kind", "automation", "stated", pointer="meta.spawned")
-            elif span.kind == "user" and relay_directive(
-                self.revision.original_text[span.start : span.end]
-            ):
+            elif span.kind == "user" and self._owner_relayed(span, content, start, end):
+                # The owner's own words, passed on inside a relay change request.
+                author.set("actor_kind", "human", "stated", pointer="event.owner_relayed")
+            elif span.kind == "user" and relay_directive(content):
                 # The relay wrote this prompt, whatever its origin tag says.
                 author.set("actor_kind", "automation", "stated", pointer="event.relay_directive")
             elif span.origin in ("human", "relay"):
@@ -636,6 +668,14 @@ class BundleFile:
                 author.set("occurred_at", span.timestamp, "stated", pointer="event.ts")
         self._session_fields(author, include_model=bool(span and span.kind == "text"))
         return author
+
+    @staticmethod
+    def _owner_relayed(span: EventSpan, content: str, start: int | None, end: int | None) -> bool:
+        """Whether the quote lies wholly inside owner words a change request passes on."""
+        words = owner_relayed(content)
+        if words is None or start is None or end is None:
+            return False
+        return span.start + words[0] <= start < end <= span.start + words[1]
 
     def _first_user_span(self) -> EventSpan | None:
         return next((span for span in self.spans if span.kind == "user"), None)
@@ -1002,7 +1042,7 @@ class SessionHistoryImporter:
             )
             if file.spans and span is None:
                 raise QuoteMismatch("quote must lie within one transcript event")
-            author = file.author(span)
+            author = file.author(span, candidate.start, candidate.end)
             if author.values.get("actor_kind") == "human" and self.user:
                 # A person's words in a session are its owner's: the admitted subject.
                 author.set("original_identity", self.user, "stated", pointer="manifest.user")

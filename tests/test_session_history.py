@@ -965,7 +965,7 @@ def test_old_child_brief_logged_as_human_imports_as_agent_text(setup):
     assert (row["author_kind"], row["authority_tier"]) == ("agent", "agent_authored")
 
 
-def _origin_only_author(self, span):
+def _origin_only_author(self, span, start=None, end=None):
     """The author rule before HAI-15048 and HAI-15520: the origin tag alone."""
     from mira.registry.attribution import Attribution
 
@@ -1406,3 +1406,104 @@ def test_reattribute_reports_the_reason_from_the_copy_that_got_furthest(
     assert out["unverified"] == [{"id": row["id"], "reason": "rule_unknown"}]
     assert (out["counts"]["records_checked"], out["counts"]["records_unverified"]) == (1, 1)
     assert (out["AFFECTED_ROWS"], row["author_kind"]) == (0, "human")
+
+
+# Synthetic copies of the prompts Kory Code writes into a child session (HAI-15672).
+PLAN_APPROVED = (
+    "[router: phase=implementation]\n"
+    "[kory-code] Your plan is approved. Implement it now, as reported. "
+    "When the PR is pushed, report again with the PR URL.\n\n"
+    "We decided the approved plan is binding."
+)
+CHANGE_REQUEST = (
+    "[router: phase=planning]\n"
+    "[kory-code] The owner asked for changes to your plan before you build:\n\n"
+    "We decided the export stays weekly.\n\n"
+    "Revise the plan, report it again with `POST /api/agent/report`, and end your turn. "
+    "Do not edit files until the owner approves.\n\n"
+    "We decided the revision note is binding."
+)
+RESTART_ANSWER = (
+    "[router: phase=planning]\n"
+    "[Kory Code] You asked this question before Kory Code restarted. The restart ended "
+    "that question, so the answer arrives as this message instead.\n\n"
+    "We decided the sample rows are copied."
+)
+KORY_CODE_EVENTS = [
+    {
+        "type": "user",
+        "origin": "human",
+        "content": "[kory-code] Authority. Your ticket body.\n\nWe decided the brief is binding.",
+    },
+    {"type": "text", "content": "Plan reported."},
+    {"type": "user", "origin": "human", "content": "We decided the owner typed this."},
+    {"type": "user", "origin": "human", "content": PLAN_APPROVED},
+    {"type": "user", "origin": "human", "content": CHANGE_REQUEST},
+    {"type": "user", "origin": "human", "content": RESTART_ANSWER},
+    {
+        "type": "user",
+        "origin": "human",
+        "content": "We decided a quoted [kory-code] tag stays mine.",
+    },
+    {
+        "type": "user",
+        "origin": "human",
+        "content": "[kory-code] Authority. The coordinator re-briefs you.\n\n"
+        "We decided the re-brief is binding.",
+    },
+]
+KORY_CODE_KINDS = {
+    "We decided the brief is binding.": "agent",
+    "We decided the owner typed this.": "human",
+    "We decided the approved plan is binding.": "agent",
+    "We decided the export stays weekly.": "human",
+    "We decided the revision note is binding.": "agent",
+    "We decided the sample rows are copied.": "human",
+    "We decided a quoted [kory-code] tag stays mine.": "human",
+    "We decided the re-brief is binding.": "agent",
+}
+
+
+def test_kory_code_relay_prompts_are_agent_text_but_relayed_owner_words_stay_theirs(setup):
+    """HAI-15672: a later prompt that opens with ``[kory-code]`` is the relay's."""
+    tmp_path, _, registry, sources, transcript, _ = setup
+    _write_events(transcript, KORY_CODE_EVENTS, spawnedBy="parent-session")
+    _importer(registry, _bundle(tmp_path / "b", sources), OpeningClassifier()).run(apply=True)
+    kinds = {body: row["author_kind"] for body, row in _decisions(registry).items()}
+    assert kinds == KORY_CODE_KINDS
+    owner = _decisions(registry)["We decided the export stays weekly."]
+    assert owner["authority_tier"] == "explicit_human"
+
+
+def test_owner_relayed_span_needs_the_whole_template():
+    from mira.registry.session_history import owner_relayed
+
+    start, end = owner_relayed(CHANGE_REQUEST)
+    assert CHANGE_REQUEST[start:end] == "We decided the export stays weekly."
+    # Without the relay's closing line, nothing is the owner's.
+    assert owner_relayed(CHANGE_REQUEST.split("\n\nRevise")[0]) is None
+    assert owner_relayed("We decided [kory-code] The owner asked for changes.") is None
+
+
+def test_reattribute_relabels_kory_code_prompts_and_keeps_relayed_owner_words(setup, monkeypatch):
+    """HAI-15672: an older import stored ``[kory-code]`` prompts as the owner's words."""
+    from mira.registry.session_history import BundleFile
+
+    tmp_path, _, registry, sources, transcript, _ = setup
+    _write_events(transcript, KORY_CODE_EVENTS, spawnedBy="parent-session")
+    with monkeypatch.context() as patch:
+        patch.setattr(BundleFile, "author", _origin_only_author)
+        _importer(registry, _bundle(tmp_path / "old", sources), OpeningClassifier()).run(apply=True)
+    assert {row["author_kind"] for row in _decisions(registry).values()} == {"human"}
+
+    bundle = _bundle(tmp_path / "new", sources)
+    dry = _reattribute(registry, bundle)
+    assert dict(dry["by_rule"]) == {"spawn_brief": 1, "relay_directive": 3}
+    kept = {row["rule"] for row in dry["kept_human"]}
+    assert kept == {"human_origin", "owner_relayed"}
+    assert dry["counts"]["records_kept_human"] == 4
+
+    _reattribute(registry, bundle, apply=True)
+    kinds = {body: row["author_kind"] for body, row in _decisions(registry).items()}
+    assert kinds == KORY_CODE_KINDS
+    assert _reattribute(registry, bundle)["AFFECTED_ROWS"] == 0
