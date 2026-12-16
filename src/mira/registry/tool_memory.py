@@ -57,6 +57,11 @@ class ToolCall:
     others: list[str] = field(default_factory=list)
 
 
+def in_flight() -> list[str]:
+    """The MCP tools running right now."""
+    return sorted(_in_flight.values())
+
+
 @contextlib.contextmanager
 def measured(name: str) -> Iterator[ToolCall]:
     """Log one tool call's time, response size and memory when it ends."""

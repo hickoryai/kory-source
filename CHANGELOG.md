@@ -258,6 +258,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A source question no longer stalls every other call (HAI-15663).** In
+  production on 2026-12-16, `ask_source_question` about a large PR ran its
+  database work on the HTTP event loop for 89-260 s and grew memory by up to
+  3.8 GiB. Every request on the instance waited, and slow requests finished in
+  bursts of 70-110 when it returned. Question work now runs on its own pool of
+  two threads, inside a 25 s budget that ends in `insufficient_evidence` and
+  names the stage it stopped at. At most 200 prior decisions are judged per
+  question; a larger set is named in `limits`. Import coverage is read only for
+  the asked repository. Each question logs its time per stage. The remaining
+  synchronous MCP writes (supersede, links, conflict resolution, work and
+  evidence updates) also left the event loop.
+- **A retried `put_decision` returns the stored record.** A write with the same
+  kind, session, source and quote as a stored one returns that record with
+  `existing: true` and runs no second conflict check (migration 021). Writes
+  without a quote are unchanged. Records stored before this release keep their
+  duplicates.
+- **A blocked event loop is logged.** A probe warns with the delay and the MCP
+  tools in flight whenever the loop answers more than 1 s late.
+
 - **A request refused at sign-in keeps its route name in the timing line
   (HAI-15684).** Newer FastAPI wraps each included router in a route with no
   path of its own, so a request answered before routing, such as a 401 from

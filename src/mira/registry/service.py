@@ -210,6 +210,20 @@ async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
     )
 
 
+def _write_key(kind: str, fields: dict, obj: dict) -> str:
+    """The idempotency key of a claim write, or ``""`` when it quotes nothing.
+
+    The same kind, session, source and quote is the same write retried: the
+    client that timed out on the first call never saw its answer.
+    """
+    quote = str(fields.get("quote") or "").strip()
+    if not quote:
+        return ""
+    source = str(fields.get("source") or fields.get("source_url") or "").strip()
+    value = [kind, str(obj.get("session") or "").strip(), source, quote]
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def _check_status(reason: str, judged: bool, remainder: int) -> tuple[str, str]:
     """The saved ``conflict_check`` and its reason after a judge run."""
     if reason == QUEUED:
@@ -1433,11 +1447,18 @@ class Registry:
             obj, ignored, existing = await _decision_db_call(
                 self._record_object, kind, fields, actor, evidence, access
             )
-            obj, judgments, check_reason = await self.check_conflicts(obj, actor, access=access)
+            judgments: list[dict]
+            if existing:
+                # A retry of a stored write: its check already ran or is queued.
+                judgments, check_reason = [], ""
+            else:
+                obj, judgments, check_reason = await self.check_conflicts(obj, actor, access=access)
         else:
-            obj, ignored, existing = self._record_object(kind, fields, actor, evidence, access)
+            obj, ignored, existing = await _decision_db_call(
+                self._record_object, kind, fields, actor, evidence, access
+            )
             if not existing:
-                obj = self.get(obj["id"])
+                obj = await _decision_db_call(self.get, obj["id"])
             judgments, check_reason = [], ""
         result = {
             "object": obj,
@@ -1502,6 +1523,38 @@ class Registry:
             raise RegistryError(f"a {kind} needs both session and branch")
         if obj["basis"] not in _CALLER_BASES:
             raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
+        key = _write_key(kind, fields, obj) if kind in CLAIM_KINDS else ""
+        if not key:
+            return self._store_new(kind, fields, actor, evidence, access, obj), ignored, False
+        # The connection lock serializes this block, so two retries of one
+        # write cannot both miss the key.
+        with self.db.transaction():
+            rows = self.db.execute(
+                "SELECT object_id FROM registry_write_keys WHERE key_sha256 = ?", (key,)
+            )
+            prior = self._get_direct(rows[0][0]) if rows else None
+            if prior is not None:
+                return prior, ignored, True
+            stored_obj = self._store_new(kind, fields, actor, evidence, access, obj)
+            self.db.execute(
+                "INSERT INTO registry_write_keys (key_sha256, object_id, created_at) "
+                "VALUES (?, ?, ?) ON CONFLICT (key_sha256) DO UPDATE SET "
+                "object_id = excluded.object_id, created_at = excluded.created_at",
+                (key, stored_obj["id"], time.time()),
+            )
+        return stored_obj, ignored, False
+
+    def _store_new(
+        self,
+        kind: str,
+        fields: dict,
+        actor: Actor,
+        evidence: Evidence | None,
+        access: AccessContext | None,
+        obj: dict,
+    ) -> dict:
+        from mira.registry import plain_text
+
         said = None
         if kind in CLAIM_KINDS:
             obj["conflict_check"] = "pending"
@@ -1537,7 +1590,7 @@ class Registry:
         self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
         for anchor in fields.get("anchors") or []:
             self.link_anchor(obj["id"], anchor, actor)
-        return obj, ignored, False
+        return obj
 
     def _validate(self, obj: dict) -> None:
         if not str(obj["title"]).strip():

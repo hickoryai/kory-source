@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from types import SimpleNamespace
 
@@ -10,7 +12,8 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from mira.registry import Actor, set_registry
+from mira import loop_lag
+from mira.registry import Actor, questions, set_registry
 from mira.registry.access import AccessDenied
 from mira.registry.attribution import github_account
 from mira.registry.db import RegistryDB
@@ -19,6 +22,7 @@ from mira.registry.provenance import ProvenanceStore, SourceRevision
 from mira.registry.questions import (
     CitationError,
     QuestionService,
+    QuestionTimeout,
     changed_files,
     render_narrative,
     validate_citations,
@@ -842,3 +846,101 @@ async def test_a_source_question_reports_the_agent_record_as_an_agents(reg, worl
     assert _finding(out, world["D"])["decision"]["status"] == "recorded"
     # It overrides nothing: only a person's call can.
     assert out["verdict"] == "no_supported_override_found"
+
+
+# ── the event loop (HAI-15663) ─────────────────────────────────────────
+# Production, 2026-12-16 05:15-05:45Z: questions about a large PR ran their
+# synchronous database work on the HTTP event loop for 89-260 s. Every other
+# request on the instance waited, and slow requests finished in bursts of
+# 70-110 when the question returned.
+
+
+async def _max_lag(task: asyncio.Future, interval: float = 0.02) -> float:
+    """The longest the loop was late while ``task`` ran."""
+    worst = 0.0
+    while not task.done():
+        started = time.monotonic()
+        await asyncio.sleep(interval)
+        worst = max(worst, time.monotonic() - started - interval)
+    return worst
+
+
+async def test_a_slow_pr_question_leaves_the_loop_free(reg, world, monkeypatch):
+    real = QuestionService._explain_snapshot
+
+    def slow(self, *args, **kwargs):
+        time.sleep(0.6)  # blocking database work, as on a large PR
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(QuestionService, "_explain_snapshot", slow)
+    task = asyncio.ensure_future(_explain(reg))
+    lag = await _max_lag(task)
+    out = await task
+    assert out["kind"] == "pr_decisions" and out["findings"]
+    assert lag < 0.2
+
+
+async def test_a_slow_history_question_leaves_the_loop_free(reg, world, monkeypatch):
+    real = QuestionService.decision_history
+
+    def slow(self, *args, **kwargs):
+        time.sleep(0.6)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(QuestionService, "decision_history", slow)
+    svc = QuestionService(reg, snapshot=snapshot())
+    task = asyncio.ensure_future(svc.ask("why?", rp.reader(), repo=REPO, paths=["src/app/auth.py"]))
+    lag = await _max_lag(task)
+    out = await task
+    assert out["kind"] == "decision_history"
+    assert lag < 0.2
+
+
+async def test_a_question_past_its_budget_is_insufficient_evidence(reg, world, monkeypatch):
+    def stuck(self, *args, **kwargs):
+        raise QuestionTimeout("graph")
+
+    monkeypatch.setattr(QuestionService, "_explain_snapshot", stuck)
+    out = await _explain(reg)
+    assert out["verdict"] == "insufficient_evidence"
+    assert "budget at graph" in out["limits"][0]
+
+
+async def test_a_snapshot_past_the_budget_is_insufficient_evidence(reg, world, monkeypatch):
+    monkeypatch.setattr(questions, "QUESTION_SECONDS", 0.05)
+
+    async def slow_snapshot(repo, number):
+        await asyncio.sleep(1)
+
+    out = await _explain(reg, snap=slow_snapshot)
+    assert out["verdict"] == "insufficient_evidence"
+    assert "budget at snapshot" in out["limits"][0]
+
+
+async def test_the_budget_stops_judging_and_names_the_stage(reg, world, monkeypatch):
+    monkeypatch.setattr(questions, "QUESTION_SECONDS", 0.0)
+    out = await _explain(reg)
+    assert out["verdict"] == "insufficient_evidence"
+    assert "budget at" in out["limits"][0]
+
+
+async def test_more_prior_decisions_than_the_cap_are_named_in_limits(reg, world, monkeypatch):
+    monkeypatch.setattr(questions, "MAX_START_DECISIONS", 0)
+    out = await _explain(reg)
+    assert out["findings"] == []
+    assert any("only 0 were examined" in limit for limit in out["limits"])
+    assert out["verdict"] == "insufficient_evidence"
+
+
+async def test_the_loop_probe_names_the_tools_in_flight(caplog, monkeypatch):
+    monkeypatch.setattr(loop_lag.tool_memory, "in_flight", lambda: ["ask_source_question"])
+    caplog.set_level(logging.WARNING, logger="mira.loop_lag")
+    probe = asyncio.ensure_future(loop_lag.watch(interval=0.01, warn=0.1))
+    await asyncio.sleep(0.05)
+    time.sleep(0.3)  # the loop is blocked
+    await asyncio.sleep(0.05)
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+    [record] = [r for r in caplog.records if "Event loop blocked" in r.getMessage()]
+    assert "ask_source_question" in record.getMessage()

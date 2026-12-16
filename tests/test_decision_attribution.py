@@ -496,3 +496,63 @@ def test_an_imported_claim_takes_the_author_its_source_states(reg):
     reg.import_items("linear", [agent_item], importer)
     obj = reg.by_source("linear", "ex-claim-1")
     assert (obj["author_kind"], obj["authority_tier"]) == ("agent", "agent_authored")
+
+
+# ── retried writes (HAI-15663) ─────────────────────────────────────────
+# Production, 2026-12-16: clients timed out at 30 s on writes the server then
+# stored, and their retries stored a second copy (dec_d542b70872a4 and
+# dec_9f0839ebf37d). A write is the same write when its kind, session, source
+# and quote match.
+
+SOURCE = f"session:{CHILD}#in-1"
+
+
+async def _put(reg: Registry, actor: Actor = AGENT, **extra) -> dict:
+    fields = claim(quote=OWNER_WORDS, source=SOURCE, **extra)
+    return await reg.put_object(fields, actor, access=rp.reader())
+
+
+def _count(reg: Registry) -> int:
+    return reg.db.execute("SELECT COUNT(*) FROM registry_decisions")[0][0]
+
+
+async def test_a_retried_write_returns_the_first_record(reg):
+    first = await _put(reg)
+    again = await _put(reg)
+    assert again["object"]["id"] == first["object"]["id"]
+    assert again["existing"] is True and "existing" not in first
+    assert again["conflict_check"] == first["object"]["conflict_check"]
+    assert _count(reg) == 1
+
+
+async def test_concurrent_retries_store_one_record(reg):
+    results = await asyncio.gather(*(_put(reg) for _ in range(4)))
+    assert len({r["object"]["id"] for r in results}) == 1
+    assert _count(reg) == 1
+
+
+async def test_a_different_quote_source_or_session_is_a_new_write(reg):
+    base = await _put(reg)
+    other_quote = await reg.put_object(
+        claim(quote="A different quote entirely.", source=SOURCE), AGENT, access=rp.reader()
+    )
+    other_source = await _put(reg, source_url="https://example.test/other")
+    other_session = await _put(reg, session="child-0002")
+    ids = {r["object"]["id"] for r in (base, other_quote, other_session)}
+    assert len(ids) == 3
+    # source wins over source_url in the key, so this one is the same write.
+    assert other_source["object"]["id"] == base["object"]["id"]
+
+
+async def test_a_write_without_a_quote_is_never_deduplicated(reg):
+    fields = claim()
+    first = await reg.put_object(fields, AGENT, access=rp.reader())
+    second = await reg.put_object(claim(), AGENT, access=rp.reader())
+    assert first["object"]["id"] != second["object"]["id"]
+    assert _count(reg) == 2
+
+
+def test_the_write_key_migration_is_packaged():
+    from mira.registry.migrations import available
+
+    assert any(m.name == "write_keys" for m in available())
