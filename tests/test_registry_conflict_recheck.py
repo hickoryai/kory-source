@@ -140,27 +140,43 @@ async def test_recheck_yields_to_foreground_work(db, busy):
     assert reg.get(new_id)["conflict_check"] == "done"
 
 
-async def test_recheck_yields_between_judgments_and_saves_nothing(db):
-    reg, judge, _ = await _registry(db)
-    await reg.put_object({**FIELDS, "scope": "org", "title": "Each shelf holds widgets."}, PERSON)
-    new_id = await _skipped_write(reg)
+@pytest.mark.parametrize("busy", ["write", "search"])
+async def test_recheck_saves_an_admitted_record_before_yielding(db, busy):
+    """HAI-15659: foreground work mid-record no longer discards that record's verdicts."""
+    reg, judge, old_id = await _registry(db)
+    other = await reg.put_object(
+        {**FIELDS, "scope": "org", "title": "Each shelf holds widgets."}, PERSON
+    )
+    first_id = await _skipped_write(reg)
+    second_id = await _skipped_write(reg, "Only the top shelf is painted.")
     judge.calls.clear()
     original = judge.__call__
+    slots = registry_service._write_judge_slots if busy == "write" else mcp._search_slots
 
-    async def write_starts_during_first(new, existing):
+    async def foreground_starts_during_first(new, existing):
         if not judge.calls:
-            assert registry_service._write_judge_slots.acquire(blocking=False)
+            assert slots.acquire(blocking=False)
         return await original(new, existing)
 
-    reg.judge = write_starts_during_first
+    reg.judge = foreground_starts_during_first
     try:
         counts = await reg.recheck_conflicts()
     finally:
-        registry_service._write_judge_slots.release()
-    assert len(judge.calls) == 1
-    assert counts["yielded"] is True
-    assert reg.get(new_id)["conflict_check"] == "not_run"
-    assert reg.relationships(new_id, direction="out", type="conflicts_with") == []
+        slots.release()
+
+    # The admitted record was judged against every candidate and saved.
+    assert {call[1] for call in judge.calls} == {old_id, other["object"]["id"]}
+    assert {call[0] for call in judge.calls} == {first_id}
+    assert reg.get(first_id)["conflict_check"] == "done"
+    links = reg.relationships(first_id, direction="out", type="conflicts_with")
+    assert [link["target_id"] for link in links] == [old_id]
+    # The next record waited for the next pass.
+    assert counts == {"pending": 2, "judged": 1, "still_pending": 0, "yielded": True}
+    assert reg.get(second_id)["conflict_check"] == "not_run"
+    assert registry_service._write_judge_slots._value == 2
+
+    await reg.recheck_conflicts()
+    assert reg.get(second_id)["conflict_check"] == "done"
 
 
 @pytest.mark.parametrize("reason", ["disabled", "candidate_limit"])

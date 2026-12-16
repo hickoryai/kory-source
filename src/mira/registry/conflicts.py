@@ -31,9 +31,11 @@ MAX_CANDIDATES = 8
 # WRITE_JUDGE_TIMEOUT_SECONDS in total, and hands seat judges (worker or server)
 # to the background recheck without calling them. The recheck waits
 # RECHECK_JUDGE_TIMEOUT_SECONDS per judgment, about twice p99. Its seat call
-# stays open SEAT_JUDGE_TIMEOUT_SECONDS, longer than that, so a worker that
-# answers after the recheck stopped waiting still lands its answer for the next
-# pass to reuse.
+# must be claimed within SEAT_JUDGE_TIMEOUT_SECONDS of being queued, and the
+# claiming worker then has SEAT_JUDGE_TIMEOUT_SECONDS from its claim to answer
+# (see ``AutoReviewStore.claim_work``). So a worker that answers after the
+# recheck stopped waiting, even after a wait in the queue, still lands its
+# answer for the next pass to reuse.
 WRITE_JUDGE_TIMEOUT_SECONDS = 1.5
 RECHECK_JUDGE_TIMEOUT_SECONDS = 45
 SEAT_JUDGE_TIMEOUT_SECONDS = RECHECK_JUDGE_TIMEOUT_SECONDS + 15

@@ -1293,11 +1293,31 @@ class AutoReviewStore:
                 work = AutoReviewWork(*row)
                 # The conditional write is the claim. A racing worker's write
                 # changes no row, and that worker moves to the next call.
+                # A standalone call (a conflict judgment) must be claimed inside
+                # its admission window, ``timeout_seconds`` from creation. A
+                # claim made in that window gives the worker the full
+                # ``timeout_seconds`` from the claim to answer, so time spent
+                # queued never eats into the model turn. A takeover after the
+                # admission window keeps the deadline it has, which bounds
+                # every call at twice its timeout.
                 cur.execute(
-                    "UPDATE auto_review_work SET claim_owner = ?, claim_expires_at = ? "
+                    "UPDATE auto_review_work SET claim_owner = ?, claim_expires_at = ?, "
+                    "deadline_at = CASE WHEN request_id = '' "
+                    "AND created_at + timeout_seconds >= ? "
+                    "AND deadline_at < ? + timeout_seconds "
+                    "THEN ? + timeout_seconds ELSE deadline_at END "
                     "WHERE id = ? AND state = 'pending' "
                     "AND (claim_owner = '' OR claim_owner = ? OR claim_expires_at < ?)",
-                    (worker, current + lease_seconds, work.id, worker, current),
+                    (
+                        worker,
+                        current + lease_seconds,
+                        current,
+                        current,
+                        current,
+                        work.id,
+                        worker,
+                        current,
+                    ),
                 )
                 if cur.rowcount != 1:
                     skipped.append(work.id)
@@ -1334,8 +1354,10 @@ class AutoReviewStore:
     ) -> bool:
         """Record one answer if the item is still pending and in time.
 
-        A claimed call takes an answer only from the worker that holds the
-        claim. A worker whose lease lapsed and was taken over is refused.
+        "In time" is the deadline the claim set: for a standalone call, the
+        claim time plus ``timeout_seconds``. A claimed call takes an answer only
+        from the worker that holds the claim. A worker whose lease lapsed and
+        was taken over is refused, and so is a second answer to the same call.
         A failed call releases its head, so the retry can go to any worker.
         """
         worker = worker or LEGACY_WORKER
