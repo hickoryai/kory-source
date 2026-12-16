@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import threading
 import time
 from types import SimpleNamespace
 
@@ -10,7 +13,8 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from mira.registry import Actor, set_registry
+from mira import loop_lag
+from mira.registry import Actor, mcp, questions, set_registry
 from mira.registry.access import AccessDenied
 from mira.registry.attribution import github_account
 from mira.registry.db import RegistryDB
@@ -19,6 +23,7 @@ from mira.registry.provenance import ProvenanceStore, SourceRevision
 from mira.registry.questions import (
     CitationError,
     QuestionService,
+    QuestionTimeout,
     changed_files,
     render_narrative,
     validate_citations,
@@ -289,6 +294,14 @@ async def test_incomplete_import_coverage_forbids_a_global_no_override(reg, worl
     out = await _explain(reg)
     assert out["verdict"] == "insufficient_evidence"
     assert any("not complete" in limit for limit in out["limits"])
+
+
+async def test_partial_coverage_preserves_findings_without_a_complete_verdict(reg, world):
+    reg.supersede(world["N"], world["D"], HUMAN, rp.reader())
+    reg.db.execute("UPDATE registry_import_runs SET status = 'incomplete'")
+    out = await _explain(reg)
+    assert out["verdict"] == "insufficient_evidence"
+    assert _finding(out, world["D"])["verdict"] == "confirmed_supersession"
 
 
 async def test_renamed_file_matches_the_old_anchor(reg, world):
@@ -660,7 +673,9 @@ async def test_legacy_decided_by_alone_is_not_approval_proof(reg, world):
 
 async def test_as_of_commit_is_reported_unsupported_not_echoed_as_proof(reg, world):
     svc = QuestionService(reg, snapshot=snapshot())
-    out = svc.decision_history(REPO, ["src/app/auth.py"], [], rp.reader(), as_of_commit="abc123")
+    out = await svc.ask(
+        "why?", rp.reader(), repo=REPO, paths=["src/app/auth.py"], as_of_commit="abc123"
+    )
     assert out["verdict"] == "insufficient_evidence"
     assert out["as_of_supported"] is False
     assert "not supported" in out["limits"][0]
@@ -842,3 +857,157 @@ async def test_a_source_question_reports_the_agent_record_as_an_agents(reg, worl
     assert _finding(out, world["D"])["decision"]["status"] == "recorded"
     # It overrides nothing: only a person's call can.
     assert out["verdict"] == "no_supported_override_found"
+
+
+# ── the event loop (HAI-15663) ─────────────────────────────────────────
+
+
+async def _max_lag(task: asyncio.Future, interval: float = 0.02) -> float:
+    """The longest the loop was late while ``task`` ran."""
+    worst = 0.0
+    while not task.done():
+        started = time.monotonic()
+        await asyncio.sleep(interval)
+        worst = max(worst, time.monotonic() - started - interval)
+    return worst
+
+
+async def test_a_slow_pr_question_leaves_the_loop_free(reg, world, monkeypatch):
+    real = QuestionService._explain_snapshot
+
+    def slow(self, *args, **kwargs):
+        time.sleep(0.6)  # blocking database work, as on a large PR
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(QuestionService, "_explain_snapshot", slow)
+    task = asyncio.ensure_future(_explain(reg))
+    lag = await _max_lag(task)
+    out = await task
+    assert out["kind"] == "pr_decisions" and out["findings"]
+    assert lag < 0.2
+
+
+async def test_a_slow_history_question_leaves_the_loop_free(reg, world, monkeypatch):
+    real = QuestionService.decision_history
+
+    def slow(self, *args, **kwargs):
+        time.sleep(0.6)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(QuestionService, "decision_history", slow)
+    svc = QuestionService(reg, snapshot=snapshot())
+    task = asyncio.ensure_future(svc.ask("why?", rp.reader(), repo=REPO, paths=["src/app/auth.py"]))
+    lag = await _max_lag(task)
+    out = await task
+    assert out["kind"] == "decision_history"
+    assert lag < 0.2
+
+
+async def test_a_question_past_its_budget_is_insufficient_evidence(reg, world, monkeypatch):
+    def stuck(self, *args, **kwargs):
+        raise QuestionTimeout("graph")
+
+    monkeypatch.setattr(QuestionService, "_explain_snapshot", stuck)
+    out = await _explain(reg)
+    assert out["verdict"] == "insufficient_evidence"
+    assert "budget at graph" in out["limits"][0]
+
+
+async def test_blocked_question_workers_do_not_delay_decision_reads(
+    reg, world, monkeypatch, caplog
+):
+    monkeypatch.setattr(questions, "QUESTION_SECONDS", 0.5)
+    loop = asyncio.get_running_loop()
+    arrived = asyncio.Queue()
+    release = threading.Event()
+    late_failures = asyncio.Queue()
+    warn = questions.logger.warning
+    record = reg.get(world["D"])
+    record["plain_title"] = "Session expiration policy"
+    reg._write(record)
+
+    def blocked(reader, *_args, **_kwargs):
+        loop.call_soon_threadsafe(arrived.put_nowait, reader.db)
+        assert release.wait(5)
+        raise RuntimeError("synthetic failure after the question deadline")
+
+    def record_warning(*args, **kwargs):
+        warn(*args, **kwargs)
+        if kwargs.get("exc_info"):
+            loop.call_soon_threadsafe(late_failures.put_nowait, None)
+
+    monkeypatch.setattr(questions, "walk", blocked)
+    monkeypatch.setattr(questions.logger, "warning", record_warning)
+    access = rp.reader()
+    svc = QuestionService(reg, snapshot=snapshot())
+    pr = asyncio.create_task(_explain(reg))
+    history = asyncio.create_task(svc.ask("why?", access, repo=REPO, paths=["src/app/auth.py"]))
+    try:
+        readers = [await asyncio.wait_for(arrived.get(), 2) for _ in range(2)]
+        assert len(set(readers)) == 2
+        assert all(reader is not reg.db and not reader.can_write for reader in readers)
+        pr_answer, history_answer = await asyncio.wait_for(asyncio.gather(pr, history), 1)
+        for answer in (pr_answer, history_answer):
+            assert answer["verdict"] == "insufficient_evidence"
+            assert "budget at graph" in answer["limits"][0]
+            assert not answer["citations"]
+
+        extra = await _explain(reg)
+        assert extra["verdict"] == "insufficient_evidence"
+        assert "workers are busy" in extra["limits"][0]
+
+        actor = Actor("human", rp.READER_SUB)
+        page, by_id = await asyncio.gather(
+            mcp._bounded_decision_search(
+                reg, {"query": "expiration"}, actor, access, grouped=False
+            ),
+            mcp._bounded_id_read(reg, {"ids": [world["D"]]}, actor, access),
+        )
+        assert any(item["id"] == world["D"] for item in page.payload["items"])
+        assert by_id.payload["omitted_count"] == 0
+    finally:
+        release.set()
+        await asyncio.gather(pr, history, return_exceptions=True)
+    for _ in range(2):
+        await asyncio.wait_for(late_failures.get(), 2)
+    assert "RuntimeError: synthetic failure after the question deadline" in caplog.text
+
+
+async def test_a_snapshot_past_the_budget_is_insufficient_evidence(reg, world, monkeypatch):
+    monkeypatch.setattr(questions, "QUESTION_SECONDS", 0.05)
+
+    async def slow_snapshot(repo, number):
+        await asyncio.sleep(1)
+
+    out = await _explain(reg, snap=slow_snapshot)
+    assert out["verdict"] == "insufficient_evidence"
+    assert "budget at snapshot" in out["limits"][0]
+
+
+async def test_the_budget_stops_judging_and_names_the_stage(reg, world, monkeypatch):
+    monkeypatch.setattr(questions, "QUESTION_SECONDS", 0.0)
+    out = await _explain(reg)
+    assert out["verdict"] == "insufficient_evidence"
+    assert "budget at" in out["limits"][0]
+
+
+async def test_more_prior_decisions_than_the_cap_are_named_in_limits(reg, world, monkeypatch):
+    monkeypatch.setattr(questions, "MAX_START_DECISIONS", 0)
+    out = await _explain(reg)
+    assert out["findings"] == []
+    assert any("only 0 were examined" in limit for limit in out["limits"])
+    assert out["verdict"] == "insufficient_evidence"
+
+
+async def test_the_loop_probe_names_the_tools_in_flight(caplog, monkeypatch):
+    monkeypatch.setattr(loop_lag.tool_memory, "in_flight", lambda: ["ask_source_question"])
+    caplog.set_level(logging.WARNING, logger="mira.loop_lag")
+    probe = asyncio.ensure_future(loop_lag.watch(interval=0.01, warn=0.1))
+    await asyncio.sleep(0.05)
+    time.sleep(0.3)  # the loop is blocked
+    await asyncio.sleep(0.05)
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+    [record] = [r for r in caplog.records if "Event loop blocked" in r.getMessage()]
+    assert "ask_source_question" in record.getMessage()

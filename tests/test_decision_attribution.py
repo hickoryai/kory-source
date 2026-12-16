@@ -9,12 +9,14 @@ import asyncio
 import hashlib
 import json
 import time
+from contextlib import ExitStack
 
 import jwt
 import pytest
 
 from mira.registry import Actor, set_registry
 from mira.registry import attribution as attr
+from mira.registry.access import DENIED
 from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import (
     CLAIM,
@@ -24,10 +26,12 @@ from mira.registry.decision_evidence import (
     quoted_spans,
     trusted_evidence,
 )
+from mira.registry.model import NotFound
 from mira.registry.prompt import registry_rule
 from mira.registry.provenance import ProvenanceStore, SourceRevision
 from mira.registry.service import Registry
 from tests import registry_policy as rp
+from tests.server_db import BACKENDS, fresh_database
 
 REPO = "example/widget"
 AGENT = Actor("agent", "child-session-token", "model-x")
@@ -496,3 +500,124 @@ def test_an_imported_claim_takes_the_author_its_source_states(reg):
     reg.import_items("linear", [agent_item], importer)
     obj = reg.by_source("linear", "ex-claim-1")
     assert (obj["author_kind"], obj["authority_tier"]) == ("agent", "agent_authored")
+
+
+# ── retried writes (HAI-15663) ─────────────────────────────────────────
+SOURCE = f"session:{CHILD}#in-1"
+
+
+async def _put(reg: Registry, actor: Actor = AGENT, **extra) -> dict:
+    fields = claim(quote=OWNER_WORDS, source=SOURCE, **extra)
+    return await reg.put_object(fields, actor, access=rp.reader())
+
+
+def _count(reg: Registry) -> int:
+    return reg.db.execute("SELECT COUNT(*) FROM registry_decisions")[0][0]
+
+
+async def test_a_retried_write_returns_the_first_record(reg):
+    first = await _put(reg)
+    again = await _put(reg)
+    assert again["object"]["id"] == first["object"]["id"]
+    assert again["existing"] is True and "existing" not in first
+    assert again["conflict_check"] == first["object"]["conflict_check"]
+    assert _count(reg) == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_concurrent_retries_store_one_record(backend, tmp_path):
+    with ExitStack() as stack:
+        connection = (
+            {"path": str(tmp_path / "registry.db")}
+            if backend == "sqlite"
+            else {"url": stack.enter_context(fresh_database(backend))}
+        )
+        stack.enter_context(rp.policy())
+        first = Registry(RegistryDB(**connection))
+        stack.callback(first.db.close)
+        other = Registry(RegistryDB(**connection))
+        stack.callback(other.db.close)
+        results = await asyncio.gather(_put(first), _put(other), _put(first), _put(other))
+        assert len({r["object"]["id"] for r in results}) == 1
+        assert _count(first) == 1
+
+
+async def test_a_retry_must_still_be_visible_to_the_writer(reg):
+    first = await _put(reg)
+    object_id = first["object"]["id"]
+    reg.db.execute(
+        "UPDATE registry_decisions SET corpus_id = ? WHERE id = ?", (rp.CORPUS, object_id)
+    )
+    with pytest.raises(NotFound):
+        await reg.put_object(claim(quote=OWNER_WORDS, source=SOURCE), AGENT, access=DENIED)
+    retry = await _put(reg)
+    assert retry["existing"] and retry["object"]["id"] == object_id
+    assert _count(reg) == 1
+
+
+async def test_spoofed_session_and_source_cannot_replay_another_writers_record(reg):
+    first = await _put(reg)
+    other_actor = Actor("agent", "another-token")
+    other = await _put(reg, other_actor)
+    other_destination = await _put(reg, repo="example/other")
+    assert len({result["object"]["id"] for result in (first, other, other_destination)}) == 3
+    assert "existing" not in other and "existing" not in other_destination
+    for actor, result in ((AGENT, first), (other_actor, other)):
+        rows = reg.db.execute(
+            "SELECT original_identity FROM registry_attributions "
+            "WHERE object_id = ? AND role = 'decision_author'",
+            (result["object"]["id"],),
+        )
+        assert rows == [(actor.sub,)]
+
+
+async def test_a_different_quote_source_or_session_is_a_new_write(reg):
+    base = await _put(reg)
+    other_quote = await reg.put_object(
+        claim(quote="A different quote entirely.", source=SOURCE), AGENT, access=rp.reader()
+    )
+    other_source = await reg.put_object(
+        claim(quote=OWNER_WORDS, source=f"session:{CHILD}#in-2"), AGENT, access=rp.reader()
+    )
+    other_session = await _put(reg, session="child-0002")
+    ids = {r["object"]["id"] for r in (base, other_quote, other_source, other_session)}
+    assert len(ids) == 4
+
+
+async def test_distinct_and_corrected_decisions_can_reuse_a_quote(reg):
+    ev = evidence(chain((CHILD, "in-1", OWNER_WORDS)))
+
+    async def record(**changes):
+        return await reg.put_object(
+            claim(quote=OWNER_WORDS, source=SOURCE, **changes),
+            AGENT,
+            evidence=ev,
+            access=rp.reader(),
+        )
+
+    first = await record()
+    distinct = await record(title="Record rejected alternatives")
+    correction = {"body": "Record the decision after its scope is confirmed."}
+    corrected = await record(**correction)
+    assert len({r["object"]["id"] for r in (first, distinct, corrected)}) == 3
+    assert all("existing" not in r for r in (first, distinct, corrected))
+    assert distinct["object"]["title"] == "Record rejected alternatives"
+    assert corrected["object"]["body"] == correction["body"]
+    assert all(r["object"]["author_kind"] == "human" for r in (first, distinct, corrected))
+    retry = await record(**correction)
+    assert retry["existing"] and retry["object"]["id"] == corrected["object"]["id"]
+    assert _count(reg) == 3
+
+
+async def test_a_write_without_a_quote_is_never_deduplicated(reg):
+    fields = claim()
+    first = await reg.put_object(fields, AGENT, access=rp.reader())
+    second = await reg.put_object(claim(), AGENT, access=rp.reader())
+    assert first["object"]["id"] != second["object"]["id"]
+    assert _count(reg) == 2
+
+
+def test_the_write_key_migration_is_packaged():
+    from mira.registry.migrations import available
+
+    assert any(m.name == "write_keys" for m in available())

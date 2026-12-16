@@ -26,13 +26,14 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import copy_context
+from dataclasses import asdict
 from functools import partial
 from threading import BoundedSemaphore
 from typing import Any, TypeVar
 
 from mira.exceptions import LLMError
 from mira.registry import access as _access
-from mira.registry import decision_evidence
+from mira.registry import decision_evidence, plain_text
 from mira.registry import search_rank as _search_rank
 from mira.registry import search_words as _search_words
 from mira.registry import split as _split
@@ -208,6 +209,29 @@ async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
     return await asyncio.get_running_loop().run_in_executor(
         _decision_db_executor, copy_context().run, fn, *args
     )
+
+
+def _write_key(fields: dict, obj: dict, actor: Actor, evidence: Evidence | None) -> str:
+    """The idempotency key of a claim write, or ``""`` when it quotes nothing.
+
+    A quote can support several decisions. Include the proposed record and
+    its attachments as well as the authenticated writer and submitted evidence.
+    """
+    quote = str(fields.get("quote") or "").strip()
+    if not quote:
+        return ""
+    value = {
+        "actor": asdict(actor),
+        "evidence": asdict(evidence) if evidence is not None else None,
+        "kind": obj["kind"],
+        "record": {key: obj[key] for key in _CALLER_FIELDS & obj.keys()},
+        "plain": {key: fields[key] for key in plain_text.PLAIN_FIELDS if key in fields},
+        "concepts": fields.get("concepts") or [],
+        "anchors": fields.get("anchors") or [],
+        "source": str(fields.get("source") or "").strip(),
+        "quote": quote,
+    }
+    return decision_evidence.canonical_sha256(value)
 
 
 def _check_status(reason: str, judged: bool, remainder: int) -> tuple[str, str]:
@@ -1470,11 +1494,18 @@ class Registry:
             obj, ignored, existing = await _decision_db_call(
                 self._record_object, kind, fields, actor, evidence, access
             )
-            obj, judgments, check_reason = await self.check_conflicts(obj, actor, access=access)
+            judgments: list[dict]
+            if existing:
+                # A retry of a stored write: its check already ran or is queued.
+                judgments, check_reason = [], ""
+            else:
+                obj, judgments, check_reason = await self.check_conflicts(obj, actor, access=access)
         else:
-            obj, ignored, existing = self._record_object(kind, fields, actor, evidence, access)
+            obj, ignored, existing = await _decision_db_call(
+                self._record_object, kind, fields, actor, evidence, access
+            )
             if not existing:
-                obj = self.get(obj["id"])
+                obj = await _decision_db_call(self.get, obj["id"])
             judgments, check_reason = [], ""
         result = {
             "object": obj,
@@ -1502,8 +1533,6 @@ class Registry:
                 f"kind must be one of {', '.join(k for k in KINDS if k not in IMPORT_ONLY_KINDS)}"
             )
         stored = set(_tables.columns(kind))
-        from mira.registry import plain_text
-
         caller_fields = (
             _CALLER_FIELDS | set(plain_text.PLAIN_FIELDS) if kind == "decision" else _CALLER_FIELDS
         )
@@ -1540,6 +1569,34 @@ class Registry:
             raise RegistryError(f"a {kind} needs both session and branch")
         if obj["basis"] not in _CALLER_BASES:
             raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
+        key = _write_key(fields, obj, actor, evidence) if kind in CLAIM_KINDS else ""
+        if not key:
+            return self._store_new(kind, fields, actor, evidence, access, obj), ignored, False
+        # Claim the key and save the decision and its provenance atomically.
+        # The unique key also serializes competing writes on other connections.
+        with self.db.transaction():
+            claimed = self.db.execute_rowcount(
+                "INSERT INTO registry_write_keys (key_sha256, object_id, created_at) "
+                "VALUES (?, ?, ?) ON CONFLICT (key_sha256) DO NOTHING",
+                (key, obj["id"], time.time()),
+            )
+            if not claimed:
+                [(object_id,)] = self.db.execute(
+                    "SELECT object_id FROM registry_write_keys WHERE key_sha256 = ?", (key,)
+                )
+                return self.get_visible(object_id, access), ignored, True
+            stored_obj = self._store_new(kind, fields, actor, evidence, access, obj)
+        return stored_obj, ignored, False
+
+    def _store_new(
+        self,
+        kind: str,
+        fields: dict,
+        actor: Actor,
+        evidence: Evidence | None,
+        access: AccessContext | None,
+        obj: dict,
+    ) -> dict:
         said = None
         if kind in CLAIM_KINDS:
             obj["conflict_check"] = "pending"
@@ -1575,7 +1632,7 @@ class Registry:
         self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
         for anchor in fields.get("anchors") or []:
             self.link_anchor(obj["id"], anchor, actor)
-        return obj, ignored, False
+        return obj
 
     def _validate(self, obj: dict) -> None:
         if not str(obj["title"]).strip():
@@ -4414,8 +4471,8 @@ class Registry:
         return rows[:limit_n], len(rows) > limit_n
 
     @contextmanager
-    def decision_search_reader(self, deadline: float) -> Iterator[Registry]:
-        with self.db.search_reader(deadline) as db:
+    def decision_search_reader(self, deadline: float, *, pooled: bool = True) -> Iterator[Registry]:
+        with self.db.search_reader(deadline, pooled=pooled) as db:
             yield Registry(db, anchor_lookup=self.anchor_lookup, clock=self.clock)
 
     def decision_search_page(
@@ -5565,8 +5622,6 @@ class Registry:
     def _classify_import(self, obj: dict, outcome: str, item: dict) -> None:
         """Say again whose words an imported decision is: its text or author may have changed."""
         if obj["kind"] == "decision" and outcome in ("created", "updated"):
-            from mira.registry import plain_text
-
             _wording.classify_ids(self.db, [obj["id"]], force=True)
             plain_text.for_record(self.db, obj, item)
 
@@ -5655,8 +5710,6 @@ class Registry:
                 obj["status"] = normalize_status(status)
         if obj["kind"] != kind:
             raise RegistryError(f"{source_id} changed kind from {obj['kind']} to {kind}")
-        from mira.registry import plain_text
-
         previous_wording = (
             tuple(obj[key] for key in plain_text.WORDING_FIELDS) if kind == "decision" else ()
         )

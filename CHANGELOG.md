@@ -258,6 +258,26 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Source questions leave the HTTP event loop available.** `ask_source_question`
+  moves database work off the HTTP event loop. Question work runs on a pool of
+  two threads with dedicated read-only connections. Excess questions return
+  `insufficient_evidence` when the workers are busy. A 25 s response deadline
+  also applies during a blocked query. At most 200 prior decisions are judged per
+  question. Incomplete coverage is named in `limits` and keeps the overall
+  verdict at `insufficient_evidence`. Import coverage is read only for
+  the asked repository. Each question logs its time per stage. The remaining
+  synchronous MCP writes (supersede, links, conflict resolution, work and
+  evidence updates) also left the event loop.
+- **A retried `put_decision` returns the stored record.** The key includes the
+  authenticated writer, decision content, destination, attachments, and source
+  evidence. Distinct decisions can cite the same quote. A readable retry returns
+  `existing: true` and the stored check status (migration 021).
+- **A blocked event loop is logged.** A probe warns with the delay and the MCP
+  tools in flight whenever the loop answers more than 1 s late.
+- **Decision search can find current text while postings catch up.** Ranked
+  search ignores older postings and reads current text for scoped decisions
+  whose index entry is stale or missing.
+
 - **A request refused at sign-in keeps its route name in the timing line
   (HAI-15684).** Newer FastAPI wraps each included router in a route with no
   path of its own, so a request answered before routing, such as a 401 from
