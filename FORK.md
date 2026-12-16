@@ -779,6 +779,64 @@ privacy rules:
 - The UI files above mark an unwritten plain title or summary as a
   placeholder.
 
+## One review route (HAI-15612)
+
+The owner ruled on the two review routes, in the owner's words: "The fact
+that there are two paths to post a review is a major problem. This could
+never possibly work correctly." Every pull request review is now finished by
+`mira.core.review_finish.finish_review` and posted by
+`mira.review_publish.publish_review`; see `docs/review-pipeline.md`. One route
+means `review_pr` loses its own body and post code, so the fork delta in
+upstream files grows. The registry test's `engine.py` cap moves to 633, one
+past the measured 632 (238 insertions, 394 deletions). The gate review then
+asked `_walkthrough_extras` to close the relationship store in a `finally`;
+`engine.py` measures 633 (239 insertions, 394 deletions) and the cap moves to
+634.
+
+Upstream code removed or emptied, where the next upstream refresh should
+expect merge conflicts:
+
+- `src/mira/core/engine.py`:
+  - `compose_pr_description` moved to `mira.review_publish` (still importable
+    from `engine.py`);
+  - `_clamp_confidence_to_findings` removed (now
+    `review_finish.clamp_confidence`);
+  - `_diff_line_map` and `_drop_unanchorable_comments` removed (findings
+    outside the diff move into the review body through `finish_review`);
+  - `ReviewEngine._post_placeholder_comment` and
+    `ReviewEngine._format_failure_notice` removed;
+  - `ReviewEngine.review_pr`: the placeholder comment, the in-progress
+    walkthrough callback, the failure-notice update, the unanchored-comment
+    drop, the confidence clamp, the walkthrough comment post, the PR
+    description update and the `provider.post_review` call are replaced by one
+    `publish_review` call on the reviewed commit. The blast-radius block moved
+    into the new `ReviewEngine._walkthrough_extras`;
+  - `ReviewEngine._review_diff_pipeline`: the `on_walkthrough_ready`
+    parameter and its notify task are removed;
+  - `ReviewEngine.review_diff` runs `finish_review`.
+- `src/mira/providers/base.py`, `github.py`, `gitlab.py` and `forgejo.py`:
+  `post_review(pr_info, rendered)` only transports a `RenderedReview`. The
+  body-building code (summary heading, check-status stripping, key issues,
+  model footer) is removed from each. Fallbacks changed too:
+  - `github.py`: a rejected batch review no longer posts one comment per
+    finding; it posts one body-only review on the same commit with every
+    finding, and raises if that fails;
+  - `gitlab.py`: discussions take base, start and head SHAs from the one MR
+    diff version whose head is the reviewed commit (new
+    `_reviewed_diff_refs`); with no such version every finding goes in the
+    note. The review note is written before the discussions, and a retry
+    skips the token user's own identical notes (new `_posted_marks`). A failed note write,
+    or a finding whose plain-note fallback fails, now raises;
+  - `forgejo.py`: a rejected review is retried once as a body-only review on
+    the same commit, replacing the per-comment conversation fallback;
+  - `github.py` gains `get_review_body`, which the gate reads when it adopts
+    a review already on the pull request.
+
+Fork-owned: `src/mira/core/review_finish.py` and `src/mira/review_publish.py`
+(new), `src/mira/auto_review/poster.py`, `src/mira/review_api/runner.py`,
+`src/mira/review_api/snapshot.py`, `src/mira/core/review_entrypoints.py`,
+`tests/test_review_route.py` and `tests/review_render.py` (new).
+
 ## Work page speed, markdown and editing (HAI-15569)
 
 Fork-owned, with no upstream drift:

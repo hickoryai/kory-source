@@ -31,6 +31,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from mira.core.review_finish import finish_review
 from mira.exceptions import LLMError, MiraError
 from mira.legacy_names import is_kory_provider
 from mira.registry.uncited import advisory_findings
@@ -485,6 +486,9 @@ async def run_job(
         # still gets them. A GitHub-posting review gets them as one general PR
         # comment instead (registry.review_gate.finish).
         result.comments.extend(advisory_findings(snapshot.pr_info()))
+        # The same finishing step every posted review takes, after the last
+        # change to the findings.
+        finish_review(result, snapshot.diff_text)
         findings = [
             item
             for item in (_finding(i, c) for i, c in enumerate(result.comments))

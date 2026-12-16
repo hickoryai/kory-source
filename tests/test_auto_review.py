@@ -54,6 +54,8 @@ from mira.platforms.github.webhook import dispatch_github_event, handle_pull_req
 from mira.platforms.server import create_app
 from mira.providers.github import GitHubProvider
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta, ReadOnlySnapshotProvider
+from mira.review_publish import RenderedReview
+from tests.review_render import rendered
 from tests.server_db import BACKENDS, app_database
 
 HEAD = "a" * 40
@@ -251,25 +253,13 @@ class _Poster:
         self.calls: list[str] = []
         self.last_review_id = 0
 
-    async def post_review(
-        self,
-        pr_info: PRInfo,
-        result: ReviewResult,
-        bot_name: str = "miracodeai",
-        commit_sha: str | None = None,
-        review_body: str | None = None,
-        comment_prefix: str | None = None,
-        require_current_head: bool = False,
-        review_footer_suffix: str = "",
-    ) -> list[int]:
-        self.calls.append(commit_sha or "")
+    async def post_review(self, pr_info: PRInfo, rendered: RenderedReview) -> list[int]:
+        self.calls.append(rendered.commit_sha)
         self.last_review_id = 77
-        self.bot_name = bot_name
-        self.review_body = review_body or ""
-        self.review_footer_suffix = review_footer_suffix
-        self.comment_prefix = comment_prefix or ""
-        self.summary = result.summary
-        return [1]
+        self.rendered = rendered
+        self.review_body = rendered.body
+        self.require_current_head = rendered.require_current_head
+        return [1] * rendered.comment_count
 
 
 async def _run(
@@ -1341,7 +1331,7 @@ async def test_execute_records_served_fallback(
     assert audit["served_model"] == model
     assert audit["served_company"] == company
     assert audit["fallback"] == fallback
-    assert poster.review_footer_suffix.splitlines() == [
+    assert poster.review_body.splitlines()[-3:] == [
         "Code families: unknown  ",
         "Requested preference: grok then opus then sol  ",
         f"Fallback: {fallback}",
@@ -1359,11 +1349,10 @@ async def test_execute_posts_frozen_sha_once(
     assert isinstance(engine.seen["provider"], ReadOnlySnapshotProvider)  # type: ignore[attr-defined]
     assert engine.seen["provider"].write_attempts == []  # type: ignore[attr-defined]
     assert poster.calls == [HEAD]
-    assert poster.bot_name == "kory-source"
+    assert poster.require_current_head is True
     assert HEAD in poster.review_body
     assert "Role: opinion" in poster.review_body
-    assert SECONDARY_LABEL in poster.review_body
-    assert poster.comment_prefix.startswith(f"**{SECONDARY_LABEL}**")
+    assert poster.review_body.startswith(f"**{SECONDARY_LABEL}**")
     assert engine.skill_line == "[router: skill=review-pr, prefer=grok|opus|sol]"
     from mira.llm.kory import review_skill_line
 
@@ -1562,18 +1551,15 @@ async def test_post_review_pins_commit_and_comment_event() -> None:
     repo.get_pull.return_value = pull
     github = MagicMock()
     github.get_repo.return_value = repo
-    body = review_preamble(HEAD) + "\n\nfrozen summary"
     prefix = review_preamble(HEAD)
+    review = rendered(
+        result, bot_name="kory-source", commit_sha=HEAD, heading=prefix, comment_prefix=prefix
+    )
+    body = review.body
+    assert body.startswith(prefix)
 
     with patch("mira.providers.github.Github", return_value=github):
-        await provider.post_review(
-            pr_info,
-            result,
-            bot_name="kory-source",
-            commit_sha=HEAD,
-            review_body=body,
-            comment_prefix=prefix,
-        )
+        await provider.post_review(pr_info, review)
 
     repo.get_commit.assert_called_once_with(HEAD)
     pull.get_commits.assert_not_called()
@@ -1591,7 +1577,7 @@ async def test_post_review_pins_commit_and_comment_event() -> None:
     latest = MagicMock()
     pull.get_commits.return_value = [latest]
     with patch("mira.providers.github.Github", return_value=github):
-        await provider.post_review(pr_info, result)
+        await provider.post_review(pr_info, rendered(result))
     pull.get_commits.assert_called_once()
     assert pull.create_review.call_args.kwargs["commit"] is latest
     assert pull.create_review.call_args.kwargs["event"] == "COMMENT"
@@ -1877,7 +1863,7 @@ class _FlakyProvider:
         self.statuses: list[str] = []
         self.last_review_id = 0
 
-    async def post_review(self, pr_info: PRInfo, result: ReviewResult, **kwargs) -> list[int]:
+    async def post_review(self, pr_info: PRInfo, rendered: RenderedReview) -> list[int]:
         self.post_calls += 1
         if self.failures:
             exc = self.failures.pop(0)
@@ -2197,10 +2183,7 @@ async def test_current_head_post_sends_create_review_exactly_once() -> None:
     with pytest.raises(ProviderError) as raised:
         await provider.post_review(
             pr_info,
-            ReviewResult(summary="ready"),
-            commit_sha=HEAD,
-            review_body="ready",
-            require_current_head=True,
+            rendered(ReviewResult(), commit_sha=HEAD, heading="ready", require_current_head=True),
         )
 
     assert pull.create_review.call_count == 1

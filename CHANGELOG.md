@@ -136,6 +136,35 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Every pull request review is finished and posted through one route.**
+  The automatic gate posted "Confidence: 5/5, Safe to merge" over Blockers
+  because only `review_pr` lowered the score once findings were in.
+  - **Finishing:** `mira.core.review_finish.finish_review` now holds the score
+    at 2 or below with any Blocker and at 3 or below with three or more
+    Warnings, on every route, after decision Blockers are attached.
+  - **Publishing:** `mira.review_publish.publish_review` is the only caller of
+    a provider's `post_review`. The GitHub, GitLab and Forgejo providers
+    only transport the rendered review.
+  - **Gate:** the stored `posted_confidence` is the clamped walkthrough score
+    of the posted review, so a head with a Blocker is never a final 5/5.
+    Confidence text in a summary is ignored. An adopted review records the
+    lower of its own score and the local clamped score (0 when its score
+    cannot be verified). With no local score, a verified adopted 1/5 or 2/5
+    is kept and a higher score records 0. A 1/5 or 2/5 adopted review fails
+    the gate commit status.
+  - **Rejected inline batches:** GitHub and Forgejo post one body-only review
+    on the reviewed commit with every finding, instead of comment by comment.
+    GitLab uses all three SHAs of the reviewed diff version, posts the review
+    note before any discussion, and raises on a failed note, versions list or
+    inline finding that cannot be posted even as a note. A retry skips only
+    the bot's own notes and discussions an earlier attempt posted, matched by
+    exact body; another user's note never stands in for one.
+  - **`review_pr` (CLI and webhook handlers):** posts one review on the
+    commit it reviewed, with the walkthrough in its body. The "Reviewing
+    this PR…" placeholder and separate walkthrough comment are gone, and
+    findings outside the diff move into the body instead of being dropped.
+  - **Model footer:** GitLab and Forgejo reviews now carry it too.
+  - See `docs/review-pipeline.md`.
 - **The Work page loads faster.** A ticket's page reads its relations in a
   fixed number of queries (an epic with 60 relations: 178 queries before, 20
   now), the list sorts without working out each status six times, and a

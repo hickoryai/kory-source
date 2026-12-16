@@ -6,7 +6,7 @@ Mira is a self-hostable, fully open-source AI code reviewer. Everything below is
 
 - AI-powered inline PR comments with severity and confidence scoring
 - PR walkthroughs / summaries with file coverage, comment breakdown, and per-severity stats
-- Streaming walkthrough: placeholder posts within ~1s, narrative within ~10s, full review within a minute
+- One review per run: the walkthrough, summary, key issues and findings post together, anchored to the reviewed commit ([docs/review-pipeline.md](docs/review-pipeline.md))
 - Multi-file reasoning across a diff
 - Parallel chunk review (`asyncio.gather` with configurable concurrency)
 - Cross-chunk and cross-file deduplication (Jaccard similarity on titles + bodies)
@@ -14,7 +14,7 @@ Mira is a self-hostable, fully open-source AI code reviewer. Everything below is
 - GitHub suggestion blocks with runtime fence sanitization
 - Noise filtering: confidence thresholds, severity sorting, per-PR comment caps
 - Per-language file-type support
-- Confidence score auto-clamped to match findings (a blocker forces "Do not merge" regardless of the LLM's initial read)
+- Confidence score auto-clamped to match findings on every review route (a blocker forces "Do not merge" regardless of the LLM's initial read)
 
 ## Codebase intelligence
 

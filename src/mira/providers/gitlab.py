@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import httpx
@@ -22,21 +22,18 @@ from mira.models import (
     FileHistoryEntry,
     HumanReviewComment,
     PRInfo,
-    ReviewResult,
     UnresolvedThread,
 )
 from mira.platforms import profiles
 from mira.providers.base import BaseProvider
-from mira.providers.formatting import (
-    REVIEW_SUMMARY_HEADING,
-    format_comment_body,
-    format_key_issues,
-)
+
+if TYPE_CHECKING:
+    from mira.review_publish import RenderedReview
 from mira.providers.review_classification import (
     classify_review_comment,
     is_own_review,
+    normalize_login,
 )
-from mira.review_text import any_ci_config, strip_check_status
 
 logger = logging.getLogger(__name__)
 
@@ -330,32 +327,58 @@ class GitLabProvider(BaseProvider):
 
     # ── posting ─────────────────────────────────────────────────────
 
-    async def post_review(
-        self, pr_info: PRInfo, result: ReviewResult, bot_name: str = "miracodeai"
-    ) -> None:
-        if not result.comments:
-            return
-        try:
-            data = await self._changes(pr_info)
-        except Exception as e:
-            raise ProviderError(f"Failed to load MR diff_refs: {e}") from e
-        diff_refs = data.get("diff_refs") or {}
+    async def post_review(self, pr_info: PRInfo, rendered: RenderedReview) -> list[int]:
+        """Post one rendered review: the body as a note, then inline discussions.
+
+        Transport only; ``mira.review_publish`` builds every word. GitLab
+        anchors a discussion through one merge request diff version: its
+        base, start and head SHAs always come together, from the version whose
+        head is ``rendered.commit_sha``. When that version cannot be found,
+        no discussion is posted and the note carries every finding. The note
+        is written before any discussion. A failed note write, or an inline
+        finding whose plain-note fallback also fails, raises ``ProviderError``.
+        A retry of the same review skips the note and the discussions an
+        earlier attempt already left on the merge request: only this token
+        user's notes, matched by exact body (and path, line and head for an
+        inline note).
+        """
+        ids = [0] * rendered.comment_count
+        if rendered.is_empty:
+            return ids
+        refs: dict[str, str] | None = {}
+        if rendered.inline:
+            refs = await self._reviewed_diff_refs(pr_info, rendered.commit_sha)
+        if refs is None:
+            logger.warning(
+                "GitLab: no diff version for reviewed commit %s; posting every finding in the note",
+                rendered.commit_sha[:12],
+            )
+            await self.post_comment(pr_info, rendered.body_with_all_findings)
+            return ids
+
+        # A retry after a partial failure skips what an earlier attempt
+        # already wrote. The note goes first, then each discussion.
+        bodies, anchors = await self._posted_marks(pr_info)
+        if rendered.body.strip() and rendered.body.strip() not in bodies:
+            await self.post_comment(pr_info, rendered.body)
 
         posted = 0
-        for comment in result.comments:
-            body = format_comment_body(comment, bot_name=bot_name)
-            if not body.strip():
-                continue
+        for item in rendered.inline:
+            comment, body = item.comment, item.body
             line = (
                 comment.end_line
                 if comment.end_line and comment.end_line > comment.line
                 else comment.line
             )
+            head = refs.get("head_sha", "")
+            if (comment.path, line, head, body.strip()) in anchors:
+                posted += 1
+                continue
             position = {
                 "position[position_type]": "text",
-                "position[base_sha]": diff_refs.get("base_sha", ""),
-                "position[start_sha]": diff_refs.get("start_sha", ""),
-                "position[head_sha]": diff_refs.get("head_sha", ""),
+                "position[base_sha]": refs.get("base_sha", ""),
+                "position[start_sha]": refs.get("start_sha", ""),
+                "position[head_sha]": refs.get("head_sha", ""),
                 "position[old_path]": comment.path,
                 "position[new_path]": comment.path,
                 "position[new_line]": str(line),
@@ -374,32 +397,86 @@ class GitLabProvider(BaseProvider):
                     "Inline note failed for %s:%s (%s); posting as a note", comment.path, line, exc
                 )
                 note = f"**`{comment.path}:{line}`**\n\n{body}"
-                try:
+                if note.strip() not in bodies:
+                    # A finding that cannot be posted at all fails the review.
                     await self.post_comment(pr_info, note)
-                    posted += 1
-                except ProviderError:
-                    logger.warning("Plain-note fallback also failed for %s:%s", comment.path, line)
+                posted += 1
 
-        review_body = ""
-        summary = strip_check_status(
-            result.summary or "",
-            keep_file_defects=any_ci_config(c.path for c in result.comments)
-            or (
-                result.walkthrough is not None
-                and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
-            ),
-        )
-        if summary:
-            review_body = f"{REVIEW_SUMMARY_HEADING}\n\n{summary}"
-        if result.key_issues:
-            review_body += format_key_issues(result.key_issues)
-        if review_body:
-            try:
-                await self.post_comment(pr_info, review_body)
-            except ProviderError as exc:
-                logger.warning("Failed to post MR summary note: %s", exc)
+        logger.info("GitLab: posted %d/%d review notes", posted, len(rendered.inline))
+        return ids
 
-        logger.info("GitLab: posted %d/%d review notes", posted, len(result.comments))
+    async def _posted_marks(
+        self, pr_info: PRInfo
+    ) -> tuple[set[str], set[tuple[str, int, str, str]]]:
+        """This reviewer's own note bodies and inline notes already on the MR.
+
+        Only notes written by the token user count, matched exactly: a note
+        by anyone else, or a different note on the same line, never stands
+        in for a finding. Inline notes are ``(path, new_line, head_sha,
+        body)``. When the token user cannot be resolved nothing counts, so
+        every write happens. A failure to list the discussions raises
+        ``ProviderError`` before anything is written.
+        """
+        own = normalize_login(await self._self_username())
+        try:
+            discussions = await self._paginate(f"{self._mr(pr_info)}/discussions")
+        except Exception as e:
+            raise ProviderError(f"Failed to list MR discussions: {e}") from e
+        bodies: set[str] = set()
+        anchors: set[tuple[str, int, str, str]] = set()
+        if not own:
+            logger.warning("GitLab: bot identity unknown; a retry may repeat review notes")
+            return bodies, anchors
+        for discussion in discussions:
+            if not isinstance(discussion, dict):
+                continue
+            for note in discussion.get("notes") or []:
+                if not isinstance(note, dict):
+                    continue
+                author = str((note.get("author") or {}).get("username") or "")
+                if normalize_login(author) != own:
+                    continue
+                text = str(note.get("body") or "").strip()
+                bodies.add(text)
+                position = note.get("position") or {}
+                if position.get("new_path") and position.get("new_line"):
+                    anchors.add(
+                        (
+                            str(position["new_path"]),
+                            int(position["new_line"]),
+                            str(position.get("head_sha") or ""),
+                            text,
+                        )
+                    )
+        return bodies, anchors
+
+    async def _reviewed_diff_refs(self, pr_info: PRInfo, commit_sha: str) -> dict[str, str] | None:
+        """Base, start and head SHAs of the diff version whose head is ``commit_sha``.
+
+        The current ``diff_refs`` when ``commit_sha`` is empty or is the
+        current head. Otherwise the matching entry of the merge request's
+        diff versions, or None when the list has none. A failure to read the
+        list raises ``ProviderError``; it is not the same as no match.
+        """
+        try:
+            data = await self._changes(pr_info)
+        except Exception as e:
+            raise ProviderError(f"Failed to load MR diff_refs: {e}") from e
+        current = data.get("diff_refs") or {}
+        if not commit_sha or current.get("head_sha") == commit_sha:
+            return {k: str(current.get(k) or "") for k in ("base_sha", "start_sha", "head_sha")}
+        try:
+            versions = await self._paginate(f"{self._mr(pr_info)}/versions")
+        except Exception as e:
+            raise ProviderError(f"Failed to list MR diff versions: {e}") from e
+        for version in versions:
+            if version.get("head_commit_sha") == commit_sha:
+                return {
+                    "base_sha": str(version.get("base_commit_sha") or ""),
+                    "start_sha": str(version.get("start_commit_sha") or ""),
+                    "head_sha": commit_sha,
+                }
+        return None
 
     async def post_comment(self, pr_info: PRInfo, body: str) -> None:
         await self._request("POST", f"{self._mr(pr_info)}/notes", data={"body": body})

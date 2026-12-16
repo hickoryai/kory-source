@@ -64,6 +64,9 @@ corpus readers: the dashboard's *Registry → Ask the source* tab, `POST /api/re
 [docs/source-questions.md](docs/source-questions.md) and
 [docs/decision-provenance.md](docs/decision-provenance.md).
 
+Every pull request review, from the automatic gate, the CLI or a webhook, is finished
+and posted through one route; see [docs/review-pipeline.md](docs/review-pipeline.md).
+
 The `check_text_decisions` MCP tool checks a ticket or plan against the session
 owner's recorded decisions. The submitting agent judges the comparisons and sends
 its answers back with `complete_text_decision_check` on the same MCP connection.

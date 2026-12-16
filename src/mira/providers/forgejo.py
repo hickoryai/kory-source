@@ -16,7 +16,7 @@ import base64
 import logging
 import re
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import httpx
@@ -27,21 +27,17 @@ from mira.models import (
     FileHistoryEntry,
     HumanReviewComment,
     PRInfo,
-    ReviewResult,
     UnresolvedThread,
 )
 from mira.platforms import profiles
 from mira.providers.base import BaseProvider
-from mira.providers.formatting import (
-    REVIEW_SUMMARY_HEADING,
-    format_comment_body,
-    format_key_issues,
-)
+
+if TYPE_CHECKING:
+    from mira.review_publish import RenderedReview
 from mira.providers.review_classification import (
     classify_review_comment,
     is_own_review,
 )
-from mira.review_text import any_ci_config, strip_check_status
 
 logger = logging.getLogger(__name__)
 
@@ -328,72 +324,44 @@ class ForgejoProvider(BaseProvider):
 
     # ── posting ─────────────────────────────────────────────────────
 
-    async def post_review(
-        self, pr_info: PRInfo, result: ReviewResult, bot_name: str = "miracodeai"
-    ) -> None:
-        if not result.comments:
-            return
+    async def post_review(self, pr_info: PRInfo, rendered: RenderedReview) -> list[int]:
+        """Post one rendered COMMENT review on the reviewed commit.
 
-        summary_text = ""
-        summary = strip_check_status(
-            result.summary or "",
-            keep_file_defects=any_ci_config(c.path for c in result.comments)
-            or (
-                result.walkthrough is not None
-                and any_ci_config(fc.path for fc in result.walkthrough.file_changes)
-            ),
-        )
-        if summary:
-            summary_text = f"{REVIEW_SUMMARY_HEADING}\n\n{summary}"
-        if result.key_issues:
-            summary_text += format_key_issues(result.key_issues)
-        comments = []
-        for comment in result.comments:
-            body = format_comment_body(comment, bot_name=bot_name)
-            if not body.strip():
-                continue
-            comments.append(
-                {
-                    "path": comment.path,
-                    "body": body,
-                    "new_position": comment.line,
-                }
-            )
-        if not comments and not summary_text.strip():
-            return
-
+        Transport only; ``mira.review_publish`` builds every word. A 422 posts
+        one body-only review on the same commit carrying every finding; if
+        that also fails, the ``ProviderError`` propagates.
+        """
+        ids = [0] * rendered.comment_count
+        if rendered.is_empty:
+            return ids
+        comments = [
+            {"path": item.comment.path, "body": item.body, "new_position": item.comment.line}
+            for item in rendered.inline
+        ]
         review_body = {
             "event": "COMMENT",
-            "body": summary_text or None,
-            "commit_id": pr_info.head_sha,
+            "body": rendered.body or None,
+            "commit_id": rendered.commit_sha or pr_info.head_sha,
             "comments": comments,
         }
 
         try:
             await self._request("POST", f"{self._pr(pr_info)}/reviews", json=review_body)
         except ProviderError as exc:
-            if getattr(exc, "status_code", None) == 422:
-                logger.warning("Inline review failed (%s); posting as individual comments", exc)
-                if summary_text:
-                    try:
-                        await self.post_comment(pr_info, summary_text)
-                    except ProviderError:
-                        logger.warning("Failed to post PR summary comment (fallback)")
-                for comment in result.comments:
-                    body = format_comment_body(comment, bot_name=bot_name)
-                    if not body.strip():
-                        continue
-                    note = f"**`{comment.path}:{comment.line}`**\n\n{body}"
-                    try:
-                        await self.post_comment(pr_info, note)
-                    except ProviderError:
-                        logger.warning(
-                            "Plain-comment fallback also failed for %s:%s",
-                            comment.path,
-                            comment.line,
-                        )
-            else:
+            if getattr(exc, "status_code", None) != 422:
                 raise
+            logger.warning("Inline review failed (%s); posting every finding in the body", exc)
+            # One body-only review on the same commit. A failure here raises.
+            await self._request(
+                "POST",
+                f"{self._pr(pr_info)}/reviews",
+                json={
+                    **review_body,
+                    "body": rendered.body_with_all_findings,
+                    "comments": [],
+                },
+            )
+        return ids
 
     async def post_comment(self, pr_info: PRInfo, body: str) -> None:
         await self._request(

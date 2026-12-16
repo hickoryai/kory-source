@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -33,13 +33,14 @@ from mira.core.passes import (
 from mira.core.priority import rank_files
 from mira.core.repository_checks import repository_review_pass
 from mira.core.review_entrypoints import _review_diff_internal, review_snapshot
+from mira.core.review_finish import finish_review
 from mira.core.threads import resolve_verified_threads, short_thread_description
 from mira.delta_scope import (
     scrub_delta_findings,
     scrub_walkthrough,
     strip_description_completeness,
 )
-from mira.exceptions import MiraError, ResponseParseError
+from mira.exceptions import ResponseParseError
 from mira.index.context import build_code_context
 from mira.index.manifests import _is_lockfile_path, is_manifest
 from mira.index.store import IndexStore
@@ -55,11 +56,6 @@ from mira.llm.response_parser import (
     parse_walkthrough_response,
 )
 from mira.models import (
-    PR_SUMMARY_END,
-    PR_SUMMARY_HEADING,
-    PR_SUMMARY_START,
-    WALKTHROUGH_HEADING,
-    WALKTHROUGH_MARKER,
     FileChangeType,
     KeyIssue,
     OverlapFinding,
@@ -68,7 +64,6 @@ from mira.models import (
     ReviewChunk,
     ReviewComment,
     ReviewResult,
-    Severity,
     ThreadDecision,
     UnresolvedThread,
     WalkthroughResult,
@@ -76,6 +71,14 @@ from mira.models import (
 )
 from mira.providers.base import BaseProvider
 from mira.registry.prompt import SEARCH_DECISIONS_TOOL, apply_registry, finish_registry
+
+# Moved to the publish route; the name stays importable from here.
+from mira.review_publish import (  # noqa: F401
+    PublishOptions,
+    compose_pr_description,
+    publish_review,
+    render_review,
+)
 from mira.security.secrets_scan import scan_secrets
 
 logger = logging.getLogger(__name__)
@@ -103,79 +106,6 @@ def _audit_stage(audit: list[dict], stage: str, before: list, after: list) -> No
     """Record comments present before a stage but gone after it (identity-based)."""
     kept = {id(c) for c in after}
     audit.extend(_audit_drop(c, stage) for c in before if id(c) not in kept)
-
-
-def compose_pr_description(current_body: str, summary_block: str, mode: str) -> str:
-    """Build the new PR/MR description body from the summary block and mode.
-
-    append: preserve existing body; insert/replace the marked summary block
-            (idempotent across re-reviews — only the block between the markers
-            is swapped, author content before/after is kept).
-    replace: the summary block becomes the entire body.
-    """
-    if mode == "replace":
-        return summary_block
-    # append
-    # Only treat the markers as a block boundary when START exists and a
-    # following END terminates it. A lone START or a lone/orphan END (e.g.
-    # END authored before START) falls back to append-at-end, keeping
-    # re-reviews idempotent.
-    start_pos = current_body.find(PR_SUMMARY_START)
-    end_pos = current_body.find(PR_SUMMARY_END, start_pos) if start_pos != -1 else -1
-    if end_pos != -1:
-        before = current_body[:start_pos]
-        after = current_body[end_pos + len(PR_SUMMARY_END) :]
-        rebuilt = before.rstrip() + "\n\n" + summary_block
-        if after.strip():
-            rebuilt += "\n\n" + after.strip()
-        return rebuilt.strip()
-    if current_body.strip():
-        return current_body.rstrip() + "\n\n" + summary_block
-    return summary_block
-
-
-def _clamp_confidence_to_findings(
-    walkthrough: WalkthroughResult,
-    comments: list[ReviewComment],
-) -> None:
-    """Tighten the walkthrough confidence score based on actual review findings.
-
-    The LLM rates confidence before chunked review runs, so it hasn't yet seen
-    blockers or warnings discovered later. This never *raises* the score — it
-    only lowers it when the findings contradict an optimistic initial read.
-
-    Rubric (1=major concerns, 5=safe to merge):
-      - ≥1 blocker → score ≤ 2
-      - ≥3 warnings (and no blocker) → score ≤ 3
-    """
-    cs = walkthrough.confidence_score
-    if cs is None:
-        return
-
-    blockers = sum(1 for c in comments if c.severity == Severity.BLOCKER)
-    warnings = sum(1 for c in comments if c.severity == Severity.WARNING)
-    original = cs.score
-
-    if blockers > 0 and cs.score > 2:
-        cs.score = 2
-        cs.label = "Do not merge"
-        cs.reason = (
-            f"Found {blockers} blocker{'s' if blockers != 1 else ''} "
-            "that must be fixed before merge."
-        )
-    elif warnings >= 3 and cs.score > 3:
-        cs.score = 3
-        cs.label = "Needs review"
-        cs.reason = f"Found {warnings} warnings that need attention before merge."
-
-    if cs.score != original:
-        logger.info(
-            "Clamped walkthrough confidence from %d to %d (%d blocker(s), %d warning(s))",
-            original,
-            cs.score,
-            blockers,
-            warnings,
-        )
 
 
 # Paths excluded from the dedicated security pass — see core/passes.py.
@@ -346,45 +276,6 @@ def _drop_orphan_key_issues(
     return [ki for ki in key_issues if _matches(ki)]
 
 
-def _diff_line_map(diff_text: str) -> dict[str, set[int]]:
-    """New-side line numbers covered by each file's hunks.
-
-    These are the only lines GitHub will anchor an inline review comment to;
-    anything outside gets a 422 at posting time.
-    """
-    lines: dict[str, set[int]] = {}
-    try:
-        patch = parse_diff(diff_text)
-    except Exception:
-        return lines
-    for f in patch.files:
-        covered = lines.setdefault(f.path, set())
-        for h in f.hunks:
-            covered.update(range(h.target_start, h.target_start + h.target_length))
-    return lines
-
-
-def _drop_unanchorable_comments(
-    comments: list[ReviewComment],
-    line_map: dict[str, set[int]],
-) -> tuple[list[ReviewComment], list[ReviewComment]]:
-    """Split comments into (anchorable, dropped) against the PR's base diff.
-
-    A round-2 review of a merge commit can produce findings on mainline code
-    that isn't part of the PR's own diff — GitHub rejects those inlines.
-    """
-    kept: list[ReviewComment] = []
-    dropped: list[ReviewComment] = []
-    for c in comments:
-        covered = line_map.get(c.path, set())
-        anchor = c.end_line if (c.end_line and c.end_line > c.line) else c.line
-        if c.line in covered and anchor in covered:
-            kept.append(c)
-        else:
-            dropped.append(c)
-    return kept, dropped
-
-
 _DIFF_HEADER_RE = re.compile(r"^diff --git \"?a/.*?\"? \"?b/(.*?)\"?$")
 
 
@@ -455,32 +346,79 @@ class ReviewEngine:
         self._agentic_source_fetcher: object | None = None
         self._agentic_repo_tree: list[str] = []
 
-    async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
-        """Post an immediate 'Reviewing this PR...' comment and return its ID.
+    def _walkthrough_extras(
+        self,
+        pr_info: PRInfo,
+        result: ReviewResult,
+        existing_issues: int,
+        overlaps: list[OverlapFinding],
+    ) -> dict:
+        """Walkthrough sections ``review_pr`` adds: stats, blast radius, overlaps."""
+        import os as _os
 
-        Uses the walkthrough marker so subsequent updates can swap in the
-        real walkthrough + review stats in place.
-        """
-        if not self.provider:
-            return None
-        placeholder = f"{WALKTHROUGH_MARKER}\n{WALKTHROUGH_HEADING}\n\n*🔍 Reviewing this PR…*\n"
-        existing_id = await self.provider.find_bot_comment(pr_info, WALKTHROUGH_MARKER)
-        if existing_id is not None:
-            await self.provider.update_comment(pr_info, existing_id, placeholder)
-            return existing_id
-        await self.provider.post_comment(pr_info, placeholder)
-        return await self.provider.find_bot_comment(pr_info, WALKTHROUGH_MARKER)
+        cross_repo_blast: list[dict] | None = None
+        if self.config.review.blast_radius:
+            try:
+                from mira.index.relationships import RelationshipStore
 
-    @staticmethod
-    def _format_failure_notice(exc: BaseException) -> str:
-        """Format a user-safe failure notice without model names or internal errors."""
-        message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
-        return (
-            f"The code review failed to complete due to an unexpected error.\n\n"
-            f"**Stage:** Code review\n"
-            f"**Error type:** `{type(exc).__name__}`\n"
-            f"**Message:** {message}"
-        )
+                rs = RelationshipStore()
+                full_name = f"{pr_info.owner}/{pr_info.repo}"
+                try:
+                    dependents = [
+                        {
+                            "repo": e.source_repo,
+                            "files": [{"kind": r.kind, "target": r.target} for r in e.refs],
+                        }
+                        for e in rs.resolve_edges()
+                        if e.target_repo == full_name
+                    ]
+                finally:
+                    rs.close()
+
+                # Privacy: a public repo's review is world-readable,
+                # so it must not name dependents that aren't known
+                # public. Filter unless the reviewed repo is *known*
+                # private; keep only dependents known public. Unknown
+                # visibility (NULL) is treated as private — safe until
+                # a sync records the real value.
+                from mira.dashboard.api import _app_db
+
+                def _dep_private(name: str) -> bool | None:
+                    parts = name.split("/", 1)
+                    rec = _app_db.get_repo(*parts) if len(parts) == 2 else None
+                    return rec.private if rec else None
+
+                reviewed = _app_db.get_repo(pr_info.owner, pr_info.repo)
+                kept = filter_blast_radius_for_visibility(
+                    dependents,
+                    reviewed.private if reviewed else None,
+                    _dep_private,
+                )
+                if len(kept) != len(dependents):
+                    logger.info(
+                        "Blast radius: hid %d dependent(s) not known-public from %s",
+                        len(dependents) - len(kept),
+                        full_name,
+                    )
+                dependents = kept
+
+                if dependents:
+                    cross_repo_blast = dependents
+            except Exception:
+                pass
+
+        return {
+            "review_stats": build_review_stats(result.comments),
+            "existing_issues": existing_issues,
+            "blast_radius": cross_repo_blast,
+            "reviewed_files": result.reviewed_files,
+            "total_comments": len(result.comments),
+            "skipped_paths": result.skipped_paths or None,
+            "total_paths": result.total_paths or None,
+            "index_was_empty": getattr(self, "_index_was_empty", False),
+            "dashboard_url": _os.environ.get("MIRA_DASHBOARD_URL", ""),
+            "overlaps": overlaps or None,
+        }
 
     async def _detect_overlaps_safe(
         self,
@@ -605,28 +543,6 @@ class ReviewEngine:
             1 for line in diff_text.splitlines() if line.startswith("+") or line.startswith("-")
         )
 
-        placeholder_id: int | None = None
-        if not self.dry_run:
-            try:
-                placeholder_id = await self._post_placeholder_comment(pr_info)
-            except Exception as exc:
-                logger.warning("Failed to post walkthrough placeholder: %s", exc)
-
-        _walkthrough_result: list[WalkthroughResult | None] = [None]
-
-        async def _on_walkthrough_ready(wt: WalkthroughResult | None) -> None:
-            if self.dry_run or wt is None or placeholder_id is None:
-                return
-            try:
-                markdown = wt.to_markdown(
-                    bot_name=self.bot_name or "miracodeai",
-                    in_progress=True,
-                )
-                await self.provider.update_comment(pr_info, placeholder_id, markdown)
-                _walkthrough_result[0] = wt
-            except Exception as exc:
-                logger.warning("Failed to post in-progress walkthrough: %s", exc)
-
         # Round 2+ raises the comment threshold so we converge instead of
         # dripping new findings on every push. review-rest is a continuation of
         # round 1 onto never-reviewed files, so it stays round 1 (full
@@ -741,202 +657,22 @@ class ReviewEngine:
                 pr_title=pr_info.title,
                 pr_description=pr_info.description,
                 existing_comments=unresolved_threads or None,
-                on_walkthrough_ready=_on_walkthrough_ready,
                 review_round=review_round,
                 resolved_threads=resolved_thread_dicts or None,
                 team_conventions=team_conventions,
                 incremental=reviewing_delta,
             )
-        except BaseException as exc:
+        except BaseException:
             if overlap_task is not None:
                 overlap_task.cancel()
-
-            # Await the in-progress walkthrough notification BEFORE updating the
-            # comment. If the walkthrough LLM call resolved but the callback
-            # hasn't run yet, this lets it post the in-progress content and
-            # store the result so we can re-render it below. If it fails or
-            # times out, we suppress and fall back to the bare failure notice.
-            notify_task = getattr(self, "_walkthrough_notify_task", None)
-            if notify_task is not None:
-                with contextlib.suppress(Exception):
-                    await notify_task
-                self._walkthrough_notify_task = None
-
-            # Update placeholder so the user knows the review failed.
-            # If the walkthrough already landed, re-render it without the
-            # in-progress banner and append the failure notice — preserves
-            # walkthrough content while removing the stuck "in progress" state.
-            if placeholder_id is not None:
-                try:
-                    wt = _walkthrough_result[0]
-                    if wt is not None:
-                        failure_body = wt.to_markdown(
-                            bot_name=self.bot_name or "miracodeai",
-                            in_progress=False,
-                            failure_notice=self._format_failure_notice(exc),
-                        )
-                    else:
-                        failure_body = (
-                            f"{WALKTHROUGH_MARKER}\n"
-                            f"{WALKTHROUGH_HEADING}\n\n"
-                            "---\n\n"
-                            "<details>\n"
-                            "<summary><b>❌ Review failed</b> — click for details</summary>\n\n"
-                            f"{self._format_failure_notice(exc)}\n\n"
-                            "</details>\n"
-                        )
-                    await self.provider.update_comment(pr_info, placeholder_id, failure_body)
-                except Exception as comment_exc:
-                    logger.warning(
-                        "Failed to update placeholder on review failure: %s", comment_exc
-                    )
-
             raise
 
         if not result.reviewed_files and self.registry_context:
             await finish_registry(self, [])
-        # The final walkthrough must land after the in-progress one, or it gets
-        # overwritten on fast PRs and stays stuck on "in progress".
-        notify_task = getattr(self, "_walkthrough_notify_task", None)
-        if notify_task is not None:
-            with contextlib.suppress(Exception):
-                await notify_task
-
         overlaps: list[OverlapFinding] = []
         if overlap_task is not None:
             with contextlib.suppress(Exception):
                 overlaps = await overlap_task
-
-        # Inline comments must anchor to lines in the PR's diff vs base, or
-        # GitHub 422s them at posting time and the key-issues table ends up
-        # naming findings with no inline attached. Drop them here and re-sync.
-        if result.comments:
-            kept, unanchorable = _drop_unanchorable_comments(
-                result.comments, _diff_line_map(full_diff_text)
-            )
-            if unanchorable:
-                logger.info(
-                    "Dropped %d comment(s) outside the PR diff: %s",
-                    len(unanchorable),
-                    ", ".join(f"{c.path}:{c.line}" for c in unanchorable),
-                )
-                result.comments = kept
-                if result.key_issues:
-                    result.key_issues = _drop_orphan_key_issues(result.key_issues, kept)
-
-        if result.walkthrough:
-            _clamp_confidence_to_findings(result.walkthrough, result.comments)
-            if self.dry_run:
-                logger.info("Dry run: skipping walkthrough comment posting")
-            else:
-                try:
-                    stats = build_review_stats(result.comments)
-
-                    cross_repo_blast: list[dict] | None = None
-                    if self.config.review.blast_radius:
-                        try:
-                            from mira.index.relationships import RelationshipStore
-
-                            rs = RelationshipStore()
-                            full_name = f"{pr_info.owner}/{pr_info.repo}"
-                            edges = rs.resolve_edges()
-                            dependents = [
-                                {
-                                    "repo": e.source_repo,
-                                    "files": [{"kind": r.kind, "target": r.target} for r in e.refs],
-                                }
-                                for e in edges
-                                if e.target_repo == full_name
-                            ]
-                            rs.close()
-
-                            # Privacy: a public repo's review is world-readable,
-                            # so it must not name dependents that aren't known
-                            # public. Filter unless the reviewed repo is *known*
-                            # private; keep only dependents known public. Unknown
-                            # visibility (NULL) is treated as private — safe until
-                            # a sync records the real value.
-                            from mira.dashboard.api import _app_db
-
-                            def _dep_private(name: str) -> bool | None:
-                                parts = name.split("/", 1)
-                                rec = _app_db.get_repo(*parts) if len(parts) == 2 else None
-                                return rec.private if rec else None
-
-                            reviewed = _app_db.get_repo(pr_info.owner, pr_info.repo)
-                            kept = filter_blast_radius_for_visibility(
-                                dependents,
-                                reviewed.private if reviewed else None,
-                                _dep_private,
-                            )
-                            if len(kept) != len(dependents):
-                                logger.info(
-                                    "Blast radius: hid %d dependent(s) not known-public from %s",
-                                    len(dependents) - len(kept),
-                                    full_name,
-                                )
-                            dependents = kept
-
-                            if dependents:
-                                cross_repo_blast = dependents
-                        except Exception:
-                            pass
-
-                    import os as _os
-
-                    markdown = result.walkthrough.to_markdown(
-                        bot_name=self.bot_name,
-                        review_stats=stats,
-                        existing_issues=len(unresolved_threads),
-                        blast_radius=cross_repo_blast,
-                        reviewed_files=result.reviewed_files,
-                        total_comments=len(result.comments),
-                        key_issues=result.key_issues or None,
-                        skipped_paths=result.skipped_paths or None,
-                        total_paths=result.total_paths or None,
-                        index_was_empty=getattr(self, "_index_was_empty", False),
-                        dashboard_url=_os.environ.get("MIRA_DASHBOARD_URL", ""),
-                        overlaps=overlaps or None,
-                    )
-                    comment_id = placeholder_id
-                    if comment_id is None:
-                        comment_id = await self.provider.find_bot_comment(
-                            pr_info, WALKTHROUGH_MARKER
-                        )
-                    if comment_id is not None:
-                        await self.provider.update_comment(pr_info, comment_id, markdown)
-                    else:
-                        await self.provider.post_comment(pr_info, markdown)
-                except Exception as exc:
-                    logger.warning("Failed to post walkthrough comment: %s", exc)
-        elif placeholder_id is not None:
-            # No walkthrough (all files excluded, empty diff, or generation
-            # failed) — finalize the placeholder so it doesn't sit on
-            # "Reviewing this PR…" forever.
-            reason = result.skipped_reason or "Walkthrough was not generated."
-            markdown = f"{WALKTHROUGH_MARKER}\n{WALKTHROUGH_HEADING}\n\n*{reason}*\n"
-            try:
-                await self.provider.update_comment(pr_info, placeholder_id, markdown)
-            except Exception as exc:
-                logger.warning("Failed to finalize walkthrough placeholder: %s", exc)
-
-        if (
-            self.config.review.pr_summary != "disable"
-            and not self.dry_run
-            and result.pr_summary_block
-        ):
-            try:
-                block = (
-                    f"{PR_SUMMARY_START}\n{PR_SUMMARY_HEADING}\n\n"
-                    f"{result.pr_summary_block}\n{PR_SUMMARY_END}"
-                )
-                current_body = await self.provider.get_pr_description(pr_info)
-                new_body = compose_pr_description(
-                    current_body, block, self.config.review.pr_summary
-                )
-                await self.provider.update_pr_description(pr_info, new_body)
-            except Exception as exc:
-                logger.warning("Failed to update PR description summary: %s", exc)
 
         logger.info(
             "Thread resolution for PR %s: checked %d, resolved %d",
@@ -945,20 +681,36 @@ class ReviewEngine:
             llm_resolved,
         )
 
+        # The one route every review takes: finish_review runs inside
+        # render_review, and publish_review is the only provider write.
+        options = PublishOptions(
+            bot_name=self.bot_name or "miracodeai",
+            commit_sha=pr_info.head_sha,
+            walkthrough_extras=self._walkthrough_extras(
+                pr_info, result, len(unresolved_threads), overlaps
+            ),
+            pr_summary_mode=self.config.review.pr_summary,
+        )
         posted_comment_ids: list[int] = []
-        if result.comments:
-            if self.dry_run:
-                logger.info(
-                    "Dry run: would post %d comment(s) on PR %s",
-                    len(result.comments),
-                    pr_info.url,
-                )
-            else:
-                posted_comment_ids = (
-                    await self.provider.post_review(pr_info, result, bot_name=self.bot_name) or []
-                )
+        if self.dry_run:
+            rendered = render_review(result, full_diff_text, options)
+            logger.info(
+                "Dry run: would post a review with %d inline comment(s) on PR %s",
+                len(rendered.inline),
+                pr_info.url,
+            )
+        elif result.comments or result.walkthrough is not None:
+            published = await publish_review(
+                self.provider, pr_info, result, full_diff_text, options
+            )
+            posted_comment_ids = published.comment_ids
         else:
-            logger.info("No code suggestions for PR %s", pr_info.url)
+            render_review(result, full_diff_text, options)
+            logger.info(
+                "Nothing to post for PR %s: %s",
+                pr_info.url,
+                result.skipped_reason or "no findings and no walkthrough",
+            )
 
         result.thread_decisions = thread_decisions
 
@@ -1076,8 +828,10 @@ class ReviewEngine:
         return result
 
     async def review_diff(self, diff_text: str) -> ReviewResult:
-        """Review a diff from stdin — no provider needed."""
-        return await self._review_diff_internal(diff_text)
+        """Review a diff from stdin — no provider needed. Finished like every review."""
+        result = await self._review_diff_internal(diff_text)
+        finish_review(result, diff_text)
+        return result
 
     review_snapshot = review_snapshot
     _review_diff_internal = _review_diff_internal
@@ -1088,7 +842,6 @@ class ReviewEngine:
         pr_title: str = "",
         pr_description: str = "",
         existing_comments: list[UnresolvedThread] | None = None,
-        on_walkthrough_ready: Callable[[WalkthroughResult | None], Awaitable[None]] | None = None,
         review_round: int = 1,
         resolved_threads: list[dict] | None = None,
         team_conventions: str = "",
@@ -1099,12 +852,9 @@ class ReviewEngine:
     ) -> ReviewResult:
         """Core review pipeline.
 
-        Runs walkthrough and review in parallel where possible.
-
-        If ``on_walkthrough_ready`` is provided, it is invoked as a fire-and-
-        forget task the moment the walkthrough LLM call resolves — allowing
-        callers to post the walkthrough to GitHub well before chunked review
-        completes. Exceptions in the callback are logged and swallowed.
+        Runs walkthrough and review in parallel where possible. Posts
+        nothing: every caller finishes and publishes the result through
+        ``mira.review_publish``.
         """
         import asyncio as _asyncio
 
@@ -1285,23 +1035,8 @@ class ReviewEngine:
                 logger.warning("Code context lookup failed, continuing without: %s", exc)
             return ""
 
-        # Fire walkthrough early so review_pr can post it before chunk review finishes.
+        # The walkthrough runs alongside the chunk review.
         walkthrough_task = _asyncio.create_task(_generate_walkthrough())
-
-        # `_walkthrough_notify_task` exposed on self so review_pr can await it
-        # before its own final write — otherwise the in-progress update can land
-        # after the final one on fast PRs (see review_pr).
-        self._walkthrough_notify_task = None
-        if on_walkthrough_ready is not None:
-
-            async def _notify_caller() -> None:
-                try:
-                    wt = await walkthrough_task
-                    await on_walkthrough_ready(wt)
-                except Exception as exc:
-                    logger.warning("on_walkthrough_ready callback failed: %s", exc)
-
-            self._walkthrough_notify_task = _asyncio.create_task(_notify_caller())
 
         async def _fetch_file_history() -> dict:
             pr_info = getattr(self, "_pr_info", None)

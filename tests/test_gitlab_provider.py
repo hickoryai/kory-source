@@ -10,6 +10,7 @@ from mira.exceptions import ProviderError
 from mira.models import PRInfo, ReviewComment, ReviewResult, Severity
 from mira.providers import create_provider
 from mira.providers.gitlab import GitLabProvider, _build_unified_diff, parse_mr_url
+from tests.review_render import rendered
 
 
 class _FakeResp:
@@ -224,7 +225,7 @@ class TestPostReview:
             key_issues=[],
         )
         with _patch(handler):
-            await GitLabProvider("tok").post_review(_PR, result)
+            await GitLabProvider("tok").post_review(_PR, rendered(result))
 
         disc = next(c for c in calls if c[1].endswith("/discussions"))
         data = disc[2]
@@ -261,7 +262,7 @@ class TestPostReview:
             key_issues=[],
         )
         with _patch(handler):
-            await GitLabProvider("tok").post_review(_PR, result)
+            await GitLabProvider("tok").post_review(_PR, rendered(result))
 
         # The inline 400 should have produced a plain note containing the path.
         notes = [c for c in calls if c[1].endswith("/notes")]
@@ -512,3 +513,291 @@ class TestRemoveLabel:
 class TestRegistry:
     def test_create_provider_gitlab(self):
         assert isinstance(create_provider("gitlab", "tok"), GitLabProvider)
+
+
+def _one_finding() -> ReviewResult:
+    return ReviewResult(
+        comments=[
+            ReviewComment(
+                path="a.py",
+                line=10,
+                end_line=None,
+                severity=Severity.BLOCKER,
+                category="bug",
+                title="inline finding",
+                body="y",
+                confidence=0.9,
+            )
+        ],
+        summary="",
+        key_issues=[],
+    )
+
+
+class TestPostReviewReviewedVersion:
+    """Discussions use all three SHAs of one diff version: the reviewed one."""
+
+    @staticmethod
+    def _handler(calls, versions, note_status=201):
+        def handler(method, url, **kw):
+            calls.append((method, url, kw.get("data")))
+            if url.endswith("/changes"):
+                return _FakeResp(
+                    json_data={
+                        "diff_refs": {"base_sha": "b2", "start_sha": "s2", "head_sha": "new"},
+                        "changes": [],
+                    }
+                )
+            if "/versions" in url:
+                return _FakeResp(json_data=versions)
+            if url.endswith("/notes"):
+                return _FakeResp(status=note_status, json_data={"id": 1}, text="denied")
+            return _FakeResp(status=201, json_data={"id": 1})
+
+        return handler
+
+    @pytest.mark.asyncio
+    async def test_older_reviewed_head_uses_that_versions_three_shas(self):
+        calls: list = []
+        versions = [
+            {"head_commit_sha": "new", "base_commit_sha": "b2", "start_commit_sha": "s2"},
+            {"head_commit_sha": "old", "base_commit_sha": "b1", "start_commit_sha": "s1"},
+        ]
+        with _patch(self._handler(calls, versions)):
+            await GitLabProvider("tok").post_review(_PR, rendered(_one_finding(), commit_sha="old"))
+
+        disc = next(c for c in calls if c[1].endswith("/discussions"))[2]
+        assert (
+            disc["position[base_sha]"],
+            disc["position[start_sha]"],
+            disc["position[head_sha]"],
+        ) == ("b1", "s1", "old")
+
+    @pytest.mark.asyncio
+    async def test_no_matching_version_posts_every_finding_in_one_note(self):
+        calls: list = []
+        versions = [{"head_commit_sha": "new", "base_commit_sha": "b2", "start_commit_sha": "s2"}]
+        with _patch(self._handler(calls, versions)):
+            await GitLabProvider("tok").post_review(_PR, rendered(_one_finding(), commit_sha="old"))
+
+        assert not [c for c in calls if c[1].endswith("/discussions")]
+        notes = [c for c in calls if c[1].endswith("/notes")]
+        assert len(notes) == 1
+        assert "inline finding" in notes[0][2]["body"]
+
+    @pytest.mark.asyncio
+    async def test_versions_list_failure_raises_and_writes_nothing(self):
+        calls: list = []
+        base = self._handler(calls, [])
+
+        def handler(method, url, **kw):
+            if "/versions" in url:
+                calls.append((method, url, None))
+                return _FakeResp(status=500)
+            return base(method, url, **kw)
+
+        with _patch(handler), pytest.raises(ProviderError, match="diff versions"):
+            await GitLabProvider("tok").post_review(_PR, rendered(_one_finding(), commit_sha="old"))
+
+        assert not [c for c in calls if c[1].endswith(("/notes", "/discussions"))]
+
+    @pytest.mark.asyncio
+    async def test_failed_summary_note_raises_before_any_discussion(self):
+        calls: list = []
+        result = ReviewResult(
+            comments=_one_finding().comments,
+            summary="Found issues",
+            key_issues=[],
+        )
+        with _patch(self._handler(calls, [], note_status=403)), pytest.raises(ProviderError):
+            await GitLabProvider("tok").post_review(_PR, rendered(result, commit_sha="new"))
+
+        assert not [c for c in calls if c[1].endswith("/discussions")]
+
+    @pytest.mark.asyncio
+    async def test_inline_finding_that_cannot_be_posted_at_all_raises(self):
+        calls: list = []
+        base = self._handler(calls, [])
+        notes = 0
+
+        def handler(method, url, **kw):
+            nonlocal notes
+            if url.endswith("/discussions"):
+                calls.append((method, url, kw.get("data")))
+                return _FakeResp(status=400, text="line not in diff")
+            if url.endswith("/notes"):
+                notes += 1
+                if notes > 1:  # the summary note lands; the finding's fallback fails
+                    return _FakeResp(status=403, text="denied")
+            return base(method, url, **kw)
+
+        result = ReviewResult(comments=_one_finding().comments, summary="Found issues")
+        with _patch(handler), pytest.raises(ProviderError):
+            await GitLabProvider("tok").post_review(_PR, rendered(result, commit_sha="new"))
+
+    @pytest.mark.asyncio
+    async def test_failed_review_body_note_raises(self):
+        """A body-only review (finding outside the diff) must not vanish silently."""
+        calls: list = []
+        result = _one_finding()
+        with _patch(self._handler(calls, [], note_status=403)), pytest.raises(ProviderError):
+            await GitLabProvider("tok").post_review(
+                _PR, rendered(result, diff_text="", commit_sha="new")
+            )
+
+
+@pytest.mark.asyncio
+async def test_retry_after_partial_failure_does_not_duplicate_what_landed():
+    """First discussion lands, the second finding fails everywhere: a retry adds nothing twice."""
+    posted_discussions: list[dict] = []
+    writes: list[tuple[str, str]] = []
+
+    def handler(method, url, **kw):
+        data = kw.get("data") or {}
+        if url.endswith("/changes"):
+            return _FakeResp(
+                json_data={
+                    "diff_refs": {"base_sha": "b", "start_sha": "s", "head_sha": "new"},
+                    "changes": [],
+                }
+            )
+        if method == "GET" and url.endswith("/user"):
+            return _FakeResp(json_data={"username": "review-bot"})
+        if method == "GET" and "/discussions" in url:
+            return _FakeResp(json_data=list(posted_discussions))
+        if url.endswith("/discussions"):
+            writes.append(("discussion", data["position[new_path]"]))
+            if data["position[new_path]"] == "b.py":
+                return _FakeResp(status=400, text="line not in diff")
+            posted_discussions.append(
+                {
+                    "notes": [
+                        {
+                            "body": data["body"],
+                            "author": {"username": "review-bot"},
+                            "position": {
+                                "new_path": data["position[new_path]"],
+                                "new_line": int(data["position[new_line]"]),
+                                "head_sha": data["position[head_sha]"],
+                            },
+                        }
+                    ]
+                }
+            )
+            return _FakeResp(status=201, json_data={"id": 1})
+        if url.endswith("/notes"):
+            body = data.get("body", "")
+            if body.startswith("**`b.py"):
+                writes.append(("fallback", "b.py"))
+                return _FakeResp(status=403, text="denied")
+            writes.append(("note", ""))
+            posted_discussions.append(
+                {"notes": [{"body": body, "author": {"username": "review-bot"}}]}
+            )
+            return _FakeResp(status=201, json_data={"id": 2})
+        return _FakeResp(status=201, json_data={"id": 1})
+
+    result = ReviewResult(
+        comments=[
+            ReviewComment(
+                path=path,
+                line=10,
+                end_line=None,
+                severity=Severity.WARNING,
+                category="bug",
+                title=f"finding in {path}",
+                body="y",
+                confidence=0.9,
+            )
+            for path in ("a.py", "b.py")
+        ],
+        summary="Found issues",
+    )
+    review = rendered(result, commit_sha="new")
+    with _patch(handler):
+        for _ in range(2):
+            with pytest.raises(ProviderError):
+                await GitLabProvider("tok").post_review(_PR, review)
+
+    assert writes.count(("note", "")) == 1
+    assert writes.count(("discussion", "a.py")) == 1
+    assert writes.count(("fallback", "b.py")) == 2
+
+
+def _seeded_handler(writes, seeded):
+    """A merge request that already carries ``seeded`` discussions; every write lands."""
+
+    def handler(method, url, **kw):
+        data = kw.get("data") or {}
+        if url.endswith("/changes"):
+            return _FakeResp(
+                json_data={
+                    "diff_refs": {"base_sha": "b", "start_sha": "s", "head_sha": "new"},
+                    "changes": [],
+                }
+            )
+        if method == "GET" and url.endswith("/user"):
+            return _FakeResp(json_data={"username": "review-bot"})
+        if method == "GET" and "/discussions" in url:
+            return _FakeResp(json_data=seeded)
+        if url.endswith("/discussions"):
+            writes.append(("discussion", data["body"]))
+        elif url.endswith("/notes"):
+            writes.append(("note", data.get("body", "")))
+        return _FakeResp(status=201, json_data={"id": 1})
+
+    return handler
+
+
+def _diff_note(author: str, body: str) -> dict:
+    return {
+        "notes": [
+            {
+                "body": body,
+                "author": {"username": author},
+                "position": {"new_path": "a.py", "new_line": 10, "head_sha": "new"},
+            }
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_other_users_notes_never_suppress_a_review_write():
+    result = ReviewResult(comments=_one_finding().comments, summary="Found issues")
+    review = rendered(result, commit_sha="new")
+    (item,) = review.inline
+    seeded = [
+        _diff_note("participant", item.body),
+        {"notes": [{"body": review.body, "author": {"username": "participant"}}]},
+    ]
+    writes: list = []
+    with _patch(_seeded_handler(writes, seeded)):
+        await GitLabProvider("tok").post_review(_PR, review)
+
+    assert ("note", review.body) in writes
+    assert ("discussion", item.body) in writes
+
+
+@pytest.mark.asyncio
+async def test_a_different_own_note_on_the_same_line_does_not_stand_in():
+    result = ReviewResult(comments=_one_finding().comments, summary="")
+    review = rendered(result, commit_sha="new")
+    (item,) = review.inline
+    writes: list = []
+    seeded = [_diff_note("review-bot", "an earlier, different finding")]
+    with _patch(_seeded_handler(writes, seeded)):
+        await GitLabProvider("tok").post_review(_PR, review)
+
+    assert writes.count(("discussion", item.body)) == 1
+
+
+@pytest.mark.asyncio
+async def test_own_identical_note_is_skipped_on_retry():
+    result = ReviewResult(comments=_one_finding().comments, summary="")
+    review = rendered(result, commit_sha="new")
+    (item,) = review.inline
+    writes: list = []
+    with _patch(_seeded_handler(writes, [_diff_note("review-bot", item.body)])):
+        await GitLabProvider("tok").post_review(_PR, review)
+
+    assert ("discussion", item.body) not in writes

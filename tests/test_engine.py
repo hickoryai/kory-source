@@ -12,18 +12,15 @@ from mira.config import MiraConfig
 from mira.core.diff_parser import parse_diff
 from mira.core.engine import (
     ReviewEngine,
-    _clamp_confidence_to_findings,
-    _diff_line_map,
     _drop_orphan_key_issues,
-    _drop_unanchorable_comments,
     _restrict_diff_to_paths,
     _security_relevant_files,
 )
+from mira.core.review_finish import clamp_confidence
 from mira.core.threads import _extract_sections
 from mira.llm.provider import LLMProvider
 from mira.models import (
     REPOSITORY_CHECK_PASS,
-    WALKTHROUGH_MARKER,
     FileChangeType,
     FileDiff,
     KeyIssue,
@@ -220,10 +217,10 @@ class TestReviewEngine:
         await engine.review_pr("https://github.com/test/repo/pull/1")
 
         mock_provider.post_review.assert_awaited_once()
-        posted = mock_provider.post_review.await_args.args[1]
-        assert [c.title for c in posted.comments] == ["Decision check did not run"]
-        assert posted.comments[0].severity is Severity.SUGGESTION
-        assert posted.comments[0].body == "The decision check did not run. This is not a pass."
+        posted = [item.comment for item in mock_provider.post_review.await_args.args[1].inline]
+        assert [c.title for c in posted] == ["Decision check did not run"]
+        assert posted[0].severity is Severity.SUGGESTION
+        assert posted[0].body == "The decision check did not run. This is not a pass."
 
     @pytest.mark.asyncio
     async def test_empty_diff(self, mock_llm: LLMProvider):
@@ -524,16 +521,20 @@ class TestReviewEngine:
         assert result.reviewed_files > 0
 
     @pytest.mark.asyncio
-    async def test_walkthrough_posted_before_review(
+    async def test_review_pr_posts_one_review_with_the_walkthrough_in_its_body(
         self, mock_llm: LLMProvider, mock_provider: AsyncMock
     ):
-        """Walkthrough placeholder + update happen before inline review posts."""
+        """review_pr writes once, through the shared publisher: no placeholder,
+        no separate walkthrough comment."""
         engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
         await engine.review_pr("https://github.com/test/repo/pull/1")
 
-        # Placeholder post + final walkthrough post (find_bot_comment mocked to None)
-        assert mock_provider.post_comment.call_count >= 1
-        mock_provider.post_review.assert_called_once()
+        mock_provider.post_review.assert_awaited_once()
+        rendered = mock_provider.post_review.await_args.args[1]
+        assert "## Kory Source PR Walkthrough" in rendered.body
+        assert "PR walkthrough summary." in rendered.body
+        mock_provider.post_comment.assert_not_called()
+        mock_provider.update_comment.assert_not_called()
 
     def _comment(self, severity: Severity) -> ReviewComment:
         return ReviewComment(
@@ -555,7 +556,7 @@ class TestReviewEngine:
                 reason="looks fine",
             ),
         )
-        _clamp_confidence_to_findings(wt, [self._comment(Severity.BLOCKER)])
+        clamp_confidence(wt, [self._comment(Severity.BLOCKER)])
         assert wt.confidence_score.score == 2
         assert wt.confidence_score.label == "Do not merge"
         assert "1 blocker" in wt.confidence_score.reason
@@ -568,7 +569,7 @@ class TestReviewEngine:
                 reason="looks fine",
             ),
         )
-        _clamp_confidence_to_findings(
+        clamp_confidence(
             wt,
             [self._comment(Severity.WARNING) for _ in range(3)],
         )
@@ -583,7 +584,7 @@ class TestReviewEngine:
                 reason="existing",
             ),
         )
-        _clamp_confidence_to_findings(wt, [])
+        clamp_confidence(wt, [])
         # No findings and LLM already scored low → leave as-is.
         assert wt.confidence_score.score == 1
         assert wt.confidence_score.label == "Major concerns"
@@ -602,7 +603,7 @@ class TestReviewEngine:
             self._comment(Severity.WARNING),
             self._comment(Severity.WARNING),
         ]
-        _clamp_confidence_to_findings(wt, comments)
+        clamp_confidence(wt, comments)
         # Blocker rule wins — score should be 2, not 3.
         assert wt.confidence_score.score == 2
         assert "1 blocker" in wt.confidence_score.reason
@@ -615,7 +616,7 @@ class TestReviewEngine:
                 reason="original",
             ),
         )
-        _clamp_confidence_to_findings(wt, [self._comment(Severity.BLOCKER)])
+        clamp_confidence(wt, [self._comment(Severity.BLOCKER)])
         # Already ≤ 2 → don't overwrite the LLM's more detailed reason.
         assert wt.confidence_score.score == 2
         assert wt.confidence_score.reason == "original"
@@ -623,87 +624,14 @@ class TestReviewEngine:
     def test_clamp_no_confidence_score_noop(self):
         wt = WalkthroughResult(confidence_score=None)
         # Should not crash.
-        _clamp_confidence_to_findings(wt, [self._comment(Severity.BLOCKER)])
+        clamp_confidence(wt, [self._comment(Severity.BLOCKER)])
         assert wt.confidence_score is None
 
     @pytest.mark.asyncio
-    async def test_streaming_walkthrough_three_stages(
+    async def test_nothing_is_posted_when_all_files_are_excluded(
         self, mock_llm: LLMProvider, mock_provider: AsyncMock
     ):
-        """End-to-end streaming flow: placeholder → in-progress walkthrough
-        → final walkthrough + inline review, in that order."""
-        # Simulate GitHub: first lookup returns None (no existing comment),
-        # subsequent lookups return the newly-created placeholder ID.
-        mock_provider.find_bot_comment = AsyncMock(side_effect=[None, 7, 7, 7, 7])
-
-        engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
-        await engine.review_pr("https://github.com/test/repo/pull/1")
-
-        # 1. One placeholder post.
-        mock_provider.post_comment.assert_called_once()
-        placeholder_body = mock_provider.post_comment.call_args[0][1]
-        assert "Reviewing this PR" in placeholder_body
-        assert "<!-- mira-walkthrough -->" in placeholder_body
-
-        # 2. In-progress walkthrough update (the one triggered by the callback)
-        #    and 3. final walkthrough update with stats.
-        update_bodies = [c[0][2] for c in mock_provider.update_comment.call_args_list]
-        assert len(update_bodies) >= 2
-
-        # One of the updates must have "Code review in progress" (in-progress mode)
-        in_progress_update = next(
-            (b for b in update_bodies if "Code review in progress" in b),
-            None,
-        )
-        assert in_progress_update is not None, "expected an in-progress walkthrough update"
-        # The final update must contain stats (review comments count).
-        final_update = update_bodies[-1]
-        assert "Code review in progress" not in final_update
-        assert "PR walkthrough summary" in final_update
-
-        # 4. Inline comments post fires once, at the end.
-        mock_provider.post_review.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_walkthrough_upserts_existing_comment(
-        self, mock_llm: LLMProvider, mock_provider: AsyncMock
-    ):
-        """Existing walkthrough comment is edited in place for both the
-        placeholder and the final walkthrough — no new comment created."""
-        mock_provider.find_bot_comment = AsyncMock(return_value=42)
-
-        engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
-        await engine.review_pr("https://github.com/test/repo/pull/1")
-
-        # Placeholder update + final walkthrough update = 2 edits on comment 42
-        assert mock_provider.update_comment.call_count >= 2
-        for call in mock_provider.update_comment.call_args_list:
-            assert call[0][1] == 42
-        mock_provider.post_comment.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_walkthrough_creates_when_no_existing(
-        self, mock_llm: LLMProvider, mock_provider: AsyncMock
-    ):
-        """When no walkthrough comment exists, the placeholder creates one and
-        the final walkthrough updates it in place."""
-        # Simulate realistic behaviour: initial lookup returns None, a subsequent
-        # lookup (after placeholder post) finds the newly-created comment by ID.
-        mock_provider.find_bot_comment = AsyncMock(side_effect=[None, 99, 99])
-
-        engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
-        await engine.review_pr("https://github.com/test/repo/pull/1")
-
-        # Exactly one new comment (the placeholder); rest are updates.
-        mock_provider.post_comment.assert_called_once()
-        assert mock_provider.update_comment.call_count >= 1
-
-    @pytest.mark.asyncio
-    async def test_placeholder_finalized_when_all_files_excluded(
-        self, mock_llm: LLMProvider, mock_provider: AsyncMock
-    ):
-        """A diff whose files are all excluded still finalizes the placeholder
-        instead of leaving it stuck on 'Reviewing this PR…' (#162)."""
+        """No findings and no walkthrough: review_pr posts nothing."""
         mock_provider.get_pr_diff.return_value = (
             "diff --git a/poetry.lock b/poetry.lock\n"
             "--- a/poetry.lock\n"
@@ -712,29 +640,13 @@ class TestReviewEngine:
             " line\n"
             "+new\n"
         )
-        mock_provider.find_bot_comment = AsyncMock(side_effect=[None, 7])
 
         engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
         result = await engine.review_pr("https://github.com/test/repo/pull/1")
 
         assert result.walkthrough is None
-        update_bodies = [c[0][2] for c in mock_provider.update_comment.call_args_list]
-        assert any("All files matched exclusion rules" in b for b in update_bodies)
-        assert not any("Reviewing this PR" in b for b in update_bodies)
-
-    @pytest.mark.asyncio
-    async def test_walkthrough_upsert_failure_does_not_block_review(
-        self, mock_llm: LLMProvider, mock_provider: AsyncMock
-    ):
-        """If find_bot_comment raises, the review still completes."""
-        mock_provider.find_bot_comment = AsyncMock(side_effect=RuntimeError("API error"))
-
-        engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
-        result = await engine.review_pr("https://github.com/test/repo/pull/1")
-
-        # Review still completed
-        mock_provider.post_review.assert_called_once()
-        assert result.reviewed_files > 0
+        mock_provider.post_review.assert_not_called()
+        mock_provider.post_comment.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_walkthrough_posted_with_summary(
@@ -744,10 +656,7 @@ class TestReviewEngine:
         engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
         await engine.review_pr("https://github.com/test/repo/pull/1")
 
-        # Collect every comment body sent to GitHub, across posts and updates.
-        bodies = [c[0][1] for c in mock_provider.post_comment.call_args_list]
-        bodies.extend(c[0][2] for c in mock_provider.update_comment.call_args_list)
-        combined = "\n".join(bodies)
+        combined = mock_provider.post_review.await_args.args[1].body
         assert "## Kory Source PR Walkthrough" in combined
         assert "PR walkthrough summary." in combined
 
@@ -771,10 +680,9 @@ class TestReviewEngine:
         engine = ReviewEngine(config=MiraConfig(), llm=llm, provider=mock_provider)
         await engine.review_pr("https://github.com/test/repo/pull/1")
 
-        # Walkthrough was posted (placeholder + final) but without review stats
-        bodies = [c[0][1] for c in mock_provider.post_comment.call_args_list]
-        bodies.extend(c[0][2] for c in mock_provider.update_comment.call_args_list)
-        combined = "\n".join(bodies)
+        # The walkthrough is in the review body, without review stats.
+        combined = mock_provider.post_review.await_args.args[1].body
+        assert "## Kory Source PR Walkthrough" in combined
         assert "### Review Status" not in combined
 
     @pytest.mark.asyncio
@@ -842,112 +750,25 @@ class TestReviewEngine:
                 )
 
     @pytest.mark.asyncio
-    async def test_review_failure_updates_placeholder_comment(
+    async def test_review_failure_propagates_and_posts_nothing(
         self,
         mock_provider: AsyncMock,
         sample_diff_text: str,
     ):
-        """When _review_diff_internal raises, the placeholder comment is updated
-        with a failure message before the exception propagates."""
+        """A failed review raises to its caller and writes nothing."""
         llm = MagicMock(spec=LLMProvider)
         llm.count_tokens = MagicMock(return_value=50)
         llm.usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
-        # Provider returns a valid placeholder ID so the update path can fire
-        # First call returns None (no existing comment), second returns the new ID
-        mock_provider.find_bot_comment = AsyncMock(side_effect=[None, 42])
-        mock_provider.post_comment = AsyncMock(return_value=42)
-        mock_provider.update_comment = AsyncMock()
-
-        pr_info = PRInfo(
-            title="Test PR",
-            description="",
-            base_branch="main",
-            head_branch="feature",
-            url="https://github.com/test/repo/pull/1",
-            number=1,
-            owner="test",
-            repo="repo",
-        )
-        mock_provider.get_pr_info.return_value = pr_info
-        mock_provider.get_pr_diff.return_value = sample_diff_text
-
         engine = ReviewEngine(config=MiraConfig(), llm=llm, provider=mock_provider)
-
-        # Patch _review_diff_internal to raise directly — bypasses all internal
-        # exception swallowing, tests the outer handler in review_pr.
         engine._review_diff_internal = AsyncMock(side_effect=ValueError("LLM broke"))
 
         with pytest.raises(ValueError, match="LLM broke"):
             await engine.review_pr("https://github.com/test/repo/pull/1")
 
-        # The original exception must propagate
-        # But before it did, the placeholder should have been updated
-        mock_provider.update_comment.assert_called_once()
-        call_args = mock_provider.update_comment.call_args
-        assert call_args[0][1] == 42, "must update the placeholder comment by ID"
-        body = call_args[0][2]
-        assert WALKTHROUGH_MARKER in body
-        assert "Code review" in body
-        assert "ValueError" in body
-
-    @pytest.mark.asyncio
-    async def test_review_failure_re_renders_walkthrough_without_in_progress(
-        self,
-        mock_provider: AsyncMock,
-        sample_diff_text: str,
-    ):
-        """When the walkthrough already landed in-progress, a subsequent
-        review failure must re-render it without the in-progress banner and
-        append the failure notice — not wipe it, not leave it stuck."""
-        llm = MagicMock(spec=LLMProvider)
-        llm.count_tokens = MagicMock(return_value=50)
-        llm.usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-
-        mock_provider.find_bot_comment = AsyncMock(side_effect=[None, 42])
-        mock_provider.post_comment = AsyncMock(return_value=42)
-        mock_provider.update_comment = AsyncMock()
-
-        pr_info = PRInfo(
-            title="Test PR",
-            description="",
-            base_branch="main",
-            head_branch="feature",
-            url="https://github.com/test/repo/pull/1",
-            number=1,
-            owner="test",
-            repo="repo",
-        )
-        mock_provider.get_pr_info.return_value = pr_info
-        mock_provider.get_pr_diff.return_value = sample_diff_text
-
-        engine = ReviewEngine(config=MiraConfig(), llm=llm, provider=mock_provider)
-
-        async def _raise_after_walkthrough(*args, **kwargs):
-            cb = kwargs.get("on_walkthrough_ready")
-            wt = WalkthroughResult(summary="Walkthrough summary")
-            if cb is not None:
-                await cb(wt)
-            raise ValueError("LLM broke")
-
-        engine._review_diff_internal = AsyncMock(side_effect=_raise_after_walkthrough)
-
-        with pytest.raises(ValueError, match="LLM broke"):
-            await engine.review_pr("https://github.com/test/repo/pull/1")
-
-        # update_comment called twice: once for in-progress, once for failure
-        assert mock_provider.update_comment.call_count == 2
-        # First call: in-progress banner present
-        first_body = mock_provider.update_comment.call_args_list[0][0][2]
-        assert "in progress" in first_body.lower()
-        # Second call: no in-progress banner, walkthrough content preserved,
-        # failure notice appended
-        second_body = mock_provider.update_comment.call_args_list[1][0][2]
-        assert "in progress" not in second_body.lower()
-        assert "Walkthrough summary" in second_body
-        assert "<details>" in second_body
-        assert "Review failed" in second_body
-        assert "ValueError" in second_body
+        mock_provider.post_review.assert_not_called()
+        mock_provider.post_comment.assert_not_called()
+        mock_provider.update_comment.assert_not_called()
 
 
 class TestDryRun:
@@ -2326,18 +2147,9 @@ index 0000003..0000004 100644
 """
 
 
-class TestDiffLineMap:
-    def test_maps_new_side_hunk_ranges(self):
-        line_map = _diff_line_map(_TWO_FILE_DIFF)
-        assert line_map["src/a.py"] == {10, 11, 12}
-        assert line_map["src/b.py"] == {1, 2}
-
-    def test_garbage_diff_yields_empty_map(self):
-        assert _diff_line_map("not a diff") == {}
-
-
-class TestDropUnanchorableComments:
-    """Comments outside the PR's base diff would 422 on GitHub — drop pre-post."""
+class TestFinishReviewAnchoring:
+    """Comments outside the PR diff would 422 on GitHub. The shared finishing
+    step lists them for the review body; it never drops a finding."""
 
     def _comment(self, path="src/a.py", line=11, end_line=None):
         return ReviewComment(
@@ -2351,27 +2163,38 @@ class TestDropUnanchorableComments:
             confidence=0.9,
         )
 
-    def test_keeps_comment_inside_hunk(self):
-        line_map = _diff_line_map(_TWO_FILE_DIFF)
-        kept, dropped = _drop_unanchorable_comments([self._comment(line=11)], line_map)
-        assert len(kept) == 1 and dropped == []
+    def _split(self, comments):
+        from mira.core.review_finish import finish_review
+        from mira.models import ReviewResult
 
-    def test_drops_comment_outside_hunk(self):
+        result = ReviewResult(comments=list(comments))
+        finished = finish_review(result, _TWO_FILE_DIFF)
+        assert len(result.comments) == len(comments)
+        return finished.inline_comments, finished.unanchored_comments
+
+    def test_keeps_comment_inside_hunk_inline(self):
+        inline, unanchored = self._split([self._comment(line=11)])
+        assert len(inline) == 1 and unanchored == []
+
+    def test_comment_outside_the_diff_goes_in_the_body(self):
         # Line 955 of a mainline file the PR never touched — the PR #90 case.
-        line_map = _diff_line_map(_TWO_FILE_DIFF)
-        comments = [self._comment(path="src/mira/index/pg_store.py", line=955)]
-        kept, dropped = _drop_unanchorable_comments(comments, line_map)
-        assert kept == [] and len(dropped) == 1
+        inline, unanchored = self._split([self._comment(path="src/other.py", line=955)])
+        assert inline == [] and len(unanchored) == 1
 
-    def test_drops_when_line_in_diff_file_but_outside_hunks(self):
-        line_map = _diff_line_map(_TWO_FILE_DIFF)
-        kept, dropped = _drop_unanchorable_comments([self._comment(line=500)], line_map)
-        assert kept == [] and len(dropped) == 1
+    def test_line_in_a_diff_file_but_outside_its_hunks(self):
+        inline, unanchored = self._split([self._comment(line=500)])
+        assert inline == [] and len(unanchored) == 1
 
-    def test_multiline_comment_needs_both_ends_in_diff(self):
-        line_map = _diff_line_map(_TWO_FILE_DIFF)
-        kept, dropped = _drop_unanchorable_comments([self._comment(line=11, end_line=40)], line_map)
-        assert kept == [] and len(dropped) == 1
+    def test_multiline_comment_needs_both_ends_in_one_hunk(self):
+        inline, unanchored = self._split([self._comment(line=11, end_line=40)])
+        assert inline == [] and len(unanchored) == 1
+
+    def test_no_diff_keeps_every_comment_inline(self):
+        from mira.core.review_finish import finish_review
+        from mira.models import ReviewResult
+
+        result = ReviewResult(comments=[self._comment(line=500)])
+        assert finish_review(result, None).unanchored == ()
 
 
 class TestRestrictDiffToPaths:

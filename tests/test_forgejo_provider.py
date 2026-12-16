@@ -158,3 +158,64 @@ class TestActedBotReviewEvidence:
         comments_out = await provider.get_review_comments(_PR, "review-bot")
         bot_comments = [comment for comment in comments_out if comment.author == "review-bot"]
         assert [comment.human_acted for comment in bot_comments] == [True, False]
+
+
+def _review_with_finding():
+    from mira.models import ReviewComment, ReviewResult, Severity
+
+    return ReviewResult(
+        comments=[
+            ReviewComment(
+                path="a.py",
+                line=3,
+                end_line=None,
+                severity=Severity.BLOCKER,
+                category="bug",
+                title="inline finding",
+                body="y",
+                confidence=0.9,
+            )
+        ],
+        summary="Found issues",
+    )
+
+
+class TestPostReviewFallback:
+    """A rejected batch becomes one body-only review on the reviewed commit."""
+
+    @pytest.mark.asyncio
+    async def test_422_posts_body_only_review_on_the_same_commit(self):
+        from tests.review_render import rendered
+
+        calls: list = []
+
+        def handler(method, url, **kw):
+            calls.append((method, url, kw.get("json")))
+            body = kw.get("json") or {}
+            if url.endswith("/reviews") and body.get("comments"):
+                return _FakeResp(status=422)
+            return _FakeResp(status=201, json_data={"id": 9})
+
+        with _patch(handler):
+            await ForgejoProvider("tok").post_review(
+                _PR, rendered(_review_with_finding(), commit_sha="old")
+            )
+
+        assert not [c for c in calls if "/issues/" in c[1]]
+        reviews = [c[2] for c in calls if c[1].endswith("/reviews")]
+        assert len(reviews) == 2
+        assert reviews[-1]["comments"] == []
+        assert reviews[-1]["commit_id"] == "old"
+        assert "inline finding" in reviews[-1]["body"]
+
+    @pytest.mark.asyncio
+    async def test_failed_body_only_review_raises(self):
+        from tests.review_render import rendered
+
+        def handler(method, url, **kw):
+            return _FakeResp(status=422)
+
+        with _patch(handler), pytest.raises(ProviderError):
+            await ForgejoProvider("tok").post_review(
+                _PR, rendered(_review_with_finding(), commit_sha="old")
+            )
