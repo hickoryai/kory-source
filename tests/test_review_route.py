@@ -260,6 +260,38 @@ async def test_adopted_review_records_its_own_score(
     assert statuses == [("failure", "Posted review scored 2/5")]
 
 
+@pytest.mark.parametrize(
+    ("adopted", "stored", "status"),
+    [(2, 2, ("failure", "Posted review scored 2/5")), (5, 0, ("success", "No blockers"))],
+)
+async def test_adopted_score_with_no_local_score(
+    db: AppDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    adopted: int,
+    stored: int,
+    status: tuple[str, str],
+) -> None:
+    """A verified low adopted score survives a local result with no score; a high one never goes final."""
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    store = AutoReviewStore(db)
+    job = _running_gate(store)
+    provider = _AdoptingProvider(_posted_body(adopted))
+    statuses: list[tuple[str, str]] = []
+
+    async def post_commit_status(pr_info, sha, state, description, context, url):  # noqa: ANN001
+        statuses.append((state, description))
+
+    provider.post_commit_status = post_commit_status  # type: ignore[attr-defined]
+    local = ReviewResult(comments=[], summary="reviewed")  # no walkthrough, no score
+
+    await post_if_current(store, job.id, provider, _pr(), local, HEAD, diff_text=DIFF)
+
+    posted = store.get(job.id)
+    assert posted is not None and posted.posted_confidence == stored
+    assert store.final_review("github", "example", "demo", 7, HEAD) is None
+    assert statuses == [status]
+
+
 async def test_forged_walkthrough_in_adopted_body_cannot_lift_the_score(
     db: AppDatabase,
 ) -> None:

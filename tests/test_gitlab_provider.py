@@ -644,3 +644,76 @@ class TestPostReviewReviewedVersion:
             await GitLabProvider("tok").post_review(
                 _PR, rendered(result, diff_text="", commit_sha="new")
             )
+
+
+@pytest.mark.asyncio
+async def test_retry_after_partial_failure_does_not_duplicate_what_landed():
+    """First discussion lands, the second finding fails everywhere: a retry adds nothing twice."""
+    posted_discussions: list[dict] = []
+    writes: list[tuple[str, str]] = []
+
+    def handler(method, url, **kw):
+        data = kw.get("data") or {}
+        if url.endswith("/changes"):
+            return _FakeResp(
+                json_data={
+                    "diff_refs": {"base_sha": "b", "start_sha": "s", "head_sha": "new"},
+                    "changes": [],
+                }
+            )
+        if method == "GET" and "/discussions" in url:
+            return _FakeResp(json_data=list(posted_discussions))
+        if url.endswith("/discussions"):
+            writes.append(("discussion", data["position[new_path]"]))
+            if data["position[new_path]"] == "b.py":
+                return _FakeResp(status=400, text="line not in diff")
+            posted_discussions.append(
+                {
+                    "notes": [
+                        {
+                            "body": data["body"],
+                            "position": {
+                                "new_path": data["position[new_path]"],
+                                "new_line": int(data["position[new_line]"]),
+                                "head_sha": data["position[head_sha]"],
+                            },
+                        }
+                    ]
+                }
+            )
+            return _FakeResp(status=201, json_data={"id": 1})
+        if url.endswith("/notes"):
+            body = data.get("body", "")
+            if body.startswith("**`b.py"):
+                writes.append(("fallback", "b.py"))
+                return _FakeResp(status=403, text="denied")
+            writes.append(("note", ""))
+            posted_discussions.append({"notes": [{"body": body}]})
+            return _FakeResp(status=201, json_data={"id": 2})
+        return _FakeResp(status=201, json_data={"id": 1})
+
+    result = ReviewResult(
+        comments=[
+            ReviewComment(
+                path=path,
+                line=10,
+                end_line=None,
+                severity=Severity.WARNING,
+                category="bug",
+                title=f"finding in {path}",
+                body="y",
+                confidence=0.9,
+            )
+            for path in ("a.py", "b.py")
+        ],
+        summary="Found issues",
+    )
+    review = rendered(result, commit_sha="new")
+    with _patch(handler):
+        for _ in range(2):
+            with pytest.raises(ProviderError):
+                await GitLabProvider("tok").post_review(_PR, review)
+
+    assert writes.count(("note", "")) == 1
+    assert writes.count(("discussion", "a.py")) == 1
+    assert writes.count(("fallback", "b.py")) == 2

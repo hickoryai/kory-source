@@ -824,8 +824,9 @@ expect merge conflicts:
   - `gitlab.py`: discussions take base, start and head SHAs from the one MR
     diff version whose head is the reviewed commit (new
     `_reviewed_diff_refs`); with no such version every finding goes in the
-    note. The review note is written before the discussions. A failed note
-    write, or a finding whose plain-note fallback fails, now raises;
+    note. The review note is written before the discussions, and a retry
+    skips what is already posted (new `_posted_marks`). A failed note write,
+    or a finding whose plain-note fallback fails, now raises;
   - `forgejo.py`: a rejected review is retried once as a body-only review on
     the same commit, replacing the per-comment conversation fallback;
   - `github.py` gains `get_review_body`, which the gate reads when it adopts

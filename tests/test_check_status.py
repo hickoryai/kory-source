@@ -526,6 +526,11 @@ async def test_forgejo_and_gitlab_summaries_use_walkthrough_ci_files() -> None:
 
     gitlab._changes = _changes  # type: ignore[method-assign]
     gitlab._request = _gitlab_request  # type: ignore[method-assign]
+
+    async def _no_discussions(_url: str) -> list[dict[str, object]]:
+        return []
+
+    gitlab._paginate = _no_discussions  # type: ignore[method-assign]
     gitlab._mr = lambda _pr: "/projects/1/merge_requests/1"  # type: ignore[method-assign]
     gitlab.post_comment = _post_comment  # type: ignore[method-assign]
     await gitlab.post_review(_pr(), rendered(_summary_result(".github/workflows/ci.yml")))

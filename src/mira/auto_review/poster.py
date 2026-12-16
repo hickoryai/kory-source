@@ -128,14 +128,17 @@ async def find_posted_review(
 async def adopted_confidence(
     provider: object, pr_info: PRInfo, review_id: int, local_confidence: int
 ) -> int:
-    """The score to record for an adopted review: never above either reading.
+    """The score to record for an adopted review.
 
-    The lower of the walkthrough score the adopted review itself shows and
-    ``local_confidence``, the clamped score of this result. A lower adopted
-    score wins over a higher local one, and text forged into the adopted body
-    cannot lift the score above what the findings allow. 0 when the provider
-    cannot read the review or its score cannot be verified, which leaves the
-    head eligible for another review.
+    ``shown`` is the walkthrough score the adopted review itself shows (0 when
+    the provider cannot read it or it cannot be verified) and
+    ``local_confidence`` is the clamped score of this result (0 when it has
+    none). With a local score, the lower of the two: a lower adopted score
+    wins, and text forged into the adopted body cannot lift the score above
+    what the findings allow. With no local score, a verified score at the
+    Blocker ceiling or below is kept, so it still fails the gate status, and
+    any higher score is 0, so the head is never final on the adopted body
+    alone. 0 leaves the head eligible for another review.
     """
     read = getattr(provider, "get_review_body", None)
     if read is None:
@@ -145,7 +148,10 @@ async def adopted_confidence(
     except Exception as exc:
         logger.warning("auto review: could not read adopted review %s: %s", review_id, exc)
         return 0
-    return min(walkthrough_confidence(body or ""), local_confidence)
+    shown = walkthrough_confidence(body or "")
+    if local_confidence > 0:
+        return min(shown, local_confidence)
+    return shown if 0 < shown <= BLOCKER_CEILING else 0
 
 
 review_routing_context: ContextVar[ReviewerRouting | None] = ContextVar(

@@ -52,7 +52,8 @@ the walkthrough's own confidence field was rendered; text such as
 rendered field stores 0. When the gate adopts a review already on the pull
 request, it stores the lower of the score that review shows (read with the
 provider's `get_review_body`) and this result's clamped score, or 0 when that
-score cannot be verified. A body with more than one walkthrough marker cannot
+score cannot be verified. When this result has no score, a verified adopted
+score of 2/5 or below is kept and a higher one records 0. A body with more than one walkthrough marker cannot
 be verified. An adopted review at 2/5 or below reports `failure` on the gate
 commit status.
 
@@ -64,7 +65,9 @@ base, start and head SHAs of the one diff version whose head is the reviewed
 commit; with no such version, every finding goes in the note. A failure to
 list the versions raises instead. GitLab writes the review note before any
 discussion, so a failed note leaves no discussion for a retry to duplicate,
-and an inline finding that fails even as a plain note raises.
+and an inline finding that fails even as a plain note raises. Before writing,
+GitLab reads the merge request's discussions and skips a note body or an
+inline anchor (path, line, head) that an earlier attempt already posted.
 
 `review_pr` posts one review with the walkthrough in its body. It no longer
 posts a "Reviewing this PR…" placeholder or a separate walkthrough comment.

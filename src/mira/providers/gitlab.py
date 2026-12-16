@@ -327,7 +327,7 @@ class GitLabProvider(BaseProvider):
     # ── posting ─────────────────────────────────────────────────────
 
     async def post_review(self, pr_info: PRInfo, rendered: RenderedReview) -> list[int]:
-        """Post one rendered review: inline discussions, then the body as a note.
+        """Post one rendered review: the body as a note, then inline discussions.
 
         Transport only; ``mira.review_publish`` builds every word. GitLab
         anchors a discussion through one merge request diff version: its
@@ -336,6 +336,8 @@ class GitLabProvider(BaseProvider):
         no discussion is posted and the note carries every finding. The note
         is written before any discussion. A failed note write, or an inline
         finding whose plain-note fallback also fails, raises ``ProviderError``.
+        A retry of the same review skips the note and the discussions an
+        earlier attempt already left on the merge request.
         """
         ids = [0] * rendered.comment_count
         if rendered.is_empty:
@@ -351,9 +353,10 @@ class GitLabProvider(BaseProvider):
             await self.post_comment(pr_info, rendered.body_with_all_findings)
             return ids
 
-        # The note goes first: if it fails, no discussion exists yet, so a
-        # retry cannot post the same discussions twice.
-        if rendered.body.strip():
+        # A retry after a partial failure skips what an earlier attempt
+        # already wrote. The note goes first, then each discussion.
+        bodies, anchors = await self._posted_marks(pr_info)
+        if rendered.body.strip() and rendered.body.strip() not in bodies:
             await self.post_comment(pr_info, rendered.body)
 
         posted = 0
@@ -364,6 +367,10 @@ class GitLabProvider(BaseProvider):
                 if comment.end_line and comment.end_line > comment.line
                 else comment.line
             )
+            head = refs.get("head_sha", "")
+            if (comment.path, line, head) in anchors or body.strip() in bodies:
+                posted += 1
+                continue
             position = {
                 "position[position_type]": "text",
                 "position[base_sha]": refs.get("base_sha", ""),
@@ -387,12 +394,43 @@ class GitLabProvider(BaseProvider):
                     "Inline note failed for %s:%s (%s); posting as a note", comment.path, line, exc
                 )
                 note = f"**`{comment.path}:{line}`**\n\n{body}"
-                # A finding that cannot be posted at all fails the review.
-                await self.post_comment(pr_info, note)
+                if note.strip() not in bodies:
+                    # A finding that cannot be posted at all fails the review.
+                    await self.post_comment(pr_info, note)
                 posted += 1
 
         logger.info("GitLab: posted %d/%d review notes", posted, len(rendered.inline))
         return ids
+
+    async def _posted_marks(self, pr_info: PRInfo) -> tuple[set[str], set[tuple[str, int, str]]]:
+        """Note bodies and inline anchors already on the merge request.
+
+        Anchors are ``(path, new_line, head_sha)`` of diff notes. A failure to
+        read them raises ``ProviderError`` before anything is written.
+        """
+        try:
+            discussions = await self._paginate(f"{self._mr(pr_info)}/discussions")
+        except Exception as e:
+            raise ProviderError(f"Failed to list MR discussions: {e}") from e
+        bodies: set[str] = set()
+        anchors: set[tuple[str, int, str]] = set()
+        for discussion in discussions:
+            if not isinstance(discussion, dict):
+                continue
+            for note in discussion.get("notes") or []:
+                if not isinstance(note, dict):
+                    continue
+                bodies.add(str(note.get("body") or "").strip())
+                position = note.get("position") or {}
+                if position.get("new_path") and position.get("new_line"):
+                    anchors.add(
+                        (
+                            str(position["new_path"]),
+                            int(position["new_line"]),
+                            str(position.get("head_sha") or ""),
+                        )
+                    )
+        return bodies, anchors
 
     async def _reviewed_diff_refs(self, pr_info: PRInfo, commit_sha: str) -> dict[str, str] | None:
         """Base, start and head SHAs of the diff version whose head is ``commit_sha``.

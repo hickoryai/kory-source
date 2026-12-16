@@ -136,13 +136,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     of the posted review, so a head with a Blocker is never a final 5/5.
     Confidence text in a summary is ignored. An adopted review records the
     lower of its own score and the local clamped score (0 when its score
-    cannot be verified), and a 1/5 or 2/5 adopted review fails the gate
-    commit status.
+    cannot be verified). With no local score, a verified adopted 1/5 or 2/5
+    is kept and a higher score records 0. A 1/5 or 2/5 adopted review fails
+    the gate commit status.
   - **Rejected inline batches:** GitHub and Forgejo post one body-only review
     on the reviewed commit with every finding, instead of comment by comment.
     GitLab uses all three SHAs of the reviewed diff version, posts the review
     note before any discussion, and raises on a failed note, versions list or
-    inline finding that cannot be posted even as a note.
+    inline finding that cannot be posted even as a note. A retry skips the
+    note and discussions an earlier attempt already posted.
   - **`review_pr` (CLI and webhook handlers):** posts one review on the
     commit it reviewed, with the walkthrough in its body. The "Reviewing
     this PR…" placeholder and separate walkthrough comment are gone, and
