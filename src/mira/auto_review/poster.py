@@ -286,7 +286,9 @@ async def post_if_current(
         return int(existing.posted_review_id or 0)
     if not store.repository_allows(existing):
         store.mark_skipped(
-            request_id, "repository_disabled", "The repository was disabled.",
+            request_id,
+            "repository_disabled",
+            "The repository was disabled.",
             lease_owner=existing.lease_owner,
         )
         return None
@@ -318,7 +320,9 @@ async def post_if_current(
         adopted = None
     if not store.repository_allows(existing):
         store.mark_skipped(
-            request_id, "repository_disabled", "The repository was disabled.",
+            request_id,
+            "repository_disabled",
+            "The repository was disabled.",
             lease_owner=existing.lease_owner,
         )
         return None
