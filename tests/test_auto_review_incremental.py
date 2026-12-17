@@ -122,7 +122,7 @@ async def test_seat_failure_retries_same_head(store, monkeypatch, failure, outco
     clock[0] = queued.retry_at
     if outcome == "pull_failed":
         # GitHub unreadable on the retry uses a retry instead of skipping the head.
-        reader.get_pull.side_effect = SnapshotError("pull_unavailable", "GitHub unavailable")
+        reader.get_pull.side_effect = SnapshotError("github_unavailable", "GitHub unavailable")
         second = await run_next()
         assert second.state == "queued"
         assert second.seat_retry_count == 2
@@ -150,7 +150,17 @@ async def test_seat_failure_retries_same_head(store, monkeypatch, failure, outco
 
 
 @pytest.mark.parametrize(
-    "outcome", ["adopt", "post", "lookup_failed", "head_changed", "pull_failed", "capture_failed"]
+    "outcome",
+    [
+        "adopt",
+        "post",
+        "lookup_failed",
+        "head_changed",
+        "pull_failed",
+        "capture_failed",
+        "diff_unavailable",
+        "pr_not_found",
+    ],
 )
 async def test_expired_posting_lease_recovers_without_duplicate(store, monkeypatch, outcome):
     enqueue(store, HEADS[0])
@@ -198,15 +208,19 @@ async def test_expired_posting_lease_recovers_without_duplicate(store, monkeypat
     reader = SimpleNamespace(
         get_pull=AsyncMock(
             return_value=frozen(live_head).meta,
-            side_effect=SnapshotError("pull_unavailable", "GitHub unavailable")
+            side_effect=SnapshotError("github_unavailable", "GitHub unavailable")
             if outcome == "pull_failed"
+            else SnapshotError("pr_not_found", "gone")
+            if outcome == "pr_not_found"
             else None,
         )
     )
     snapshot = AsyncMock(
         return_value=frozen(HEADS[0]),
-        side_effect=SnapshotError("diff_unavailable", "unavailable")
+        side_effect=SnapshotError("github_unavailable", "unavailable")
         if outcome == "capture_failed"
+        else SnapshotError("diff_unavailable", "missing base or head sha")
+        if outcome == "diff_unavailable"
         else None,
     )
     monkeypatch.setattr("mira.auto_review.runner.capture", snapshot)
@@ -234,6 +248,14 @@ async def test_expired_posting_lease_recovers_without_duplicate(store, monkeypat
         assert final.retry_at > time.time()
         assert final.post_attempts == retry.post_attempts + 1
         assert load_result(final.retry_result_json).summary == "finished before shutdown"
+        return
+    if outcome in {"diff_unavailable", "pr_not_found"}:
+        # A failure that repeats on every attempt skips the head with its own
+        # code instead of waiting out the transient retry window.
+        lookup.assert_not_called()
+        writer.post_review.assert_not_called()
+        assert final.state == "skipped"
+        assert final.error_code == outcome
         return
 
     lookup.assert_awaited_once()

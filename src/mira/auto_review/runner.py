@@ -47,6 +47,7 @@ from mira.auto_review.reviewer_routing import commit_companies, legacy_company, 
 from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
     PROVIDER_ERROR_CODE,
+    RETRYABLE_SKIP_CODES,
     AutoReviewRequest,
     AutoReviewStore,
     AutoReviewWork,
@@ -292,6 +293,10 @@ async def execute_request(
             if not (
                 current.seat_retry_count or current.verify_pending_post or current.retry_result_json
             ):
+                raise
+            if isinstance(exc, SnapshotError) and exc.code not in RETRYABLE_SKIP_CODES:
+                # A missing sha or a deleted pull request fails the same way
+                # on every attempt, so the head is skipped with that code.
                 raise
             # A retry keeps its saved review and its pending-post check instead
             # of being skipped because GitHub could not be read this time.
