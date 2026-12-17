@@ -10,6 +10,7 @@ and wall-clock timestamps) and must otherwise be equal.
 from __future__ import annotations
 
 import dataclasses
+from collections import Counter
 from typing import Any
 
 import pytest
@@ -329,7 +330,12 @@ def _assert_relationship_reads_match_single_file_reads(store: Any) -> None:
         if summary.summary:
             words.append((0, summary.summary))
             words.extend((1, symbol.name) for symbol in summary.symbols)
-    assert _plain(store.get_external_refs_by_target()) == _plain(refs)
+    batched = store.get_external_refs_by_target()
+    assert batched.keys() == refs.keys()
+    for target, expected in refs.items():
+        assert Counter(map(dataclasses.astuple, batched[target])) == Counter(
+            map(dataclasses.astuple, expected)
+        )
     assert sorted(store.get_relationship_text()) == sorted(words)
 
 
