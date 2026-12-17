@@ -10,6 +10,7 @@ and wall-clock timestamps) and must otherwise be equal.
 from __future__ import annotations
 
 import dataclasses
+from collections import Counter
 from typing import Any
 
 import pytest
@@ -312,13 +313,50 @@ def _workload(store: Any) -> dict[str, Any]:
     return {k: _plain(v) for k, v in out.items()}
 
 
+def _assert_relationship_reads_match_single_file_reads(store: Any) -> None:
+    # Empty summaries skip their symbols, while whitespace-only summaries retain them.
+    store.upsert_summary(
+        FileSummary("empty.py", "python", "", symbols=[SymbolInfo("SkipMe", "class", "", "")])
+    )
+    store.upsert_summary(
+        FileSummary("space.py", "python", " ", symbols=[SymbolInfo("KeepMe", "class", "", "")])
+    )
+    refs: dict[str, list[ExternalRef]] = {target: [] for target in store.get_all_external_targets()}
+    words = []
+    for path in store.all_paths():
+        summary = store.get_summary(path)
+        for ref in summary.external_refs:
+            refs[ref.target].append(ref)
+        if summary.summary:
+            words.append((0, summary.summary))
+            words.extend((1, symbol.name) for symbol in summary.symbols)
+    batched = store.get_external_refs_by_target()
+    assert batched.keys() == refs.keys()
+    for target, expected in refs.items():
+        assert Counter(map(dataclasses.astuple, batched[target])) == Counter(
+            map(dataclasses.astuple, expected)
+        )
+    assert sorted(store.get_relationship_text()) == sorted(words)
+
+
 @pytest.mark.parametrize("server", SERVERS)
 def test_server_index_store_matches_sqlite(server, tmp_path):
-    expected = _workload(IndexStore(str(tmp_path / "index.db")))
+    sqlite = IndexStore(str(tmp_path / "index.db"))
+    expected = _workload(sqlite)
+    _assert_relationship_reads_match_single_file_reads(sqlite)
+    sqlite.close()
     with index_store_connection(server) as url:
-        got = _workload(PgIndexStore(OWNER, REPO, url))
+        store = PgIndexStore(OWNER, REPO, url)
+        got = _workload(store)
         mismatched = {k: (expected[k], got[k]) for k in expected if expected[k] != got.get(k)}
         assert mismatched == {}
+        # An old server index can retain a dangling reference. Its target stays visible.
+        store._exec(
+            "INSERT INTO external_refs (owner, repo, file_path, kind, target) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (OWNER, REPO, "removed.py", "git_url", "https://example.test/orphan"),
+        )
+        _assert_relationship_reads_match_single_file_reads(store)
         # The org-wide readers return this repo's rows.
         assert {r["name"] for r in pg_store.list_packages_org_wide(url)} == {"react", "jest"}
         assert pg_store.count_vulnerabilities_org_wide(url) == {"high": 1, "critical": 1}

@@ -10,6 +10,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from mira.index.store import (
         DirectorySummary,
         ExternalRef,
@@ -18,6 +20,21 @@ if TYPE_CHECKING:
 
 
 class _StoreSharedMixin:
+    @staticmethod
+    def _group_external_refs(
+        rows: Iterable[tuple[str, str, str, str, str | None]],
+    ) -> dict[str, list[ExternalRef]]:
+        from mira.index.store import ExternalRef
+
+        by_target: dict[str, list[ExternalRef]] = {}
+        for target, path, kind, description, indexed_path in rows:
+            refs = by_target.setdefault(target, [])
+            # Older server indexes can contain refs whose file no longer exists.
+            # Their targets were discoverable, but their refs were never attached.
+            if indexed_path is not None:
+                refs.append(ExternalRef(path, kind, target, description))
+        return by_target
+
     def get_summaries(self, paths: list[str]) -> dict[str, FileSummary]:
         result: dict[str, FileSummary] = {}
         for path in paths:

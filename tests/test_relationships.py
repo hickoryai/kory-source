@@ -432,6 +432,7 @@ class TestRepoGrouping:
         """Repos with mutual edges AND matching naming are grouped."""
         rs = _setup_grouped_repos(tmp_path)
         groups = rs.group_repos(rs.repos)
+        assert rs.group_repos(rs.repos, edges=rs.resolve_edges(batch_refs=True)) == groups
         payment_group = [g for g in groups if "org/payments-service" in g.repos]
         assert len(payment_group) == 1
         assert "org/payments-worker" in payment_group[0].repos
