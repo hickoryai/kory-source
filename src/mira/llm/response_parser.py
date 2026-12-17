@@ -37,6 +37,7 @@ class LLMComment(BaseModel):
     suggestion: str | None = None
     agent_prompt: str | None = None
     existing_code: str = ""
+    decision_required: bool = False
 
 
 class LLMKeyIssue(BaseModel):
@@ -191,6 +192,27 @@ def convert_to_review_comments(
     result: list[ReviewComment] = []
 
     for c in response.comments:
+        if c.decision_required:
+            # A finding a person must decide is never dropped for its place;
+            # finish_review anchors it on a diff line.
+            result.append(
+                ReviewComment(
+                    path=c.path,
+                    line=max(1, c.line),
+                    end_line=c.end_line if c.end_line and c.end_line > c.line else None,
+                    severity=Severity.BLOCKER,
+                    category=c.category,
+                    title=c.title[:80] if c.title else "",
+                    body=c.body,
+                    confidence=c.confidence,
+                    suggestion=None,
+                    agent_prompt=c.agent_prompt,
+                    existing_code=c.existing_code,
+                    decision_required=True,
+                )
+            )
+            continue
+
         if valid_paths is not None and c.path not in valid_paths:
             continue
 

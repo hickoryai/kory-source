@@ -62,7 +62,18 @@ SUBMIT_REVIEW_TOOL = {
                                     "'HUMAN ATTENTION:'. Never use it about how the reviewer "
                                     "sorts or prints decisions (decision rows, verdict names, "
                                     "the Decisions section); file an ordinary finding instead. "
-                                    "Never ask a person to choose a cap or a limit."
+                                    "Never ask a person to choose a cap or a limit. A finding "
+                                    "that cannot proceed without a person's decision sets "
+                                    "decision_required instead."
+                                ),
+                            },
+                            "decision_required": {
+                                "type": "boolean",
+                                "description": (
+                                    "True when this change cannot proceed until a person "
+                                    "decides (an owner's ruling is missing or the change "
+                                    "departs from one). The finding is always a Blocker. "
+                                    "Leave false for information a person may want to know."
                                 ),
                             },
                             "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},

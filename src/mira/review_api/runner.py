@@ -34,6 +34,7 @@ from typing import Any
 from mira.core.review_finish import finish_review
 from mira.exceptions import LLMError, MiraError
 from mira.legacy_names import is_kory_provider
+from mira.registry.required_decisions import dispositions, initial_status
 from mira.registry.uncited import advisory_findings
 from mira.review_api.snapshot import (
     FrozenSnapshot,
@@ -357,6 +358,9 @@ def _finding(index: int, c: Any) -> dict[str, Any]:
         "source_pass": c.source_pass,
         # Validated registry citations are not wired in yet. Never guessed here.
         "registry_ids": [],
+        # A person must decide it before merge: open or needs_owner.
+        "decision_required": bool(c.decision_required),
+        "disposition": initial_status(c) if c.decision_required else None,
     }
 
 
@@ -518,6 +522,7 @@ async def run_job(
                 "key_issues": key_issues,
                 "coverage": _coverage(snapshot, result),
                 "decision_check": _decision_check(checks),
+                "required_decisions": dispositions(result, snapshot.meta.head_sha),
             },
             model_calls=calls,
         )

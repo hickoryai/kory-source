@@ -917,3 +917,65 @@ Tests: `tests/test_rules_resolve.py`, `test_rules_mirror.py`,
 `test_rules_inventory.py`, `test_rules_review.py`, `test_rules_api.py` (new);
 `test_api_routes.py`, `test_nested_repo_rules.py`,
 `test_app_database_backends.py`, `test_decision_registry.py` (cap).
+
+## Required decisions block the merge (HAI-15823)
+
+A finding that cannot proceed without a person's decision is a Blocker. The
+reviewer marks it with `decision_required` on `submit_review`; a decision row
+judged `contradicted-without-approval` (with no human approval) becomes one
+too. Both take one path: a Blocker at the reviewer's own confidence, never
+turned into a HUMAN ATTENTION note and never dropped by the noise filter, the
+dedupe or the critic. Its posted text never opens a line with
+`HUMAN ATTENTION:`, a legacy decision-row title or the FYI line. One with no
+diff line is posted on the nearest changed line of its file, else the first
+changed line of the diff, and names its true place. Informational HUMAN
+ATTENTION notes, ordinary findings and new-behavior rows are unchanged. This
+reverses the HAI-15152 rule that decision rows never block.
+
+Each required finding has a disposition bound to the reviewed head: `open`
+(it departs from a recorded decision), `needs_owner` (no decision covers it)
+or `resolved_by_decision` with the decision id. A reply on the finding that
+tags the reviewer with a decision id and a reason is judged under the existing
+standard: a live record (`recorded`) a person made (`authority/1`
+`explicit_human`; an agent's record never approves), judged by the review-mode
+rules read from the pull request's base as `changed-with-approval` with human
+approval (never guessed), with a literal quote of the record
+(`conflicts._quotes_statement`). An accepted citation records the resolution,
+replies, replaces that one comment's Blocker badge, and recomputes the gate
+commit status from the findings left. Anything else replies why and the
+Blocker stays. A new head starts again.
+
+Storage is one table, `auto_review_dispositions`, created idempotently by
+`AutoReviewStore` like its other tables: `auto_review_requests` keeps one row
+per head and role and clears its result on post, `review_api_jobs` is written
+once per job, `feedback_events` has no head or decision id, and the registry
+takes no review-time records.
+
+Known gaps, outside Kory Source: a diff with no right-side line (deletions
+only, binary) leaves the finding in the review body, where a merge gate that
+reads inline comments only does not count it; and a resolved finding does not
+raise the posted review's confidence score.
+
+Fork-owned: `src/mira/registry/required_decisions.py` (new),
+`src/mira/registry/review_decisions.py` (contradicted rows become required
+findings; `file_anchor` in the row schema), `src/mira/core/attention.py`,
+`src/mira/core/review_finish.py`, `src/mira/auto_review/poster.py` and
+`store.py`, `src/mira/review_api/runner.py` and `gate_client.py`,
+`tests/test_required_decisions.py` (new).
+
+Upstream files touched, and why:
+
+- `src/mira/models.py`: `ReviewComment.decision_required` and `decision_id`.
+- `src/mira/llm/tool_schemas.py`, `src/mira/llm/prompts/templates/review.jinja2`:
+  the reviewer can mark a finding `decision_required`.
+- `src/mira/llm/response_parser.py`: a required finding is kept whatever its
+  place; `finish_review` anchors it.
+- `src/mira/core/engine.py`: one import and two lines keep required findings
+  out of the noise filter, dedupe and critic. The registry test's cap moves to
+  651.
+- `src/mira/providers/formatting.py`: a required finding prints the Blocker
+  badge and how to clear it, never the information-note line.
+- `src/mira/providers/github.py`: `update_review_comment`.
+- `src/mira/platforms/github/webhook.py`: a reply on a recorded required
+  finding goes to the citation judge instead of reject or free-form reply; a
+  coding agent's bot may send one.

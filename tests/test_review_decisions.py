@@ -15,6 +15,7 @@ from mira.auto_review.config import review_preamble
 from mira.auto_review.poster import render_secondary_review
 from mira.auto_review.runner import build_trial_engine
 from mira.core.engine import ReviewEngine
+from mira.core.review_finish import finish_review
 from mira.exceptions import ProviderError
 from mira.models import ReviewComment, ReviewResult, Severity
 from mira.registry.review_decisions import (
@@ -24,10 +25,10 @@ from mira.registry.review_decisions import (
     MAX_STEPS,
     SCRIPT_PATH,
     UNCHECKED,
-    _blocker_comments,
     attach_review_decisions,
     format_decisions,
     render_stdout,
+    required_comments,
     review_mode_section,
     split_cli,
     without_decision_pass,
@@ -834,7 +835,8 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     assert HEAD not in {ref for _path, ref in reader.refs}
     section, findings = format_decisions(payload)
     assert findings == ""
-    assert result.decisions_section == section
+    assert result.decisions_section.startswith(section)
+    assert "posted as a Blocker that a person must settle" in result.decisions_section
     assert result.decisions_section.startswith("## Decisions")
     assert "Decision note (for information, does not block)" in section
     assert "contradicted-without-approval" not in section
@@ -845,8 +847,15 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     assert "adds a second approval store" not in section
     assert "New behavior nobody asked for (does not block)" in section
     assert "What this PR adds: The review did not describe this change in plain words." in section
-    assert result.comments == [existing]
-    assert not any(comment.source_pass == "decisions" for comment in result.comments)
+    # The unapproved contradiction is a required-decision Blocker (HAI-15823).
+    assert result.comments[0] == existing
+    required = result.comments[1:]
+    assert len(required) == 1
+    assert required[0].decision_required
+    assert required[0].severity == Severity.BLOCKER
+    assert (required[0].path, required[0].line) == ("app/policy.py", 40)
+    assert required[0].decision_id == "reg_human"
+    assert required[0].source_pass == "decisions"
     body = _review_body(result, HEAD, "gate")
     assert (
         body.index(review_preamble(HEAD, "gate"))
@@ -862,25 +871,10 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     assert "new line that narrows" in seat.prompts[0]
 
 
-def test_an_older_badge_is_not_a_review_comment() -> None:
-    findings = "\n".join(
-        [
-            "🛑 Blocker — must fix before merge",
-            "app/policy.py:40",
-            "Contradicts a human decision",
-            "",
-            "This pull request narrows a human decision without a human approval.",
-            'Human (reg_human): "keep the old rule"',
-            'This PR: "new line that narrows"',
-        ]
-    )
-    assert _blocker_comments(findings, DIFF) == []
-    assert (
-        _blocker_comments(
-            "FYI — for the author\napp/policy.py:40\nContradicts a human decision", DIFF
-        )
-        == []
-    )
+def test_printer_text_is_never_a_review_comment() -> None:
+    """An older base script's badge or FYI text is not what gets posted."""
+    assert required_comments({"mode": "review"}) == []
+    assert required_comments("FYI — for the author\napp/policy.py:40") == []
 
 
 async def test_anchor_falls_back_to_a_hunk_line(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -890,7 +884,13 @@ async def test_anchor_falls_back_to_a_hunk_line(monkeypatch: pytest.MonkeyPatch)
     result, _reader = await _run(_files(script), _Seat([_submit(payload)]))
     assert result.decisions_section.startswith("## Decisions")
     assert "Decision note (for information, does not block)" in result.decisions_section
-    assert result.comments == []
+    [required] = result.comments
+    assert required.path == "nope.py"
+    finished = finish_review(result, DIFF)
+    [moved] = finished.inline_comments
+    assert (moved.path, moved.line) == ("app/policy.py", 38)
+    assert "`nope.py:9`" in moved.body
+    assert finished.unanchored == ()
 
 
 async def test_a_diff_with_no_hunk_still_prints_the_section(
@@ -901,7 +901,7 @@ async def test_a_diff_with_no_hunk_still_prints_the_section(
     payload = review([contradiction()], head=HEAD, base=BASE)
     result, _reader = await _run(_files(script), _Seat([_submit(payload)]), diff_text="")
     assert result.decisions_section.startswith("## Decisions")
-    assert result.comments == []
+    assert [c.decision_required for c in result.comments] == [True]
 
 
 async def test_unreachable_registry_json_prints_the_unchecked_line(
@@ -962,8 +962,8 @@ async def test_python_printer_runs_only_when_node_is_absent(
     result, reader = await _run(_files(_script()), _Seat([_submit(payload)]))
     section, findings = format_decisions(payload)
     assert findings == ""
-    assert result.decisions_section == section
-    assert result.comments == []
+    assert result.decisions_section.startswith(section)
+    assert [c.decision_required for c in result.comments] == [True]
     assert ran == []
     assert SCRIPT_PATH not in {path for path, _ref in reader.refs}
 

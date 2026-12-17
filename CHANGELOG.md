@@ -8,6 +8,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A finding that needs a person's decision blocks the merge.** The reviewer
+  marks such a finding `decision_required`, and a change that contradicts an
+  earlier decision with no approval becomes one too. Each is a Blocker, never
+  an information note, posted on a diff line a merge gate reads, with a
+  disposition per head (`open`, `needs_owner`, `resolved_by_decision`). A reply
+  on the finding that cites a live decision a person made, judged by the
+  review-mode rules from the pull request's base, resolves it for that head and
+  refreshes the gate status. Review API findings carry `decision_required` and
+  `disposition`, and jobs list `required_decisions`. Table
+  `auto_review_dispositions`. See FORK.md, HAI-15823.
+
 - **Reviews use the rules merged in Git, and the Rules page browses them.**
   Each review applies the root `AGENTS.md`, every `AGENTS.md` in a folder above
   each changed file (never a sibling folder's), and the documents those files

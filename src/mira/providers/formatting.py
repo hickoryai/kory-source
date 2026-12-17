@@ -235,7 +235,16 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
     )
     if not any(part.strip() for part in (title, body_in, prompt_in, suggestion_in)):
         return ""
-    attention, cleaned = _hoist_human_attention(body_in, prompt_in)
+    required = comment.decision_required
+    if required:
+        # A person must decide it before merge: a Blocker, never a note.
+        from mira.registry.required_decisions import clean_text
+
+        attention, cleaned = "", [clean_text(body_in), clean_text(prompt_in)]
+        badge = _SEVERITY_BADGE[Severity.BLOCKER]
+        title = clean_text(title)
+    else:
+        attention, cleaned = _hoist_human_attention(body_in, prompt_in)
     if attention:
         # A human-decision finding is never a Blocker.
         badge = _SEVERITY_BADGE[Severity.NITPICK]
@@ -257,6 +266,11 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
     parts.append("")
     if title.strip():
         parts.append(f"**{title}**")
+        parts.append("")
+    if required:
+        from mira.registry.required_decisions import required_lines
+
+        parts.extend(required_lines(bot_name))
         parts.append("")
     parts.append(f"Fix `{_location(comment)}`.")
     if body_text:

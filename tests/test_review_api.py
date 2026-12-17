@@ -1881,6 +1881,8 @@ def test_uncited_decision_is_an_advisory_finding(env):
             "suggestion": None,
             "source_pass": "registry_uncited_decision",
             "registry_ids": [],
+            "decision_required": False,
+            "disposition": None,
         }
         assert finding["body"].startswith("The pull request body, line 4, ")
         assert '"Divide before returning"' in finding["body"]

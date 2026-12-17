@@ -4,9 +4,11 @@ The seat reads the investigate skill's review mode and the review-pr
 decisions reference from the pull request's base commit. This module prints
 that answer in the Decisions section as short plain-language notes: one note
 per behavior change, with person names, calendar dates and source links.
-Findings stay empty. A note is not a review comment and never blocks. It
-writes no registry objects. A failure leaves the exact unchecked line and
-does not raise.
+A change that contradicts an earlier decision with no approval also becomes
+a required-decision finding: a Blocker a person must settle
+(``mira.registry.required_decisions``). Other notes never block. It writes
+no registry objects. A failure leaves the exact unchecked line and does not
+raise.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from mira.models import ReviewComment, ReviewResult
+from mira.models import ReviewComment, ReviewResult, Severity
 from mira.registry import get_registry
 from mira.registry.access import reviewer_context
 from mira.registry.wording import NOBODY, present
@@ -206,6 +208,10 @@ _SUBMIT_TOOL: dict[str, Any] = {
                             },
                             "human_clause": {"type": "string"},
                             "source_url": {"type": "string"},
+                            "file_anchor": {
+                                "type": "string",
+                                "description": "path:line of the change in this diff, if one.",
+                            },
                         },
                     },
                 },
@@ -305,8 +311,14 @@ async def _attach(
     if not section.startswith("## Decisions"):
         result.decisions_section = UNCHECKED
         return
-    comments = _blocker_comments(findings, diff_text or "")
+    del findings
+    comments = required_comments(payload)
     result.comments = [*result.comments, *comments]
+    if comments:
+        section += (
+            "\n\nA change above departs from an earlier decision with no approval. "
+            "It is posted as a Blocker that a person must settle."
+        )
     result.decisions_section = section
 
 
@@ -904,7 +916,70 @@ def _one_line(value: Any) -> str:
     return _NEWLINES.sub(" ", value).strip()
 
 
-def _blocker_comments(findings: str, diff_text: str) -> list[ReviewComment]:
-    """A decision row is not a review comment, including an older badge block."""
-    del findings, diff_text
-    return []
+_FILE_ANCHOR = re.compile(r"^(?P<path>[^\s:]+):(?P<line>\d+)(?:-\d+)?$")
+
+
+def _anchor_of(row: dict[str, Any]) -> tuple[str, int]:
+    """The row's ``file_anchor`` as ``(path, line)``; ``("", 1)`` when it has none."""
+    match = _FILE_ANCHOR.match(_one_line(row.get("file_anchor")))
+    if match is None:
+        return "", 1
+    return match.group("path"), max(1, int(match.group("line")))
+
+
+def required_comments(payload: Any) -> list[ReviewComment]:
+    """One required-decision Blocker per change that contradicts an earlier decision.
+
+    Printer text (an older base script's FYI line or badge) is never posted.
+    The finding is built from the rows: what changes, the earlier decision and
+    who chose this version. ``finish_review`` anchors it on a diff line.
+    """
+    if not _is_review(payload):
+        return []
+    comments: list[ReviewComment] = []
+    seen: set[str] = set()
+    for item in payload["rows"]:
+        row = item if isinstance(item, dict) else {}
+        if _one_line(row.get("verdict")) not in _CONFLICT_VERDICTS:
+            continue
+        if row.get("approval") == "human":
+            continue
+        behavior = _behavior(row)
+        earlier = _source_text(_earlier(row), with_in=True)
+        key = _behavior_key(behavior) if behavior else "\0" + earlier
+        if key in seen:
+            continue
+        seen.add(key)
+        chooser = _conflict_chooser(row) or "not recorded"
+        path, line = _anchor_of(row)
+        confidence = row.get("confidence")
+        comments.append(
+            ReviewComment(
+                path=path,
+                line=line,
+                end_line=None,
+                severity=Severity.BLOCKER,
+                category="other",
+                title="This change departs from an earlier decision",
+                body="\n".join(
+                    [
+                        f"What this PR changes: {behavior or _NOT_DESCRIBED}",
+                        f"Earlier decision: {earlier}",
+                        f"Who chose this PR's version: {chooser}",
+                        "",
+                        "Follow the earlier decision, or have a person decide to change it.",
+                    ]
+                ),
+                confidence=(
+                    float(confidence)
+                    if isinstance(confidence, int | float)
+                    and not isinstance(confidence, bool)
+                    and 0 <= confidence <= 1
+                    else 0.9
+                ),
+                source_pass="decisions",
+                decision_required=True,
+                decision_id=_one_line(row.get("decision_id")),
+            )
+        )
+    return comments

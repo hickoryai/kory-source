@@ -72,6 +72,7 @@ from mira.models import (
 from mira.providers.base import BaseProvider
 from mira.registry.prompt import SEARCH_DECISIONS_TOOL, apply_registry, finish_registry
 from mira.registry.repo_rules.review import for_engine as pin_repository_rules
+from mira.registry.required_decisions import split_required
 
 # Moved to the publish route; the name stays importable from here.
 from mira.review_publish import (  # noqa: F401
@@ -1391,6 +1392,7 @@ class ReviewEngine:
             skipped_paths_only = sorted(current_paths - set(selected_paths))
 
         all_comments = [classify_severity(c) for c in all_comments]
+        required_comments, all_comments = split_required(all_comments)
 
         final_comments = filter_noise(
             all_comments,
@@ -1443,6 +1445,7 @@ class ReviewEngine:
             except Exception as exc:
                 logger.warning("Self-critique pass failed, keeping original comments: %s", exc)
 
+        final_comments = required_comments + final_comments
         if self.registry_context:
             final_comments = await finish_registry(self, final_comments)
         final_comments, all_key_issues = attention_as_notes(final_comments, all_key_issues)

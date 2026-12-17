@@ -264,6 +264,13 @@ Errors use one shape:
   change contradicts, each as `{relation, approved_id, existing_clause,
   new_clause, path, line}`. `approved_id` keeps its name for compatibility;
   it is the id of the person's record. Hits are notes, never findings, and never block.
+- A finding with `decision_required: true` needs a person's decision before
+  merge (HAI-15823). It is always a `blocker`. Its `disposition` is `open`
+  (it departs from a recorded decision) or `needs_owner` (no decision covers
+  it); other findings have `decision_required: false` and `disposition: null`.
+  `required_decisions` lists one row per such finding, bound to the reviewed
+  head: `{key, head_sha, path, line, title, status, earlier_decision_id,
+  decision_id}`. `mira review-gate` exits 1 while any row is unresolved.
 - `pending_work` lists model calls waiting for the submitting client. A
   server job's list is always empty. It is always an array, oldest first, and empty when nothing is waiting, on
   submit, and once the job is terminal. See [Requester work](#requester-work).

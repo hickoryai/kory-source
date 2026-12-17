@@ -145,6 +145,10 @@ class ReviewComment:
     # Which pipeline pass produced this ("main", "security", or "osv") — lets eval
     # artifacts attribute FP share per pass. Not posted anywhere.
     source_pass: str = "main"
+    # A person must decide this before merge: always a Blocker,
+    # never a note. ``decision_id`` is the earlier decision it departs from.
+    decision_required: bool = False
+    decision_id: str = ""
 
 
 def _format_stats_breakdown(stats: dict[Severity, int]) -> str:

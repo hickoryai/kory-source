@@ -640,7 +640,10 @@ async def dispatch_github_event(
         rc_body = payload.get("comment", {}).get("body", "")
         rc_user = payload.get("comment", {}).get("user", {}).get("login", "")
         rc_user_type = payload.get("comment", {}).get("user", {}).get("type", "")
-        if rc_user_type == "Bot" or rc_user == f"{bot_name}[bot]":
+        # A coding agent's bot may cite a decision on a required-decision
+        # finding. Kory Source's own comments are always ignored.
+        citing = rc_user != f"{bot_name}[bot]" and _cites_decision(payload)
+        if (rc_user_type == "Bot" or rc_user == f"{bot_name}[bot]") and not citing:
             logger.debug("Ignoring review comment from bot (%s)", rc_user)
             return "ignored"
         names = mention_names(bot_name, await app_auth.get_bot_identity())
@@ -759,6 +762,50 @@ async def handle_comment(
         logger.exception("Error handling comment event")
 
 
+def _cites_decision(payload: dict[str, Any]) -> bool:
+    """A reply on a review thread that names a decision id."""
+    from mira.registry.required_decisions import parse_citation
+
+    comment = payload.get("comment", {}) or {}
+    return (
+        bool(comment.get("in_reply_to_id")) and parse_citation(comment.get("body", "")) is not None
+    )
+
+
+async def _handle_required_decision_reply(
+    payload: dict[str, Any], app_auth: GitHubAppAuth, bot_name: str
+) -> bool:
+    """Judge a reply on a required-decision finding. False when it is not one."""
+    from mira.auto_review.runner import active_store
+    from mira.registry.required_decisions import handle_citation
+
+    comment = payload.get("comment", {}) or {}
+    reply_to = int(comment.get("in_reply_to_id") or 0)
+    store = active_store()
+    if not reply_to or store is None:
+        return False
+    owner = payload["repository"]["owner"]["login"]
+    repo = payload["repository"]["name"]
+    number = payload["pull_request"]["number"]
+    if store.disposition_by_comment(owner, repo, number, reply_to) is None:
+        return False
+    installation_id: int = payload.get("installation", {}).get("id", 0)
+    provider = create_provider("github", partial(app_auth.get_installation_token, installation_id))
+    pr_info = PRInfo(
+        title="",
+        description="",
+        base_branch="",
+        head_branch="",
+        url=f"https://github.com/{owner}/{repo}/pull/{number}",
+        number=number,
+        owner=owner,
+        repo=repo,
+    )
+    names = mention_names(bot_name, await app_auth.get_bot_identity())
+    text = strip_mentions(comment.get("body", ""), names)
+    return await handle_citation(store, provider, pr_info, reply_to, text)
+
+
 async def handle_thread_reject(
     payload: dict[str, Any],
     app_auth: GitHubAppAuth,
@@ -767,6 +814,10 @@ async def handle_thread_reject(
     """Handle a pull_request_review_comment that rejects a review thread."""
     installation_id: int = payload.get("installation", {}).get("id", 0)
     try:
+        # A reply on a required-decision finding is a citation, never a reject:
+        # only an accepted decision clears that Blocker.
+        if await _handle_required_decision_reply(payload, app_auth, bot_name):
+            return
         comment_body: str = payload["comment"]["body"]
         comment_node_id: str = payload["comment"]["node_id"]
 

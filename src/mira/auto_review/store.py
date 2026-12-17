@@ -136,6 +136,30 @@ CREATE TABLE IF NOT EXISTS auto_review_seat_owners (
     request_id TEXT PRIMARY KEY,
     worker TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auto_review_dispositions (
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    base_sha TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL,
+    finding_key TEXT NOT NULL,
+    comment_id BIGINT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    earlier_decision_id TEXT NOT NULL DEFAULT '',
+    decision_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    finding_json TEXT NOT NULL DEFAULT '',
+    gate_blockers INTEGER NOT NULL DEFAULT 0,
+    gate_warnings INTEGER NOT NULL DEFAULT 0,
+    created_at DOUBLE PRECISION NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL,
+    UNIQUE (owner, repo, pr_number, head_sha, role, finding_key)
+);
+CREATE INDEX IF NOT EXISTS auto_review_dispositions_comment_idx
+    ON auto_review_dispositions (owner, repo, pr_number, comment_id);
 """
 
 # A seat worker's claim on one call. Each poll renews the claims of the calls
@@ -204,6 +228,44 @@ class AutoReviewRequest:
     retry_result_json: str = ""
     # The "Confidence: N/5" the posted review body shows; 0 when it shows none.
     posted_confidence: int = 0
+
+
+_DISPOSITION_COLUMNS = (
+    "id, owner, repo, pr_number, head_sha, base_sha, role, finding_key, comment_id, "
+    "status, earlier_decision_id, decision_id, reason, body, finding_json, "
+    "gate_blockers, gate_warnings, created_at, updated_at"
+)
+
+
+@dataclass
+class Disposition:
+    """One required-decision finding on one reviewed head.
+
+    ``status`` is ``open``, ``needs_owner`` or ``resolved_by_decision``.
+    ``body`` is the comment as posted, so a resolution edits only its badge.
+    ``gate_blockers`` and ``gate_warnings`` are the posted review's counts,
+    so the gate status can be recomputed from the findings left.
+    """
+
+    id: str
+    owner: str
+    repo: str
+    pr_number: int
+    head_sha: str
+    base_sha: str
+    role: str
+    finding_key: str
+    comment_id: int
+    status: str
+    earlier_decision_id: str
+    decision_id: str
+    reason: str
+    body: str
+    finding_json: str
+    gate_blockers: int
+    gate_warnings: int
+    created_at: float
+    updated_at: float
 
 
 @dataclass
@@ -1400,3 +1462,93 @@ class AutoReviewStore:
                 "UPDATE auto_review_work SET state = 'expired' WHERE id = ? AND state = 'pending'",
                 (work_id,),
             )
+
+    # ── required-decision dispositions ──────────────────────
+
+    def record_disposition(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        base_sha: str,
+        role: str,
+        finding_key: str,
+        comment_id: int,
+        status: str,
+        earlier_decision_id: str = "",
+        body: str = "",
+        finding_json: str = "",
+        gate_blockers: int = 0,
+        gate_warnings: int = 0,
+    ) -> bool:
+        """Record one posted required finding. A second post of it changes nothing."""
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO auto_review_dispositions "  # noqa: S608
+                f"({_DISPOSITION_COLUMNS}) VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (owner, repo, pr_number, head_sha, role, finding_key) DO NOTHING",
+                (
+                    "ard_" + uuid.uuid4().hex[:16],
+                    owner,
+                    repo,
+                    int(pr_number),
+                    head_sha,
+                    base_sha,
+                    role,
+                    finding_key,
+                    int(comment_id),
+                    status,
+                    earlier_decision_id,
+                    body,
+                    finding_json,
+                    int(gate_blockers),
+                    int(gate_warnings),
+                    now,
+                    now,
+                ),
+            )
+            return cur.rowcount == 1
+
+    def _dispositions(self, where: str, params: tuple) -> list[Disposition]:
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT {_DISPOSITION_COLUMNS} FROM auto_review_dispositions "  # noqa: S608
+                f"WHERE {where} ORDER BY created_at, id",
+                params,
+            )
+            rows = cur.fetchall()
+        return [Disposition(*row) for row in rows]
+
+    def dispositions_for_head(
+        self, owner: str, repo: str, pr_number: int, head_sha: str
+    ) -> list[Disposition]:
+        return self._dispositions(
+            "owner = ? AND repo = ? AND pr_number = ? AND head_sha = ?",
+            (owner, repo, int(pr_number), head_sha),
+        )
+
+    def disposition_by_comment(
+        self, owner: str, repo: str, pr_number: int, comment_id: int
+    ) -> Disposition | None:
+        if not comment_id:
+            return None
+        rows = self._dispositions(
+            "owner = ? AND repo = ? AND pr_number = ? AND comment_id = ?",
+            (owner, repo, int(pr_number), int(comment_id)),
+        )
+        return rows[0] if rows else None
+
+    def resolve_disposition(self, disposition_id: str, decision_id: str, reason: str) -> bool:
+        """Mark one finding settled by ``decision_id``. Only an unresolved row moves."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_dispositions SET status = 'resolved_by_decision', "
+                "decision_id = ?, reason = ?, updated_at = ? "
+                "WHERE id = ? AND status <> 'resolved_by_decision'",
+                (decision_id, reason[:2000], time.time(), disposition_id),
+            )
+            return cur.rowcount == 1
