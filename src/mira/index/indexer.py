@@ -618,17 +618,6 @@ async def index_repo(
     indexed_count = len(trivial_pairs)
     try:
         for fut in asyncio.as_completed(tasks):
-            if cancel_check and cancel_check():
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-                logger.info(
-                    "Indexing cancelled for %s/%s after %d files",
-                    owner,
-                    repo,
-                    indexed_count,
-                )
-                raise IndexingCancelled(indexed_count)
             try:
                 results = await fut
             except Exception as exc:

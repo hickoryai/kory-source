@@ -35,6 +35,7 @@ from mira.dashboard.api import (
 )
 from mira.dashboard.repository_scope import (
     change_repository_control,
+    external_reference_filter,
     open_visible_store,
     resolve_visible_repo,
 )
@@ -270,7 +271,7 @@ def get_blast_radius_svg(owner: str, repo: str, platform: str = "") -> FastAPIRe
     cross_repo: list[str] = []
     try:
         with _open_relationships() as rs:
-            full_name = f"{owner}/{repo}"
+            full_name = rs.repo_label(owner, repo, platform)
             for edge in rs.resolve_edges():
                 if edge.target_repo == full_name:
                     cross_repo.append(edge.source_repo)
@@ -363,7 +364,7 @@ def get_blast_radius(
     cross_repo: list[CrossRepoBlastEntry] = []
     try:
         with _open_relationships() as rs:
-            full_name = f"{owner}/{repo}"
+            full_name = rs.repo_label(owner, repo, platform)
             edges = rs.resolve_edges()
             for edge in edges:
                 if edge.target_repo == full_name:
@@ -396,6 +397,7 @@ def get_external_refs(owner: str, repo: str, platform: str = "") -> list[Externa
     with open_visible_store(owner, repo, platform) as store:
         paths = sorted(store.all_paths())
         refs = store.get_external_refs_for_paths(paths)
+        visible = external_reference_filter(_api._app_db)
 
         return [
             ExternalRefModel(
@@ -405,6 +407,7 @@ def get_external_refs(owner: str, repo: str, platform: str = "") -> list[Externa
                 description=ref.description,
             )
             for ref in refs
+            if visible(ref.target)
         ]
 
 
@@ -653,6 +656,7 @@ def get_repo_detail(owner: str, repo: str, platform: str = "") -> RepoDetail:
         total_imports = 0
         total_external_refs = 0
         total_loc = 0
+        reference_visible = external_reference_filter(_api._app_db)
 
         for path in paths:
             fs = summaries.get(path)
@@ -673,7 +677,7 @@ def get_repo_detail(owner: str, repo: str, platform: str = "") -> RepoDetail:
             )
             total_symbols += len(fs.symbols)
             total_imports += len(fs.imports)
-            total_external_refs += len(fs.external_refs)
+            total_external_refs += sum(reference_visible(ref.target) for ref in fs.external_refs)
             total_loc += fs.loc or 0
 
         repo_record = resolve_visible_repo(owner, repo, platform)

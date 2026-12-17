@@ -1,3 +1,4 @@
+import { repositoryHref } from "@/lib/repo-key"
 import { ChevronRight, ExternalLink, ShieldAlert } from "lucide-react"
 import { Fragment, useMemo, useState } from "react"
 import { Link } from "react-router"
@@ -73,6 +74,7 @@ function compareVersions(a: string, b: string): number {
 
 interface VulnGroup {
   key: string
+  platform: string
   owner: string
   repo: string
   package_name: string
@@ -85,11 +87,12 @@ interface VulnGroup {
 function groupVulns(vulns: OrgVulnerabilityModel[]): VulnGroup[] {
   const map = new Map<string, VulnGroup>()
   for (const v of vulns) {
-    const key = `${v.owner}/${v.repo}::${v.package_name}@${v.package_version}`
+    const key = `${v.platform}:${v.owner}/${v.repo}::${v.package_name}@${v.package_version}`
     let g = map.get(key)
     if (!g) {
       g = {
         key,
+        platform: v.platform,
         owner: v.owner,
         repo: v.repo,
         package_name: v.package_name,
@@ -251,7 +254,7 @@ export function VulnerabilitiesPage() {
                         </TableCell>
                         <TableCell className="pr-6">
                           <Link
-                            to={`/repos/${g.owner}/${g.repo}`}
+                            to={repositoryHref(`${g.owner}/${g.repo}`, g.platform)}
                             onClick={(e) => e.stopPropagation()}
                             className="text-sm hover:underline"
                           >

@@ -28,6 +28,7 @@ from mira.platforms.mentions import (
     mention_names,
     strip_mentions,
 )
+from mira.platforms.repository_work import check_webhook_work
 from mira.providers import create_provider
 
 logger = logging.getLogger(__name__)
@@ -296,7 +297,9 @@ async def handle_forgejo_note(payload: dict[str, Any], auth: PlatformAuth, bot_n
                 user_id=actor_id,
             ):
                 return
+            check_webhook_work()
             await provider.add_label(pr_info, PAUSE_LABEL)
+            check_webhook_work()
             await provider.post_comment(
                 pr_info,
                 f"Automatic reviews paused. Request a manual review with `@{bot_name} review`.",
@@ -314,6 +317,7 @@ async def handle_forgejo_note(payload: dict[str, Any], auth: PlatformAuth, bot_n
             ):
                 return
             await clear_pause_labels(provider, pr_info)
+            check_webhook_work()
             await provider.post_comment(pr_info, "Automatic reviews resumed.")
             return
 

@@ -306,7 +306,7 @@ _REALIZATION_RANK = {
     "stated": 4,
     "abandoned": 5,
 }
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
 _DAY = 86400.0
 # PostgreSQL advisory lock serializing ancestry validation with its write, so
 # two concurrent inverse edges cannot both pass the cycle check.

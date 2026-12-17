@@ -103,16 +103,22 @@ def list_org_learned_rules(limit: int = 500, status: str = "") -> list[OrgLearne
     db_url = os.environ.get("DATABASE_URL", "")
     capped = max(1, min(limit, 2000))
     status_filter = status or None
+    excluded = _api._app_db.disabled_repository_keys()
     if is_server(db_url):
         from mira.index.pg_store import list_learned_rules_org_wide
 
-        rows = list_learned_rules_org_wide(db_url, limit=capped, status=status_filter)
+        rows = list_learned_rules_org_wide(
+            db_url, limit=capped, status=status_filter, excluded=excluded
+        )
     else:
         from mira.index.store import list_learned_rules_org_wide_sqlite
 
-        rows = list_learned_rules_org_wide_sqlite(limit=capped, status=status_filter)
+        rows = list_learned_rules_org_wide_sqlite(
+            limit=capped, status=status_filter, excluded=excluded
+        )
     return [
         OrgLearnedRuleModel(
+            platform=r.get("platform", "github"),
             id=r.get("id", 0),
             owner=r["owner"],
             repo=r["repo"],

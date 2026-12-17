@@ -60,6 +60,17 @@ def open_visible_store(owner: str, repo: str, platform: str = ""):
         store.close()
 
 
+def external_reference_filter(app):
+    controls = app.repository_controls()
+    disabled = {key for key, state in controls.items() if not state.enabled}
+    if not disabled:
+        return lambda _target: True
+    keys = set(controls)
+    keys.update(RepositoryKey(r.platform, r.owner, r.repo) for r in app.list_repos())
+    identities = RepositoryIdentities(keys)
+    return lambda target: not identities.candidates(target, external=True) & disabled
+
+
 def _database_tables(execute, backend: str) -> set[str]:
     if backend == "sqlite":
         return {
@@ -128,18 +139,15 @@ def _catalog_snapshot(execute, backend: str, index_dir: str):
 def _check_graph(execute, index_dir: str, key: RepositoryKey, known, references) -> None:
     identities = RepositoryIdentities(known)
 
-    def check(source: str, row: str, reference: str, *, external: bool = False) -> None:
-        candidates = identities.candidates(reference, external=external)
-        if key in candidates and len(candidates) > 1:
-            raise AmbiguousRepository(
-                source,
-                row,
-                [candidate.qualified for candidate in candidates],
-                f"endpoint {reference!r} has no conclusive repository identity",
-            )
-
     for source, path, kind, target in references:
-        check("external_refs", f"{source.qualified}/{path} ({kind})", target, external=True)
+        candidates = identities.candidates(target, external=True)
+        if (source == key or key in candidates) and len(candidates) > 1:
+            raise AmbiguousRepository(
+                "external_refs",
+                f"{source.qualified}/{path} ({kind})",
+                [candidate.qualified for candidate in candidates],
+                f"endpoint {target!r} has no conclusive repository identity",
+            )
 
     def check_edges(query, tables) -> None:
         for table in ("relationship_overrides", "custom_edges"):
@@ -223,4 +231,9 @@ def change_repository_control(
             control = app.write_repository_control(execute, key, enabled, current.generation + 1)
             if not enabled:
                 _stop_repository_jobs(execute, app._backend, key, control.changed_at)
+                execute(
+                    "UPDATE repos SET status = CASE WHEN files_indexed > 0 THEN 'ready' ELSE 'pending' END "
+                    "WHERE LOWER(platform)=? AND LOWER(owner)=? AND LOWER(repo)=? AND status='indexing'",
+                    (key.platform, key.owner, key.repo),
+                )
             return control

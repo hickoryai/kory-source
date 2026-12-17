@@ -1,3 +1,4 @@
+import { repositoryHref } from "@/lib/repo-key"
 import { AlertTriangle, Loader2, Search } from "lucide-react"
 import { useEffect, useState } from "react"
 import { Link } from "react-router"
@@ -185,7 +186,7 @@ export function PackagesPage() {
                 {!loading && hits.length > 0 && (
                   <Badge variant="secondary" className="tabular-nums">
                     {hits.length} {hits.length === 1 ? "match" : "matches"} in{" "}
-                    {new Set(hits.map((h) => `${h.owner}/${h.repo}`)).size}{" "}
+                    {new Set(hits.map((h) => `${h.platform}:${h.owner}/${h.repo}`)).size}{" "}
                     repos
                   </Badge>
                 )}
@@ -237,7 +238,7 @@ export function PackagesPage() {
                         </TableCell>
                         <TableCell>
                           <Link
-                            to={`/repos/${h.owner}/${h.repo}`}
+                            to={repositoryHref(`${h.owner}/${h.repo}`, h.platform)}
                             className="text-sm hover:underline"
                           >
                             {h.owner}/{h.repo}

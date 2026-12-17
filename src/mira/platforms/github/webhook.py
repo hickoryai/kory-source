@@ -43,6 +43,7 @@ from mira.platforms.mentions import (
     mention_names,
     strip_mentions,
 )
+from mira.platforms.repository_work import check_webhook_work
 from mira.providers import create_provider
 
 logger = logging.getLogger(__name__)
@@ -754,6 +755,7 @@ async def handle_pull_request(
         if pr_url:
             from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event
 
+            check_webhook_work()
             await dispatch_event(
                 REVIEW_FAILED,
                 {"repo": repo_full, "pr_url": pr_url, "error": str(exc)},
@@ -960,6 +962,7 @@ async def handle_thread_reject(
             repo=repo,
         )
         try:
+            check_webhook_work()
             resolved = await provider.resolve_threads(pr_info, [thread_id])
         except Exception as resolve_err:
             logger.warning(
@@ -971,6 +974,7 @@ async def handle_thread_reject(
                 resolve_err,
             )
             try:
+                check_webhook_work()
                 await provider.post_comment(
                     pr_info,
                     "Sorry, I couldn't dismiss this suggestion. "
@@ -1104,7 +1108,9 @@ async def handle_pause_resume(
             return
 
         if command in _PAUSE_KEYWORDS:
+            check_webhook_work()
             await provider.add_label(pr_info, PAUSE_LABEL)
+            check_webhook_work()
             await provider.post_comment(
                 pr_info,
                 f"Automatic reviews paused. You can still request a manual review "
@@ -1113,6 +1119,7 @@ async def handle_pause_resume(
             logger.info("Paused automatic reviews on PR %s/%s#%d", owner, repo, number)
         elif command in _RESUME_KEYWORDS:
             await clear_pause_labels(provider, pr_info)
+            check_webhook_work()
             await provider.post_comment(
                 pr_info,
                 "Automatic reviews resumed.",
@@ -1173,7 +1180,7 @@ def _queue_initial_index(only: set[tuple[str, str, str]] | None = None) -> None:
 
     from mira.dashboard.api import _run_initial_indexing
 
-    task = asyncio.create_task(_run_initial_indexing("full", only=only))
+    task = asyncio.create_task(_run_initial_indexing("full", only=only, queued_at=time.time()))
     _INDEX_TASKS.add(task)
     task.add_done_callback(_INDEX_TASKS.discard)
 

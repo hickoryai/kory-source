@@ -22,7 +22,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { DependenciesTable } from "@/components/dashboard/dependencies-table"
 import { api } from "@/lib/api"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
-import { splitRepoKey } from "@/lib/repo-key"
+import { repositoryHref, splitRepoKey } from "@/lib/repo-key"
 
 function formatRelativeTime(iso: string | null): string {
   if (!iso) return "Never indexed"
@@ -461,7 +461,7 @@ function BlastRadiusList({ owner, repo, platform }: { owner: string; repo: strin
             return (
               <div key={entry.repo} className="rounded-lg border p-3">
                 <Link
-                  to={`/repos/${entry.repo}`}
+                  to={repositoryHref(entry.repo)}
                   className="text-sm font-medium hover:underline"
                 >
                   {entry.repo}

@@ -25,6 +25,7 @@ from mira.llm.tool_schemas import SUBMIT_THREAD_REPLY_TOOL
 from mira.llm.utils import strip_code_fences, strip_think_blocks
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.mentions import strip_mentions
+from mira.platforms.repository_work import check_webhook_work
 from mira.review_text import any_ci_config, is_ci_config_path, strip_check_status
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,9 @@ def is_pause_label(name: str | None) -> bool:
 
 async def clear_pause_labels(provider: Any, pr_info: Any) -> None:
     """Remove the current pause label and any label left by an older pause."""
+    check_webhook_work()
     await provider.remove_label(pr_info, PAUSE_LABEL)
+    check_webhook_work()
     await provider.remove_label(pr_info, LEGACY_PAUSE_LABEL)
 
 
@@ -214,8 +217,10 @@ async def run_pr_review(
         "key_issues": len(result.key_issues),
         "severities": {sev.name.lower(): n for sev, n in stats.items()},
     }
+    check_webhook_work()
     await dispatch_event(REVIEW_COMPLETED, event_data)
     if any(sev >= Severity.WARNING for sev in stats):
+        check_webhook_work()
         await dispatch_event(REVIEW_HIGH_SEVERITY, event_data)
 
 
@@ -273,6 +278,7 @@ async def run_pr_command(
 
     if is_help:
         pr_info_for_help = await provider.get_pr_info(pr_url)
+        check_webhook_work()
         await provider.post_comment(pr_info_for_help, _help_message(bot_name))
         logger.info("Help requested on %s by @%s", pr_url, actor)
         return
@@ -283,6 +289,7 @@ async def run_pr_command(
         progress = _app_db.get_pr_review_progress(owner, repo, number, platform=platform)
         if not progress or not progress.skipped_paths:
             pr_info_for_reply = await provider.get_pr_info(pr_url)
+            check_webhook_work()
             await provider.post_comment(
                 pr_info_for_reply,
                 f"> @{actor}: nothing left to review — every file in this "
@@ -345,6 +352,7 @@ async def run_pr_command(
         if not response.strip():
             logger.info("Conversation reply on %s was only check status; not posting", pr_url)
             return
+        check_webhook_work()
         await provider.post_comment(pr_info, f"> @{actor} asked: {question}\n\n{response}")
         logger.info("Replied to comment on %s", pr_url)
 
@@ -432,6 +440,7 @@ async def run_thread_reply(
             if tid is None and comment_node_id:
                 tid = await provider.get_thread_id_for_comment(comment_node_id, pr_info)
             if tid:
+                check_webhook_work()
                 await provider.resolve_threads(pr_info, [tid])
         except Exception as exc:
             logger.warning("Failed to resolve disagreement thread: %s", exc)

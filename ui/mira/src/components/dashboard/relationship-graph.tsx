@@ -1,3 +1,4 @@
+import { repositoryHref } from "@/lib/repo-key"
 import dagre from "dagre"
 import {
   ReactFlow,
@@ -69,7 +70,8 @@ const NODE_HEIGHT = 90
 function RepoNode({ data }: NodeProps<Node<RepoNodeData>>) {
   const navigate = useNavigate()
   const label = data.label as string
-  const [owner, repo] = label.split("/")
+  const parts = label.split("/")
+  const owner = parts.slice(0, -1).join("/")
   const ci = data.colorIdx ?? -1
 
   const borderClass = data.isUtility
@@ -91,7 +93,7 @@ function RepoNode({ data }: NodeProps<Node<RepoNodeData>>) {
 
   return (
     <div
-      onClick={() => navigate(`/repos/${owner}/${repo}`)}
+      onClick={() => navigate(repositoryHref(label))}
       className={`cursor-pointer rounded-xl border-2 px-5 py-3.5 shadow-lg backdrop-blur transition-all hover:scale-105 hover:shadow-xl ${borderClass} ${bgClass}`}
       style={{ minWidth: NODE_WIDTH }}
     >

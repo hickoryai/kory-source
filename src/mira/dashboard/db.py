@@ -1275,14 +1275,17 @@ class AppDatabase:
         return RepositoryControl(bool(row[0]), row[1], row[2]) if row else RepositoryControl()
 
     def list_visible_repos(self) -> list[RepoRecord]:
-        controls = self.repository_controls()
+        disabled = self.disabled_repository_keys()
         return [
             record
             for record in self.list_repos()
-            if controls.get(
-                RepositoryKey(record.platform, record.owner, record.repo), RepositoryControl()
-            ).enabled
+            if RepositoryKey(record.platform, record.owner, record.repo) not in disabled
         ]
+
+    def disabled_repository_keys(self) -> frozenset[RepositoryKey]:
+        return frozenset(
+            key for key, state in self.repository_controls().items() if not state.enabled
+        )
 
     @contextmanager
     def repository_transaction(self) -> Iterator[Callable]:

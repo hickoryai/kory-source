@@ -73,6 +73,7 @@ export interface PackageModel {
 }
 
 export interface PackageSearchHit {
+  platform: string
   owner: string
   repo: string
   name: string
@@ -95,6 +96,7 @@ export interface VulnerabilityModel {
 }
 
 export interface OrgVulnerabilityModel extends VulnerabilityModel {
+  platform: string
   owner: string
   repo: string
 }
@@ -122,6 +124,7 @@ export interface LearnedRuleModel {
 }
 
 export interface OrgLearnedRuleModel extends LearnedRuleModel {
+  platform: string
   owner: string
   repo: string
 }
@@ -169,6 +172,7 @@ export interface ReviewEventModel {
 }
 
 export interface ActivityEventModel extends ReviewEventModel {
+  platform: string
   owner: string
   repo: string
   author_username: string
@@ -210,6 +214,7 @@ export interface ActivityReviewModel extends ReviewEventModel {
 }
 
 export interface ActivityDetailModel {
+  platform: string
   owner: string
   repo: string
   pr_number: number

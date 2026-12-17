@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 
+from mira.core.repository_control import RepositoryKey
 from mira.dashboard import api as _api
 from mira.dashboard.api import (
     ActivityEventModel,
@@ -45,9 +46,11 @@ def get_indexing_status() -> list[IndexStatusModel]:
     """Get current indexing status for all repos."""
     from mira.index.status import tracker
 
+    disabled = _api._app_db.disabled_repository_keys()
     return [
         IndexStatusModel(
             repo=j.repo,
+            platform=j.platform,
             status=j.status,
             files_total=j.files_total,
             files_done=j.files_done,
@@ -56,6 +59,7 @@ def get_indexing_status() -> list[IndexStatusModel]:
             error=j.error,
         )
         for j in tracker.get_all()
+        if RepositoryKey(j.platform, *j.repo.rsplit("/", 1)) not in disabled
     ]
 
 
@@ -73,7 +77,7 @@ def estimate_cost() -> CostEstimate:
 
     # Sum file counts across all pending repos
     total_files = sum(
-        r.file_count_estimate for r in _api._app_db.list_repos() if r.status == "pending"
+        r.file_count_estimate for r in _api._app_db.list_visible_repos() if r.status == "pending"
     )
 
     est = estimate_indexing_cost(total_files, model)
@@ -89,7 +93,7 @@ def estimate_cost() -> CostEstimate:
 @router.get("/api/events")
 async def events_stream(request: Request) -> StreamingResponse:
     """Server-Sent Events stream for real-time dashboard updates."""
-    from mira.dashboard.events import bus, format_sse
+    from mira.dashboard.events import Event, bus, format_sse
 
     async def generate():
         q = await bus.subscribe()
@@ -101,6 +105,15 @@ async def events_stream(request: Request) -> StreamingResponse:
                     break
                 try:
                     event = await asyncio.wait_for(q.get(), timeout=15.0)
+                    if "repos" in event.data and event.type in {"install_created", "repos_added"}:
+                        disabled = _api._app_db.disabled_repository_keys()
+                        repos = [
+                            slug
+                            for slug in event.data["repos"]
+                            if "/" in slug
+                            and RepositoryKey("github", *slug.rsplit("/", 1)) not in disabled
+                        ]
+                        event = Event(event.type, {**event.data, "repos": repos})
                     yield format_sse(event)
                 except TimeoutError:
                     # Heartbeat to keep connection alive
@@ -132,11 +145,14 @@ def _activity_repositories() -> list[tuple[str, str, str]]:
         seen.update(AutoReviewStore(_api._app_db).posted_repositories())
     except Exception:
         logger.warning("Failed to list automatically reviewed repositories", exc_info=True)
-    return sorted(seen)
+    disabled = _api._app_db.disabled_repository_keys()
+    return sorted(entry for entry in seen if RepositoryKey(*entry) not in disabled)
 
 
 @router.get("/api/activity", response_model=ActivityResponse)
-def list_activity(limit: int = 200, repo: str = "", q: str = "") -> ActivityResponse:
+def list_activity(
+    limit: int = 200, repo: str = "", q: str = "", platform: str = ""
+) -> ActivityResponse:
     """Org-wide feed of review events across all repos.
 
     Flattens per-repo review_events into a single list sorted by created_at
@@ -150,12 +166,12 @@ def list_activity(limit: int = 200, repo: str = "", q: str = "") -> ActivityResp
     repo_slugs = sorted({f"{owner}/{name}" for _platform, owner, name in repos})
 
     events: list[ActivityEventModel] = []
-    for platform, owner, name in repos:
+    for entry_platform, owner, name in repos:
         slug = f"{owner}/{name}"
-        if repo and slug != repo:
+        if (repo and slug != repo) or (platform and platform != entry_platform):
             continue
         try:
-            store = IndexStore.open(owner, name, platform=platform)
+            store = IndexStore.open(owner, name, platform=entry_platform)
             try:
                 for e in store.list_review_events(limit=500):
                     if terms:
@@ -180,6 +196,7 @@ def list_activity(limit: int = 200, repo: str = "", q: str = "") -> ActivityResp
                             created_at=e.created_at,
                             owner=owner,
                             repo=name,
+                            platform=entry_platform,
                             author_username=e.author,
                             author_avatar_url=e.author_avatar_url,
                         )
@@ -198,7 +215,7 @@ def get_org_stats(period: str = "") -> OrgStatsModel:
     """Aggregate stats across all repos, optionally filtered by period."""
     since = _period_to_since(period) if period else None
 
-    repos = _api._app_db.list_repos()
+    repos = _api._app_db.list_visible_repos()
     total_repos = len(repos)
     total_files = 0
     agg_stats: dict = {
@@ -273,7 +290,7 @@ def get_timeseries(period: str = "day") -> list[TimeSeriesPoint]:
     """Aggregate review metrics over time. Period: day, week, month."""
     all_events: list[dict] = []
 
-    for repo_record in _api._app_db.list_repos():
+    for repo_record in _api._app_db.list_visible_repos():
         try:
             store = IndexStore.open(
                 repo_record.owner, repo_record.repo, platform=repo_record.platform

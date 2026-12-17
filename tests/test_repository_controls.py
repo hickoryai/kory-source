@@ -13,7 +13,7 @@ from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.repository_scope import change_repository_control
 from mira.index.status import tracker
-from mira.index.store import IndexStore
+from mira.index.store import ExternalRef, FileSummary, IndexStore
 from mira.registry import Registry
 from mira.registry.db import RegistryDB
 from mira.registry.model import NotFound
@@ -45,10 +45,36 @@ def installation(tmp_path, monkeypatch):
         store.record_review(
             pr_number=7,
             pr_title=f"{platform} fixture",
-            pr_url="https://example.com/pull/7",
+            pr_url="https://example.com/example/app/pull/7",
             comments_posted=0,
             blockers=0,
             warnings=0,
+        )
+        store.replace_manifest_packages(
+            "packages.txt",
+            [
+                {
+                    "name": f"fixture-{platform}",
+                    "kind": "pip",
+                    "version": "1.0",
+                    "file_path": "packages.txt",
+                    "is_dev": False,
+                }
+            ],
+        )
+        store.replace_vulnerabilities_for_package(
+            f"fixture-{platform}",
+            "PyPI",
+            "1.0",
+            [
+                {
+                    "cve_id": f"fixture-{platform}",
+                    "summary": "",
+                    "severity": "low",
+                    "advisory_url": "",
+                    "fixed_in": "",
+                }
+            ],
         )
         store.close()
         registry.db.execute(
@@ -90,6 +116,18 @@ def test_disables_only_the_selected_platform(installation, selected, twin):
         registry.get_visible(RECORDS[selected], None)
     assert registry.get_visible(RECORDS[twin], None)["title"] == twin
     assert registry.decision_counts()["recorded"] == 1
+    assert client.get("/api/stats").json()["review_stats"]["total_reviews"] == 1
+    assert sum(bucket["reviews"] for bucket in client.get("/api/stats/timeseries").json()) == 1
+    assert [event["platform"] for event in client.get("/api/activity").json()["events"]] == [twin]
+    assert client.get(f"/api/activity/example/app/7?platform={selected}").status_code == 404
+    assert client.get(f"/api/activity/example/app/7?platform={twin}").status_code == 200
+    assert [hit["name"] for hit in client.get("/api/packages/search?limit=1").json()] == [
+        f"fixture-{twin}"
+    ]
+    assert [item["platform"] for item in client.get("/api/vulnerabilities?limit=1").json()] == [
+        twin
+    ]
+    assert client.get("/api/vulnerabilities/summary").json()["total"] == 1
     db.delete_repo("example", "app", platform=selected)
     db.register_repo("example", "app", platform=selected)
     assert not db.repository_control(RepositoryKey(selected, "example", "app")).enabled
@@ -227,3 +265,34 @@ def test_github_contribution_totals_exclude_only_github_disable(installation):
     assert db.get_contributor_days(contributor.id, "1970-01-01", "1970-01-01")[0].total == 1
     assert db.aggregate_contributions(0, 7200)["commits"] == 1
     assert [row["repo"] for row in db.get_contributor_repo_breakdown(contributor.id)] == ["other"]
+
+
+@pytest.mark.parametrize(("selected", "twin"), [("github", "gitlab"), ("gitlab", "github")])
+def test_qualified_graph_references_stay_with_their_platform(installation, selected, twin):
+    db, _, client, _ = installation
+    db.register_repo("example", "source")
+    store = IndexStore.open("example", "source")
+    store.upsert_summary(
+        FileSummary(
+            path="main.go",
+            language="go",
+            summary="Fixture",
+            external_refs=[
+                ExternalRef("main.go", "git_url", f"https://{platform}.com/example/app")
+                for platform in ("github", "gitlab")
+            ],
+        )
+    )
+    store.close()
+    assert client.get("/api/stats").json()["total_edges"] == 2
+    assert set_enabled(client, selected, False).status_code == 200
+    edges = client.get("/api/relationships").json()["edges"]
+    assert [(edge["source_repo"], edge["target_repo"]) for edge in edges] == [
+        ("example/source", f"{twin}:example/app"),
+    ]
+    assert client.get(f"/api/relationships/example/app?platform={selected}").status_code == 404
+    blast = client.get(f"/api/repos/example/app/blast-radius?platform={twin}").json()
+    assert [ref["target"] for ref in blast["cross_repo"][0]["files"]] == [
+        f"https://{twin}.com/example/app",
+    ]
+    assert client.get("/api/stats").json()["total_edges"] == 1

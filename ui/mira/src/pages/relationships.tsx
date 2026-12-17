@@ -1,3 +1,4 @@
+import { repositoryHref } from "@/lib/repo-key"
 import { ArrowRight, Check, Plus, X } from "lucide-react"
 import { useState } from "react"
 import { Link } from "react-router"
@@ -204,13 +205,11 @@ export function RelationshipsPage() {
               {displayData.edges.length > 0 && (
                 <div className="space-y-4">
                   {displayData.edges.map((e, i) => {
-                    const [sOwner, sRepo] = e.source_repo.split("/")
-                    const [tOwner, tRepo] = e.target_repo.split("/")
                     return (
                       <div key={i} className="flex items-center">
                         <div className="min-w-0 flex-1">
                           <Link
-                            to={`/repos/${sOwner}/${sRepo}`}
+                            to={repositoryHref(e.source_repo)}
                             className="text-sm font-medium leading-none hover:underline"
                           >
                             {e.source_repo}
@@ -219,7 +218,7 @@ export function RelationshipsPage() {
                         <ArrowRight className="mx-3 h-4 w-4 shrink-0 text-muted-foreground" />
                         <div className="min-w-0 flex-1">
                           <Link
-                            to={`/repos/${tOwner}/${tRepo}`}
+                            to={repositoryHref(e.target_repo)}
                             className="text-sm font-medium leading-none hover:underline"
                           >
                             {e.target_repo}

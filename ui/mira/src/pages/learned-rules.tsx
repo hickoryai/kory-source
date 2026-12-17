@@ -68,7 +68,7 @@ type SortKey = "repo" | "learning" | "status" | "updated"
 type SortDir = "asc" | "desc"
 
 function ruleKey(r: OrgLearnedRuleModel) {
-  return `${r.owner}/${r.repo}#${r.id}`
+  return `${r.platform}:${r.owner}/${r.repo}#${r.id}`
 }
 
 // Who added a learning: the admin's avatar for manual rules, a Mira mark for

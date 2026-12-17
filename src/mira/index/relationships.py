@@ -17,8 +17,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from mira.core.repository_control import RepositoryKey
 from mira.db.url import is_server
-from mira.index.store import ExternalRef, IndexStore
+from mira.index.repository_identity import RepositoryIdentities
+from mira.index.store import ExternalRef, IndexStore, _iter_repo_dbs
 
 if TYPE_CHECKING:
     from mira.dashboard.db import AppDatabase
@@ -52,12 +54,6 @@ class RepoGroup:
 
 # Patterns for matching external refs to repos
 _GITHUB_URL = re.compile(r"github\.com/([^/]+/[^/\s#?]+)")
-_GITHUB_SSH = re.compile(r"git@github\.com:([^/]+/[^/\s.]+)")
-_GO_IMPORT = re.compile(r"github\.com/([^/]+/[^/\s]+)")
-_DOCKER_IMAGE = re.compile(r"(?:ghcr\.io|docker\.io)/([^/]+/[^/:\s]+)")
-_TERRAFORM_SOURCE = re.compile(r"github\.com/([^/]+/[^/\s?]+)(?://|$)")
-_GITLAB_URL = re.compile(r"gitlab\.com/([^/]+/[^/\s#?]+)")
-_GITLAB_SSH = re.compile(r"git@gitlab\.com:([^/]+/[^/\s.]+)")
 
 
 def github_repo_mentions(text: str, *, limit: int = 20) -> list[str]:
@@ -315,40 +311,77 @@ class RelationshipStore:
         self._scan_repos()
 
     def _scan_repos(self) -> None:
-        """Discover indexed repos via the server registry (Postgres or MySQL), falling back to SQLite files on disk."""
-        db_url = os.environ.get("DATABASE_URL", "")
-        if is_server(db_url):
-            try:
-                from mira.dashboard.api import _app_db
-
-                for repo_record in _app_db.list_repos():
-                    if repo_record.status == "ready":
-                        full_name = f"{repo_record.owner}/{repo_record.repo}"
-                        try:
-                            self._stores[full_name] = IndexStore.open(
-                                repo_record.owner, repo_record.repo, platform=repo_record.platform
-                            )
-                        except Exception as exc:
-                            logger.warning("Failed to open index for %s: %s", full_name, exc)
-                return
-            except Exception as exc:
-                logger.warning("Failed to scan repos from DB, falling back to filesystem: %s", exc)
-
-        if not os.path.isdir(self._index_dir):
-            return
-        for owner_dir in os.listdir(self._index_dir):
-            owner_path = os.path.join(self._index_dir, owner_dir)
-            if not os.path.isdir(owner_path):
+        """Open visible indexes and retain all identities for reference resolution."""
+        server = is_server(os.environ.get("DATABASE_URL", ""))
+        records = self._app_db.list_repos() if self._app_db else []
+        controls = self._app_db.repository_controls() if self._app_db else {}
+        keys = {RepositoryKey(r.platform, r.owner, r.repo) for r in records} | controls.keys()
+        if server:
+            stores = [(r.platform, r.owner, r.repo, "") for r in records if r.status == "ready"]
+        else:
+            stores = _iter_repo_dbs(self._index_dir)
+        keys.update(RepositoryKey(p, o, r) for p, o, r, _ in stores)
+        self._identities = RepositoryIdentities(keys)
+        self._disabled = {key for key, state in controls.items() if not state.enabled}
+        self._labels = {
+            key: key.qualified if len(self._identities.by_slug[key.slug]) > 1 else key.slug
+            for key in keys - self._disabled
+        }
+        self._keys_by_label = {label: key for key, label in self._labels.items()}
+        for platform, owner, repo, path in stores:
+            label = self._labels.get(RepositoryKey(platform, owner, repo))
+            if not label or label in self._stores:
                 continue
-            for db_file in os.listdir(owner_path):
-                if db_file.endswith(".db") and not db_file.startswith("_"):
-                    repo_name = db_file[:-3]
-                    full_name = f"{owner_dir}/{repo_name}"
-                    db_path = os.path.join(owner_path, db_file)
-                    try:
-                        self._stores[full_name] = IndexStore(db_path)
-                    except Exception as exc:
-                        logger.warning("Failed to open index for %s: %s", full_name, exc)
+            try:
+                self._stores[label] = (
+                    IndexStore(path) if path else IndexStore.open(owner, repo, platform=platform)
+                )
+            except Exception as exc:
+                logger.warning("Failed to open index for %s: %s", label, exc)
+
+    def repo_key(self, label: str) -> RepositoryKey | None:
+        return self._keys_by_label.get(label)
+
+    def repo_label(self, owner: str, repo: str, platform: str = "") -> str:
+        identity = f"{platform}:{owner}/{repo}" if platform else f"{owner}/{repo}"
+        candidates = self._identities.candidates(identity)
+        labels = sorted(self._labels[key] for key in candidates if key in self._labels)
+        return labels[0] if labels else ""
+
+    def _resolved_label(self, reference: str, *, external: bool = False) -> str:
+        candidates = self._identities.candidates(reference, external=external)
+        if len(candidates) != 1:
+            return ""
+        return self._labels.get(next(iter(candidates)), "")
+
+    def visible_endpoints(self, source: str, target: str) -> tuple[str, str] | None:
+        left, right = self._resolved_label(source), self._resolved_label(target)
+        return (left, right) if left and right else None
+
+    def qualified_endpoints(self, execute, source: str, target: str) -> tuple[str, str]:
+        """Validate both endpoints under the repository-catalog write lock."""
+        controls = execute(
+            "SELECT platform, owner, repo, enabled FROM repository_controls"
+        ).fetchall()
+        keys = {
+            RepositoryKey(platform, owner, repo)
+            for platform, owner, repo in execute(
+                "SELECT platform, owner, repo FROM repos"
+            ).fetchall()
+        }
+        keys.update(RepositoryKey(p, o, r) for p, o, r, _ in controls)
+        keys.update(key for group in self._identities.by_slug.values() for key in group)
+        disabled = {RepositoryKey(p, o, r) for p, o, r, enabled in controls if not enabled}
+        identities = RepositoryIdentities(keys)
+        endpoints = []
+        for value in (source, target):
+            candidates = identities.candidates(value)
+            if len(candidates) > 1:
+                raise ValueError(f"Repository {value!r} needs a platform")
+            if not candidates or (key := next(iter(candidates))) in disabled:
+                raise LookupError("Repository not found")
+            endpoints.append(key.qualified)
+        return endpoints[0], endpoints[1]
 
     @property
     def repos(self) -> list[str]:
@@ -362,15 +395,10 @@ class RelationshipStore:
         Stats can batch refs because it only uses counts and ref kinds. Review
         callers use the existing order when selecting sample refs for prompts.
         """
-        known = set(self._stores.keys())
-        short_to_full: dict[str, str] = {}
-        for full_name in known:
-            parts = full_name.split("/")
-            if len(parts) == 2:
-                short_to_full[parts[1]] = full_name
-
         denied = {
-            (o.source_repo, o.target_repo) for o in self.list_overrides() if o.status == "denied"
+            (self._resolved_label(o.source_repo), self._resolved_label(o.target_repo))
+            for o in self.list_overrides()
+            if o.status == "denied"
         }
 
         edges: dict[tuple[str, str, str], RepoEdge] = {}
@@ -385,8 +413,8 @@ class RelationshipStore:
                         refs_by_target[ref.target].append(ref)
 
             for target_str, refs in refs_by_target.items():
-                matched_repo = self._match_target_to_repo(target_str, known, short_to_full)
-                if matched_repo and matched_repo != source_repo:
+                matched_repo = self._resolved_label(target_str, external=True)
+                if matched_repo in self._stores and matched_repo != source_repo:
                     if (source_repo, matched_repo) in denied:
                         continue
                     key = (source_repo, matched_repo, "external_ref")
@@ -399,23 +427,25 @@ class RelationshipStore:
                     edges[key].refs.extend(refs)
 
         for ce in self.list_custom_edges():
-            key = (ce.source_repo, ce.target_repo, "custom")
-            if key not in edges and (ce.source_repo, ce.target_repo) not in denied:
-                edges[key] = RepoEdge(
-                    source_repo=ce.source_repo,
-                    target_repo=ce.target_repo,
-                    kind="custom",
-                )
+            source = self._resolved_label(ce.source_repo)
+            target = self._resolved_label(ce.target_repo)
+            if source not in self._stores or target not in self._stores or source == target:
+                continue
+            key = (source, target, "custom")
+            if key not in edges and (source, target) not in denied:
+                edges[key] = RepoEdge(source_repo=source, target_repo=target, kind="custom")
 
         return sorted(edges.values(), key=lambda e: (e.source_repo, e.target_repo))
 
-    def get_related_repos(self, owner: str, repo: str) -> list[tuple[str, str, list[RepoEdge]]]:
+    def get_related_repos(
+        self, owner: str, repo: str, platform: str = ""
+    ) -> list[tuple[str, str, list[RepoEdge]]]:
         """Get repos related to the given repo.
 
         Returns list of (repo_name, relationship_type, edges) tuples.
         relationship_type is "dependent", "dependency", or "same_group".
         """
-        full_name = f"{owner}/{repo}"
+        full_name = self.repo_label(owner, repo, platform)
         edges = self.resolve_edges()
         result: dict[str, tuple[str, list[RepoEdge]]] = {}
 
@@ -739,44 +769,6 @@ class RelationshipStore:
                 suffix = parts[-1].lower()
                 if suffix in _COMPONENT_SUFFIXES:
                     return sep.join(parts[:-1])
-
-        return None
-
-    @staticmethod
-    def _match_target_to_repo(
-        target: str,
-        known_repos: set[str],
-        short_to_full: dict[str, str],
-    ) -> str | None:
-        """Try to match an external ref target to a known indexed repo."""
-        for pattern in (
-            _GITHUB_URL,
-            _GITHUB_SSH,
-            _GO_IMPORT,
-            _TERRAFORM_SOURCE,
-            _GITLAB_URL,
-            _GITLAB_SSH,
-        ):
-            match = pattern.search(target)
-            if match:
-                repo_ref = match.group(1).rstrip("/").removesuffix(".git")
-                if repo_ref in known_repos:
-                    return repo_ref
-                parts = repo_ref.split("/")
-                if len(parts) == 2 and parts[1] in short_to_full:
-                    return short_to_full[parts[1]]
-
-        docker_match = _DOCKER_IMAGE.search(target)
-        if docker_match:
-            image_ref = docker_match.group(1)
-            parts = image_ref.split("/")
-            repo_name = parts[-1] if parts else image_ref
-            if repo_name in short_to_full:
-                return short_to_full[repo_name]
-
-        clean = target.lstrip("@").split("/")[-1] if "/" in target else target
-        if clean in short_to_full:
-            return short_to_full[clean]
 
         return None
 

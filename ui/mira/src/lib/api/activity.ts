@@ -15,8 +15,8 @@ export const activityApi = {
   },
 
   // Full detail (reviews + comments + files + human replies) for one PR.
-  getActivityDetail: (owner: string, repo: string, prNumber: number) =>
+  getActivityDetail: (owner: string, repo: string, prNumber: number, platform?: string) =>
     fetchJson<ActivityDetailModel>(
-      `/api/activity/${owner}/${repo}/${prNumber}`
+      `/api/activity/${owner}/${repo}/${prNumber}${platform ? `?platform=${encodeURIComponent(platform)}` : ""}`
     ),
 }

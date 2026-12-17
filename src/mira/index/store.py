@@ -7,8 +7,10 @@ import logging
 import os
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 
+from mira.core.repository_control import RepositoryKey
 from mira.db.url import is_server
 from mira.index._store_shared import _StoreSharedMixin
 from mira.index.anchor_model import IndexedSymbol, IndexRun, SymbolAnchor
@@ -1900,7 +1902,9 @@ class IndexStore(_StoreSharedMixin):
 # separate SQLite file under MIRA_INDEX_DIR.
 
 
-def _iter_repo_dbs(index_dir: str) -> list[tuple[str, str, str, str]]:
+def _iter_repo_dbs(
+    index_dir: str, *, excluded: frozenset[RepositoryKey] = frozenset()
+) -> list[tuple[str, str, str, str]]:
     """Yield (platform, owner, repo, db_path) for each repo SQLite file.
 
     GitHub repos live flat at ``{owner}/{repo}.db`` (back-compat); other
@@ -1927,7 +1931,7 @@ def _iter_repo_dbs(index_dir: str) -> list[tuple[str, str, str, str]]:
         for fname in sorted(os.listdir(entry_path)):
             if fname.endswith(".db"):
                 out.append(("github", entry, fname[:-3], os.path.join(entry_path, fname)))
-    return out
+    return [entry for entry in out if RepositoryKey(entry[0], entry[1], entry[2]) not in excluded]
 
 
 def list_packages_org_wide_sqlite() -> list[dict]:
@@ -1967,6 +1971,8 @@ def search_packages_org_wide_sqlite(
     kind: str | None = None,
     is_dev: bool | None = None,
     limit: int = 500,
+    *,
+    excluded: frozenset[RepositoryKey] = frozenset(),
 ) -> list[dict]:
     """SQLite equivalent of pg_store.search_packages_org_wide."""
     index_dir = os.environ.get("MIRA_INDEX_DIR", _INDEX_DIR)
@@ -1974,7 +1980,7 @@ def search_packages_org_wide_sqlite(
     version_l = version.lower() if version else None
 
     rows: list[dict] = []
-    for platform, owner, repo, db_path in _iter_repo_dbs(index_dir):
+    for platform, owner, repo, db_path in _iter_repo_dbs(index_dir, excluded=excluded):
         try:
             conn = sqlite3.connect(db_path)
             try:
@@ -2011,12 +2017,14 @@ def search_packages_org_wide_sqlite(
     return rows[:limit]
 
 
-def list_vulnerabilities_org_wide_sqlite(limit: int = 1000) -> list[dict]:
+def list_vulnerabilities_org_wide_sqlite(
+    limit: int = 1000, *, excluded: frozenset[RepositoryKey] = frozenset()
+) -> list[dict]:
     """SQLite equivalent of pg_store.list_vulnerabilities_org_wide."""
     index_dir = os.environ.get("MIRA_INDEX_DIR", _INDEX_DIR)
     severity_order = {"critical": 0, "high": 1, "moderate": 2, "low": 3}
     rows: list[dict] = []
-    for platform, owner, repo, db_path in _iter_repo_dbs(index_dir):
+    for platform, owner, repo, db_path in _iter_repo_dbs(index_dir, excluded=excluded):
         try:
             conn = sqlite3.connect(db_path)
             try:
@@ -2050,7 +2058,27 @@ def list_vulnerabilities_org_wide_sqlite(limit: int = 1000) -> list[dict]:
     return rows[:limit]
 
 
-def list_learned_rules_org_wide_sqlite(limit: int = 500, status: str | None = None) -> list[dict]:
+def count_vulnerabilities_org_wide_sqlite(
+    *,
+    excluded: frozenset[RepositoryKey] = frozenset(),
+) -> dict[str, int]:
+    index_dir = os.environ.get("MIRA_INDEX_DIR", _INDEX_DIR)
+    counts: dict[str, int] = {}
+    for _platform, _owner, _repo, path in _iter_repo_dbs(index_dir, excluded=excluded):
+        try:
+            with closing(sqlite3.connect(path)) as conn:
+                for severity, count in conn.execute(
+                    "SELECT severity, COUNT(*) FROM vulnerabilities GROUP BY severity"
+                ):
+                    counts[severity] = counts.get(severity, 0) + count
+        except sqlite3.Error:
+            continue
+    return counts
+
+
+def list_learned_rules_org_wide_sqlite(
+    limit: int = 500, status: str | None = None, *, excluded: frozenset[RepositoryKey] = frozenset()
+) -> list[dict]:
     """SQLite equivalent of pg_store.list_learned_rules_org_wide.
 
     Returns every rule with its id/active/status (optionally filtered by
@@ -2058,7 +2086,7 @@ def list_learned_rules_org_wide_sqlite(limit: int = 500, status: str | None = No
     """
     index_dir = os.environ.get("MIRA_INDEX_DIR", _INDEX_DIR)
     rows: list[dict] = []
-    for platform, owner, repo, db_path in _iter_repo_dbs(index_dir):
+    for platform, owner, repo, db_path in _iter_repo_dbs(index_dir, excluded=excluded):
         try:
             conn = sqlite3.connect(db_path)
             try:

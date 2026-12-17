@@ -24,6 +24,10 @@ class RepositoryKey:
     def qualified(self) -> str:
         return f"{self.platform}:{self.slug}"
 
+    @property
+    def storage_owner(self) -> str:
+        return self.owner if self.platform == "github" else f"_{self.platform}/{self.owner}"
+
     @classmethod
     def from_storage(cls, owner: str, repo: str) -> RepositoryKey:
         platform, sep, actual_owner = owner.partition("/")

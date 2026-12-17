@@ -121,7 +121,7 @@ function groupByPR(events: ActivityEventModel[]): PRGroup[] {
     // Canonical key — never key off pr_url, which can be an empty string for
     // some events and a real URL for others on the same PR (the `||` footgun
     // would split one PR's history into two groups).
-    const key = `${e.owner}/${e.repo}#${e.pr_number}`
+    const key = `${e.platform}:${e.owner}/${e.repo}#${e.pr_number}`
     const arr = map.get(key)
     if (arr) arr.push(e)
     else map.set(key, [e])
@@ -389,9 +389,9 @@ export function ActivityPage() {
   const { data: detail, loading: detailLoading } = useAsync(
     () =>
       selected
-        ? api.getActivityDetail(selected.owner, selected.repo, selected.pr_number)
+        ? api.getActivityDetail(selected.owner, selected.repo, selected.pr_number, selected.latest.platform)
         : Promise.resolve(null),
-    [selected?.owner, selected?.repo, selected?.pr_number],
+    [selected?.owner, selected?.repo, selected?.pr_number, selected?.latest.platform],
   )
 
   const events = useMemo(() => activity?.events ?? [], [activity?.events])
@@ -865,6 +865,7 @@ export function ActivityPage() {
                 {(() => {
                   const matched =
                     detail &&
+                    detail.platform === selected.latest.platform &&
                     detail.owner === selected.owner &&
                     detail.pr_number === selected.pr_number &&
                     detail.repo === selected.repo

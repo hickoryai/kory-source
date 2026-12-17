@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from mira import __version__
+from mira.core.repository_control import RepositoryKey, repository_work_allowed
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase, RepoRecord
 from mira.dashboard.route_timing import RouteTimingMiddleware
@@ -73,49 +75,51 @@ def _pick_platform_record(records: list[RepoRecord]) -> RepoRecord:
 
 
 @contextmanager
-def _open_store(owner: str, repo: str) -> Generator[IndexStore, None, None]:
-    """Open an IndexStore via the factory (Postgres or SQLite).
+def _open_store(owner: str, repo: str, platform: str = "") -> Generator[IndexStore, None, None]:
+    from mira.dashboard.repository_scope import open_visible_store
 
-    The dashboard routes are keyed by (owner, repo) only, so resolve the
-    platform from the registry with a single cross-platform lookup.
-    """
-    repo_records = _app_db.get_repo_any_platform(owner, repo)
-    if not repo_records:
-        raise HTTPException(status_code=404, detail=f"Repo {owner}/{repo} not found")
-    repo_record = _pick_platform_record(repo_records)
-
-    store = IndexStore.open(owner, repo, platform=repo_record.platform)
-    try:
+    with open_visible_store(owner, repo, platform) as store:
         yield store
-    finally:
-        store.close()
 
 
 @contextmanager
-def _open_activity_store(owner: str, repo: str) -> Generator[IndexStore, None, None]:
-    """``_open_store``, or the store an automatic review wrote for an unregistered repo."""
-    if _app_db.get_repo_any_platform(owner, repo):
-        with _open_store(owner, repo) as store:
-            yield store
-        return
+def _open_activity_store(
+    owner: str, repo: str, platform: str = ""
+) -> Generator[tuple[IndexStore, str], None, None]:
+    """Select a visible registered or automatically reviewed repository."""
     from mira.auto_review.store import AutoReviewStore
 
-    platforms = [
-        p for p, o, r in AutoReviewStore(_app_db).posted_repositories() if (o, r) == (owner, repo)
+    disabled = _app_db.disabled_repository_keys()
+    records = [
+        row
+        for row in _app_db.get_repo_any_platform(owner, repo)
+        if (not platform or row.platform == platform)
+        and RepositoryKey(row.platform, row.owner, row.repo) not in disabled
     ]
-    if not platforms:
-        raise HTTPException(status_code=404, detail=f"Repo {owner}/{repo} not found")
-    platform = min(platforms, key=lambda p: _PLATFORM_ORDER.get(p, 99))
-    store = IndexStore.open(owner, repo, platform=platform)
+    if records:
+        record = _pick_platform_record(records)
+        selected = record.platform
+    else:
+        platforms = [
+            p
+            for p, o, r in AutoReviewStore(_app_db).posted_repositories()
+            if (o, r) == (owner, repo)
+            and (not platform or platform == p)
+            and RepositoryKey(p, o, r) not in disabled
+        ]
+        if not platforms:
+            raise HTTPException(status_code=404, detail="Repository not found")
+        selected = min(platforms, key=lambda p: _PLATFORM_ORDER.get(p, 99))
+    store = IndexStore.open(owner, repo, platform=selected)
     try:
-        yield store
+        yield store, selected
     finally:
         store.close()
 
 
 @contextmanager
 def _open_relationships() -> Generator[RelationshipStore, None, None]:
-    rs = RelationshipStore(_get_index_dir())
+    rs = RelationshipStore(_get_index_dir(), app_db=_app_db)
     try:
         yield rs
     finally:
@@ -207,6 +211,7 @@ class RelationshipsResponse(BaseModel):
 
 
 class AnchorModel(BaseModel):
+    platform: str = "github"
     id: str
     owner: str
     repo: str
@@ -222,6 +227,7 @@ class AnchorModel(BaseModel):
 
 
 class RepoFreshnessModel(BaseModel):
+    platform: str = "github"
     owner: str
     repo: str
     last_indexed: str | None = None
@@ -261,6 +267,7 @@ class ReviewEventModel(BaseModel):
 
 
 class ActivityEventModel(ReviewEventModel):
+    platform: str = "github"
     owner: str
     repo: str
     author_username: str = ""
@@ -304,6 +311,7 @@ class ActivityReviewModel(ReviewEventModel):
 
 
 class ActivityDetailModel(BaseModel):
+    platform: str = "github"
     owner: str
     repo: str
     pr_number: int
@@ -381,6 +389,7 @@ class CustomEdgeModel(BaseModel):
 
 
 class IndexStatusModel(BaseModel):
+    platform: str = "github"
     repo: str
     status: str
     files_total: int
@@ -544,7 +553,10 @@ def _wants_initial_index(record: RepoRecord | None) -> bool:
 
 
 async def _run_initial_indexing(
-    default_mode: str, only: set[tuple[str, str, str]] | None = None
+    default_mode: str,
+    only: set[tuple[str, str, str]] | None = None,
+    *,
+    queued_at: float | None = None,
 ) -> None:
     """Index repos that still need their first index.
 
@@ -559,7 +571,8 @@ async def _run_initial_indexing(
     """
     from mira.index.status import tracker
 
-    repos = _app_db.list_repos()
+    started = time.time() if queued_at is None else queued_at
+    repos = _app_db.list_visible_repos()
     to_index = [
         r
         for r in repos
@@ -603,7 +616,7 @@ async def _run_initial_indexing(
 
     from mira.config import load_config
     from mira.dashboard.models_config import llm_config_for
-    from mira.index.indexer import index_repo
+    from mira.index.indexer import IndexingCancelled, index_repo
     from mira.llm import create_llm
     from mira.platforms.fetch import EmptyRepoError, make_fetcher
 
@@ -614,9 +627,11 @@ async def _run_initial_indexing(
         # Runs as a fire-and-forget task: without this, the error is lost and
         # every repo in the batch stays "indexing" until a restart.
         logger.exception("Initial indexing setup failed")
-        active = {j.repo for j in tracker.get_active()}
+        active = {(j.platform, j.repo) for j in tracker.get_active()}
         for r in to_index:
-            if f"{r.owner}/{r.repo}" in active:
+            if (r.platform, f"{r.owner}/{r.repo}") in active or not repository_work_allowed(
+                RepositoryKey(r.platform, r.owner, r.repo), started_at=started, controls=_app_db
+            ):
                 continue  # another run owns this repo's status
             _app_db.set_repo_status(r.owner, r.repo, "failed", error=str(exc), platform=r.platform)
         return
@@ -624,6 +639,15 @@ async def _run_initial_indexing(
     for queued in to_index:
         owner, repo, platform = queued.owner, queued.repo, queued.platform
         full_name = f"{owner}/{repo}"
+        key = RepositoryKey(platform, owner, repo)
+
+        def cancelled(repository: RepositoryKey = key, name: str = full_name) -> bool:
+            return tracker.is_cancel_requested(
+                name, platform=repository.platform
+            ) or not repository_work_allowed(repository, started_at=started, controls=_app_db)
+
+        if not repository_work_allowed(key, started_at=started, controls=_app_db):
+            continue
         if platform == "gitlab":
             token = gitlab_token
         elif platform == "forgejo":
@@ -640,14 +664,17 @@ async def _run_initial_indexing(
         # check and ``tracker.start`` run with no await between them, so two
         # runs cannot both claim the repo.
         repo_record = _app_db.get_repo(owner, repo, platform=platform)
-        if not _wants_initial_index(repo_record) or any(
-            j.repo == full_name for j in tracker.get_active()
+        if (
+            not _wants_initial_index(repo_record)
+            or not repository_work_allowed(key, started_at=started, controls=_app_db)
+            or any(j.repo == full_name and j.platform == platform for j in tracker.get_active())
         ):
             continue
         assert repo_record is not None
+        store = None
         try:
             _app_db.set_repo_status(owner, repo, "indexing", platform=platform)
-            tracker.start(full_name)
+            tracker.start(full_name, platform=platform)
             store = IndexStore.open(owner, repo, platform=platform)
             count = await index_repo(
                 owner=owner,
@@ -657,11 +684,14 @@ async def _run_initial_indexing(
                 store=store,
                 llm=llm,
                 full=(repo_record.index_mode == "full"),
+                platform=platform,
+                cancel_check=cancelled,
             )
+            if cancelled():
+                raise IndexingCancelled(count)
             # `count` is files re-indexed this run, not the store total.
             # Read the true total before closing to keep the DB in sync.
             total_files = len(store.all_paths())
-            store.close()
             _app_db.set_repo_status(
                 owner,
                 repo,
@@ -670,18 +700,25 @@ async def _run_initial_indexing(
                 bump_last_indexed=True,
                 platform=platform,
             )
-            tracker.complete(full_name, count)
+            tracker.complete(full_name, count, platform=platform)
             logger.info("Indexed %s: %d files", full_name, count)
             from mira.outbound_webhooks import INDEXING_COMPLETED, dispatch_event
 
             await dispatch_event(INDEXING_COMPLETED, {"repo": full_name, "files_indexed": count})
+        except IndexingCancelled as stopped:
+            tracker.cancel(full_name, stopped.files_indexed, platform=platform)
         except EmptyRepoError as empty:
-            _app_db.set_repo_status(owner, repo, "empty", error=str(empty), platform=platform)
-            tracker.complete(full_name, 0)
+            if not cancelled():
+                _app_db.set_repo_status(owner, repo, "empty", error=str(empty), platform=platform)
+            tracker.complete(full_name, 0, platform=platform)
         except Exception as exc:
-            _app_db.set_repo_status(owner, repo, "failed", error=str(exc), platform=platform)
-            tracker.fail(full_name, str(exc))
+            if not cancelled():
+                _app_db.set_repo_status(owner, repo, "failed", error=str(exc), platform=platform)
+            tracker.fail(full_name, str(exc), platform=platform)
             logger.exception("Failed to index %s", full_name)
+        finally:
+            if store is not None:
+                store.close()
 
 
 class BlastRadiusModel(BaseModel):
@@ -711,6 +748,7 @@ class PackageModel(BaseModel):
 
 
 class PackageSearchHit(BaseModel):
+    platform: str = "github"
     owner: str
     repo: str
     name: str
@@ -742,6 +780,7 @@ class VulnerabilitySummary(BaseModel):
 
 
 class OrgVulnerabilityModel(VulnerabilityModel):
+    platform: str = "github"
     owner: str
     repo: str
 
@@ -780,6 +819,7 @@ class LearnedRuleModel(BaseModel):
 
 
 class OrgLearnedRuleModel(LearnedRuleModel):
+    platform: str = "github"
     owner: str
     repo: str
 
@@ -940,7 +980,9 @@ def contributors_backfill_status(request: Request) -> list[dict]:
     from mira.platforms.github.contributor_backfill import get_backfill_status
 
     out: list[dict] = []
-    for rec in _app_db.list_repos():
+    for rec in _app_db.list_visible_repos():
+        if rec.platform != "github":
+            continue
         status = get_backfill_status(_app_db, rec.owner, rec.repo)
         if status:
             out.append({"owner": rec.owner, "repo": rec.repo, **status})
@@ -965,7 +1007,9 @@ async def refresh_contributors_repo(
     """Kick off a background backfill of one repo (admin only)."""
     _require_admin(request)
     rec = _app_db.get_repo(owner, repo)
-    if rec is None:
+    if rec is None or not repository_work_allowed(
+        RepositoryKey("github", owner, repo), controls=_app_db
+    ):
         raise HTTPException(status_code=404, detail=f"Repo {owner}/{repo} not found")
     auth = _build_app_auth()
     from mira.platforms.github.contributor_backfill import backfill_repo_contributions
@@ -1030,7 +1074,7 @@ def get_contributor(login: str, request: Request, period: str = "") -> Contribut
     # Review-quality lives per-repo in IndexStore; fan out like /api/stats.
     q = {"reviews": 0, "blockers": 0, "warnings": 0, "suggestions": 0}
     accepted = rejected = 0
-    for repo_record in _app_db.list_repos():
+    for repo_record in _app_db.list_visible_repos():
         try:
             store = IndexStore.open(
                 repo_record.owner, repo_record.repo, platform=repo_record.platform
@@ -1412,14 +1456,16 @@ import mira.dashboard.routers.reviews  # noqa: E402,F401
 # isort: on
 
 
-@router.get("/api/activity/{owner}/{repo}/{pr_number}", response_model=ActivityDetailModel)
-def get_activity_detail(owner: str, repo: str, pr_number: int) -> ActivityDetailModel:
+@router.get("/api/activity/{owner:path}/{repo}/{pr_number}", response_model=ActivityDetailModel)
+def get_activity_detail(
+    owner: str, repo: str, pr_number: int, platform: str = ""
+) -> ActivityDetailModel:
     """Full detail for a single PR: every review pass (with the comments it
     posted and the files it reviewed) plus human replies — i.e. the data the
     activity timeline renders."""
     import json as _json
 
-    with _open_activity_store(owner, repo) as store:
+    with _open_activity_store(owner, repo, platform) as (store, selected):
         all_events = store.list_review_events_for_pr(pr_number)
         # Guard against a mis-scoped store: per-repo SQLite DBs have no
         # owner/repo columns, so validate via the pr_url each event recorded.
@@ -1489,6 +1535,7 @@ def get_activity_detail(owner: str, repo: str, pr_number: int) -> ActivityDetail
 
         latest = all_events[0]
         return ActivityDetailModel(
+            platform=selected,
             owner=owner,
             repo=repo,
             pr_number=pr_number,
