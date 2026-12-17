@@ -1,6 +1,8 @@
 """Pushes coalesce into one current-head review without reviewing old lines again."""
 
+import asyncio
 import json
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -8,13 +10,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from httpx import MockTransport, Response
 
+from mira.auto_review.config import review_preamble
 from mira.auto_review.incremental import carry_findings
 from mira.auto_review.poster import post_if_current
+from mira.auto_review.result_codec import load_result
 from mira.auto_review.runner import execute_request
 from mira.auto_review.store import AutoReviewStore
 from mira.config import MiraConfig
 from mira.core.engine import ReviewEngine
 from mira.exceptions import StaleReviewError, UnanchoredReviewError
+from mira.llm.kory import RouterTransportError
 from mira.models import ReviewComment, ReviewResult, Severity
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta, SnapshotError, SnapshotReader
 from tests.review_render import rendered
@@ -73,6 +78,141 @@ def enqueue(store, head):
         base_sha=BASE,
         installation_id=1,
     )[0]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "workstation_outage"])
+@pytest.mark.parametrize("outcome", ["posted", "exhausted", "superseded"])
+async def test_seat_failure_retries_same_head(store, monkeypatch, failure, outcome):
+    clock = [time.time()]
+    monkeypatch.setattr("mira.auto_review.store.time", SimpleNamespace(time=lambda: clock[0]))
+    first = enqueue(store, HEADS[0])
+    reader = SimpleNamespace(get_pull=AsyncMock(return_value=frozen(HEADS[0]).meta))
+    monkeypatch.setattr("mira.auto_review.runner.capture", AsyncMock(return_value=frozen(HEADS[0])))
+    error = RouterTransportError(f"seat worker reported {failure}", kind=failure)
+    review = AsyncMock(side_effect=[error, ReviewResult()] if outcome == "posted" else error)
+    writer = SimpleNamespace(post_review=AsyncMock(return_value=[]), last_review_id=17)
+    monkeypatch.setattr("mira.auto_review.runner._posting_provider", lambda req: writer)
+
+    async def run_next():
+        job = store.claim_next("worker", lease_seconds=60, deadline_seconds=60)
+        assert job.id == first.id
+        await execute_request(
+            store,
+            job,
+            AsyncMock(return_value=reader),
+            engine_factory=lambda *_: SimpleNamespace(review_snapshot=review, llm=None),
+        )
+        return store.get(job.id)
+
+    queued = await run_next()
+    assert queued.state == "queued"
+    assert queued.seat_retry_count == 1
+    assert queued.retry_at == clock[0] + 30
+    assert failure in queued.error_message
+    assert store.claim_next("early", lease_seconds=60, deadline_seconds=60) is None
+
+    if outcome == "superseded":
+        newer = enqueue(store, HEADS[1])
+        clock[0] = queued.retry_at
+        assert store.get(first.id).state == "superseded"
+        assert store.claim_next("worker", lease_seconds=60, deadline_seconds=60).id == newer.id
+        writer.post_review.assert_not_called()
+        return
+
+    clock[0] = queued.retry_at
+    second = await run_next()
+    if outcome == "posted":
+        assert second.state == "posted"
+        assert second.head_sha == first.head_sha
+        writer.post_review.assert_awaited_once()
+        return
+
+    assert second.state == "queued"
+    assert second.retry_at == clock[0] + 60
+    clock[0] = second.retry_at
+    exhausted = await run_next()
+    assert exhausted.state == "skipped"
+    assert exhausted.error_code == "seat_retry_exhausted"
+    assert failure in exhausted.error_message
+    assert exhausted.seat_retry_count == 2
+    writer.post_review.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["adopt", "post", "lookup_failed", "head_changed"])
+async def test_expired_posting_lease_recovers_without_duplicate(store, monkeypatch, outcome):
+    enqueue(store, HEADS[0])
+    original = store.claim_next("departing", lease_seconds=60, deadline_seconds=60)
+    posting = asyncio.Event()
+
+    async def interrupted_write(*args, **kwargs):
+        posting.set()
+        await asyncio.Future()
+
+    task = asyncio.create_task(
+        post_if_current(
+            store,
+            original.id,
+            SimpleNamespace(post_review=interrupted_write),
+            frozen(HEADS[0]).pr_info(),
+            ReviewResult(summary="finished before shutdown"),
+            HEADS[0],
+            lease_owner=original.lease_owner,
+        )
+    )
+    await asyncio.wait_for(posting.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not store.requeue_unposted(original.id, lease_owner=original.lease_owner)
+    assert store.interrupt_expired(now=original.lease_expires_at + 1, grace_seconds=60) == 0
+    assert store.interrupt_expired(now=original.lease_expires_at + 61, grace_seconds=60) == 1
+
+    retry = store.claim_next("replacement", lease_seconds=60, deadline_seconds=60)
+    assert retry.id == original.id
+    assert retry.verify_pending_post
+    assert load_result(retry.retry_result_json).summary == "finished before shutdown"
+    assert not store.begin_post(original.id, lease_owner=original.lease_owner)
+    assert not store.mark_posted(original.id, 17, lease_owner=original.lease_owner)
+    lookup = AsyncMock(
+        return_value=17 if outcome == "adopt" else None,
+        # Even an error outside the usual transient GitHub codes cannot authorize a write.
+        side_effect=RuntimeError("lookup unavailable") if outcome == "lookup_failed" else None,
+    )
+    writer = SimpleNamespace(
+        find_review_with_marker=lookup, post_review=AsyncMock(return_value=[]), last_review_id=31
+    )
+    live_head = HEADS[1] if outcome == "head_changed" else HEADS[0]
+    reader = SimpleNamespace(get_pull=AsyncMock(return_value=frozen(live_head).meta))
+    monkeypatch.setattr("mira.auto_review.runner.capture", AsyncMock(return_value=frozen(HEADS[0])))
+    monkeypatch.setattr("mira.auto_review.runner._posting_provider", lambda req: writer)
+    engine_factory = MagicMock()
+    await execute_request(
+        store, retry, AsyncMock(return_value=reader), engine_factory=engine_factory
+    )
+    engine_factory.assert_not_called()
+    final = store.get(retry.id)
+    if outcome == "head_changed":
+        assert final.state == "superseded"
+        lookup.assert_not_called()
+        writer.post_review.assert_not_called()
+        assert (
+            store.claim_next("replacement", lease_seconds=60, deadline_seconds=60).head_sha
+            == live_head
+        )
+        return
+
+    lookup.assert_awaited_once()
+    assert lookup.await_args.args[1] == review_preamble(HEADS[0], original.role)
+    if outcome == "post":
+        assert final.state == "posted" and final.posted_review_id == "31"
+        writer.post_review.assert_awaited_once()
+    else:
+        writer.post_review.assert_not_called()
+        if outcome == "adopt":
+            assert final.state == "posted" and final.posted_review_id == "17"
+        else:
+            assert final.state == "queued" and final.verify_pending_post
+            assert final.retry_at > time.time()
 
 
 def test_changed_deleted_ranges_and_insertions_remap_survivors():
@@ -512,9 +652,8 @@ async def test_refused_post_terminates_without_duplicate_delivery(store, monkeyp
         assert store.get(older.id).state == "superseded"
         assert final.state == "posted"
     elif cause == "pending":
-        assert final.state == "skipped"
-        assert final.error_code == "post_reservation_unknown"
-        assert final.posted_review_id == ""
+        assert final.state == "running"
+        assert final.posted_review_id == "pending"
         assert posts == []
     elif cause == "missing":
         assert final is None

@@ -850,7 +850,7 @@ def test_duplicate_delivery_and_supersede_keep_posted_heads(db: AppDatabase) -> 
     assert replaced.state == "queued"
 
 
-def test_lapsed_lease_is_requeued_unless_superseded_or_posting(db: AppDatabase) -> None:
+def test_lapsed_lease_is_requeued_unless_superseded(db: AppDatabase) -> None:
     store = _store(db)
     store.enqueue(
         platform="github",
@@ -877,12 +877,13 @@ def test_lapsed_lease_is_requeued_unless_superseded_or_posting(db: AppDatabase) 
     assert again is not None and again.id == job.id
 
     assert store.begin_post(again.id)
-    assert store.interrupt_expired(now=time.time() + 3600) == 0
+    assert not store.requeue_unposted(again.id)
+    assert store.interrupt_expired(now=time.time() + 3600) == 1
     posting = store.get(again.id)
     assert posting is not None
-    assert posting.state == "running"
-    assert posting.posted_review_id == "pending"
-    assert store.mark_skipped(again.id, "test_slot", "free the only running slot")
+    assert posting.state == "queued"
+    assert posting.posted_review_id == ""
+    assert posting.verify_pending_post
 
     waiting, _ = store.enqueue(
         platform="github",
@@ -1004,7 +1005,7 @@ def test_third_interruption_skips_the_head(db: AppDatabase) -> None:
     assert "3 interrupted attempts" in skipped.error_message
     assert store.claim_next("worker-d", lease_seconds=30, deadline_seconds=30) is None
 
-    # A lapsed lease takes the same cap, and a head that started posting does not.
+    # A lapsed posting lease takes the same cap.
     store.enqueue(
         platform="github",
         owner="example",
@@ -1027,10 +1028,10 @@ def test_third_interruption_skips_the_head(db: AppDatabase) -> None:
     assert store.interrupt_expired(now=time.time() + 3600) == 0
     posting = store.get(other.id)
     assert posting is not None
-    assert posting.state == "running"
-    assert posting.posted_review_id == "pending"
-    assert posting.interrupt_count == 2
-    assert store.mark_skipped(other.id, "test_slot", "free the only running slot")
+    assert posting.state == "skipped"
+    assert posting.posted_review_id == ""
+    assert posting.interrupt_count == 3
+    assert posting.error_code == "interrupted_retry_cap"
 
     waiting, _ = store.enqueue(
         platform="github",
