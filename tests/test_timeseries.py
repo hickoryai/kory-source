@@ -29,7 +29,9 @@ def timeseries_events(monkeypatch, tmp_path):
         ]
         store = SimpleNamespace(list_review_events=lambda limit: events, close=lambda: None)
         database = SimpleNamespace(
-            list_repos=lambda: [SimpleNamespace(owner="example", repo="app", platform="github")]
+            list_visible_repos=lambda: [
+                SimpleNamespace(owner="example", repo="app", platform="github")
+            ]
         )
         monkeypatch.setattr(core._api, "_app_db", database)
         monkeypatch.setattr(core, "IndexStore", SimpleNamespace(open=lambda *a, **k: store))

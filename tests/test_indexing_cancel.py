@@ -100,11 +100,8 @@ async def test_index_repo_raises_on_cancel(tmp_path, monkeypatch):
 
     store = IndexStore(str(tmp_path / "t.db"))
 
-    calls = {"count": 0}
-
     def cancel_after_first() -> bool:
-        calls["count"] += 1
-        return calls["count"] > 1  # allow first batch, cancel before second
+        return bool(store.all_paths())
 
     config = MiraConfig()
     llm = AsyncMock()

@@ -284,6 +284,14 @@ async def post_if_current(
         return None
     if existing.state == "posted" and existing.posted_review_id not in {"", "pending"}:
         return int(existing.posted_review_id or 0)
+    if not store.repository_allows(existing):
+        store.mark_skipped(
+            request_id,
+            "repository_disabled",
+            "The repository was disabled.",
+            lease_owner=existing.lease_owner,
+        )
+        return None
     result.actual_models = list(
         dict.fromkeys(result.actual_models + actual_models_from_work(store, request_id))
     )
@@ -310,6 +318,14 @@ async def post_if_current(
             "auto review: could not list reviews request=%s, posting: %s", request_id, exc
         )
         adopted = None
+    if not store.repository_allows(existing):
+        store.mark_skipped(
+            request_id,
+            "repository_disabled",
+            "The repository was disabled.",
+            lease_owner=existing.lease_owner,
+        )
+        return None
     if adopted:
         return await _adopt(
             store,
@@ -376,11 +392,11 @@ async def post_if_current(
         store, existing, pr_info, result, review_id, routing, lines_changed, rendered.confidence
     ):
         return None
-    if role == "gate":
+    if role == "gate" and store.repository_allows(existing):
         await publish_gate_status(provider, pr_info, result, head_sha)
     # Recorded after the first gate status, so a citation's refreshed status
     # (which needs this record) always follows it.
-    if posted:
+    if posted and store.repository_allows(existing):
         _record_required(store, existing, pr_info, result, head_sha, role, posted[0])
     return review_id
 
@@ -461,7 +477,7 @@ async def _adopt(
         store, existing, pr_info, result, review_id, routing, lines_changed, confidence
     ):
         return None
-    if role == "gate":
+    if role == "gate" and store.repository_allows(existing):
         await publish_gate_status(
             provider, pr_info, result, head_sha, adopted_confidence=confidence
         )

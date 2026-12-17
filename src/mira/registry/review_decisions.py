@@ -515,6 +515,7 @@ class _DecisionReads:
         return self.registry.context_for_paths(
             str(repo),
             args.get("paths") or [],
+            platform="github",
             symbols=args.get("symbols") or [],
             concepts=args.get("concepts") or [],
             access=self.access,

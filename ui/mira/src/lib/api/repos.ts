@@ -1,4 +1,4 @@
-import { deleteJson, fetchJson, postJson } from "./http"
+import { API_BASE, deleteJson, fetchJson, postJson } from "./http"
 import type {
   DependencyGraph,
   ExternalRefModel,
@@ -10,13 +10,36 @@ import type {
   ReviewEventModel,
 } from "./types"
 
+const platformQuery = (platform?: string) =>
+  platform ? `?platform=${encodeURIComponent(platform)}` : ""
+
 // Repositories: detail, files, dependencies, indexing, reviews, and the
 // per-repo review-context entries.
 export const reposApi = {
-  listRepos: () => fetchJson<RepoListItem[]>("/api/repos"),
+  listRepos: (includeDisabled = false) =>
+    fetchJson<RepoListItem[]>(includeDisabled ? "/api/repos?include_disabled=true" : "/api/repos"),
 
-  getRepo: (owner: string, repo: string) =>
-    fetchJson<RepoDetail>(`/api/repos/${owner}/${repo}`),
+  setRepoEnabled: async (record: RepoListItem, enabled: boolean) => {
+    const owner = record.owner.split("/").map(encodeURIComponent).join("/")
+    const repo = encodeURIComponent(record.repo)
+    const response = await fetch(`${API_BASE}/api/repos/${owner}/${repo}/enabled`, {
+      method: "PUT",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ platform: record.platform, enabled }),
+    })
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null)
+      const detail = payload?.detail
+      throw new Error(
+        detail?.message ?? (typeof detail === "string" ? detail : "Could not update repository"),
+      )
+    }
+    return response.json() as Promise<{ enabled: boolean }>
+  },
+
+  getRepo: (owner: string, repo: string, platform?: string) =>
+    fetchJson<RepoDetail>(`/api/repos/${owner}/${repo}${platformQuery(platform)}`),
 
   getFiles: (owner: string, repo: string) =>
     fetchJson<FileModel[]>(`/api/repos/${owner}/${repo}/files`),
@@ -27,11 +50,14 @@ export const reposApi = {
   getExternalRefs: (owner: string, repo: string) =>
     fetchJson<ExternalRefModel[]>(`/api/repos/${owner}/${repo}/external-refs`),
 
-  getPackages: (owner: string, repo: string) =>
-    fetchJson<PackageModel[]>(`/api/repos/${owner}/${repo}/packages`),
+  getPackages: (owner: string, repo: string, platform?: string) =>
+    fetchJson<PackageModel[]>(`/api/repos/${owner}/${repo}/packages${platformQuery(platform)}`),
 
-  getBlastRadius: (owner: string, repo: string, paths?: string[]) =>
-    fetchJson<{
+  getBlastRadius: (owner: string, repo: string, paths?: string[], platform?: string) => {
+    const params = new URLSearchParams()
+    if (platform) params.set("platform", platform)
+    if (paths?.length) params.set("changed_paths", paths.join(","))
+    return fetchJson<{
       internal: {
         path: string
         summary: string
@@ -49,23 +75,25 @@ export const reposApi = {
         edge_kind: string
       }[]
     }>(
-      `/api/repos/${owner}/${repo}/blast-radius${paths && paths.length ? `?changed_paths=${encodeURIComponent(paths.join(","))}` : ""}`
-    ),
+      `/api/repos/${owner}/${repo}/blast-radius?${params}`,
+    )
+  },
 
   // Indexing
-  triggerIndex: (owner: string, repo: string, full = false) =>
+  triggerIndex: (owner: string, repo: string, full = false, platform?: string) =>
     postJson<{ status: string }>(
-      `/api/repos/${owner}/${repo}/index?full=${full}`,
+      `/api/repos/${owner}/${repo}/index?${new URLSearchParams({ full: String(full), platform: platform ?? "" })}`,
       {}
     ),
 
-  cancelIndex: (owner: string, repo: string) =>
-    deleteJson(`/api/repos/${owner}/${repo}/index`),
+  cancelIndex: (owner: string, repo: string, platform?: string) =>
+    deleteJson(`/api/repos/${owner}/${repo}/index${platformQuery(platform)}`),
 
   getIndexingStatus: () =>
     fetchJson<
       {
         repo: string
+        platform?: string
         status: string
         files_total: number
         files_done: number
@@ -82,7 +110,7 @@ export const reposApi = {
     ),
 
   // Review context
-  listContext: (owner: string, repo: string) =>
-    fetchJson<ReviewContextModel[]>(`/api/repos/${owner}/${repo}/context`),
+  listContext: (owner: string, repo: string, platform?: string) =>
+    fetchJson<ReviewContextModel[]>(`/api/repos/${owner}/${repo}/context${platformQuery(platform)}`),
 
 }

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import os
 
+from mira.dashboard import api as _api
 from mira.dashboard.api import (
     OrgVulnerabilityModel,
     PackageSearchHit,
     VulnerabilityModel,
     VulnerabilitySummary,
-    _open_store,
     router,
 )
+from mira.dashboard.repository_scope import open_visible_store
 from mira.db.url import is_server
 
 
@@ -19,9 +20,9 @@ from mira.db.url import is_server
     "/api/repos/{owner:path}/{repo}/vulnerabilities",
     response_model=list[VulnerabilityModel],
 )
-def get_repo_vulnerabilities(owner: str, repo: str) -> list[VulnerabilityModel]:
+def get_repo_vulnerabilities(owner: str, repo: str, platform: str = "") -> list[VulnerabilityModel]:
     """All open vulnerabilities for a single repo (across all of its packages)."""
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         rows = store.list_vulnerabilities()
         return [
             VulnerabilityModel(
@@ -43,12 +44,15 @@ def get_repo_vulnerabilities(owner: str, repo: str) -> list[VulnerabilityModel]:
 def get_vulnerabilities_summary() -> VulnerabilitySummary:
     """Org-wide vulnerability count by severity, for the dashboard widget."""
     db_url = os.environ.get("DATABASE_URL", "")
-    if not is_server(db_url):
-        # SQLite single-repo deployments don't support org-wide aggregation.
-        return VulnerabilitySummary()
-    from mira.index.pg_store import count_vulnerabilities_org_wide
+    excluded = _api._app_db.disabled_repository_keys()
+    if is_server(db_url):
+        from mira.index.pg_store import count_vulnerabilities_org_wide
 
-    counts = count_vulnerabilities_org_wide(db_url)
+        counts = count_vulnerabilities_org_wide(db_url, excluded=excluded)
+    else:
+        from mira.index.store import count_vulnerabilities_org_wide_sqlite
+
+        counts = count_vulnerabilities_org_wide_sqlite(excluded=excluded)
     return VulnerabilitySummary(
         total=sum(counts.values()),
         critical=counts.get("critical", 0),
@@ -64,16 +68,18 @@ def list_org_vulnerabilities(limit: int = 1000) -> list[OrgVulnerabilityModel]:
     """List every open vulnerability across the org."""
     db_url = os.environ.get("DATABASE_URL", "")
     capped = max(1, min(limit, 5000))
+    excluded = _api._app_db.disabled_repository_keys()
     if is_server(db_url):
         from mira.index.pg_store import list_vulnerabilities_org_wide
 
-        rows = list_vulnerabilities_org_wide(db_url, limit=capped)
+        rows = list_vulnerabilities_org_wide(db_url, limit=capped, excluded=excluded)
     else:
         from mira.index.store import list_vulnerabilities_org_wide_sqlite
 
-        rows = list_vulnerabilities_org_wide_sqlite(limit=capped)
+        rows = list_vulnerabilities_org_wide_sqlite(limit=capped, excluded=excluded)
     return [
         OrgVulnerabilityModel(
+            platform=r.get("platform", "github"),
             owner=r["owner"],
             repo=r["repo"],
             package_name=r["package_name"],
@@ -110,6 +116,7 @@ def search_packages(
 
     db_url = os.environ.get("DATABASE_URL", "")
     capped_limit = max(1, min(limit, 2000))
+    excluded = _api._app_db.disabled_repository_keys()
     if is_server(db_url):
         from mira.index.pg_store import search_packages_org_wide
 
@@ -120,6 +127,7 @@ def search_packages(
             kind=kind,
             is_dev=is_dev,
             limit=capped_limit,
+            excluded=excluded,
         )
     else:
         from mira.index.store import search_packages_org_wide_sqlite
@@ -130,13 +138,14 @@ def search_packages(
             kind=kind,
             is_dev=is_dev,
             limit=capped_limit,
+            excluded=excluded,
         )
 
-    deduped: dict[tuple[str, str, str, str], dict] = {}
+    deduped: dict[tuple[str, str, str, str, str], dict] = {}
     for r in rows:
         # Case-insensitive on name — PyPI normalises `PyJWT`/`pyjwt` to the
         # same package; without this the dropdown shows both spellings.
-        key = (r["owner"], r["repo"], r["kind"], r["name"].lower())
+        key = (r.get("platform", "github"), r["owner"], r["repo"], r["kind"], r["name"].lower())
         existing = deduped.get(key)
         if existing is None or (
             _is_lockfile_path(r.get("file_path", ""))

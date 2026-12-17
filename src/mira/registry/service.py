@@ -125,6 +125,7 @@ _CALLER_FIELDS = {
     "body",
     "scope",
     "repo",
+    "repo_platform",
     "ticket",
     "session",
     "branch",
@@ -224,7 +225,11 @@ def _write_key(fields: dict, obj: dict, actor: Actor, evidence: Evidence | None)
         "actor": asdict(actor),
         "evidence": asdict(evidence) if evidence is not None else None,
         "kind": obj["kind"],
-        "record": {key: obj[key] for key in _CALLER_FIELDS & obj.keys()},
+        "record": {
+            key: obj[key]
+            for key in _CALLER_FIELDS & obj.keys()
+            if key != "repo_platform" or obj[key]
+        },
         "plain": {key: fields[key] for key in plain_text.PLAIN_FIELDS if key in fields},
         "concepts": fields.get("concepts") or [],
         "anchors": fields.get("anchors") or [],
@@ -301,7 +306,7 @@ _REALIZATION_RANK = {
     "stated": 4,
     "abandoned": 5,
 }
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
 _DAY = 86400.0
 # PostgreSQL advisory lock serializing ancestry validation with its write, so
 # two concurrent inverse edges cannot both pass the cycle check.
@@ -878,8 +883,23 @@ class Registry:
         """Rows of every kind. ``where`` may name only the columns every table stores."""
         return [row for kind in KINDS for row in self._select(where, params, kind=kind)]
 
-    def _write(self, obj: dict, *, insert: bool = False) -> dict:
+    def _write(
+        self, obj: dict, *, insert: bool = False, require_visible_repo: bool = False
+    ) -> dict:
         """Persist ``obj`` with a freshly computed confidence, in its kind's table."""
+        from mira.registry.repository_scope import (
+            bind_record,
+            ownership_transaction,
+            record_visible,
+        )
+
+        with ownership_transaction(self.db):
+            bind_record(obj)
+            if require_visible_repo and not record_visible(obj):
+                raise NotFound("no such repository")
+            return self._write_bound_record(obj, insert=insert)
+
+    def _write_bound_record(self, obj: dict, *, insert: bool) -> dict:
         now = self.clock()
         obj["updated_at"] = now
         obj["confidence"] = self._confidence(obj)
@@ -1277,8 +1297,16 @@ class Registry:
         qname = str(anchor.get("qualified_name") or "").strip()
         anchor_id = str(anchor.get("anchor_id") or "").strip()
         kind = str(anchor.get("symbol_kind") or "").strip()
+        from mira.registry.repository_scope import bind_endpoint, record_visible
+
+        platform = bind_endpoint(
+            repo,
+            anchor.get("repo_platform") or (obj["repo_platform"] if repo == obj["repo"] else ""),
+        )
+        if not record_visible({"repo": repo, "repo_platform": platform}):
+            raise NotFound("no such repository")
         if anchor_id and self.anchor_lookup:
-            found = self.anchor_lookup(repo, anchor_id)
+            found = self._resolve_anchor(repo, anchor_id, platform)
             if found:
                 path = path or found.get("path", "")
                 qname = qname or found.get("qualified_name", "")
@@ -1290,16 +1318,28 @@ class Registry:
         self.db.execute(
             "INSERT INTO registry_anchors "
             "(object_id, repo, path, qualified_name, symbol_kind, anchor_id, created_at, "
-            "corpus_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "corpus_id, repo_platform) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (object_id, repo, path, qualified_name) DO UPDATE SET "
-            "anchor_id = excluded.anchor_id, symbol_kind = excluded.symbol_kind",
-            (object_id, repo, path, qname, kind, anchor_id, self.clock(), obj["corpus_id"]),
+            "anchor_id = excluded.anchor_id, symbol_kind = excluded.symbol_kind, "
+            "repo_platform = excluded.repo_platform",
+            (
+                object_id,
+                repo,
+                path,
+                qname,
+                kind,
+                anchor_id,
+                self.clock(),
+                obj["corpus_id"],
+                platform,
+            ),
         )
         if owner is not None:
             self._owner_approved(obj, "anchor_linked", actor, owner)
         return {
             "object_id": object_id,
             "repo": repo,
+            "repo_platform": platform,
             "path": path,
             "qualified_name": qname,
             "symbol_kind": kind,
@@ -1307,18 +1347,22 @@ class Registry:
         }
 
     def anchors(self, object_id: str) -> list[dict]:
+        from mira.registry.repository_scope import endpoint_visible_sql
+
+        visible, params = endpoint_visible_sql()
         rows = self.db.execute(
-            "SELECT repo, path, qualified_name, symbol_kind, anchor_id FROM registry_anchors "
-            "WHERE object_id = ? ORDER BY repo, path, qualified_name",
-            (object_id,),
+            "SELECT repo, path, qualified_name, symbol_kind, anchor_id, repo_platform FROM registry_anchors "
+            f"WHERE object_id = ? AND {visible} ORDER BY repo, path, qualified_name",
+            [object_id, *params],
         )
         return [self._current_anchor(r) for r in rows]
 
     def _current_anchor(self, row: tuple) -> dict:
         """Snapshot row, with the path the index resolves today after a rename."""
-        repo, path, qname, kind, anchor_id = row
+        repo, path, qname, kind, anchor_id, platform = row
         out = {
             "repo": repo,
+            "repo_platform": platform,
             "path": path,
             "qualified_name": qname,
             "symbol_kind": kind,
@@ -1327,7 +1371,7 @@ class Registry:
         }
         if anchor_id and self.anchor_lookup:
             try:
-                found = self.anchor_lookup(repo, anchor_id)
+                found = self._resolve_anchor(repo, anchor_id, platform)
             except Exception:
                 found = None
             if found:
@@ -1336,8 +1380,14 @@ class Registry:
                 out["resolution_status"] = found.get("resolution_status", "")
         return out
 
+    def _resolve_anchor(self, repo: str, anchor_id: str, platform: str) -> dict | None:
+        resolver = getattr(self.anchor_lookup, "with_platform", None)
+        if resolver is not None:
+            return resolver(repo, anchor_id, platform)
+        return self.anchor_lookup(repo, anchor_id) if self.anchor_lookup else None
+
     def objects_on_paths(
-        self, repo: str, paths: Iterable[str], symbols: Iterable[str] = ()
+        self, repo: str, paths: Iterable[str], symbols: Iterable[str] = (), *, platform: str = ""
     ) -> list[str]:
         """Ids of objects anchored to any of ``paths`` or ``symbols`` in ``repo``.
 
@@ -1345,21 +1395,40 @@ class Registry:
         symbol matches. A stored path that ends in ``/`` matches files under it.
         """
         wanted_paths, wanted_symbols = set(paths), set(symbols)
+        from mira.registry.repository_scope import endpoint_visible_sql, repository_platforms
+
+        visible, params = endpoint_visible_sql()
+        platform_sql = ""
+        platform_params = []
+        if platform:
+            candidates = repository_platforms(repo)
+            unbound = (
+                " OR repo_platform = '' OR repo_platform IS NULL"
+                if not (candidates - {platform})
+                else ""
+            )
+            # An empty-repo anchor applies to every repository, so an untagged
+            # one still matches; one tagged with another platform does not.
+            platform_sql = (
+                " AND ((repo = '' AND (repo_platform = ? OR repo_platform = ''"
+                f" OR repo_platform IS NULL)) OR (repo <> '' AND (repo_platform = ?{unbound})))"
+            )
+            platform_params.extend([platform, platform])
         rows = self.db.execute(
-            "SELECT repo, path, qualified_name, symbol_kind, anchor_id, object_id "  # noqa: S608
-            "FROM registry_anchors WHERE LOWER(repo) = ? OR repo = ''",
-            (repo.lower(),),
+            "SELECT repo, path, qualified_name, symbol_kind, anchor_id, repo_platform, object_id "
+            f"FROM registry_anchors WHERE (LOWER(repo) = ? OR repo = '') AND {visible}{platform_sql}",
+            [repo.lower(), *params, *platform_params],
         )
         ids: list[str] = []
         for row in rows:
-            anchor = self._current_anchor(row[:5])
+            anchor = self._current_anchor(row[:6])
             path = anchor["path"] or row[1]
             hit = path in wanted_paths or row[1] in wanted_paths
             if not hit and str(path).endswith("/"):
                 hit = any(wanted.startswith(path) for wanted in wanted_paths)
             hit = hit or (anchor["qualified_name"] and anchor["qualified_name"] in wanted_symbols)
-            if hit and row[5] not in ids:
-                ids.append(row[5])
+            if hit and row[6] not in ids:
+                ids.append(row[6])
         return ids
 
     def attach_touchpoints(
@@ -1445,6 +1514,7 @@ class Registry:
         body: str = "",
         paths: Iterable[str] = (),
         repo: str = "",
+        platform: str = "",
     ) -> list[str]:
         """Concept ids this review should read.
 
@@ -1464,7 +1534,7 @@ class Registry:
                 seen.add(concept_id)
                 found.append(concept_id)
         if path_list:
-            for oid in self.objects_on_paths(repo, path_list):
+            for oid in self.objects_on_paths(repo, path_list, platform=platform):
                 if not self._select(f"id = ? AND {_TOUCH_LIVE}", (oid,)):
                     continue
                 for concept in self._linked(oid, "belongs_to"):
@@ -1555,7 +1625,11 @@ class Registry:
             existing = self._get_direct(key)
             if existing is not None:
                 # One work item per ticket: putting it again returns the one there.
-                return existing, sorted(k for k in fields if k != "kind"), True
+                return (
+                    self.get_visible(existing["id"], access),
+                    sorted(k for k in fields if k != "kind"),
+                    True,
+                )
             obj = self._blank(kind, actor, object_id=key)
         else:
             obj = self._blank(kind, actor)
@@ -1633,7 +1707,7 @@ class Registry:
             if said:
                 private.append(said.quote)
             obj.update(plain_text.validate(fields, private=private))
-        self._write(obj, insert=True)
+        self._write(obj, insert=True, require_visible_repo=True)
         self._record_writer(obj, actor, evidence)
         self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
         for anchor in fields.get("anchors") or []:
@@ -1949,6 +2023,7 @@ class Registry:
             title=fields.get("title") or f"{fields['method']} at {fields['tested_revision'][:12]}",
             summary=fields.get("summary") or "",
             repo=fields.get("repo") or "",
+            repo_platform=fields.get("repo_platform") or "",
             scope="repo" if fields.get("repo") else "org",
             tested_revision=fields["tested_revision"],
             method=fields["method"],
@@ -1959,7 +2034,7 @@ class Registry:
             ticket=fields.get("ticket") or "",
         )
         self._validate(obj)
-        self._write(obj, insert=True)
+        self._write(obj, insert=True, require_visible_repo=True)
         self._record_writer(obj, actor)
         for rid in decision_ids:
             self._add_rel(obj["id"], rid, "verifies", actor)
@@ -4968,7 +5043,9 @@ class Registry:
             if word and word not in seen:
                 seen.add(word)
                 words.append(word)
-        pred, pparams = _access.visible_sql(access)
+        from mira.registry.repository_scope import visible_sql as repository_sql
+
+        pred, pparams = _access.visible_sql(access, repository_scope=False)
         where, params = [pred], list(pparams)
         # Without an explicit status only records that can still hold match.
         st = list(dict.fromkeys(normalize_status(s) for s in (statuses or LIVE_STATUSES)))
@@ -5026,6 +5103,9 @@ class Registry:
                 params = [*pparams, *id_list, *params[len(pparams) :]]
             where.append(f"id IN ({marks})")
             params += id_list
+        repo_pred, repo_params = repository_sql()
+        where.append(repo_pred)
+        params.extend(repo_params)
         return " AND ".join(where), params, order, order_params, table_kind
 
     def decision_counts(self, access: AccessContext | None = None) -> dict:
@@ -5248,6 +5328,7 @@ class Registry:
         paths: Iterable[str] = (),
         *,
         symbols: Iterable[str] = (),
+        platform: str = "",
         concepts: Iterable[str] = (),
         include_agent_records: bool = True,
         access: AccessContext | None = None,
@@ -5261,8 +5342,10 @@ class Registry:
         corpora. Unscoped reads still use normal corpus access. With
         ``include_agent_records`` false, only people's records are returned.
         """
+        from mira.registry.repository_scope import record_visible
+
         statuses = LIVE_STATUSES
-        ids = list(self.objects_on_paths(repo, paths, symbols)) if repo else []
+        ids = list(self.objects_on_paths(repo, paths, symbols, platform=platform)) if repo else []
         for c in concepts:
             ids += self.concept_members(c)
         found: dict[str, dict] = {}
@@ -5276,6 +5359,7 @@ class Registry:
                 obj["kind"] in CLAIM_KINDS
                 and obj["status"] in statuses
                 and (include_agent_records or is_person_record(obj))
+                and record_visible(obj)
                 and (_access.visible(obj, access) or touched)
             ):
                 found[obj["id"]] = obj
@@ -5452,26 +5536,34 @@ class Registry:
         return out
 
     def anchor_index(self, access: AccessContext | None = None) -> list[dict]:
+        from mira.registry.repository_scope import endpoint_visible_sql
+
         pred, params = _access.visible_sql(access, "o")
+        anchor_pred, anchor_params = endpoint_visible_sql("a")
         rows = []
         for kind in KINDS:
             rows += [
                 (*row, kind)
                 for row in self.db.execute(
-                    "SELECT a.repo, a.path, a.qualified_name, a.symbol_kind, a.anchor_id, "
+                    "SELECT a.repo, a.path, a.qualified_name, a.symbol_kind, a.anchor_id, a.repo_platform, "
                     f"a.object_id, o.title, o.status FROM registry_anchors a "
-                    f"JOIN {_tables.table(kind)} o ON o.id = a.object_id WHERE {pred}",
-                    params,
+                    f"JOIN {_tables.table(kind)} o ON o.id = a.object_id WHERE {pred} AND {anchor_pred}",
+                    [*params, *anchor_params],
                 )
             ]
         rows.sort(key=lambda r: (r[0], r[1], r[2], r[5]))
         grouped: dict[tuple, dict] = {}
         for row in rows:
-            anchor = self._current_anchor(row[:5])
-            key = (anchor["repo"], anchor["path"], anchor["qualified_name"])
+            anchor = self._current_anchor(row[:6])
+            key = (
+                anchor["repo_platform"],
+                anchor["repo"],
+                anchor["path"],
+                anchor["qualified_name"],
+            )
             entry = grouped.setdefault(key, {**anchor, "objects": []})
             entry["objects"].append(
-                {"id": row[5], "title": row[6], "status": row[7], "kind": row[8]}
+                {"id": row[6], "title": row[7], "status": row[8], "kind": row[9]}
             )
         return list(grouped.values())
 

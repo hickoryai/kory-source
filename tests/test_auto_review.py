@@ -189,7 +189,14 @@ async def _dispatch(database: AppDatabase, payload: dict, monkeypatch: pytest.Mo
     auth.get_bot_identity = AsyncMock(return_value=None)
     tasks = BackgroundTasks()
     status = await dispatch_github_event("pull_request", payload, auth, "mira-bot", tasks)
-    scheduled = [task.func for task in tasks.tasks]
+    from mira.platforms.repository_work import RepositoryWork
+
+    scheduled = [
+        task.args[0]
+        if isinstance(getattr(task.func, "__self__", None), RepositoryWork)
+        else task.func
+        for task in tasks.tasks
+    ]
     return status, scheduled
 
 

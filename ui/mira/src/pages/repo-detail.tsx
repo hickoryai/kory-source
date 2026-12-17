@@ -6,7 +6,7 @@ import {
   X,
 } from "lucide-react"
 import { useEffect, useState } from "react"
-import { Link, useParams } from "react-router"
+import { Link, useParams, useSearchParams } from "react-router"
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
@@ -20,9 +20,9 @@ import {
 } from "@/components/ui/card"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { DependenciesTable } from "@/components/dashboard/dependencies-table"
-import { api, type ReviewContextModel } from "@/lib/api"
+import { api } from "@/lib/api"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
-import { splitRepoKey } from "@/lib/repo-key"
+import { repositoryHref, splitRepoKey } from "@/lib/repo-key"
 
 function formatRelativeTime(iso: string | null): string {
   if (!iso) return "Never indexed"
@@ -42,6 +42,8 @@ function formatRelativeTime(iso: string | null): string {
 
 export function RepoDetailPage() {
   const params = useParams<{ "*": string }>()
+  const [query] = useSearchParams()
+  const platform = query.get("platform") || undefined
   const repoKey = splitRepoKey(params["*"] ?? "")
   useDocumentTitle(repoKey ? `${repoKey[0]}/${repoKey[1]}` : "Repository")
 
@@ -53,40 +55,45 @@ export function RepoDetailPage() {
     )
   }
 
-  return <RepoDetailPageContent owner={repoKey[0]} repo={repoKey[1]} />
+  return (
+    <RepoDetailPageContent
+      key={`${platform ?? ""}:${repoKey.join("/")}`}
+      owner={repoKey[0]}
+      repo={repoKey[1]}
+      platform={platform}
+    />
+  )
 }
 
 function RepoDetailPageContent({
   owner,
   repo,
+  platform,
 }: {
   owner: string
   repo: string
+  platform?: string
 }) {
   const { data, loading, error } = useAsync(
-    () => api.getRepo(owner, repo),
-    [owner, repo],
+    () => api.getRepo(owner, repo, platform),
+    [owner, repo, platform],
   )
   const { data: packages } = useAsync(
-    () => api.getPackages(owner, repo),
-    [owner, repo],
+    () => api.getPackages(owner, repo, platform),
+    [owner, repo, platform],
   )
   const { data: vulns } = useAsync(
     () =>
       api
-        .getRepoVulnerabilities(owner, repo)
+        .getRepoVulnerabilities(owner, repo, platform)
         .catch(() => [] as never),
-    [owner, repo],
+    [owner, repo, platform],
   )
-  const [contextEntries, setContextEntries] = useState<ReviewContextModel[]>([])
-  const [contextLoaded, setContextLoaded] = useState(false)
-
-  if (!contextLoaded && owner && repo) {
-    api
-      .listContext(owner, repo)
-      .then(setContextEntries)
-      .finally(() => setContextLoaded(true))
-  }
+  const { data: context } = useAsync(
+    () => api.listContext(owner, repo, platform),
+    [owner, repo, platform],
+  )
+  const contextEntries = context ?? []
 
   const [indexing, setIndexing] = useState(false)
   const [indexStatus, setIndexStatus] = useState("")
@@ -99,7 +106,9 @@ function RepoDetailPageContent({
     const tick = async () => {
       try {
         const jobs = await api.getIndexingStatus()
-        const job = jobs.find((j) => j.repo === `${owner}/${repo}`)
+        const job = jobs.find((j) =>
+          j.repo === `${owner}/${repo}` && (!platform || j.platform === platform),
+        )
         if (cancelled) return
         if (job && job.status === "indexing") {
           setIndexing(true)
@@ -132,14 +141,14 @@ function RepoDetailPageContent({
       cancelled = true
       clearInterval(interval)
     }
-  }, [owner, repo, indexing])
+  }, [owner, repo, platform, indexing])
 
   const triggerIndex = async (full: boolean) => {
     if (!owner || !repo) return
     setIndexing(true)
     setIndexStatus(full ? "Starting full re-index..." : "Starting index update...")
     try {
-      await api.triggerIndex(owner, repo, full)
+      await api.triggerIndex(owner, repo, full, platform)
     } catch {
       setIndexStatus("Failed to start indexing")
       setIndexing(false)
@@ -153,7 +162,7 @@ function RepoDetailPageContent({
     setCancelling(true)
     setIndexStatus("Cancelling...")
     try {
-      await api.cancelIndex(owner, repo)
+      await api.cancelIndex(owner, repo, platform)
     } catch {
       // If cancel fails, reset state so user can try again
       setCancelling(false)
@@ -411,7 +420,7 @@ function RepoDetailPageContent({
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-6">
-              <BlastRadiusList owner={owner} repo={repo} />
+              <BlastRadiusList owner={owner} repo={repo} platform={platform} />
             </CardContent>
           </Card>
         </TabsContent>
@@ -420,10 +429,10 @@ function RepoDetailPageContent({
   )
 }
 
-function BlastRadiusList({ owner, repo }: { owner: string; repo: string }) {
+function BlastRadiusList({ owner, repo, platform }: { owner: string; repo: string; platform?: string }) {
   const { data, loading } = useAsync(
-    () => api.getBlastRadius(owner, repo),
-    [owner, repo],
+    () => api.getBlastRadius(owner, repo, undefined, platform),
+    [owner, repo, platform],
   )
 
   if (loading) {
@@ -452,7 +461,7 @@ function BlastRadiusList({ owner, repo }: { owner: string; repo: string }) {
             return (
               <div key={entry.repo} className="rounded-lg border p-3">
                 <Link
-                  to={`/repos/${entry.repo}`}
+                  to={repositoryHref(entry.repo)}
                   className="text-sm font-medium hover:underline"
                 >
                   {entry.repo}

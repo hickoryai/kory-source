@@ -361,51 +361,9 @@ class ReviewEngine:
         cross_repo_blast: list[dict] | None = None
         if self.config.review.blast_radius:
             try:
-                from mira.index.relationships import RelationshipStore
+                from mira.index.review_relationships import review_blast_radius
 
-                rs = RelationshipStore()
-                full_name = f"{pr_info.owner}/{pr_info.repo}"
-                try:
-                    dependents = [
-                        {
-                            "repo": e.source_repo,
-                            "files": [{"kind": r.kind, "target": r.target} for r in e.refs],
-                        }
-                        for e in rs.resolve_edges()
-                        if e.target_repo == full_name
-                    ]
-                finally:
-                    rs.close()
-
-                # Privacy: a public repo's review is world-readable,
-                # so it must not name dependents that aren't known
-                # public. Filter unless the reviewed repo is *known*
-                # private; keep only dependents known public. Unknown
-                # visibility (NULL) is treated as private — safe until
-                # a sync records the real value.
-                from mira.dashboard.api import _app_db
-
-                def _dep_private(name: str) -> bool | None:
-                    parts = name.split("/", 1)
-                    rec = _app_db.get_repo(*parts) if len(parts) == 2 else None
-                    return rec.private if rec else None
-
-                reviewed = _app_db.get_repo(pr_info.owner, pr_info.repo)
-                kept = filter_blast_radius_for_visibility(
-                    dependents,
-                    reviewed.private if reviewed else None,
-                    _dep_private,
-                )
-                if len(kept) != len(dependents):
-                    logger.info(
-                        "Blast radius: hid %d dependent(s) not known-public from %s",
-                        len(dependents) - len(kept),
-                        full_name,
-                    )
-                dependents = kept
-
-                if dependents:
-                    cross_repo_blast = dependents
+                cross_repo_blast = review_blast_radius(pr_info) or None
             except Exception:
                 pass
 
@@ -1006,10 +964,11 @@ class ReviewEngine:
                             logger.debug("JIT context build failed: %s", exc)
 
                     try:
+                        from mira.dashboard.api import _app_db
                         from mira.index.relationships import RelationshipStore
 
-                        rs = RelationshipStore()
-                        full_name = f"{pr_info.owner}/{pr_info.repo}"
+                        rs = RelationshipStore(app_db=_app_db)
+                        full_name = rs.repo_label(pr_info.owner, pr_info.repo, pr_info.platform)
                         edges = rs.resolve_edges()
                         cross_parts: list[str] = []
                         for e in edges:

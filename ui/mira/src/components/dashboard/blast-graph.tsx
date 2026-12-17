@@ -1,3 +1,4 @@
+import { repositoryHref } from "@/lib/repo-key"
 import dagre from "dagre"
 import {
   ReactFlow,
@@ -39,8 +40,7 @@ function BlastNode({ data }: NodeProps<Node<BlastNodeData>>) {
 
   const handleClick = () => {
     if (data.kind === "cross-repo") {
-      const parts = (data.label as string).split("/")
-      if (parts.length === 2) navigate(`/repos/${parts[0]}/${parts[1]}`)
+      navigate(repositoryHref(String(data.label)))
     }
   }
 

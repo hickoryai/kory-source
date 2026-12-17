@@ -24,6 +24,7 @@ from typing import Any
 
 from github import Github, GithubException
 
+from mira.core.repository_control import RepositoryKey, repository_work_allowed
 from mira.platforms.github.auth import _GITHUB_API_URL, GitHubAppAuth
 
 logger = logging.getLogger(__name__)
@@ -255,6 +256,7 @@ def _backfill_commits(
     repo: str,
     since: float | None,
     counts: dict[str, int],
+    allowed: Callable[[], bool] | None = None,
 ) -> None:
     kwargs: dict[str, Any] = {}
     if since:
@@ -266,6 +268,8 @@ def _backfill_commits(
         return
     n = 0
     for commit in commits:
+        if allowed is not None and not allowed():
+            return
         n += 1
         if n % _PROGRESS_EVERY == 0:
             _maybe_wait_for_rate_limit(gh)
@@ -302,6 +306,7 @@ def _backfill_sync(
     include_commits: bool,
     counts: dict[str, int],
     progress_cb: Callable[[int, int], None] | None,
+    allowed: Callable[[], bool] | None = None,
 ) -> None:
     """Blocking GitHub work — call via ``asyncio.to_thread``."""
     gh = Github(token, base_url=_GITHUB_API_URL)
@@ -310,6 +315,8 @@ def _backfill_sync(
     total = pulls.totalCount
     done = 0
     for pr in pulls:
+        if allowed is not None and not allowed():
+            return
         done += 1
         if done % _PROGRESS_EVERY == 0:
             _maybe_wait_for_rate_limit(gh)
@@ -323,8 +330,8 @@ def _backfill_sync(
         if progress_cb:
             progress_cb(done, total)
 
-    if include_commits:
-        _backfill_commits(db, gh, gh_repo, owner, repo, since, counts)
+    if include_commits and (allowed is None or allowed()):
+        _backfill_commits(db, gh, gh_repo, owner, repo, since, counts, allowed)
 
 
 async def backfill_repo_contributions(
@@ -344,22 +351,41 @@ async def backfill_repo_contributions(
     from mira.dashboard.api import _app_db
 
     db = _app_db
+    started = time.time()
+    key = RepositoryKey("github", owner, repo)
+
+    def allowed() -> bool:
+        return repository_work_allowed(key, started_at=started, controls=db)
+
+    counts = {"prs": 0, "merges": 0, "reviews": 0, "commits": 0}
+    if not allowed():
+        return counts
     if not installation_id:
         rec = db.get_repo(owner, repo)
         installation_id = rec.installation_id if rec else 0
     token = await app_auth.get_installation_token(installation_id)
 
-    counts = {"prs": 0, "merges": 0, "reviews": 0, "commits": 0}
+    if not allowed():
+        return counts
     _set_status(db, owner, repo, status="running", error="", prs_done=0, total=0)
     try:
         await asyncio.to_thread(
-            _backfill_sync, db, token, owner, repo, since, include_commits, counts, progress_cb
+            _backfill_sync,
+            db,
+            token,
+            owner,
+            repo,
+            since,
+            include_commits,
+            counts,
+            progress_cb,
+            allowed,
         )
     except Exception as exc:
         logger.exception("Backfill failed for %s/%s", owner, repo)
         _set_status(db, owner, repo, status="failed", error=str(exc), **counts)
         raise
-    _set_status(db, owner, repo, status="complete", **counts)
+    _set_status(db, owner, repo, status="complete" if allowed() else "stopped", **counts)
     logger.info("Backfilled %s/%s: %s", owner, repo, counts)
     return counts
 
@@ -374,7 +400,9 @@ async def backfill_all_repos(
     from mira.dashboard.api import _app_db
 
     totals = {"prs": 0, "merges": 0, "reviews": 0, "commits": 0, "repos": 0}
-    for rec in _app_db.list_repos():
+    for rec in _app_db.list_visible_repos():
+        if rec.platform != "github":
+            continue
         try:
             counts = await backfill_repo_contributions(
                 rec.owner,

@@ -47,6 +47,7 @@ export function LearningFormPage() {
   const editOwner = normalizeRepoOwner(params.get("owner") ?? "")
   const editRepo = params.get("repo") ?? ""
   const editId = params.get("id")
+  const editPlatform = params.get("platform") || undefined
   const isEdit = Boolean(editId)
   useDocumentTitle(isEdit ? "Edit learning" : "Add learning")
 
@@ -66,14 +67,14 @@ export function LearningFormPage() {
     const reposP = api.listRepos().catch(() => [])
     const ruleP =
       isEdit && editOwner && editRepo && editId
-        ? api.getLearnedRule(editOwner, editRepo, Number(editId))
+        ? api.getLearnedRule(editOwner, editRepo, Number(editId), editPlatform)
         : Promise.resolve(null)
     Promise.all([reposP, ruleP])
       .then(([list, rule]) => {
-        const slugs = list.map((r) => `${r.owner}/${r.repo}`)
+        const slugs = list.map((r) => `${r.platform}:${r.owner}/${r.repo}`)
         setRepos(slugs)
         if (rule) {
-          setRepoKey(`${rule.owner}/${rule.repo}`)
+          setRepoKey(`${rule.platform}:${rule.owner}/${rule.repo}`)
           setRuleText(rule.rule_text)
           setCategory(rule.category || "other")
           setPathPattern(rule.path_pattern || "")
@@ -90,7 +91,7 @@ export function LearningFormPage() {
         setError(parseDetail(e))
         setLoading(false)
       })
-  }, [isAdmin, username, isEdit, editOwner, editRepo, editId])
+  }, [isAdmin, username, isEdit, editOwner, editRepo, editId, editPlatform])
 
   if (isEdit && !loading && !canEdit) {
     return (
@@ -105,7 +106,8 @@ export function LearningFormPage() {
       setError("Pick a repo and enter the rule text.")
       return
     }
-    const repoParts = splitRepoKey(repoKey)
+    const [platform, slug] = repoKey.split(":", 2)
+    const repoParts = splitRepoKey(slug ?? "")
     if (!repoParts) {
       setError("Invalid repository key.")
       return
@@ -120,9 +122,9 @@ export function LearningFormPage() {
     setError(null)
     try {
       if (isEdit && editId) {
-        await api.updateLearnedRule(owner, repo, Number(editId), body)
+        await api.updateLearnedRule(owner, repo, Number(editId), body, platform)
       } else {
-        await api.createLearnedRule(owner, repo, body)
+        await api.createLearnedRule(owner, repo, body, platform)
       }
       toast.success(
         isEdit
@@ -144,7 +146,7 @@ export function LearningFormPage() {
     if (!editId) return
     setError(null)
     try {
-      await api.deleteLearnedRule(editOwner, editRepo, Number(editId))
+      await api.deleteLearnedRule(editOwner, editRepo, Number(editId), editPlatform)
       toast.success("Learning deleted")
       navigate("/learnings")
     } catch (e) {

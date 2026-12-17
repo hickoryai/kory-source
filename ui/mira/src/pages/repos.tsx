@@ -1,9 +1,10 @@
 import { Loader2, Search } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Link, useSearchParams } from "react-router"
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import {
   Card,
   CardContent,
@@ -14,27 +15,65 @@ import {
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api, type RepoListItem } from "@/lib/api"
+import { useAuth } from "@/lib/auth"
 import { useDocumentTitle } from "@/lib/hooks"
+
+const repoKey = (repo: RepoListItem) => `${repo.platform}:${repo.owner}/${repo.repo}`
 
 export function ReposPage() {
   useDocumentTitle("Repositories")
+  const { user } = useAuth()
+  const isAdmin = Boolean(user?.is_admin)
   const [repos, setRepos] = useState<RepoListItem[]>([])
   const [loading, setLoading] = useState(true)
+  const [pending, setPending] = useState<string | null>(null)
+  const [error, setError] = useState("")
+  const requestVersion = useRef(0)
   const [searchParams] = useSearchParams()
   // Seed the filter from `?owner=` so breadcrumb links can pre-filter the list.
   const [search, setSearch] = useState(searchParams.get("owner") ?? "")
 
-  // Initial load + poll while any repo is indexing
   useEffect(() => {
     const load = () => {
-      api.listRepos().then(setRepos).finally(() => setLoading(false))
+      const version = ++requestVersion.current
+      api.listRepos(isAdmin)
+        .then((result) => {
+          if (version === requestVersion.current) setRepos(result)
+        })
+        .catch(() => {
+          if (version === requestVersion.current) setError("Could not load repositories")
+        })
+        .finally(() => {
+          if (version === requestVersion.current) setLoading(false)
+        })
     }
+    if (pending !== null) return
     load()
     const interval = setInterval(load, 5000)
-    return () => clearInterval(interval)
-  }, [])
+    return () => {
+      ++requestVersion.current
+      clearInterval(interval)
+    }
+  }, [isAdmin, pending])
 
-  const hasIndexing = repos.some((r) => r.status === "indexing")
+  async function toggleEnabled(record: RepoListItem) {
+    ++requestVersion.current
+    const key = repoKey(record)
+    setPending(key)
+    setError("")
+    try {
+      const { enabled } = await api.setRepoEnabled(record, !record.enabled)
+      setRepos((current) =>
+        current.map((repo) => repoKey(repo) === key ? { ...repo, enabled } : repo),
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update repository")
+    } finally {
+      setPending(null)
+    }
+  }
+
+  const hasIndexing = repos.some((r) => r.enabled && r.status === "indexing")
 
   const filtered = repos.filter(
     (r) =>
@@ -74,6 +113,8 @@ export function ReposPage() {
         />
       </div>
 
+      {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
+
       <Card>
         <CardHeader>
           <CardTitle>
@@ -102,7 +143,7 @@ export function ReposPage() {
           ) : filtered.length > 0 ? (
             <div className="space-y-4">
               {filtered.map((r) => {
-                const key = `${r.owner}/${r.repo}`
+                const key = repoKey(r)
                 const initials = r.repo
                   .split("-")
                   .map((w) => w[0])
@@ -111,32 +152,48 @@ export function ReposPage() {
                   .slice(0, 2)
 
                 return (
-                  <Link
-                    key={key}
-                    to={`/repos/${r.owner}/${r.repo}`}
-                    className="flex items-center"
-                  >
+                  <div key={key} className="flex items-center">
                     <Avatar className="h-9 w-9">
                       <AvatarFallback>{initials}</AvatarFallback>
                     </Avatar>
                     <div className="ml-4 space-y-1">
                       <p className="text-sm font-medium leading-none">
-                        {r.repo}
+                        {r.enabled ? (
+                          <Link to={`/repos/${r.owner}/${r.repo}?platform=${encodeURIComponent(r.platform)}`}>
+                            {r.repo}
+                          </Link>
+                        ) : r.repo}
                       </p>
-                      <p className="text-sm text-muted-foreground">{r.owner}</p>
+                      <p className="text-sm text-muted-foreground">{r.owner} · {r.platform}</p>
                       <p className="text-xs text-muted-foreground">
                         {r.last_indexed ? `Indexed ${r.last_indexed.slice(0, 10)}` : "Not indexed"}
                       </p>
                     </div>
                     <div className="ml-auto flex items-center gap-2">
-                      <StatusBadge status={r.status} error={r.error} />
-                      {r.status === "ready" && (
+                      {r.enabled ? <StatusBadge status={r.status} error={r.error} /> : (
+                        <Badge variant="outline">Disabled</Badge>
+                      )}
+                      {r.enabled && r.status === "ready" && (
                         <span className="text-sm font-medium">
                           {r.file_count} files
                         </span>
                       )}
+                      {isAdmin && (
+                        <Button
+                          type="button"
+                          variant={r.enabled ? "secondary" : "outline"}
+                          size="sm"
+                          role="switch"
+                          aria-checked={r.enabled}
+                          aria-label={`Enable ${r.platform} repository ${r.owner}/${r.repo}`}
+                          disabled={pending !== null}
+                          onClick={() => void toggleEnabled(r)}
+                        >
+                          {r.enabled ? "On" : "Off"}
+                        </Button>
+                      )}
                     </div>
-                  </Link>
+                  </div>
                 )
               })}
             </div>

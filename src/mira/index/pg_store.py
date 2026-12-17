@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from typing import Any
 
+from mira.core.repository_control import RepositoryKey
 from mira.index._store_shared import _StoreSharedMixin
 from mira.index.anchor_model import IndexedSymbol, IndexRun, SymbolAnchor
 from mira.index.anchor_rows import (
@@ -408,14 +409,29 @@ def _registry_owner(storage_owner: str) -> str:
     return storage_owner
 
 
+def _exclude_repositories(excluded: frozenset[RepositoryKey]) -> tuple[str, tuple]:
+    if not excluded:
+        return "1=1", ()
+    pairs = [(key.storage_owner, key.repo) for key in sorted(excluded)]
+    values = ", ".join("(%s, %s)" for _ in pairs)
+    return f"(LOWER(owner), LOWER(repo)) NOT IN ({values})", tuple(
+        v for pair in pairs for v in pair
+    )
+
+
 def list_learned_rules_org_wide(
-    url: str, limit: int = 1000, status: str | None = None
+    url: str,
+    limit: int = 1000,
+    status: str | None = None,
+    *,
+    excluded: frozenset[RepositoryKey] = frozenset(),
 ) -> list[dict]:
     """List learned rules across every repo, optionally filtered by status.
     Used by the org-wide learnings dashboard so admins can review, approve, and
     manage what Mira has synthesized across the org."""
-    where = "WHERE status = %s" if status else ""
-    params: tuple = (status, limit) if status else (limit,)
+    visible, params = _exclude_repositories(excluded)
+    where = f"WHERE {visible}" + (" AND status = %s" if status else "")
+    params = (*params, status, limit) if status else (*params, limit)
     with _pg_cursor(url) as cur:
         cur.execute(
             "SELECT id, owner, repo, rule_text, source_signal, category, "
@@ -430,6 +446,7 @@ def list_learned_rules_org_wide(
         {
             "id": r[0],
             "owner": _registry_owner(r[1]),
+            "platform": RepositoryKey.from_storage(r[1], r[2]).platform,
             "repo": r[2],
             "rule_text": r[3],
             "source_signal": r[4],
@@ -446,32 +463,42 @@ def list_learned_rules_org_wide(
     ]
 
 
-def count_vulnerabilities_org_wide(url: str) -> dict[str, int]:
+def count_vulnerabilities_org_wide(
+    url: str, *, excluded: frozenset[RepositoryKey] = frozenset()
+) -> dict[str, int]:
     """Count open vulnerabilities org-wide by severity, for the dashboard widget."""
+    visible, params = _exclude_repositories(excluded)
     with _pg_cursor(url) as cur:
-        cur.execute("SELECT severity, COUNT(*) FROM vulnerabilities GROUP BY severity")
+        cur.execute(
+            f"SELECT severity, COUNT(*) FROM vulnerabilities WHERE {visible} GROUP BY severity",
+            params,
+        )
         rows = cur.fetchall()
     return {r[0]: r[1] for r in rows}
 
 
-def list_vulnerabilities_org_wide(url: str, limit: int = 1000) -> list[dict]:
+def list_vulnerabilities_org_wide(
+    url: str, limit: int = 1000, *, excluded: frozenset[RepositoryKey] = frozenset()
+) -> list[dict]:
     """List every open vulnerability across the org, ordered by severity."""
+    visible, params = _exclude_repositories(excluded)
     with _pg_cursor(url) as cur:
         cur.execute(
             "SELECT owner, repo, package_name, ecosystem, package_version, "
             "cve_id, summary, severity, advisory_url, fixed_in, last_seen_at "
-            "FROM vulnerabilities "
+            f"FROM vulnerabilities WHERE {visible} "
             "ORDER BY CASE severity "
             "WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
             "WHEN 'moderate' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, "
             "LOWER(package_name) "
             "LIMIT %s",
-            (limit,),
+            (*params, limit),
         )
         rows = cur.fetchall()
     return [
         {
             "owner": _registry_owner(r[0]),
+            "platform": RepositoryKey.from_storage(r[0], r[1]).platform,
             "repo": r[1],
             "package_name": r[2],
             "ecosystem": r[3],
@@ -520,6 +547,8 @@ def search_packages_org_wide(
     kind: str | None = None,
     is_dev: bool | None = None,
     limit: int = 500,
+    *,
+    excluded: frozenset[RepositoryKey] = frozenset(),
 ) -> list[dict]:
     """Search for packages across every repo in the org.
 
@@ -529,8 +558,9 @@ def search_packages_org_wide(
     used for incident response ("which repos use lodash@4.17.20 after this
     CVE?") and upgrade audits.
     """
-    clauses: list[str] = []
-    params: list = []
+    visible, excluded_params = _exclude_repositories(excluded)
+    clauses = [visible]
+    params: list = list(excluded_params)
     if name:
         clauses.append("name ILIKE %s")
         params.append(f"%{name}%")
@@ -560,6 +590,7 @@ def search_packages_org_wide(
     return [
         {
             "owner": _registry_owner(r[0]),
+            "platform": RepositoryKey.from_storage(r[0], r[1]).platform,
             "repo": r[1],
             "name": r[2],
             "kind": r[3],

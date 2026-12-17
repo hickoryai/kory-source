@@ -99,6 +99,7 @@ _SESSION_COLUMNS = (
     "client",
     "workstation",
     "repo",
+    "repo_platform",
     "task",
     "ticket",
     "pr",
@@ -347,6 +348,7 @@ class AgentNetwork:
             "client": row["client"],
             "workstation": row["workstation"],
             "repo": row["repo"],
+            "repo_platform": row["repo_platform"],
             "task": row["task"],
             "ticket": row["ticket"],
             "pr": row["pr"],
@@ -478,10 +480,17 @@ class AgentNetwork:
         owner = self.person(actor)
         principal = session_principal(actor)
         lease = secrets.token_urlsafe(32)
-        with self._locked():
+        from mira.registry.repository_scope import bind_endpoint, ownership_transaction
+
+        with self._locked(), ownership_transaction(self.db):
             now = self.clock()
             expires = now + SESSION_TTL_SECONDS
             row = self._get_session(address)
+            platform = bind_endpoint(
+                meta["repo"],
+                _text(args, "repo_platform")
+                or (row["repo_platform"] if row and row["repo"] == meta["repo"] else ""),
+            )
             if (
                 row is None
                 and not issued
@@ -516,6 +525,7 @@ class AgentNetwork:
                         meta["client"],
                         meta["workstation"],
                         meta["repo"],
+                        platform,
                         meta["task"],
                         meta["ticket"],
                         meta["pr"],
@@ -538,7 +548,7 @@ class AgentNetwork:
                 epoch = int(row["epoch"]) + 1
                 self.db.execute(
                     "UPDATE registry_agent_sessions SET owner = ?, model = ?, client = ?, "
-                    "workstation = ?, repo = ?, task = ?, ticket = ?, pr = ?, "
+                    "workstation = ?, repo = ?, repo_platform = ?, task = ?, ticket = ?, pr = ?, "
                     "parent_session = ?, status = 'live', epoch = ?, lease_sha256 = ?, "
                     "registered_at = ?, renewed_at = ?, expires_at = ?, ended_at = 0 "
                     "WHERE id = ?",
@@ -548,6 +558,7 @@ class AgentNetwork:
                         meta["client"],
                         meta["workstation"],
                         meta["repo"],
+                        platform,
                         meta["task"],
                         meta["ticket"],
                         meta["pr"],
@@ -598,8 +609,17 @@ class AgentNetwork:
         changes = {name: _text(args, name) for name in METADATA_FIELDS if name in args}
         if changes.get("parent_session"):
             changes["parent_session"] = _address(changes["parent_session"], "parent_session")
-        with self._locked():
+        from mira.registry.repository_scope import bind_endpoint, ownership_transaction
+
+        with self._locked(), ownership_transaction(self.db):
             row = self.bound(actor, args.get("session_id"), args.get("lease"))
+            if "repo" in changes or "repo_platform" in args:
+                repo = changes.get("repo", row["repo"])
+                changes["repo_platform"] = bind_endpoint(
+                    repo,
+                    _text(args, "repo_platform")
+                    or (row["repo_platform"] if row["repo"] == repo else ""),
+                )
             expires = self._extend(row, changes)
         return {
             "session_id": row["id"],
@@ -657,10 +677,13 @@ class AgentNetwork:
 
     def live_sessions(self) -> list[dict]:
         self.expire_stale()
+        from mira.registry.repository_scope import endpoint_visible_sql
+
+        visible, params = endpoint_visible_sql()
         rows = self.db.execute(
             f"SELECT {_S} FROM registry_agent_sessions WHERE status = 'live' AND expires_at > ? "
-            "ORDER BY registered_at DESC, id",
-            (self.clock(),),
+            f"AND {visible} ORDER BY registered_at DESC, id",
+            [self.clock(), *params],
         )
         return [self._session_row(r) for r in rows]
 
@@ -689,9 +712,11 @@ class AgentNetwork:
 
     def session(self, viewer: Actor, session_id: str) -> dict:
         """One live session as the directory shows it."""
+        from mira.registry.repository_scope import record_visible
+
         self.expire_stale()
         row = self._get_session(_address(session_id))
-        if row is None or row["status"] != "live":
+        if row is None or row["status"] != "live" or not record_visible(row):
             raise NotFound(f"no live agent session {session_id}")
         row = {**row, "owner": resolve_person(claimed_owner(row), self.members())}
         decision = self.decide(viewer, row)
@@ -1128,6 +1153,7 @@ _SESSION_ARGS = {
 _METADATA = {
     "task": {"type": "string", "description": "What the session is working on."},
     "repo": {"type": "string", "description": "owner/name of the working repository."},
+    "repo_platform": {"type": "string", "enum": ["github", "gitlab", "forgejo"]},
     "workstation": {"type": "string", "description": "The machine the session runs on."},
     "ticket": _STR,
     "pr": _STR,

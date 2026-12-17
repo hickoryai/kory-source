@@ -16,10 +16,10 @@ from mira.dashboard.api import (
     ReviewContextModel,
     RuleCreate,
     RuleModel,
-    _open_store,
     _require_admin,
     router,
 )
+from mira.dashboard.repository_scope import open_visible_store, resolve_visible_repo
 from mira.db.url import is_server
 
 RULES_IN_GIT = (
@@ -34,8 +34,8 @@ def _rules_are_in_git() -> HTTPException:
 
 
 @router.get("/api/repos/{owner:path}/{repo}/context", response_model=list[ReviewContextModel])
-def list_context(owner: str, repo: str) -> list[ReviewContextModel]:
-    with _open_store(owner, repo) as store:
+def list_context(owner: str, repo: str, platform: str = "") -> list[ReviewContextModel]:
+    with open_visible_store(owner, repo, platform) as store:
         entries = store.list_review_context()
         return [
             ReviewContextModel(
@@ -72,9 +72,9 @@ def delete_context(owner: str, repo: str, context_id: int) -> dict:
     "/api/repos/{owner:path}/{repo}/learned-rules",
     response_model=list[LearnedRuleModel],
 )
-def list_repo_learned_rules(owner: str, repo: str) -> list[LearnedRuleModel]:
+def list_repo_learned_rules(owner: str, repo: str, platform: str = "") -> list[LearnedRuleModel]:
     """Active learned rules synthesized from feedback signals on this repo."""
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         rules = store.list_active_learned_rules()
         return [
             LearnedRuleModel(
@@ -103,16 +103,22 @@ def list_org_learned_rules(limit: int = 500, status: str = "") -> list[OrgLearne
     db_url = os.environ.get("DATABASE_URL", "")
     capped = max(1, min(limit, 2000))
     status_filter = status or None
+    excluded = _api._app_db.disabled_repository_keys()
     if is_server(db_url):
         from mira.index.pg_store import list_learned_rules_org_wide
 
-        rows = list_learned_rules_org_wide(db_url, limit=capped, status=status_filter)
+        rows = list_learned_rules_org_wide(
+            db_url, limit=capped, status=status_filter, excluded=excluded
+        )
     else:
         from mira.index.store import list_learned_rules_org_wide_sqlite
 
-        rows = list_learned_rules_org_wide_sqlite(limit=capped, status=status_filter)
+        rows = list_learned_rules_org_wide_sqlite(
+            limit=capped, status=status_filter, excluded=excluded
+        )
     return [
         OrgLearnedRuleModel(
+            platform=r.get("platform", "github"),
             id=r.get("id", 0),
             owner=r["owner"],
             repo=r["repo"],
@@ -140,7 +146,7 @@ def list_org_learned_rules(limit: int = 500, status: str = "") -> list[OrgLearne
     response_model=OrgLearnedRuleModel,
 )
 def get_learned_rule_detail(
-    owner: str, repo: str, rule_id: int, request: Request
+    owner: str, repo: str, rule_id: int, request: Request, platform: str = ""
 ) -> OrgLearnedRuleModel:
     """Single learned rule — backs the edit page. Readable by any authenticated
     user (so a creator can load their own pending rule to edit)."""
@@ -149,7 +155,8 @@ def get_learned_rule_detail(
         raise HTTPException(status_code=401, detail="Not authenticated")
     is_admin = bool(getattr(user, "is_admin", False))
     username = getattr(user, "username", "") if user else ""
-    with _open_store(owner, repo) as store:
+    record = resolve_visible_repo(owner, repo, platform)
+    with open_visible_store(record.owner, record.repo, record.platform) as store:
         r = store.get_learned_rule(rule_id)
     if not r:
         raise HTTPException(status_code=404, detail="Learning not found")
@@ -157,6 +164,7 @@ def get_learned_rule_detail(
         raise HTTPException(status_code=403, detail="Not allowed to view this learning")
     return OrgLearnedRuleModel(
         id=r.id,
+        platform=record.platform,
         owner=owner,
         repo=repo,
         rule_text=r.rule_text,
@@ -172,34 +180,43 @@ def get_learned_rule_detail(
 
 
 @router.post("/api/learned-rules/{owner:path}/{repo}/{rule_id}/approve")
-def approve_learned_rule(owner: str, repo: str, rule_id: int, request: Request) -> dict:
+def approve_learned_rule(
+    owner: str, repo: str, rule_id: int, request: Request, platform: str = ""
+) -> dict:
     _require_admin(request)
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         store.set_learned_rule_status(rule_id, "approved")
     return {"ok": True}
 
 
 @router.post("/api/learned-rules/{owner:path}/{repo}/{rule_id}/reject")
-def reject_learned_rule(owner: str, repo: str, rule_id: int, request: Request) -> dict:
+def reject_learned_rule(
+    owner: str, repo: str, rule_id: int, request: Request, platform: str = ""
+) -> dict:
     _require_admin(request)
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         store.set_learned_rule_status(rule_id, "rejected")
     return {"ok": True}
 
 
 @router.patch("/api/learned-rules/{owner:path}/{repo}/{rule_id}/active")
 def set_learned_rule_active(
-    owner: str, repo: str, rule_id: int, body: LearnedRuleActiveInput, request: Request
+    owner: str,
+    repo: str,
+    rule_id: int,
+    body: LearnedRuleActiveInput,
+    request: Request,
+    platform: str = "",
 ) -> dict:
     _require_admin(request)
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         store.set_learned_rule_active(rule_id, body.active)
     return {"ok": True}
 
 
 @router.post("/api/learned-rules/{owner:path}/{repo}", response_model=LearnedRuleModel)
 def create_learned_rule(
-    owner: str, repo: str, body: LearnedRuleInput, request: Request
+    owner: str, repo: str, body: LearnedRuleInput, request: Request, platform: str = ""
 ) -> LearnedRuleModel:
     # Anyone authenticated may author a learning; admins' land approved, while
     # everyone else's go to the pending queue for an admin to approve.
@@ -207,7 +224,7 @@ def create_learned_rule(
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     is_admin = bool(getattr(user, "is_admin", False))
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         r = store.create_learned_rule(
             rule_text=body.rule_text,
             category=body.category,
@@ -231,7 +248,12 @@ def create_learned_rule(
 
 @router.put("/api/learned-rules/{owner:path}/{repo}/{rule_id}")
 def update_learned_rule(
-    owner: str, repo: str, rule_id: int, body: LearnedRuleInput, request: Request
+    owner: str,
+    repo: str,
+    rule_id: int,
+    body: LearnedRuleInput,
+    request: Request,
+    platform: str = "",
 ) -> dict:
     # Admins may edit any rule; a non-admin may edit only their own rule while
     # it's still pending approval.
@@ -240,7 +262,7 @@ def update_learned_rule(
         raise HTTPException(status_code=401, detail="Not authenticated")
     is_admin = bool(getattr(user, "is_admin", False))
     username = getattr(user, "username", "") if user else ""
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         existing = store.get_learned_rule(rule_id)
         if not existing:
             raise HTTPException(status_code=404, detail="Learning not found")
@@ -251,16 +273,18 @@ def update_learned_rule(
 
 
 @router.delete("/api/learned-rules/{owner:path}/{repo}/{rule_id}")
-def delete_learned_rule(owner: str, repo: str, rule_id: int, request: Request) -> dict:
+def delete_learned_rule(
+    owner: str, repo: str, rule_id: int, request: Request, platform: str = ""
+) -> dict:
     _require_admin(request)
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         store.delete_learned_rule(rule_id)
     return {"ok": True}
 
 
 @router.get("/api/repos/{owner:path}/{repo}/rules", response_model=list[RuleModel])
-def list_repo_rules(owner: str, repo: str) -> list[RuleModel]:
-    with _open_store(owner, repo) as store:
+def list_repo_rules(owner: str, repo: str, platform: str = "") -> list[RuleModel]:
+    with open_visible_store(owner, repo, platform) as store:
         entries = store.list_review_context()
         return [
             RuleModel(
@@ -394,7 +418,8 @@ def list_rule_repositories() -> list[dict]:
     db = _api._app_db
     rows = {(r["platform"], r["owner"], r["repo"]): r for r in db.list_rule_sources()}
     return [
-        _repo_summary(rec, rows.get((rec.platform, rec.owner, rec.repo))) for rec in db.list_repos()
+        _repo_summary(rec, rows.get((rec.platform, rec.owner, rec.repo)))
+        for rec in db.list_visible_repos()
     ]
 
 
@@ -405,9 +430,8 @@ def get_rule_repository(owner: str, repo: str, platform: str = "github") -> dict
     from mira.registry.repo_rules.resolve import RuleSet, parse_rules, scope_label
 
     db = _api._app_db
-    record = db.get_repo(owner, repo, platform=platform)
-    if record is None:
-        raise HTTPException(status_code=404, detail="Repository not found")
+    record = resolve_visible_repo(owner, repo, platform)
+    owner, repo = record.owner, record.repo
     row = db.get_rule_source(owner, repo, platform)
     out = _repo_summary(record, row)
     revision = out["revision"]

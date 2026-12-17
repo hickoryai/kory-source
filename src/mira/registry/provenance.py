@@ -51,6 +51,7 @@ REVISION_COLS = (
     "observed_at",
     "source_deleted_at",
     "repository",
+    "repo_platform",
     "commit_sha",
     "base_sha",
     "head_sha",
@@ -221,6 +222,7 @@ class SourceRevision:
     base_sha: str = ""
     head_sha: str = ""
     availability: str = "available"
+    repo_platform: str = ""
 
     @property
     def content_sha256(self) -> str:
@@ -305,12 +307,21 @@ class ProvenanceStore:
             "policy_version": corpus[1],
             "import_run_id": run_id,
         }
-        marks = ", ".join("?" for _ in REVISION_COLS)
-        rows = self.db.execute(
-            f"INSERT INTO registry_source_revisions ({', '.join(REVISION_COLS)}) "
-            f"VALUES ({marks}) ON CONFLICT DO NOTHING RETURNING evidence_id",
-            [values[c] for c in REVISION_COLS],
+        from mira.registry.repository_scope import (
+            bind_endpoint,
+            ownership_transaction,
+            provenance_platform,
         )
+
+        with ownership_transaction(self.db):
+            explicit = provenance_platform(rev.repository, rev.source_system, rev.source_id)
+            values["repo_platform"] = bind_endpoint(rev.repository, explicit or rev.repo_platform)
+            marks = ", ".join("?" for _ in REVISION_COLS)
+            rows = self.db.execute(
+                f"INSERT INTO registry_source_revisions ({', '.join(REVISION_COLS)}) "
+                f"VALUES ({marks}) ON CONFLICT DO NOTHING RETURNING evidence_id",
+                [values[c] for c in REVISION_COLS],
+            )
         return rev.evidence_id, bool(rows)
 
     def tombstone(
@@ -609,9 +620,13 @@ class ProvenanceStore:
         evidence_ids = list(dict.fromkeys(q["evidence_id"] for q in quotes))
         revisions = []
         for eid in evidence_ids:
-            rev = self.revision(eid)
-            if rev and self._readable(rev["corpus_id"], access):
-                revisions.append(rev)
+            try:
+                revisions.append(self.source_revision(eid, access))
+            except NotFound:
+                continue
+        visible_ids = {r["evidence_id"] for r in revisions}
+        quotes = [quote for quote in quotes if quote["evidence_id"] in visible_ids]
+        evidence_ids = [eid for eid in evidence_ids if eid in visible_ids]
         attributions = self.attributions(object_id, evidence_ids, access)
         versions = self._rows(
             "SELECT revision, claim_text, scope, basis, effective_from, effective_to, "
@@ -837,8 +852,19 @@ class ProvenanceStore:
         return out
 
     def source_revision(self, evidence_id: str, access: AccessContext | None) -> dict:
+        from mira.registry.repository_scope import record_visible
+
         rev = self.revision(evidence_id)
-        if rev is None or not self._readable(rev["corpus_id"], access):
+        if (
+            rev is None
+            or not self._readable(rev["corpus_id"], access)
+            or not record_visible(
+                {
+                    **rev,
+                    "repo": rev["repository"],
+                }
+            )
+        ):
             raise NotFound(f"no source evidence {evidence_id}")
         return rev
 

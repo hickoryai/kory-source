@@ -21,6 +21,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Any
 
+from mira.core.repository_control import RepositoryControl, RepositoryKey
 from mira.db.url import backend
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,27 @@ logger = logging.getLogger(__name__)
 _RULE_SOURCE_NUMBERS = frozenset(
     {"synced_at", "checked_at", "attempt_at", "error_since", "pending_since", "cutover_at"}
 )
+
+_REPOSITORY_CONTROLS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS repository_controls (
+    platform TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    generation BIGINT NOT NULL DEFAULT 0,
+    changed_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    PRIMARY KEY (platform, owner, repo)
+);
+"""
+
+
+def _visible_github_repo(table: str) -> str:
+    # These tables are written by GitHub's webhook and backfill only.
+    return (
+        "NOT EXISTS (SELECT 1 FROM repository_controls rc WHERE rc.platform='github' "
+        f"AND rc.owner=LOWER({table}.owner) AND rc.repo=LOWER({table}.repo) AND rc.enabled=0)"
+    )
+
 
 _SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -615,6 +637,7 @@ class AppDatabase:
         self._pg_lock = threading.Lock()
         self._sqlite_conn: sqlite3.Connection | None = None
         self._sqlite_lock = threading.Lock()
+        self._repository_lock = threading.RLock()
         self._google_nonce_key: bytes | None = None
 
         kind = backend(url)
@@ -637,10 +660,11 @@ class AppDatabase:
         parent = os.path.dirname(db_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
+        self._sqlite_path = db_path
         self._sqlite_conn = sqlite3.connect(db_path, check_same_thread=False)
         self._sqlite_conn.execute("PRAGMA journal_mode=WAL")
         self._sqlite_conn.execute("PRAGMA foreign_keys=ON")
-        self._sqlite_conn.executescript(_SQLITE_SCHEMA)
+        self._sqlite_conn.executescript(_SQLITE_SCHEMA + _REPOSITORY_CONTROLS_SCHEMA)
         # Lightweight migrations for columns added after the original schema.
         # SQLite has no "IF NOT EXISTS" on ALTER, so we probe pragma_table_info.
         user_cols = {r[1] for r in self._sqlite_conn.execute("PRAGMA table_info(users)").fetchall()}
@@ -727,7 +751,7 @@ class AppDatabase:
             conn = connect(url)
             self._pg_conn = conn
             with conn.cursor() as cur:
-                cur.execute(_PG_SCHEMA)
+                cur.execute(_PG_SCHEMA + _REPOSITORY_CONTROLS_SCHEMA)
                 # Lightweight migration for columns added after launch.
                 cur.execute(
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
@@ -1219,23 +1243,109 @@ class AppDatabase:
 
     # ── Repos ──
 
+    def repository_controls(self) -> dict[RepositoryKey, RepositoryControl]:
+        sql = (
+            "SELECT platform, owner, repo, enabled, generation, changed_at FROM repository_controls"
+        )
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            rows = self._sqlite_conn.execute(sql).fetchall()
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute(sql)
+                rows = cur.fetchall()
+        return {
+            RepositoryKey(platform, owner, repo): RepositoryControl(bool(enabled), generation, at)
+            for platform, owner, repo, enabled, generation, at in rows
+        }
+
+    def repository_control(self, key: RepositoryKey) -> RepositoryControl:
+        sql = (
+            "SELECT enabled, generation, changed_at FROM repository_controls "
+            "WHERE platform=? AND owner=? AND repo=?"
+        )
+        values = (key.platform, key.owner, key.repo)
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            row = self._sqlite_conn.execute(sql, values).fetchone()
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute(sql.replace("?", "%s"), values)
+                row = cur.fetchone()
+        return RepositoryControl(bool(row[0]), row[1], row[2]) if row else RepositoryControl()
+
+    def list_visible_repos(self) -> list[RepoRecord]:
+        disabled = self.disabled_repository_keys()
+        return [
+            record
+            for record in self.list_repos()
+            if RepositoryKey(record.platform, record.owner, record.repo) not in disabled
+        ]
+
+    def disabled_repository_keys(self) -> frozenset[RepositoryKey]:
+        return frozenset(
+            key for key, state in self.repository_controls().items() if not state.enabled
+        )
+
+    @contextmanager
+    def repository_transaction(self) -> Iterator[Callable]:
+        """Serialize catalog and control changes across workers."""
+        from contextlib import closing, nullcontext
+
+        with self._repository_lock:
+            if self._backend == "sqlite":
+                assert self._sqlite_conn is not None
+                connection = (
+                    nullcontext(self._sqlite_conn)
+                    if self._sqlite_path == ":memory:"
+                    else closing(sqlite3.connect(self._sqlite_path))
+                )
+                with connection as conn, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    yield conn.execute
+                return
+
+            from mira.db.postgres import connect
+
+            # connect() uses the MySQL adapter when appropriate. The adapter
+            # translates the advisory lock and releases it with the transaction.
+            with closing(connect(self._url)) as conn, conn.transaction(), conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext('repository_controls'))")
+
+                def execute(sql: str, values: tuple = ()) -> Any:
+                    cur.execute(sql.replace("?", "%s"), values)
+                    return cur
+
+                yield execute
+
+    @staticmethod
+    def write_repository_control(
+        execute: Callable, key: RepositoryKey, enabled: bool, generation: int
+    ) -> RepositoryControl:
+        now = time.time()
+        execute(
+            "INSERT INTO repository_controls (platform, owner, repo, enabled, generation, changed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(platform, owner, repo) DO UPDATE SET "
+            "enabled=excluded.enabled, generation=excluded.generation, changed_at=excluded.changed_at",
+            (key.platform, key.owner, key.repo, int(enabled), generation, now),
+        )
+        return RepositoryControl(enabled, generation, now)
+
     def register_repo(
         self, owner: str, repo: str, installation_id: int = 0, platform: str = "github"
     ) -> RepoRecord:
         now = time.time()
-        if self._backend == "sqlite":
-            assert self._sqlite_conn is not None
-            self._sqlite_conn.execute(
-                "INSERT INTO repos (platform, owner, repo, installation_id, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(platform, owner, repo) DO UPDATE SET "
-                "installation_id=excluded.installation_id, updated_at=excluded.updated_at",
-                (platform, owner, repo, installation_id, now, now),
-            )
-            self._sqlite_conn.commit()
-        else:
-            with self._pg_cursor() as cur:
-                cur.execute(
-                    "INSERT INTO repos (platform, owner, repo, installation_id) VALUES (%s, %s, %s, %s) "
+        with self.repository_transaction() as execute:
+            if self._backend == "sqlite":
+                execute(
+                    "INSERT INTO repos (platform, owner, repo, installation_id, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(platform, owner, repo) DO UPDATE SET "
+                    "installation_id=excluded.installation_id, updated_at=excluded.updated_at",
+                    (platform, owner, repo, installation_id, now, now),
+                )
+            else:
+                execute(
+                    "INSERT INTO repos (platform, owner, repo, installation_id) VALUES (?, ?, ?, ?) "
                     "ON CONFLICT(platform, owner, repo) DO UPDATE SET "
                     "installation_id=EXCLUDED.installation_id, updated_at=NOW()",
                     (platform, owner, repo, installation_id),
@@ -1346,35 +1456,28 @@ class AppDatabase:
                 )
 
     def delete_repos_by_installation(self, installation_id: int) -> int:
-        if self._backend == "sqlite":
-            assert self._sqlite_conn is not None
-            cur = self._sqlite_conn.execute(
-                "DELETE FROM repos WHERE installation_id=?",
-                (installation_id,),
-            )
-            self._sqlite_conn.commit()
-            return cur.rowcount
-        with self._pg_cursor() as cur:
-            cur.execute(
-                "DELETE FROM repos WHERE installation_id=%s",
-                (installation_id,),
-            )
-            return cur.rowcount
+        with self.repository_transaction() as execute:
+            return self._remove_repos(execute, "installation_id=?", (installation_id,))
 
     def delete_repo(self, owner: str, repo: str, platform: str = "github") -> None:
-        if self._backend == "sqlite":
-            assert self._sqlite_conn is not None
-            self._sqlite_conn.execute(
-                "DELETE FROM repos WHERE platform=? AND owner=? AND repo=?",
+        with self.repository_transaction() as execute:
+            self._remove_repos(
+                execute,
+                "platform=? AND owner=? AND repo=?",
                 (platform, owner, repo),
             )
-            self._sqlite_conn.commit()
-        else:
-            with self._pg_cursor() as cur:
-                cur.execute(
-                    "DELETE FROM repos WHERE platform=%s AND owner=%s AND repo=%s",
-                    (platform, owner, repo),
-                )
+
+    @staticmethod
+    def _remove_repos(execute: Callable, where: str, values: tuple) -> int:
+        rows = execute(f"SELECT platform, owner, repo FROM repos WHERE {where}", values).fetchall()
+        for platform, owner, repo in rows:
+            key = RepositoryKey(platform, owner, repo)
+            execute(
+                "INSERT INTO repository_controls (platform, owner, repo) VALUES (?, ?, ?) "
+                "ON CONFLICT(platform, owner, repo) DO NOTHING",
+                (key.platform, key.owner, key.repo),
+            )
+        return execute(f"DELETE FROM repos WHERE {where}", values).rowcount
 
     def set_repo_file_count(
         self, owner: str, repo: str, count: int, platform: str = "github"
@@ -2249,7 +2352,7 @@ class AppDatabase:
         """Cross-repo leaderboard: one aggregated row per contributor."""
         order = self._CONTRIB_SORTS.get(sort, self._CONTRIB_SORTS["commits"])
         params: list[Any] = []
-        join_cond = "co.contributor_id = c.id"
+        join_cond = f"co.contributor_id = c.id AND {_visible_github_repo('co')}"
         if since is not None:
             join_cond += " AND co.event_at >= ?"
             params.append(since)
@@ -2298,7 +2401,7 @@ class AppDatabase:
         """Org-wide contribution counts in the half-open window [start, end).
 
         Powers period-over-period trend widgets (this week vs last week)."""
-        where = "WHERE co.event_at >= ? AND co.event_at < ?"
+        where = f"WHERE co.event_at >= ? AND co.event_at < ? AND {_visible_github_repo('co')}"
         if not include_bots:
             where += f" AND c.is_bot = {self._false_sql}"
         rows = self._rows(
@@ -2326,10 +2429,15 @@ class AppDatabase:
     def get_contributor_days(
         self, contributor_id: int, start_day: str, end_day: str
     ) -> list[ContributionDay]:
-        """Daily rollup rows in [start_day, end_day] (inclusive) — the heatmap."""
+        """Daily totals from visible events in [start_day, end_day]."""
         rows = self._rows(
-            "SELECT day, commits, prs_opened, prs_merged, reviews, total "
-            "FROM contribution_days WHERE contributor_id=? AND day>=? AND day<=? ORDER BY day",
+            "SELECT event_day, "
+            "SUM(CASE WHEN kind='commit' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN kind='pr_opened' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN kind='pr_merged' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN kind='review' THEN 1 ELSE 0 END), COUNT(*) "
+            "FROM contributions WHERE contributor_id=? AND event_day>=? AND event_day<=? "
+            f"AND {_visible_github_repo('contributions')} GROUP BY event_day ORDER BY event_day",
             (contributor_id, start_day, end_day),
         )
         return [
@@ -2360,6 +2468,7 @@ class AppDatabase:
             "SUM(CASE WHEN kind='pr_merged' THEN 1 ELSE 0 END) AS prs_merged, "
             "SUM(CASE WHEN kind='review' THEN 1 ELSE 0 END) AS reviews "
             f"FROM contributions WHERE contributor_id=?{since_clause} "
+            f"AND {_visible_github_repo('contributions')} "
             "GROUP BY owner, repo ORDER BY commits DESC, prs_merged DESC",
             tuple(params),
         )
@@ -2392,7 +2501,8 @@ class AppDatabase:
             "SUM(CASE WHEN kind='review' THEN 1 ELSE 0 END), "
             "COALESCE(SUM(additions), 0), COALESCE(SUM(deletions), 0), "
             "MAX(event_at), COUNT(DISTINCT owner || '/' || repo) "
-            f"FROM contributions WHERE contributor_id=?{since_clause}",
+            f"FROM contributions WHERE contributor_id=?{since_clause} "
+            f"AND {_visible_github_repo('contributions')}",
             tuple(params),
         )
         r = rows[0] if rows else (0, 0, 0, 0, 0, 0, None, 0)
@@ -2514,7 +2624,8 @@ class AppDatabase:
         rows = self._rows(
             "SELECT owner, repo, number, author, title, url, draft, "
             "created_at, updated_at, first_review_at "
-            "FROM pull_requests WHERE state='open' ORDER BY created_at ASC"
+            "FROM pull_requests WHERE state='open' "
+            f"AND {_visible_github_repo('pull_requests')} ORDER BY created_at ASC"
         )
         return [
             {
@@ -2537,7 +2648,7 @@ class AppDatabase:
             "SELECT r.owner, r.repo, r.pr_number, r.reviewer, r.requested_at, r.responded_at, r.state "
             "FROM pr_reviewers r JOIN pull_requests p "
             "ON p.owner=r.owner AND p.repo=r.repo AND p.number=r.pr_number "
-            "WHERE p.state='open'"
+            f"WHERE p.state='open' AND {_visible_github_repo('p')}"
         )
         return [
             {
@@ -2558,7 +2669,8 @@ class AppDatabase:
         rows = self._rows(
             "SELECT r.reviewer, r.requested_at, r.responded_at, p.state, r.state, r.bare_approval "
             "FROM pr_reviewers r JOIN pull_requests p "
-            "ON p.owner=r.owner AND p.repo=r.repo AND p.number=r.pr_number"
+            "ON p.owner=r.owner AND p.repo=r.repo AND p.number=r.pr_number "
+            f"WHERE {_visible_github_repo('p')}"
         )
         return [
             {
@@ -2575,7 +2687,10 @@ class AppDatabase:
     def get_throughput_rows(self) -> list[dict[str, Any]]:
         """(created_at, first_review_at, merged_at) for every PR — medians
         computed in Python so it works the same on SQLite and Postgres."""
-        rows = self._rows("SELECT created_at, first_review_at, merged_at FROM pull_requests")
+        rows = self._rows(
+            "SELECT created_at, first_review_at, merged_at FROM pull_requests "
+            f"WHERE {_visible_github_repo('pull_requests')}"
+        )
         return [
             {"created_at": r[0] or 0.0, "first_review_at": r[1] or 0.0, "merged_at": r[2] or 0.0}
             for r in rows
@@ -2589,7 +2704,8 @@ class AppDatabase:
             "CASE WHEN EXISTS (SELECT 1 FROM pr_reviewers r "
             "  WHERE r.owner=p.owner AND r.repo=p.repo AND r.pr_number=p.number "
             "  AND r.state='approved') THEN 1 ELSE 0 END "
-            "FROM pull_requests p WHERE p.merged_at >= ? AND p.merged_at < ?",
+            "FROM pull_requests p WHERE p.merged_at >= ? AND p.merged_at < ? "
+            f"AND {_visible_github_repo('p')}",
             (start, end),
         )
         return [

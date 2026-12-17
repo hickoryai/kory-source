@@ -5,6 +5,7 @@ export interface RepoListItem {
   owner: string
   repo: string
   platform: string
+  enabled: boolean
   status: string
   index_mode: string
   file_count: number
@@ -72,6 +73,7 @@ export interface PackageModel {
 }
 
 export interface PackageSearchHit {
+  platform: string
   owner: string
   repo: string
   name: string
@@ -94,6 +96,7 @@ export interface VulnerabilityModel {
 }
 
 export interface OrgVulnerabilityModel extends VulnerabilityModel {
+  platform: string
   owner: string
   repo: string
 }
@@ -121,6 +124,7 @@ export interface LearnedRuleModel {
 }
 
 export interface OrgLearnedRuleModel extends LearnedRuleModel {
+  platform: string
   owner: string
   repo: string
 }
@@ -168,6 +172,7 @@ export interface ReviewEventModel {
 }
 
 export interface ActivityEventModel extends ReviewEventModel {
+  platform: string
   owner: string
   repo: string
   author_username: string
@@ -209,6 +214,7 @@ export interface ActivityReviewModel extends ReviewEventModel {
 }
 
 export interface ActivityDetailModel {
+  platform: string
   owner: string
   repo: string
   pr_number: number
@@ -519,6 +525,7 @@ export interface OpenPr {
 
 
 export interface AnchorModel {
+  platform: string
   id: string
   owner: string
   repo: string
@@ -534,6 +541,7 @@ export interface AnchorModel {
 }
 
 export interface RepoFreshnessModel {
+  platform: string
   owner: string
   repo: string
   last_indexed: string | null

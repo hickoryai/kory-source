@@ -68,7 +68,7 @@ export function AnchorsPage() {
           )}
           {data?.repos.map((repo) => (
             <div
-              key={`${repo.owner}/${repo.repo}`}
+              key={`${repo.platform}:${repo.owner}/${repo.repo}`}
               className="flex flex-wrap items-center gap-3 border-b pb-3 last:border-0"
             >
               <div className="min-w-48">
@@ -94,8 +94,8 @@ export function AnchorsPage() {
         description="A candidate was found. Confirm applies it. Retire keeps the row and stops resolution."
         anchors={pending}
         isAdmin={Boolean(user?.is_admin)}
-        onConfirm={(anchor) => run(() => api.confirmAnchor(anchor.owner, anchor.repo, anchor.id))}
-        onRetire={(anchor) => run(() => api.retireAnchor(anchor.owner, anchor.repo, anchor.id))}
+        onConfirm={(anchor) => run(() => api.confirmAnchor(anchor.owner, anchor.repo, anchor.id, anchor.platform))}
+        onRetire={(anchor) => run(() => api.retireAnchor(anchor.owner, anchor.repo, anchor.id, anchor.platform))}
         showConfirm
       />
       <AnchorTable
@@ -104,7 +104,7 @@ export function AnchorsPage() {
         anchors={dangling}
         isAdmin={Boolean(user?.is_admin)}
         onConfirm={() => undefined}
-        onRetire={(anchor) => run(() => api.retireAnchor(anchor.owner, anchor.repo, anchor.id))}
+        onRetire={(anchor) => run(() => api.retireAnchor(anchor.owner, anchor.repo, anchor.id, anchor.platform))}
         showConfirm={false}
       />
     </div>
@@ -137,7 +137,7 @@ function AnchorTable({
       <CardContent className="space-y-3">
         {anchors.length === 0 && <p className="text-sm text-muted-foreground">None.</p>}
         {anchors.map((anchor) => (
-          <div key={anchor.id} className="flex flex-wrap items-start justify-between gap-3 border-b pb-3 last:border-0">
+          <div key={`${anchor.platform}:${anchor.owner}/${anchor.repo}:${anchor.id}`} className="flex flex-wrap items-start justify-between gap-3 border-b pb-3 last:border-0">
             <div>
               <p className="text-sm font-medium">
                 {anchor.owner}/{anchor.repo} {anchor.qualified_name}

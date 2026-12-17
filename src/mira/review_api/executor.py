@@ -153,6 +153,10 @@ class ReviewExecutor:
                 return
 
     async def _run(self, job: ReviewJob) -> None:
+        from mira.core.repository_control import RepositoryKey, repository_work_allowed
+
+        key = RepositoryKey(job.platform, job.owner, job.repo)
+        disabled = JobOutcome("interrupted", "repository_disabled", "The repository was disabled.")
         heartbeat = asyncio.create_task(self._heartbeat(job.id))
 
         def set_stage(stage: str, **fields: str) -> None:
@@ -160,10 +164,13 @@ class ReviewExecutor:
 
         outcome: JobOutcome
         try:
-            remaining = max(1.0, job.deadline_at - time.time())
-            outcome = await asyncio.wait_for(
-                self._runner(job, self.reader_factory, set_stage), timeout=remaining
-            )
+            if repository_work_allowed(key, started_at=job.created_at):
+                remaining = max(1.0, job.deadline_at - time.time())
+                outcome = await asyncio.wait_for(
+                    self._runner(job, self.reader_factory, set_stage), timeout=remaining
+                )
+            else:
+                outcome = disabled
         except TimeoutError:
             outcome = JobOutcome(
                 "failed",
@@ -185,6 +192,8 @@ class ReviewExecutor:
             outcome = JobOutcome("failed", "internal_error", type(exc).__name__)
         finally:
             heartbeat.cancel()
+        if not repository_work_allowed(key, started_at=job.created_at):
+            outcome = disabled
         if not self.store.finish(
             job.id,
             self.worker_id,

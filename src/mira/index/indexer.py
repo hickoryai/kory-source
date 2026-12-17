@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from collections.abc import Callable
 from fnmatch import fnmatch
 from pathlib import Path
@@ -462,6 +463,7 @@ async def index_repo(
     commit: str = "",
     checkout: str | None = None,
     symbols_only: bool = False,
+    platform: str = "github",
 ) -> int:
     """Index a full repository. Returns number of files indexed.
 
@@ -473,6 +475,7 @@ async def index_repo(
             ``IndexingCancelled`` on cancel so callers can distinguish a
             deliberate stop from a failure.
     """
+    started = time.time()
     if config is None:
         config = load_config()
     if llm is None and not symbols_only:
@@ -480,10 +483,10 @@ async def index_repo(
 
         llm = create_llm(llm_config_for("indexing", config.llm))
     if store is None:
-        store = IndexStore.open(owner, repo)
+        store = IndexStore.open(owner, repo, platform=platform)
     # Back-compat: callers that pass a raw GitHub token get a GitHub fetcher.
     if fetcher is None:
-        fetcher = make_fetcher("github", token or "")
+        fetcher = make_fetcher(platform, token or "")
 
     # Auto-detect default branch if not specified
     if branch is None:
@@ -556,6 +559,8 @@ async def index_repo(
         skipped_large,
     )
 
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(0)
     # Clean up deleted files
     existing_paths = store.all_paths()
     tree_set = set(tree_paths)
@@ -578,6 +583,8 @@ async def index_repo(
                 logger.warning("head commit lookup failed for %s/%s: %s", owner, repo, exc)
                 head = ""
 
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(0)
     # Persist trivial files immediately — no LLM, no batch quota.
     for path, content in trivial_pairs:
         _annotate_and_store(
@@ -611,17 +618,6 @@ async def index_repo(
     indexed_count = len(trivial_pairs)
     try:
         for fut in asyncio.as_completed(tasks):
-            if cancel_check and cancel_check():
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-                logger.info(
-                    "Indexing cancelled for %s/%s after %d files",
-                    owner,
-                    repo,
-                    indexed_count,
-                )
-                raise IndexingCancelled(indexed_count)
             try:
                 results = await fut
             except Exception as exc:
@@ -629,6 +625,8 @@ async def index_repo(
                 # abort the repo (and aborting leaves the other tasks burning tokens).
                 logger.warning("Skipping a summarization batch for %s/%s: %s", owner, repo, exc)
                 continue
+            if cancel_check and cancel_check():
+                raise IndexingCancelled(indexed_count)
             for path, content, data in results:
                 try:
                     summary = _build_file_summary(path, content, data)
@@ -637,6 +635,9 @@ async def index_repo(
                 except Exception as exc:
                     logger.warning("Skipping file %s in %s/%s: %s", path, owner, repo, exc)
     except IndexingCancelled:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         raise
 
     if cancel_check and cancel_check():
@@ -661,7 +662,10 @@ async def index_repo(
             tree_paths,
             fetch_sem,
             cached_contents=tarball,
+            cancel_check=cancel_check,
         )
+    except IndexingCancelled as stopped:
+        raise IndexingCancelled(indexed_count) from stopped
     except Exception as exc:
         logger.warning("Manifest indexing failed for %s/%s: %s", owner, repo, exc)
 
@@ -670,7 +674,19 @@ async def index_repo(
     # extract team-specific coding rules. Stored on the repos row so the
     # review prompt can inject them.
     try:
-        await _index_conventions(owner, repo, fetcher, branch, tree_paths, fetch_sem, tarball)
+        await _index_conventions(
+            owner,
+            repo,
+            fetcher,
+            branch,
+            tree_paths,
+            fetch_sem,
+            tarball,
+            platform=platform,
+            cancel_check=cancel_check,
+        )
+    except IndexingCancelled as stopped:
+        raise IndexingCancelled(indexed_count) from stopped
     except Exception as exc:
         logger.warning("Conventions indexing failed for %s/%s: %s", owner, repo, exc)
 
@@ -678,10 +694,12 @@ async def index_repo(
     # Triggers an OSV.dev poll for this repo's packages so freshly-indexed
     # manifests get a vuln check without waiting for the next hourly tick.
     # Doesn't block indexing completion.
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(indexed_count)
     try:
         from mira.security.poller import poll_repo as _vuln_poll_repo
 
-        asyncio.create_task(_vuln_poll_repo(owner, repo))
+        asyncio.create_task(_vuln_poll_repo(owner, repo, platform, queued_at=started))
     except Exception as exc:
         logger.debug("Failed to schedule vuln poll for %s/%s: %s", owner, repo, exc)
 
@@ -689,6 +707,8 @@ async def index_repo(
     if not symbols_only and llm is not None:
         await _summarize_directories(store, llm, llm_sem)
 
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(indexed_count)
     _finish_index(store, owner, repo, head, checkout, indexed_count)
 
     logger.info("Indexing complete: %d files indexed for %s/%s", indexed_count, owner, repo)
@@ -730,6 +750,9 @@ async def _index_conventions(
     tree_paths: list[str],
     fetch_sem: asyncio.Semaphore,
     cached_contents: dict[str, str] | None = None,
+    *,
+    platform: str = "github",
+    cancel_check: Callable[[], bool] | None = None,
 ) -> None:
     """Read team-conventions files from the repo and persist the extracted
     rules so they can be injected into review prompts.
@@ -749,13 +772,15 @@ async def _index_conventions(
     file_contents = {p: (c or "") for p, c in resolved.items()}
 
     extracted = extract_conventions(file_contents)
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(0)
     if not extracted:
         return
 
     try:
         from mira.dashboard.api import _app_db
 
-        _app_db.set_repo_conventions(owner, repo, extracted)
+        _app_db.set_repo_conventions(owner, repo, extracted, platform=platform)
         logger.info(
             "Extracted %d-char conventions block for %s/%s from %s",
             len(extracted),
@@ -796,6 +821,7 @@ async def _index_manifests(
     tree_paths: list[str],
     fetch_sem: asyncio.Semaphore,
     cached_contents: dict[str, str] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> None:
     """Fetch known manifest files, parse them, and persist declared packages.
 
@@ -804,6 +830,8 @@ async def _index_manifests(
     whichever manifests it holds; the rest are fetched.
     """
     manifest_paths = [p for p in tree_paths if is_manifest(p)]
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(0)
     if not manifest_paths:
         store.clear_manifest_packages_for_missing_files(set())
         return
@@ -811,6 +839,8 @@ async def _index_manifests(
     resolved = await _read_paths(
         owner, repo, fetcher, branch, manifest_paths, fetch_sem, cached_contents
     )
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(0)
     contents: list[str | None] = [resolved[p] for p in manifest_paths]
 
     live: set[str] = set()
@@ -939,6 +969,7 @@ async def _refresh_manifests_incremental(
     store: IndexStore,
     changed_paths: list[str] | None,
     removed_paths: list[str] | None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> int:
     """Refresh package rows for manifests touched by a push. Returns the
     number of manifest files updated or cleared."""
@@ -953,6 +984,8 @@ async def _refresh_manifests_incremental(
         contents = await asyncio.gather(
             *(fetcher.file_content(owner, repo, p, branch, semaphore=fetch_sem) for p in changed)
         )
+        if cancel_check and cancel_check():
+            raise IndexingCancelled(0)
         for path, content in zip(changed, contents, strict=False):
             if content is None:
                 continue
@@ -976,8 +1009,11 @@ async def index_diff(
     fetcher: RepoFetcher | None = None,
     commit: str = "",
     checkout: str | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    platform: str = "github",
 ) -> int:
     """Incremental index for changed files. Returns number of files re-indexed."""
+    started = time.time()
     if config is None:
         config = load_config()
     if llm is None:
@@ -985,9 +1021,9 @@ async def index_diff(
 
         llm = create_llm(llm_config_for("indexing", config.llm))
     if store is None:
-        store = IndexStore.open(owner, repo)
+        store = IndexStore.open(owner, repo, platform=platform)
     if fetcher is None:
-        fetcher = make_fetcher("github", token or "")
+        fetcher = make_fetcher(platform, token or "")
 
     head = commit
     if not head and fetcher is not None:
@@ -999,6 +1035,8 @@ async def index_diff(
                 logger.warning("head commit lookup failed for %s/%s: %s", owner, repo, exc)
                 head = ""
 
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(0)
     # Remove deleted files
     if removed_paths:
         store.remove_paths(removed_paths)
@@ -1008,12 +1046,14 @@ async def index_diff(
     # inventory — a dependency-bump push usually touches nothing else (#157).
     try:
         touched = await _refresh_manifests_incremental(
-            owner, repo, fetcher, branch, store, changed_paths, removed_paths
+            owner, repo, fetcher, branch, store, changed_paths, removed_paths, cancel_check
         )
         if touched:
             from mira.security.poller import poll_repo as _vuln_poll_repo
 
-            asyncio.create_task(_vuln_poll_repo(owner, repo))
+            asyncio.create_task(_vuln_poll_repo(owner, repo, platform, queued_at=started))
+    except IndexingCancelled:
+        raise
     except Exception as exc:
         logger.warning("Manifest refresh failed for %s/%s: %s", owner, repo, exc)
 
@@ -1053,6 +1093,8 @@ async def index_diff(
         all_results = await asyncio.gather(
             *(_summarize_batch(batch, llm, llm_sem) for batch in batches)
         )
+        if cancel_check and cancel_check():
+            raise IndexingCancelled(indexed_count)
         for results in all_results:
             for path, content, data in results:
                 summary = _build_file_summary(path, content, data)
@@ -1072,6 +1114,8 @@ async def index_diff(
         logger.info("Re-generating summaries for %d affected directories", len(affected_dirs))
         await _summarize_directories_selective(store, llm, llm_sem, affected_dirs)
 
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(indexed_count)
     _finish_index(store, owner, repo, head, checkout, indexed_count)
     logger.info(
         "Incremental index: %d files re-indexed for %s/%s",

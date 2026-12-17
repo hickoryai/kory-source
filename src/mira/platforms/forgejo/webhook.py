@@ -28,6 +28,7 @@ from mira.platforms.mentions import (
     mention_names,
     strip_mentions,
 )
+from mira.platforms.repository_work import check_webhook_work
 from mira.providers import create_provider
 
 logger = logging.getLogger(__name__)
@@ -296,7 +297,9 @@ async def handle_forgejo_note(payload: dict[str, Any], auth: PlatformAuth, bot_n
                 user_id=actor_id,
             ):
                 return
+            check_webhook_work()
             await provider.add_label(pr_info, PAUSE_LABEL)
+            check_webhook_work()
             await provider.post_comment(
                 pr_info,
                 f"Automatic reviews paused. Request a manual review with `@{bot_name} review`.",
@@ -314,6 +317,7 @@ async def handle_forgejo_note(payload: dict[str, Any], auth: PlatformAuth, bot_n
             ):
                 return
             await clear_pause_labels(provider, pr_info)
+            check_webhook_work()
             await provider.post_comment(pr_info, "Automatic reviews resumed.")
             return
 
@@ -405,6 +409,16 @@ async def dispatch_forgejo_event(
 
     Self-authored events (the bot's own comments) are ignored to avoid loops.
     """
+    from mira.platforms.repository_work import RepositoryWork, add_repository_task
+
+    work = None
+    if event in ("pull_request", "push", "issue_comment"):
+        work = RepositoryWork.from_slug(
+            "forgejo", payload.get("repository", {}).get("full_name", "")
+        )
+        if work is not None and not work.allowed():
+            return "ignored"
+
     sender = payload.get("sender", {})
     actor = sender.get("login", "")
     bot_identity = await auth.get_bot_identity()
@@ -431,7 +445,7 @@ async def dispatch_forgejo_event(
                     actor,
                 )
                 return "ignored"
-            background_tasks.add_task(handle_forgejo_pr, payload, auth, bot_name)
+            add_repository_task(background_tasks, work, handle_forgejo_pr, payload, auth, bot_name)
             return "processing"
         # Ignore other PR actions (closed, edited, labeled, merged, etc.)
         return "ignored"
@@ -440,7 +454,7 @@ async def dispatch_forgejo_event(
         if author_is_filtered(actor, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
             logger.debug("push ignored — author %s filtered", actor)
             return "ignored"
-        background_tasks.add_task(handle_forgejo_push, payload, auth, bot_name)
+        add_repository_task(background_tasks, work, handle_forgejo_push, payload, auth, bot_name)
         return "processing"
 
     if event == "issue_comment":
@@ -449,7 +463,9 @@ async def dispatch_forgejo_event(
         names = mention_names(bot_name, bot_identity)
         comment_body = payload.get("comment", {}).get("body", "") or ""
         if has_mention(comment_body, names):
-            background_tasks.add_task(handle_forgejo_note, payload, auth, bot_name)
+            add_repository_task(
+                background_tasks, work, handle_forgejo_note, payload, auth, bot_name
+            )
             return "processing"
         return "ignored"
 

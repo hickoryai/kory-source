@@ -299,8 +299,18 @@ def sync_repo(
     """Bring one repository's snapshot to its default-branch head. Never raises."""
     db = db if db is not None else _db()
     full = f"{owner}/{repo}"
+    from mira.core.repository_control import RepositoryKey, repository_work_allowed
+
+    started_at = time.time()
+    key = RepositoryKey(platform, owner, repo)
+
+    def allowed() -> bool:
+        return repository_work_allowed(key, started_at=started_at, controls=db)
+
     try:
         known = platform == "github" and registered(db, owner, repo, platform)
+        if known and not allowed():
+            return SyncResult(full, "refused", error="Repository is disabled")
     except Exception as exc:
         error = f"the repository list could not be read ({type(exc).__name__})"
         logger.warning("Rule sync of %s (%s) skipped: %s", full, trigger, error)
@@ -352,6 +362,8 @@ def sync_repo(
 
         from mira.registry.repo_rules import inventory
 
+        if not allowed():
+            return SyncResult(full, "refused", error="Repository was disabled")
         report = inventory.check_repo(db, owner, repo, ruleset, platform=platform)
         saved: dict[str, Any] = {
             "revision": head,
@@ -417,6 +429,8 @@ def on_push(
 ) -> None:
     """A push webhook: a merge to a registered repository's default branch. Never raises."""
     try:
+        from mira.core.repository_control import RepositoryKey, repository_work_allowed
+
         repository = payload.get("repository") or {}
         default_branch = str(repository.get("default_branch") or "")
         if not default_branch or payload.get("ref") != f"refs/heads/{default_branch}":
@@ -426,6 +440,8 @@ def on_push(
         after = str(payload.get("after") or "")
         db = db if db is not None else _db()
         if not (owner and name) or not registered(db, owner, name):
+            return
+        if not repository_work_allowed(RepositoryKey("github", owner, name), controls=db):
             return
         # A branch delete sends an all-zero ``after``: nothing to sync to.
         if re.fullmatch(r"[0-9a-f]{40,64}", after) and after.strip("0"):

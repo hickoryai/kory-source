@@ -7,9 +7,9 @@ import type {
 
 // Dependency vulnerabilities (per-repo and org-wide).
 export const vulnerabilitiesApi = {
-  getRepoVulnerabilities: (owner: string, repo: string) =>
+  getRepoVulnerabilities: (owner: string, repo: string, platform?: string) =>
     fetchJson<VulnerabilityModel[]>(
-      `/api/repos/${owner}/${repo}/vulnerabilities`
+      `/api/repos/${owner}/${repo}/vulnerabilities${platform ? `?platform=${encodeURIComponent(platform)}` : ""}`
     ),
 
   getVulnerabilitiesSummary: () =>
