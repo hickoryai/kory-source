@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 
-from mira.index.relationships import RelationshipStore
 from mira.models import PRInfo
 
 logger = logging.getLogger(__name__)
@@ -13,6 +12,7 @@ logger = logging.getLogger(__name__)
 def review_blast_radius(pr_info: PRInfo) -> list[dict]:
     from mira.core.engine import filter_blast_radius_for_visibility
     from mira.dashboard.api import _app_db
+    from mira.index.relationships import RelationshipStore
 
     store = RelationshipStore(app_db=_app_db)
     try:
