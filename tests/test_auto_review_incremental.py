@@ -14,7 +14,7 @@ from mira.auto_review.config import review_preamble
 from mira.auto_review.incremental import carry_findings
 from mira.auto_review.poster import post_if_current
 from mira.auto_review.result_codec import load_result
-from mira.auto_review.runner import execute_request
+from mira.auto_review.runner import AutoReviewExecutor, execute_request
 from mira.auto_review.store import AutoReviewStore
 from mira.config import MiraConfig
 from mira.core.engine import ReviewEngine
@@ -81,7 +81,7 @@ def enqueue(store, head):
 
 
 @pytest.mark.parametrize("failure", ["timeout", "workstation_outage"])
-@pytest.mark.parametrize("outcome", ["posted", "exhausted", "superseded"])
+@pytest.mark.parametrize("outcome", ["posted", "exhausted", "superseded", "pull_failed"])
 async def test_seat_failure_retries_same_head(store, monkeypatch, failure, outcome):
     clock = [time.time()]
     monkeypatch.setattr("mira.auto_review.store.time", SimpleNamespace(time=lambda: clock[0]))
@@ -120,6 +120,17 @@ async def test_seat_failure_retries_same_head(store, monkeypatch, failure, outco
         return
 
     clock[0] = queued.retry_at
+    if outcome == "pull_failed":
+        # GitHub unreadable on the retry uses a retry instead of skipping the head.
+        reader.get_pull.side_effect = SnapshotError("pull_unavailable", "GitHub unavailable")
+        second = await run_next()
+        assert second.state == "queued"
+        assert second.seat_retry_count == 2
+        assert second.retry_at == clock[0] + 60
+        assert "pull_unavailable" in second.error_message
+        assert review.await_count == 1
+        writer.post_review.assert_not_called()
+        return
     second = await run_next()
     if outcome == "posted":
         assert second.state == "posted"
@@ -138,7 +149,9 @@ async def test_seat_failure_retries_same_head(store, monkeypatch, failure, outco
     writer.post_review.assert_not_called()
 
 
-@pytest.mark.parametrize("outcome", ["adopt", "post", "lookup_failed", "head_changed"])
+@pytest.mark.parametrize(
+    "outcome", ["adopt", "post", "lookup_failed", "head_changed", "pull_failed", "capture_failed"]
+)
 async def test_expired_posting_lease_recovers_without_duplicate(store, monkeypatch, outcome):
     enqueue(store, HEADS[0])
     original = store.claim_next("departing", lease_seconds=60, deadline_seconds=60)
@@ -182,8 +195,21 @@ async def test_expired_posting_lease_recovers_without_duplicate(store, monkeypat
         find_review_with_marker=lookup, post_review=AsyncMock(return_value=[]), last_review_id=31
     )
     live_head = HEADS[1] if outcome == "head_changed" else HEADS[0]
-    reader = SimpleNamespace(get_pull=AsyncMock(return_value=frozen(live_head).meta))
-    monkeypatch.setattr("mira.auto_review.runner.capture", AsyncMock(return_value=frozen(HEADS[0])))
+    reader = SimpleNamespace(
+        get_pull=AsyncMock(
+            return_value=frozen(live_head).meta,
+            side_effect=SnapshotError("pull_unavailable", "GitHub unavailable")
+            if outcome == "pull_failed"
+            else None,
+        )
+    )
+    snapshot = AsyncMock(
+        return_value=frozen(HEADS[0]),
+        side_effect=SnapshotError("diff_unavailable", "unavailable")
+        if outcome == "capture_failed"
+        else None,
+    )
+    monkeypatch.setattr("mira.auto_review.runner.capture", snapshot)
     monkeypatch.setattr("mira.auto_review.runner._posting_provider", lambda req: writer)
     engine_factory = MagicMock()
     await execute_request(
@@ -199,6 +225,15 @@ async def test_expired_posting_lease_recovers_without_duplicate(store, monkeypat
             store.claim_next("replacement", lease_seconds=60, deadline_seconds=60).head_sha
             == live_head
         )
+        return
+    if outcome in {"pull_failed", "capture_failed"}:
+        # GitHub could not be read: the saved review waits for a later attempt.
+        lookup.assert_not_called()
+        writer.post_review.assert_not_called()
+        assert final.state == "queued" and final.verify_pending_post
+        assert final.retry_at > time.time()
+        assert final.post_attempts == retry.post_attempts + 1
+        assert load_result(final.retry_result_json).summary == "finished before shutdown"
         return
 
     lookup.assert_awaited_once()
@@ -709,3 +744,35 @@ async def test_lagging_head_read_can_adopt_a_discarded_queue_row(store, monkeypa
     assert reader.get_pull.await_count == 3
     assert posts == [HEADS[1]]
     assert store.get(newer.id).state == "posted"
+
+
+async def test_executor_expires_lease_on_abandoned_reservation(store, monkeypatch):
+    executor = AutoReviewExecutor(store, AsyncMock())
+    enqueue(store, HEADS[0])
+    job = store.claim_next(executor.worker_id, lease_seconds=600, deadline_seconds=600)
+    assert store.begin_post(job.id, lease_owner=executor.worker_id)
+
+    async def leave_reservation(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("mira.auto_review.runner.execute_request", leave_reservation)
+    await executor._run(job)
+    left = store.get(job.id)
+    assert left.state == "running" and left.posted_review_id == "pending"
+    assert left.lease_expires_at <= time.time()
+    # The sweep can now verify the GitHub outcome instead of waiting out the lease.
+    assert store.interrupt_expired(now=time.time() + 1) == 1
+    assert store.get(job.id).verify_pending_post
+
+
+async def test_executor_keeps_lease_without_reservation(store, monkeypatch):
+    executor = AutoReviewExecutor(store, AsyncMock())
+    enqueue(store, HEADS[0])
+    job = store.claim_next(executor.worker_id, lease_seconds=600, deadline_seconds=600)
+
+    async def stay_running(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("mira.auto_review.runner.execute_request", stay_running)
+    await executor._run(job)
+    assert store.get(job.id).lease_expires_at > time.time() + 500

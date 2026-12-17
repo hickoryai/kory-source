@@ -1137,6 +1137,46 @@ class AutoReviewStore:
                 ),
             )
 
+    def defer_recovery(
+        self, request_id: str, *, retry_at: float, code: str, message: str, lease_owner: str
+    ) -> bool:
+        """Queue a recovering head again when GitHub could not be read.
+
+        The saved review and the pending-post check stay as they are, so the
+        next attempt still verifies the GitHub outcome before any write. The
+        attempt counts toward the transient post retry window.
+        """
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_requests SET state = 'queued', "
+                "error_code = ?, error_message = ?, lease_owner = '', lease_expires_at = 0, "
+                "started_at = 0, finished_at = 0, updated_at = ?, "
+                "post_attempts = post_attempts + 1, "
+                "post_retry_since = CASE WHEN post_retry_since > 0 "
+                "THEN post_retry_since ELSE ? END, retry_at = ? "
+                "WHERE id = ? AND state = 'running' AND posted_review_id = '' "
+                "AND lease_owner = ?",
+                (code, message[:1000], now, now, retry_at, request_id, lease_owner),
+            )
+            return cur.rowcount == 1
+
+    def expire_pending_lease(self, request_id: str, lease_owner: str) -> bool:
+        """Let the expired-lease sweep verify a reservation its worker has left.
+
+        Call only after the worker's heartbeat has stopped and no write is in
+        flight. The row stays running with its ``pending`` reservation.
+        """
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_requests SET lease_expires_at = ?, updated_at = ? "
+                "WHERE id = ? AND state = 'running' AND posted_review_id = 'pending' "
+                "AND lease_owner = ? AND lease_expires_at > ?",
+                (now, now, request_id, lease_owner, now),
+            )
+            return cur.rowcount == 1
+
     def cancel_post(self, request_id: str, *, lease_owner: str | None = None) -> None:
         """Release the reservation when GitHub reports a newer head before writing."""
         with self._cursor() as cur:

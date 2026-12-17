@@ -33,10 +33,19 @@ from mira.auto_review.config import (
     trial_mira_config,
 )
 from mira.auto_review.incremental import carry_findings
-from mira.auto_review.poster import ReviewPostDeferred, post_if_current, review_routing_context
+from mira.auto_review.poster import (
+    POST_RETRY_BASE_DELAY_SECONDS,
+    POST_RETRY_MAX_DELAY_SECONDS,
+    POST_RETRY_WINDOW_SECONDS,
+    TRANSIENT_POST_CODE,
+    ReviewPostDeferred,
+    post_if_current,
+    review_routing_context,
+)
 from mira.auto_review.result_codec import load_result
 from mira.auto_review.reviewer_routing import commit_companies, legacy_company, review_routing
 from mira.auto_review.store import (
+    POST_TRANSIENT_FAILED_CODE,
     PROVIDER_ERROR_CODE,
     AutoReviewRequest,
     AutoReviewStore,
@@ -272,25 +281,37 @@ async def execute_request(
     routing_token = review_routing_context.set(None)
     try:
         reader = await reader_factory(req.owner, req.repo, req.installation_id)
-        if current.seat_retry_count or current.verify_pending_post:
-            live = await reader.get_pull(req.pr_number)
-            if live.head_sha != req.head_sha:
-                store.enqueue(
-                    platform=req.platform,
-                    owner=req.owner,
-                    repo=req.repo,
-                    pr_number=req.pr_number,
-                    head_sha=live.head_sha,
-                    base_sha=live.base_sha,
-                    installation_id=req.installation_id,
-                    title=live.title,
-                    role=role,
-                    skill=req.skill,
-                )
-                store.supersede_running(req)
-                return
-        fetch_started = time.monotonic()
-        snapshot = await capture(reader, req)
+        live = None
+        try:
+            if current.seat_retry_count or current.verify_pending_post:
+                live = await reader.get_pull(req.pr_number)
+            if live is None or live.head_sha == req.head_sha:
+                fetch_started = time.monotonic()
+                snapshot = await capture(reader, req)
+        except Exception as exc:
+            if not (
+                current.seat_retry_count or current.verify_pending_post or current.retry_result_json
+            ):
+                raise
+            # A retry keeps its saved review and its pending-post check instead
+            # of being skipped because GitHub could not be read this time.
+            _defer_retry_fetch(store, current, exc)
+            return
+        if live is not None and live.head_sha != req.head_sha:
+            store.enqueue(
+                platform=req.platform,
+                owner=req.owner,
+                repo=req.repo,
+                pr_number=req.pr_number,
+                head_sha=live.head_sha,
+                base_sha=live.base_sha,
+                installation_id=req.installation_id,
+                title=live.title,
+                role=role,
+                skill=req.skill,
+            )
+            store.supersede_running(req)
+            return
         logger.info(
             "auto review snapshot request=%s seconds=%.3f", req.id, time.monotonic() - fetch_started
         )
@@ -522,6 +543,39 @@ async def execute_request(
             time.monotonic() - started,
             final.state if final else "missing",
         )
+
+
+def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exception) -> None:
+    """Queue a retrying head again after GitHub could not be read.
+
+    A head with a saved review waits on the transient post schedule and
+    fails once its window is spent. A seat retry uses one of its retries.
+    """
+    message = f"{type(exc).__name__}: {exc}"
+    logger.warning("auto review retry could not read GitHub request=%s: %s", row.id, message)
+    if not (row.verify_pending_post or row.retry_result_json):
+        store.retry_seat_failure(row, f"pull_unavailable: {message}")
+        return
+    now = time.time()
+    attempt = int(row.post_attempts or 0) + 1
+    since = float(row.post_retry_since or 0) or now
+    if now - since >= POST_RETRY_WINDOW_SECONDS:
+        store.mark_skipped(
+            row.id,
+            POST_TRANSIENT_FAILED_CODE,
+            f"GitHub still unreadable after {attempt} attempts over "
+            f"{(now - since) / 60:.0f} minutes: {message}",
+            lease_owner=row.lease_owner,
+        )
+        return
+    delay = min(POST_RETRY_MAX_DELAY_SECONDS, POST_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1))
+    store.defer_recovery(
+        row.id,
+        retry_at=now + delay,
+        code=TRANSIENT_POST_CODE,
+        message=message,
+        lease_owner=row.lease_owner,
+    )
 
 
 # Provider failures that can clear by themselves: no free seat, a workstation
@@ -785,6 +839,10 @@ class AutoReviewExecutor:
             pulse.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await pulse
+            # A reservation left without an outcome no longer has a writer.
+            # Expire it now so the sweep verifies GitHub without waiting out
+            # the lease the heartbeat last renewed.
+            self.store.expire_pending_lease(job.id, self.worker_id)
 
 
 def _reader_factory(app_auth: Any) -> ReaderFactory:
