@@ -954,8 +954,12 @@ quote of the record. If it is accepted, the finding is resolved on that head,
 in every role's record of it. Then it is published in order: the finding's
 badge (its comment, or its text in the review body), then the gate commit
 status. Every write for one head runs under one publication lock (table
-`auto_review_publication_locks`, a lapsing lease), so two writers never
-interleave a review-body edit or a status post. The review body is rewritten
+`auto_review_publication_locks`, a lease a heartbeat renews), so two writers
+never interleave a review-body edit or a status post. Each GitHub call keeps
+the hold until it really finishes, even when its writer is cancelled, and
+checks the hold before and after. A call that finished after its writer lost
+the hold marks the head in the same table; the next holder (a reply or the
+sweep) then re-applies every resolution on the head from the stored records. The review body is rewritten
 from GitHub's current text and read back, and a finding is marked published
 only when GitHub shows its resolution. The status counts a finding as cleared
 only once its badge shows it, with counts from the head's current gate review

@@ -1672,6 +1672,43 @@ class AutoReviewStore:
             )
             return cur.rowcount == 1
 
+    def renew_publication_lock(self, lock_key: str, holder: str, seconds: float) -> bool:
+        """Extend a lock ``holder`` still holds. False once another writer has taken it
+        or it was released, even if this holder's lease lapsed in between."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_publication_locks SET expires_at = ? "
+                "WHERE lock_key = ? AND holder = ?",
+                (time.time() + seconds, lock_key, holder),
+            )
+            return cur.rowcount == 1
+
+    def mark_publication_dirty(self, lock_key: str) -> None:
+        """Ask the next holder of ``lock_key`` to re-apply everything it publishes."""
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO auto_review_publication_locks (lock_key, holder, expires_at) "
+                "VALUES (?, '', 0) ON CONFLICT (lock_key) DO NOTHING",
+                ("verify:" + lock_key,),
+            )
+
+    def take_publication_dirty(self, lock_key: str) -> bool:
+        with self._cursor() as cur:
+            cur.execute(
+                "DELETE FROM auto_review_publication_locks WHERE lock_key = ?",
+                ("verify:" + lock_key,),
+            )
+            return cur.rowcount == 1
+
+    def dirty_publications(self, limit: int = 20) -> list[str]:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT lock_key FROM auto_review_publication_locks "
+                f"WHERE lock_key LIKE 'verify:%' ORDER BY lock_key LIMIT {int(limit)}"  # noqa: S608
+            )
+            rows = cur.fetchall()
+        return [str(row[0])[len("verify:") :] for row in rows]
+
     def release_publication_lock(self, lock_key: str, holder: str) -> None:
         with self._cursor() as cur:
             cur.execute(

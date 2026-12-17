@@ -34,6 +34,7 @@ worker's sweep and by any later reply on the finding.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -896,6 +897,16 @@ def _lock_key(owner: str, repo: str, pr_number: int, head_sha: str) -> str:
     return f"dispositions:{owner}/{repo}#{pr_number}@{head_sha}"
 
 
+_LOCK_KEY = re.compile(r"^dispositions:([^/]+)/([^#]+)#(\d+)@([0-9a-f]{40})$")
+
+
+def _parse_lock_key(lock_key: str) -> tuple[str, str, int, str] | None:
+    found = _LOCK_KEY.match(lock_key)
+    if found is None:
+        return None
+    return found.group(1), found.group(2), int(found.group(3)), found.group(4)
+
+
 async def publish_finding(store: Any, provider: Any, pr_info: Any, row: Any) -> list[str]:
     """Publish the resolutions on ``row``'s head; the states of ``row``'s finding."""
     held = await publish_head(store, provider, pr_info, row.head_sha)
@@ -928,11 +939,92 @@ def _state(store: Any, row: Any) -> str:
     return PUBLISHED
 
 
+class LeaseLost(Exception):
+    """Another writer holds the head now; this writer stops publishing."""
+
+
+class _Lease:
+    """One writer's hold on a head's publication lock.
+
+    A heartbeat renews it while the writer runs. Every GitHub call goes
+    through ``call``: it checks the hold first, keeps the hold until the call
+    really finishes (a cancelled writer still waits for its in-flight request,
+    which ``asyncio.to_thread`` cannot stop), and checks the hold again after.
+    A call that finished after the hold was lost may have overwritten a newer
+    writer's result, so the head is marked for the next holder to re-apply
+    everything from the stored resolutions.
+    """
+
+    def __init__(self, store: Any, key: str, holder: str) -> None:
+        self.store = store
+        self.key = key
+        self.holder = holder
+        self.lost = False
+        self._beat: Any = None
+
+    def renew(self) -> bool:
+        if not self.lost and not self.store.renew_publication_lock(
+            self.key, self.holder, LOCK_SECONDS
+        ):
+            self.lost = True
+        return not self.lost
+
+    async def _heartbeat(self) -> None:
+        import asyncio
+
+        while self.renew():
+            await asyncio.sleep(LOCK_SECONDS / 4)
+
+    def start(self) -> None:
+        import asyncio
+
+        self._beat = asyncio.ensure_future(self._heartbeat())
+
+    async def stop(self) -> None:
+        import asyncio
+
+        if self._beat is not None:
+            self._beat.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._beat
+        self.store.release_publication_lock(self.key, self.holder)
+
+    async def call(self, operation: Any) -> Any:
+        """Run one GitHub call (a coroutine) under the hold."""
+        import asyncio
+
+        if not self.renew():
+            operation.close()
+            raise LeaseLost(self.key)
+        task = asyncio.ensure_future(operation)
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Keep the hold until the request has really finished.
+            with contextlib.suppress(BaseException):
+                await task
+            self._after()
+            raise
+        except BaseException:
+            self._after()
+            raise
+        self._after()
+        if self.lost:
+            raise LeaseLost(self.key)
+        return result
+
+    def _after(self) -> None:
+        if not self.renew():
+            # The write may have landed over a newer writer's result.
+            self.store.mark_publication_dirty(self.key)
+
+
 async def publish_head(store: Any, provider: Any, pr_info: Any, head_sha: str) -> bool:
     """Bring GitHub in line with every resolution on ``head_sha``. Idempotent.
 
-    False when another writer holds the head; its unpublished rows are then
-    scheduled for the sweep.
+    False when another writer holds the head (its unpublished rows are then
+    scheduled for the sweep) or this writer lost its hold mid-way (the head is
+    then marked for a full re-apply).
     """
     import asyncio
     import uuid
@@ -947,14 +1039,21 @@ async def publish_head(store: Any, provider: Any, pr_info: Any, head_sha: str) -
             return False
         await asyncio.sleep(LOCK_POLL_SECONDS)
         waited += LOCK_POLL_SECONDS
+    lease = _Lease(store, key, holder)
+    lease.start()
     try:
-        await _publish_badges(store, provider, pr_info, head_sha)
-        if not await refresh_gate_status(store, provider, pr_info, head_sha):
+        # A writer that lost its hold mid-write asked for everything again.
+        full = store.take_publication_dirty(key)
+        await _publish_badges(store, provider, pr_info, head_sha, lease, full=full)
+        if not await refresh_gate_status(store, provider, pr_info, head_sha, lease):
             for r in _unpublished(store, pr_info, head_sha):
                 store.defer_publication(r.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
         return True
+    except LeaseLost:
+        logger.warning("publication of %s lost its hold; it is re-applied", key)
+        return False
     finally:
-        store.release_publication_lock(key, holder)
+        await lease.stop()
 
 
 def _unpublished(store: Any, pr_info: Any, head_sha: str) -> list[Any]:
@@ -966,21 +1065,27 @@ def _unpublished(store: Any, pr_info: Any, head_sha: str) -> list[Any]:
     ]
 
 
-async def _publish_badges(store: Any, provider: Any, pr_info: Any, head_sha: str) -> None:
-    """Show each resolved finding's badge on GitHub. Call only under the head lock."""
+async def _publish_badges(
+    store: Any, provider: Any, pr_info: Any, head_sha: str, lease: _Lease, *, full: bool = False
+) -> None:
+    """Show each resolved finding's badge on GitHub. ``full`` re-applies published ones too."""
     rows = [
         r
         for r in store.dispositions_for_head(pr_info.owner, pr_info.repo, pr_info.number, head_sha)
-        if r.status == STATUS_RESOLVED and not r.comment_synced
+        if r.status == STATUS_RESOLVED and (full or not r.comment_synced)
     ]
     in_bodies: dict[int, list[Any]] = {}
     for row in rows:
         if row.comment_id:
             try:
-                await provider.update_review_comment(
-                    pr_info, row.comment_id, resolved_body(row.body, row.decision_id)
+                await lease.call(
+                    provider.update_review_comment(
+                        pr_info, row.comment_id, resolved_body(row.body, row.decision_id)
+                    )
                 )
                 store.mark_comment_synced(row.id)
+            except LeaseLost:
+                raise
             except Exception:
                 logger.warning("could not mark finding %s resolved", row.finding_key, exc_info=True)
                 store.defer_publication(row.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
@@ -990,11 +1095,11 @@ async def _publish_badges(store: Any, provider: Any, pr_info: Any, head_sha: str
             # A review-API finding has nothing posted to change.
             store.mark_comment_synced(row.id)
     for review_id, body_rows in in_bodies.items():
-        await _publish_review_body(store, provider, pr_info, review_id, body_rows)
+        await _publish_review_body(store, provider, pr_info, review_id, body_rows, lease)
 
 
 async def _publish_review_body(
-    store: Any, provider: Any, pr_info: Any, review_id: int, rows: list[Any]
+    store: Any, provider: Any, pr_info: Any, review_id: int, rows: list[Any], lease: _Lease
 ) -> None:
     """Rewrite one review body from GitHub's current text, then read it back.
 
@@ -1011,15 +1116,17 @@ async def _publish_review_body(
         if r.review_id == review_id and r.comment_id == 0 and r.status == STATUS_RESOLVED
     ]
     try:
-        current = await provider.get_review_body(pr_info, review_id)
+        current = await lease.call(provider.get_review_body(pr_info, review_id))
         wanted = current
         for r in resolved_rows:
             done = resolved_body(r.body, r.decision_id)
             if r.body and r.body in wanted and done not in wanted:
                 wanted = wanted.replace(r.body, done, 1)
         if wanted != current:
-            await provider.update_review(pr_info, review_id, wanted)
-        shown = await provider.get_review_body(pr_info, review_id)
+            await lease.call(provider.update_review(pr_info, review_id, wanted))
+        shown = await lease.call(provider.get_review_body(pr_info, review_id))
+    except LeaseLost:
+        raise
     except Exception:
         logger.warning("could not update review %s", review_id, exc_info=True)
         shown = ""
@@ -1053,8 +1160,10 @@ def _current_gate_rows(store: Any, pr_info: Any, head_sha: str) -> list[Any]:
     return [r for r in rows if r.review_id == current]
 
 
-async def refresh_gate_status(store: Any, provider: Any, pr_info: Any, head_sha: str) -> bool:
-    """Recompute the gate commit status for ``head_sha``. Call only under the head lock.
+async def refresh_gate_status(
+    store: Any, provider: Any, pr_info: Any, head_sha: str, lease: _Lease
+) -> bool:
+    """Recompute the gate commit status for ``head_sha`` under ``lease``.
 
     Counts come from the head's current gate review. A finding counts as
     cleared only once its badge shows it. True when the status is current
@@ -1075,7 +1184,11 @@ async def refresh_gate_status(store: Any, provider: Any, pr_info: Any, head_sha:
             else "No blockers"
         )
         try:
-            await post(pr_info, head_sha, state, description, GATE_STATUS_CONTEXT, pr_info.url)
+            await lease.call(
+                post(pr_info, head_sha, state, description, GATE_STATUS_CONTEXT, pr_info.url)
+            )
+        except LeaseLost:
+            raise
         except Exception as exc:
             logger.warning("gate commit status not refreshed: %s", exc)
             return False
@@ -1100,6 +1213,19 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
     heads: dict[tuple[str, str, int, str], Any] = {}
     for row in rows:
         heads.setdefault((row.owner, row.repo, row.pr_number, row.head_sha), row)
+    # Heads a writer marked after it lost its hold mid-write.
+    try:
+        dirty = store.dirty_publications(limit=limit)
+    except Exception:
+        dirty = []
+    for lock_key in dirty:
+        parsed = _parse_lock_key(lock_key)
+        if parsed is None:
+            continue
+        owner, repo, number, head = parsed
+        any_row = next(iter(store.dispositions_for_head(owner, repo, number, head)), None)
+        if any_row is not None:
+            heads.setdefault((owner, repo, number, head), any_row)
     published = 0
     for (owner, repo, number, head), row in heads.items():
         try:

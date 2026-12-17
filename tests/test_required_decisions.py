@@ -1109,7 +1109,8 @@ class _SlowGitHub(_GitHub):
         self.release = __import__("asyncio").Event()
 
     async def _pause(self, name: str) -> None:
-        if name == self.hold and not self.release.is_set():
+        # Only the first held call waits; later writers go straight through.
+        if name == self.hold and not self.release.is_set() and not self.entered.is_set():
             self.entered.set()
             await self.release.wait()
 
@@ -1245,3 +1246,134 @@ async def test_gate_counts_come_from_the_current_gate_review(
     )
     await _accept(store, github)
     assert github.statuses[-1] == (HEAD, "success", "No blockers")
+
+
+# ── A lapsed or cancelled hold never leaves a stale write standing ──
+
+
+class _Clock:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import time as real
+
+        self.offset = 0.0
+        self._time = real.time
+        monkeypatch.setattr("mira.auto_review.store.time.time", self.now)
+
+    def now(self) -> float:
+        return self._time() + self.offset
+
+
+async def test_a_body_write_landing_after_its_lease_lapsed_is_repaired(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    monkeypatch.setattr(rd, "LOCK_WAIT_SECONDS", 0.0)
+    clock = _Clock(monkeypatch)
+    store = AutoReviewStore(db)
+    github = _SlowGitHub("update_review")
+    await _post_body_only(store, github, _body_only_pair_and_a_blocker(), HEAD)
+    a, b = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    seat, registry = _Seat([_approved()]), _Registry(_record())
+    # A computes a body with only its own finding resolved, and its write stalls.
+    first = asyncio.create_task(
+        rd.handle_pr_comment(
+            store, github, _pr(), _cite(f"{a.finding_key}@{HEAD}"), llm=seat, registry=registry
+        )
+    )
+    await github.entered.wait()
+    # A's lease lapses while the write is in flight; B takes the head over.
+    clock.offset = rd.LOCK_SECONDS + 5
+    await rd.handle_pr_comment(
+        store, github, _pr(), _cite(f"{b.finding_key}@{HEAD}"), llm=seat, registry=registry
+    )
+    assert github.reviews[900].count(rd.RESOLVED_BADGE) == 2
+    # A's stale write now lands over B's correct body.
+    github.release.set()
+    await first
+    assert github.reviews[900].count(rd.RESOLVED_BADGE) == 1
+    # A saw it lost the head, so the head is marked for a full re-apply.
+    assert store.dirty_publications() == [rd._lock_key(OWNER, REPO, NUMBER, HEAD)]
+    await rd.reconcile_resolutions(store, lambda installation_id: github)
+    body = github.reviews[900]
+    assert body.count(rd.RESOLVED_BADGE) == 2
+    assert _BLOCKER_BADGE in body  # the unrelated Blocker stays in force
+    assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
+    rows = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    assert all(r.comment_synced and r.status_synced for r in rows)
+    assert store.dirty_publications() == []
+
+
+async def test_a_status_post_landing_after_its_lease_lapsed_is_repaired(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    monkeypatch.setattr(rd, "LOCK_WAIT_SECONDS", 0.0)
+    clock = _Clock(monkeypatch)
+    store = AutoReviewStore(db)
+    github = _SlowGitHub("post_commit_status")
+    github.release.set()  # the review's own first status is not held
+    await _post(store, github, _result(_finding(), _finding(path="app/other.py", line=51)))
+    github.release.clear()
+    a, b = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    # A computes "1 blocker" and its status post stalls.
+    first = asyncio.create_task(_accept(store, github, a.comment_id))
+    await github.entered.wait()
+    clock.offset = rd.LOCK_SECONDS + 5
+    # B takes the head over and posts the newer, correct status.
+    await _accept(store, github, b.comment_id)
+    assert github.statuses[-1] == (HEAD, "success", "No blockers")
+    github.release.set()
+    await first
+    # A's older post landed last; A marked the head for a re-apply.
+    assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
+    assert store.dirty_publications()
+    await rd.reconcile_resolutions(store, lambda installation_id: github)
+    assert github.statuses[-1] == (HEAD, "success", "No blockers")
+    assert all(
+        r.comment_synced and r.status_synced
+        for r in store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    )
+
+
+async def test_a_cancelled_writer_keeps_the_head_until_its_write_finishes(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    monkeypatch.setattr(rd, "LOCK_WAIT_SECONDS", 0.0)
+    store = AutoReviewStore(db)
+    github = _SlowGitHub("update_review")
+    await _post_body_only(store, github, _body_only_pair_and_a_blocker(), HEAD)
+    a, b = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    seat, registry = _Seat([_approved()]), _Registry(_record())
+    first = asyncio.create_task(
+        rd.handle_pr_comment(
+            store, github, _pr(), _cite(f"{a.finding_key}@{HEAD}"), llm=seat, registry=registry
+        )
+    )
+    await github.entered.wait()
+    first.cancel()
+    await asyncio.sleep(0)
+    # The cancelled writer still holds the head while its request runs.
+    await rd.handle_pr_comment(
+        store, github, _pr(), _cite(f"{b.finding_key}@{HEAD}"), llm=seat, registry=registry
+    )
+    assert "being published" in github.pr_comments[-1]
+    assert github.reviews[900].count(rd.RESOLVED_BADGE) == 0
+    github.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    # Its write landed while it held the head, so nothing needs repair...
+    assert store.dirty_publications() == []
+    assert github.reviews[900].count(rd.RESOLVED_BADGE) == 1
+    # ...and the head is free: the sweep publishes the rest from GitHub's text.
+    await _due_sweep(store, github, monkeypatch)
+    body = github.reviews[900]
+    assert body.count(rd.RESOLVED_BADGE) == 2
+    assert _BLOCKER_BADGE in body
+    assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
