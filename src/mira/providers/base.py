@@ -98,8 +98,14 @@ class BaseProvider(abc.ABC):
         """Fetch file content at a specific ref."""
         return ""
 
-    async def get_default_branch_file(self, pr_info: PRInfo, path: str) -> str | None:
-        """Read a file on the base repository's default branch."""
+    async def get_default_branch_file(
+        self, pr_info: PRInfo, path: str, *, ref: str | None = None
+    ) -> str | None:
+        """Read a file on the base repository's default branch, at ``ref`` if given.
+
+        ``ref`` is a default-branch commit the server pinned, never a pull
+        request ref. None when the file does not exist.
+        """
         return None
 
     async def get_review_base_file(self, pr_info: PRInfo, path: str, ref: str) -> str:

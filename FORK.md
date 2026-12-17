@@ -870,3 +870,50 @@ Fork-owned, with no upstream drift:
 - `scripts/bench_work_page.py` (new): times the Work page reads on a synthetic
   database.
 - `tests/test_work_edit_and_speed.py` (new).
+
+## Repository rules from Git (HAI-15772)
+
+Reviews use the `AGENTS.md` rules merged on each repository's default branch,
+and the Rules page browses them read-only. Dashboard rules are frozen and keep
+applying until a repository's Git rules cover every one at whole-repository
+scope; then that repository is Git-only for good. The contract is in
+`docs/repository-rules.md`.
+
+Fork-owned, inside the `registry` package:
+
+- `src/mira/registry/repo_rules/` (new): `resolve.py` (pure resolver: scope,
+  link classification, caps, gaps, prompt blocks), `mirror.py` (snapshots,
+  freshness, hourly and push sync), `inventory.py` (scoped equivalence and the
+  Git-only latch), `review.py` (one pinned revision per review and the engine's
+  hooks);
+- `src/mira/registry/__init__.py`: `run_jobs` starts the hourly rule sync;
+- `src/mira/registry/realization.py`: a push webhook syncs that repository's
+  rules, with or without a registry;
+- `src/mira/core/repository_checks.py`: the rule pack is read at the pinned
+  revision;
+- `src/mira/review_api/snapshot.py`, `src/mira/review_publish.py`,
+  `src/mira/auto_review/result_codec.py`: pinned pack reads, and the rules note
+  on the posted review.
+
+Dashboard pages and their storage:
+
+- `src/mira/dashboard/db.py`: table `repository_rule_sources` and its methods;
+- `src/mira/dashboard/routers/rules.py`: `GET /api/rules/repositories[/…]`;
+  dashboard rule and review-context writes return 410;
+- `ui/mira/src/pages/rules.tsx` (rewritten, read-only), `rules.test.tsx`
+  (new), `repo-detail.tsx` (review context read-only), `lib/api/rules.ts`,
+  `lib/api/repos.ts`, `lib/api/types.ts`.
+
+Upstream files touched, and why:
+
+- `src/mira/core/engine.py`: 9 call sites into `repo_rules.review` (pin the
+  revision, per-chunk and critic rule blocks, pinned pack read, dashboard rules
+  off once Git-only, the rules note). The registry test's cap moves to 648.
+- `src/mira/models.py`: `ReviewResult.rules_section`.
+- `src/mira/providers/base.py`, `github.py`: `get_default_branch_file` takes
+  an optional pinned `ref`.
+
+Tests: `tests/test_rules_resolve.py`, `test_rules_mirror.py`,
+`test_rules_inventory.py`, `test_rules_review.py`, `test_rules_api.py` (new);
+`test_api_routes.py`, `test_nested_repo_rules.py`,
+`test_app_database_backends.py`, `test_decision_registry.py` (cap).

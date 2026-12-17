@@ -158,6 +158,8 @@ def render_review(
     parts = [options.heading]
     if result.decisions_section:
         parts.append(result.decisions_section)
+    if result.rules_section:
+        parts.append(result.rules_section)
     summary = _summary(result)
     if summary:
         parts.append(summary)

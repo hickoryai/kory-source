@@ -71,6 +71,7 @@ from mira.models import (
 )
 from mira.providers.base import BaseProvider
 from mira.registry.prompt import SEARCH_DECISIONS_TOOL, apply_registry, finish_registry
+from mira.registry.repo_rules.review import for_engine as pin_repository_rules
 
 # Moved to the publish route; the name stays importable from here.
 from mira.review_publish import (  # noqa: F401
@@ -959,7 +960,7 @@ class ReviewEngine:
                         token_budget=self.config.review.context_token_budget,
                         source_fetcher=source_fetcher,
                     )
-                    doc_context = store.get_all_review_context_text()
+                    doc_context = review_rules.dashboard_text(store.get_all_review_context_text())
                     if doc_context:
                         ctx = ctx + "\n\n" + doc_context
 
@@ -1052,6 +1053,8 @@ class ReviewEngine:
                 logger.debug("File history fetch failed: %s", exc)
                 return {}
 
+        review_rules = await pin_repository_rules(self)  # one default-branch revision
+        team_conventions = review_rules.conventions(team_conventions)
         code_context_block, file_history = await _asyncio.gather(
             _build_context(),
             _fetch_file_history(),
@@ -1076,7 +1079,7 @@ class ReviewEngine:
 
                 learned_rules = _rules_store.get_learned_rules_text()
 
-                for ctx in _rules_store.list_review_context():
+                for ctx in review_rules.dashboard(_rules_store.list_review_context()):
                     custom_rules.append({"title": ctx.title, "content": ctx.content})
 
                 _rules_store.close()
@@ -1084,7 +1087,7 @@ class ReviewEngine:
                 try:
                     from mira.dashboard.api import _app_db
 
-                    if _app_db is not None:
+                    if _app_db is not None and not review_rules.git_only:
                         for rule_text in _app_db.get_global_rules_text():
                             parts = rule_text.split(": ", 1)
                             title = parts[0] if len(parts) > 1 else "Global Rule"
@@ -1133,7 +1136,7 @@ class ReviewEngine:
                         existing_comments=base_existing or None,
                         code_context=code_context_block,
                         learned_rules=learned_rules or None,
-                        custom_rules=custom_rules or None,
+                        custom_rules=review_rules.with_blocks(custom_rules, chunk.files) or None,
                         file_history=chunk_history or None,
                         review_round=review_round,
                         resolved_threads=resolved_threads,
@@ -1349,6 +1352,7 @@ class ReviewEngine:
                 pr_description,
                 incremental=incremental,
                 audit=audit,
+                revision=review_rules.pin,
             ),
         )
 
@@ -1430,7 +1434,8 @@ class ReviewEngine:
                     self.llm,
                     final_comments,
                     learned_rules=learned_rules or None,
-                    custom_rules=(custom_rules + repository_rules) or None,
+                    custom_rules=review_rules.with_blocks(custom_rules + repository_rules, filtered)
+                    or None,
                     indexing_llm=self.indexing_llm,
                     diff_files=critique_files,
                     audit=audit,
@@ -1504,4 +1509,5 @@ class ReviewEngine:
             skipped_paths=skipped_paths_only,
             total_paths=all_paths,
             audit=audit,
+            rules_section=review_rules.finish(audit, filtered, patch.files),
         )
