@@ -149,6 +149,8 @@ class ReviewComment:
     # never a note. ``decision_id`` is the earlier decision it departs from.
     decision_required: bool = False
     decision_id: str = ""
+    # The finding id of a required finding, fixed before it is anchored.
+    decision_key: str = ""
 
 
 def _format_stats_breakdown(stats: dict[Severity, int]) -> str:

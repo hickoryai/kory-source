@@ -390,6 +390,8 @@ def _record_required(
             head_sha=head_sha,
             base_sha=existing.base_sha or pr_info.base_sha or "",
             role=role,
+            installation_id=int(existing.installation_id or 0),
+            bot_name=_publish_options(head_sha, role, None).bot_name,
         )
     except Exception:
         logger.warning("auto review: required-decision findings not recorded", exc_info=True)

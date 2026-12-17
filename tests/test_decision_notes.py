@@ -429,6 +429,9 @@ def test_review_prompt_keeps_decision_mechanics_out_of_human_attention() -> None
         )
     ]
     system = build_review_prompt(files, MiraConfig())[0]["content"]
-    assert "Never use `HUMAN ATTENTION:` about how the reviewer itself sorts or prints" in system
+    assert (
+        "Never use `HUMAN ATTENTION:` or `decision_required` about how the reviewer itself "
+        "sorts or prints" in system
+    )
     schema = json.dumps(SUBMIT_REVIEW_TOOL)
-    assert "Never use it about how the reviewer sorts or prints decisions" in schema
+    assert "Never use either about how the reviewer sorts or" in schema

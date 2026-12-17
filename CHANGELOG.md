@@ -17,7 +17,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   review-mode rules from the pull request's base, resolves it for that head and
   refreshes the gate status. Review API findings carry `decision_required` and
   `disposition`, and jobs list `required_decisions`. Table
-  `auto_review_dispositions`. See FORK.md, HAI-15823.
+  `auto_review_dispositions`. See FORK.md.
 
 - **Reviews use the rules merged in Git, and the Rules page browses them.**
   Each review applies the root `AGENTS.md`, every `AGENTS.md` in a folder above

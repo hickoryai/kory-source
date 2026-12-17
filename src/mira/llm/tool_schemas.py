@@ -57,14 +57,15 @@ SUBMIT_REVIEW_TOOL = {
                                     "Imperative fix instructions for the LLM that will apply them. "
                                     "Name the file and line, the expected behavior, and one way to "
                                     "verify. No courtesy prose. No triple-backtick fences. If a "
-                                    "human must decide (product behavior, a risky migration, "
-                                    "security policy, or ambiguous intent), start with a line "
-                                    "'HUMAN ATTENTION:'. Never use it about how the reviewer "
-                                    "sorts or prints decisions (decision rows, verdict names, "
-                                    "the Decisions section); file an ordinary finding instead. "
-                                    "Never ask a person to choose a cap or a limit. A finding "
-                                    "that cannot proceed without a person's decision sets "
-                                    "decision_required instead."
+                                    "person must decide before merge (product behavior, a risky "
+                                    "migration, security policy, or ambiguous intent), set "
+                                    "decision_required and say what must be decided; never "
+                                    "label it 'HUMAN ATTENTION:'. Start with a line "
+                                    "'HUMAN ATTENTION:' only for information that does not "
+                                    "block. Never use either about how the reviewer sorts or "
+                                    "prints decisions (decision rows, verdict names, the "
+                                    "Decisions section); file an ordinary finding instead. "
+                                    "Never ask a person to choose a cap or a limit."
                                 ),
                             },
                             "decision_required": {
@@ -89,8 +90,9 @@ SUBMIT_REVIEW_TOOL = {
                                 "type": ["string", "null"],
                                 "description": (
                                     "The same fix as one plain-text paragraph: file, line, "
-                                    "expected behavior, and how to verify. Start with "
-                                    "'HUMAN ATTENTION:' when a human must decide."
+                                    "expected behavior, and how to verify. With "
+                                    "decision_required, say what a person must decide and "
+                                    "that the agent must not change it until then."
                                 ),
                             },
                         },

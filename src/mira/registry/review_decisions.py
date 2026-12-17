@@ -212,6 +212,15 @@ _SUBMIT_TOOL: dict[str, Any] = {
                                 "type": "string",
                                 "description": "path:line of the change in this diff, if one.",
                             },
+                            "confidence": {
+                                "type": "number",
+                                "minimum": 0.0,
+                                "maximum": 1.0,
+                                "description": (
+                                    "How certain you are of this row's verdict, from 0 to 1. "
+                                    "A contradicted row becomes a Blocker at this confidence."
+                                ),
+                            },
                         },
                     },
                 },
@@ -970,12 +979,14 @@ def required_comments(payload: Any) -> list[ReviewComment]:
                         "Follow the earlier decision, or have a person decide to change it.",
                     ]
                 ),
+                # The reviewer's own confidence. None given is 0, shown as
+                # "not given"; a value is never made up.
                 confidence=(
                     float(confidence)
                     if isinstance(confidence, int | float)
                     and not isinstance(confidence, bool)
                     and 0 <= confidence <= 1
-                    else 0.9
+                    else 0.0
                 ),
                 source_pass="decisions",
                 decision_required=True,

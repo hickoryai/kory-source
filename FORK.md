@@ -923,27 +923,41 @@ Tests: `tests/test_rules_resolve.py`, `test_rules_mirror.py`,
 A finding that cannot proceed without a person's decision is a Blocker. The
 reviewer marks it with `decision_required` on `submit_review`; a decision row
 judged `contradicted-without-approval` (with no human approval) becomes one
-too. Both take one path: a Blocker at the reviewer's own confidence, never
+too, at the confidence the reviewer gave that row (none given is shown as
+"not given", never made up). A repository-check rule that calls for a
+person's decision is marked the same way. All take one path: a Blocker never
 turned into a HUMAN ATTENTION note and never dropped by the noise filter, the
 dedupe or the critic. Its posted text never opens a line with
-`HUMAN ATTENTION:`, a legacy decision-row title or the FYI line. One with no
-diff line is posted on the nearest changed line of its file, else the first
-changed line of the diff, and names its true place. Informational HUMAN
-ATTENTION notes, ordinary findings and new-behavior rows are unchanged. This
-reverses the HAI-15152 rule that decision rows never block.
+`HUMAN ATTENTION:`, a legacy decision-row title or the FYI line, and it shows
+its finding id and the reviewer's confidence. The reviewer prompt, the
+security and repository-check prompts and the tool schema say the same
+thing: HUMAN ATTENTION is information that does not block;
+`decision_required` is the only way to say a person must decide before
+merge. One with no diff line is posted on the nearest changed line of its
+file, else the first changed line of the diff, and names its true place.
+Informational notes, ordinary findings and new-behavior rows are unchanged.
+This reverses the HAI-15152 rule that decision rows never block.
 
-Each required finding has a disposition bound to the reviewed head: `open`
-(it departs from a recorded decision), `needs_owner` (no decision covers it)
-or `resolved_by_decision` with the decision id. A reply on the finding that
-tags the reviewer with a decision id and a reason is judged under the existing
-standard: a live record (`recorded`) a person made (`authority/1`
-`explicit_human`; an agent's record never approves), judged by the review-mode
-rules read from the pull request's base as `changed-with-approval` with human
-approval (never guessed), with a literal quote of the record
-(`conflicts._quotes_statement`). An accepted citation records the resolution,
-replies, replaces that one comment's Blocker badge, and recomputes the gate
-commit status from the findings left. Anything else replies why and the
-Blocker stays. A new head starts again.
+Each required finding has a finding id fixed before anchoring (two findings
+on one line stay distinct; an exact duplicate gets a derived id) and a
+disposition bound to the reviewed head: `open`, `needs_owner` or
+`resolved_by_decision` with the decision id. Every posted one is recorded,
+inline (by comment id) or in the review body (by review id), and so is every
+review-API job's. A citation is a reply on the inline comment, or a pull
+request comment naming the finding id, that tags the reviewer with a decision
+id and a reason. It is judged under the existing standard: a live record a
+person made (`authority/1` `explicit_human`; an agent's record never
+approves), judged by the review-mode rules read from the base as
+`changed-with-approval` with human approval (never guessed), with a literal
+quote of the record. If it is accepted, the finding is resolved on that head,
+in every role's record of it. Then it is published in order: the finding's
+badge (its comment, or its text in the review body), then the gate commit
+status. The status counts a finding as cleared only once its badge shows it.
+A failed step is retried by the auto-review worker's sweep (with backoff) and
+by any later reply on the finding. The review API applies accepted
+resolutions on the exact head when a job is read, and `mira review-gate --job`
+re-reads a finished job; a resolved finding stops counting, and any other
+Blocker still does.
 
 Storage is one table, `auto_review_dispositions`, created idempotently by
 `AutoReviewStore` like its other tables: `auto_review_requests` keeps one row
@@ -958,24 +972,31 @@ raise the posted review's confidence score.
 
 Fork-owned: `src/mira/registry/required_decisions.py` (new),
 `src/mira/registry/review_decisions.py` (contradicted rows become required
-findings; `file_anchor` in the row schema), `src/mira/core/attention.py`,
-`src/mira/core/review_finish.py`, `src/mira/auto_review/poster.py` and
-`store.py`, `src/mira/review_api/runner.py` and `gate_client.py`,
-`tests/test_required_decisions.py` (new).
+findings; `file_anchor` and `confidence` in the row schema),
+`src/mira/core/attention.py`, `src/mira/core/review_finish.py`,
+`src/mira/core/repository_checks.py`, `src/mira/auto_review/poster.py`,
+`store.py` and `runner.py` (the resolution sweep),
+`src/mira/review_api/runner.py` and `gate_client.py`,
+`src/mira/dashboard/routers/reviews.py`, `src/mira/cli.py`
+(`review-gate --job`), `tests/test_required_decisions.py` (new).
 
 Upstream files touched, and why:
 
-- `src/mira/models.py`: `ReviewComment.decision_required` and `decision_id`.
-- `src/mira/llm/tool_schemas.py`, `src/mira/llm/prompts/templates/review.jinja2`:
-  the reviewer can mark a finding `decision_required`.
+- `src/mira/models.py`: `ReviewComment.decision_required`, `decision_id` and
+  `decision_key`.
+- `src/mira/llm/tool_schemas.py`, `src/mira/llm/prompts/templates/review.jinja2`,
+  `security_review.jinja2`, `repository_checks.jinja2`: the reviewer marks a
+  finding `decision_required`; HUMAN ATTENTION is information only.
 - `src/mira/llm/response_parser.py`: a required finding is kept whatever its
   place; `finish_review` anchors it.
 - `src/mira/core/engine.py`: one import and two lines keep required findings
   out of the noise filter, dedupe and critic. The registry test's cap moves to
   651.
 - `src/mira/providers/formatting.py`: a required finding prints the Blocker
-  badge and how to clear it, never the information-note line.
-- `src/mira/providers/github.py`: `update_review_comment`.
+  badge, its finding id, confidence and how to clear it, never the
+  information-note line.
+- `src/mira/providers/github.py`: `update_review_comment` and `update_review`.
 - `src/mira/platforms/github/webhook.py`: a reply on a recorded required
-  finding goes to the citation judge instead of reject or free-form reply; a
-  coding agent's bot may send one.
+  finding, or a pull request comment naming a recorded finding id, goes to the
+  citation judge instead of reject, free-form reply or a command; a coding
+  agent's bot may send one.

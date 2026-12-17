@@ -34,7 +34,13 @@ from typing import Any
 from mira.core.review_finish import finish_review
 from mira.exceptions import LLMError, MiraError
 from mira.legacy_names import is_kory_provider
-from mira.registry.required_decisions import dispositions, initial_status
+from mira.registry.required_decisions import (
+    disposition_store,
+    dispositions,
+    finding_key,
+    initial_status,
+    record_job,
+)
 from mira.registry.uncited import advisory_findings
 from mira.review_api.snapshot import (
     FrozenSnapshot,
@@ -339,6 +345,18 @@ def _team_conventions(owner: str, repo: str) -> str:
         return ""
 
 
+def _record_required(snapshot: FrozenSnapshot, result: Any) -> None:
+    """Record the job's required findings so a citation can settle them. Never raises."""
+    if not any(c.decision_required for c in result.comments):
+        return
+    try:
+        store = disposition_store()
+        if store is not None:
+            record_job(store, snapshot.meta, result)
+    except Exception:
+        logger.warning("review job: required findings not recorded", exc_info=True)
+
+
 def _finding(index: int, c: Any) -> dict[str, Any]:
     keep = is_ci_config_path(c.path)
     suggestion = c.suggestion
@@ -361,6 +379,9 @@ def _finding(index: int, c: Any) -> dict[str, Any]:
         # A person must decide it before merge: open or needs_owner.
         "decision_required": bool(c.decision_required),
         "disposition": initial_status(c) if c.decision_required else None,
+        # The finding id a citation names, and the decision that settled it.
+        "decision_key": finding_key(c) if c.decision_required else None,
+        "decision_id": None,
     }
 
 
@@ -493,6 +514,7 @@ async def run_job(
         # The same finishing step every posted review takes, after the last
         # change to the findings.
         finish_review(result, snapshot.diff_text)
+        _record_required(snapshot, result)
         findings = [
             item
             for item in (_finding(i, c) for i, c in enumerate(result.comments))

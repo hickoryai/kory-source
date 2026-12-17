@@ -146,6 +146,8 @@ CREATE TABLE IF NOT EXISTS auto_review_dispositions (
     role TEXT NOT NULL,
     finding_key TEXT NOT NULL,
     comment_id BIGINT NOT NULL DEFAULT 0,
+    review_id BIGINT NOT NULL DEFAULT 0,
+    installation_id BIGINT NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     earlier_decision_id TEXT NOT NULL DEFAULT '',
     decision_id TEXT NOT NULL DEFAULT '',
@@ -154,6 +156,10 @@ CREATE TABLE IF NOT EXISTS auto_review_dispositions (
     finding_json TEXT NOT NULL DEFAULT '',
     gate_blockers INTEGER NOT NULL DEFAULT 0,
     gate_warnings INTEGER NOT NULL DEFAULT 0,
+    comment_synced INTEGER NOT NULL DEFAULT 0,
+    status_synced INTEGER NOT NULL DEFAULT 0,
+    publish_attempts INTEGER NOT NULL DEFAULT 0,
+    publish_retry_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     created_at DOUBLE PRECISION NOT NULL,
     updated_at DOUBLE PRECISION NOT NULL,
     UNIQUE (owner, repo, pr_number, head_sha, role, finding_key)
@@ -232,8 +238,9 @@ class AutoReviewRequest:
 
 _DISPOSITION_COLUMNS = (
     "id, owner, repo, pr_number, head_sha, base_sha, role, finding_key, comment_id, "
-    "status, earlier_decision_id, decision_id, reason, body, finding_json, "
-    "gate_blockers, gate_warnings, created_at, updated_at"
+    "review_id, installation_id, status, earlier_decision_id, decision_id, reason, body, "
+    "finding_json, gate_blockers, gate_warnings, comment_synced, status_synced, "
+    "publish_attempts, publish_retry_at, created_at, updated_at"
 )
 
 
@@ -242,9 +249,14 @@ class Disposition:
     """One required-decision finding on one reviewed head.
 
     ``status`` is ``open``, ``needs_owner`` or ``resolved_by_decision``.
-    ``body`` is the comment as posted, so a resolution edits only its badge.
-    ``gate_blockers`` and ``gate_warnings`` are the posted review's counts,
-    so the gate status can be recomputed from the findings left.
+    ``finding_key`` is the finding id. ``comment_id`` is its inline comment,
+    or 0 when it sits in the body of review ``review_id`` (or, for a
+    review-API job, nowhere on GitHub). ``body`` is its text as posted, so a
+    resolution edits only its badge. ``gate_blockers`` and ``gate_warnings``
+    are the posted review's counts, so the gate status can be recomputed from
+    the findings left. ``comment_synced`` and ``status_synced`` say which
+    steps of publishing a resolution are done; ``publish_retry_at`` is when
+    the sweep tries the rest again.
     """
 
     id: str
@@ -256,6 +268,8 @@ class Disposition:
     role: str
     finding_key: str
     comment_id: int
+    review_id: int
+    installation_id: int
     status: str
     earlier_decision_id: str
     decision_id: str
@@ -264,6 +278,10 @@ class Disposition:
     finding_json: str
     gate_blockers: int
     gate_warnings: int
+    comment_synced: int
+    status_synced: int
+    publish_attempts: int
+    publish_retry_at: float
     created_at: float
     updated_at: float
 
@@ -1475,21 +1493,23 @@ class AutoReviewStore:
         base_sha: str,
         role: str,
         finding_key: str,
-        comment_id: int,
         status: str,
+        comment_id: int = 0,
+        review_id: int = 0,
+        installation_id: int = 0,
         earlier_decision_id: str = "",
         body: str = "",
         finding_json: str = "",
         gate_blockers: int = 0,
         gate_warnings: int = 0,
     ) -> bool:
-        """Record one posted required finding. A second post of it changes nothing."""
+        """Record one required finding. A second record of it changes nothing."""
         now = time.time()
         with self._cursor() as cur:
             cur.execute(
                 "INSERT INTO auto_review_dispositions "  # noqa: S608
                 f"({_DISPOSITION_COLUMNS}) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?) "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, 0, 0, 0, 0, ?, ?) "
                 "ON CONFLICT (owner, repo, pr_number, head_sha, role, finding_key) DO NOTHING",
                 (
                     "ard_" + uuid.uuid4().hex[:16],
@@ -1501,6 +1521,8 @@ class AutoReviewStore:
                     role,
                     finding_key,
                     int(comment_id),
+                    int(review_id),
+                    int(installation_id),
                     status,
                     earlier_decision_id,
                     body,
@@ -1513,15 +1535,19 @@ class AutoReviewStore:
             )
             return cur.rowcount == 1
 
-    def _dispositions(self, where: str, params: tuple) -> list[Disposition]:
+    def _dispositions(self, where: str, params: tuple, tail: str = "") -> list[Disposition]:
         with self._cursor() as cur:
             cur.execute(
                 f"SELECT {_DISPOSITION_COLUMNS} FROM auto_review_dispositions "  # noqa: S608
-                f"WHERE {where} ORDER BY created_at, id",
+                f"WHERE {where} {tail or 'ORDER BY created_at, id'}",
                 params,
             )
             rows = cur.fetchall()
         return [Disposition(*row) for row in rows]
+
+    def get_disposition(self, disposition_id: str) -> Disposition | None:
+        rows = self._dispositions("id = ?", (disposition_id,))
+        return rows[0] if rows else None
 
     def dispositions_for_head(
         self, owner: str, repo: str, pr_number: int, head_sha: str
@@ -1542,13 +1568,81 @@ class AutoReviewStore:
         )
         return rows[0] if rows else None
 
-    def resolve_disposition(self, disposition_id: str, decision_id: str, reason: str) -> bool:
-        """Mark one finding settled by ``decision_id``. Only an unresolved row moves."""
+    def dispositions_by_key(
+        self, owner: str, repo: str, pr_number: int, finding_key: str
+    ) -> list[Disposition]:
+        """Every record of one finding id on a pull request, newest head first."""
+        return self._dispositions(
+            "owner = ? AND repo = ? AND pr_number = ? AND finding_key = ?",
+            (owner, repo, int(pr_number), finding_key),
+            "ORDER BY created_at DESC, role, id",
+        )
+
+    def resolve_finding(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        finding_key: str,
+        decision_id: str,
+        reason: str,
+    ) -> int:
+        """Settle one finding on one head, every role's record of it. Returns rows moved."""
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE auto_review_dispositions SET status = 'resolved_by_decision', "
                 "decision_id = ?, reason = ?, updated_at = ? "
-                "WHERE id = ? AND status <> 'resolved_by_decision'",
-                (decision_id, reason[:2000], time.time(), disposition_id),
+                "WHERE owner = ? AND repo = ? AND pr_number = ? AND head_sha = ? "
+                "AND finding_key = ? AND status <> 'resolved_by_decision'",
+                (
+                    decision_id,
+                    reason[:2000],
+                    time.time(),
+                    owner,
+                    repo,
+                    int(pr_number),
+                    head_sha,
+                    finding_key,
+                ),
             )
-            return cur.rowcount == 1
+            return int(cur.rowcount)
+
+    def mark_comment_synced(self, disposition_id: str) -> None:
+        self._mark(disposition_id, "comment_synced = 1")
+
+    def mark_status_synced(self, disposition_id: str) -> None:
+        self._mark(disposition_id, "status_synced = 1")
+
+    def _mark(self, disposition_id: str, assignment: str) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                f"UPDATE auto_review_dispositions SET {assignment}, "  # noqa: S608
+                "publish_attempts = 0, publish_retry_at = 0, updated_at = ? WHERE id = ?",
+                (time.time(), disposition_id),
+            )
+
+    def defer_publication(self, disposition_id: str, base: float, cap: float) -> None:
+        """Schedule the sweep's next try, backing off with each failure."""
+        row = self.get_disposition(disposition_id)
+        if row is None:
+            return
+        delay = min(cap, base * 2 ** int(row.publish_attempts))
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_dispositions SET publish_attempts = publish_attempts + 1, "
+                "publish_retry_at = ?, updated_at = ? WHERE id = ?",
+                (now + delay, now, disposition_id),
+            )
+
+    def unpublished_resolutions(
+        self, now: float | None = None, limit: int = 20
+    ) -> list[Disposition]:
+        """Resolved findings whose badge or gate status is not on GitHub yet, now due."""
+        return self._dispositions(
+            "status = 'resolved_by_decision' AND publish_retry_at <= ? "
+            "AND (comment_synced = 0 OR (role = 'gate' AND status_synced = 0))",
+            (time.time() if now is None else now,),
+            f"ORDER BY publish_retry_at, id LIMIT {int(limit)}",
+        )

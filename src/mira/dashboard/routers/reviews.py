@@ -129,6 +129,18 @@ def _pending_work(job: ReviewJob, store: ReviewJobStore | None) -> list[dict[str
 
 def _job_view(job: ReviewJob, base: str, store: ReviewJobStore | None = None) -> dict[str, Any]:
     result = job.result if job.state == "succeeded" else None
+    if result is not None:
+        # A required decision resolved since the job finished, on this exact head.
+        from mira.registry.required_decisions import apply_dispositions, disposition_store
+
+        result = apply_dispositions(
+            result,
+            disposition_store(getattr(store, "_db", None)),
+            job.owner,
+            job.repo,
+            job.pr_number,
+            job.reviewed_head_sha,
+        )
     calls = job.model_calls
     return {
         "id": job.id,
@@ -155,6 +167,8 @@ def _job_view(job: ReviewJob, base: str, store: ReviewJobStore | None = None) ->
         "summary": result["summary"] if result else None,
         "walkthrough": result.get("walkthrough") if result else None,
         "coverage": result["coverage"] if result else None,
+        # One row per finding a person must decide, with its current disposition.
+        "required_decisions": result.get("required_decisions", []) if result else None,
         # Approved decisions this change contradicts. Notes, never findings.
         "decision_check": result.get("decision_check") if result else None,
         "models": _models(calls),

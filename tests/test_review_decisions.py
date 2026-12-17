@@ -847,7 +847,7 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     assert "adds a second approval store" not in section
     assert "New behavior nobody asked for (does not block)" in section
     assert "What this PR adds: The review did not describe this change in plain words." in section
-    # The unapproved contradiction is a required-decision Blocker (HAI-15823).
+    # The unapproved contradiction is a required-decision Blocker.
     assert result.comments[0] == existing
     required = result.comments[1:]
     assert len(required) == 1

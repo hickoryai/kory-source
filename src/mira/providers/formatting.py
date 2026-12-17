@@ -270,7 +270,7 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
     if required:
         from mira.registry.required_decisions import required_lines
 
-        parts.extend(required_lines(bot_name))
+        parts.extend(required_lines(comment, bot_name))
         parts.append("")
     parts.append(f"Fix `{_location(comment)}`.")
     if body_text:
