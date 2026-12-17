@@ -130,6 +130,8 @@ def merge_event(branch: str, *, merged: bool = True, action: str = "closed") -> 
             "merged": merged,
             "html_url": "https://github.com/hickoryai/hickory-ai/pull/7",
             "merge_commit_sha": "abc123" if merged else None,
+            # GitHub sends when a merged PR merged; later than any test clock.
+            "merged_at": "2099-01-01T00:00:00Z" if merged else None,
             "head": {"ref": branch, "repo": {"full_name": REPO}},
         },
     }

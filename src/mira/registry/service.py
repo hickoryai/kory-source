@@ -2458,7 +2458,7 @@ class Registry:
             saved = self._set_conflict_check(object_id, status, reason)
         # Ticket realization depends on the saved check. Follow after releasing
         # this decision's lock because the ticket can also update other decisions.
-        if saved["ticket"] and object_id in self.follow_tickets_of([object_id]):
+        if saved["ticket"] and object_id in self.follow_tickets_of([object_id], repo=saved["repo"]):
             return self.get(object_id)
         return saved
 
@@ -3093,6 +3093,8 @@ class Registry:
         actor: Actor | None,
         owner: Evidence | None = None,
         words_out: list[str] | None = None,
+        *,
+        labels: dict[str, Any] | None = None,
     ) -> str:
         """Append an immutable record of a status or realization change.
 
@@ -3107,12 +3109,14 @@ class Registry:
         listed first in the version's approval evidence unless the event is a
         request (``_REQUEST_EVENTS``), so it never becomes the approval of a
         record it asks to link or replace. ``words_out`` receives the stored
-        message evidence ids.
+        message evidence ids. ``labels`` are stored on the event as well, such
+        as a merge's source time (``merged_at``) or the ticket a followed
+        change came from (``via_ticket``).
         """
         if obj["kind"] not in CLAIM_KINDS:
             return ""
         with self._object_lock(obj["id"]):
-            return self._lifecycle_locked(obj, event, actor, owner, words_out)
+            return self._lifecycle_locked(obj, event, actor, owner, words_out, labels=labels)
 
     def _lifecycle_locked(
         self,
@@ -3121,6 +3125,8 @@ class Registry:
         actor: Actor | None,
         owner: Evidence | None = None,
         words_out: list[str] | None = None,
+        *,
+        labels: dict[str, Any] | None = None,
     ) -> str:
         from mira.registry.attribution import Attribution
         from mira.registry.provenance import ProvenanceStore, SourceRevision
@@ -3139,6 +3145,7 @@ class Registry:
             "merge_commit": obj["merge_commit"],
             "at": now,
             "nonce": secrets.token_hex(4),
+            **(labels or {}),
         }
         text = (
             f"{event}: {obj['id']} by {who}; status={obj['status']}, "
@@ -3923,8 +3930,13 @@ class Registry:
         merged: bool = False,
         pr_url: str = "",
         merge_commit: str = "",
+        merged_at: float | None = None,
     ) -> list[str]:
-        """Apply one PR event to every claim recorded on ``branch``."""
+        """Apply one PR event to every claim recorded on ``branch``.
+
+        ``merged_at`` is when the source says the PR merged (GitHub's
+        ``merged_at``), not when the event arrived.
+        """
         changed = []
         for listed in self._on_branch(repo, branch):
             if listed["realization"] in ("merged", "merged_with_conflict"):
@@ -3933,9 +3945,11 @@ class Registry:
                 obj = self.get(listed["id"])
                 if not self._on_this_branch(obj, repo, branch):
                     continue
-                changed += self._pull_request_event(obj, action, merged, pr_url, merge_commit)
-        # The same ticket's other decisions follow this PR.
-        return changed + self.follow_tickets_of(changed)
+                changed += self._pull_request_event(
+                    obj, action, merged, pr_url, merge_commit, merged_at=merged_at
+                )
+        # The same ticket's other decisions in this repository follow this PR.
+        return changed + self.follow_tickets_of(changed, repo=repo)
 
     def observe_merge(
         self,
@@ -3945,6 +3959,7 @@ class Registry:
         head_sha: str = "",
         commit_shas: Iterable[str] = (),
         session_ids: Iterable[str] = (),
+        merged_at: float | None = None,
     ) -> dict:
         """Apply one merge a CI job reported, with no source branch to go on.
 
@@ -3953,7 +3968,9 @@ class Registry:
         evidence in ``repo`` names that session and was recorded at ``head_sha``
         or one of ``commit_shas``. The transition is the webhook's merge:
         ``merged``, or ``merged_with_conflict`` on an unresolved conflict. Work
-        objects in the matched sessions get ``merge_commit`` only.
+        objects in the matched sessions get ``merge_commit`` only. ``merged_at``
+        is the merge time the report gives; without it the ticket's other
+        decisions do not follow this merge (``no_merge_time``).
         """
         sessions = {s.strip() for s in session_ids if s and s.strip()}
         matched_by: list[str] = ["session_ids"] if sessions else []
@@ -3988,10 +4005,12 @@ class Registry:
                 obj = self.get(listed["id"])  # re-read and recheck under the lock
                 if not self._merge_candidate(obj, repo, sessions):
                     continue
-                changed += self._pull_request_event(obj, "closed", True, "", merge_sha)
+                changed += self._pull_request_event(
+                    obj, "closed", True, "", merge_sha, merged_at=merged_at
+                )
         changed += self._record_work_merge(repo, sessions, merge_sha)
-        # The tickets' other decisions follow this merge.
-        changed += self.follow_tickets_of(changed)
+        # The tickets' other decisions in this repository follow this merge.
+        changed += self.follow_tickets_of(changed, repo=repo)
         return {"changed": changed, "matched_by": matched_by or ["none"]}
 
     def _record_work_merge(self, repo: str, sessions: set[str], merge_sha: str) -> list[str]:
@@ -4033,8 +4052,20 @@ class Registry:
         )
 
     def _pull_request_event(
-        self, obj: dict, action: str, merged: bool, pr_url: str, merge_commit: str
+        self,
+        obj: dict,
+        action: str,
+        merged: bool,
+        pr_url: str,
+        merge_commit: str,
+        *,
+        merged_at: float | None = None,
+        via_ticket: str = "",
     ) -> list[str]:
+        """One PR transition. Its history event records the source merge time
+        (``merged_at``) and, for a change ``follow_ticket`` made, the ticket it
+        followed (``via_ticket``), so that change is never another ticket's
+        evidence of a pull request."""
         changed: list[str] = []
         if obj["realization"] not in ("merged", "merged_with_conflict"):
             before = (obj["realization"], obj["status"])
@@ -4051,7 +4082,12 @@ class Registry:
             self._write(obj)
             if (obj["realization"], obj["status"]) != before:
                 changed.append(obj["id"])
-                self._lifecycle(obj, f"realization_{obj['realization']}", None)
+                labels: dict[str, Any] = {}
+                if merged_at is not None and action == "closed" and merged:
+                    labels["merged_at"] = float(merged_at)
+                if via_ticket:
+                    labels["via_ticket"] = via_ticket
+                self._lifecycle(obj, f"realization_{obj['realization']}", None, labels=labels)
         return changed
 
     def _merge(self, obj: dict) -> None:
@@ -4067,7 +4103,7 @@ class Registry:
 
     # ── decisions follow their ticket's pull request ──────────────────
 
-    def ticket_pull_request(self, ticket: str) -> dict | None:
+    def ticket_pull_request(self, ticket: str, repo: str = "") -> dict | None:
         """The pull request the registry already holds for one ticket.
 
         Read only from stored records: the decisions on the ticket that a PR
@@ -4076,25 +4112,40 @@ class Registry:
         ticket's work item. A pull request is its ``pr`` link; a merge commit
         no stored decision ties to a link counts as a pull request of its own.
 
+        With ``repo``, only that repository's decisions, and the work item's
+        merge commit only when the work item is in it: one repository's pull
+        request never speaks for another's decisions. A decision whose PR
+        state came from following another ticket (``via_ticket``) is not
+        evidence for this one.
+
         ``state`` is ``merged``, ``open`` (a decision carrying it is
         ``submitted`` and none was merged or abandoned), ``closed``, or
         ``several`` when the ticket holds more than one pull request: an epic
         or a ticket with a reopened PR. Only one pull request says which PR
         built a decision, so ``several`` moves nothing. ``merged_at`` is the
-        earliest stored merge of that PR (a decision version that reads
-        merged), or ``None`` when only the work item's merge commit is
-        stored. ``None`` when nothing is stored.
+        earliest merge time the source gave for that PR (GitHub's
+        ``merged_at`` or a reported merge's), or ``None`` when no stored
+        merge carries one. ``None`` when nothing is stored.
         """
-        belongs = ticket_decisions_sql([ticket], operative=True)
+        key = str(ticket or "").strip().upper()
+        belongs = ticket_decisions_sql([key], operative=True)
         if belongs is None:
             return None
+        where, params = belongs[0], list(belongs[1])
+        if repo:
+            where += " AND LOWER(repo) = ?"
+            params.append(repo.lower())
         rows = self._select(
-            f"{belongs[0]} AND (pr <> '' OR merge_commit <> '') "
+            f"{where} AND (pr <> '' OR merge_commit <> '') "
             "AND realization IN ('submitted', 'merged', 'merged_with_conflict', 'abandoned')",
-            belongs[1],
+            params,
         )
-        work = self._get_direct(_tables.work_key(ticket))
-        work_commit = work["merge_commit"] if work and work["kind"] == "work" else ""
+        history = self._realization_history([r["id"] for r in rows])
+        rows = [r for r in rows if not self._inherited(r, history.get(r["id"], []), key)]
+        work = self._get_direct(_tables.work_key(key))
+        work_commit = ""
+        if work and work["kind"] == "work" and (not repo or work["repo"].lower() == repo.lower()):
+            work_commit = work["merge_commit"]
         merged_states = ("merged", "merged_with_conflict")
         # Merge commits a stored decision ties to a PR link.
         tied: dict[str, set[str]] = {}
@@ -4132,11 +4183,11 @@ class Registry:
                 pr=next((r["pr"] for r in merged if r["pr"]), ""),
                 merge_commit=next((r["merge_commit"] for r in merged if r["merge_commit"]), ""),
                 source=best["id"],
-                merged_at=self._first_merge_time([r["id"] for r in merged]),
+                merged_at=self._first_merge_time([history.get(r["id"], []) for r in merged]),
             )
         elif work_commit:
             found.update(
-                state="merged", pr="", merge_commit=work_commit, source=_tables.work_key(ticket)
+                state="merged", pr="", merge_commit=work_commit, source=_tables.work_key(key)
             )
         elif any(r["realization"] == "abandoned" for r in rows):
             source = min((r for r in rows if r["realization"] == "abandoned"), key=by_choice)
@@ -4146,35 +4197,92 @@ class Registry:
             found.update(state="open", pr=source["pr"], merge_commit="", source=source["id"])
         return found
 
-    def _first_merge_time(self, object_ids: list[str]) -> float | None:
-        """The earliest stored version of these decisions that reads merged."""
-        first: float | None = None
-        for chunk in _chunks(sorted(set(object_ids))):
+    def _realization_history(self, object_ids: Iterable[str]) -> dict[str, list[dict]]:
+        """Each decision's realization events, oldest first, with their stored labels."""
+        events: dict[str, tuple[str, int, str]] = {}
+        for chunk in _chunks(sorted({str(i) for i in object_ids if i})):
             marks = ", ".join("?" for _ in chunk)
-            rows = self.db.execute(
-                "SELECT MIN(effective_from) FROM registry_decision_versions "  # noqa: S608
-                f"WHERE object_id IN ({marks}) "
-                "AND realization IN ('merged', 'merged_with_conflict') AND effective_from > 0",
+            for object_id, revision, realization, evidence in self.db.execute(
+                "SELECT object_id, revision, realization, realization_evidence "  # noqa: S608
+                f"FROM registry_decision_versions WHERE object_id IN ({marks}) "
+                "AND realization_evidence <> '' AND realization_evidence <> '[]'",
                 chunk,
+            ):
+                try:
+                    ids = json.loads(evidence)
+                except ValueError:
+                    continue
+                for eid in ids if isinstance(ids, list) else []:
+                    events[str(eid)] = (str(object_id), int(revision), str(realization))
+        labels: dict[str, dict] = {}
+        for chunk in _chunks(sorted(events)):
+            marks = ", ".join("?" for _ in chunk)
+            for eid, raw in self.db.execute(
+                "SELECT evidence_id, source_labels FROM registry_source_revisions "  # noqa: S608
+                f"WHERE evidence_id IN ({marks})",
+                chunk,
+            ):
+                try:
+                    value = json.loads(raw) if raw else {}
+                except ValueError:
+                    value = {}
+                labels[str(eid)] = value if isinstance(value, dict) else {}
+        out: dict[str, list[dict]] = {}
+        for eid, (object_id, revision, realization) in events.items():
+            out.setdefault(object_id, []).append(
+                {"revision": revision, "realization": realization, "labels": labels.get(eid, {})}
             )
-            value = rows[0][0] if rows else None
-            if value is not None and (first is None or float(value) < first):
-                first = float(value)
-        return first
+        for found in out.values():
+            found.sort(key=lambda e: e["revision"])
+        return out
 
-    def follow_ticket(self, ticket: str, *, apply: bool = True) -> dict:
+    @staticmethod
+    def _inherited(row: dict, history: list[dict], ticket: str) -> bool:
+        """The row's PR state was copied from another ticket's pull request."""
+        if not history:
+            return False
+        last = history[-1]["labels"]
+        via = str(last.get("via_ticket") or "").upper()
+        return (
+            bool(via)
+            and via != ticket
+            and str(last.get("pr") or "") == row["pr"]
+            and str(last.get("merge_commit") or "") == row["merge_commit"]
+        )
+
+    @staticmethod
+    def _first_merge_time(histories: list[list[dict]]) -> float | None:
+        """The earliest source merge time stored on these decisions' merge events."""
+        times = [
+            float(e["labels"]["merged_at"])
+            for history in histories
+            for e in history
+            if e["realization"] in ("merged", "merged_with_conflict")
+            and isinstance(e["labels"].get("merged_at"), (int, float))
+            and not isinstance(e["labels"].get("merged_at"), bool)
+        ]
+        return min(times) if times else None
+
+    def follow_ticket(self, ticket: str, *, apply: bool = True, repo: str = "") -> dict:
         """Move this ticket's decisions to its pull request's state, forward only.
 
-        Only a ticket with one pull request is followed (``ticket_pull_request``).
-        Its merge moves ``stated``, ``in_progress`` and ``submitted`` decisions
-        recorded no later than the stored merge time to ``merged``
-        (``merged_with_conflict`` on an unresolved conflict); a decision
-        recorded after the merge, or any when no merge time is stored, is
-        listed in ``skipped`` and left as it is, since that PR cannot have
-        built it. An open PR moves ``stated`` and ``in_progress`` ones to
-        ``submitted``. The change is the PR event's own
-        (``_pull_request_event``), so it is logged in each decision's history.
+        Each repository's decisions follow that repository's pull request on
+        the ticket (``ticket_pull_request(ticket, repo)``), and only one with
+        a single pull request is followed; ``repo`` limits this to one
+        repository. Its merge moves ``stated``, ``in_progress`` and
+        ``submitted`` decisions recorded no later than the source's merge time
+        to ``merged`` (``merged_with_conflict`` on an unresolved conflict); a
+        decision recorded after the merge, or any when no merge time is
+        stored, is listed in ``skipped`` and left as it is, since that PR
+        cannot have built it. An open PR moves ``stated`` and ``in_progress``
+        ones to ``submitted``. A decision already tied to a different pull
+        request or merge commit is never retargeted: it is listed in
+        ``skipped`` as ``other_pull_request``. The change is the PR event's own
+        (``_pull_request_event``), so it is logged in each decision's history,
+        marked with this ticket (``via_ticket``).
 
+        ``repos`` lists each repository with its decisions and pull request;
+        ``pull_request`` is that pull request when there is one repository.
         Without ``apply`` nothing is written and no lock is taken: ``changes``
         lists what would change.
         """
@@ -4184,42 +4292,58 @@ class Registry:
             "ticket": key,
             "pull_request": None,
             "decisions": 0,
+            "repos": [],
             "changes": [],
             "skipped": [],
         }
         if belongs is None:
             return out
         live = ", ".join("?" for _ in LIVE_STATUSES)
-        listed_rows = self._select(
-            f"{belongs[0]} AND status IN ({live}) ORDER BY created_at, id",
-            [*belongs[1], *LIVE_STATUSES],
-        )
+        where, params = f"{belongs[0]} AND status IN ({live})", [*belongs[1], *LIVE_STATUSES]
+        if repo:
+            where += " AND LOWER(repo) = ?"
+            params.append(repo.lower())
+        listed_rows = self._select(f"{where} ORDER BY created_at, id", params)
         out["decisions"] = len(listed_rows)
-        found = self.ticket_pull_request(key)
-        out["pull_request"] = found
+        groups: dict[str, list[dict]] = {}
+        for listed in listed_rows:
+            groups.setdefault(listed["repo"].lower(), []).append(listed)
+        for scope, group in sorted(groups.items()):
+            found = self.ticket_pull_request(key, scope)
+            out["repos"].append(
+                {"repo": group[0]["repo"], "decisions": len(group), "pull_request": found}
+            )
+            self._follow_repo(key, scope, group, found, apply, out)
+        if len(out["repos"]) == 1:
+            out["pull_request"] = out["repos"][0]["pull_request"]
+        return out
+
+    def _follow_repo(
+        self, key: str, scope: str, group: list[dict], found: dict | None, apply: bool, out: dict
+    ) -> None:
+        """Move one repository's decisions on ``key`` to ``found``'s state."""
         if found is None or found["state"] not in ("merged", "open"):
-            return out
+            return
         merged = found["state"] == "merged"
         moves = ("stated", "in_progress", "submitted") if merged else ("stated", "in_progress")
         action = "closed" if merged else "opened"
-        for listed in listed_rows:
+        for listed in group:
             if listed["realization"] not in moves or listed["kind"] not in CLAIM_KINDS:
                 continue
-            if merged:
-                reason = self._not_built_by(listed, found["merged_at"])
-                if reason:
-                    out["skipped"].append(
-                        {
-                            "ticket": key,
-                            "decision_id": listed["id"],
-                            "realization": listed["realization"],
-                            "reason": reason,
-                            "created_at": listed["created_at"],
-                            "merged_at": found["merged_at"],
-                            "source": found["source"],
-                        }
-                    )
-                    continue
+            reason = self._not_followed(listed, found)
+            if reason:
+                out["skipped"].append(
+                    {
+                        "ticket": key,
+                        "decision_id": listed["id"],
+                        "realization": listed["realization"],
+                        "reason": reason,
+                        "created_at": listed["created_at"],
+                        "merged_at": found["merged_at"],
+                        "source": found["source"],
+                    }
+                )
+                continue
             if not apply:
                 after = "submitted"
                 if merged:
@@ -4229,19 +4353,42 @@ class Registry:
             with self._object_lock(listed["id"]):
                 obj = self.get(listed["id"])  # re-read and recheck under the lock
                 if (
-                    obj["realization"] not in moves
+                    obj["repo"].lower() != scope
+                    or obj["realization"] not in moves
                     or obj["status"] not in LIVE_STATUSES
                     or obj["kind"] not in CLAIM_KINDS
-                    or (merged and self._not_built_by(obj, found["merged_at"]))
+                    or self._not_followed(obj, found)
                 ):
                     continue
                 before = dict(obj)
                 pr = found["pr"] if found["pr"] and not obj["pr"] else ""
-                if self._pull_request_event(obj, action, merged, pr, found["merge_commit"]):
+                if self._pull_request_event(
+                    obj,
+                    action,
+                    merged,
+                    pr,
+                    found["merge_commit"],
+                    merged_at=found["merged_at"] if merged else None,
+                    via_ticket=key,
+                ):
                     out["changes"].append(
                         self._follow_change(key, before, obj["realization"], found)
                     )
-        return out
+
+    @classmethod
+    def _not_followed(cls, obj: dict, found: dict) -> str:
+        """Why ``obj`` must not follow ``found``, or ``""``.
+
+        A decision already tied to another pull request or merge commit keeps
+        it: another ticket's PR never retargets it (``other_pull_request``).
+        """
+        if (obj["pr"] and obj["pr"] != found["pr"]) or (
+            obj["merge_commit"] and obj["merge_commit"].lower() != found["merge_commit"].lower()
+        ):
+            return "other_pull_request"
+        if found["state"] == "merged":
+            return cls._not_built_by(obj, found["merged_at"])
+        return ""
 
     @staticmethod
     def _not_built_by(obj: dict, merged_at: float | None) -> str:
@@ -4284,12 +4431,16 @@ class Registry:
             keys |= {_tables.work_key(i) for i in chunk if _tables.kind_of_id(i) == "work"}
         return sorted(k.upper() for k in keys if k)
 
-    def follow_tickets_of(self, object_ids: Iterable[str]) -> list[str]:
-        """Follow the tickets of these objects. Never raises: the caller's change stands."""
+    def follow_tickets_of(self, object_ids: Iterable[str], *, repo: str = "") -> list[str]:
+        """Follow the tickets of these objects, in ``repo`` only when given.
+
+        Never raises: the caller's change stands.
+        """
         changed: list[str] = []
         try:
             for key in self.tickets_of(object_ids):
-                changed += [c["decision_id"] for c in self.follow_ticket(key)["changes"]]
+                result = self.follow_ticket(key, repo=repo)
+                changed += [c["decision_id"] for c in result["changes"]]
         except Exception as exc:
             logger.warning("Decisions did not follow their ticket's pull request: %s", exc)
         return changed
@@ -4300,9 +4451,9 @@ class Registry:
         With no ``tickets``, every ticket a decision names or a work item
         records. The report lists the changes, the decisions left because they
         were recorded after the merge or no merge time is stored (``skipped``),
-        the tickets with no pull request, and the tickets with more than one,
-        which are left as they are (``tickets_with_several_prs``). A second
-        run changes nothing.
+        and, per repository, the tickets with no pull request and those with
+        more than one, which are left as they are (``tickets_with_several_prs``).
+        A second run changes nothing.
         """
         if tickets is None:
             keys: set[str] = set()
@@ -4325,17 +4476,21 @@ class Registry:
             result = self.follow_ticket(key, apply=apply)
             changes += result["changes"]
             skipped += result["skipped"]
-            found = result["pull_request"]
-            if found is None and result["decisions"]:
-                without.append({"ticket": key, "decisions": result["decisions"]})
-            elif found is not None and found["state"] == "several":
-                several.append(
-                    {
-                        "ticket": key,
-                        "decisions": result["decisions"],
-                        "pull_requests": found["pull_requests"],
-                    }
-                )
+            for part in result["repos"]:
+                found = part["pull_request"]
+                if found is None:
+                    without.append(
+                        {"ticket": key, "repo": part["repo"], "decisions": part["decisions"]}
+                    )
+                elif found["state"] == "several":
+                    several.append(
+                        {
+                            "ticket": key,
+                            "repo": part["repo"],
+                            "decisions": part["decisions"],
+                            "pull_requests": found["pull_requests"],
+                        }
+                    )
         return {
             "apply": apply,
             "tickets_checked": len(names),
