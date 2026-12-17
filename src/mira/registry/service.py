@@ -1387,7 +1387,7 @@ class Registry:
         return self.anchor_lookup(repo, anchor_id) if self.anchor_lookup else None
 
     def objects_on_paths(
-        self, repo: str, paths: Iterable[str], symbols: Iterable[str] = ()
+        self, repo: str, paths: Iterable[str], symbols: Iterable[str] = (), *, platform: str = ""
     ) -> list[str]:
         """Ids of objects anchored to any of ``paths`` or ``symbols`` in ``repo``.
 
@@ -1395,13 +1395,20 @@ class Registry:
         symbol matches. A stored path that ends in ``/`` matches files under it.
         """
         wanted_paths, wanted_symbols = set(paths), set(symbols)
-        from mira.registry.repository_scope import endpoint_visible_sql
+        from mira.registry.repository_scope import endpoint_visible_sql, repository_platforms
 
         visible, params = endpoint_visible_sql()
+        platform_sql = ""
+        platform_params = []
+        if platform:
+            candidates = repository_platforms(repo)
+            unbound = " OR repo_platform = ''" if not (candidates - {platform}) else ""
+            platform_sql = f" AND (repo = '' OR repo_platform = ?{unbound})"
+            platform_params.append(platform)
         rows = self.db.execute(
             "SELECT repo, path, qualified_name, symbol_kind, anchor_id, repo_platform, object_id "
-            f"FROM registry_anchors WHERE (LOWER(repo) = ? OR repo = '') AND {visible}",
-            [repo.lower(), *params],
+            f"FROM registry_anchors WHERE (LOWER(repo) = ? OR repo = '') AND {visible}{platform_sql}",
+            [repo.lower(), *params, *platform_params],
         )
         ids: list[str] = []
         for row in rows:
@@ -1498,6 +1505,7 @@ class Registry:
         body: str = "",
         paths: Iterable[str] = (),
         repo: str = "",
+        platform: str = "",
     ) -> list[str]:
         """Concept ids this review should read.
 
@@ -1517,7 +1525,7 @@ class Registry:
                 seen.add(concept_id)
                 found.append(concept_id)
         if path_list:
-            for oid in self.objects_on_paths(repo, path_list):
+            for oid in self.objects_on_paths(repo, path_list, platform=platform):
                 if not self._select(f"id = ? AND {_TOUCH_LIVE}", (oid,)):
                     continue
                 for concept in self._linked(oid, "belongs_to"):
@@ -5311,6 +5319,7 @@ class Registry:
         paths: Iterable[str] = (),
         *,
         symbols: Iterable[str] = (),
+        platform: str = "",
         concepts: Iterable[str] = (),
         include_agent_records: bool = True,
         access: AccessContext | None = None,
@@ -5324,8 +5333,10 @@ class Registry:
         corpora. Unscoped reads still use normal corpus access. With
         ``include_agent_records`` false, only people's records are returned.
         """
+        from mira.registry.repository_scope import record_visible
+
         statuses = LIVE_STATUSES
-        ids = list(self.objects_on_paths(repo, paths, symbols)) if repo else []
+        ids = list(self.objects_on_paths(repo, paths, symbols, platform=platform)) if repo else []
         for c in concepts:
             ids += self.concept_members(c)
         found: dict[str, dict] = {}
@@ -5339,6 +5350,7 @@ class Registry:
                 obj["kind"] in CLAIM_KINDS
                 and obj["status"] in statuses
                 and (include_agent_records or is_person_record(obj))
+                and record_visible(obj)
                 and (_access.visible(obj, access) or touched)
             ):
                 found[obj["id"]] = obj

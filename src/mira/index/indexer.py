@@ -685,6 +685,8 @@ async def index_repo(
             platform=platform,
             cancel_check=cancel_check,
         )
+    except IndexingCancelled as stopped:
+        raise IndexingCancelled(indexed_count) from stopped
     except Exception as exc:
         logger.warning("Conventions indexing failed for %s/%s: %s", owner, repo, exc)
 
@@ -692,11 +694,12 @@ async def index_repo(
     # Triggers an OSV.dev poll for this repo's packages so freshly-indexed
     # manifests get a vuln check without waiting for the next hourly tick.
     # Doesn't block indexing completion.
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(indexed_count)
     try:
         from mira.security.poller import poll_repo as _vuln_poll_repo
 
-        if not cancel_check or not cancel_check():
-            asyncio.create_task(_vuln_poll_repo(owner, repo, platform, queued_at=started))
+        asyncio.create_task(_vuln_poll_repo(owner, repo, platform, queued_at=started))
     except Exception as exc:
         logger.debug("Failed to schedule vuln poll for %s/%s: %s", owner, repo, exc)
 
@@ -769,7 +772,9 @@ async def _index_conventions(
     file_contents = {p: (c or "") for p, c in resolved.items()}
 
     extracted = extract_conventions(file_contents)
-    if not extracted or (cancel_check and cancel_check()):
+    if cancel_check and cancel_check():
+        raise IndexingCancelled(0)
+    if not extracted:
         return
 
     try:

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+PLATFORM_PREFERENCE = {"github": 0, "gitlab": 1, "forgejo": 2}
+
 
 @dataclass(frozen=True, order=True)
 class RepositoryKey:

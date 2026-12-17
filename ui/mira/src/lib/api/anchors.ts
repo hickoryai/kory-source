@@ -5,15 +5,15 @@ import type { AnchorModel, AnchorsResponse } from "./types"
 export const anchorsApi = {
   getAnchors: () => fetchJson<AnchorsResponse>("/api/anchors"),
 
-  confirmAnchor: (owner: string, repo: string, id: string) =>
+  confirmAnchor: (owner: string, repo: string, id: string, platform?: string) =>
     postJson<AnchorModel>(
-      `/api/anchors/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(id)}/confirm`,
+      `/api/anchors/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(id)}/confirm${platform ? `?platform=${encodeURIComponent(platform)}` : ""}`,
       {}
     ),
 
-  retireAnchor: (owner: string, repo: string, id: string) =>
+  retireAnchor: (owner: string, repo: string, id: string, platform?: string) =>
     postJson<AnchorModel>(
-      `/api/anchors/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(id)}/retire`,
+      `/api/anchors/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(id)}/retire${platform ? `?platform=${encodeURIComponent(platform)}` : ""}`,
       {}
     ),
 }

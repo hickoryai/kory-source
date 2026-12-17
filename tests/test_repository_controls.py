@@ -12,6 +12,7 @@ from mira.core.repository_control import RepositoryKey
 from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.repository_scope import change_repository_control
+from mira.index.relationships import RelationshipStore
 from mira.index.status import tracker
 from mira.index.store import ExternalRef, FileSummary, IndexStore
 from mira.registry import Registry
@@ -19,6 +20,7 @@ from mira.registry.db import RegistryDB
 from mira.registry.model import NotFound
 from mira.registry.repository_scope import AmbiguousRepository
 from mira.review_api.store import ReviewJobStore
+from tests.server_db import BACKENDS, app_database
 
 RECORDS = {"github": "dec_000000000001", "gitlab": "dec_000000000002"}
 
@@ -296,3 +298,71 @@ def test_qualified_graph_references_stay_with_their_platform(installation, selec
         f"https://{twin}.com/example/app",
     ]
     assert client.get("/api/stats").json()["total_edges"] == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_catalog_transactions_and_visible_heatmaps_on_each_backend(tmp_path, backend):
+    with app_database(backend, str(tmp_path / "app.db")) as db:
+        db.register_repo("example", "one")
+        db.register_repo("example", "two")
+        contributor = db.upsert_contributor("github", "fixture")
+        for name in ("one", "two"):
+            db.record_contribution(
+                contributor.id,
+                "example",
+                name,
+                "commit",
+                f"commit-{name}",
+                event_at=86_399,
+            )
+        key = RepositoryKey("github", "example", "one")
+        with db.repository_transaction() as execute:
+            db.write_repository_control(execute, key, False, 1)
+        assert not db.repository_control(key).enabled
+        cells = db.get_contributor_days(contributor.id, "1970-01-01", "1970-01-01")
+        assert [(cell.day, cell.commits, cell.total) for cell in cells] == [("1970-01-01", 1, 1)]
+
+
+def test_unqualified_graph_label_follows_dashboard_platform_order(installation):
+    db, _, _, directory = installation
+    db.register_repo("example", "app", platform="forgejo")
+    IndexStore.open("example", "app", platform="forgejo").close()
+    graph = RelationshipStore(str(directory), app_db=db)
+    try:
+        assert graph.repo_label("example", "app") == "github:example/app"
+        assert graph.repo_label("example", "app", "forgejo") == "forgejo:example/app"
+    finally:
+        graph.close()
+
+
+def test_qualified_learned_rule_action_updates_only_its_index(installation):
+    _, _, client, _ = installation
+    rule_ids = {}
+    for platform in ("github", "gitlab"):
+        store = IndexStore.open("example", "app", platform=platform)
+        rule_ids[platform] = store.create_learned_rule(platform, "other", status="pending").id
+        store.close()
+    response = client.post(
+        f"/api/learned-rules/example/app/{rule_ids['gitlab']}/approve?platform=gitlab",
+        headers={"X-Fixture-Admin": "1"},
+    )
+    assert response.status_code == 200
+    for platform, expected in (("github", "pending"), ("gitlab", "approved")):
+        store = IndexStore.open("example", "app", platform=platform)
+        assert store.get_learned_rule(rule_ids[platform]).status == expected
+        store.close()
+
+
+def test_path_anchors_match_only_the_requested_platform(installation):
+    _, registry, _, _ = installation
+    for platform, record_id in RECORDS.items():
+        registry.db.execute(
+            "INSERT INTO registry_anchors (object_id, repo, path, repo_platform) VALUES (?, ?, ?, ?)",
+            (record_id, "example/app", "main.py", platform),
+        )
+    assert registry.objects_on_paths("example/app", ["main.py"], platform="github") == [
+        RECORDS["github"],
+    ]
+    assert registry.objects_on_paths("example/app", ["main.py"], platform="gitlab") == [
+        RECORDS["gitlab"],
+    ]

@@ -150,6 +150,7 @@ export function LearnedRulesPage() {
     const query = new URLSearchParams({
       owner: r.owner,
       repo: r.repo,
+      platform: r.platform,
       id: String(r.id),
     })
     return `/learnings/edit?${query.toString()}`
@@ -237,19 +238,19 @@ export function LearnedRulesPage() {
   const approveSel = () => {
     if (!selected) return
     const advance = computeNextPending()
-    act(() => api.approveLearnedRule(selected.owner, selected.repo, selected.id), "Approved")
+    act(() => api.approveLearnedRule(selected.owner, selected.repo, selected.id, selected.platform), "Approved")
       .then(advance)
   }
   const rejectSel = () => {
     if (!selected) return
     const advance = computeNextPending()
-    act(() => api.rejectLearnedRule(selected.owner, selected.repo, selected.id), "Rejected")
+    act(() => api.rejectLearnedRule(selected.owner, selected.repo, selected.id, selected.platform), "Rejected")
       .then(advance)
   }
   const toggleSel = (active: boolean) => {
     if (!selected) return
     act(
-      () => api.setLearnedRuleActive(selected.owner, selected.repo, selected.id, active),
+      () => api.setLearnedRuleActive(selected.owner, selected.repo, selected.id, active, selected.platform),
       active ? "Enabled" : "Disabled",
     )
     setSelected({ ...selected, active })

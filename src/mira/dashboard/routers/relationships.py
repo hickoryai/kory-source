@@ -185,11 +185,13 @@ def delete_custom_edge(edge_id: int) -> dict:
         row = execute(
             "SELECT source_repo, target_repo FROM custom_edges WHERE id=?", (edge_id,)
         ).fetchone()
-        if row is None or rs.visible_endpoints(*row) is None:
+        if row is None:
             raise HTTPException(status_code=404, detail="Relationship not found")
         try:
             rs.qualified_endpoints(execute, *row)
-        except (LookupError, ValueError) as exc:
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except LookupError as exc:
             raise HTTPException(status_code=404, detail="Relationship not found") from exc
         execute("DELETE FROM custom_edges WHERE id=?", (edge_id,))
     return {"ok": True}

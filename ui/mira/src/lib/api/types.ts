@@ -525,6 +525,7 @@ export interface OpenPr {
 
 
 export interface AnchorModel {
+  platform: string
   id: string
   owner: string
   repo: string
@@ -540,6 +541,7 @@ export interface AnchorModel {
 }
 
 export interface RepoFreshnessModel {
+  platform: string
   owner: string
   repo: string
   last_indexed: string | null

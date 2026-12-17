@@ -119,15 +119,21 @@ def bind_record(obj: dict[str, Any]) -> None:
     if proven or explicit:
         obj["repo_platform"] = proven or explicit
         return
-    db = app_db()
-    if db is None:
-        return
-    candidates = {key.platform for key in db.repository_controls() if key.slug == slug.lower()}
-    candidates.update(row.platform for row in db.get_repo_any_platform(owner, repo))
+    candidates = repository_platforms(slug)
     if len(candidates) > 1:
         raise RegistryError(f"repository {slug} needs a platform ({', '.join(sorted(candidates))})")
     if candidates:
         obj["repo_platform"] = candidates.pop()
+
+
+def repository_platforms(slug: str) -> set[str]:
+    owner, sep, repo = slug.rpartition("/")
+    db = app_db()
+    if not sep or db is None:
+        return set()
+    candidates = {key.platform for key in db.repository_controls() if key.slug == slug.lower()}
+    candidates.update(row.platform for row in db.get_repo_any_platform(owner, repo))
+    return candidates
 
 
 def bind_endpoint(repo: str, platform: str = "") -> str:

@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from mira import __version__
-from mira.core.repository_control import RepositoryKey, repository_work_allowed
+from mira.core.repository_control import PLATFORM_PREFERENCE, RepositoryKey, repository_work_allowed
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase, RepoRecord
 from mira.dashboard.route_timing import RouteTimingMiddleware
@@ -66,12 +66,9 @@ def _get_index_dir() -> str:
 
 # Cross-platform preference order used when the same owner/repo exists on
 # more than one platform: github → gitlab → forgejo.
-_PLATFORM_ORDER = {"github": 0, "gitlab": 1, "forgejo": 2}
-
-
 def _pick_platform_record(records: list[RepoRecord]) -> RepoRecord:
     """Return the highest-priority record from a cross-platform list."""
-    return min(records, key=lambda r: _PLATFORM_ORDER.get(r.platform, 99))
+    return min(records, key=lambda r: PLATFORM_PREFERENCE.get(r.platform, 99))
 
 
 @contextmanager
@@ -109,7 +106,7 @@ def _open_activity_store(
         ]
         if not platforms:
             raise HTTPException(status_code=404, detail="Repository not found")
-        selected = min(platforms, key=lambda p: _PLATFORM_ORDER.get(p, 99))
+        selected = min(platforms, key=lambda p: PLATFORM_PREFERENCE.get(p, 99))
     store = IndexStore.open(owner, repo, platform=selected)
     try:
         yield store, selected

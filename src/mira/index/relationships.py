@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mira.core.repository_control import RepositoryKey
+from mira.core.repository_control import PLATFORM_PREFERENCE, RepositoryKey
 from mira.db.url import is_server
 from mira.index.repository_identity import RepositoryIdentities
 from mira.index.store import ExternalRef, IndexStore, _iter_repo_dbs
@@ -345,8 +345,11 @@ class RelationshipStore:
     def repo_label(self, owner: str, repo: str, platform: str = "") -> str:
         identity = f"{platform}:{owner}/{repo}" if platform else f"{owner}/{repo}"
         candidates = self._identities.candidates(identity)
-        labels = sorted(self._labels[key] for key in candidates if key in self._labels)
-        return labels[0] if labels else ""
+        visible = [key for key in candidates if key in self._labels]
+        if not visible:
+            return ""
+        selected = min(visible, key=lambda key: (PLATFORM_PREFERENCE.get(key.platform, 99), key))
+        return self._labels[selected]
 
     def _resolved_label(self, reference: str, *, external: bool = False) -> str:
         candidates = self._identities.candidates(reference, external=external)

@@ -388,6 +388,7 @@ TOOLS = [
             "work_id": _STR,
             "ticket": _STR,
             "repo": _STR,
+            "platform": {"type": "string", "enum": ["github", "gitlab", "forgejo"]},
             "paths": _STRS,
             "symbols": _STRS,
             "concepts": _STRS,
@@ -796,6 +797,7 @@ def _context(reg: Any, args: dict, access: Any) -> dict:
     return reg.context_for_paths(
         str(args.get("repo") or ""),
         args.get("paths") or [],
+        platform=str(args.get("platform") or ""),
         symbols=args.get("symbols") or [],
         concepts=args.get("concepts") or [],
         access=access,

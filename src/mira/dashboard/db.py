@@ -1307,6 +1307,8 @@ class AppDatabase:
 
             from mira.db.postgres import connect
 
+            # connect() uses the MySQL adapter when appropriate. The adapter
+            # translates the advisory lock and releases it with the transaction.
             with closing(connect(self._url)) as conn, conn.transaction(), conn.cursor() as cur:
                 cur.execute("SELECT pg_advisory_xact_lock(hashtext('repository_controls'))")
 
