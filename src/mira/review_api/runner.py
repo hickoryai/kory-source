@@ -38,6 +38,7 @@ from mira.registry.required_decisions import (
     disposition_store,
     dispositions,
     finding_key,
+    finding_ref,
     initial_status,
     record_job,
 )
@@ -381,6 +382,7 @@ def _finding(index: int, c: Any) -> dict[str, Any]:
         "disposition": initial_status(c) if c.decision_required else None,
         # The finding id a citation names, and the decision that settled it.
         "decision_key": finding_key(c) if c.decision_required else None,
+        "decision_ref": None,
         "decision_id": None,
     }
 
@@ -520,6 +522,10 @@ async def run_job(
             for item in (_finding(i, c) for i, c in enumerate(result.comments))
             if item["title"].strip() or item["body"].strip() or (item["suggestion"] or "").strip()
         ]
+        for item in findings:
+            if item["decision_key"]:
+                # What a citation names: this finding on this exact head.
+                item["decision_ref"] = finding_ref(item["decision_key"], snapshot.meta.head_sha)
         keep_files = any_ci_config(c.path for c in result.comments)
         if result.walkthrough is not None:
             keep_files = keep_files or any_ci_config(

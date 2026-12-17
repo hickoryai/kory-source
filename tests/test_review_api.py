@@ -1884,6 +1884,7 @@ def test_uncited_decision_is_an_advisory_finding(env):
             "decision_required": False,
             "disposition": None,
             "decision_key": None,
+            "decision_ref": None,
             "decision_id": None,
         }
         assert finding["body"].startswith("The pull request body, line 4, ")

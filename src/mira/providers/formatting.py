@@ -216,7 +216,9 @@ def _hoist_human_attention(*texts: str) -> tuple[str, list[str]]:
     return attention, cleaned
 
 
-def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") -> str:
+def format_comment_body(
+    comment: ReviewComment, bot_name: str = "miracodeai", head_sha: str = ""
+) -> str:
     """Format a review comment as fix instructions for the agent that will edit the PR.
 
     Category, severity, and title stay on the lines parsers already read.
@@ -270,7 +272,7 @@ def format_comment_body(comment: ReviewComment, bot_name: str = "miracodeai") ->
     if required:
         from mira.registry.required_decisions import required_lines
 
-        parts.extend(required_lines(comment, bot_name))
+        parts.extend(required_lines(comment, bot_name, head_sha))
         parts.append("")
     parts.append(f"Fix `{_location(comment)}`.")
     if body_text:

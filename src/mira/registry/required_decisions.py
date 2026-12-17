@@ -72,6 +72,8 @@ _SEVERITY_EMOJI = ("\U0001f6d1", "\u26a0", "\U0001f4a1", "\U0001f4ac")
 
 KEY_PREFIX = "rdf_"
 _FINDING_KEY = re.compile(r"(?<![\w-])(rdf_[0-9a-f]{16})(?![\w-])")
+# A finding on one reviewed head: the finding id, "@", the full head commit.
+_FINDING_REF = re.compile(r"(?<![\w-])(rdf_[0-9a-f]{16})@([0-9a-f]{40})(?![\w-])")
 _DECISION_ID = re.compile(r"(?<![\w-])(dec_[A-Za-z0-9]+)(?![\w-])")
 _MENTION = re.compile(r"(?<![\w@])@[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?")
 
@@ -255,6 +257,7 @@ def dispositions(result: ReviewResult, head_sha: str = "") -> list[dict[str, Any
         rows.append(
             {
                 "key": finding_key(comment),
+                "ref": finding_ref(finding_key(comment), head_sha),
                 "head_sha": head_sha,
                 "path": comment.path,
                 "line": comment.line,
@@ -306,11 +309,10 @@ def record_posted(
         if item is not None:
             comment_id = int((ids[index] if index < len(ids) else 0) or 0)
             body = item.body
-            review_id = 0
         else:
             comment_id = 0
-            body = format_comment_body(comment, bot_name=bot_name)
-            review_id = int(getattr(published, "review_id", 0) or 0)
+            body = format_comment_body(comment, bot_name=bot_name, head_sha=head_sha)
+        review_id = int(getattr(published, "review_id", 0) or 0)
         if store.record_disposition(
             owner=pr_info.owner,
             repo=pr_info.repo,
@@ -427,18 +429,25 @@ def disposition_store(db: Any = None) -> Any:
 # ── the posted body ──────────────────────────────────────────────────────
 
 
-def required_lines(comment: ReviewComment, bot_name: str) -> list[str]:
-    """What a required finding is, its id and confidence, and how it is cleared."""
+def finding_ref(key: str, head_sha: str) -> str:
+    """The finding on one reviewed head, as a citation names it."""
+    return f"{key}@{head_sha}" if head_sha else key
+
+
+def required_lines(comment: ReviewComment, bot_name: str, head_sha: str = "") -> list[str]:
+    """What a required finding is, its reference and confidence, and how it is cleared."""
     tag = f"`@{bot_name}`" if bot_name else "the reviewer"
+    ref = finding_ref(finding_key(comment), head_sha)
     return [
         REQUIRED_LINE,
         "",
-        f"Finding `{finding_key(comment)}`, reviewer confidence {confidence_text(comment)}.",
+        f"Finding `{ref}`, reviewer confidence {confidence_text(comment)}.",
         "",
         (
             f"When a person has decided, reply on this finding, or comment on the pull "
-            f"request with its finding id, tagging {tag} with the decision id and why it "
-            "settles this finding. Only a live decision a person made is accepted."
+            f"request with `{ref}`, tagging {tag} with the decision id and why it settles "
+            "this finding. A citation applies to this head only. Only a live decision a "
+            "person made is accepted."
         ),
     ]
 
@@ -467,7 +476,7 @@ def parse_citation(text: str) -> tuple[str, str] | None:
     if found is None:
         return None
     rest = (text or "")[: found.start()] + " " + (text or "")[found.end() :]
-    rest = _FINDING_KEY.sub(" ", _MENTION.sub(" ", rest))
+    rest = _FINDING_KEY.sub(" ", _FINDING_REF.sub(" ", _MENTION.sub(" ", rest)))
     reason = " ".join(rest.split()).strip(" :-\u2014")
     return found.group(1), reason
 
@@ -475,6 +484,12 @@ def parse_citation(text: str) -> tuple[str, str] | None:
 def finding_key_in(text: str) -> str:
     found = _FINDING_KEY.search(text or "")
     return found.group(1) if found else ""
+
+
+def finding_ref_in(text: str) -> tuple[str, str] | None:
+    """``(finding id, head)`` named in ``text``, or None without a full reference."""
+    found = _FINDING_REF.search(text or "")
+    return (found.group(1), found.group(2)) if found else None
 
 
 def statement_of(record: dict[str, Any]) -> str:
@@ -718,10 +733,12 @@ async def handle_thread_reply(
 async def handle_pr_comment(
     store: Any, provider: Any, pr_info: Any, text: str, **kwargs: Any
 ) -> bool:
-    """A pull request comment naming a finding id. False when it names none recorded.
+    """A pull request comment naming a recorded finding. False when it names none.
 
     This is how a finding posted in the review body, or one from a review-API
-    job, is cited: neither has an inline thread to reply on.
+    job, is cited: neither has an inline thread to reply on. The comment must
+    name the finding on its exact head (``rdf_…@<head>``, as printed on the
+    finding); a citation never carries to another head.
     """
     key = finding_key_in(text)
     if not key:
@@ -729,16 +746,35 @@ async def handle_pr_comment(
     rows = store.dispositions_by_key(pr_info.owner, pr_info.repo, pr_info.number, key)
     if not rows:
         return False
-    open_rows = [r for r in rows if r.status != STATUS_RESOLVED]
-    row = (open_rows or rows)[0]
+    ref = finding_ref_in(text)
 
     async def reply(message: str) -> None:
         try:
-            await provider.post_comment(pr_info, f"Finding `{key}`: {message}")
+            await provider.post_comment(pr_info, f"Finding `{ref_text}`: {message}")
         except Exception:
             logger.warning("could not answer a citation comment", exc_info=True)
 
-    await handle_citation(store, provider, pr_info, row, text, reply, **kwargs)
+    if ref is None:
+        ref_text = key
+        await reply(
+            "Name the finding with the head it was reviewed on, as printed on it "
+            "(`rdf_…@<head commit>`). A citation applies to that head only. This finding "
+            "stays a Blocker."
+        )
+        return True
+    key, head = ref
+    ref_text = finding_ref(key, head)
+    on_head = [r for r in rows if r.head_sha == head]
+    if not on_head:
+        await reply(
+            "No such finding was reviewed on that head. A citation applies to the head "
+            "named on the finding only."
+        )
+        return True
+    open_rows = [r for r in on_head if r.status != STATUS_RESOLVED]
+    await handle_citation(
+        store, provider, pr_info, (open_rows or on_head)[0], text, reply, **kwargs
+    )
     return True
 
 
@@ -812,13 +848,19 @@ async def handle_citation(
 
 def _accepted_text(decision_id: str, row: Any, states: list[str]) -> str:
     head = row.head_sha[:12]
-    if "comment_pending" in states:
+    if PUBLISH_BUSY in states:
+        return (
+            f"Accepted: `{decision_id}` settles this finding for head `{head}`. Another "
+            "update to this head is being published, so its badge and the gate status follow "
+            "shortly. Until then it still shows as a Blocker."
+        )
+    if COMMENT_PENDING in states:
         return (
             f"Accepted: `{decision_id}` settles this finding for head `{head}`, but its badge "
             "could not be updated yet, so it still shows as a Blocker and the gate status is "
             "unchanged. It is retried; a reply here retries it now."
         )
-    if "status_pending" in states:
+    if STATUS_PENDING in states:
         return (
             f"Accepted: `{decision_id}` settles this finding for head `{head}`. Its badge "
             "shows it, but the gate status could not be refreshed yet. It is retried; a reply "
@@ -830,87 +872,197 @@ def _accepted_text(decision_id: str, row: Any, states: list[str]) -> str:
     )
 
 
+# ── publishing a resolution ──────────────────────────────────────────────
+#
+# Every write for one head (finding badges, the shared review body, the gate
+# status) runs under one publication lock, and each write is computed from the
+# stored dispositions and GitHub's current text, never from a copy read before
+# the lock. A finding is marked published only when GitHub's text, read back,
+# shows it. So a slow writer can neither restore another finding's Blocker nor
+# leave an older gate status over a newer one.
+
+PUBLISHED = "published"
+COMMENT_PENDING = "comment_pending"
+STATUS_PENDING = "status_pending"
+PUBLISH_BUSY = "publish_busy"
+RETRY_BASE_SECONDS = 30.0
+RETRY_MAX_SECONDS = 3600.0
+LOCK_SECONDS = 120.0
+LOCK_WAIT_SECONDS = 5.0
+LOCK_POLL_SECONDS = 0.25
+
+
+def _lock_key(owner: str, repo: str, pr_number: int, head_sha: str) -> str:
+    return f"dispositions:{owner}/{repo}#{pr_number}@{head_sha}"
+
+
 async def publish_finding(store: Any, provider: Any, pr_info: Any, row: Any) -> list[str]:
-    """Publish the resolution of every record of ``row``'s finding on its head."""
-    rows = [
-        r
+    """Publish the resolutions on ``row``'s head; the states of ``row``'s finding."""
+    held = await publish_head(store, provider, pr_info, row.head_sha)
+    states = [
+        _state(store, r)
         for r in store.dispositions_for_head(
             pr_info.owner, pr_info.repo, pr_info.number, row.head_sha
         )
         if r.finding_key == row.finding_key
     ]
-    return [await publish_resolution(store, provider, pr_info, r) for r in rows]
-
-
-# ── publishing a resolution ──────────────────────────────────────────────
-
-PUBLISHED = "published"
-COMMENT_PENDING = "comment_pending"
-STATUS_PENDING = "status_pending"
-RETRY_BASE_SECONDS = 30.0
-RETRY_MAX_SECONDS = 3600.0
+    if not held and any(state != PUBLISHED for state in states):
+        states.append(PUBLISH_BUSY)
+    return states
 
 
 async def publish_resolution(store: Any, provider: Any, pr_info: Any, row: Any) -> str:
-    """Bring GitHub in line with one resolved record. Idempotent.
+    """Publish one resolved record (and the rest of its head). Idempotent."""
+    await publish_head(store, provider, pr_info, row.head_sha)
+    return _state(store, row)
 
-    The badge first, then the gate status, which counts the finding as
-    cleared only once its badge shows it. Returns ``published``,
-    ``comment_pending`` or ``status_pending``. A pending step is scheduled for
-    the worker's sweep.
-    """
+
+def _state(store: Any, row: Any) -> str:
     current = store.get_disposition(row.id) or row
     if current.status != STATUS_RESOLVED:
         return PUBLISHED
     if not current.comment_synced:
-        if not await _sync_badge(provider, pr_info, current):
-            store.defer_publication(current.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
-            return COMMENT_PENDING
-        store.mark_comment_synced(current.id)
-    if (
-        current.role == "gate"
-        and not current.status_synced
-        and not await refresh_gate_status(store, provider, pr_info, current.head_sha)
-    ):
-        store.defer_publication(current.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
+        return COMMENT_PENDING
+    if current.role == "gate" and not current.status_synced:
         return STATUS_PENDING
     return PUBLISHED
 
 
-async def _sync_badge(provider: Any, pr_info: Any, row: Any) -> bool:
-    resolved = resolved_body(row.body, row.decision_id)
+async def publish_head(store: Any, provider: Any, pr_info: Any, head_sha: str) -> bool:
+    """Bring GitHub in line with every resolution on ``head_sha``. Idempotent.
+
+    False when another writer holds the head; its unpublished rows are then
+    scheduled for the sweep.
+    """
+    import asyncio
+    import uuid
+
+    key = _lock_key(pr_info.owner, pr_info.repo, pr_info.number, head_sha)
+    holder = "pub_" + uuid.uuid4().hex[:12]
+    waited = 0.0
+    while not store.acquire_publication_lock(key, holder, LOCK_SECONDS):
+        if waited >= LOCK_WAIT_SECONDS:
+            for r in _unpublished(store, pr_info, head_sha):
+                store.defer_publication(r.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
+            return False
+        await asyncio.sleep(LOCK_POLL_SECONDS)
+        waited += LOCK_POLL_SECONDS
     try:
-        if row.comment_id:
-            await provider.update_review_comment(pr_info, row.comment_id, resolved)
-            return True
-        if row.review_id:
-            body = await provider.get_review_body(pr_info, row.review_id)
-            if resolved in body:
-                return True
-            if not row.body or row.body not in body:
-                logger.warning("finding %s not found in review %s", row.finding_key, row.review_id)
-                return False
-            await provider.update_review(
-                pr_info, row.review_id, body.replace(row.body, resolved, 1)
-            )
-            return True
-        # A review-API finding has nothing posted to change.
+        await _publish_badges(store, provider, pr_info, head_sha)
+        if not await refresh_gate_status(store, provider, pr_info, head_sha):
+            for r in _unpublished(store, pr_info, head_sha):
+                store.defer_publication(r.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
         return True
+    finally:
+        store.release_publication_lock(key, holder)
+
+
+def _unpublished(store: Any, pr_info: Any, head_sha: str) -> list[Any]:
+    return [
+        r
+        for r in store.dispositions_for_head(pr_info.owner, pr_info.repo, pr_info.number, head_sha)
+        if r.status == STATUS_RESOLVED
+        and (not r.comment_synced or (r.role == "gate" and not r.status_synced))
+    ]
+
+
+async def _publish_badges(store: Any, provider: Any, pr_info: Any, head_sha: str) -> None:
+    """Show each resolved finding's badge on GitHub. Call only under the head lock."""
+    rows = [
+        r
+        for r in store.dispositions_for_head(pr_info.owner, pr_info.repo, pr_info.number, head_sha)
+        if r.status == STATUS_RESOLVED and not r.comment_synced
+    ]
+    in_bodies: dict[int, list[Any]] = {}
+    for row in rows:
+        if row.comment_id:
+            try:
+                await provider.update_review_comment(
+                    pr_info, row.comment_id, resolved_body(row.body, row.decision_id)
+                )
+                store.mark_comment_synced(row.id)
+            except Exception:
+                logger.warning("could not mark finding %s resolved", row.finding_key, exc_info=True)
+                store.defer_publication(row.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
+        elif row.review_id:
+            in_bodies.setdefault(row.review_id, []).append(row)
+        else:
+            # A review-API finding has nothing posted to change.
+            store.mark_comment_synced(row.id)
+    for review_id, body_rows in in_bodies.items():
+        await _publish_review_body(store, provider, pr_info, review_id, body_rows)
+
+
+async def _publish_review_body(
+    store: Any, provider: Any, pr_info: Any, review_id: int, rows: list[Any]
+) -> None:
+    """Rewrite one review body from GitHub's current text, then read it back.
+
+    Every resolved finding of the review is applied to the text GitHub has
+    now, so a finding another writer already resolved stays resolved. A row
+    is marked published only when the text read back shows its resolution
+    and no longer shows its Blocker.
+    """
+    resolved_rows = [
+        r
+        for r in store.dispositions_for_head(
+            pr_info.owner, pr_info.repo, pr_info.number, rows[0].head_sha
+        )
+        if r.review_id == review_id and r.comment_id == 0 and r.status == STATUS_RESOLVED
+    ]
+    try:
+        current = await provider.get_review_body(pr_info, review_id)
+        wanted = current
+        for r in resolved_rows:
+            done = resolved_body(r.body, r.decision_id)
+            if r.body and r.body in wanted and done not in wanted:
+                wanted = wanted.replace(r.body, done, 1)
+        if wanted != current:
+            await provider.update_review(pr_info, review_id, wanted)
+        shown = await provider.get_review_body(pr_info, review_id)
     except Exception:
-        logger.warning("could not mark finding %s resolved", row.finding_key, exc_info=True)
-        return False
+        logger.warning("could not update review %s", review_id, exc_info=True)
+        shown = ""
+    for r in rows:
+        if shown and resolved_body(r.body, r.decision_id) in shown and r.body not in shown:
+            store.mark_comment_synced(r.id)
+        else:
+            store.defer_publication(r.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
+
+
+def _current_gate_rows(store: Any, pr_info: Any, head_sha: str) -> list[Any]:
+    """The gate rows of the head's current gate review, the one its request posted."""
+    rows = [
+        r
+        for r in store.dispositions_for_head(pr_info.owner, pr_info.repo, pr_info.number, head_sha)
+        if r.role == "gate"
+    ]
+    if not rows:
+        return []
+    current = 0
+    try:
+        request = store.get_by_head(
+            pr_info.owner, pr_info.repo, pr_info.number, head_sha, role="gate"
+        )
+        current = int(request.posted_review_id) if request is not None else 0
+    except (TypeError, ValueError):
+        current = 0
+    if not current:
+        # No posted request to name it: the newest gate review recorded.
+        current = max(rows, key=lambda r: (r.created_at, r.review_id)).review_id
+    return [r for r in rows if r.review_id == current]
 
 
 async def refresh_gate_status(store: Any, provider: Any, pr_info: Any, head_sha: str) -> bool:
-    """Recompute the gate commit status for ``head_sha`` from the findings left.
+    """Recompute the gate commit status for ``head_sha``. Call only under the head lock.
 
-    Only a finding whose badge shows its resolution is counted as cleared.
-    True when the status is current (posted, or commit statuses are off).
+    Counts come from the head's current gate review. A finding counts as
+    cleared only once its badge shows it. True when the status is current
+    (posted, or commit statuses are off, or nothing on this head is recorded).
     """
     from mira.auto_review.poster import GATE_STATUS_CONTEXT, commit_status_enabled
 
-    rows = store.dispositions_for_head(pr_info.owner, pr_info.repo, pr_info.number, head_sha)
-    gate = [r for r in rows if r.role == "gate"]
+    gate = _current_gate_rows(store, pr_info, head_sha)
     cleared = [r for r in gate if is_cleared(r)]
     post = getattr(provider, "post_commit_status", None)
     if gate and commit_status_enabled() and post is not None:
@@ -933,20 +1085,23 @@ async def refresh_gate_status(store: Any, provider: Any, pr_info: Any, head_sha:
 
 
 async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 20) -> int:
-    """Retry each resolution whose badge or gate status is not published yet.
+    """Retry each head whose resolutions are not all on GitHub yet.
 
     ``provider_for(installation_id)`` returns a GitHub writer. Returns how many
-    were fully published. Never raises.
+    due records became fully published. Never raises.
     """
     from mira.models import PRInfo
 
-    published = 0
     try:
         rows = store.unpublished_resolutions(limit=limit)
     except Exception:
         logger.warning("unpublished resolutions not read", exc_info=True)
         return 0
+    heads: dict[tuple[str, str, int, str], Any] = {}
     for row in rows:
+        heads.setdefault((row.owner, row.repo, row.pr_number, row.head_sha), row)
+    published = 0
+    for (owner, repo, number, head), row in heads.items():
         try:
             provider = provider_for(row.installation_id)
             pr_info = PRInfo(
@@ -954,13 +1109,15 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
                 description="",
                 base_branch="",
                 head_branch="",
-                url=f"https://github.com/{row.owner}/{row.repo}/pull/{row.pr_number}",
-                number=row.pr_number,
-                owner=row.owner,
-                repo=row.repo,
+                url=f"https://github.com/{owner}/{repo}/pull/{number}",
+                number=number,
+                owner=owner,
+                repo=repo,
             )
-            if await publish_resolution(store, provider, pr_info, row) == PUBLISHED:
-                published += 1
+            await publish_head(store, provider, pr_info, head)
         except Exception:
-            logger.warning("resolution %s not published", row.id, exc_info=True)
+            logger.warning("resolutions on %s not published", head, exc_info=True)
+    for row in rows:
+        if _state(store, row) == PUBLISHED:
+            published += 1
     return published

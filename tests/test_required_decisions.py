@@ -744,7 +744,8 @@ async def test_a_failed_badge_edit_keeps_blocker_and_gate_until_a_retry(
     # The resolution is recorded, but nothing claims it is published.
     assert (first.status, first.comment_synced) == (rd.STATUS_RESOLVED, 0)
     assert github.edits == {}
-    assert github.statuses == [(HEAD, "failure", "3 blocker(s), 0 warning(s)")]
+    assert {status for _, status, _ in github.statuses} == {"failure"}
+    assert github.statuses[-1] == (HEAD, "failure", "3 blocker(s), 0 warning(s)")
     assert "still shows as a Blocker" in github.replies[-1][1]
     assert first.publish_retry_at > 0
     # The sweep is not due yet; once it is, it publishes in order.
@@ -863,14 +864,14 @@ async def test_a_body_only_finding_is_recorded_and_cited_by_a_pr_comment(
     assert (record.comment_id, record.review_id) == (0, 900)
     assert record.body in github.reviews[900]
     key = record.finding_key
-    assert f"Finding `{key}`" in github.reviews[900]
+    assert f"Finding `{key}@{HEAD}`" in github.reviews[900]
     # Without a finding id, a PR comment is not a citation.
     assert not await rd.handle_pr_comment(store, github, _pr(), f"{DECISION} because")
     handled = await rd.handle_pr_comment(
         store,
         github,
         _pr(),
-        f"`@kory-source` {key} {DECISION} the owner ruled on this order.",
+        f"`@kory-source` {key}@{HEAD} {DECISION} the owner ruled on this order.",
         llm=_Seat([_approved()]),
         registry=_Registry(_record()),
     )
@@ -878,7 +879,7 @@ async def test_a_body_only_finding_is_recorded_and_cited_by_a_pr_comment(
     body = github.reviews[900]
     assert f"{rd.RESOLVED_BADGE} `{DECISION}`" in body
     assert _BLOCKER_BADGE not in body
-    assert github.pr_comments[-1].startswith(f"Finding `{key}`: Accepted")
+    assert github.pr_comments[-1].startswith(f"Finding `{key}@{HEAD}`: Accepted")
     assert github.statuses[-1] == (HEAD, "success", "No blockers")
 
 
@@ -917,6 +918,8 @@ async def test_api_and_gate_read_a_resolution_on_the_exact_head(
     snapshot = _job_result(result)
     key = snapshot["required_decisions"][0]["key"]
     assert snapshot["findings"][0]["decision_key"] == key
+    snapshot["findings"][0]["decision_ref"] = rd.finding_ref(key, HEAD)
+    assert snapshot["required_decisions"][0]["ref"] == f"{key}@{HEAD}"
 
     def job(view: dict[str, Any]) -> dict[str, Any]:
         return {"state": "succeeded", **view}
@@ -927,7 +930,7 @@ async def test_api_and_gate_read_a_resolution_on_the_exact_head(
         store,
         github,
         _pr(),
-        f"{key} {DECISION} the owner ruled on this order.",
+        f"{snapshot['findings'][0]['decision_ref']} {DECISION} the owner ruled on this order.",
         llm=_Seat([_approved()]),
         registry=_Registry(_record()),
     )
@@ -1012,3 +1015,233 @@ def test_the_reviewer_prompt_has_one_rule_for_decisions() -> None:
     ]
     assert "when a human must decide" not in props["agent_prompt"]["description"]
     assert "set decision_required" in props["body"]["description"]
+
+
+# ── A citation is bound to the exact reviewed head ──
+
+
+async def _post_body_only(
+    store: AutoReviewStore, github: _GitHub, result: ReviewResult, head: str
+) -> None:
+    store.enqueue(
+        platform="github",
+        owner=OWNER,
+        repo=REPO,
+        pr_number=NUMBER,
+        head_sha=head,
+        base_sha=BASE,
+        installation_id=1,
+        role="gate",
+        skill="review-gate",
+    )
+    job = store.claim_next("worker", lease_seconds=30, deadline_seconds=30)
+    assert job is not None and job.head_sha == head
+    pr = _pr()
+    pr.head_sha = head
+    await post_if_current(store, job.id, github, pr, result, head, diff_text=DELETIONS_ONLY)
+
+
+def _cite(ref: str) -> str:
+    return f"`@kory-source` {ref} {DECISION} the owner ruled on this order."
+
+
+async def test_a_delayed_citation_never_moves_to_another_head(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    store = AutoReviewStore(db)
+    first, second = _GitHub(), _GitHub()
+    same = _finding(path="app/gone.py", line=1)
+    await _post_body_only(store, first, _result(same), HEAD)
+    [old] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    await _post_body_only(store, second, _result(same), HEAD_NEXT)
+    [new] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD_NEXT)
+    assert old.finding_key == new.finding_key
+    seat, registry = _Seat([_approved()]), _Registry(_record())
+    # The first head's finding is settled.
+    await rd.handle_pr_comment(
+        store, first, _pr(), _cite(f"{old.finding_key}@{HEAD}"), llm=seat, registry=registry
+    )
+    assert store.get_disposition(old.id).status == rd.STATUS_RESOLVED
+    assert store.get_disposition(new.id).status == rd.STATUS_NEEDS_OWNER
+    # A delayed citation of the first head arrives after the second head posted.
+    await rd.handle_pr_comment(
+        store, first, _pr(), _cite(f"{old.finding_key}@{HEAD}"), llm=seat, registry=registry
+    )
+    assert store.get_disposition(new.id).status == rd.STATUS_NEEDS_OWNER
+    assert _BLOCKER_BADGE in second.reviews[900]
+    # A bare finding id names no head, so nothing is settled.
+    await rd.handle_pr_comment(
+        store, second, _pr(), _cite(new.finding_key), llm=seat, registry=registry
+    )
+    assert "Name the finding with the head" in second.pr_comments[-1]
+    assert store.get_disposition(new.id).status == rd.STATUS_NEEDS_OWNER
+    # A head this finding was never reviewed on is refused.
+    other = "d" * 40
+    await rd.handle_pr_comment(
+        store, second, _pr(), _cite(f"{new.finding_key}@{other}"), llm=seat, registry=registry
+    )
+    assert "No such finding was reviewed on that head" in second.pr_comments[-1]
+    assert store.get_disposition(new.id).status == rd.STATUS_NEEDS_OWNER
+    # Only a citation of the second head settles the second head.
+    await rd.handle_pr_comment(
+        store,
+        second,
+        _pr(),
+        _cite(f"{new.finding_key}@{HEAD_NEXT}"),
+        llm=_Seat([_approved()], head=HEAD_NEXT),
+        registry=registry,
+    )
+    assert store.get_disposition(new.id).status == rd.STATUS_RESOLVED
+    assert store.get_disposition(old.id).decision_id == DECISION
+
+
+# ── Concurrent publication cannot clobber an accepted resolution ──
+
+
+class _SlowGitHub(_GitHub):
+    """Holds ``hold`` (a call name) until ``release`` is set."""
+
+    def __init__(self, hold: str) -> None:
+        super().__init__()
+        self.hold = hold
+        self.entered = __import__("asyncio").Event()
+        self.release = __import__("asyncio").Event()
+
+    async def _pause(self, name: str) -> None:
+        if name == self.hold and not self.release.is_set():
+            self.entered.set()
+            await self.release.wait()
+
+    async def update_review(self, pr_info, review_id, body) -> None:
+        await self._pause("update_review")
+        await super().update_review(pr_info, review_id, body)
+
+    async def post_commit_status(self, pr, sha, state, description, context, url) -> None:
+        await self._pause("post_commit_status")
+        await super().post_commit_status(pr, sha, state, description, context, url)
+
+
+def _body_only_pair_and_a_blocker() -> ReviewResult:
+    return _result(
+        _finding(path="app/gone.py", line=1, title="Owner must rule on removing gone.py"),
+        _finding(path="app/gone.py", line=2, title="Owner must rule on the second removal"),
+        ReviewComment(
+            path="app/gone.py",
+            line=2,
+            end_line=None,
+            severity=Severity.BLOCKER,
+            category="bug",
+            title="Unrelated defect",
+            body="Fix it.",
+            confidence=0.9,
+        ),
+    )
+
+
+async def _due_sweep(store: AutoReviewStore, github: _GitHub, monkeypatch) -> int:
+    later = max(r.publish_retry_at for r in store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD))
+    monkeypatch.setattr("mira.auto_review.store.time.time", lambda: later + 1)
+    return await rd.reconcile_resolutions(store, lambda installation_id: github)
+
+
+async def test_two_writers_on_one_review_body_cannot_restore_a_blocker(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    monkeypatch.setattr(rd, "LOCK_WAIT_SECONDS", 0.0)
+    store = AutoReviewStore(db)
+    github = _SlowGitHub("update_review")
+    await _post_body_only(store, github, _body_only_pair_and_a_blocker(), HEAD)
+    a, b = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    seat, registry = _Seat([_approved()]), _Registry(_record())
+    # Writer A takes the head and stops inside its review-body write.
+    first = asyncio.create_task(
+        rd.handle_pr_comment(
+            store, github, _pr(), _cite(f"{a.finding_key}@{HEAD}"), llm=seat, registry=registry
+        )
+    )
+    await github.entered.wait()
+    # Writer B is accepted meanwhile; it may not write the shared body now.
+    await rd.handle_pr_comment(
+        store, github, _pr(), _cite(f"{b.finding_key}@{HEAD}"), llm=seat, registry=registry
+    )
+    assert store.get_disposition(b.id).status == rd.STATUS_RESOLVED
+    assert not store.get_disposition(b.id).comment_synced
+    assert "being published" in github.pr_comments[-1]
+    github.release.set()
+    await first
+    # A wrote only what it held; B's Blocker is still visible and not claimed.
+    body = github.reviews[900]
+    assert body.count(rd.RESOLVED_BADGE) == 1
+    assert store.get_disposition(a.id).comment_synced
+    assert not store.get_disposition(b.id).comment_synced
+    assert github.statuses[-1] == (HEAD, "failure", "2 blocker(s), 0 warning(s)")
+    # The sweep publishes B from GitHub's current text: A stays resolved.
+    assert await _due_sweep(store, github, monkeypatch) == 1
+    body = github.reviews[900]
+    assert body.count(rd.RESOLVED_BADGE) == 2
+    assert _BLOCKER_BADGE in body  # the unrelated Blocker stays in force
+    assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
+    assert all(
+        r.comment_synced and r.status_synced
+        for r in store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    )
+
+
+async def test_an_older_status_post_cannot_land_after_a_newer_one(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    monkeypatch.setattr(rd, "LOCK_WAIT_SECONDS", 0.0)
+    store = AutoReviewStore(db)
+    github = _SlowGitHub("post_commit_status")
+    github.release.set()  # the review's own first status is not held
+    await _post(store, github, _result(_finding(), _finding(path="app/other.py", line=51)))
+    github.release.clear()
+    a, b = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    # A's refresh computes "1 blocker" and stalls posting it.
+    first = asyncio.create_task(_accept(store, github, a.comment_id))
+    await github.entered.wait()
+    # B is accepted while A holds the head: no status is posted out of order.
+    await _accept(store, github, b.comment_id)
+    assert store.get_disposition(b.id).status == rd.STATUS_RESOLVED
+    assert not store.get_disposition(b.id).status_synced
+    github.release.set()
+    await first
+    assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
+    assert store.get_disposition(a.id).status_synced
+    assert not store.get_disposition(b.id).status_synced
+    # The next publication is computed from the latest state, and is last.
+    await _due_sweep(store, github, monkeypatch)
+    assert github.statuses[-1] == (HEAD, "success", "No blockers")
+    assert store.get_disposition(b.id).status_synced
+
+
+async def test_gate_counts_come_from_the_current_gate_review(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    store = AutoReviewStore(db)
+    github = _GitHub()
+    await _post(store, github, _result(_finding()))
+    # An older gate review of the same head, with other counts, is on record.
+    store.record_disposition(
+        owner=OWNER,
+        repo=REPO,
+        pr_number=NUMBER,
+        head_sha=HEAD,
+        base_sha=BASE,
+        role="gate",
+        finding_key="rdf_" + "0" * 16,
+        status=rd.STATUS_NEEDS_OWNER,
+        comment_id=55,
+        review_id=899,
+        gate_blockers=7,
+    )
+    await _accept(store, github)
+    assert github.statuses[-1] == (HEAD, "success", "No blockers")

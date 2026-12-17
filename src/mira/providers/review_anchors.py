@@ -49,11 +49,11 @@ def _lines(comment: ReviewComment) -> str:
     return str(comment.line)
 
 
-def unanchored_section(comments: list[ReviewComment], bot_name: str) -> str:
+def unanchored_section(comments: list[ReviewComment], bot_name: str, head_sha: str = "") -> str:
     """Markdown for findings posted in the review body instead of inline."""
     entries: list[str] = []
     for comment in comments:
-        body = format_comment_body(comment, bot_name=bot_name)
+        body = format_comment_body(comment, bot_name=bot_name, head_sha=head_sha)
         if not body.strip():
             continue
         # The body carries the severity badge that parsers already read, so the

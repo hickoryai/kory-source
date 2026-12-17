@@ -362,10 +362,12 @@ async def post_if_current(
     _mark_posted(
         store, existing, pr_info, result, review_id, routing, lines_changed, rendered.confidence
     )
-    if posted:
-        _record_required(store, existing, pr_info, result, head_sha, role, posted[0])
     if role == "gate":
         await publish_gate_status(provider, pr_info, result, head_sha)
+    # Recorded after the first gate status, so a citation's refreshed status
+    # (which needs this record) always follows it.
+    if posted:
+        _record_required(store, existing, pr_info, result, head_sha, role, posted[0])
     return review_id
 
 

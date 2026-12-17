@@ -166,6 +166,11 @@ CREATE TABLE IF NOT EXISTS auto_review_dispositions (
 );
 CREATE INDEX IF NOT EXISTS auto_review_dispositions_comment_idx
     ON auto_review_dispositions (owner, repo, pr_number, comment_id);
+CREATE TABLE IF NOT EXISTS auto_review_publication_locks (
+    lock_key TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL
+);
 """
 
 # A seat worker's claim on one call. Each poll renews the claims of the calls
@@ -249,9 +254,9 @@ class Disposition:
     """One required-decision finding on one reviewed head.
 
     ``status`` is ``open``, ``needs_owner`` or ``resolved_by_decision``.
-    ``finding_key`` is the finding id. ``comment_id`` is its inline comment,
-    or 0 when it sits in the body of review ``review_id`` (or, for a
-    review-API job, nowhere on GitHub). ``body`` is its text as posted, so a
+    ``finding_key`` is the finding id. ``review_id`` is the review that posted
+    it (0 for a review-API job, which posts nothing). ``comment_id`` is its
+    inline comment, or 0 when it sits in that review's body. ``body`` is its text as posted, so a
     resolution edits only its badge. ``gate_blockers`` and ``gate_warnings``
     are the posted review's counts, so the gate status can be recomputed from
     the findings left. ``comment_synced`` and ``status_synced`` say which
@@ -1646,3 +1651,30 @@ class AutoReviewStore:
             (time.time() if now is None else now,),
             f"ORDER BY publish_retry_at, id LIMIT {int(limit)}",
         )
+
+    # ── publication locks ─────────────────────────────────────────────
+
+    def acquire_publication_lock(self, lock_key: str, holder: str, seconds: float) -> bool:
+        """Hold ``lock_key`` for ``seconds``. A lapsed lock may be taken over."""
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO auto_review_publication_locks (lock_key, holder, expires_at) "
+                "VALUES (?, ?, ?) ON CONFLICT (lock_key) DO NOTHING",
+                (lock_key, holder, now + seconds),
+            )
+            if cur.rowcount == 1:
+                return True
+            cur.execute(
+                "UPDATE auto_review_publication_locks SET holder = ?, expires_at = ? "
+                "WHERE lock_key = ? AND (expires_at < ? OR holder = ?)",
+                (holder, now + seconds, lock_key, now, holder),
+            )
+            return cur.rowcount == 1
+
+    def release_publication_lock(self, lock_key: str, holder: str) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                "DELETE FROM auto_review_publication_locks WHERE lock_key = ? AND holder = ?",
+                (lock_key, holder),
+            )

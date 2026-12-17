@@ -170,7 +170,7 @@ def render_review(
     base = "\n\n".join(part for part in parts if part and part.strip())
 
     def compose(in_body: list[ReviewComment]) -> str:
-        section = unanchored_section(in_body, options.bot_name)
+        section = unanchored_section(in_body, options.bot_name, options.commit_sha)
         body = "\n\n".join(part for part in (base, section) if part.strip())
         body = append_model_footer(body, result.actual_models)
         if options.footer_suffix:
@@ -180,7 +180,7 @@ def render_review(
     inline: list[RenderedComment] = []
     for index in finished.inline:
         comment = result.comments[index]
-        text = format_comment_body(comment, bot_name=options.bot_name)
+        text = format_comment_body(comment, bot_name=options.bot_name, head_sha=options.commit_sha)
         if not text.strip():
             continue
         if options.comment_prefix:

@@ -268,10 +268,11 @@ Errors use one shape:
   merge. It is always a `blocker`. Its `disposition` is `open`
   (it departs from a recorded decision) or `needs_owner` (no decision covers
   it); other findings have `decision_required: false` and `disposition: null`.
-  `decision_key` is its finding id (`rdf_` and 16 hex digits). A citation
-  names it in a pull request comment that tags the reviewer with a decision
-  id and a reason. `required_decisions` lists one row per such finding, bound
-  to the reviewed head: `{key, head_sha, path, line, title, confidence,
+  `decision_key` is its finding id (`rdf_` and 16 hex digits) and
+  `decision_ref` names it on the reviewed head (`rdf_…@<head commit>`). A
+  citation names `decision_ref` in a pull request comment that tags the
+  reviewer with a decision id and a reason; it applies to that head only. `required_decisions` lists one row per such finding, bound
+  to the reviewed head: `{key, ref, head_sha, path, line, title, confidence,
   status, earlier_decision_id, decision_id}`. The job view applies each
   citation accepted since the job finished on the same head and finding id:
   the finding's `disposition` and the row's `status` read
