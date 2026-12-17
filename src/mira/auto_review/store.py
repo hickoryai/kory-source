@@ -12,9 +12,9 @@ finishes and posts on its own head. At most one newer head of the same pull
 request and role stays queued behind it, and a later push replaces that
 queued head. The other role is left alone, so both roles of one head can run.
 A posted head is left on the commit it reviewed. A running head whose lease
-lapses, or whose process is shutting down, goes back to ``queued`` unless
-posting has started. After three interruptions the head is skipped instead,
-so a head that keeps stopping the service is not retried forever.
+lapses goes back to ``queued``. A post interrupted during shutdown waits for
+lease expiry before checking GitHub for the outcome. After three interruptions
+the head is skipped, so a head that keeps stopping the service is not retried forever.
 """
 
 from __future__ import annotations
@@ -52,6 +52,8 @@ POST_TRANSIENT_FAILED_CODE = "post_transient_failed"
 UNANCHORED_POST_FAILED_CODE = "post_unanchored_failed"
 # The review stopped on a model provider outage, exhaustion or timeout.
 PROVIDER_ERROR_CODE = "provider_error"
+SEAT_RETRY_EXHAUSTED_CODE = "seat_retry_exhausted"
+SEAT_RETRY_DELAYS = (30.0, 60.0)
 
 # Skip codes a later pull request event may retry. Each one is an outage, a
 # timeout or a race that can clear by itself, so a fresh request can succeed.
@@ -106,6 +108,8 @@ CREATE TABLE IF NOT EXISTS auto_review_requests (
     retry_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     retry_result_json TEXT NOT NULL DEFAULT '',
     posted_confidence INTEGER NOT NULL DEFAULT 0,
+    seat_retry_count INTEGER NOT NULL DEFAULT 0,
+    verify_pending_post INTEGER NOT NULL DEFAULT 0,
     UNIQUE (platform, owner, repo, pr_number, head_sha, role)
 );
 CREATE INDEX IF NOT EXISTS auto_review_requests_state_idx
@@ -192,7 +196,8 @@ _REQUEST_COLUMNS = (
     "id, platform, owner, repo, pr_number, head_sha, base_sha, title, installation_id, "
     "state, posted_review_id, error_code, error_message, lease_owner, lease_expires_at, "
     "created_at, updated_at, started_at, finished_at, interrupt_count, role, skill, reviewer_routing_json, "
-    "post_attempts, post_retry_since, retry_at, retry_result_json, posted_confidence"
+    "post_attempts, post_retry_since, retry_at, retry_result_json, posted_confidence, "
+    "seat_retry_count, verify_pending_post"
 )
 _REQUEST_COLUMN_NAMES = tuple(part.strip() for part in _REQUEST_COLUMNS.split(","))
 
@@ -231,15 +236,16 @@ class AutoReviewRequest:
     role: str
     skill: str
     reviewer_routing_json: str = ""
-    # Transient GitHub posting failures. ``retry_at`` keeps the queued head
-    # unclaimable until its backoff ends; ``retry_result_json`` is the
-    # finished review, so a retry posts it instead of reviewing again.
+    # ``retry_at`` delays queued work. A posting reservation stores the finished
+    # review in ``retry_result_json`` so recovery can reuse it.
     post_attempts: int = 0
     post_retry_since: float = 0.0
     retry_at: float = 0.0
     retry_result_json: str = ""
     # The "Confidence: N/5" the posted review body shows; 0 when it shows none.
     posted_confidence: int = 0
+    seat_retry_count: int = 0
+    verify_pending_post: int = 0
 
 
 _DISPOSITION_COLUMNS = (
@@ -369,7 +375,7 @@ class AutoReviewStore:
             self._ensure_role(cur)
             self._ensure_skill(cur)
             self._ensure_reviewer_routing(cur)
-            self._ensure_post_retry(cur)
+            self._ensure_retry_columns(cur)
             self._ensure_head_role_unique(cur)
             self._ensure_work_claim(cur)
 
@@ -811,14 +817,16 @@ class AutoReviewStore:
             "ALTER TABLE auto_review_requests ADD COLUMN IF NOT EXISTS " + column  # noqa: S608
         )
 
-    def _ensure_post_retry(self, cur: Any) -> None:
-        """Add the posting-retry columns on a database created before them."""
+    def _ensure_retry_columns(self, cur: Any) -> None:
+        """Add retry and recovery columns to an existing database."""
         columns = (
             ("post_attempts", "post_attempts INTEGER NOT NULL DEFAULT 0"),
             ("post_retry_since", "post_retry_since DOUBLE PRECISION NOT NULL DEFAULT 0"),
             ("retry_at", "retry_at DOUBLE PRECISION NOT NULL DEFAULT 0"),
             ("retry_result_json", "retry_result_json TEXT NOT NULL DEFAULT ''"),
             ("posted_confidence", "posted_confidence INTEGER NOT NULL DEFAULT 0"),
+            ("seat_retry_count", "seat_retry_count INTEGER NOT NULL DEFAULT 0"),
+            ("verify_pending_post", "verify_pending_post INTEGER NOT NULL DEFAULT 0"),
         )
         if self._db._backend == "sqlite":
             cur.execute("PRAGMA table_info(auto_review_requests)")
@@ -907,6 +915,8 @@ class AutoReviewStore:
             "retry_at DOUBLE PRECISION NOT NULL DEFAULT 0, "
             "retry_result_json TEXT NOT NULL DEFAULT '', "
             "posted_confidence INTEGER NOT NULL DEFAULT 0, "
+            "seat_retry_count INTEGER NOT NULL DEFAULT 0, "
+            "verify_pending_post INTEGER NOT NULL DEFAULT 0, "
             "UNIQUE (platform, owner, repo, pr_number, head_sha, role))"
         )
         cur.execute("PRAGMA table_info(auto_review_requests_old)")
@@ -928,7 +938,7 @@ class AutoReviewStore:
             "UPDATE auto_review_requests SET state = 'skipped', posted_review_id = '', "
             "error_code = ?, error_message = ?, interrupt_count = interrupt_count + 1, "
             "lease_owner = '', lease_expires_at = 0, finished_at = ?, updated_at = ? "
-            "WHERE state = 'running' AND posted_review_id = '' "
+            "WHERE state = 'running' AND posted_review_id IN ('', 'pending') "
             "AND interrupt_count + 1 >= ? " + extra_where,
             (
                 INTERRUPT_CAP_CODE,
@@ -949,24 +959,29 @@ class AutoReviewStore:
             )
         return skipped
 
-    def requeue_unposted(self, request_id: str) -> bool:
+    def requeue_unposted(self, request_id: str, *, lease_owner: str | None = None) -> bool:
         """Put one interrupted running head back on the queue.
 
-        A superseded head stays superseded. A head that has started posting
-        stays running so a second comment is not sent. The third interruption
+        A superseded head stays superseded. A posting reservation waits for
+        the expired-lease sweep so the in-flight write can settle. The third interruption
         marks the head skipped with ``interrupted_retry_cap`` instead.
         Returns True when the row moved back to ``queued``.
         """
         now = time.time()
         with self._cursor() as cur:
-            self._skip_interrupted(cur, "AND id = ?", (request_id,), now)
+            self._skip_interrupted(
+                cur,
+                "AND posted_review_id = '' AND id = ? AND lease_owner = COALESCE(?, lease_owner)",
+                (request_id, lease_owner),
+                now,
+            )
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'queued', error_code = '', "
                 "error_message = '', interrupt_count = interrupt_count + 1, "
                 "lease_owner = '', lease_expires_at = 0, started_at = 0, finished_at = 0, "
                 "updated_at = ? WHERE id = ? AND state = 'running' AND posted_review_id = '' "
-                "AND interrupt_count + 1 < ?",
-                (now, request_id, MAX_INTERRUPTIONS),
+                "AND interrupt_count + 1 < ? AND lease_owner = COALESCE(?, lease_owner)",
+                (now, request_id, MAX_INTERRUPTIONS, lease_owner),
             )
             return cur.rowcount == 1
 
@@ -974,22 +989,22 @@ class AutoReviewStore:
         """Requeue running heads whose lease lapsed and that have not posted.
 
         A lease that lapsed inside ``grace_seconds`` stays with its owner so
-        a replacement process does not take it during shutdown. The shutting
-        down process requeues its own head immediately. A superseded head is
-        not running, so it is left superseded. A head that already started
-        posting is left running. A head that has already been interrupted
-        twice is skipped instead of queued. Returns how many heads were queued
-        again.
+        a replacement process does not take it during shutdown. A head that
+        started posting must verify the outcome with GitHub before posting
+        again. A head already interrupted twice is skipped instead of queued.
+        Returns how many heads were queued again.
         """
         now = time.time() if now is None else now
         cutoff = now - max(0.0, grace_seconds)
         with self._cursor() as cur:
             self._skip_interrupted(cur, "AND lease_expires_at < ?", (cutoff,), now)
             cur.execute(
-                "UPDATE auto_review_requests SET state = 'queued', error_code = '', "
+                "UPDATE auto_review_requests SET state = 'queued', "
+                "verify_pending_post = CASE WHEN posted_review_id = 'pending' "
+                "THEN 1 ELSE verify_pending_post END, posted_review_id = '', error_code = '', "
                 "error_message = '', interrupt_count = interrupt_count + 1, "
                 "lease_owner = '', lease_expires_at = 0, started_at = 0, finished_at = 0, "
-                "updated_at = ? WHERE state = 'running' AND posted_review_id = '' "
+                "updated_at = ? WHERE state = 'running' AND posted_review_id IN ('', 'pending') "
                 "AND interrupt_count + 1 < ? AND lease_expires_at < ?",
                 (now, MAX_INTERRUPTIONS, cutoff),
             )
@@ -1095,16 +1110,96 @@ class AutoReviewStore:
                 ),
             )
 
-    def cancel_post(self, request_id: str) -> None:
+    def supersede_running(self, req: AutoReviewRequest) -> None:
+        """Release a retry's lease when GitHub already reports a newer head."""
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "
+                "lease_expires_at = 0, finished_at = ?, updated_at = ? "
+                "WHERE id = ? AND state = 'running' AND lease_owner = ? AND posted_review_id = ''",
+                (now, now, req.id, req.lease_owner),
+            )
+
+    def retry_seat_failure(self, req: AutoReviewRequest, reason: str) -> None:
+        """Defer a failed seat attempt under its current lease, or record exhaustion."""
+        if req.seat_retry_count >= len(SEAT_RETRY_DELAYS):
+            self.mark_skipped(
+                req.id, SEAT_RETRY_EXHAUSTED_CODE, reason, lease_owner=req.lease_owner
+            )
+            return
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_requests SET state = 'queued', "
+                "seat_retry_count = seat_retry_count + 1, error_code = ?, error_message = ?, "
+                "lease_owner = '', lease_expires_at = 0, started_at = 0, finished_at = 0, "
+                "retry_at = ?, updated_at = ? WHERE id = ? AND state = 'running' "
+                "AND posted_review_id = '' AND lease_owner = ? AND seat_retry_count = ?",
+                (
+                    PROVIDER_ERROR_CODE,
+                    reason[:1000],
+                    now + SEAT_RETRY_DELAYS[req.seat_retry_count],
+                    now,
+                    req.id,
+                    req.lease_owner,
+                    req.seat_retry_count,
+                ),
+            )
+
+    def defer_recovery(
+        self, request_id: str, *, retry_at: float, code: str, message: str, lease_owner: str
+    ) -> bool:
+        """Queue a recovering head again when GitHub could not be read.
+
+        The saved review and the pending-post check stay as they are, so the
+        next attempt still verifies the GitHub outcome before any write. The
+        attempt counts toward the transient post retry window.
+        """
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_requests SET state = 'queued', "
+                "error_code = ?, error_message = ?, lease_owner = '', lease_expires_at = 0, "
+                "started_at = 0, finished_at = 0, updated_at = ?, "
+                "post_attempts = post_attempts + 1, "
+                "post_retry_since = CASE WHEN post_retry_since > 0 "
+                "THEN post_retry_since ELSE ? END, retry_at = ? "
+                "WHERE id = ? AND state = 'running' AND posted_review_id = '' "
+                "AND lease_owner = ?",
+                (code, message[:1000], now, now, retry_at, request_id, lease_owner),
+            )
+            return cur.rowcount == 1
+
+    def expire_pending_lease(self, request_id: str, lease_owner: str) -> bool:
+        """Let the expired-lease sweep verify a reservation its worker has left.
+
+        Call only after the worker's heartbeat has stopped and no write is in
+        flight. The row stays running with its ``pending`` reservation.
+        """
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_requests SET lease_expires_at = ?, updated_at = ? "
+                "WHERE id = ? AND state = 'running' AND posted_review_id = 'pending' "
+                "AND lease_owner = ? AND lease_expires_at > ?",
+                (now, now, request_id, lease_owner, now),
+            )
+            return cur.rowcount == 1
+
+    def cancel_post(self, request_id: str, *, lease_owner: str | None = None) -> None:
         """Release the reservation when GitHub reports a newer head before writing."""
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET posted_review_id = '' "
-                "WHERE id = ? AND state = 'running' AND posted_review_id = 'pending'",
-                (request_id,),
+                "WHERE id = ? AND state = 'running' AND posted_review_id = 'pending' "
+                "AND lease_owner = COALESCE(?, lease_owner)",
+                (request_id, lease_owner),
             )
 
-    def begin_post(self, request_id: str) -> bool:
+    def begin_post(
+        self, request_id: str, *, result_json: str = "", lease_owner: str | None = None
+    ) -> bool:
         """True when this running head may post. A second caller loses."""
         now = time.time()
         with self._cursor() as cur:
@@ -1116,22 +1211,26 @@ class AutoReviewStore:
                     "ON newer.platform = target.platform AND newer.owner = target.owner "
                     "AND newer.repo = target.repo AND newer.pr_number = target.pr_number "
                     "AND newer.role = target.role AND newer.state = 'queued' "
-                    "SET target.posted_review_id = 'pending', target.updated_at = ? "
+                    "SET target.posted_review_id = 'pending', target.updated_at = ?, "
+                    "target.retry_result_json = ? "
                     "WHERE target.id = ? AND target.state = 'running' "
+                    "AND target.lease_owner = COALESCE(?, target.lease_owner) "
                     "AND target.posted_review_id = '' AND newer.id IS NULL",
-                    (now, request_id),
+                    (now, result_json, request_id, lease_owner),
                 )
                 return cur.rowcount == 1
             cur.execute(
-                "UPDATE auto_review_requests SET posted_review_id = 'pending', updated_at = ? "  # noqa: S608
+                "UPDATE auto_review_requests SET posted_review_id = 'pending', updated_at = ?, "  # noqa: S608
+                "retry_result_json = ? "
                 "WHERE id = ? AND state = 'running' AND posted_review_id = '' "
+                "AND lease_owner = COALESCE(?, lease_owner) "
                 "AND NOT EXISTS (SELECT 1 FROM auto_review_requests AS newer "
                 "WHERE newer.platform = auto_review_requests.platform "
                 "AND newer.owner = auto_review_requests.owner "
                 "AND newer.repo = auto_review_requests.repo "
                 "AND newer.pr_number = auto_review_requests.pr_number "
                 "AND newer.role = auto_review_requests.role AND newer.state = 'queued')",
-                (now, request_id),
+                (now, result_json, request_id, lease_owner),
             )
             return cur.rowcount == 1
 
@@ -1141,6 +1240,8 @@ class AutoReviewStore:
         review_id: int,
         routing: dict[str, Any] | None = None,
         confidence: int = 0,
+        *,
+        lease_owner: str | None = None,
     ) -> bool:
         now = time.time()
         with self._cursor() as cur:
@@ -1148,8 +1249,9 @@ class AutoReviewStore:
                 "UPDATE auto_review_requests SET state = 'posted', posted_review_id = ?, "
                 "error_code = '', error_message = '', lease_owner = '', lease_expires_at = 0, "
                 "finished_at = ?, updated_at = ?, reviewer_routing_json = ?, "
-                "retry_at = 0, retry_result_json = '', posted_confidence = ? "
-                "WHERE id = ? AND posted_review_id = 'pending'",
+                "retry_at = 0, retry_result_json = '', verify_pending_post = 0, posted_confidence = ? "
+                "WHERE id = ? AND state = 'running' AND posted_review_id = 'pending' "
+                "AND lease_owner = COALESCE(?, lease_owner)",
                 (
                     str(review_id),
                     now,
@@ -1157,11 +1259,20 @@ class AutoReviewStore:
                     json.dumps(routing) if routing else "",
                     int(confidence),
                     request_id,
+                    lease_owner,
                 ),
             )
             return cur.rowcount == 1
 
-    def mark_skipped(self, request_id: str, code: str, message: str) -> bool:
+    def mark_skipped(
+        self,
+        request_id: str,
+        code: str,
+        message: str,
+        *,
+        lease_owner: str | None = None,
+        unposted_only: bool = False,
+    ) -> bool:
         """Terminal skip. Does not overwrite superseded or posted heads."""
         now = time.time()
         with self._cursor() as cur:
@@ -1169,8 +1280,9 @@ class AutoReviewStore:
                 "UPDATE auto_review_requests SET state = 'skipped', posted_review_id = '', "
                 "error_code = ?, error_message = ?, lease_owner = '', lease_expires_at = 0, "
                 "retry_at = 0, retry_result_json = '', "
-                "finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'",
-                (code, message[:1000], now, now, request_id),
+                "finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running' "
+                "AND lease_owner = COALESCE(?, lease_owner) AND (? = 0 OR posted_review_id = '')",
+                (code, message[:1000], now, now, request_id, lease_owner, int(unposted_only)),
             )
             return cur.rowcount == 1
 
@@ -1182,6 +1294,7 @@ class AutoReviewStore:
         result_json: str,
         code: str,
         message: str,
+        lease_owner: str | None = None,
     ) -> bool:
         """Queue a head whose GitHub write failed transiently, for a later retry.
 
@@ -1201,8 +1314,9 @@ class AutoReviewStore:
                 "post_retry_since = CASE WHEN post_retry_since > 0 "
                 "THEN post_retry_since ELSE ? END, "
                 "retry_at = ?, retry_result_json = ? "
-                "WHERE id = ? AND state = 'running' AND posted_review_id = 'pending'",
-                (code, message[:1000], now, now, retry_at, result_json, request_id),
+                "WHERE id = ? AND state = 'running' AND posted_review_id = 'pending' "
+                "AND lease_owner = COALESCE(?, lease_owner)",
+                (code, message[:1000], now, now, retry_at, result_json, request_id, lease_owner),
             )
             return cur.rowcount == 1
 

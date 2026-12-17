@@ -33,11 +33,21 @@ from mira.auto_review.config import (
     trial_mira_config,
 )
 from mira.auto_review.incremental import carry_findings
-from mira.auto_review.poster import ReviewPostDeferred, post_if_current, review_routing_context
+from mira.auto_review.poster import (
+    POST_RETRY_BASE_DELAY_SECONDS,
+    POST_RETRY_MAX_DELAY_SECONDS,
+    POST_RETRY_WINDOW_SECONDS,
+    TRANSIENT_POST_CODE,
+    ReviewPostDeferred,
+    post_if_current,
+    review_routing_context,
+)
 from mira.auto_review.result_codec import load_result
 from mira.auto_review.reviewer_routing import commit_companies, legacy_company, review_routing
 from mira.auto_review.store import (
+    POST_TRANSIENT_FAILED_CODE,
     PROVIDER_ERROR_CODE,
+    RETRYABLE_SKIP_CODES,
     AutoReviewRequest,
     AutoReviewStore,
     AutoReviewWork,
@@ -257,7 +267,7 @@ async def execute_request(
 ) -> None:
     """Review one running head and post it only if that head is still current."""
     current = store.get(req.id)
-    if current is None or current.state != "running":
+    if current is None or current.state != "running" or current.lease_owner != req.lease_owner:
         return
     if not store.repository_allows(current):
         store.mark_skipped(req.id, "repository_disabled", "The repository was disabled.")
@@ -275,13 +285,46 @@ async def execute_request(
     routing_token = review_routing_context.set(None)
     try:
         reader = await reader_factory(req.owner, req.repo, req.installation_id)
-        fetch_started = time.monotonic()
-        snapshot = await capture(reader, req)
+        live = None
+        try:
+            if current.seat_retry_count or current.verify_pending_post:
+                live = await reader.get_pull(req.pr_number)
+            if live is None or live.head_sha == req.head_sha:
+                fetch_started = time.monotonic()
+                snapshot = await capture(reader, req)
+        except Exception as exc:
+            if not (
+                current.seat_retry_count or current.verify_pending_post or current.retry_result_json
+            ):
+                raise
+            if isinstance(exc, SnapshotError) and exc.code not in RETRYABLE_SKIP_CODES:
+                # A missing sha or a deleted pull request fails the same way
+                # on every attempt, so the head is skipped with that code.
+                raise
+            # A retry keeps its saved review and its pending-post check instead
+            # of being skipped because GitHub could not be read this time.
+            _defer_retry_fetch(store, current, exc)
+            return
+        if live is not None and live.head_sha != req.head_sha:
+            store.enqueue(
+                platform=req.platform,
+                owner=req.owner,
+                repo=req.repo,
+                pr_number=req.pr_number,
+                head_sha=live.head_sha,
+                base_sha=live.base_sha,
+                installation_id=req.installation_id,
+                title=live.title,
+                role=role,
+                skill=req.skill,
+            )
+            store.supersede_running(req)
+            return
         logger.info(
             "auto review snapshot request=%s seconds=%.3f", req.id, time.monotonic() - fetch_started
         )
         fresh = store.get(req.id)
-        if fresh is None or fresh.state != "running":
+        if fresh is None or fresh.state != "running" or fresh.lease_owner != req.lease_owner:
             return
         from mira.core.engine import _restrict_diff_to_paths
 
@@ -355,16 +398,14 @@ async def execute_request(
             advanced = False
             for attempt in range(POST_RETRY_MAX_ATTEMPTS):
                 fresh = store.get(req.id)
-                if fresh is None or fresh.state != "running":
+                if (
+                    fresh is None
+                    or fresh.state != "running"
+                    or fresh.lease_owner != req.lease_owner
+                ):
                     return
                 if fresh.posted_review_id == "pending":
-                    # The previous write may have reached GitHub before its
-                    # process died. Clear the reservation without resubmitting.
-                    store.mark_skipped(
-                        req.id,
-                        "post_reservation_unknown",
-                        "Posting reservation has no recorded outcome; not resubmitting an uncertain write",
-                    )
+                    # A live reservation belongs to its writer until lease recovery.
                     return
                 if attempt:
                     remaining = posting_deadline - time.monotonic()
@@ -448,6 +489,7 @@ async def execute_request(
                             snapshot.meta.head_sha,
                             lines_changed=changed_lines(snapshot.diff_text),
                             diff_text=snapshot.diff_text,
+                            lease_owner=req.lease_owner,
                         )
                     else:
                         posted = await poster(
@@ -483,17 +525,22 @@ async def execute_request(
                 )
                 return
     except asyncio.CancelledError:
-        store.requeue_unposted(req.id)
+        store.requeue_unposted(req.id, lease_owner=req.lease_owner)
         raise
     except SnapshotError as exc:
-        store.mark_skipped(req.id, exc.code, str(exc))
+        store.mark_skipped(req.id, exc.code, str(exc), lease_owner=req.lease_owner)
     except Exception as exc:
         logger.exception("auto review %s failed", req.id)
-        if _provider_outage(exc):
+        if seat_failure := _provider_outage_code(exc, seat_only=True):
             message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
-            store.mark_skipped(req.id, PROVIDER_ERROR_CODE, message)
+            store.retry_seat_failure(req, f"{seat_failure}: {message}")
+        elif _provider_outage(exc):
+            message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
+            store.mark_skipped(req.id, PROVIDER_ERROR_CODE, message, lease_owner=req.lease_owner)
         else:
-            store.mark_skipped(req.id, "review_failed", "review_failed")
+            store.mark_skipped(
+                req.id, "review_failed", "review_failed", lease_owner=req.lease_owner
+            )
     finally:
         review_routing_context.reset(routing_token)
         review_skill_line.reset(skill_token)
@@ -504,6 +551,39 @@ async def execute_request(
             time.monotonic() - started,
             final.state if final else "missing",
         )
+
+
+def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exception) -> None:
+    """Queue a retrying head again after GitHub could not be read.
+
+    A head with a saved review waits on the transient post schedule and
+    fails once its window is spent. A seat retry uses one of its retries.
+    """
+    message = f"{type(exc).__name__}: {exc}"
+    logger.warning("auto review retry could not read GitHub request=%s: %s", row.id, message)
+    if not (row.verify_pending_post or row.retry_result_json):
+        store.retry_seat_failure(row, f"pull_unavailable: {message}")
+        return
+    now = time.time()
+    attempt = int(row.post_attempts or 0) + 1
+    since = float(row.post_retry_since or 0) or now
+    if now - since >= POST_RETRY_WINDOW_SECONDS:
+        store.mark_skipped(
+            row.id,
+            POST_TRANSIENT_FAILED_CODE,
+            f"GitHub still unreadable after {attempt} attempts over "
+            f"{(now - since) / 60:.0f} minutes: {message}",
+            lease_owner=row.lease_owner,
+        )
+        return
+    delay = min(POST_RETRY_MAX_DELAY_SECONDS, POST_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1))
+    store.defer_recovery(
+        row.id,
+        retry_at=now + delay,
+        code=TRANSIENT_POST_CODE,
+        message=message,
+        lease_owner=row.lease_owner,
+    )
 
 
 # Provider failures that can clear by themselves: no free seat, a workstation
@@ -528,14 +608,20 @@ _CATCH_ALL_ROUTER_KINDS = frozenset({"kory_failed", "router_failed"})
 
 def _provider_outage(exc: BaseException) -> bool:
     """True when ``exc`` or an exception it wraps is a transient provider failure."""
+    return _provider_outage_code(exc) is not None
+
+
+def _provider_outage_code(exc: BaseException, *, seat_only: bool = False) -> str | None:
     from mira.llm.kory import RouterTransportError
 
+    llm_codes = {"kory_workstation_outage", "kory_timeout"} if seat_only else _TRANSIENT_LLM_CODES
+    router_kinds = {"workstation_outage", "timeout"} if seat_only else _TRANSIENT_ROUTER_KINDS
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         if isinstance(current, TimeoutError):
-            return True
+            return None if seat_only else "timeout"
         # The first provider error in the chain decides: a deterministic one
         # is not overridden by an earlier outage it was raised while handling.
         # A catch-all defers to its explicit cause only; implicit context is
@@ -545,12 +631,12 @@ def _provider_outage(exc: BaseException) -> bool:
             if current.code in _CATCH_ALL_LLM_CODES:
                 current = current.__cause__
                 continue
-            return current.code in _TRANSIENT_LLM_CODES
+            return current.code if current.code in llm_codes else None
         if isinstance(current, RouterTransportError):
             if current.kind in _CATCH_ALL_ROUTER_KINDS:
                 current = current.__cause__
                 continue
-            return current.kind in _TRANSIENT_ROUTER_KINDS
+            return current.kind if current.kind in router_kinds else None
         # An explicit cause always counts. Implicit context counts unless the
         # raise suppressed it (``from None``), so a deterministic error raised
         # while handling a timeout is not mistaken for an outage.
@@ -560,7 +646,7 @@ def _provider_outage(exc: BaseException) -> bool:
             current = current.__context__
         else:
             current = None
-    return False
+    return None
 
 
 async def _review(
@@ -739,18 +825,32 @@ class AutoReviewExecutor:
             )
         except TimeoutError:
             self.store.mark_skipped(
-                job.id, "deadline_exceeded", "the review did not finish in time"
+                job.id,
+                "deadline_exceeded",
+                "the review did not finish in time",
+                lease_owner=self.worker_id,
+                unposted_only=True,
             )
         except asyncio.CancelledError:
-            self.store.requeue_unposted(job.id)
+            self.store.requeue_unposted(job.id, lease_owner=self.worker_id)
             raise
         except Exception:
             logger.exception("auto review executor crashed on %s", job.id)
-            self.store.mark_skipped(job.id, "internal_error", "internal_error")
+            self.store.mark_skipped(
+                job.id,
+                "internal_error",
+                "internal_error",
+                lease_owner=self.worker_id,
+                unposted_only=True,
+            )
         finally:
             pulse.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await pulse
+            # A reservation left without an outcome no longer has a writer.
+            # Expire it now so the sweep verifies GitHub without waiting out
+            # the lease the heartbeat last renewed.
+            self.store.expire_pending_lease(job.id, self.worker_id)
 
 
 def _reader_factory(app_auth: Any) -> ReaderFactory:

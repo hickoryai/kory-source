@@ -112,7 +112,7 @@ def is_transient_post_error(exc: BaseException) -> bool:
 
 
 async def find_posted_review(
-    provider: object, pr_info: PRInfo, head_sha: str, role: str
+    provider: object, pr_info: PRInfo, head_sha: str, role: str, *, required: bool = False
 ) -> int | None:
     """Id of a review already on the pull request for this head and role.
 
@@ -120,6 +120,8 @@ async def find_posted_review(
     """
     find = getattr(provider, "find_review_with_marker", None)
     if find is None:
+        if required:
+            raise RuntimeError("provider cannot verify the outcome of the previous review post")
         return None
     found = await find(pr_info, review_preamble(head_sha, role))
     return int(found) if found else None
@@ -265,6 +267,7 @@ async def post_if_current(
     *,
     lines_changed: int = 0,
     diff_text: str | None = None,
+    lease_owner: str | None = None,
 ) -> int | None:
     """Post at most once. Superseded and already-posted heads do not write again.
 
@@ -282,9 +285,10 @@ async def post_if_current(
     if existing.state == "posted" and existing.posted_review_id not in {"", "pending"}:
         return int(existing.posted_review_id or 0)
     if not store.repository_allows(existing):
-        store.mark_skipped(request_id, "repository_disabled", "The repository was disabled.")
-        return None
-    if not store.begin_post(request_id):
+        store.mark_skipped(
+            request_id, "repository_disabled", "The repository was disabled.",
+            lease_owner=existing.lease_owner,
+        )
         return None
     result.actual_models = list(
         dict.fromkeys(result.actual_models + actual_models_from_work(store, request_id))
@@ -294,10 +298,18 @@ async def post_if_current(
     role = existing.role or "opinion"
     # Rendered once: the posted body and the stored confidence come from it.
     rendered = render_secondary_review(result, head_sha, role, routing, diff_text)
+    if not store.begin_post(
+        request_id,
+        result_json=dump_result(result),
+        lease_owner=lease_owner if lease_owner is not None else existing.lease_owner,
+    ):
+        return None
     try:
-        adopted = await find_posted_review(provider, pr_info, head_sha, role)
+        adopted = await find_posted_review(
+            provider, pr_info, head_sha, role, required=bool(existing.verify_pending_post)
+        )
     except Exception as exc:
-        if is_transient_post_error(exc):
+        if existing.verify_pending_post or is_transient_post_error(exc):
             # Posting blind could duplicate a review an earlier attempt left.
             _defer(store, existing, result, exc)
         logger.warning(
@@ -305,7 +317,10 @@ async def post_if_current(
         )
         adopted = None
     if not store.repository_allows(existing):
-        store.mark_skipped(request_id, "repository_disabled", "The repository was disabled.")
+        store.mark_skipped(
+            request_id, "repository_disabled", "The repository was disabled.",
+            lease_owner=existing.lease_owner,
+        )
         return None
     if adopted:
         return await _adopt(
@@ -335,15 +350,19 @@ async def post_if_current(
             on_published=posted.append,
         )
     except StaleReviewError:
-        store.cancel_post(request_id)
+        store.cancel_post(request_id, lease_owner=existing.lease_owner)
         return None
     except Exception as exc:
         if isinstance(exc, UnanchoredReviewError) and not is_transient_post_error(exc):
             # Retryable: the next pull request event queues this head again.
-            store.mark_skipped(request_id, UNANCHORED_POST_FAILED_CODE, str(exc))
+            store.mark_skipped(
+                request_id, UNANCHORED_POST_FAILED_CODE, str(exc), lease_owner=existing.lease_owner
+            )
             raise
         if not is_transient_post_error(exc):
-            store.mark_skipped(request_id, "post_failed", str(exc))
+            store.mark_skipped(
+                request_id, "post_failed", str(exc), lease_owner=existing.lease_owner
+            )
             raise
         # GitHub can create the review and still answer with a server error.
         try:
@@ -365,9 +384,10 @@ async def post_if_current(
                 rendered.confidence,
             )
         _defer(store, existing, result, exc)
-    _mark_posted(
+    if not _mark_posted(
         store, existing, pr_info, result, review_id, routing, lines_changed, rendered.confidence
-    )
+    ):
+        return None
     if role == "gate" and store.repository_allows(existing):
         await publish_gate_status(provider, pr_info, result, head_sha)
     # Recorded after the first gate status, so a citation's refreshed status
@@ -414,14 +434,18 @@ def _mark_posted(
     routing: dict[str, Any] | None,
     lines_changed: int,
     confidence: int,
-) -> None:
+) -> bool:
     """Record the post; only the call that moves the request to posted records its event.
 
     ``confidence`` is the score the rendered body shows, so a head whose
     review carries a Blocker is never stored as a final 5/5.
     """
-    if store.mark_posted(existing.id, review_id, routing, confidence):
-        record_posted_review(existing, pr_info, result, lines_changed=lines_changed)
+    if not store.mark_posted(
+        existing.id, review_id, routing, confidence, lease_owner=existing.lease_owner
+    ):
+        return False
+    record_posted_review(existing, pr_info, result, lines_changed=lines_changed)
+    return True
 
 
 async def _adopt(
@@ -436,7 +460,7 @@ async def _adopt(
     routing: dict[str, Any] | None,
     lines_changed: int,
     local_confidence: int,
-) -> int:
+) -> int | None:
     confidence = await adopted_confidence(provider, pr_info, review_id, local_confidence)
     logger.info(
         "auto review: adopted review %s already on GitHub request=%s head=%s role=%s",
@@ -445,7 +469,10 @@ async def _adopt(
         head_sha,
         role,
     )
-    _mark_posted(store, existing, pr_info, result, review_id, routing, lines_changed, confidence)
+    if not _mark_posted(
+        store, existing, pr_info, result, review_id, routing, lines_changed, confidence
+    ):
+        return None
     if role == "gate" and store.repository_allows(existing):
         await publish_gate_status(
             provider, pr_info, result, head_sha, adopted_confidence=confidence
@@ -467,6 +494,7 @@ def _defer(store: AutoReviewStore, existing: Any, result: ReviewResult, exc: Bas
             POST_TRANSIENT_FAILED_CODE,
             f"GitHub write still failing after {attempt} attempts over "
             f"{(now - since) / 60:.0f} minutes: {exc}",
+            lease_owner=existing.lease_owner,
         )
         raise exc
     delay = min(POST_RETRY_MAX_DELAY_SECONDS, POST_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1))
@@ -476,8 +504,8 @@ def _defer(store: AutoReviewStore, existing: Any, result: ReviewResult, exc: Bas
         result_json=dump_result(result),
         code=TRANSIENT_POST_CODE,
         message=str(exc),
+        lease_owner=existing.lease_owner,
     ):
-        store.mark_skipped(existing.id, POST_TRANSIENT_FAILED_CODE, str(exc))
         raise exc
     raise ReviewPostDeferred(attempt, delay, exc) from exc
 
