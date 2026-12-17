@@ -281,6 +281,9 @@ async def post_if_current(
         return None
     if existing.state == "posted" and existing.posted_review_id not in {"", "pending"}:
         return int(existing.posted_review_id or 0)
+    if not store.repository_allows(existing):
+        store.mark_skipped(request_id, "repository_disabled", "The repository was disabled.")
+        return None
     if not store.begin_post(request_id):
         return None
     result.actual_models = list(
@@ -301,6 +304,9 @@ async def post_if_current(
             "auto review: could not list reviews request=%s, posting: %s", request_id, exc
         )
         adopted = None
+    if not store.repository_allows(existing):
+        store.mark_skipped(request_id, "repository_disabled", "The repository was disabled.")
+        return None
     if adopted:
         return await _adopt(
             store,
@@ -362,11 +368,11 @@ async def post_if_current(
     _mark_posted(
         store, existing, pr_info, result, review_id, routing, lines_changed, rendered.confidence
     )
-    if role == "gate":
+    if role == "gate" and store.repository_allows(existing):
         await publish_gate_status(provider, pr_info, result, head_sha)
     # Recorded after the first gate status, so a citation's refreshed status
     # (which needs this record) always follows it.
-    if posted:
+    if posted and store.repository_allows(existing):
         _record_required(store, existing, pr_info, result, head_sha, role, posted[0])
     return review_id
 
@@ -440,7 +446,7 @@ async def _adopt(
         role,
     )
     _mark_posted(store, existing, pr_info, result, review_id, routing, lines_changed, confidence)
-    if role == "gate":
+    if role == "gate" and store.repository_allows(existing):
         await publish_gate_status(
             provider, pr_info, result, head_sha, adopted_confidence=confidence
         )

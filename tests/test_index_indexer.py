@@ -382,7 +382,9 @@ class TestIndexDiff:
         assert ("lodash", "4.17.21") in versions
         assert ("lodash", "4.17.20") not in versions
         mock_llm.complete.assert_not_called()
-        poll.assert_called_once_with("test", "repo")
+        poll.assert_called_once()
+        assert poll.call_args.args == ("test", "repo", "github")
+        assert poll.call_args.kwargs["queued_at"] > 0
         store.close()
 
     async def test_index_diff_clears_removed_manifest(self, tmp_path):

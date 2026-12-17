@@ -29,6 +29,7 @@ from mira.models import (
     ReviewComment,
     ReviewResult,
 )
+from mira.platforms.repository_work import check_webhook_work
 from mira.providers.formatting import REVIEW_SUMMARY_HEADING, format_comment_body, format_key_issues
 from mira.providers.review_anchors import unanchored_section
 from mira.review_text import any_ci_config, strip_check_status
@@ -238,6 +239,7 @@ async def _update_description(
     try:
         block = f"{PR_SUMMARY_START}\n{PR_SUMMARY_HEADING}\n\n{result.pr_summary_block}\n{PR_SUMMARY_END}"
         current = await provider.get_pr_description(pr_info)
+        check_webhook_work()
         await provider.update_pr_description(pr_info, compose_pr_description(current, block, mode))
     except Exception as exc:
         logger.warning("Failed to update PR description summary: %s", exc)
@@ -263,6 +265,7 @@ async def publish_review(
     comment_ids: list[int] = [0] * rendered.comment_count
     review_id = 0
     if not rendered.is_empty:
+        check_webhook_work()
         comment_ids = list(await provider.post_review(pr_info, rendered) or comment_ids)
         review_id = int(getattr(provider, "last_review_id", 0) or 0)
     await _update_description(provider, pr_info, result, options.pr_summary_mode)

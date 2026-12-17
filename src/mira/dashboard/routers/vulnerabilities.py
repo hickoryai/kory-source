@@ -9,9 +9,9 @@ from mira.dashboard.api import (
     PackageSearchHit,
     VulnerabilityModel,
     VulnerabilitySummary,
-    _open_store,
     router,
 )
+from mira.dashboard.repository_scope import open_visible_store
 from mira.db.url import is_server
 
 
@@ -19,9 +19,9 @@ from mira.db.url import is_server
     "/api/repos/{owner:path}/{repo}/vulnerabilities",
     response_model=list[VulnerabilityModel],
 )
-def get_repo_vulnerabilities(owner: str, repo: str) -> list[VulnerabilityModel]:
+def get_repo_vulnerabilities(owner: str, repo: str, platform: str = "") -> list[VulnerabilityModel]:
     """All open vulnerabilities for a single repo (across all of its packages)."""
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         rows = store.list_vulnerabilities()
         return [
             VulnerabilityModel(

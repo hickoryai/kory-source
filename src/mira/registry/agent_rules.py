@@ -762,7 +762,8 @@ def _apply_match(
         for path in b.hooks:
             registry.db.execute(
                 "INSERT INTO registry_anchors (object_id, repo, path, qualified_name, "
-                "symbol_kind, anchor_id, created_at, corpus_id) VALUES (?, ?, ?, '', '', '', ?, ?)",
+                "symbol_kind, anchor_id, created_at, corpus_id, repo_platform) "
+                "VALUES (?, ?, ?, '', '', '', ?, ?, 'github')",
                 (object_id, repo, path, clock(), obj["corpus_id"]),
             )
         registry.db.execute(

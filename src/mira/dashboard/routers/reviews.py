@@ -204,6 +204,10 @@ def _parse_submit(raw: Any) -> SubmitReview | SubmitLocal | JSONResponse:
 
 
 def _visible(request: Request, job: ReviewJob) -> bool:
+    from mira.core.repository_control import RepositoryKey, repository_work_allowed
+
+    if not repository_work_allowed(RepositoryKey(job.platform, job.owner, job.repo)):
+        return False
     principal = _principal(request)
     if principal is not None:
         return job.principal == principal.name and principal.allows(job.owner, job.repo)
@@ -226,6 +230,10 @@ async def submit_review(request: Request) -> JSONResponse:
     owner, repo = body.repo.split("/", 1)
     if not principal.allows(owner, repo):
         return _error(403, "repo_not_allowed", f"This token cannot review {body.repo}.")
+    from mira.core.repository_control import RepositoryKey, repository_work_allowed
+
+    if not repository_work_allowed(RepositoryKey("github", owner, repo)):
+        return _error(404, "repo_not_found", "No such repository.")
 
     svc = service.current()
     server = body.execution_mode == "server"

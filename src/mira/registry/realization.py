@@ -46,6 +46,11 @@ def merge_time(value: Any) -> float | None:
 
 def observe_github(event: str, payload: dict[str, Any], registry: Any = None) -> list[str]:
     """Apply one GitHub webhook to the registry. Never raises."""
+    from mira.registry.repository_scope import record_visible
+
+    repo = (payload.get("repository") or {}).get("full_name") or ""
+    if not record_visible({"repo": repo, "repo_platform": "github"}):
+        return []
     if event == "push":
         # Repository rules follow the default branch with or without a registry.
         from mira.registry.repo_rules.mirror import on_push as sync_repository_rules
@@ -58,7 +63,6 @@ def observe_github(event: str, payload: dict[str, Any], registry: Any = None) ->
             registry = get_registry(create=False)
             if registry is None:
                 return []
-        repo = (payload.get("repository") or {}).get("full_name") or ""
         if event == "push":
             ref = str(payload.get("ref") or "")
             if payload.get("deleted") or not ref.startswith("refs/heads/") or not repo:
@@ -71,6 +75,8 @@ def observe_github(event: str, payload: dict[str, Any], registry: Any = None) ->
             head_repo = (head.get("repo") or {}).get("full_name") or repo
             branch = head.get("ref") or ""
             if not (head_repo and branch):
+                return []
+            if not record_visible({"repo": head_repo, "repo_platform": "github"}):
                 return []
             return registry.on_pull_request(
                 head_repo,

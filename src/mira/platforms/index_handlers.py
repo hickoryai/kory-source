@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from mira.config import load_config
-from mira.index.indexer import index_diff, index_repo
+from mira.core.repository_control import RepositoryKey, repository_work_allowed
+from mira.index.indexer import IndexingCancelled, index_diff, index_repo
 from mira.index.store import IndexStore
 from mira.llm import create_llm
 from mira.llm.kory import refuse_unrequested_seat
+from mira.platforms.repository_work import webhook_work_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,16 @@ async def run_incremental_index(
     given ``RepoFetcher`` and bumps the repo's last-indexed timestamp.
     """
     app_db = _get_app_db()
+    key = RepositoryKey(platform, owner, repo)
+    started = time.time()
+
+    def cancelled() -> bool:
+        return not webhook_work_allowed() or not repository_work_allowed(
+            key, started_at=started, controls=app_db
+        )
+
+    if cancelled():
+        return
     config = load_config()
     from mira.dashboard.models_config import llm_config_for
 
@@ -52,44 +65,40 @@ async def run_incremental_index(
     store = IndexStore.open(owner, repo, platform=platform)
 
     total_affected = len(changed_paths) + len(removed_paths)
-    if total_affected > _INCREMENTAL_FILE_CAP:
-        logger.info(
-            "Push to %s/%s touched %d files (cap=%d), running full re-index",
-            owner,
-            repo,
-            total_affected,
-            _INCREMENTAL_FILE_CAP,
-        )
-        count = await index_repo(
-            owner=owner,
-            repo=repo,
-            config=config,
-            store=store,
-            llm=llm,
-            branch=default_branch,
-            fetcher=fetcher,
-        )
-    else:
-        count = await index_diff(
-            owner=owner,
-            repo=repo,
-            config=config,
-            store=store,
-            llm=llm,
-            changed_paths=changed_paths,
-            removed_paths=removed_paths,
-            branch=default_branch,
-            fetcher=fetcher,
-        )
+    try:
+        if total_affected > _INCREMENTAL_FILE_CAP:
+            count = await index_repo(
+                owner=owner,
+                repo=repo,
+                config=config,
+                store=store,
+                llm=llm,
+                branch=default_branch,
+                fetcher=fetcher,
+                cancel_check=cancelled,
+                platform=platform,
+            )
+        else:
+            count = await index_diff(
+                owner=owner,
+                repo=repo,
+                config=config,
+                store=store,
+                llm=llm,
+                changed_paths=changed_paths,
+                removed_paths=removed_paths,
+                branch=default_branch,
+                fetcher=fetcher,
+                cancel_check=cancelled,
+                platform=platform,
+            )
+        total_files = len(store.all_paths())
+    except IndexingCancelled:
+        return
+    finally:
+        store.close()
 
-    # ``count`` is the number of files re-indexed *this run*, not the total
-    # in the store. For incremental runs that's a small subset (e.g. 3 of 120),
-    # so reading the store's actual path count keeps the repos-list file count
-    # in sync with the detail page.
-    total_files = len(store.all_paths())
-    store.close()
-
-    if count > 0:
+    if count > 0 and not cancelled():
         try:
             app_db.set_repo_status(
                 owner,

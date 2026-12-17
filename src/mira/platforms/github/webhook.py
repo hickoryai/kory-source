@@ -546,6 +546,22 @@ async def dispatch_github_event(
     Mirrors ``dispatch_gitlab_event`` — self-authored events are ignored to
     avoid review loops.
     """
+    from mira.platforms.repository_work import RepositoryWork, add_repository_task
+
+    work = None
+    if event in (
+        "pull_request",
+        "pull_request_review",
+        "issue_comment",
+        "pull_request_review_comment",
+        "push",
+    ):
+        work = RepositoryWork.from_slug(
+            "github", payload.get("repository", {}).get("full_name", "")
+        )
+        if work is not None and not work.allowed():
+            return "ignored"
+
     action = payload.get("action", "")
     cfg = load_config()
 
@@ -554,12 +570,16 @@ async def dispatch_github_event(
     # below — so review-insights data stays current even for paused/ignored
     # PRs. Doesn't return; falls through to the review-trigger branches.
     if event == "pull_request" and payload.get("sender", {}).get("login", "") != f"{bot_name}[bot]":
-        background_tasks.add_task(handle_pr_review_meta, payload, app_auth, bot_name)
+        add_repository_task(
+            background_tasks, work, handle_pr_review_meta, payload, app_auth, bot_name
+        )
 
     # A human submitted a review — capture responsiveness + the review event.
     if event == "pull_request_review" and action == "submitted":
         if payload.get("sender", {}).get("login", "") != f"{bot_name}[bot]":
-            background_tasks.add_task(handle_pull_request_review, payload, app_auth, bot_name)
+            add_repository_task(
+                background_tasks, work, handle_pull_request_review, payload, app_auth, bot_name
+            )
         return "processing"
 
     if (
@@ -569,7 +589,7 @@ async def dispatch_github_event(
     ):
         if payload.get("sender", {}).get("login", "") == f"{bot_name}[bot]":
             return "ignored"
-        background_tasks.add_task(handle_pr_merged, payload, app_auth, bot_name)
+        add_repository_task(background_tasks, work, handle_pr_merged, payload, app_auth, bot_name)
         return "processing"
 
     if event == "pull_request" and action in (_PR_ACTIONS | {"ready_for_review"}):
@@ -615,7 +635,9 @@ async def dispatch_github_event(
         if any(is_pause_label(lbl.get("name")) for lbl in pr_labels):
             logger.info("PR paused via label")
             return "paused"
-        background_tasks.add_task(handle_pull_request, payload, app_auth, bot_name)
+        add_repository_task(
+            background_tasks, work, handle_pull_request, payload, app_auth, bot_name
+        )
         return "processing"
 
     if event == "issue_comment" and action == "created":
@@ -632,11 +654,17 @@ async def dispatch_github_event(
         if "pull_request" in payload.get("issue", {}) and has_mention(comment_body, names):
             cmd_word = command_after_mention(comment_body, names)
             if cmd_word in _PAUSE_KEYWORDS | _RESUME_KEYWORDS:
-                background_tasks.add_task(
-                    handle_pause_resume, payload, app_auth, bot_name, cmd_word
+                add_repository_task(
+                    background_tasks,
+                    work,
+                    handle_pause_resume,
+                    payload,
+                    app_auth,
+                    bot_name,
+                    cmd_word,
                 )
                 return "processing"
-            background_tasks.add_task(handle_comment, payload, app_auth, bot_name)
+            add_repository_task(background_tasks, work, handle_comment, payload, app_auth, bot_name)
             return "processing"
 
     if event == "pull_request_review_comment" and action == "created":
@@ -651,7 +679,9 @@ async def dispatch_github_event(
             return "ignored"
         names = mention_names(bot_name, await app_auth.get_bot_identity())
         if has_mention(rc_body, names):
-            background_tasks.add_task(handle_thread_reject, payload, app_auth, bot_name)
+            add_repository_task(
+                background_tasks, work, handle_thread_reject, payload, app_auth, bot_name
+            )
             return "processing"
 
     if event == "installation" and action == "created":
@@ -675,7 +705,9 @@ async def dispatch_github_event(
             if author_is_filtered(sender, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
                 logger.info("push to %s skipped — author %s filtered", ref, sender)
                 return "ignored"
-            background_tasks.add_task(handle_push_index, payload, app_auth, bot_name)
+            add_repository_task(
+                background_tasks, work, handle_push_index, payload, app_auth, bot_name
+            )
             return "processing"
 
     return "ignored"

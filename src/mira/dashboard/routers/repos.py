@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from datetime import UTC, datetime
+from typing import Literal
 
 from fastapi import HTTPException, Request
 from fastapi import Response as FastAPIResponse
+from pydantic import BaseModel, StrictBool
 
+from mira.core.repository_control import RepositoryControl, RepositoryKey, repository_work_allowed
 from mira.dashboard import api as _api
 from mira.dashboard.api import (
     BlastRadiusModel,
@@ -25,24 +29,68 @@ from mira.dashboard.api import (
     ReviewEventModel,
     SymbolModel,
     _open_relationships,
-    _open_store,
-    _pick_platform_record,
     _require_admin,
     logger,
     router,
 )
+from mira.dashboard.repository_scope import (
+    change_repository_control,
+    open_visible_store,
+    resolve_visible_repo,
+)
 from mira.index.store import IndexStore
+from mira.registry.repository_scope import AmbiguousRepository
 
 
-@router.get("/api/repos", response_model=list[RepoListItem])
-def list_repos() -> list[RepoListItem]:
-    """List all repos from the registry."""
+class RepositoryInventoryItem(RepoListItem):
+    enabled: bool = True
+
+
+class RepositoryEnabledUpdate(BaseModel):
+    platform: Literal["github", "gitlab", "forgejo"]
+    enabled: StrictBool
+
+
+@router.put("/api/repos/{owner:path}/{repo}/enabled")
+def set_repo_enabled(
+    owner: str, repo: str, body: RepositoryEnabledUpdate, request: Request
+) -> dict[str, bool]:
+    _require_admin(request)
+    key = RepositoryKey(body.platform, owner, repo)
+    try:
+        control = change_repository_control(_api._app_db, key, body.enabled, _api._get_index_dir())
+    except AmbiguousRepository as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": str(exc),
+                "source": exc.source,
+                "record": exc.row,
+                "candidates": exc.candidates,
+                "reason": exc.reason,
+                "enabled": _api._app_db.repository_control(key).enabled,
+            },
+        ) from exc
+    if not control.enabled:
+        from mira.index.status import tracker
+
+        tracker.request_cancel(key.slug, platform=key.platform, started_before=control.changed_at)
+    return {"enabled": control.enabled}
+
+
+@router.get("/api/repos", response_model=list[RepositoryInventoryItem])
+def list_repos(request: Request, include_disabled: bool = False) -> list[RepositoryInventoryItem]:
+    """List repositories available for use, with disabled rows for admin management."""
+    if include_disabled:
+        _require_admin(request)
     repos = _api._app_db.list_repos()
+    controls = _api._app_db.repository_controls()
     return [
-        RepoListItem(
+        RepositoryInventoryItem(
             owner=r.owner,
             repo=r.repo,
             platform=r.platform,
+            enabled=control.enabled,
             status=r.status,
             index_mode=r.index_mode,
             file_count=r.files_indexed,
@@ -54,6 +102,10 @@ def list_repos() -> list[RepoListItem]:
             else None,
         )
         for r in repos
+        if (
+            control := controls.get(RepositoryKey(r.platform, r.owner, r.repo), RepositoryControl())
+        ).enabled
+        or include_disabled
     ]
 
 
@@ -129,9 +181,9 @@ async def sync_repos(request: Request) -> dict:
 
 
 @router.get("/api/repos/{owner:path}/{repo}/files", response_model=list[FileModel])
-def list_files(owner: str, repo: str) -> list[FileModel]:
+def list_files(owner: str, repo: str, platform: str = "") -> list[FileModel]:
     """List all indexed files with summaries."""
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         paths = sorted(store.all_paths())
         summaries = store.get_summaries(paths)
 
@@ -157,9 +209,9 @@ def list_files(owner: str, repo: str) -> list[FileModel]:
 
 
 @router.get("/api/repos/{owner:path}/{repo}/dependencies", response_model=DependencyGraph)
-def get_dependencies(owner: str, repo: str) -> DependencyGraph:
+def get_dependencies(owner: str, repo: str, platform: str = "") -> DependencyGraph:
     """Get the dependency graph for a repo."""
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         paths = sorted(store.all_paths())
         summaries = store.get_summaries(paths)
 
@@ -181,14 +233,18 @@ def get_dependencies(owner: str, repo: str) -> DependencyGraph:
 
 
 @router.get("/api/repos/{owner:path}/{repo}/blast-radius.svg")
-def get_blast_radius_svg(owner: str, repo: str) -> FastAPIResponse:
+def get_blast_radius_svg(owner: str, repo: str, platform: str = "") -> FastAPIResponse:
     """Render blast radius as an SVG image."""
     from mira.dashboard.blast_svg import generate_blast_svg
 
     # Rank files by how many other files depend on them
+    controls = _api._app_db.repository_controls()
+    slug = f"{owner}/{repo}".lower()
+    if platform or any(key.slug == slug and not state.enabled for key, state in controls.items()):
+        resolve_visible_repo(owner, repo, platform)
     file_scores: list[tuple[str, int]] = []
     try:
-        with _open_store(owner, repo) as store:
+        with open_visible_store(owner, repo, platform) as store:
             all_paths = sorted(store.all_paths())
             for path in all_paths:
                 summary_obj = store.get_summary(path)
@@ -231,13 +287,15 @@ def get_blast_radius_svg(owner: str, repo: str) -> FastAPIResponse:
         content=svg,
         media_type="image/svg+xml",
         headers={
-            "Cache-Control": "public, max-age=300",
+            "Cache-Control": "no-store",
         },
     )
 
 
 @router.get("/api/repos/{owner:path}/{repo}/blast-radius", response_model=BlastRadiusResponse)
-def get_blast_radius(owner: str, repo: str, changed_paths: str = "") -> BlastRadiusResponse:
+def get_blast_radius(
+    owner: str, repo: str, changed_paths: str = "", platform: str = ""
+) -> BlastRadiusResponse:
     """Get the blast radius for a set of changed files.
 
     Returns both:
@@ -249,7 +307,7 @@ def get_blast_radius(owner: str, repo: str, changed_paths: str = "") -> BlastRad
     """
     internal: list[BlastRadiusModel] = []
 
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         if changed_paths:
             paths = [p.strip() for p in changed_paths.split(",") if p.strip()]
             entries = store.get_blast_radius(paths)
@@ -333,9 +391,9 @@ def get_blast_radius(owner: str, repo: str, changed_paths: str = "") -> BlastRad
 
 
 @router.get("/api/repos/{owner:path}/{repo}/external-refs", response_model=list[ExternalRefModel])
-def get_external_refs(owner: str, repo: str) -> list[ExternalRefModel]:
+def get_external_refs(owner: str, repo: str, platform: str = "") -> list[ExternalRefModel]:
     """Get all external references for a repo."""
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         paths = sorted(store.all_paths())
         refs = store.get_external_refs_for_paths(paths)
 
@@ -351,7 +409,7 @@ def get_external_refs(owner: str, repo: str) -> list[ExternalRefModel]:
 
 
 @router.get("/api/repos/{owner:path}/{repo}/packages", response_model=list[PackageModel])
-def get_packages(owner: str, repo: str) -> list[PackageModel]:
+def get_packages(owner: str, repo: str, platform: str = "") -> list[PackageModel]:
     """List dependencies parsed from manifest and lockfile files.
 
     When the same package appears in both a manifest (e.g. `pyproject.toml`
@@ -361,7 +419,7 @@ def get_packages(owner: str, repo: str) -> list[PackageModel]:
     """
     from mira.index.manifests import _is_lockfile_path
 
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         rows = store.list_manifest_packages()
 
     # Dedupe by (kind, name), preferring lockfile rows.
@@ -384,23 +442,23 @@ def get_packages(owner: str, repo: str) -> list[PackageModel]:
 
 
 @router.post("/api/repos/{owner:path}/{repo}/index")
-async def trigger_index(owner: str, repo: str, request: Request, full: bool = False) -> dict:
+async def trigger_index(
+    owner: str, repo: str, request: Request, full: bool = False, platform: str = ""
+) -> dict:
     """Trigger indexing for a repo. full=true wipes and re-indexes everything."""
     _require_admin(request)
     from mira.index.status import tracker
 
+    record = resolve_visible_repo(owner, repo, platform)
+    owner, repo, platform = record.owner, record.repo, record.platform
     full_name = f"{owner}/{repo}"
+    key = RepositoryKey(platform, owner, repo)
+    started = time.time()
 
     # Check if already indexing
     for j in tracker.get_active():
-        if j.repo == full_name:
+        if j.repo == full_name and j.platform == platform:
             return {"status": "already_indexing"}
-
-    # Resolve the repo's platform and build the matching fetcher.
-    records = _api._app_db.get_repo_any_platform(owner, repo)
-    # Same owner/repo can exist on multiple platforms; prefer
-    # github → gitlab → forgejo (the historical fallback order).
-    platform = _pick_platform_record(records).platform if records else "github"
 
     from mira.platforms.fetch import EmptyRepoError, make_fetcher
 
@@ -447,13 +505,19 @@ async def trigger_index(owner: str, repo: str, request: Request, full: bool = Fa
     from mira.index.indexer import IndexingCancelled, index_repo
     from mira.llm import create_llm
 
+    def cancelled() -> bool:
+        return tracker.is_cancel_requested(
+            full_name, platform=platform
+        ) or not repository_work_allowed(key, started_at=started, controls=_api._app_db)
+
     async def _do_index() -> None:
         count = 0
         store = None
         try:
             from mira.dashboard.models_config import llm_config_for
 
-            tracker.start(full_name)
+            if cancelled():
+                raise IndexingCancelled(0)
             config = load_config()
             # Use the configured indexing model — without this swap we'd
             # silently fall back to the review model, which is slower and
@@ -472,8 +536,11 @@ async def trigger_index(owner: str, repo: str, request: Request, full: bool = Fa
                 store=store,
                 llm=llm,
                 full=full,
-                cancel_check=lambda: tracker.is_cancel_requested(full_name),
+                cancel_check=cancelled,
+                platform=platform,
             )
+            if cancelled():
+                raise IndexingCancelled(count)
             # Real indexing run finished — bump last_indexed_at so the
             # dashboard's "Indexed N ago" reflects this completion.
             # `count` is files re-indexed *this run* (not the store total), so
@@ -487,35 +554,46 @@ async def trigger_index(owner: str, repo: str, request: Request, full: bool = Fa
                 bump_last_indexed=True,
                 platform=platform,
             )
-            tracker.complete(full_name, count)
+            tracker.complete(full_name, count, platform=platform)
             logger.info(
                 "Index %s for %s: %d files", "rebuild" if full else "update", full_name, count
             )
             from mira.outbound_webhooks import INDEXING_COMPLETED, dispatch_event
 
-            await dispatch_event(INDEXING_COMPLETED, {"repo": full_name, "files_indexed": count})
-        except IndexingCancelled as cancelled:
-            tracker.cancel(full_name, cancelled.files_indexed)
+            if not cancelled():
+                await dispatch_event(
+                    INDEXING_COMPLETED, {"repo": full_name, "files_indexed": count}
+                )
+        except IndexingCancelled as stopped:
+            tracker.cancel(full_name, stopped.files_indexed, platform=platform)
             logger.info(
-                "Indexing cancelled for %s after %d files", full_name, cancelled.files_indexed
+                "Indexing cancelled for %s after %d files", full_name, stopped.files_indexed
             )
         except EmptyRepoError as empty:
-            _api._app_db.set_repo_status(owner, repo, "empty", error=str(empty), platform=platform)
-            tracker.complete(full_name, 0)
+            if not cancelled():
+                _api._app_db.set_repo_status(
+                    owner, repo, "empty", error=str(empty), platform=platform
+                )
+            tracker.complete(full_name, 0, platform=platform)
             logger.info("Index skipped for %s — empty repository", full_name)
         except Exception as exc:
-            tracker.fail(full_name, str(exc))
+            tracker.fail(full_name, str(exc), platform=platform)
             logger.exception("Indexing failed for %s", full_name)
         finally:
             if store is not None:
                 store.close()
 
+    if not repository_work_allowed(key, started_at=started, controls=_api._app_db):
+        raise HTTPException(status_code=404, detail="Repository not found")
+    if any(j.repo == full_name and j.platform == platform for j in tracker.get_active()):
+        return {"status": "already_indexing"}
+    tracker.start(full_name, platform=platform)
     asyncio.create_task(_do_index())
     return {"status": "indexing", "full": full}
 
 
 @router.delete("/api/repos/{owner:path}/{repo}/index")
-async def cancel_index(owner: str, repo: str, request: Request) -> dict:
+async def cancel_index(owner: str, repo: str, request: Request, platform: str = "") -> dict:
     """Request cancellation of an in-progress indexing job.
 
     Returns ``{"status": "cancelling"}`` if a job was active,
@@ -526,16 +604,19 @@ async def cancel_index(owner: str, repo: str, request: Request) -> dict:
     _require_admin(request)
     from mira.index.status import tracker
 
-    full_name = f"{owner}/{repo}"
-    if tracker.request_cancel(full_name):
+    record = resolve_visible_repo(owner, repo, platform)
+    full_name = f"{record.owner}/{record.repo}"
+    if tracker.request_cancel(full_name, platform=record.platform):
         return {"status": "cancelling"}
     return {"status": "not_indexing"}
 
 
 @router.get("/api/repos/{owner:path}/{repo}/reviews", response_model=list[ReviewEventModel])
-def list_reviews(owner: str, repo: str, limit: int = 50) -> list[ReviewEventModel]:
+def list_reviews(
+    owner: str, repo: str, limit: int = 50, platform: str = ""
+) -> list[ReviewEventModel]:
     """List recent review events for a repo."""
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         events = store.list_review_events(limit=limit)
         return [
             ReviewEventModel(
@@ -561,9 +642,9 @@ def list_reviews(owner: str, repo: str, limit: int = 50) -> list[ReviewEventMode
 # Keep the catch-all detail route last.  For nested GitLab namespaces it can
 # otherwise consume more specific paths such as ``.../files`` or ``.../rules``.
 @router.get("/api/repos/{owner:path}/{repo}", response_model=RepoDetail)
-def get_repo_detail(owner: str, repo: str) -> RepoDetail:
+def get_repo_detail(owner: str, repo: str, platform: str = "") -> RepoDetail:
     """Get details for a specific repo."""
-    with _open_store(owner, repo) as store:
+    with open_visible_store(owner, repo, platform) as store:
         paths = sorted(store.all_paths())
         summaries = store.get_summaries(paths)
 
@@ -595,8 +676,7 @@ def get_repo_detail(owner: str, repo: str) -> RepoDetail:
             total_external_refs += len(fs.external_refs)
             total_loc += fs.loc or 0
 
-        repo_records = _api._app_db.get_repo_any_platform(owner, repo)
-        repo_record = _pick_platform_record(repo_records) if repo_records else None
+        repo_record = resolve_visible_repo(owner, repo, platform)
         last_indexed = (
             datetime.fromtimestamp(repo_record.last_indexed_at, tz=UTC).isoformat()
             if repo_record and repo_record.last_indexed_at

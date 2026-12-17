@@ -339,6 +339,16 @@ async def dispatch_gitlab_event(
 
     Self-authored events (the bot's own notes/MRs) are ignored to avoid loops.
     """
+    from mira.platforms.repository_work import RepositoryWork, add_repository_task
+
+    work = None
+    if event in ("Merge Request Hook", "Push Hook", "Note Hook"):
+        work = RepositoryWork.from_slug(
+            "gitlab", payload.get("project", {}).get("path_with_namespace", "")
+        )
+        if work is not None and not work.allowed():
+            return "ignored"
+
     actor = payload.get("user", {}).get("username", "") or payload.get("user_username", "")
     bot_identity = await auth.get_bot_identity()
     if actor and bot_identity and actor == bot_identity:
@@ -361,10 +371,14 @@ async def dispatch_gitlab_event(
                     attrs.get("iid", 0),
                 )
                 return "ignored"
-            background_tasks.add_task(handle_merge_request, payload, auth, bot_name)
+            add_repository_task(
+                background_tasks, work, handle_merge_request, payload, auth, bot_name
+            )
             return "processing"
         if action == "merge":
-            background_tasks.add_task(handle_gitlab_merge, payload, auth, bot_name)
+            add_repository_task(
+                background_tasks, work, handle_gitlab_merge, payload, auth, bot_name
+            )
             return "processing"
         return "ignored"
 
@@ -374,7 +388,7 @@ async def dispatch_gitlab_event(
         if attrs.get("noteable_type") == "MergeRequest" and has_mention(
             attrs.get("note") or "", names
         ):
-            background_tasks.add_task(handle_gitlab_note, payload, auth, bot_name)
+            add_repository_task(background_tasks, work, handle_gitlab_note, payload, auth, bot_name)
             return "processing"
         return "ignored"
 
@@ -386,7 +400,7 @@ async def dispatch_gitlab_event(
             if author_is_filtered(actor, cfg.filter.allowed_authors, cfg.filter.blocked_authors):
                 logger.debug("push skipped — author %s filtered", actor)
                 return "ignored"
-            background_tasks.add_task(handle_gitlab_push, payload, auth, bot_name)
+            add_repository_task(background_tasks, work, handle_gitlab_push, payload, auth, bot_name)
             return "processing"
 
     return "ignored"

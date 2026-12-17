@@ -1,0 +1,10 @@
+-- Preserve repository ownership when another platform registers the same slug.
+ALTER TABLE registry_objects ADD COLUMN repo_platform TEXT NOT NULL DEFAULT '';
+ALTER TABLE registry_decisions ADD COLUMN repo_platform TEXT NOT NULL DEFAULT '';
+ALTER TABLE registry_work ADD COLUMN repo_platform TEXT NOT NULL DEFAULT '';
+ALTER TABLE registry_concepts ADD COLUMN repo_platform TEXT NOT NULL DEFAULT '';
+ALTER TABLE registry_evidence ADD COLUMN repo_platform TEXT NOT NULL DEFAULT '';
+ALTER TABLE registry_documents ADD COLUMN repo_platform TEXT NOT NULL DEFAULT '';
+ALTER TABLE registry_anchors ADD COLUMN repo_platform TEXT NOT NULL DEFAULT '';
+ALTER TABLE registry_source_revisions ADD COLUMN repo_platform TEXT NOT NULL DEFAULT '';
+ALTER TABLE registry_agent_sessions ADD COLUMN repo_platform TEXT NOT NULL DEFAULT '';

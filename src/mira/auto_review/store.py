@@ -72,6 +72,7 @@ RETRYABLE_SKIP_CODES = frozenset(
         "deadline_exceeded",
         # An operator paused automatic reviews; the head can run once resumed.
         "paused",
+        "repository_disabled",
     }
 )
 
@@ -371,6 +372,15 @@ class AutoReviewStore:
             self._ensure_post_retry(cur)
             self._ensure_head_role_unique(cur)
             self._ensure_work_claim(cur)
+
+    def repository_allows(self, request: AutoReviewRequest) -> bool:
+        from mira.core.repository_control import RepositoryKey, repository_work_allowed
+
+        return repository_work_allowed(
+            RepositoryKey(request.platform, request.owner, request.repo),
+            started_at=request.created_at,
+            controls=self._db,
+        )
 
     @contextmanager
     def _cursor(self) -> Iterator[Any]:

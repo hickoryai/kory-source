@@ -440,6 +440,7 @@ async def run_job(
     job: ReviewJob, reader_factory: ReaderFactory | None, set_stage: StageCallback
 ) -> JobOutcome:
     from mira.auto_review.config import DEFAULT_ROLE, ROLE_SKILL, skill_line
+    from mira.core.repository_control import RepositoryKey, repository_work_allowed
     from mira.llm.kory import call_observer, job_llm, review_skill_line
     from mira.registry.review_gate import decision_check_sink
 
@@ -508,6 +509,10 @@ async def run_job(
         failure = _failed_call(calls)
         if failure is not None:
             raise failure
+        if not repository_work_allowed(
+            RepositoryKey(job.platform, job.owner, job.repo), started_at=job.created_at
+        ):
+            return JobOutcome("interrupted", "repository_disabled", "The repository was disabled.")
         set_stage("persisting")
         # Advisory only, and appended here so a PR with no reviewable file
         # still gets them. A GitHub-posting review gets them as one general PR

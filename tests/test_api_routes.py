@@ -64,6 +64,7 @@ EXPECTED_ROUTES = {
     ("/api/review-insights/reviewers", "GET"),
     ("/api/repos/sync", "POST"),
     ("/api/repos/{owner:path}/{repo}", "GET"),
+    ("/api/repos/{owner:path}/{repo}/enabled", "PUT"),
     ("/api/repos/{owner:path}/{repo}/blast-radius", "GET"),
     ("/api/repos/{owner:path}/{repo}/blast-radius.svg", "GET"),
     ("/api/repos/{owner:path}/{repo}/context", "GET"),

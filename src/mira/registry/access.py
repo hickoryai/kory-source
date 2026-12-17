@@ -174,7 +174,12 @@ class AccessContext:
     def cache_key(self) -> str:
         """Cache partition: principal, corpus, and policy version together."""
         corpora = ",".join(sorted(self.corpus_ids))
-        return f"{self.principal}|{corpora}|{self.policy_version}|{self.manifest_sha256}"
+        from mira.registry.repository_scope import disabled_repositories
+
+        disabled = sorted((key.platform, key.slug) for key in disabled_repositories())
+        return (
+            f"{self.principal}|{corpora}|{self.policy_version}|{self.manifest_sha256}|{disabled!r}"
+        )
 
 
 DENIED = AccessContext()
@@ -480,7 +485,9 @@ def require_import(ctx: AccessContext) -> CorpusPolicy:
     return policy
 
 
-def visible_sql(ctx: AccessContext | None, alias: str = "") -> tuple[str, list[Any]]:
+def visible_sql(
+    ctx: AccessContext | None, alias: str = "", *, repository_scope: bool = True
+) -> tuple[str, list[Any]]:
     """A WHERE fragment over a record table's ``corpus_id`` and ``source_system`` for ``ctx``.
 
     Not a database boundary: it keeps every service read path from returning
@@ -499,11 +506,21 @@ def visible_sql(ctx: AccessContext | None, alias: str = "") -> tuple[str, list[A
     if ctx.legacy_sources:
         clauses.append(f"{p}source_system IN ({', '.join('?' for _ in ctx.legacy_sources)})")
         params += sorted(ctx.legacy_sources)
-    return "(" + " OR ".join(clauses) + ")", params
+    corpus = "(" + " OR ".join(clauses) + ")"
+    if not repository_scope:
+        return corpus, params
+    from mira.registry.repository_scope import visible_sql as repository_sql
+
+    repos, repo_params = repository_sql(alias)
+    return f"({corpus} AND {repos})", [*params, *repo_params]
 
 
 def visible(obj: Mapping[str, Any], ctx: AccessContext | None) -> bool:
     """The Python form of ``visible_sql`` for one row."""
+    from mira.registry.repository_scope import record_visible
+
+    if not record_visible(obj):
+        return False
     ctx = ctx or DENIED
     corpus = str(obj.get("corpus_id") or "")
     system = str(obj.get("source_system") or "")

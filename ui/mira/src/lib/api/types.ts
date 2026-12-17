@@ -5,6 +5,7 @@ export interface RepoListItem {
   owner: string
   repo: string
   platform: string
+  enabled: boolean
   status: string
   index_mode: string
   file_count: number

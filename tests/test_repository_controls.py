@@ -1,0 +1,229 @@
+"""Repository controls preserve platform ownership across a disable and re-enable."""
+
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from mira.auto_review.store import AutoReviewStore
+from mira.core.repository_control import RepositoryKey
+from mira.dashboard import api
+from mira.dashboard.db import AppDatabase
+from mira.dashboard.repository_scope import change_repository_control
+from mira.index.status import tracker
+from mira.index.store import IndexStore
+from mira.registry import Registry
+from mira.registry.db import RegistryDB
+from mira.registry.model import NotFound
+from mira.registry.repository_scope import AmbiguousRepository
+from mira.review_api.store import ReviewJobStore
+
+RECORDS = {"github": "dec_000000000001", "gitlab": "dec_000000000002"}
+
+
+@pytest.fixture
+def installation(tmp_path, monkeypatch):
+    db = AppDatabase(str(tmp_path / "_app.db"), admin_password="fixture")
+    registry = Registry(RegistryDB(path=str(tmp_path / "registry.db")))
+    monkeypatch.setattr(api, "_app_db", db)
+    monkeypatch.setattr("mira.registry._registry", registry)
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    app = FastAPI()
+    app.include_router(api.router)
+
+    @app.middleware("http")
+    async def user(request, call_next):
+        request.state.user = SimpleNamespace(is_admin=request.headers.get("X-Fixture-Admin") == "1")
+        return await call_next(request)
+
+    for platform in ("github", "gitlab"):
+        db.register_repo("example", "app", platform=platform)
+        store = IndexStore.open("example", "app", platform=platform)
+        store.record_review(
+            pr_number=7,
+            pr_title=f"{platform} fixture",
+            pr_url="https://example.com/pull/7",
+            comments_posted=0,
+            blockers=0,
+            warnings=0,
+        )
+        store.close()
+        registry.db.execute(
+            "INSERT INTO registry_decisions (id, title, repo, repo_platform) VALUES (?, ?, ?, ?)",
+            (RECORDS[platform], platform, "example/app", platform),
+        )
+    with TestClient(app) as client:
+        yield db, registry, client, tmp_path
+    registry.db.close()
+    db.close()
+
+
+def set_enabled(client, platform, enabled, *, admin=True):
+    return client.put(
+        "/api/repos/example/app/enabled",
+        headers={"X-Fixture-Admin": "1" if admin else "0"},
+        json={"platform": platform, "enabled": enabled},
+    )
+
+
+@pytest.mark.parametrize(("selected", "twin"), [("github", "gitlab"), ("gitlab", "github")])
+def test_disables_only_the_selected_platform(installation, selected, twin):
+    db, registry, client, _ = installation
+    assert set_enabled(client, selected, False, admin=False).status_code == 403
+    assert client.get("/api/repos?include_disabled=true").status_code == 403
+    assert set_enabled(client, selected, False).json() == {"enabled": False}
+    assert [row["platform"] for row in client.get("/api/repos").json()] == [twin]
+    inventory = client.get(
+        "/api/repos?include_disabled=true", headers={"X-Fixture-Admin": "1"}
+    ).json()
+    assert {r["platform"]: r["enabled"] for r in inventory} == {selected: False, twin: True}
+    for suffix in ("", "/files", "/reviews", "/vulnerabilities", "/blast-radius.svg"):
+        assert client.get(f"/api/repos/example/app{suffix}?platform={selected}").status_code == 404
+    assert [row["pr_title"] for row in client.get("/api/repos/example/app/reviews").json()] == [
+        f"{twin} fixture"
+    ]
+    assert [r["title"] for r in registry.search("", limit=10)] == [twin]
+    with pytest.raises(NotFound):
+        registry.get_visible(RECORDS[selected], None)
+    assert registry.get_visible(RECORDS[twin], None)["title"] == twin
+    assert registry.decision_counts()["recorded"] == 1
+    db.delete_repo("example", "app", platform=selected)
+    db.register_repo("example", "app", platform=selected)
+    assert not db.repository_control(RepositoryKey(selected, "example", "app")).enabled
+    assert set_enabled(client, selected, True).json() == {"enabled": True}
+    assert (
+        client.get(f"/api/repos/example/app/reviews?platform={selected}").json()[0]["pr_title"]
+        == f"{selected} fixture"
+    )
+    assert {r["title"] for r in registry.search("", limit=10)} == {selected, twin}
+
+
+def test_ambiguity_leaves_control_and_indexing_unchanged(installation):
+    db, registry, client, _ = installation
+    registry.db.execute(
+        "INSERT INTO registry_documents (id, title, repo) VALUES (?, ?, ?)",
+        ("doc_fixture", "Fixture", "example/app"),
+    )
+    key = RepositoryKey("github", "example", "app")
+    tracker.start(key.slug, platform=key.platform)
+    try:
+        result = set_enabled(client, "github", False)
+        assert result.status_code == 409
+        detail = result.json()["detail"]
+        assert detail["record"] == "doc_fixture"
+        assert detail["candidates"] == ["github", "gitlab"]
+        assert db.repository_control(key).enabled
+        assert not tracker.is_cancel_requested(key.slug, platform=key.platform)
+    finally:
+        tracker.complete(key.slug, 0, platform=key.platform)
+
+
+def test_competing_controls_keep_an_ambiguous_repo_unchanged(installation):
+    db, registry, _, directory = installation
+    registry.db.execute(
+        "INSERT INTO registry_work (id, title, repo) VALUES (?, ?, ?)",
+        ("sample-2", "Fixture", "example/app"),
+    )
+    db.register_repo("example", "other")
+    ambiguous = RepositoryKey("gitlab", "example", "app")
+    unrelated = RepositoryKey("github", "example", "other")
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(change_repository_control, db, ambiguous, False, str(directory))
+        second = pool.submit(change_repository_control, db, unrelated, False, str(directory))
+        with pytest.raises(AmbiguousRepository):
+            first.result()
+        assert not second.result().enabled
+    assert db.repository_control(ambiguous).enabled
+
+
+def test_control_checks_both_ends_of_a_legacy_edge(installation):
+    db, _, client, _ = installation
+    db.register_repo("example", "source")
+    edge_id = db.add_custom_edge("example/source", "example/app", "fixture", 1)
+    response = client.put(
+        "/api/repos/example/source/enabled",
+        headers={"X-Fixture-Admin": "1"},
+        json={"platform": "github", "enabled": False},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["source"] == "custom_edges"
+    assert "target" in response.json()["detail"]["record"]
+    db.delete_custom_edge(edge_id)
+    db.add_custom_edge("github:example/source", "gitlab:example/app", "fixture", 2)
+    assert (
+        client.put(
+            "/api/repos/example/source/enabled",
+            headers={"X-Fixture-Admin": "1"},
+            json={"platform": "github", "enabled": False},
+        ).status_code
+        == 200
+    )
+
+
+def test_disabling_stops_queued_and_running_jobs_for_one_platform(installation, monkeypatch):
+    db, _, client, _ = installation
+    auto = AutoReviewStore(db)
+    args = {
+        "owner": "example",
+        "repo": "app",
+        "pr_number": 7,
+        "head_sha": "a" * 40,
+        "base_sha": "b" * 40,
+        "installation_id": 1,
+    }
+    selected, _ = auto.enqueue(platform="github", **args)
+    twin, _ = auto.enqueue(platform="gitlab", **args)
+    jobs = ReviewJobStore(db)
+    monkeypatch.setattr("mira.review_api.service.current", lambda: SimpleNamespace(store=jobs))
+    review = jobs.create(
+        principal="fixture",
+        owner="example",
+        repo="app",
+        pr_number=7,
+        head_sha=args["head_sha"],
+        base_sha=args["base_sha"],
+        max_queued=10,
+    )
+    assert review is not None
+    claimed = jobs.claim_next(
+        "fixture",
+        lease_seconds=30,
+        deadline_seconds=30,
+        max_running=1,
+        execution_mode="requester",
+    )
+    assert claimed is not None and claimed.id == review.id
+
+    assert set_enabled(client, "github", False).status_code == 200
+    assert auto.get(selected.id).state == "skipped"
+    assert auto.get(twin.id).state == "queued"
+    assert jobs.get(review.id).state == "interrupted"
+    assert client.get(f"/api/reviews/{review.id}").status_code == 404
+    assert set_enabled(client, "github", True).status_code == 200
+    fresh, inserted = auto.enqueue(platform="github", revive_unposted=True, **args)
+    assert inserted and fresh.id != selected.id
+    assert auto.repository_allows(fresh)
+    assert not auto.repository_allows(selected)
+
+
+def test_github_contribution_totals_exclude_only_github_disable(installation):
+    db, _, client, _ = installation
+    contributor = db.upsert_contributor("github", "fixture")
+    for repo in ("app", "other"):
+        db.record_contribution(
+            contributor.id,
+            "example",
+            repo,
+            "commit",
+            f"commit-{repo}",
+            event_at=3600,
+        )
+    assert set_enabled(client, "gitlab", False).status_code == 200
+    assert db.get_contributor_days(contributor.id, "1970-01-01", "1970-01-01")[0].total == 2
+    assert set_enabled(client, "github", False).status_code == 200
+    assert db.get_contributor_days(contributor.id, "1970-01-01", "1970-01-01")[0].total == 1
+    assert db.aggregate_contributions(0, 7200)["commits"] == 1
+    assert [row["repo"] for row in db.get_contributor_repo_breakdown(contributor.id)] == ["other"]

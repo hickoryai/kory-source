@@ -11,9 +11,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from collections import defaultdict
 from collections.abc import Iterable
 
+from mira.core.repository_control import RepositoryKey, repository_work_allowed
 from mira.db.url import is_server
 from mira.index.manifests import _is_lockfile_path
 from mira.security.osv import (
@@ -73,12 +75,26 @@ async def poll_org_wide() -> dict[str, int]:
         logger.debug("Skipping vuln poll: DATABASE_URL is not a Postgres or MySQL server")
         return {}
 
+    from mira.dashboard.api import _app_db
     from mira.index.pg_store import (
         PgIndexStore,
         list_packages_org_wide,
     )
 
-    rows = list_packages_org_wide(db_url)
+    started = time.time()
+    controls = _app_db.repository_controls()
+
+    def allowed(owner: str, repo: str) -> bool:
+        return repository_work_allowed(
+            RepositoryKey.from_storage(owner, repo), started_at=started, controls=_app_db
+        )
+
+    rows = [
+        row
+        for row in list_packages_org_wide(db_url)
+        if (state := controls.get(RepositoryKey.from_storage(row["owner"], row["repo"]))) is None
+        or state.enabled
+    ]
     if not rows:
         logger.debug("Vuln poller: no packages to scan")
         return {}
@@ -112,6 +128,8 @@ async def poll_org_wide() -> dict[str, int]:
             active_per_repo[(owner, repo)].add((name, eco, version))
 
     for (owner, repo), active in active_per_repo.items():
+        if not allowed(owner, repo):
+            continue
         try:
             PgIndexStore(owner, repo, db_url).prune_stale_vulnerabilities(active)
         except Exception as exc:
@@ -152,6 +170,8 @@ async def poll_org_wide() -> dict[str, int]:
             if v.cve_id
         ]
         for owner, repo in repos:
+            if not allowed(owner, repo):
+                continue
             store = PgIndexStore(owner, repo, db_url)
             store.replace_vulnerabilities_for_package(name, ecosystem, version, vuln_dicts)
             repos_processed.add((owner, repo))
@@ -171,7 +191,9 @@ async def poll_org_wide() -> dict[str, int]:
     return counts
 
 
-async def poll_repo(owner: str, repo: str) -> dict[str, int]:
+async def poll_repo(
+    owner: str, repo: str, platform: str = "github", *, queued_at: float | None = None
+) -> dict[str, int]:
     """Scan a single repo's packages immediately. Called after a successful
     indexing run so freshly-added packages get a vuln check without waiting
     for the next hourly tick."""
@@ -181,7 +203,12 @@ async def poll_repo(owner: str, repo: str) -> dict[str, int]:
 
     from mira.index.pg_store import PgIndexStore
 
-    store = PgIndexStore(owner, repo, db_url)
+    key = RepositoryKey(platform, owner, repo)
+    started = time.time() if queued_at is None else queued_at
+    if not repository_work_allowed(key, started_at=started):
+        return {}
+    storage_owner = owner if platform == "github" else f"_{platform}/{owner}"
+    store = PgIndexStore(storage_owner, repo, db_url)
     pkgs = store.list_manifest_packages()
     if not pkgs:
         return {}
@@ -220,6 +247,8 @@ async def poll_repo(owner: str, repo: str) -> dict[str, int]:
     store.prune_stale_vulnerabilities(active)
 
     results = await query_batch(queries)
+    if not repository_work_allowed(key, started_at=started):
+        return {}
 
     severity_counts: dict[str, int] = defaultdict(int)
     for r in deduped:

@@ -477,17 +477,24 @@ async def get_setup_status() -> dict:
         except Exception as exc:
             logger.warning("Failed to sync repos from GitHub: %s", exc)
 
-    return {"setup_complete": _api._app_db.setup_complete, "repo_count": repo_count}
+    return {
+        "setup_complete": _api._app_db.setup_complete,
+        "repo_count": len(_api._app_db.list_visible_repos()),
+    }
 
 
 @router.post("/api/setup/complete")
 async def complete_setup(body: SetupRequest, request: Request) -> dict:
     """Save setup choices and start indexing selected repos."""
     _require_admin(request)
+    from mira.core.repository_control import RepositoryKey, repository_work_allowed
+
     enabled_count = 0
     for r in body.repos:
         owner, repo = r["owner"], r["repo"]
         platform = r.get("platform", "github")
+        if not repository_work_allowed(RepositoryKey(platform, owner, repo), controls=_api._app_db):
+            continue
         enabled = r.get("enabled", True)
         mode = body.index_mode if enabled else "none"
         _api._app_db.set_repo_index_mode(owner, repo, mode, platform=platform)

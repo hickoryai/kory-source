@@ -47,29 +47,33 @@ class IndexAnchorLookup:
 
     def __init__(self, ttl: float = 60.0) -> None:
         self._ttl = ttl
-        self._cache: dict[str, tuple[float, dict[str, dict]]] = {}
+        self._cache: dict[tuple[str, str], tuple[float, dict[str, dict]]] = {}
 
     def __call__(self, repo: str, anchor_id: str) -> dict | None:
-        key = repo.lower()
+        return self.with_platform(repo, anchor_id, "")
+
+    def with_platform(self, repo: str, anchor_id: str, platform: str) -> dict | None:
+        from mira.registry.repository_scope import bind_endpoint, record_visible
+
+        platform = bind_endpoint(repo, platform) or "github"
+        if not record_visible({"repo": repo, "repo_platform": platform}):
+            return None
+        key = (platform, repo.lower())
         hit = self._cache.get(key)
         if hit is None or time.time() - hit[0] > self._ttl:
-            hit = (time.time(), self._load(repo))
+            hit = (time.time(), self._load(repo, platform))
             self._cache[key] = hit
         return hit[1].get(anchor_id)
 
     @staticmethod
-    def _load(repo: str) -> dict[str, dict]:
+    def _load(repo: str, platform: str) -> dict[str, dict]:
         from mira.index.store import IndexStore
 
-        owner, name = repo.split("/", 1)
-        platform = "github"
+        owner, _, name = repo.rpartition("/")
         try:
             from mira.dashboard.api import _app_db
 
-            records = _app_db.get_repo_any_platform(owner, name) if _app_db else []
-            if records:
-                platform = records[0].platform
-            elif _app_db is not None:
+            if _app_db is not None and not _app_db.get_repo(owner, name, platform=platform):
                 return {}
         except Exception:
             pass
@@ -412,7 +416,7 @@ def _known_repos() -> list[tuple[str, str, str]]:
 
     if _app_db is None:
         return []
-    return [(r.platform, r.owner, r.repo) for r in _app_db.list_repos()]
+    return [(r.platform, r.owner, r.repo) for r in _app_db.list_visible_repos()]
 
 
 def install(app: Any) -> None:

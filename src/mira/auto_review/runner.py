@@ -259,6 +259,9 @@ async def execute_request(
     current = store.get(req.id)
     if current is None or current.state != "running":
         return
+    if not store.repository_allows(current):
+        store.mark_skipped(req.id, "repository_disabled", "The repository was disabled.")
+        return
     started = time.monotonic()
     logger.info(
         "auto review started request=%s queue_wait_seconds=%.3f",
