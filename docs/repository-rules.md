@@ -12,8 +12,9 @@ change. Nothing in the dashboard edits repository rules.
 - A file gets the root rules plus the rules of every folder above it, never a
   sibling folder's. Rules for `api/` never apply to `apiary/` or `web/`.
 - A `CLAUDE.md` is read only for its `@path` import lines. The usual shim,
-  `@AGENTS.md`, is not counted twice. A file imported from somewhere else
-  takes the importing folder's scope.
+  `@AGENTS.md`, is not counted twice, and neither is an import of any
+  `AGENTS.md` that already applies to the importing folder (such as the root
+  one). A file imported from somewhere else takes the importing folder's scope.
 - In a diff that touches several folders, each rule file is labelled with the
   changed files it covers.
 - A moved file gets the rules of both its old and its new folder, so a move
@@ -37,7 +38,8 @@ resolve relative to the rule file first, then to the repository root.
 ### Caps, and what they leave unread
 
 - **One level.** Links inside a linked document are not followed; each one
-  that reads as an instruction is listed. Runbooks link across most of a
+  that reads as an instruction is listed, and one that cannot be read
+  (missing, outside the repository, a symlink, not Markdown) is a gap. Runbooks link across most of a
   documentation tree, so following them would read far more than the rule file
   asked for.
 - **6,000 characters** per linked document or section, and 200,000 per rule
@@ -67,6 +69,8 @@ all show up. It reads the head commit, one recursive tree, and the rule files
 and linked documents, with an installation token scoped to that one repository
 with `contents: read`. Blobs that did not change are reused. If a rule file
 cannot be read, nothing new is stored and the old snapshot is kept and marked.
+A linked document that cannot be read is listed as unreadable, and the next
+sync reads it again even if the head has not moved.
 
 A push marks its merge as pending until a read covers it. Webhooks can arrive
 late or out of order, so a read covers every merge seen before the read began:
@@ -123,9 +127,9 @@ On every sync, each active dashboard rule is checked for a Git equivalent:
 | Result | Meaning |
 | --- | --- |
 | In Git | Every sentence equals a sentence of a whole-repository Git rule (root `AGENTS.md`, its imports, or a document it requires), within the part every review shows. |
-| Only in a folder | The text is only in a nested `AGENTS.md`. Dashboard rules apply to every file, so this is not equivalent. |
+| Only in a folder | None of the text is in whole-repository rules, and some is in a nested `AGENTS.md`. Dashboard rules apply to every file, so this is not equivalent. |
 | Past the rule budget | The text is in whole-repository rules but past what a review shows. |
-| Partly in Git | Some sentences match, others do not. |
+| Partly in Git | Some sentences are in whole-repository rules; others are missing or only in a folder. |
 | Not in Git | No match. |
 
 Sentences are compared after removing Markdown markup, list markers, case and

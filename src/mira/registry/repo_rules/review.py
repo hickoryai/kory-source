@@ -41,6 +41,26 @@ RULE_PACK_PATH = ".github/review-rules.yml"
 _SHOWN_GAPS = 5
 
 
+def md_code(value: str) -> str:
+    """A repository path for the review note, shown literally.
+
+    An ordinary path is one inline code span. Anything with other characters (a
+    backtick, brackets, parentheses, ...) is escaped plain text instead, so a path
+    such as ``x`[a](https://example.com)/AGENTS.md`` cannot close the span and
+    become a link or image on the review.
+    """
+    flat = " ".join(value.splitlines())
+    if re.fullmatch(r"[\w./@+#:, -]*", flat):
+        return f"`{flat}`"
+    return md_text(flat)
+
+
+def md_text(value: str) -> str:
+    """Plain text on one line, with Markdown punctuation escaped."""
+    flat = " ".join(value.splitlines())
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!<>|~])", r"\\\1", flat)
+
+
 @dataclass
 class ReviewRules:
     repo: str
@@ -128,16 +148,16 @@ class ReviewRules:
         paths = list(changed)
         lines: list[str] = []
         if self.status == UNAVAILABLE:
-            lines.append(f"⚠️ **Repository rules unavailable:** {self.reason}")
+            lines.append(f"⚠️ **Repository rules unavailable:** {md_text(self.reason)}")
         elif self.status == STALE:
             age = _age(time.time() - self.synced_at) if self.synced_at else "an unknown time"
             lines.append(
                 f"⚠️ **Repository rules may be stale:** reviewed with the rules at "
-                f"`{self.revision[:12]}`, synced {age} ago. {self.reason}"
+                f"{md_code(self.revision[:12])}, synced {age} ago. {md_text(self.reason)}"
             )
         changed_rules = sorted(set(rule_changes))
         if changed_rules:
-            names = ", ".join(f"`{p}`" for p in changed_rules[:5])
+            names = ", ".join(md_code(p) for p in changed_rules[:5])
             more = f" and {len(changed_rules) - 5} more" if len(changed_rules) > 5 else ""
             lines.append(
                 f"This change edits rule files ({names}{more}). Reviews use the rules merged on "
@@ -145,7 +165,7 @@ class ReviewRules:
             )
         gaps = self._gaps(paths)
         if gaps:
-            shown = "\n".join(f"  - {g.describe()}" for g in gaps[:_SHOWN_GAPS])
+            shown = "\n".join(f"  - {g.describe(code=md_code)}" for g in gaps[:_SHOWN_GAPS])
             more = (
                 f"\n  - and {len(gaps) - _SHOWN_GAPS} more (see the Rules page)"
                 if len(gaps) > _SHOWN_GAPS
@@ -226,7 +246,14 @@ def load_sync(
         return ReviewRules(
             full, UNAVAILABLE, f"rules are read from Git on GitHub only, not {platform}"
         )
-    if not mirror.registered(db, owner, repo, platform):
+    try:
+        known = mirror.registered(db, owner, repo, platform)
+    except Exception as exc:
+        logger.warning("Repository list for %s not read: %s", full, type(exc).__name__)
+        return ReviewRules(
+            full, UNAVAILABLE, f"the repository list could not be read ({type(exc).__name__})"
+        )
+    if not known:
         return ReviewRules(
             full, UNAVAILABLE, "the repository is not registered on the dashboard", quiet=True
         )

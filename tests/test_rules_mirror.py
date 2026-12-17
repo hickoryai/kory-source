@@ -386,6 +386,59 @@ def test_a_newer_read_replaces_an_older_snapshot_saved_after_it_started(db: AppD
     assert row(db)["revision"] == C and row(db)["checked_at"] == 1001.0
 
 
+def test_a_linked_document_that_failed_to_read_is_retried_at_the_same_head(db: AppDatabase):
+    files = {"AGENTS.md": "Read [the guide](docs/guide.md).\n", "docs/guide.md": "- Guide rule.\n"}
+    reader = FakeReader(files, head=C)
+    reader.fail_blob = {"docs/guide.md"}
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
+    gaps = json.loads(row(db)["ruleset"])["gaps"]
+    assert [g["reason"] for g in gaps if g["target"] == "docs/guide.md"] == ["unreadable"]
+    reader.fail_blob = set()
+    result = mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1100.0)
+    assert result.status == "synced"
+    stored = json.loads(row(db)["ruleset"])
+    assert "docs/guide.md" in [s["path"] for s in stored["sources"]]
+    assert not [g for g in stored["gaps"] if g["reason"] == "unreadable"]
+    # Complete now, so the next check at the same head reuses it.
+    assert mirror.sync_repo("acme", "svc", db=db, reader=reader).status == "unchanged"
+
+
+def test_a_branch_delete_webhook_records_nothing_pending(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT}, head=C)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
+    mirror.on_push(push("0" * 40), db=db, clock=lambda: 1100.0)  # no reader: record only
+    got = row(db)
+    assert got["pending_revision"] == "" and mirror.freshness(got, 1101.0).status == "fresh"
+
+
+def test_token_errors_keep_their_text_out_of_the_stored_error(db: AppDatabase):
+    def token_for(repo: str) -> str:
+        raise RuntimeError("SUPERSECRET key at /private/path")
+
+    reader = mirror.GitHubRulesReader(token_for, api="https://github.example.com/api/v3")
+    result = mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
+    assert result.status == "failed" and "RuntimeError" in result.error
+    got = row(db)
+    assert "SUPERSECRET" not in got["error"]
+    assert "SUPERSECRET" not in mirror.freshness(got, 1001.0).reason
+    loaded = rules_review.load_sync("acme", "svc", db=db, reader=reader)
+    assert "SUPERSECRET" not in loaded.section([], [])
+
+
+def test_a_repository_list_error_fails_the_sync_without_raising(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+):
+    def broken(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(db, "get_repo", broken)
+    reader = FakeReader({"AGENTS.md": ROOT})
+    result = mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    assert result.status == "failed" and "RuntimeError" in result.error
+    assert reader.calls == []
+    mirror.on_push(push(C), db=db, reader=reader)  # never raises
+
+
 # ── freshness ───────────────────────────────────────────────────────────
 
 

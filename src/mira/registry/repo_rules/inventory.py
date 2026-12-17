@@ -181,14 +181,18 @@ def match_rule(rule: DashboardRule, idx: _Indexes) -> Match:
         out.status = VERIFIED
         out.locations = _unique([idx.shown[p][0] for p in parts])
         return out
+    whole_repo = [p for p in parts if p in idx.shown or p in idx.root]
     if all(p in idx.root for p in parts):
         out.status = BEYOND_BUDGET
         out.locations = _unique([idx.root[p][0] for p in out.missing])
+    elif whole_repo:
+        # Part of it applies to the whole repository; the rest is missing or only in
+        # a folder. Either way the dashboard rule is not fully covered.
+        out.status = PARTIAL
+        out.locations = _unique([(idx.shown.get(p) or idx.root[p])[0] for p in whole_repo])
     elif any(p in idx.nested for p in out.missing):
         out.status = SCOPE_MISMATCH
         out.locations = _unique([loc for p in out.missing for loc in idx.nested.get(p, [])[:3]])
-    elif len(out.missing) < len(parts):
-        out.status = PARTIAL
     return out
 
 

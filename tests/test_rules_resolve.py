@@ -299,3 +299,50 @@ def test_budget_from_env():
         {"MIRA_REPOSITORY_RULE_CHARS": "123", "MIRA_REPOSITORY_RULE_LINK_CHARS": "bad"}
     )
     assert budget == Budget(rule_files=123, linked_documents=Budget().linked_documents)
+
+
+# ── review follow-ups ───────────────────────────────────────────────────
+
+
+def test_unreadable_instruction_links_inside_a_linked_document_are_gaps():
+    rs = build(
+        {"AGENTS.md": "Read [a](docs/a.md).\n", "docs/a.md": "# A\n\nRead [gone](docs/gone.md).\n"}
+    )
+    (gap,) = [g for g in rs.gaps if g.target == "docs/gone.md"]
+    assert gap.reason == r.GAP_MISSING and gap.path == "docs/a.md" and gap.line == 3
+    assert gap.scopes == ("",)  # the linking rule file's scope
+
+
+def test_two_anchors_into_one_file_on_one_line_are_both_read():
+    rs = build(
+        {
+            "AGENTS.md": "Read [one](docs/a.md#one) and [two](docs/a.md#two).\n",
+            "docs/a.md": "# One\n\nFirst.\n\n# Two\n\nSecond.\n",
+        }
+    )
+    keys = {s.key for s in rs.sources if s.kind == "reference"}
+    assert keys == {"docs/a.md#one", "docs/a.md#two"}
+
+
+def test_a_repeated_heading_anchor_reads_the_matching_occurrence():
+    rs = build(
+        {
+            "AGENTS.md": "Read [second](docs/a.md#the-rule-1).\n",
+            "docs/a.md": "## The Rule\n\nFirst.\n\n## The Rule\n\nSecond.\n",
+        }
+    )
+    (source,) = [s for s in rs.sources if s.kind == "reference"]
+    assert source.text == "## The Rule\n\nSecond." and source.line == 5
+    assert not [g for g in rs.gaps if g.reason == r.GAP_SECTION]
+
+
+def test_a_claude_import_of_an_agents_file_that_already_applies_is_not_doubled():
+    rs = build({"AGENTS.md": "- Root rule.\n", "pkg/CLAUDE.md": "@AGENTS.md\n"})
+    assert [s.path for s in rs.sources] == ["AGENTS.md"]
+    blocks, _ = r.prompt_blocks(rs, ["pkg/x.py"], Budget())
+    assert sum(str(b).count("Root rule") for b in blocks) == 1
+    # An AGENTS.md that does not cover the importing folder is still imported.
+    rs = build({"web/AGENTS.md": "- Web rule.\n", "pkg/CLAUDE.md": "@../web/AGENTS.md\n"})
+    assert [s.scopes for s in rs.sources if s.path == "web/AGENTS.md" and s.kind == "import"] == [
+        ("pkg",)
+    ]

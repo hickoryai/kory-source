@@ -294,3 +294,50 @@ def test_budget_gaps_count_only_for_sources_no_prompt_showed_in_full():
     )
     only_union.blocks(["a/x.py", "b/y.py"])
     assert "did not fit" in only_union.section(["a/x.py", "b/y.py"], [])
+
+
+EVIL = "](https://evil.example)"
+
+
+def test_the_review_note_keeps_repository_text_literal():
+    path = "x`[click](https://evil.example)/AGENTS.md"
+    tree = {"AGENTS.md": TreeEntry("1")}
+    ruleset = resolve.build(
+        "r", tree, {"AGENTS.md": "- Read [gone](a`[phish](https://evil.example)).\n"}
+    )
+    rules = rules_review.ReviewRules(
+        "acme/w", rules_review.STALE, "see [here](https://evil.example)", "r", ruleset
+    )
+    section = rules.section(["x.py"], [path])
+    assert EVIL not in section
+    assert r"x\`\[click\]\(https://evil\.example\)/AGENTS\.md" in section  # literal text
+    assert "`api/AGENTS.md`" in rules.section([], ["api/AGENTS.md"])  # ordinary paths stay code
+    unavailable = rules_review.ReviewRules(
+        "acme/w", rules_review.UNAVAILABLE, "a\n[b](https://evil.example)"
+    )
+    assert EVIL not in unavailable.section([], [])
+    for gap in ruleset.gaps:
+        assert EVIL not in gap.describe(code=rules_review.md_code)
+
+
+def test_a_repository_list_error_is_reported_not_treated_as_unregistered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    database = AppDatabase(url="", admin_password="pw")
+    try:
+        database.register_repo("acme", "svc", installation_id=1)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(database, "get_repo", broken)
+        loaded = rules_review.load_sync("acme", "svc", db=database, reader=MagicMock())
+        assert loaded.status == rules_review.UNAVAILABLE and not loaded.quiet
+        assert "Repository rules unavailable" in loaded.section([], [])
+        monkeypatch.undo()
+        missing = rules_review.load_sync("acme", "nope", db=database, reader=MagicMock())
+        assert missing.quiet and missing.section([], []) == ""
+    finally:
+        database.close()

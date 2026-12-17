@@ -99,3 +99,16 @@ def test_report_round_trips_and_counts_unmatched():
     assert data["parity"] is False and data["unmatched"] == 1
     back = inv.from_json(data)
     assert back is not None and back.to_json() == data
+
+
+def test_a_rule_split_between_the_root_and_a_folder_is_partial():
+    texts = {
+        "AGENTS.md": "- Every change needs a test.\n",
+        "api/AGENTS.md": "- Validate every request body.\n",
+    }
+    m = status("Every change needs a test. Validate every request body.", texts)
+    assert m.status == inv.PARTIAL
+    assert [loc.path for loc in m.locations] == ["AGENTS.md"]
+    assert m.missing == ["validate every request body"]
+    only_nested = status("Validate every request body.", texts)
+    assert only_nested.status == inv.SCOPE_MISMATCH

@@ -43,8 +43,8 @@ import hashlib
 import posixpath
 import re
 import unicodedata
-from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 AGENTS_FILE = "AGENTS.md"
@@ -139,14 +139,18 @@ class Gap:
     scopes: tuple[str, ...] = ("",)
     detail: str = ""
 
-    def describe(self) -> str:
+    def describe(self, code: Callable[[str], str] | None = None) -> str:
+        """One line of plain text. ``code`` formats a repository path (default: backticks)."""
+        fmt = code or (lambda value: f"`{value}`")
         where = f"{self.path}:{self.line}" if self.line else self.path
         if self.target == self.path:
-            subject = f"`{where}`"
+            subject = fmt(where)
         elif self.target.startswith(f"{self.path}#"):
-            subject = f"`{self.target}`" + (f" (line {self.line})" if self.line else "")
+            subject = fmt(self.target) + (f" (line {self.line})" if self.line else "")
         else:
-            subject = f"`{self.target}` (from {where})"
+            # The default keeps the origin plain; a custom formatter quotes it too.
+            origin = fmt(where) if code else where
+            subject = f"{fmt(self.target)} (from {origin})"
         text = f"{subject} {GAP_TEXT.get(self.reason, self.reason)}"
         return f"{text}: {self.detail}" if self.detail else text
 
@@ -314,6 +318,7 @@ def section_text(text: str, heading: str, *, by_slug: bool) -> tuple[str, int] |
     numbered = not by_slug and bool(_SECTION_NUMBER.match(heading.strip()))
     number_re = re.compile(rf"^{re.escape(heading.strip())}\.?(?:\s|$)")
     start = level = None
+    anchors: dict[str, int] = {}  # GitHub suffixes repeated slugs: -1, -2, ...
     for number, line, in_fence in _lines_outside_fences(text):
         if in_fence:
             continue
@@ -321,12 +326,15 @@ def section_text(text: str, heading: str, *, by_slug: bool) -> tuple[str, int] |
         if not m:
             continue
         depth = len(m.group(1))
+        base = slug(m.group(2))
+        repeat = anchors.get(base, 0)
+        anchors[base] = repeat + 1
         if start is None:
             title = m.group(2)
             if numbered:
                 hit = bool(number_re.match(_plain(title)))
             elif by_slug:
-                hit = slug(title) == want
+                hit = (base if repeat == 0 else f"{base}-{repeat}") == want
             else:
                 hit = _plain(title).casefold() == want or slug(title) == slug(heading)
             if hit:
@@ -510,7 +518,7 @@ def _links_of(
     links: list[Link] = []
     refs: list[_Ref] = []
     gaps: list[Gap] = []
-    seen: set[tuple[int, str]] = set()
+    seen: set[tuple[int, str, str]] = set()
     for raw in _raw_links(text):
         if imports_only and not raw.is_import:
             continue
@@ -528,15 +536,17 @@ def _links_of(
         resolved, inside = _resolve(tree, base, target_path)
         if raw.is_tick and (resolved is None or resolved not in tree):
             continue  # a backticked name that is not a file here is just code
-        key = (raw.line, resolved or target_path)
-        if key in seen:
-            continue
-        seen.add(key)
         section = anchor
         by_slug = bool(anchor)
         if not section:
             section = _section_after(raw.line_text, raw.end)
             by_slug = False
+        # The same file and section once per line (a backticked path inside a link's
+        # text repeats it); a second anchor into the same file is its own read.
+        key = (raw.line, resolved or target_path, section)
+        if key in seen:
+            continue
+        seen.add(key)
         name = posixpath.basename(resolved or target_path)
         if raw.is_import:
             kind = "import"
@@ -629,8 +639,11 @@ def build(revision: str, tree: Mapping[str, TreeEntry], texts: Mapping[str, str]
     merged: dict[tuple[str, str], dict[str, Any]] = {}
     for ref in refs:
         own_shim = ref.kind == "import" and not ref.section and ref.path in agents
-        if own_shim and ref.scope == scope_of(ref.path):
-            continue  # the CLAUDE.md shim importing its own AGENTS.md
+        target_scope = scope_of(ref.path)
+        if own_shim and (
+            target_scope in ("", ref.scope) or ref.scope.startswith(f"{target_scope}/")
+        ):
+            continue  # a CLAUDE.md importing an AGENTS.md that already applies to its folder
         if ref.path not in readable and ref.path not in files:
             gaps.append(
                 Gap(
@@ -699,8 +712,10 @@ def build(revision: str, tree: Mapping[str, TreeEntry], texts: Mapping[str, str]
         )
         sources.append(source)
         # Depth cap: what this linked document tells readers to follow is listed, not read.
-        doc_links, doc_refs, _ = _links_of(path, text, tree, imports_only=False)
+        doc_links, doc_refs, doc_gaps = _links_of(path, text, tree, imports_only=False)
         offset = entry["line"] - 1
+        # Its instruction links that cannot be read (missing, outside, ...) are gaps too.
+        gaps.extend(replace(g, line=g.line + offset, scopes=scopes) for g in doc_gaps)
         for ref in doc_refs:
             gaps.append(
                 Gap(

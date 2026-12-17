@@ -90,7 +90,9 @@ class GitHubRulesReader:
         try:
             token = self._token_for(repo)
         except Exception as exc:
-            raise RulesReadError(f"no read token for {repo}: {exc}") from None
+            # The type only: this is the credential path, and the error is shown on
+            # the Rules page and in review notes.
+            raise RulesReadError(f"no read token for {repo} ({type(exc).__name__})") from None
         with self._lock:
             self._tokens[repo] = (token, self._clock())
         return token
@@ -172,10 +174,8 @@ def _db() -> Any:
 
 
 def registered(db: Any, owner: str, repo: str, platform: str = "github") -> bool:
-    try:
-        return db.get_repo(owner, repo, platform=platform) is not None
-    except Exception:
-        return False
+    """Whether the repository is registered. A database error raises: it is not "no"."""
+    return db.get_repo(owner, repo, platform=platform) is not None
 
 
 # ── freshness ───────────────────────────────────────────────────────────
@@ -299,7 +299,13 @@ def sync_repo(
     """Bring one repository's snapshot to its default-branch head. Never raises."""
     db = db if db is not None else _db()
     full = f"{owner}/{repo}"
-    if platform != "github" or not registered(db, owner, repo, platform):
+    try:
+        known = platform == "github" and registered(db, owner, repo, platform)
+    except Exception as exc:
+        error = f"the repository list could not be read ({type(exc).__name__})"
+        logger.warning("Rule sync of %s (%s) skipped: %s", full, trigger, error)
+        return SyncResult(full, "failed", error=error)
+    if not known:
         return SyncResult(full, "refused", error="not a registered GitHub repository")
     reader = reader or default_reader()
     # The lock only orders syncs inside this process. Syncs on other instances are
@@ -312,7 +318,14 @@ def sync_repo(
         try:
             head = head or reader.head(full)
             stored = _stored_ruleset(row)
-            if row.get("revision") == head and stored is not None and stored.revision == head:
+            # A document that failed to read is retried: the snapshot is reused only
+            # if it is complete (unchanged blobs still come from the cache).
+            if (
+                row.get("revision") == head
+                and stored is not None
+                and stored.revision == head
+                and not any(g.reason == resolve.GAP_UNREADABLE for g in stored.gaps)
+            ):
                 ruleset = stored
                 files_json = row.get("files") or ""
                 synced_at = float(row.get("synced_at") or started)
@@ -407,7 +420,8 @@ def on_push(
         db = db if db is not None else _db()
         if not (owner and name) or not registered(db, owner, name):
             return
-        if re.fullmatch(r"[0-9a-f]{40,64}", after):
+        # A branch delete sends an all-zero ``after``: nothing to sync to.
+        if re.fullmatch(r"[0-9a-f]{40,64}", after) and after.strip("0"):
             # Recorded before the sync reads the branch, so that read clears it. A
             # delayed webhook for an older merge is cleared the same way: any read
             # that starts after it was seen confirms the branch is current.
