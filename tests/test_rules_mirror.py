@@ -359,6 +359,41 @@ def test_the_latch_needs_the_row_that_proved_parity(
 
 
 @pytest.mark.usefixtures("instances")
+def test_a_newer_failed_read_before_the_latch_keeps_dashboard_rules(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+):
+    """Read A saves B with parity; before A latches, a later read fails. The latest
+    read says Git rules may be stale, so A must not switch the repository over."""
+    at_b = FakeReader({"AGENTS.md": ROOT}, head=B)
+    failing = FakeReader({"AGENTS.md": ROOT}, head=C)
+    failing.fail_head = True
+    clear = db.clear_rule_source_pending
+    hooks = [lambda: mirror.sync_repo("acme", "svc", db=db, reader=failing, clock=lambda: 1001.0)]
+
+    def clear_then_fail(*args, **kwargs) -> None:
+        clear(*args, **kwargs)
+        if hooks:  # after A's write, just before A's latch
+            hooks.pop()()
+
+    monkeypatch.setattr(db, "clear_rule_source_pending", clear_then_fail)
+    result = mirror.sync_repo("acme", "svc", db=db, reader=at_b, clock=lambda: 1000.0)
+    assert not hooks
+    got = row(db)
+    assert got["cutover_revision"] == "" and got["checked_at"] == 1001.0
+    assert "HTTP 502" in got["error"] and got["revision"] == B
+    assert json.loads(got["inventory"])["parity"] is True  # parity was proved, not latched
+    assert result.status == "superseded"
+    loaded = rules_review.load_sync("acme", "svc", db=db, reader=failing)
+    assert loaded.status == rules_review.STALE and not loaded.git_only
+    # The next successful read with parity switches the repository over (the hook
+    # has run, so the wrapper only passes through now). load_sync read on the real
+    # clock, so this read starts after that.
+    mirror.sync_repo("acme", "svc", db=db, reader=at_b, clock=lambda: 1e10)
+    got = row(db)
+    assert got["cutover_revision"] == B and got["error"] == ""
+
+
+@pytest.mark.usefixtures("instances")
 def test_an_older_failed_read_does_not_mark_a_newer_snapshot_as_failing(db: AppDatabase):
     old = FakeReader({"AGENTS.md": ROOT}, head=B)
     old.fail_head = True

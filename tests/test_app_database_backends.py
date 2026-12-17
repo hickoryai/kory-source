@@ -299,7 +299,7 @@ def test_rule_source_rows_on_sqlite(tmp_path: Path, monkeypatch) -> None:
         out = _workload(db)
     row = out["rule_source"]
     assert row["revision"] == "r4" and row["ruleset"] == ""  # the older writes were refused
-    assert row["read_id"] == "read-4"
+    assert row["read_id"] == ""  # a later failure: read-4 is no longer the latest read
     assert out["rule_source_pending_kept"] == "r3"
     assert row["pending_revision"] == "" and row["pending_since"] == 0
     assert (row["cutover_revision"], row["cutover_at"]) == ("r2", 13.0)

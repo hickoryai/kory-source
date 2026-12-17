@@ -83,9 +83,10 @@ time its read began, and the database keeps the read that began last: a slower,
 older read never replaces a newer snapshot or marks it as failing, and its
 review uses the newer snapshot. A check that found the head unchanged updates
 only if the stored snapshot is still at the revision it checked, so a row's
-revision always matches its rules. The switch to Git-only rules applies only to
-the exact row whose inventory proved parity; if another read has replaced it,
-that read's inventory decides. This assumes the instances' clocks agree to
+revision always matches its rules. The switch to Git-only rules applies only while
+the read whose inventory proved parity is still the latest one and succeeded. If
+a later read replaced it or failed, nothing switches, and the next successful
+read with parity switches the repository over. This assumes the instances' clocks agree to
 within a read's duration.
 
 The Rules page shows the snapshot's revision and whether it is:

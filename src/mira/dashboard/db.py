@@ -2923,12 +2923,14 @@ class AppDatabase:
         Keeps the snapshot. Records nothing if a read that began later has already
         been saved, so a slow failure never marks a newer snapshot as erroring. A
         recorded failure takes ``checked_at`` too: a read that began before it saw
-        the branch earlier, so it must not clear the error or look fresh.
+        the branch earlier, so it must not clear the error or look fresh. It also
+        clears ``read_id``: the snapshot's read is no longer the latest, so that
+        read can no longer clear pending merges or latch the cutover.
         """
         self.ensure_rule_source(owner, repo, platform)
         self._rule_source_write(
             "UPDATE repository_rule_sources SET attempt_at=%s, checked_at=%s, error=%s, "
-            "error_since=CASE WHEN error_since=0 THEN %s ELSE error_since END "
+            "read_id='', error_since=CASE WHEN error_since=0 THEN %s ELSE error_since END "
             "WHERE platform=%s AND owner=%s AND repo=%s AND checked_at<=%s",
             (at, read_since, error, at, platform, owner, repo, read_since),
         )
@@ -2957,14 +2959,15 @@ class AppDatabase:
     ) -> None:
         """Switch a repository to Git-only rules. Set once; a later call changes nothing.
 
-        Atomic against the row that proved parity: it applies only while the row is
-        still the one read ``read_id`` wrote at ``revision``. If another instance has
-        replaced it, the replacement's own inventory decides instead.
+        Atomic against the row that proved parity: it applies only while that read
+        is still the latest one, successful, at ``revision``. A later read on another
+        instance, saved or failed, takes ``read_id`` away; the next successful read
+        with parity latches instead.
         """
         self._rule_source_write(
             "UPDATE repository_rule_sources SET cutover_revision=%s, cutover_at=%s "
             "WHERE platform=%s AND owner=%s AND repo=%s AND cutover_revision='' "
-            "AND read_id=%s AND revision=%s",
+            "AND read_id=%s AND revision=%s AND error=''",
             (revision, at, platform, owner, repo, read_id, revision),
         )
 
