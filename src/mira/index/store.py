@@ -1297,6 +1297,22 @@ class IndexStore(_StoreSharedMixin):
         rows = self._conn.execute("SELECT DISTINCT target FROM external_refs").fetchall()
         return [r[0] for r in rows]
 
+    def get_external_refs_by_target(self) -> dict[str, list[ExternalRef]]:
+        rows = self._conn.execute(
+            "SELECT r.target, r.file_path, r.kind, r.description, f.path "
+            "FROM external_refs r LEFT JOIN files f ON f.path=r.file_path"
+        )
+        return self._group_external_refs(rows)
+
+    def get_relationship_text(self) -> list[tuple[int, str]]:
+        """Return file summaries and the symbol names from files with summaries."""
+        return self._conn.execute(
+            "SELECT 0, summary FROM files WHERE summary<>'' "
+            "UNION ALL "
+            "SELECT 1, s.name FROM symbols s JOIN files f ON f.path=s.file_path "
+            "WHERE f.summary<>''"
+        ).fetchall()
+
     def _load_external_refs(self, path: str) -> list[ExternalRef]:
         rows = self._conn.execute(
             "SELECT file_path, kind, target, description FROM external_refs WHERE file_path = ?",

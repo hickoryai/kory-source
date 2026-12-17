@@ -1345,6 +1345,27 @@ class PgIndexStore(_StoreSharedMixin):
         )
         return [r[0] for r in rows]
 
+    def get_external_refs_by_target(self) -> dict[str, list[ExternalRef]]:
+        rows = self._fetchall(
+            "SELECT r.target, r.file_path, r.kind, r.description, f.path "
+            "FROM external_refs r LEFT JOIN files f "
+            "ON f.owner=r.owner AND f.repo=r.repo AND f.path=r.file_path "
+            "WHERE r.owner=%s AND r.repo=%s",
+            (self._owner, self._repo),
+        )
+        return self._group_external_refs(rows)
+
+    def get_relationship_text(self) -> list[tuple[int, str]]:
+        """Return file summaries and the symbol names from files with summaries."""
+        return self._fetchall(
+            "SELECT 0, summary FROM files WHERE owner=%s AND repo=%s AND summary<>'' "
+            "UNION ALL "
+            "SELECT 1, s.name FROM symbols s JOIN files f "
+            "ON f.owner=s.owner AND f.repo=s.repo AND f.path=s.file_path "
+            "WHERE f.owner=%s AND f.repo=%s AND f.summary<>''",
+            (self._owner, self._repo, self._owner, self._repo),
+        )
+
     def _load_external_refs(self, path: str) -> list[ExternalRef]:
         rows = self._fetchall(
             "SELECT file_path, kind, target, description FROM external_refs "

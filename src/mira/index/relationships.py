@@ -355,10 +355,12 @@ class RelationshipStore:
         """All known indexed repos."""
         return sorted(self._stores.keys())
 
-    def resolve_edges(self) -> list[RepoEdge]:
+    def resolve_edges(self, *, batch_refs: bool = False) -> list[RepoEdge]:
         """Resolve external_refs into edges between known indexed repos.
 
         Respects overrides (denied edges are excluded) and includes custom edges.
+        Stats can batch refs because it only uses counts and ref kinds. Review
+        callers use the existing order when selecting sample refs for prompts.
         """
         known = set(self._stores.keys())
         short_to_full: dict[str, str] = {}
@@ -374,13 +376,15 @@ class RelationshipStore:
         edges: dict[tuple[str, str, str], RepoEdge] = {}
 
         for source_repo, store in self._stores.items():
-            all_targets = store.get_all_external_targets()
-            all_refs_by_target: dict[str, list[ExternalRef]] = {}
-            for path in store.all_paths():
-                for ref in store._load_external_refs(path):
-                    all_refs_by_target.setdefault(ref.target, []).append(ref)
+            if batch_refs:
+                refs_by_target = store.get_external_refs_by_target()
+            else:
+                refs_by_target = {target: [] for target in store.get_all_external_targets()}
+                for ref in store.get_external_refs_for_paths(list(store.all_paths())):
+                    if ref.target in refs_by_target:
+                        refs_by_target[ref.target].append(ref)
 
-            for target_str in all_targets:
+            for target_str, refs in refs_by_target.items():
                 matched_repo = self._match_target_to_repo(target_str, known, short_to_full)
                 if matched_repo and matched_repo != source_repo:
                     if (source_repo, matched_repo) in denied:
@@ -392,7 +396,7 @@ class RelationshipStore:
                             target_repo=matched_repo,
                             kind="external_ref",
                         )
-                    edges[key].refs.extend(all_refs_by_target.get(target_str, []))
+                    edges[key].refs.extend(refs)
 
         for ce in self.list_custom_edges():
             key = (ce.source_repo, ce.target_repo, "custom")
@@ -436,7 +440,9 @@ class RelationshipStore:
 
         return [(k, v[0], v[1]) for k, v in sorted(result.items())]
 
-    def group_repos(self, repo_names: list[str]) -> list[RepoGroup]:
+    def group_repos(
+        self, repo_names: list[str], *, edges: list[RepoEdge] | None = None
+    ) -> list[RepoGroup]:
         """Group repos using multiple content-aware signals.
 
         Combines four signals to determine groups:
@@ -448,7 +454,8 @@ class RelationshipStore:
         Each candidate group needs at least 2 signals or 1 strong signal
         (mutual edges) to be accepted.
         """
-        edges = self.resolve_edges()
+        if edges is None:
+            edges = self.resolve_edges()
 
         # Utility repos can't bridge unrelated groups: shared-lib being a
         # common dependency doesn't make its dependents related to each other.
@@ -641,23 +648,12 @@ class RelationshipStore:
         keywords: dict[str, set[str]] = {}
 
         for repo_name, store in self._stores.items():
-            words: Counter[str] = Counter()
-            for path in store.all_paths():
-                summary = store.get_summary(path)
-                if summary and summary.summary:
-                    for word in re.findall(r"[a-z]{3,}", summary.summary.lower()):
-                        if word not in _STOP_WORDS:
-                            words[word] += 1
-                    for sym in summary.symbols:
-                        for part in re.findall(
-                            r"[a-z]{3,}", re.sub(r"([A-Z])", r" \1", sym.name).lower()
-                        ):
-                            if part not in _STOP_WORDS:
-                                words[part] += 1
-
-            keywords[repo_name] = {
-                word for word, count in words.items() if count >= 1 and len(word) >= 4
-            }
+            words: set[str] = set()
+            for is_symbol, text in store.get_relationship_text():
+                if is_symbol:
+                    text = re.sub(r"([A-Z])", r" \1", text)
+                words.update(re.findall(r"[a-z]{4,}", text.lower()))
+            keywords[repo_name] = words - _STOP_WORDS
 
         return keywords
 
