@@ -35,6 +35,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -276,6 +277,14 @@ def summary_of(ruleset: RuleSet) -> dict[str, int]:
     }
 
 
+def _stored_ruleset(row: Mapping[str, Any] | None) -> RuleSet | None:
+    """The snapshot a row holds, or None if it has none or it does not parse."""
+    try:
+        return RuleSet.from_json(json.loads(row["ruleset"])) if row and row.get("ruleset") else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def sync_repo(
     owner: str,
     repo: str,
@@ -299,10 +308,12 @@ def sync_repo(
     with _lock_for(f"{platform}:{full}"):
         row = db.get_rule_source(owner, repo, platform) or {}
         started = clock()
+        read_id = uuid.uuid4().hex
         try:
             head = head or reader.head(full)
-            if row.get("revision") == head and row.get("ruleset"):
-                ruleset = RuleSet.from_json(json.loads(row["ruleset"]))
+            stored = _stored_ruleset(row)
+            if row.get("revision") == head and stored is not None and stored.revision == head:
+                ruleset = stored
                 files_json = row.get("files") or ""
                 synced_at = float(row.get("synced_at") or started)
                 status = "unchanged"
@@ -331,26 +342,35 @@ def sync_repo(
             "error_since": 0,
             "inventory": json.dumps(report.to_json()),
             "summary": json.dumps(summary_of(ruleset)),
+            "read_id": read_id,
         }
-        if status == "synced":
-            # A changed revision also replaces the large snapshot columns.
-            saved.update(ruleset=json.dumps(ruleset.to_json()), files=files_json)
         db.ensure_rule_source(owner, repo, platform)
-        db.update_rule_source(owner, repo, saved, platform, read_since=started)
-        db.clear_rule_source_pending(owner, repo, head, started, platform)
+        if status == "synced":
+            # A changed revision replaces the snapshot columns in the same write.
+            saved.update(ruleset=json.dumps(ruleset.to_json()), files=files_json)
+            db.update_rule_source(owner, repo, saved, platform, read_since=started)
+        else:
+            # The snapshot columns are left alone, so this lands only if they still
+            # hold the revision this read checked; otherwise it would relabel another
+            # read's snapshot.
+            db.update_rule_source(owner, repo, saved, platform, read_since=started, revision=head)
+        db.clear_rule_source_pending(owner, repo, read_id, head, started, platform)
+        if report.parity:
+            # Applies only while the row is still the one this read wrote.
+            db.latch_rule_cutover(owner, repo, head, started, platform, read_id=read_id)
         latest = db.get_rule_source(owner, repo, platform) or {}
-        if latest.get("revision") != head or float(latest.get("checked_at") or 0) != started:
-            # A read on another instance began later and was saved first; its
-            # snapshot is the newer one, so keep it and serve it.
-            logger.info("Rule sync of %s (%s) superseded by a newer read", full, trigger)
-            if latest.get("ruleset"):
-                newer = RuleSet.from_json(json.loads(latest["ruleset"]))
+        if latest.get("read_id") != read_id:
+            # A read on another instance replaced this one; its snapshot is the one
+            # stored, so serve that, with the revision it was read at.
+            logger.info("Rule sync of %s (%s) superseded by another read", full, trigger)
+            newer = _stored_ruleset(latest)
+            if newer is not None:
                 return SyncResult(full, "superseded", newer.revision, ruleset=newer, row=latest)
             return SyncResult(full, "superseded", head, ruleset=ruleset, row=latest)
-        if report.parity and not latest.get("cutover_revision"):
-            db.latch_rule_cutover(owner, repo, head, started, platform)
+        if latest.get("cutover_revision") == head and float(latest.get("cutover_at") or 0) == (
+            started
+        ):
             logger.info("Repository %s now reviews with Git rules only (at %s)", full, head[:12])
-            latest = db.get_rule_source(owner, repo, platform) or latest
         if status == "synced":
             logger.info("Rule sync of %s (%s): %s at %s", full, trigger, summary_of(ruleset), head)
         return SyncResult(full, status, head, ruleset=ruleset, row=latest)

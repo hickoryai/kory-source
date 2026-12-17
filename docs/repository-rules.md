@@ -77,7 +77,11 @@ is running stays pending for the next read.
 Several instances can sync the same repository at once. Each write carries the
 time its read began, and the database keeps the read that began last: a slower,
 older read never replaces a newer snapshot or marks it as failing, and its
-review uses the newer snapshot. This assumes the instances' clocks agree to
+review uses the newer snapshot. A check that found the head unchanged updates
+only if the stored snapshot is still at the revision it checked, so a row's
+revision always matches its rules. The switch to Git-only rules applies only to
+the exact row whose inventory proved parity; if another read has replaced it,
+that read's inventory decides. This assumes the instances' clocks agree to
 within a read's duration.
 
 The Rules page shows the snapshot's revision and whether it is:

@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS repository_rule_sources (
     summary TEXT NOT NULL DEFAULT '',
     cutover_revision TEXT NOT NULL DEFAULT '',
     cutover_at REAL NOT NULL DEFAULT 0,
+    read_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (platform, owner, repo)
 );
 
@@ -333,6 +334,7 @@ CREATE TABLE IF NOT EXISTS repository_rule_sources (
     summary TEXT NOT NULL DEFAULT '',
     cutover_revision TEXT NOT NULL DEFAULT '',
     cutover_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    read_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (platform, owner, repo)
 );
 
@@ -2778,6 +2780,7 @@ class AppDatabase:
         "summary",
         "cutover_revision",
         "cutover_at",
+        "read_id",
     )
     _RULE_SOURCE_LIGHT = tuple(c for c in _RULE_SOURCE_COLUMNS if c not in ("ruleset", "files"))
 
@@ -2843,12 +2846,16 @@ class AppDatabase:
         platform: str = "github",
         *,
         read_since: float | None = None,
+        revision: str | None = None,
     ) -> None:
         """Update named columns of an existing row (never the cutover or key columns).
 
         With ``read_since``, a read that began at that time writes only if no read
         that began later has already been saved (``checked_at`` is a read's start),
-        so an older read on another instance never replaces a newer snapshot.
+        so an older read on another instance never replaces a newer snapshot. With
+        ``revision``, it writes only if the row still holds that revision: an update
+        that leaves the snapshot columns alone must not relabel another read's
+        snapshot.
         """
         allowed = set(self._RULE_SOURCE_COLUMNS) - {
             "platform",
@@ -2860,7 +2867,11 @@ class AppDatabase:
         cols = [c for c in fields if c in allowed]
         if not cols:
             return
-        guard, extra = ("", ()) if read_since is None else (" AND checked_at<=%s", (read_since,))
+        guard, extra = "", ()
+        if read_since is not None:
+            guard, extra = guard + " AND checked_at<=%s", (*extra, read_since)
+        if revision is not None:
+            guard, extra = guard + " AND revision=%s", (*extra, revision)
         self._rule_source_write(
             f"UPDATE repository_rule_sources SET {', '.join(f'{c}=%s' for c in cols)} "
             f"WHERE platform=%s AND owner=%s AND repo=%s{guard}",
@@ -2879,22 +2890,23 @@ class AppDatabase:
         self,
         owner: str,
         repo: str,
+        read_id: str,
         revision: str,
         read_since: float,
         platform: str = "github",
     ) -> None:
-        """A read that began at ``read_since`` saw ``revision`` and was saved.
+        """The read ``read_id``, begun at ``read_since``, saw ``revision`` and was saved.
 
         Clears a pending merge the read covers: one at that revision, or one seen
         before the read began (the read saw the branch after it). A merge seen while
-        the read was running stays pending for the next read. Does nothing if a
-        newer read has replaced this one's snapshot.
+        the read was running stays pending for the next read. Does nothing unless
+        the row is still the one that read wrote.
         """
         self._rule_source_write(
             "UPDATE repository_rule_sources SET pending_revision='', pending_since=0 "
-            "WHERE platform=%s AND owner=%s AND repo=%s AND revision=%s AND checked_at=%s "
+            "WHERE platform=%s AND owner=%s AND repo=%s AND read_id=%s "
             "AND pending_revision<>'' AND (pending_revision=%s OR pending_since<=%s)",
-            (platform, owner, repo, revision, read_since, revision, read_since),
+            (platform, owner, repo, read_id, revision, read_since),
         )
 
     def record_rule_source_failure(
@@ -2932,13 +2944,26 @@ class AppDatabase:
         )
 
     def latch_rule_cutover(
-        self, owner: str, repo: str, revision: str, at: float, platform: str = "github"
+        self,
+        owner: str,
+        repo: str,
+        revision: str,
+        at: float,
+        platform: str = "github",
+        *,
+        read_id: str,
     ) -> None:
-        """Switch a repository to Git-only rules. Set once; a later call changes nothing."""
+        """Switch a repository to Git-only rules. Set once; a later call changes nothing.
+
+        Atomic against the row that proved parity: it applies only while the row is
+        still the one read ``read_id`` wrote at ``revision``. If another instance has
+        replaced it, the replacement's own inventory decides instead.
+        """
         self._rule_source_write(
             "UPDATE repository_rule_sources SET cutover_revision=%s, cutover_at=%s "
-            "WHERE platform=%s AND owner=%s AND repo=%s AND cutover_revision=''",
-            (revision, at, platform, owner, repo),
+            "WHERE platform=%s AND owner=%s AND repo=%s AND cutover_revision='' "
+            "AND read_id=%s AND revision=%s",
+            (revision, at, platform, owner, repo, read_id, revision),
         )
 
     def close(self) -> None:

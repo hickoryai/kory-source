@@ -285,6 +285,79 @@ def test_an_older_unchanged_check_does_not_roll_back_a_newer_revision(db: AppDat
     assert "Added in C" in got["ruleset"]
 
 
+def consistent(db: AppDatabase) -> dict:
+    """The advertised revision, the snapshot and its file list all agree."""
+    got = row(db)
+    assert json.loads(got["ruleset"])["revision"] == got["revision"]
+    assert sorted(json.loads(got["files"])) == sources_sorted(db)
+    return got
+
+
+def sources_sorted(db: AppDatabase) -> list[str]:
+    return sorted(sources(db))
+
+
+@pytest.mark.usefixtures("instances")
+def test_a_later_unchanged_check_does_not_relabel_a_snapshot_saved_during_it(db: AppDatabase):
+    """Seed B. Instance A starts, then B starts and finds B unchanged; before B
+    writes, A reads C after a merge and saves it. B must not stamp revision B onto
+    C's snapshot."""
+    at_b = FakeReader({"AGENTS.md": ROOT}, head=B)
+    mirror.sync_repo("acme", "svc", db=db, reader=at_b, clock=lambda: 900.0)
+    at_c = FakeReader({"AGENTS.md": ROOT, "web/AGENTS.md": "- Only in C.\n"}, head=C)
+    at_b.during_read = lambda: mirror.sync_repo(
+        "acme", "svc", db=db, reader=at_c, clock=lambda: 1000.0
+    )  # instance A: began first, saves while B is reading
+    result = mirror.sync_repo("acme", "svc", db=db, reader=at_b, clock=lambda: 1001.0)
+    assert result.status == "superseded" and result.revision == C
+    assert result.ruleset is not None and result.ruleset.revision == C
+    got = consistent(db)
+    assert got["revision"] == C and got["checked_at"] == 1000.0
+    assert sources(db) == ["AGENTS.md", "web/AGENTS.md"]
+    # A later check of C reuses a snapshot that really is C.
+    again = mirror.sync_repo("acme", "svc", db=db, reader=at_c, clock=lambda: 1100.0)
+    assert again.status == "unchanged" and again.ruleset.revision == C
+    assert consistent(db)["revision"] == C
+
+
+def test_a_row_whose_snapshot_disagrees_with_its_revision_is_read_again(db: AppDatabase):
+    at_b = FakeReader({"AGENTS.md": ROOT}, head=B)
+    mirror.sync_repo("acme", "svc", db=db, reader=at_b, clock=lambda: 900.0)
+    db.update_rule_source("acme", "svc", {"revision": C})  # a row written before the guard
+    at_c = FakeReader({"AGENTS.md": ROOT, "web/AGENTS.md": "- Only in C.\n"}, head=C)
+    result = mirror.sync_repo("acme", "svc", db=db, reader=at_c, clock=lambda: 1000.0)
+    assert result.status == "synced"
+    assert consistent(db)["revision"] == C and sources(db) == ["AGENTS.md", "web/AGENTS.md"]
+
+
+@pytest.mark.usefixtures("instances")
+def test_the_latch_needs_the_row_that_proved_parity(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+):
+    """A read at C proves parity, but before it latches another instance replaces
+    the row with D, which drops the rule. The latch must not land on D."""
+    db.upsert_global_rule("Docs", "Document every public function.")
+    at_c = FakeReader({"AGENTS.md": ROOT + "- Document every public function.\n"}, head=C)
+    at_d = FakeReader({"AGENTS.md": ROOT}, head=D)
+    clear = db.clear_rule_source_pending
+    hooks = [lambda: mirror.sync_repo("acme", "svc", db=db, reader=at_d, clock=lambda: 1001.0)]
+
+    def clear_then_replace(*args, **kwargs) -> None:
+        clear(*args, **kwargs)
+        if hooks:  # after C's write, before C's latch
+            hooks.pop()()
+
+    monkeypatch.setattr(db, "clear_rule_source_pending", clear_then_replace)
+    result = mirror.sync_repo("acme", "svc", db=db, reader=at_c, clock=lambda: 1000.0)
+    assert not hooks and result.status == "superseded" and result.revision == D
+    got = consistent(db)
+    assert got["revision"] == D and got["cutover_revision"] == ""
+    report = inventory.from_json(json.loads(got["inventory"]))
+    assert report is not None and not report.parity
+    review = rules_review.load_sync("acme", "svc", db=db, reader=at_d)
+    assert not review.git_only
+
+
 @pytest.mark.usefixtures("instances")
 def test_an_older_failed_read_does_not_mark_a_newer_snapshot_as_failing(db: AppDatabase):
     old = FakeReader({"AGENTS.md": ROOT}, head=B)
@@ -372,7 +445,7 @@ def test_the_latch_is_never_cleared(db: AppDatabase):
     assert row(db)["cutover_revision"] == "1" * 40
     reader.commit({"AGENTS.md": "- Something else.\n"}, "2" * 40)
     mirror.sync_repo("acme", "svc", db=db, reader=reader)
-    db.latch_rule_cutover("acme", "svc", "9" * 40, 1.0)
+    db.latch_rule_cutover("acme", "svc", "2" * 40, 1.0, read_id=row(db)["read_id"])
     assert row(db)["cutover_revision"] == "1" * 40
 
 

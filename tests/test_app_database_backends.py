@@ -125,16 +125,30 @@ def _workload(db: AppDatabase) -> dict[str, Any]:
     db.save_rule_source({"platform": "github", "owner": "acme", "repo": "api", "revision": "r2"})
     db.record_rule_source_pending("acme", "api", "r3", 12.0)
     db.update_rule_source("acme", "api", {"checked_at": 15.0, "cutover_revision": "ignored"})
-    db.latch_rule_cutover("acme", "api", "r2", 13.0)
-    db.latch_rule_cutover("acme", "api", "r9", 14.0)  # set once, never moved
+    db.update_rule_source("acme", "api", {"read_id": "read-2"})
+    db.latch_rule_cutover("acme", "api", "r2", 12.5, read_id="read-other")  # not this row
+    db.latch_rule_cutover("acme", "api", "r1", 12.5, read_id="read-2")  # not its revision
+    db.latch_rule_cutover("acme", "api", "r2", 13.0, read_id="read-2")
+    db.update_rule_source("acme", "api", {"revision": "r9", "read_id": "read-9"})
+    db.latch_rule_cutover("acme", "api", "r9", 14.0, read_id="read-9")  # set once, never moved
+    db.update_rule_source("acme", "api", {"revision": "r2", "read_id": "read-2"})
     # Writes carry their read's start; an older read never replaces a newer one.
     db.ensure_rule_source("acme", "api")  # existing row: unchanged
     db.ensure_rule_source("acme", "fresh")
     db.update_rule_source("acme", "api", {"revision": "old", "checked_at": 14.0}, read_since=14.0)
-    db.update_rule_source("acme", "api", {"revision": "r4", "checked_at": 16.0}, read_since=16.0)
-    db.clear_rule_source_pending("acme", "api", "r4", 15.0)  # not the saved read: kept
+    # A metadata-only write lands only on the revision it checked.
+    db.update_rule_source(
+        "acme", "api", {"checked_at": 15.5, "read_id": "x"}, read_since=15.5, revision="r1"
+    )
+    db.update_rule_source(
+        "acme",
+        "api",
+        {"revision": "r4", "checked_at": 16.0, "read_id": "read-4"},
+        read_since=16.0,
+    )
+    db.clear_rule_source_pending("acme", "api", "read-2", "r4", 16.0)  # not the saved read: kept
     out["rule_source_pending_kept"] = db.get_rule_source("acme", "api")["pending_revision"]
-    db.clear_rule_source_pending("acme", "api", "r4", 16.0)
+    db.clear_rule_source_pending("acme", "api", "read-4", "r4", 16.0)
     db.record_rule_source_failure("acme", "api", "older failure", 16.5, 15.0)  # ignored
     db.record_rule_source_failure("acme", "api", "HTTP 502", 17.0, 16.0)
     db.record_rule_source_failure("acme", "api", "HTTP 503", 18.0, 16.0)  # keeps error_since
@@ -284,7 +298,8 @@ def test_rule_source_rows_on_sqlite(tmp_path: Path, monkeypatch) -> None:
     with app_database("sqlite", str(tmp_path / "app.db"), admin_password="admin") as db:
         out = _workload(db)
     row = out["rule_source"]
-    assert row["revision"] == "r4" and row["ruleset"] == ""  # the older write was refused
+    assert row["revision"] == "r4" and row["ruleset"] == ""  # the older writes were refused
+    assert row["read_id"] == "read-4"
     assert out["rule_source_pending_kept"] == "r3"
     assert row["pending_revision"] == "" and row["pending_since"] == 0
     assert (row["cutover_revision"], row["cutover_at"]) == ("r2", 13.0)
