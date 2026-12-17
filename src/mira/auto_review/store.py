@@ -136,6 +136,41 @@ CREATE TABLE IF NOT EXISTS auto_review_seat_owners (
     request_id TEXT PRIMARY KEY,
     worker TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auto_review_dispositions (
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    base_sha TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL,
+    finding_key TEXT NOT NULL,
+    comment_id BIGINT NOT NULL DEFAULT 0,
+    review_id BIGINT NOT NULL DEFAULT 0,
+    installation_id BIGINT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    earlier_decision_id TEXT NOT NULL DEFAULT '',
+    decision_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    finding_json TEXT NOT NULL DEFAULT '',
+    gate_blockers INTEGER NOT NULL DEFAULT 0,
+    gate_warnings INTEGER NOT NULL DEFAULT 0,
+    comment_synced INTEGER NOT NULL DEFAULT 0,
+    status_synced INTEGER NOT NULL DEFAULT 0,
+    publish_attempts INTEGER NOT NULL DEFAULT 0,
+    publish_retry_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    created_at DOUBLE PRECISION NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL,
+    UNIQUE (owner, repo, pr_number, head_sha, role, finding_key)
+);
+CREATE INDEX IF NOT EXISTS auto_review_dispositions_comment_idx
+    ON auto_review_dispositions (owner, repo, pr_number, comment_id);
+CREATE TABLE IF NOT EXISTS auto_review_publication_locks (
+    lock_key TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL
+);
 """
 
 # A seat worker's claim on one call. Each poll renews the claims of the calls
@@ -204,6 +239,56 @@ class AutoReviewRequest:
     retry_result_json: str = ""
     # The "Confidence: N/5" the posted review body shows; 0 when it shows none.
     posted_confidence: int = 0
+
+
+_DISPOSITION_COLUMNS = (
+    "id, owner, repo, pr_number, head_sha, base_sha, role, finding_key, comment_id, "
+    "review_id, installation_id, status, earlier_decision_id, decision_id, reason, body, "
+    "finding_json, gate_blockers, gate_warnings, comment_synced, status_synced, "
+    "publish_attempts, publish_retry_at, created_at, updated_at"
+)
+
+
+@dataclass
+class Disposition:
+    """One required-decision finding on one reviewed head.
+
+    ``status`` is ``open``, ``needs_owner`` or ``resolved_by_decision``.
+    ``finding_key`` is the finding id. ``review_id`` is the review that posted
+    it (0 for a review-API job, which posts nothing). ``comment_id`` is its
+    inline comment, or 0 when it sits in that review's body. ``body`` is its text as posted, so a
+    resolution edits only its badge. ``gate_blockers`` and ``gate_warnings``
+    are the posted review's counts, so the gate status can be recomputed from
+    the findings left. ``comment_synced`` and ``status_synced`` say which
+    steps of publishing a resolution are done; ``publish_retry_at`` is when
+    the sweep tries the rest again.
+    """
+
+    id: str
+    owner: str
+    repo: str
+    pr_number: int
+    head_sha: str
+    base_sha: str
+    role: str
+    finding_key: str
+    comment_id: int
+    review_id: int
+    installation_id: int
+    status: str
+    earlier_decision_id: str
+    decision_id: str
+    reason: str
+    body: str
+    finding_json: str
+    gate_blockers: int
+    gate_warnings: int
+    comment_synced: int
+    status_synced: int
+    publish_attempts: int
+    publish_retry_at: float
+    created_at: float
+    updated_at: float
 
 
 @dataclass
@@ -1399,4 +1484,271 @@ class AutoReviewStore:
             cur.execute(
                 "UPDATE auto_review_work SET state = 'expired' WHERE id = ? AND state = 'pending'",
                 (work_id,),
+            )
+
+    # ── required-decision dispositions ──────────────────────
+
+    def record_disposition(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        base_sha: str,
+        role: str,
+        finding_key: str,
+        status: str,
+        comment_id: int = 0,
+        review_id: int = 0,
+        installation_id: int = 0,
+        earlier_decision_id: str = "",
+        body: str = "",
+        finding_json: str = "",
+        gate_blockers: int = 0,
+        gate_warnings: int = 0,
+    ) -> bool:
+        """Record one required finding. A second record of it changes nothing."""
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO auto_review_dispositions "  # noqa: S608
+                f"({_DISPOSITION_COLUMNS}) VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, 0, 0, 0, 0, ?, ?) "
+                "ON CONFLICT (owner, repo, pr_number, head_sha, role, finding_key) DO NOTHING",
+                (
+                    "ard_" + uuid.uuid4().hex[:16],
+                    owner,
+                    repo,
+                    int(pr_number),
+                    head_sha,
+                    base_sha,
+                    role,
+                    finding_key,
+                    int(comment_id),
+                    int(review_id),
+                    int(installation_id),
+                    status,
+                    earlier_decision_id,
+                    body,
+                    finding_json,
+                    int(gate_blockers),
+                    int(gate_warnings),
+                    now,
+                    now,
+                ),
+            )
+            return cur.rowcount == 1
+
+    def _dispositions(self, where: str, params: tuple, tail: str = "") -> list[Disposition]:
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT {_DISPOSITION_COLUMNS} FROM auto_review_dispositions "  # noqa: S608
+                f"WHERE {where} {tail or 'ORDER BY created_at, id'}",
+                params,
+            )
+            rows = cur.fetchall()
+        return [Disposition(*row) for row in rows]
+
+    def get_disposition(self, disposition_id: str) -> Disposition | None:
+        rows = self._dispositions("id = ?", (disposition_id,))
+        return rows[0] if rows else None
+
+    def dispositions_for_head(
+        self, owner: str, repo: str, pr_number: int, head_sha: str
+    ) -> list[Disposition]:
+        return self._dispositions(
+            "owner = ? AND repo = ? AND pr_number = ? AND head_sha = ?",
+            (owner, repo, int(pr_number), head_sha),
+        )
+
+    def disposition_by_comment(
+        self, owner: str, repo: str, pr_number: int, comment_id: int
+    ) -> Disposition | None:
+        if not comment_id:
+            return None
+        rows = self._dispositions(
+            "owner = ? AND repo = ? AND pr_number = ? AND comment_id = ?",
+            (owner, repo, int(pr_number), int(comment_id)),
+        )
+        return rows[0] if rows else None
+
+    def dispositions_by_key(
+        self, owner: str, repo: str, pr_number: int, finding_key: str
+    ) -> list[Disposition]:
+        """Every record of one finding id on a pull request, newest head first."""
+        return self._dispositions(
+            "owner = ? AND repo = ? AND pr_number = ? AND finding_key = ?",
+            (owner, repo, int(pr_number), finding_key),
+            "ORDER BY created_at DESC, role, id",
+        )
+
+    def resolve_finding(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        finding_key: str,
+        decision_id: str,
+        reason: str,
+    ) -> int:
+        """Settle one finding on one head, every role's record of it. Returns rows moved."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_dispositions SET status = 'resolved_by_decision', "
+                "decision_id = ?, reason = ?, updated_at = ? "
+                "WHERE owner = ? AND repo = ? AND pr_number = ? AND head_sha = ? "
+                "AND finding_key = ? AND status <> 'resolved_by_decision'",
+                (
+                    decision_id,
+                    reason[:2000],
+                    time.time(),
+                    owner,
+                    repo,
+                    int(pr_number),
+                    head_sha,
+                    finding_key,
+                ),
+            )
+            return int(cur.rowcount)
+
+    def mark_comment_synced(self, disposition_id: str) -> None:
+        self._mark(disposition_id, "comment_synced = 1")
+
+    def unmark_published(self, disposition_id: str) -> None:
+        """GitHub does not show this resolution: count it unpublished again."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_dispositions SET comment_synced = 0, status_synced = 0, "
+                "updated_at = ? WHERE id = ?",
+                (time.time(), disposition_id),
+            )
+
+    def mark_status_synced(self, disposition_id: str) -> None:
+        self._mark(disposition_id, "status_synced = 1")
+
+    def _mark(self, disposition_id: str, assignment: str) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                f"UPDATE auto_review_dispositions SET {assignment}, "  # noqa: S608
+                "publish_attempts = 0, publish_retry_at = 0, updated_at = ? WHERE id = ?",
+                (time.time(), disposition_id),
+            )
+
+    def defer_publication(self, disposition_id: str, base: float, cap: float) -> None:
+        """Schedule the sweep's next try, backing off with each failure."""
+        row = self.get_disposition(disposition_id)
+        if row is None:
+            return
+        delay = min(cap, base * 2 ** int(row.publish_attempts))
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_dispositions SET publish_attempts = publish_attempts + 1, "
+                "publish_retry_at = ?, updated_at = ? WHERE id = ?",
+                (now + delay, now, disposition_id),
+            )
+
+    def unpublished_resolutions(
+        self, now: float | None = None, limit: int = 20
+    ) -> list[Disposition]:
+        """Resolved findings whose badge or gate status is not on GitHub yet, now due."""
+        return self._dispositions(
+            "status = 'resolved_by_decision' AND publish_retry_at <= ? "
+            "AND (comment_synced = 0 OR (role = 'gate' AND status_synced = 0))",
+            (time.time() if now is None else now,),
+            f"ORDER BY publish_retry_at, id LIMIT {int(limit)}",
+        )
+
+    # ── publication locks ─────────────────────────────────────────────
+
+    def acquire_publication_lock(self, lock_key: str, holder: str, seconds: float) -> bool:
+        """Hold ``lock_key`` for ``seconds``. A lapsed lock may be taken over."""
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO auto_review_publication_locks (lock_key, holder, expires_at) "
+                "VALUES (?, ?, ?) ON CONFLICT (lock_key) DO NOTHING",
+                (lock_key, holder, now + seconds),
+            )
+            if cur.rowcount == 1:
+                return True
+            cur.execute(
+                "UPDATE auto_review_publication_locks SET holder = ?, expires_at = ? "
+                "WHERE lock_key = ? AND (expires_at < ? OR holder = ?)",
+                (holder, now + seconds, lock_key, now, holder),
+            )
+            return cur.rowcount == 1
+
+    def renew_publication_lock(self, lock_key: str, holder: str, seconds: float) -> bool:
+        """Extend a lock ``holder`` still holds. False once another writer has taken it
+        or it was released, even if this holder's lease lapsed in between."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_publication_locks SET expires_at = ? "
+                "WHERE lock_key = ? AND holder = ?",
+                (time.time() + seconds, lock_key, holder),
+            )
+            return cur.rowcount == 1
+
+    def mark_publication_dirty(self, lock_key: str) -> None:
+        """Ask the next holder of ``lock_key`` to re-apply everything it publishes.
+
+        Each mark gets a new token and is due at once, so a repair that read an
+        older mark never clears this one.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO auto_review_publication_locks (lock_key, holder, expires_at) "
+                "VALUES (?, ?, 0) ON CONFLICT (lock_key) DO UPDATE SET "
+                "holder = excluded.holder, expires_at = excluded.expires_at",
+                ("verify:" + lock_key, "mark_" + uuid.uuid4().hex[:16]),
+            )
+
+    def publication_dirty_token(self, lock_key: str) -> str:
+        """The current mark's token, or "" when the head is not marked."""
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT holder FROM auto_review_publication_locks WHERE lock_key = ?",
+                ("verify:" + lock_key,),
+            )
+            row = cur.fetchone()
+        return str(row[0]) if row else ""
+
+    def clear_publication_dirty(self, lock_key: str, token: str) -> bool:
+        """Clear the mark only if it is still the one the confirmed repair read."""
+        with self._cursor() as cur:
+            cur.execute(
+                "DELETE FROM auto_review_publication_locks WHERE lock_key = ? AND holder = ?",
+                ("verify:" + lock_key, token),
+            )
+            return cur.rowcount == 1
+
+    def defer_publication_dirty(self, lock_key: str, token: str, seconds: float) -> None:
+        """Keep the mark after a failed repair, due again after ``seconds``."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_publication_locks SET expires_at = ? "
+                "WHERE lock_key = ? AND holder = ?",
+                (time.time() + seconds, "verify:" + lock_key, token),
+            )
+
+    def dirty_publications(self, now: float | None = None, limit: int = 20) -> list[str]:
+        """Marked heads whose repair is due."""
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT lock_key FROM auto_review_publication_locks "  # noqa: S608
+                "WHERE lock_key LIKE ? AND expires_at <= ? "
+                f"ORDER BY expires_at, lock_key LIMIT {int(limit)}",
+                ("verify:%", time.time() if now is None else now),
+            )
+            rows = cur.fetchall()
+        return [str(row[0])[len("verify:") :] for row in rows]
+
+    def release_publication_lock(self, lock_key: str, holder: str) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                "DELETE FROM auto_review_publication_locks WHERE lock_key = ? AND holder = ?",
+                (lock_key, holder),
             )

@@ -287,9 +287,9 @@ async def repository_review_pass(
                 comment.body = f"[{rule_id}] authz lens: {level}\n\n{comment.body}"
             else:
                 continue
-            attention = "HUMAN ATTENTION:"
-            if rule_id in pack.human_decision_checks or attention in comment.body:
-                comment.body = f"{attention}\n{comment.body.replace(attention, '', 1)}"
+            if rule_id in pack.human_decision_checks or comment.decision_required:
+                # A person must decide it before merge: a Blocker, never a note.
+                comment.decision_required = True
                 comment.suggestion = None
                 comment.agent_prompt = None
             comment.category = pack.category

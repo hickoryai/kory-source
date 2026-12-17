@@ -264,6 +264,22 @@ Errors use one shape:
   change contradicts, each as `{relation, approved_id, existing_clause,
   new_clause, path, line}`. `approved_id` keeps its name for compatibility;
   it is the id of the person's record. Hits are notes, never findings, and never block.
+- A finding with `decision_required: true` needs a person's decision before
+  merge. It is always a `blocker`. Its `disposition` is `open`
+  (it departs from a recorded decision) or `needs_owner` (no decision covers
+  it); other findings have `decision_required: false` and `disposition: null`.
+  `decision_key` is its finding id (`rdf_` and 16 hex digits) and
+  `decision_ref` names it on the reviewed head (`rdf_…@<head commit>`). A
+  citation names `decision_ref` in a pull request comment that tags the
+  reviewer with a decision id and a reason; it applies to that head only. `required_decisions` lists one row per such finding, bound
+  to the reviewed head: `{key, ref, head_sha, path, line, title, confidence,
+  status, earlier_decision_id, decision_id}`. The job view applies each
+  citation accepted since the job finished on the same head and finding id:
+  the finding's `disposition` and the row's `status` read
+  `resolved_by_decision` with its `decision_id`. `mira review-gate` exits 1
+  while any Blocker or required row is unresolved; a resolved required
+  finding no longer counts. `mira review-gate --job <id>` re-reads a
+  finished job of `--head-sha` instead of submitting a new one.
 - `pending_work` lists model calls waiting for the submitting client. A
   server job's list is always empty. It is always an array, oldest first, and empty when nothing is waiting, on
   submit, and once the job is terminal. See [Requester work](#requester-work).

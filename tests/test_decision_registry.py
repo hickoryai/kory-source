@@ -1378,8 +1378,12 @@ def _diff_lines(path: str) -> int | None:
 # logic lives in mira.registry.repo_rules; engine.py carries 9 call sites.
 # engine.py measures 647 (249 insertions, 398 deletions), and the cap moves to
 # 648, one past that measurement, so the next edit still fails.
+# Required decisions keep a finding a person must decide out of the noise filter, the
+# dedupe against older threads and the critic: one import and two lines, with
+# the logic in mira.registry.required_decisions. engine.py measures 650
+# (252 insertions, 398 deletions), and the cap moves to 651.
 @pytest.mark.parametrize(
-    ("path", "cap"), [("src/mira/core/engine.py", 648), ("src/mira/platforms/server.py", 31)]
+    ("path", "cap"), [("src/mira/core/engine.py", 651), ("src/mira/platforms/server.py", 31)]
 )
 def test_upstream_edit_stays_under_cap(path, cap):
     changed = _diff_lines(path)

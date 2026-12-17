@@ -870,6 +870,12 @@ def _error_text(response: object) -> str:
 @click.option("--token", envvar="KORY_SOURCE_REVIEW_TOKEN", default="", help="Review API token")
 @click.option("--timeout", type=float, default=1800.0, help="Seconds to wait for the verdict")
 @click.option("--json", "as_json", is_flag=True, help="Print the verdict and job as JSON")
+@click.option(
+    "--job",
+    "job_id",
+    default="",
+    help="Re-read this finished review of --head-sha instead of submitting a new one",
+)
 def review_gate(
     server: str,
     repo: str,
@@ -880,16 +886,30 @@ def review_gate(
     token: str,
     timeout: float,
     as_json: bool,
+    job_id: str,
 ) -> None:
     """Review a diff on the server and exit 0 (pass), 1 (Blocker) or 2 (no verdict).
 
-    Contradicted approved decisions are printed as notes and never block.
+    Contradicted approved decisions are printed as notes and never block. A
+    finding a person must decide blocks until a cited decision resolves it;
+    ``--job`` re-reads a finished review of the same head with its current
+    dispositions.
     """
     from mira.review_api import gate_client
 
     job = None
     error = ""
-    if not diff_stdin:
+    if job_id:
+        try:
+            job = gate_client.read_job(server, token, job_id, head_sha)
+            code = gate_client.verdict(job)
+            if code == gate_client.ERROR:
+                error = gate_client.job_error(job)
+        except gate_client.GateError as exc:
+            job, code, error = exc.job, gate_client.ERROR, str(exc)
+        except Exception as exc:
+            code, error = gate_client.ERROR, f"unexpected error: {type(exc).__name__}: {exc}"
+    elif not diff_stdin:
         code, error = gate_client.ERROR, "pass the diff on stdin with --diff-stdin"
     else:
         request = gate_client.GateRequest(

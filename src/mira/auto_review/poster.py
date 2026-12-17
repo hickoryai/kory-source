@@ -212,6 +212,7 @@ async def post_secondary_review(
     diff_text: str | None = None,
     *,
     rendered: RenderedReview | None = None,
+    on_published: Any = None,
 ) -> int:
     """Post the frozen review through ``publish_review`` on ``head_sha``.
 
@@ -229,6 +230,8 @@ async def post_secondary_review(
         _publish_options(head_sha, role, routing),
         rendered=rendered,
     )
+    if on_published is not None:
+        on_published(published)
     return published.review_id
 
 
@@ -312,6 +315,7 @@ async def post_if_current(
             lines_changed,
             rendered.confidence,
         )
+    posted: list[Any] = []
     try:
         review_id = await post_secondary_review(
             provider,
@@ -322,6 +326,7 @@ async def post_if_current(
             routing,
             diff_text=diff_text,
             rendered=rendered,
+            on_published=posted.append,
         )
     except StaleReviewError:
         store.cancel_post(request_id)
@@ -359,7 +364,39 @@ async def post_if_current(
     )
     if role == "gate":
         await publish_gate_status(provider, pr_info, result, head_sha)
+    # Recorded after the first gate status, so a citation's refreshed status
+    # (which needs this record) always follows it.
+    if posted:
+        _record_required(store, existing, pr_info, result, head_sha, role, posted[0])
     return review_id
+
+
+def _record_required(
+    store: AutoReviewStore,
+    existing: Any,
+    pr_info: PRInfo,
+    result: ReviewResult,
+    head_sha: str,
+    role: str,
+    published: Any,
+) -> None:
+    """Record each posted required-decision finding for this head. Never raises."""
+    try:
+        from mira.registry.required_decisions import record_posted
+
+        record_posted(
+            store,
+            pr_info,
+            result,
+            published,
+            head_sha=head_sha,
+            base_sha=existing.base_sha or pr_info.base_sha or "",
+            role=role,
+            installation_id=int(existing.installation_id or 0),
+            bot_name=_publish_options(head_sha, role, None).bot_name,
+        )
+    except Exception:
+        logger.warning("auto review: required-decision findings not recorded", exc_info=True)
 
 
 def _mark_posted(

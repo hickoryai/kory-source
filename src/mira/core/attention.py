@@ -6,6 +6,10 @@ posted as a note that says it does not block. It is never a Blocker and
 never a Key Issue. A finding that asks a person to add, choose, set or
 introduce a cap or a limit is not posted at all. A finding that only
 mentions a limit, such as a db_max_connections setting, stays a note.
+
+A finding marked ``decision_required`` is not a note: a person must decide
+it before merge, so it stays a Blocker whatever its wording
+(``mira.registry.required_decisions``).
 """
 
 from __future__ import annotations
@@ -139,6 +143,14 @@ def attention_as_notes(
     attention: set[tuple[str, int]] = set()
     ordinary: set[tuple[str, int]] = set()
     for comment in comments:
+        if getattr(comment, "decision_required", False):
+            # A finding a person must decide is a Blocker, never a note.
+            # registry.required_decisions settles its wording.
+            from mira.registry.required_decisions import settle
+
+            ordinary.add((comment.path, comment.line))
+            kept.append(settle(comment))
+            continue
         if not needs_attention(comment):
             ordinary.add((comment.path, comment.line))
             kept.append(comment)

@@ -9,6 +9,9 @@ Rules it applies, the same for every review:
 * The walkthrough confidence never claims more than the findings allow: any
   Blocker holds it at 2 or below, three or more Warnings at 3 or below. The
   score is rated before the findings exist, so it is only ever lowered.
+* A finding a person must decide (``decision_required``) is a Blocker with no
+  exempt wording, and one with no diff line is moved onto the nearest changed
+  line, naming its true place (``mira.registry.required_decisions``).
 * A comment that cannot be anchored to a right-side line of the pull request
   diff is never dropped. It is listed as unanchored and the publisher puts it
   in the review body, so a finding cannot vanish and lift the score.
@@ -92,11 +95,14 @@ def finish_review(result: ReviewResult, diff_text: str | None = None) -> Finishe
     no diff, or one that cannot be read, every comment stays inline.
     """
     from mira.providers.review_anchors import can_anchor, right_side_ranges
+    from mira.registry.required_decisions import finish_required
+
+    ranges = right_side_ranges(diff_text) if diff_text is not None else None
+    result.comments[:] = finish_required(result.comments, ranges)
 
     if result.walkthrough is not None:
         clamp_confidence(result.walkthrough, result.comments)
 
-    ranges = right_side_ranges(diff_text) if diff_text is not None else None
     inline: list[int] = []
     unanchored: list[int] = []
     for index, comment in enumerate(result.comments):

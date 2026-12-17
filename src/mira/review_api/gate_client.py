@@ -149,11 +149,57 @@ def run_gate(
 
 
 def verdict(job: dict[str, Any]) -> int:
-    """``1`` only for a real Blocker finding; contradictions never block."""
+    """``1`` for a real Blocker finding or an unresolved required decision.
+
+    A required finding resolved by a decision on this head no longer counts;
+    any other Blocker still does. A registry contradiction hit alone never
+    blocks.
+    """
     if job.get("state") != "succeeded" or job.get("findings") is None:
         return ERROR
-    blockers = [f for f in job["findings"] if f.get("severity") == "blocker"]
-    return BLOCK if blockers else PASS
+    blockers = [
+        f
+        for f in job["findings"]
+        if f.get("severity") == "blocker" and f.get("disposition") != "resolved_by_decision"
+    ]
+    required = [
+        r for r in job.get("required_decisions") or [] if r.get("status") != "resolved_by_decision"
+    ]
+    return BLOCK if blockers or required else PASS
+
+
+def read_job(
+    server: str,
+    token: str,
+    job_id: str,
+    head_sha: str,
+    *,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Read one finished job again, with dispositions as they stand now.
+
+    The job must have reviewed ``head_sha`` exactly; a resolution never
+    carries to another head.
+    """
+    owned = client is None
+    http = client or httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0))
+    try:
+        try:
+            response = http.get(
+                f"{server.rstrip('/')}/api/reviews/{job_id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise GateError(f"could not reach {server}: {exc}") from exc
+        if response.status_code != 200:
+            raise GateError("status check failed: " + _error_text(response))
+        job = _job_body(response)
+    finally:
+        if owned:
+            http.close()
+    if job.get("reviewed_head_sha") != head_sha:
+        raise GateError(f"review {job_id} did not review head {head_sha}", job)
+    return job
 
 
 def job_error(job: dict[str, Any]) -> str:
@@ -195,6 +241,13 @@ def format_text(job: dict[str, Any] | None, code: int, error: str = "") -> str:
             lines.append(f"  [{f.get('severity')}] {where} {f.get('title')}")
     elif job.get("findings") is not None:
         lines.append("No findings.")
+    required = job.get("required_decisions") or []
+    if required:
+        lines.append(f"Required decisions ({len(required)}):")
+        for r in required:
+            where = f"{r['path']}:{r.get('line')}" if r.get("path") else "pull request"
+            settled = f" {r['decision_id']}" if r.get("decision_id") else ""
+            lines.append(f"  [{r.get('status')}{settled}] {where} {r.get('title')}")
     notes = decision_notes(job)
     if notes:
         lines.append("Decision notes (never block):")

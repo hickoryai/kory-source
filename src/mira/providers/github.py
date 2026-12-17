@@ -800,6 +800,41 @@ class GitHubProvider(BaseProvider):
         except Exception as e:
             raise ProviderError(f"Failed to update comment: {e}") from e
 
+    async def update_review(self, pr_info: PRInfo, review_id: int, body: str) -> None:
+        """Replace the body of one pull request review."""
+        token = await self._resolve_token()
+        gh = self._make_client(token)
+
+        @_retry_transient
+        def _update() -> None:
+            gh_repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
+            gh_repo.get_pull(pr_info.number).get_review(review_id).edit(body)
+
+        try:
+            await asyncio.to_thread(_update)
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to update review {review_id}: {e}") from e
+
+    async def update_review_comment(self, pr_info: PRInfo, comment_id: int, body: str) -> None:
+        """Replace the text of one review (line) comment."""
+        token = await self._resolve_token()
+        gh = self._make_client(token)
+
+        @_retry_transient
+        def _update() -> None:
+            gh_repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
+            pr = gh_repo.get_pull(pr_info.number)
+            pr.get_review_comment(comment_id).edit(body)
+
+        try:
+            await asyncio.to_thread(_update)
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(f"Failed to update review comment: {e}") from e
+
     async def reply_to_review_comment(self, pr_info: PRInfo, comment_id: int, body: str) -> None:
         """Post a reply to an existing review (line) comment, threading it.
 

@@ -61,6 +61,8 @@ LEASE_SECONDS = 120.0
 ROLLOUT_GRACE_SECONDS = 60.0
 DEADLINE_SECONDS = 3 * 60 * 60
 POLL_SECONDS = 2.0
+# How often the worker retries publishing accepted decision resolutions.
+RESOLUTION_SWEEP_SECONDS = 60.0
 POST_RETRY_MAX_ATTEMPTS = 5
 POST_RETRY_TIMEOUT_SECONDS = 60.0
 POST_RETRY_BACKOFF_SECONDS = 2.0
@@ -602,6 +604,17 @@ async def _review(
         await _close_seats(engine)
 
 
+def _installation_provider(installation_id: int) -> Any:
+    """GitHub writer for one installation."""
+    from functools import partial
+
+    from mira.providers.github import GitHubProvider
+
+    if _app_auth is None:
+        raise RuntimeError("no GitHub App is configured")
+    return GitHubProvider(partial(_app_auth.get_installation_token, installation_id))
+
+
 def _posting_provider(req: AutoReviewRequest) -> Any:
     """GitHub writer for the installation that delivered the webhook."""
     from functools import partial
@@ -628,6 +641,7 @@ class AutoReviewExecutor:
         self._loop_task: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._stopping = False
+        self._next_sweep = 0.0
 
     async def start(self) -> None:
         interrupted = self.store.interrupt_expired(grace_seconds=ROLLOUT_GRACE_SECONDS)
@@ -665,9 +679,20 @@ class AutoReviewExecutor:
                     task = asyncio.create_task(self._run(job))
                     self._tasks.add(task)
                     task.add_done_callback(self._finished)
+                await self._publish_resolutions()
             except Exception:
                 logger.exception("auto review executor poll failed")
             await self._wait()
+
+    async def _publish_resolutions(self) -> None:
+        """Retry accepted decision resolutions not yet on GitHub, at most once a minute."""
+        from mira.registry.required_decisions import reconcile_resolutions
+
+        now = time.monotonic()
+        if _app_auth is None or now < self._next_sweep:
+            return
+        self._next_sweep = now + RESOLUTION_SWEEP_SECONDS
+        await reconcile_resolutions(self.store, _installation_provider)
 
     def _finished(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
