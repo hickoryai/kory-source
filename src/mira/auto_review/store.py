@@ -1616,6 +1616,15 @@ class AutoReviewStore:
     def mark_comment_synced(self, disposition_id: str) -> None:
         self._mark(disposition_id, "comment_synced = 1")
 
+    def unmark_published(self, disposition_id: str) -> None:
+        """GitHub does not show this resolution: count it unpublished again."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_dispositions SET comment_synced = 0, status_synced = 0, "
+                "updated_at = ? WHERE id = ?",
+                (time.time(), disposition_id),
+            )
+
     def mark_status_synced(self, disposition_id: str) -> None:
         self._mark(disposition_id, "status_synced = 1")
 
@@ -1684,27 +1693,55 @@ class AutoReviewStore:
             return cur.rowcount == 1
 
     def mark_publication_dirty(self, lock_key: str) -> None:
-        """Ask the next holder of ``lock_key`` to re-apply everything it publishes."""
+        """Ask the next holder of ``lock_key`` to re-apply everything it publishes.
+
+        Each mark gets a new token and is due at once, so a repair that read an
+        older mark never clears this one.
+        """
         with self._cursor() as cur:
             cur.execute(
                 "INSERT INTO auto_review_publication_locks (lock_key, holder, expires_at) "
-                "VALUES (?, '', 0) ON CONFLICT (lock_key) DO NOTHING",
-                ("verify:" + lock_key,),
+                "VALUES (?, ?, 0) ON CONFLICT (lock_key) DO UPDATE SET "
+                "holder = excluded.holder, expires_at = excluded.expires_at",
+                ("verify:" + lock_key, "mark_" + uuid.uuid4().hex[:16]),
             )
 
-    def take_publication_dirty(self, lock_key: str) -> bool:
+    def publication_dirty_token(self, lock_key: str) -> str:
+        """The current mark's token, or "" when the head is not marked."""
         with self._cursor() as cur:
             cur.execute(
-                "DELETE FROM auto_review_publication_locks WHERE lock_key = ?",
+                "SELECT holder FROM auto_review_publication_locks WHERE lock_key = ?",
                 ("verify:" + lock_key,),
+            )
+            row = cur.fetchone()
+        return str(row[0]) if row else ""
+
+    def clear_publication_dirty(self, lock_key: str, token: str) -> bool:
+        """Clear the mark only if it is still the one the confirmed repair read."""
+        with self._cursor() as cur:
+            cur.execute(
+                "DELETE FROM auto_review_publication_locks WHERE lock_key = ? AND holder = ?",
+                ("verify:" + lock_key, token),
             )
             return cur.rowcount == 1
 
-    def dirty_publications(self, limit: int = 20) -> list[str]:
+    def defer_publication_dirty(self, lock_key: str, token: str, seconds: float) -> None:
+        """Keep the mark after a failed repair, due again after ``seconds``."""
         with self._cursor() as cur:
             cur.execute(
-                "SELECT lock_key FROM auto_review_publication_locks "
-                f"WHERE lock_key LIKE 'verify:%' ORDER BY lock_key LIMIT {int(limit)}"  # noqa: S608
+                "UPDATE auto_review_publication_locks SET expires_at = ? "
+                "WHERE lock_key = ? AND holder = ?",
+                (time.time() + seconds, "verify:" + lock_key, token),
+            )
+
+    def dirty_publications(self, now: float | None = None, limit: int = 20) -> list[str]:
+        """Marked heads whose repair is due."""
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT lock_key FROM auto_review_publication_locks "  # noqa: S608
+                "WHERE lock_key LIKE 'verify:%' AND expires_at <= ? "
+                f"ORDER BY expires_at, lock_key LIMIT {int(limit)}",
+                (time.time() if now is None else now,),
             )
             rows = cur.fetchall()
         return [str(row[0])[len("verify:") :] for row in rows]

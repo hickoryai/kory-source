@@ -1377,3 +1377,143 @@ async def test_a_cancelled_writer_keeps_the_head_until_its_write_finishes(
     assert body.count(rd.RESOLVED_BADGE) == 2
     assert _BLOCKER_BADGE in body
     assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
+
+
+# ── A repair stays durable until GitHub confirms it ──
+
+
+async def _stale_body_landed(store, github, clock, monkeypatch):
+    """A's stale body write lands after B published both resolutions."""
+    import asyncio
+
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    monkeypatch.setattr(rd, "LOCK_WAIT_SECONDS", 0.0)
+    await _post_body_only(store, github, _body_only_pair_and_a_blocker(), HEAD)
+    a, b = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    seat, registry = _Seat([_approved()]), _Registry(_record())
+    first = asyncio.create_task(
+        rd.handle_pr_comment(
+            store, github, _pr(), _cite(f"{a.finding_key}@{HEAD}"), llm=seat, registry=registry
+        )
+    )
+    await github.entered.wait()
+    clock.offset = rd.LOCK_SECONDS + 5
+    await rd.handle_pr_comment(
+        store, github, _pr(), _cite(f"{b.finding_key}@{HEAD}"), llm=seat, registry=registry
+    )
+    github.release.set()
+    await first
+    assert github.reviews[900].count(rd.RESOLVED_BADGE) == 1
+    key = rd._lock_key(OWNER, REPO, NUMBER, HEAD)
+    assert store.dirty_publications() == [key]
+    return key
+
+
+async def test_a_failed_repair_keeps_its_work_until_a_later_sweep(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock(monkeypatch)
+    store = AutoReviewStore(db)
+    github = _SlowGitHub("update_review")
+    key = await _stale_body_landed(store, github, clock, monkeypatch)
+    # The first repair fails on both the body and the gate status.
+    github.fail = {"update_review", "post_commit_status"}
+    await rd.reconcile_resolutions(store, lambda installation_id: github)
+    assert github.reviews[900].count(rd.RESOLVED_BADGE) == 1
+    # Nothing the newer writer marked hides the failure: the mark is kept, and
+    # no finding counts as cleared while GitHub does not show it.
+    assert store.publication_dirty_token(key)
+    rows = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    assert not any(r.comment_synced for r in rows)
+    # Not due during its backoff; due after it.
+    assert store.dirty_publications() == []
+    github.fail = set()
+    clock.offset += rd.RETRY_MAX_SECONDS + 1
+    await rd.reconcile_resolutions(store, lambda installation_id: github)
+    body = github.reviews[900]
+    assert body.count(rd.RESOLVED_BADGE) == 2
+    assert _BLOCKER_BADGE in body  # the unrelated Blocker stays in force
+    assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
+    rows = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    assert all(r.comment_synced and r.status_synced for r in rows)
+    assert store.publication_dirty_token(key) == ""
+
+
+async def test_an_interrupted_repair_leaves_the_mark_for_the_next_sweep(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock(monkeypatch)
+    store = AutoReviewStore(db)
+    github = _SlowGitHub("update_review")
+    key = await _stale_body_landed(store, github, clock, monkeypatch)
+    real = rd._publish_badges
+    stopped = []
+
+    async def _worker_stops(*args, **kwargs):
+        if not stopped:
+            stopped.append(True)
+            raise RuntimeError("worker stopped after reading the mark")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(rd, "_publish_badges", _worker_stops)
+    await rd.reconcile_resolutions(store, lambda installation_id: github)
+    assert store.publication_dirty_token(key)
+    await rd.reconcile_resolutions(store, lambda installation_id: github)
+    assert github.reviews[900].count(rd.RESOLVED_BADGE) == 2
+    assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
+    assert store.publication_dirty_token(key) == ""
+
+
+async def test_a_repair_never_clears_a_newer_mark(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock(monkeypatch)
+    store = AutoReviewStore(db)
+    github = _SlowGitHub("update_review")
+    key = await _stale_body_landed(store, github, clock, monkeypatch)
+    first = store.publication_dirty_token(key)
+    real = rd.refresh_gate_status
+
+    async def _newer_mark_meanwhile(*args, **kwargs):
+        # Another stale completion is reported while this repair runs.
+        store.mark_publication_dirty(key)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(rd, "refresh_gate_status", _newer_mark_meanwhile)
+    await rd.reconcile_resolutions(store, lambda installation_id: github)
+    newer = store.publication_dirty_token(key)
+    assert newer and newer != first
+    assert store.dirty_publications() == [key]
+
+
+async def test_the_sweep_uses_the_heads_stored_github_installation(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = AutoReviewStore(db)
+    meta = type("Meta", (), {"owner": OWNER, "repo": REPO, "number": NUMBER})()
+    meta.head_sha, meta.base_sha = HEAD, BASE
+    # A review-API record (no installation) is on the head first.
+    rd.record_job(store, meta, _result(_finding(path="docs/a.md", title="API-only finding")))
+    store.record_disposition(
+        owner=OWNER,
+        repo=REPO,
+        pr_number=NUMBER,
+        head_sha=HEAD,
+        base_sha=BASE,
+        role="gate",
+        finding_key="rdf_" + "1" * 16,
+        status=rd.STATUS_NEEDS_OWNER,
+        comment_id=100,
+        review_id=900,
+        installation_id=42,
+        body=_BLOCKER_BADGE,
+    )
+    store.mark_publication_dirty(rd._lock_key(OWNER, REPO, NUMBER, HEAD))
+    asked: list[int] = []
+
+    def provider_for(installation_id: int) -> _GitHub:
+        asked.append(installation_id)
+        return _GitHub()
+
+    await rd.reconcile_resolutions(store, provider_for)
+    assert asked == [42]

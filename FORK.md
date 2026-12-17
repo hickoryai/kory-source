@@ -959,7 +959,11 @@ never interleave a review-body edit or a status post. Each GitHub call keeps
 the hold until it really finishes, even when its writer is cancelled, and
 checks the hold before and after. A call that finished after its writer lost
 the hold marks the head in the same table; the next holder (a reply or the
-sweep) then re-applies every resolution on the head from the stored records. The review body is rewritten
+sweep) then re-applies every resolution on the head from the stored records.
+The mark stays until GitHub confirms both the body and the gate status; a
+failed or interrupted repair keeps it (with backoff), and a repair clears only
+the mark it read, never a newer one. The sweep posts with the head's stored
+GitHub installation, not a review-API record's. The review body is rewritten
 from GitHub's current text and read back, and a finding is marked published
 only when GitHub shows its resolution. The status counts a finding as cleared
 only once its badge shows it, with counts from the head's current gate review

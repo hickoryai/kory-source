@@ -1042,12 +1042,20 @@ async def publish_head(store: Any, provider: Any, pr_info: Any, head_sha: str) -
     lease = _Lease(store, key, holder)
     lease.start()
     try:
-        # A writer that lost its hold mid-write asked for everything again.
-        full = store.take_publication_dirty(key)
-        await _publish_badges(store, provider, pr_info, head_sha, lease, full=full)
-        if not await refresh_gate_status(store, provider, pr_info, head_sha, lease):
+        # A writer that lost its hold mid-write asked for everything again. The
+        # mark stays until this repair is confirmed on GitHub, and a newer mark
+        # (a new token) is never cleared by this one.
+        token = store.publication_dirty_token(key)
+        shown = await _publish_badges(store, provider, pr_info, head_sha, lease, full=bool(token))
+        posted = await refresh_gate_status(store, provider, pr_info, head_sha, lease)
+        if not posted:
             for r in _unpublished(store, pr_info, head_sha):
                 store.defer_publication(r.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
+        if token:
+            if shown and posted:
+                store.clear_publication_dirty(key, token)
+            else:
+                store.defer_publication_dirty(key, token, RETRY_BASE_SECONDS)
         return True
     except LeaseLost:
         logger.warning("publication of %s lost its hold; it is re-applied", key)
@@ -1067,14 +1075,19 @@ def _unpublished(store: Any, pr_info: Any, head_sha: str) -> list[Any]:
 
 async def _publish_badges(
     store: Any, provider: Any, pr_info: Any, head_sha: str, lease: _Lease, *, full: bool = False
-) -> None:
-    """Show each resolved finding's badge on GitHub. ``full`` re-applies published ones too."""
+) -> bool:
+    """Show each resolved finding's badge on GitHub. ``full`` re-applies published ones too.
+
+    True when GitHub confirmed every badge written. A badge GitHub did not
+    confirm is marked unpublished, so the gate never counts it as cleared.
+    """
     rows = [
         r
         for r in store.dispositions_for_head(pr_info.owner, pr_info.repo, pr_info.number, head_sha)
         if r.status == STATUS_RESOLVED and (full or not r.comment_synced)
     ]
     in_bodies: dict[int, list[Any]] = {}
+    confirmed = True
     for row in rows:
         if row.comment_id:
             try:
@@ -1088,19 +1101,23 @@ async def _publish_badges(
                 raise
             except Exception:
                 logger.warning("could not mark finding %s resolved", row.finding_key, exc_info=True)
+                store.unmark_published(row.id)
                 store.defer_publication(row.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
+                confirmed = False
         elif row.review_id:
             in_bodies.setdefault(row.review_id, []).append(row)
         else:
             # A review-API finding has nothing posted to change.
             store.mark_comment_synced(row.id)
     for review_id, body_rows in in_bodies.items():
-        await _publish_review_body(store, provider, pr_info, review_id, body_rows, lease)
+        if not await _publish_review_body(store, provider, pr_info, review_id, body_rows, lease):
+            confirmed = False
+    return confirmed
 
 
 async def _publish_review_body(
     store: Any, provider: Any, pr_info: Any, review_id: int, rows: list[Any], lease: _Lease
-) -> None:
+) -> bool:
     """Rewrite one review body from GitHub's current text, then read it back.
 
     Every resolved finding of the review is applied to the text GitHub has
@@ -1130,11 +1147,15 @@ async def _publish_review_body(
     except Exception:
         logger.warning("could not update review %s", review_id, exc_info=True)
         shown = ""
+    confirmed = True
     for r in rows:
         if shown and resolved_body(r.body, r.decision_id) in shown and r.body not in shown:
             store.mark_comment_synced(r.id)
         else:
+            store.unmark_published(r.id)
             store.defer_publication(r.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
+            confirmed = False
+    return confirmed
 
 
 def _current_gate_rows(store: Any, pr_info: Any, head_sha: str) -> list[Any]:
@@ -1229,7 +1250,12 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
     published = 0
     for (owner, repo, number, head), row in heads.items():
         try:
-            provider = provider_for(row.installation_id)
+            # The head's stored GitHub installation; a review-API record has none.
+            installation = max(
+                (r.installation_id for r in store.dispositions_for_head(owner, repo, number, head)),
+                default=row.installation_id,
+            )
+            provider = provider_for(installation)
             pr_info = PRInfo(
                 title="",
                 description="",
