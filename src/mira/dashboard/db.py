@@ -2921,14 +2921,16 @@ class AppDatabase:
         """A read that began at ``read_since`` failed at ``at``.
 
         Keeps the snapshot. Records nothing if a read that began later has already
-        been saved, so a slow failure never marks a newer snapshot as erroring.
+        been saved, so a slow failure never marks a newer snapshot as erroring. A
+        recorded failure takes ``checked_at`` too: a read that began before it saw
+        the branch earlier, so it must not clear the error or look fresh.
         """
         self.ensure_rule_source(owner, repo, platform)
         self._rule_source_write(
-            "UPDATE repository_rule_sources SET attempt_at=%s, error=%s, "
+            "UPDATE repository_rule_sources SET attempt_at=%s, checked_at=%s, error=%s, "
             "error_since=CASE WHEN error_since=0 THEN %s ELSE error_since END "
             "WHERE platform=%s AND owner=%s AND repo=%s AND checked_at<=%s",
-            (at, error, at, platform, owner, repo, read_since),
+            (at, read_since, error, at, platform, owner, repo, read_since),
         )
 
     def record_rule_source_pending(

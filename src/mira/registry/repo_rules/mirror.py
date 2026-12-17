@@ -281,7 +281,7 @@ def _stored_ruleset(row: Mapping[str, Any] | None) -> RuleSet | None:
     """The snapshot a row holds, or None if it has none or it does not parse."""
     try:
         return RuleSet.from_json(json.loads(row["ruleset"])) if row and row.get("ruleset") else None
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -340,8 +340,15 @@ def sync_repo(
             error = str(exc) if isinstance(exc, RulesReadError) else type(exc).__name__
             logger.warning("Rule sync of %s (%s) failed: %s", full, trigger, error)
             db.record_rule_source_failure(owner, repo, error, clock(), started, platform)
-            failed = db.get_rule_source(owner, repo, platform) or {}
-            return SyncResult(full, "failed", str(failed.get("revision") or ""), error, row=failed)
+            stored = db.get_rule_source(owner, repo, platform) or {}
+            if float(stored.get("checked_at") or 0) > started:
+                # A read that began later was saved first. It decides: its snapshot
+                # if it succeeded, its error if it failed.
+                newer = _stored_ruleset(stored)
+                if newer is not None and not stored.get("error"):
+                    return SyncResult(full, "superseded", newer.revision, ruleset=newer, row=stored)
+                error = str(stored.get("error") or error)
+            return SyncResult(full, "failed", str(stored.get("revision") or ""), error, row=stored)
 
         from mira.registry.repo_rules import inventory
 

@@ -42,23 +42,24 @@ _SHOWN_GAPS = 5
 
 
 def md_code(value: str) -> str:
-    """A repository path for the review note, shown literally.
+    """A repository path for the review note: one inline code span it cannot close.
 
-    An ordinary path is one inline code span. Anything with other characters (a
-    backtick, brackets, parentheses, ...) is escaped plain text instead, so a path
-    such as ``x`[a](https://example.com)/AGENTS.md`` cannot close the span and
-    become a link or image on the review.
+    The fence is one backtick longer than the longest run inside, so a path such as
+    ``x`[a](https://example.com)/AGENTS.md`` stays literal text, and an ``@name`` in
+    it notifies nobody.
     """
     flat = " ".join(value.splitlines())
-    if re.fullmatch(r"[\w./@+#:, -]*", flat):
-        return f"`{flat}`"
-    return md_text(flat)
+    longest = max((len(run) for run in re.findall(r"`+", flat)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if flat[:1] == "`" or flat[-1:] == "`" else ""
+    return f"{fence}{pad}{flat}{pad}{fence}"
 
 
 def md_text(value: str) -> str:
-    """Plain text on one line, with Markdown punctuation escaped."""
+    """Prose on one line: Markdown punctuation escaped, and no ``@`` mentions."""
     flat = " ".join(value.splitlines())
-    return re.sub(r"([\\`*_{}\[\]()#+\-.!<>|~])", r"\\\1", flat)
+    escaped = re.sub(r"([\\`*_{}\[\]()#+\-.!<>|~])", r"\\\1", flat)
+    return escaped.replace("@", "@\u2060")  # a word joiner stops GitHub's mention
 
 
 @dataclass
@@ -280,12 +281,19 @@ def load_sync(
     result = mirror.sync_repo(
         owner, repo, db=db, reader=reader, platform=platform, trigger="review"
     )
-    if result.status in ("synced", "unchanged", "superseded") and result.ruleset is not None:
+    # The stored row decides: a newer read that failed makes these rules stale.
+    row_error = str((result.row or {}).get("error") or "")
+    if (
+        result.status in ("synced", "unchanged", "superseded")
+        and result.ruleset is not None
+        and not row_error
+    ):
         git_only = bool((result.row or {}).get("cutover_revision"))
         _, _, unmatched, synced = _from_row(full, result.row)
         return ReviewRules(
             full, CURRENT, "", result.revision, result.ruleset, git_only, synced, unmatched
         )
+    error = row_error or result.error
     ruleset, git_only, unmatched, synced = _from_row(
         full, db.get_rule_source(owner, repo, platform)
     )
@@ -293,13 +301,13 @@ def load_sync(
         return ReviewRules(
             full,
             UNAVAILABLE,
-            f"the default branch could not be read ({result.error}) and there is no snapshot",
+            f"the default branch could not be read ({error}) and there is no snapshot",
             git_only=git_only,
         )
     return ReviewRules(
         full,
         STALE,
-        f"The default branch could not be read: {result.error}.",
+        f"The default branch could not be read: {error}.",
         ruleset.revision,
         ruleset,
         git_only,

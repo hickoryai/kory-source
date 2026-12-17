@@ -367,10 +367,51 @@ def test_an_older_failed_read_does_not_mark_a_newer_snapshot_as_failing(db: AppD
         "acme", "svc", db=db, reader=new, clock=lambda: 1001.0
     )
     result = mirror.sync_repo("acme", "svc", db=db, reader=old, clock=lambda: 1000.0)
-    assert result.status == "failed" and result.revision == C
+    # It lost to a newer successful read, so it serves that snapshot.
+    assert result.status == "superseded" and result.revision == C
+    assert result.ruleset is not None and result.ruleset.revision == C
     got = row(db)
     assert got["revision"] == C and got["error"] == "" and got["error_since"] == 0
     assert mirror.freshness(got, 1002.0).status == "fresh"
+    review = rules_review.load_sync("acme", "svc", db=db, reader=FakeReader({}, head=C))
+    assert review.status == rules_review.CURRENT and review.revision == C
+
+
+@pytest.mark.usefixtures("instances")
+def test_an_older_read_cannot_clear_a_newer_failure(db: AppDatabase):
+    """The older read resolves B; a newer read fails after that; then the older one
+    finishes. The failure stands: the branch was last seen failing, not at B."""
+    seed = FakeReader({"AGENTS.md": ROOT}, head=B)
+    mirror.sync_repo("acme", "svc", db=db, reader=seed, clock=lambda: 900.0)
+    old = FakeReader({"AGENTS.md": ROOT + "- Older read.\n"}, head=D)
+    failing = FakeReader({"AGENTS.md": ROOT}, head=C)
+    failing.fail_head = True
+    later = {}
+
+    def newer_fails() -> None:
+        later["r"] = mirror.sync_repo("acme", "svc", db=db, reader=failing, clock=lambda: 1001.0)
+
+    # The older read's head() returns D after the newer read has failed.
+    old.during_read = newer_fails
+    result = mirror.sync_repo("acme", "svc", db=db, reader=old, clock=lambda: 1000.0)
+    assert later["r"].status == "failed"
+    got = row(db)
+    assert "HTTP 502" in got["error"] and got["checked_at"] == 1001.0
+    assert got["revision"] == B  # the older read's D was not stored
+    assert mirror.freshness(got, 1002.0).status == "catching_up"
+    assert result.status == "superseded"
+    # Reviews say the rules may be stale, with the stored error.
+    loaded = rules_review.load_sync("acme", "svc", db=db, reader=failing)
+    assert loaded.status == rules_review.STALE and "HTTP 502" in loaded.reason
+
+
+def test_a_snapshot_that_is_not_an_object_is_rebuilt(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT}, head=C)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
+    db.update_rule_source("acme", "svc", {"ruleset": "[]"})
+    result = mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1100.0)
+    assert result.status == "synced"
+    assert json.loads(row(db)["ruleset"])["revision"] == C
 
 
 @pytest.mark.usefixtures("instances")

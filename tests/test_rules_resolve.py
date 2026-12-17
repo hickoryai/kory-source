@@ -346,3 +346,31 @@ def test_a_claude_import_of_an_agents_file_that_already_applies_is_not_doubled()
     assert [s.scopes for s in rs.sources if s.path == "web/AGENTS.md" and s.kind == "import"] == [
         ("pkg",)
     ]
+
+
+def test_heading_anchors_follow_githubs_occupancy_rule():
+    doc = "## Install\n\nA.\n\n## Install 1\n\nB.\n\n## Install\n\nC.\n"
+    rs = build(
+        {
+            "AGENTS.md": "Read [b](docs/a.md#install-1).\nRead [c](docs/a.md#install-2).\n",
+            "docs/a.md": doc,
+        }
+    )
+    read = {s.key: s for s in rs.sources if s.kind == "reference"}
+    assert read["docs/a.md#install-1"].text == "## Install 1\n\nB."
+    assert read["docs/a.md#install-1"].line == 5
+    assert read["docs/a.md#install-2"].text == "## Install\n\nC."
+    assert read["docs/a.md#install-2"].line == 9
+    foo = "## Foo\n\nA.\n\n## Foo\n\nB.\n\n## Foo 1\n\nC.\n"
+    assert r.section_text(foo, "foo-1-1", by_slug=True) == ("## Foo 1\n\nC.", 9)
+    assert r.section_text(foo, "foo-1", by_slug=True) == ("## Foo\n\nB.", 5)
+
+
+def test_an_illustrative_mention_does_not_hide_a_later_instruction_on_the_line():
+    rs = build(
+        {
+            "AGENTS.md": "See [the guide](docs/guide.md); read [the guide](docs/guide.md) first.\n",
+            "docs/guide.md": "- Guide rule.\n",
+        }
+    )
+    assert [s.path for s in rs.sources if s.kind == "reference"] == ["docs/guide.md"]

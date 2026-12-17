@@ -299,25 +299,35 @@ def test_budget_gaps_count_only_for_sources_no_prompt_showed_in_full():
 EVIL = "](https://evil.example)"
 
 
+def _outside_code(markdown: str) -> str:
+    """The note with its inline code spans removed (what GitHub renders as Markdown)."""
+    import re
+
+    return re.sub(r"(`+)(?!`).*?(?<!`)\1(?!`)", "", markdown)
+
+
 def test_the_review_note_keeps_repository_text_literal():
-    path = "x`[click](https://evil.example)/AGENTS.md"
+    path = "x`[click](https://evil.example)/@octocat/AGENTS.md"
     tree = {"AGENTS.md": TreeEntry("1")}
     ruleset = resolve.build(
         "r", tree, {"AGENTS.md": "- Read [gone](a`[phish](https://evil.example)).\n"}
     )
     rules = rules_review.ReviewRules(
-        "acme/w", rules_review.STALE, "see [here](https://evil.example)", "r", ruleset
+        "acme/w", rules_review.STALE, "see [here](https://evil.example) @octocat", "r", ruleset
     )
     section = rules.section(["x.py"], [path])
-    assert EVIL not in section
-    assert r"x\`\[click\]\(https://evil\.example\)/AGENTS\.md" in section  # literal text
-    assert "`api/AGENTS.md`" in rules.section([], ["api/AGENTS.md"])  # ordinary paths stay code
+    assert f"``{path}``" in section  # a fence longer than any backtick run inside
+    outside = _outside_code(section)
+    assert EVIL not in outside and "evil.example" not in outside.replace("evil\\.example", "")
+    assert "@octocat" not in outside  # mentions only inside code, or broken by a joiner
+    assert "`api/AGENTS.md`" in rules.section([], ["api/AGENTS.md"])
     unavailable = rules_review.ReviewRules(
         "acme/w", rules_review.UNAVAILABLE, "a\n[b](https://evil.example)"
     )
-    assert EVIL not in unavailable.section([], [])
+    assert EVIL not in _outside_code(unavailable.section([], []))
     for gap in ruleset.gaps:
-        assert EVIL not in gap.describe(code=rules_review.md_code)
+        assert EVIL not in _outside_code(gap.describe(code=rules_review.md_code))
+    assert rules_review.md_code("`edge`") == "`` `edge` ``"
 
 
 def test_a_repository_list_error_is_reported_not_treated_as_unregistered(

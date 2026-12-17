@@ -318,7 +318,7 @@ def section_text(text: str, heading: str, *, by_slug: bool) -> tuple[str, int] |
     numbered = not by_slug and bool(_SECTION_NUMBER.match(heading.strip()))
     number_re = re.compile(rf"^{re.escape(heading.strip())}\.?(?:\s|$)")
     start = level = None
-    anchors: dict[str, int] = {}  # GitHub suffixes repeated slugs: -1, -2, ...
+    taken: set[str] = set()  # GitHub's anchors so far: a taken one gets -1, -2, ...
     for number, line, in_fence in _lines_outside_fences(text):
         if in_fence:
             continue
@@ -326,15 +326,18 @@ def section_text(text: str, heading: str, *, by_slug: bool) -> tuple[str, int] |
         if not m:
             continue
         depth = len(m.group(1))
-        base = slug(m.group(2))
-        repeat = anchors.get(base, 0)
-        anchors[base] = repeat + 1
+        base = anchor = slug(m.group(2))
+        suffix = 0
+        while anchor in taken:
+            suffix += 1
+            anchor = f"{base}-{suffix}"
+        taken.add(anchor)
         if start is None:
             title = m.group(2)
             if numbered:
                 hit = bool(number_re.match(_plain(title)))
             elif by_slug:
-                hit = (base if repeat == 0 else f"{base}-{repeat}") == want
+                hit = anchor == want
             else:
                 hit = _plain(title).casefold() == want or slug(title) == slug(heading)
             if hit:
@@ -541,12 +544,6 @@ def _links_of(
         if not section:
             section = _section_after(raw.line_text, raw.end)
             by_slug = False
-        # The same file and section once per line (a backticked path inside a link's
-        # text repeats it); a second anchor into the same file is its own read.
-        key = (raw.line, resolved or target_path, section)
-        if key in seen:
-            continue
-        seen.add(key)
         name = posixpath.basename(resolved or target_path)
         if raw.is_import:
             kind = "import"
@@ -556,9 +553,17 @@ def _links_of(
         else:
             instr = classify_instruction(raw.line_text, raw.column, raw.end)
             kind = "instruction" if instr else "illustrative"
-        links.append(Link(path, raw.line, target, kind, resolved or "", section))
         if kind == "illustrative":
+            links.append(Link(path, raw.line, target, kind, resolved or "", section))
             continue
+        # A followed file and section once per line; a second anchor into the same
+        # file is its own read, and an illustrative mention never hides a later
+        # instruction to the same target.
+        key = (raw.line, resolved or target_path, section)
+        if key in seen:
+            continue
+        seen.add(key)
+        links.append(Link(path, raw.line, target, kind, resolved or "", section))
         if not inside or resolved is None:
             gaps.append(Gap(path, raw.line, target, GAP_OUTSIDE, (scope,)))
             continue
