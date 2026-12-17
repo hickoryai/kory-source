@@ -1514,6 +1514,79 @@ async def test_queue_cleanup_keeps_late_answers_for_the_recheck(db: AppDatabase)
     assert store.get_work(abandoned) is None
 
 
+@pytest.fixture
+def store_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The work store's wall clock, set by the test."""
+    import mira.auto_review.store as store_module
+
+    now = [time.time()]
+    monkeypatch.setattr(store_module, "time", SimpleNamespace(time=lambda: now[0]))
+    return now
+
+
+def test_standalone_completion_window_starts_at_claim(
+    db: AppDatabase, store_clock: list[float]
+) -> None:
+    """HAI-15659: a judgment that waited in the queue still gets its full turn."""
+    store = _store(db)
+    start = store_clock[0]
+    work_id = store.create_work("", prompt="judge", model=ROUTEABLE_MODEL, timeout_seconds=60)
+
+    store_clock[0] = start + 50
+    claimed = store.claim_work("worker-a")
+    assert claimed is not None and claimed.id == work_id
+    assert store.get_work(work_id).deadline_at == start + 110
+
+    # 65 s after the call was queued: refused before, accepted now.
+    store_clock[0] = start + 65
+    assert not store.answer_work(work_id, text="other", worker="worker-b")
+    assert store.answer_work(work_id, text='{"relation": "none"}', worker="worker-a")
+    assert not store.answer_work(work_id, text="again", worker="worker-a")
+    assert store.get_work(work_id).text == '{"relation": "none"}'
+
+
+def test_standalone_call_unclaimed_past_admission_is_never_run(
+    db: AppDatabase, store_clock: list[float]
+) -> None:
+    store = _store(db)
+    start = store_clock[0]
+    work_id = store.create_work("", prompt="judge", model=ROUTEABLE_MODEL, timeout_seconds=60)
+    store_clock[0] = start + 61
+    assert store.claim_work("worker-a") is None
+    assert not store.answer_work(work_id, text="late", worker="worker-a")
+    assert store.get_work(work_id).deadline_at == start + 60
+
+
+def test_standalone_takeover_is_bounded_and_refuses_the_replaced_worker(
+    db: AppDatabase, store_clock: list[float]
+) -> None:
+    store = _store(db)
+    start = store_clock[0]
+    early = store.create_work("", prompt="early", model=ROUTEABLE_MODEL, timeout_seconds=60)
+    store_clock[0] = start + 1
+    late = store.create_work("", prompt="late", model=ROUTEABLE_MODEL, timeout_seconds=60)
+
+    # A takeover inside the admission window restarts the completion window.
+    store_clock[0] = start + 5
+    assert store.claim_work("worker-a").id == early
+    store_clock[0] = start + 40
+    assert store.claim_work("worker-b").id == early
+    assert store.get_work(early).deadline_at == start + 100
+    assert not store.answer_work(early, text="replaced", worker="worker-a")
+    assert store.answer_work(early, text="taken over", worker="worker-b")
+
+    # One after it keeps the deadline it had, so no call outlives twice its timeout.
+    store_clock[0] = start + 55
+    assert store.claim_work("worker-a").id == late
+    store_clock[0] = start + 90
+    assert store.claim_work("worker-b").id == late
+    assert store.get_work(late).deadline_at == start + 115
+    assert not store.answer_work(late, text="replaced", worker="worker-a")
+    store_clock[0] = start + 116
+    assert not store.answer_work(late, text="expired", worker="worker-b")
+    assert store.get_work(late).state == "pending"
+
+
 async def test_post_review_pins_commit_and_comment_event() -> None:
     provider = GitHubProvider.__new__(GitHubProvider)
 

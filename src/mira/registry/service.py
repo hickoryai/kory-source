@@ -265,11 +265,17 @@ def _wake_recheck() -> None:
     wake_recheck()
 
 
-class _ForegroundGate:
-    """Admits a recheck judgment only while no write judge or search is running."""
+class _AdmittedRecord:
+    """Admits every judgment of a recheck record that was already admitted.
+
+    The recheck checks for foreground work before it starts a record, never
+    between that record's candidates. A record cut short there would throw
+    away verdicts it already paid a model turn for, and the next pass would
+    ask again. Writes do not wait on it: they use their own slots.
+    """
 
     def acquire(self, blocking: bool = False) -> bool:
-        return not _foreground_busy()
+        return True
 
     def release(self) -> None:
         pass
@@ -2357,8 +2363,8 @@ class Registry:
     ) -> str:
         """Judge ``candidates`` in order, one admission from ``slots`` each.
 
-        Writes use the shared write slots. The background recheck passes its own
-        gate and ``refused="yielded"``, so it stops whenever foreground work runs.
+        Writes use the shared write slots. The background recheck passes a gate
+        that admits every candidate of a record it already started.
         Each judgment may take ``timeout`` seconds; a write's default comes from
         ``WRITE_JUDGE_TIMEOUT_SECONDS`` and the recheck passes its own budget.
         """
@@ -2516,9 +2522,11 @@ class Registry:
 
         Each record is compared only with candidates its own corpus may read,
         through the same judge and save path as a write. The pass takes no write
-        judge slot and yields, leaving the rest for the next pass, as soon as a
-        write is judging or a search is reading. A record whose retry does not
-        finish is left alone for ``RECHECK_BACKOFF_SECONDS``.
+        judge slot. Before each record it yields, leaving the rest for the next
+        pass, if a write is judging or a search is reading. A record it started
+        is judged against all its candidates and saved before it yields. A
+        record whose retry does not finish is left alone for
+        ``RECHECK_BACKOFF_SECONDS``.
         """
         counts: dict[str, Any] = {"pending": 0, "judged": 0, "still_pending": 0, "yielded": False}
         if self.judge is None or not self.db.can_write:
@@ -2533,9 +2541,6 @@ class Registry:
                     counts["yielded"] = True
                     break
                 outcome = await self._recheck_one(obj)
-                if outcome == "yielded":
-                    counts["yielded"] = True
-                    break
                 if outcome == "done":
                     counts["judged"] += 1
                 elif outcome == "pending":
@@ -2553,7 +2558,7 @@ class Registry:
         return counts
 
     async def _recheck_one(self, obj: dict) -> str:
-        """``done``, ``pending`` (judged, still unfinished), ``yielded`` or ``skipped``."""
+        """``done``, ``pending`` (judged, still unfinished) or ``skipped``."""
         object_id = obj["id"]
         corpus = str(obj.get("corpus_id") or "")
         access = AccessContext(
@@ -2569,14 +2574,10 @@ class Registry:
                 obj,
                 candidates,
                 judgments,
-                slots=_ForegroundGate(),
-                refused="yielded",
+                slots=_AdmittedRecord(),
                 db_call=asyncio.to_thread,
                 timeout=RECHECK_JUDGE_TIMEOUT_SECONDS,
             )
-        if reason == "yielded":
-            # Verdicts from a cut-short record are judged again on the next pass.
-            return "yielded"
         status, reason = _check_status(reason, bool(judgments), remainder)
         revision, check = obj["decision_revision"], obj["conflict_check"]
 

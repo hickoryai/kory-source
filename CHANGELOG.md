@@ -258,6 +258,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A conflict judgment that waited in the seat queue still gets its full
+  turn.** A standalone seat call, such as a conflict judgment, must still be
+  claimed within its timeout of being queued. The claiming worker now has its
+  full timeout from the claim to answer. Before, time spent queued counted
+  against the answer, so a worker answering about 65 s after the call was
+  queued was refused with 409. A takeover after the first window keeps the
+  deadline it has, so no call outlives twice its timeout. Answers that are
+  late, come from a replaced or different worker, or repeat an answer are
+  still refused.
+- **The conflict recheck finishes a record before it yields.** The background
+  recheck checks for decision writes and searches only before it starts each
+  record. A record it started is judged against all its candidates and saved.
+  Before, it stopped between candidates and threw away the verdicts it already
+  had for that record.
 - **Source questions leave the HTTP event loop available.** `ask_source_question`
   moves database work off the HTTP event loop. Question work runs on a pool of
   two threads with dedicated read-only connections. Excess questions return
