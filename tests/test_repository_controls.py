@@ -366,3 +366,25 @@ def test_path_anchors_match_only_the_requested_platform(installation):
     assert registry.objects_on_paths("example/app", ["main.py"], platform="gitlab") == [
         RECORDS["gitlab"],
     ]
+
+
+def test_empty_repo_anchors_respect_platform_tags(installation):
+    _, registry, _, _ = installation
+    rows = (
+        (RECORDS["github"], "", "github"),
+        (RECORDS["gitlab"], "", "gitlab"),
+        ("global-object", "", ""),
+        ("unbound-object", "example/app", ""),
+    )
+    for object_id, repo, platform in rows:
+        registry.db.execute(
+            "INSERT INTO registry_anchors (object_id, repo, path, repo_platform) VALUES (?, ?, ?, ?)",
+            (object_id, repo, "shared.py", platform),
+        )
+    found = registry.objects_on_paths("example/app", ["shared.py"], platform="github")
+    assert RECORDS["github"] in found
+    assert "global-object" in found
+    assert RECORDS["gitlab"] not in found
+    # The slug is registered on more than one platform, so an untagged
+    # repo-bound anchor cannot be attributed to GitHub.
+    assert "unbound-object" not in found

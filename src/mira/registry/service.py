@@ -1402,9 +1402,18 @@ class Registry:
         platform_params = []
         if platform:
             candidates = repository_platforms(repo)
-            unbound = " OR repo_platform = ''" if not (candidates - {platform}) else ""
-            platform_sql = f" AND (repo = '' OR repo_platform = ?{unbound})"
-            platform_params.append(platform)
+            unbound = (
+                " OR repo_platform = '' OR repo_platform IS NULL"
+                if not (candidates - {platform})
+                else ""
+            )
+            # An empty-repo anchor applies to every repository, so an untagged
+            # one still matches; one tagged with another platform does not.
+            platform_sql = (
+                " AND ((repo = '' AND (repo_platform = ? OR repo_platform = ''"
+                f" OR repo_platform IS NULL)) OR (repo <> '' AND (repo_platform = ?{unbound})))"
+            )
+            platform_params.extend([platform, platform])
         rows = self.db.execute(
             "SELECT repo, path, qualified_name, symbol_kind, anchor_id, repo_platform, object_id "
             f"FROM registry_anchors WHERE (LOWER(repo) = ? OR repo = '') AND {visible}{platform_sql}",
