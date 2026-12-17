@@ -2836,9 +2836,20 @@ class AppDatabase:
         )
 
     def update_rule_source(
-        self, owner: str, repo: str, fields: dict[str, Any], platform: str = "github"
+        self,
+        owner: str,
+        repo: str,
+        fields: dict[str, Any],
+        platform: str = "github",
+        *,
+        read_since: float | None = None,
     ) -> None:
-        """Update named columns of an existing row (never the cutover or key columns)."""
+        """Update named columns of an existing row (never the cutover or key columns).
+
+        With ``read_since``, a read that began at that time writes only if no read
+        that began later has already been saved (``checked_at`` is a read's start),
+        so an older read on another instance never replaces a newer snapshot.
+        """
         allowed = set(self._RULE_SOURCE_COLUMNS) - {
             "platform",
             "owner",
@@ -2849,10 +2860,63 @@ class AppDatabase:
         cols = [c for c in fields if c in allowed]
         if not cols:
             return
+        guard, extra = ("", ()) if read_since is None else (" AND checked_at<=%s", (read_since,))
         self._rule_source_write(
             f"UPDATE repository_rule_sources SET {', '.join(f'{c}=%s' for c in cols)} "
-            "WHERE platform=%s AND owner=%s AND repo=%s",
-            (*(fields[c] for c in cols), platform, owner, repo),
+            f"WHERE platform=%s AND owner=%s AND repo=%s{guard}",
+            (*(fields[c] for c in cols), platform, owner, repo, *extra),
+        )
+
+    def ensure_rule_source(self, owner: str, repo: str, platform: str = "github") -> None:
+        """Create an empty row if none exists; an existing row is left alone."""
+        self._rule_source_write(
+            "INSERT INTO repository_rule_sources (platform, owner, repo) VALUES (%s, %s, %s) "
+            "ON CONFLICT (platform, owner, repo) DO NOTHING",
+            (platform, owner, repo),
+        )
+
+    def clear_rule_source_pending(
+        self,
+        owner: str,
+        repo: str,
+        revision: str,
+        read_since: float,
+        platform: str = "github",
+    ) -> None:
+        """A read that began at ``read_since`` saw ``revision`` and was saved.
+
+        Clears a pending merge the read covers: one at that revision, or one seen
+        before the read began (the read saw the branch after it). A merge seen while
+        the read was running stays pending for the next read. Does nothing if a
+        newer read has replaced this one's snapshot.
+        """
+        self._rule_source_write(
+            "UPDATE repository_rule_sources SET pending_revision='', pending_since=0 "
+            "WHERE platform=%s AND owner=%s AND repo=%s AND revision=%s AND checked_at=%s "
+            "AND pending_revision<>'' AND (pending_revision=%s OR pending_since<=%s)",
+            (platform, owner, repo, revision, read_since, revision, read_since),
+        )
+
+    def record_rule_source_failure(
+        self,
+        owner: str,
+        repo: str,
+        error: str,
+        at: float,
+        read_since: float,
+        platform: str = "github",
+    ) -> None:
+        """A read that began at ``read_since`` failed at ``at``.
+
+        Keeps the snapshot. Records nothing if a read that began later has already
+        been saved, so a slow failure never marks a newer snapshot as erroring.
+        """
+        self.ensure_rule_source(owner, repo, platform)
+        self._rule_source_write(
+            "UPDATE repository_rule_sources SET attempt_at=%s, error=%s, "
+            "error_since=CASE WHEN error_since=0 THEN %s ELSE error_since END "
+            "WHERE platform=%s AND owner=%s AND repo=%s AND checked_at<=%s",
+            (at, error, at, platform, owner, repo, read_since),
         )
 
     def record_rule_source_pending(

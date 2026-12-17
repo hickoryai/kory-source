@@ -127,6 +127,20 @@ def _workload(db: AppDatabase) -> dict[str, Any]:
     db.update_rule_source("acme", "api", {"checked_at": 15.0, "cutover_revision": "ignored"})
     db.latch_rule_cutover("acme", "api", "r2", 13.0)
     db.latch_rule_cutover("acme", "api", "r9", 14.0)  # set once, never moved
+    # Writes carry their read's start; an older read never replaces a newer one.
+    db.ensure_rule_source("acme", "api")  # existing row: unchanged
+    db.ensure_rule_source("acme", "fresh")
+    db.update_rule_source("acme", "api", {"revision": "old", "checked_at": 14.0}, read_since=14.0)
+    db.update_rule_source("acme", "api", {"revision": "r4", "checked_at": 16.0}, read_since=16.0)
+    db.clear_rule_source_pending("acme", "api", "r4", 15.0)  # not the saved read: kept
+    out["rule_source_pending_kept"] = db.get_rule_source("acme", "api")["pending_revision"]
+    db.clear_rule_source_pending("acme", "api", "r4", 16.0)
+    db.record_rule_source_failure("acme", "api", "older failure", 16.5, 15.0)  # ignored
+    db.record_rule_source_failure("acme", "api", "HTTP 502", 17.0, 16.0)
+    db.record_rule_source_failure("acme", "api", "HTTP 503", 18.0, 16.0)  # keeps error_since
+    db.record_rule_source_failure("acme", "brand-new", "HTTP 404", 19.0, 19.0)
+    out["rule_source_new"] = db.get_rule_source("acme", "brand-new", full=False)
+    out["rule_source_empty"] = db.get_rule_source("acme", "fresh", full=False)
     out["rule_source"] = db.get_rule_source("acme", "api")
     out["rule_source_light"] = db.get_rule_source("acme", "api", full=False)
     out["rule_sources"] = db.list_rule_sources()
@@ -270,10 +284,14 @@ def test_rule_source_rows_on_sqlite(tmp_path: Path, monkeypatch) -> None:
     with app_database("sqlite", str(tmp_path / "app.db"), admin_password="admin") as db:
         out = _workload(db)
     row = out["rule_source"]
-    assert row["revision"] == "r2" and row["ruleset"] == ""  # a save replaces the row
-    assert row["pending_revision"] == "r3" and row["pending_since"] == 12.0
+    assert row["revision"] == "r4" and row["ruleset"] == ""  # the older write was refused
+    assert out["rule_source_pending_kept"] == "r3"
+    assert row["pending_revision"] == "" and row["pending_since"] == 0
     assert (row["cutover_revision"], row["cutover_at"]) == ("r2", 13.0)
-    assert row["checked_at"] == 15.0
+    assert row["checked_at"] == 16.0
+    assert (row["error"], row["error_since"], row["attempt_at"]) == ("HTTP 503", 17.0, 18.0)
+    assert out["rule_source_new"]["error"] == "HTTP 404"
+    assert out["rule_source_empty"]["revision"] == ""
     assert "ruleset" not in out["rule_source_light"]
-    assert [r["repo"] for r in out["rule_sources"]] == ["api"]
+    assert [r["repo"] for r in out["rule_sources"]] == ["api", "brand-new", "fresh"]
     assert out["rule_source_missing"] is None

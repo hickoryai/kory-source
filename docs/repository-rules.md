@@ -68,12 +68,24 @@ and linked documents, with an installation token scoped to that one repository
 with `contents: read`. Blobs that did not change are reused. If a rule file
 cannot be read, nothing new is stored and the old snapshot is kept and marked.
 
+A push marks its merge as pending until a read covers it. Webhooks can arrive
+late or out of order, so a read covers every merge seen before the read began:
+it read the branch after them. A late webhook for an older merge is cleared by
+the next read, even when the head is already current. A merge seen while a read
+is running stays pending for the next read.
+
+Several instances can sync the same repository at once. Each write carries the
+time its read began, and the database keeps the read that began last: a slower,
+older read never replaces a newer snapshot or marks it as failing, and its
+review uses the newer snapshot. This assumes the instances' clocks agree to
+within a read's duration.
+
 The Rules page shows the snapshot's revision and whether it is:
 
 | Status | Meaning |
 | --- | --- |
 | Up to date | The last check matched the default branch. |
-| Catching up | A read failed, or a newer merge was seen, under 30 minutes ago. |
+| Catching up | A read failed, or a merge no read has covered yet was seen, under 30 minutes ago. |
 | Stale | That lasted over 30 minutes, or no check succeeded for 2 hours. |
 | Not synced | No snapshot yet. |
 

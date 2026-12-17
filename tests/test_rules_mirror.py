@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Generator
+import threading
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,8 @@ class FakeReader:
         self.calls: list[str] = []
         self.fail_head = False
         self.fail_blob: set[str] = set()
+        # Runs once, inside head(): something that happens while a read is running.
+        self.during_read: Callable[[], None] | None = None
 
     def commit(self, files: dict[str, str], head: str) -> None:
         self.files = dict(files)
@@ -35,6 +38,9 @@ class FakeReader:
 
     def head(self, repo: str) -> str:
         self.calls.append(f"head {repo}")
+        if self.during_read is not None:
+            hook, self.during_read = self.during_read, None
+            hook()
         if self.fail_head:
             raise mirror.RulesReadError("GitHub returned HTTP 502")
         return self.head_sha
@@ -175,6 +181,138 @@ def test_push_to_the_default_branch_marks_pending_and_syncs(db: AppDatabase):
     assert reader.calls == []
 
 
+def push(after: str) -> dict:
+    return {
+        "ref": "refs/heads/main",
+        "after": after,
+        "repository": {"name": "svc", "owner": {"login": "acme"}, "default_branch": "main"},
+    }
+
+
+B, C, D = "b" * 40, "c" * 40, "d" * 40
+
+
+def test_a_delayed_older_webhook_converges_to_fresh_when_the_read_confirms_the_head(
+    db: AppDatabase,
+):
+    reader = FakeReader({"AGENTS.md": ROOT}, head=C)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
+    # The webhook for B (merged before C) arrives late. The read it triggers sees C.
+    mirror.on_push(push(B), db=db, reader=reader, clock=lambda: 1100.0)
+    got = row(db)
+    assert got["revision"] == C and got["pending_revision"] == ""
+    assert mirror.freshness(got, 1100.0 + mirror.CATCH_UP_SECONDS + 1).status == "fresh"
+
+
+def test_a_delayed_older_webhook_without_a_reader_clears_on_the_next_check(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT}, head=C)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
+    mirror.on_push(push(B), db=db, clock=lambda: 1100.0)  # no GitHub App: recorded only
+    assert mirror.freshness(row(db), 1150.0).status == "catching_up"
+    # The hourly check finds C unchanged; that confirms the branch, so B is cleared.
+    result = mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1200.0)
+    assert result.status == "unchanged"
+    got = row(db)
+    assert got["pending_revision"] == "" and got["checked_at"] == 1200.0
+    assert mirror.freshness(got, 1200.0 + mirror.CATCH_UP_SECONDS + 1).status == "fresh"
+
+
+def test_a_merge_seen_during_a_read_stays_pending_until_a_read_covers_it(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT}, head=C)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
+    reader.during_read = lambda: db.record_rule_source_pending("acme", "svc", D, 1100.5)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1100.0)
+    got = row(db)
+    assert got["revision"] == C and got["pending_revision"] == D
+    assert mirror.freshness(got, 1101.0).status == "catching_up"
+    reader.commit({"AGENTS.md": ROOT + "- Merged in D.\n"}, D)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1200.0)
+    got = row(db)
+    assert got["revision"] == D and got["pending_revision"] == ""
+    assert mirror.freshness(got, 1201.0).status == "fresh"
+
+
+def test_a_webhook_for_the_head_seen_during_the_read_is_cleared(db: AppDatabase):
+    reader = FakeReader({"AGENTS.md": ROOT}, head=C)
+    reader.during_read = lambda: db.record_rule_source_pending("acme", "svc", C, 1000.5)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
+    assert row(db)["pending_revision"] == ""
+
+
+# ── syncs on separate service instances ─────────────────────────────────
+
+
+@pytest.fixture
+def instances(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each sync gets its own lock, as on a separate process."""
+    monkeypatch.setattr(mirror, "_lock_for", lambda key: threading.Lock())
+
+
+@pytest.mark.usefixtures("instances")
+def test_an_older_read_never_replaces_a_newer_snapshot_from_another_instance(db: AppDatabase):
+    old = FakeReader({"AGENTS.md": ROOT}, head=B)
+    new = FakeReader({"AGENTS.md": ROOT, "web/AGENTS.md": "- Only in C.\n"}, head=C)
+    later = {}
+
+    def other_instance() -> None:
+        later["result"] = mirror.sync_repo("acme", "svc", db=db, reader=new, clock=lambda: 1001.0)
+
+    old.during_read = other_instance
+    result = mirror.sync_repo("acme", "svc", db=db, reader=old, clock=lambda: 1000.0)
+    assert later["result"].status == "synced"
+    got = row(db)
+    assert got["revision"] == C and got["checked_at"] == 1001.0
+    assert sources(db) == ["AGENTS.md", "web/AGENTS.md"]
+    # The slower, older read serves the newer stored snapshot instead of its own.
+    assert result.status == "superseded" and result.revision == C
+    assert result.ruleset is not None and result.ruleset.revision == C
+    review = rules_review.load_sync("acme", "svc", db=db, reader=FakeReader({}, head=C))
+    assert review.status == rules_review.CURRENT and review.revision == C
+
+
+@pytest.mark.usefixtures("instances")
+def test_an_older_unchanged_check_does_not_roll_back_a_newer_revision(db: AppDatabase):
+    old = FakeReader({"AGENTS.md": ROOT}, head=B)
+    mirror.sync_repo("acme", "svc", db=db, reader=old, clock=lambda: 900.0)
+    new = FakeReader({"AGENTS.md": ROOT + "- Added in C.\n"}, head=C)
+    old.during_read = lambda: mirror.sync_repo(
+        "acme", "svc", db=db, reader=new, clock=lambda: 1001.0
+    )
+    result = mirror.sync_repo("acme", "svc", db=db, reader=old, clock=lambda: 1000.0)
+    assert result.status == "superseded"
+    got = row(db)
+    assert got["revision"] == C and got["checked_at"] == 1001.0
+    assert "Added in C" in got["ruleset"]
+
+
+@pytest.mark.usefixtures("instances")
+def test_an_older_failed_read_does_not_mark_a_newer_snapshot_as_failing(db: AppDatabase):
+    old = FakeReader({"AGENTS.md": ROOT}, head=B)
+    old.fail_head = True
+    new = FakeReader({"AGENTS.md": ROOT}, head=C)
+    old.during_read = lambda: mirror.sync_repo(
+        "acme", "svc", db=db, reader=new, clock=lambda: 1001.0
+    )
+    result = mirror.sync_repo("acme", "svc", db=db, reader=old, clock=lambda: 1000.0)
+    assert result.status == "failed" and result.revision == C
+    got = row(db)
+    assert got["revision"] == C and got["error"] == "" and got["error_since"] == 0
+    assert mirror.freshness(got, 1002.0).status == "fresh"
+
+
+@pytest.mark.usefixtures("instances")
+def test_a_newer_read_replaces_an_older_snapshot_saved_after_it_started(db: AppDatabase):
+    """The reverse order: the later-started read lands last and wins as usual."""
+    first = FakeReader({"AGENTS.md": ROOT}, head=B)
+    second = FakeReader({"AGENTS.md": ROOT + "- Added in C.\n"}, head=C)
+    second.during_read = lambda: mirror.sync_repo(
+        "acme", "svc", db=db, reader=first, clock=lambda: 1000.0
+    )
+    result = mirror.sync_repo("acme", "svc", db=db, reader=second, clock=lambda: 1001.0)
+    assert result.status == "synced"
+    assert row(db)["revision"] == C and row(db)["checked_at"] == 1001.0
+
+
 # ── freshness ───────────────────────────────────────────────────────────
 
 
@@ -208,7 +346,7 @@ def test_unmatched_dashboard_rules_keep_the_repository_in_preparation(db: AppDat
     repo_rule("acme", "svc", "Tests", "Every change needs a test.")
     repo_rule("acme", "svc", "Docs", "Document every public function.")
     reader = FakeReader({"AGENTS.md": ROOT})
-    mirror.sync_repo("acme", "svc", db=db, reader=reader)
+    mirror.sync_repo("acme", "svc", db=db, reader=reader, clock=lambda: 1000.0)
     got = row(db)
     assert got["cutover_revision"] == ""
     report = inventory.from_json(json.loads(got["inventory"]))

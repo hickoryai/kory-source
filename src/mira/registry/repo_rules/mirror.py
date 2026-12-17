@@ -227,7 +227,9 @@ def freshness(row: Mapping[str, Any] | None, now: float | None = None) -> Freshn
 @dataclass
 class SyncResult:
     repo: str
-    status: str  # "synced" | "unchanged" | "failed" | "refused"
+    # "synced" | "unchanged" | "superseded" (a later-started read on another
+    # instance was saved first; its snapshot is returned) | "failed" | "refused"
+    status: str
     revision: str = ""
     error: str = ""
     ruleset: RuleSet | None = None
@@ -291,69 +293,64 @@ def sync_repo(
     if platform != "github" or not registered(db, owner, repo, platform):
         return SyncResult(full, "refused", error="not a registered GitHub repository")
     reader = reader or default_reader()
+    # The lock only orders syncs inside this process. Syncs on other instances are
+    # ordered by the database: each write carries the time its read began, and a
+    # write lands only if no later-started read has been saved.
     with _lock_for(f"{platform}:{full}"):
         row = db.get_rule_source(owner, repo, platform) or {}
-        now = clock()
+        started = clock()
         try:
             head = head or reader.head(full)
             if row.get("revision") == head and row.get("ruleset"):
                 ruleset = RuleSet.from_json(json.loads(row["ruleset"]))
                 files_json = row.get("files") or ""
-                synced_at = float(row.get("synced_at") or now)
+                synced_at = float(row.get("synced_at") or started)
                 status = "unchanged"
             else:
                 cache = json.loads(row["files"]) if row.get("files") else {}
                 ruleset, files = read_ruleset(reader, full, head, cache)
                 files_json = json.dumps(files, sort_keys=True)
-                synced_at = now
+                synced_at = started
                 status = "synced"
         except Exception as exc:
             error = str(exc) if isinstance(exc, RulesReadError) else type(exc).__name__
             logger.warning("Rule sync of %s (%s) failed: %s", full, trigger, error)
-            failed = {**row, "platform": platform, "owner": owner, "repo": repo}
-            failed.update(
-                attempt_at=now,
-                error=error,
-                error_since=float(row.get("error_since") or 0) or now,
-            )
-            db.save_rule_source(failed)
-            return SyncResult(full, "failed", str(row.get("revision") or ""), error, row=failed)
+            db.record_rule_source_failure(owner, repo, error, clock(), started, platform)
+            failed = db.get_rule_source(owner, repo, platform) or {}
+            return SyncResult(full, "failed", str(failed.get("revision") or ""), error, row=failed)
 
         from mira.registry.repo_rules import inventory
 
         report = inventory.check_repo(db, owner, repo, ruleset, platform=platform)
-        pending = str(row.get("pending_revision") or "")
-        saved = {
-            "platform": platform,
-            "owner": owner,
-            "repo": repo,
+        saved: dict[str, Any] = {
             "revision": head,
             "synced_at": synced_at,
-            "checked_at": now,
-            "attempt_at": now,
+            "checked_at": started,
+            "attempt_at": clock(),
             "error": "",
             "error_since": 0,
-            "pending_revision": "" if pending in ("", head) else pending,
-            "pending_since": 0 if pending in ("", head) else row.get("pending_since", 0),
-            "ruleset": "" if status == "unchanged" else json.dumps(ruleset.to_json()),
-            "files": files_json,
             "inventory": json.dumps(report.to_json()),
             "summary": json.dumps(summary_of(ruleset)),
         }
-        if status == "unchanged":
-            # Same revision: leave the large snapshot columns alone.
-            db.update_rule_source(
-                owner,
-                repo,
-                {k: v for k, v in saved.items() if k not in ("ruleset", "files")},
-                platform,
-            )
-        else:
-            db.save_rule_source(saved)
-        if report.parity and not row.get("cutover_revision"):
-            db.latch_rule_cutover(owner, repo, head, now, platform)
+        if status == "synced":
+            # A changed revision also replaces the large snapshot columns.
+            saved.update(ruleset=json.dumps(ruleset.to_json()), files=files_json)
+        db.ensure_rule_source(owner, repo, platform)
+        db.update_rule_source(owner, repo, saved, platform, read_since=started)
+        db.clear_rule_source_pending(owner, repo, head, started, platform)
+        latest = db.get_rule_source(owner, repo, platform) or {}
+        if latest.get("revision") != head or float(latest.get("checked_at") or 0) != started:
+            # A read on another instance began later and was saved first; its
+            # snapshot is the newer one, so keep it and serve it.
+            logger.info("Rule sync of %s (%s) superseded by a newer read", full, trigger)
+            if latest.get("ruleset"):
+                newer = RuleSet.from_json(json.loads(latest["ruleset"]))
+                return SyncResult(full, "superseded", newer.revision, ruleset=newer, row=latest)
+            return SyncResult(full, "superseded", head, ruleset=ruleset, row=latest)
+        if report.parity and not latest.get("cutover_revision"):
+            db.latch_rule_cutover(owner, repo, head, started, platform)
             logger.info("Repository %s now reviews with Git rules only (at %s)", full, head[:12])
-        latest = db.get_rule_source(owner, repo, platform) or saved
+            latest = db.get_rule_source(owner, repo, platform) or latest
         if status == "synced":
             logger.info("Rule sync of %s (%s): %s at %s", full, trigger, summary_of(ruleset), head)
         return SyncResult(full, status, head, ruleset=ruleset, row=latest)
@@ -371,7 +368,13 @@ def sync_all(
     return results
 
 
-def on_push(payload: Mapping[str, Any], *, db: Any = None, reader: Reader | None = None) -> None:
+def on_push(
+    payload: Mapping[str, Any],
+    *,
+    db: Any = None,
+    reader: Reader | None = None,
+    clock: Callable[[], float] = time.time,
+) -> None:
     """A push webhook: a merge to a registered repository's default branch. Never raises."""
     try:
         repository = payload.get("repository") or {}
@@ -385,9 +388,12 @@ def on_push(payload: Mapping[str, Any], *, db: Any = None, reader: Reader | None
         if not (owner and name) or not registered(db, owner, name):
             return
         if re.fullmatch(r"[0-9a-f]{40,64}", after):
-            db.record_rule_source_pending(owner, name, after, time.time())
+            # Recorded before the sync reads the branch, so that read clears it. A
+            # delayed webhook for an older merge is cleared the same way: any read
+            # that starts after it was seen confirms the branch is current.
+            db.record_rule_source_pending(owner, name, after, clock())
         if configured() or reader is not None:
-            sync_repo(owner, name, db=db, reader=reader, trigger="push")
+            sync_repo(owner, name, db=db, reader=reader, trigger="push", clock=clock)
     except Exception as exc:
         logger.warning("Rule sync on push skipped: %s", type(exc).__name__)
 
