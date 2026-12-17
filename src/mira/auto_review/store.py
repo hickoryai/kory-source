@@ -1739,9 +1739,9 @@ class AutoReviewStore:
         with self._cursor() as cur:
             cur.execute(
                 "SELECT lock_key FROM auto_review_publication_locks "  # noqa: S608
-                "WHERE lock_key LIKE 'verify:%' AND expires_at <= ? "
+                "WHERE lock_key LIKE ? AND expires_at <= ? "
                 f"ORDER BY expires_at, lock_key LIMIT {int(limit)}",
-                (time.time() if now is None else now,),
+                ("verify:%", time.time() if now is None else now),
             )
             rows = cur.fetchall()
         return [str(row[0])[len("verify:") :] for row in rows]
