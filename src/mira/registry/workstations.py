@@ -318,6 +318,13 @@ class Workstations:
             (session_id, request_id),
         )
 
+    def rebind_launch(self, old_session: str, new_session: str) -> None:
+        """A listed-only session moved to a real address: its start request follows it."""
+        self.db.execute(
+            "UPDATE registry_workstation_starts SET session_id = ? WHERE session_id = ?",
+            (new_session, old_session),
+        )
+
     # ── audit ─────────────────────────────────────────────────────────
 
     def _audit(

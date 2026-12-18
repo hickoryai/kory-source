@@ -8,6 +8,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A session is listed even when its caller has no free session address.**
+  A caller holding the maximum number of addresses used to be refused, so its
+  running sessions never appeared on the Agents page. Such a session now
+  registers without a mailbox, under a `s-listed-` address: it is listed,
+  renews, streams and is grouped by workstation, but nobody can message it.
+  The directory, the session detail and the register answer say so with
+  `messaging: "unavailable"` and a reason, every send to it is refused with
+  that reason, and the Agents page shows "Can't receive messages" and turns
+  the composer off. Reserved addresses are kept, not reused, and keep their
+  reconnect rights; listed-only addresses do not count toward the limit, are
+  bounded per caller and are deleted a week after they end. Once a slot is
+  free, the next registration moves the session to a real address. Migration
+  `024` adds one column. See `docs/agent-network.md`.
 - **The Agents page groups agents by workstation, and an owner can start a
   session on theirs.** A machine registers itself as a workstation and checks
   in every 20 seconds, so it is listed even with no agent running: Idle when

@@ -541,6 +541,62 @@ def test_an_owner_starts_a_session_and_the_prompt_is_never_logged(source, people
     assert "workstation start audit: event=started" in caplog.text
 
 
+def test_a_listed_only_session_is_grouped_and_its_start_follows_it_to_a_mailbox(
+    source, people, monkeypatch
+):
+    from mira.registry import agent_network
+
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    monkeypatch.setattr(agent_network, "ADDRESS_RESERVATION_SECONDS", 60.0)
+    tok = box_token(source)
+    box = register_box(source, tok)
+    wid = box["workstation_id"]
+    agent = source.token("agent", "agent-1", owner=OWNER)
+    old = register(source, agent)
+    source.ok(agent, "close_agent_session", session_id=old["session_id"], lease=old["lease"])
+    with open_box(source, tok, box) as ws:
+        association = ready(ws)["association"]["token"]
+        checkin(ws, capacity={"free": 2, "total": 4})
+        request = submit(people["owner"], box).json()
+        offer = frames_until(ws, "start_request")["request"]
+        claim(ws, offer["id"])
+        listed = register(
+            source, agent, workstation_association=association, launch_request=offer["id"]
+        )
+        address = listed["session_id"]
+        assert address.startswith(agent_network.LISTED_PREFIX)
+        assert (listed["workstation_id"], listed["launch_request"]) == (wid, offer["id"])
+        rows = {i["id"]: i for i in directory(people["owner"])["items"]}
+        assert rows[address]["workstation_id"] == wid
+        assert rows[address]["messaging"] == "unavailable"
+        assert start_status(people["owner"], request["id"]).json()["session_id"] == address
+        ws.send_json(
+            {
+                "type": "outcome",
+                "request_id": offer["id"],
+                "outcome": "started",
+                "session_id": address,
+            }
+        )
+        assert frames_until(ws, "outcome_result")["status"] == "started"
+
+        # A slot frees up: the next registration moves the session and its start.
+        source.clock.now += agent_network.PRUNE_INTERVAL_SECONDS + 61
+        association = checkin(ws)["association"]["token"]
+        source.net.expire_stale()
+        moved = register(
+            source,
+            agent,
+            session_id=address,
+            workstation_association=association,
+            launch_request=offer["id"],
+        )
+        assert moved["session_id"] != address and moved["messaging"] == "available"
+        assert (moved["workstation_id"], moved["launch_request"]) == (wid, offer["id"])
+        status = start_status(people["owner"], request["id"]).json()
+        assert (status["status"], status["session_id"]) == ("started", moved["session_id"])
+
+
 def test_only_the_owner_and_administrators_can_start(source, people):
     tok = box_token(source)
     box = register_box(source, tok)

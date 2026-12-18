@@ -296,7 +296,15 @@ def test_registration_and_reconnect_at_issued_address_cap(source, monkeypatch):
     source.ok(tok, "close_agent_session", session_id=other["session_id"], lease=other["lease"])
 
     source.clock.now += 90 * 24 * 3600
-    assert "too many session addresses" in source.err(tok, "register_agent_session")
+    # At the limit a new session is still listed, without a mailbox.
+    listed = register(source, tok)
+    assert listed["session_id"].startswith(agent_network.LISTED_PREFIX)
+    assert listed["messaging"] == "unavailable"
+    source.ok(tok, "close_agent_session", session_id=listed["session_id"], lease=listed["lease"])
+    # A caller-chosen address is still refused at the limit.
+    assert "too many session addresses" in source.err(
+        tok, "register_agent_session", session_id="chosen"
+    )
     assert source.net._get_session(other["session_id"]) is not None
     resumed = register(source, tok, session_id=address)
     assert resumed["session_id"] == address
@@ -1947,3 +1955,169 @@ def test_core_flow_on_a_database_server(kind):
             )
         finally:
             db.close()
+
+
+# ── listed-only sessions: a caller at the address limit ────────────────
+
+
+def _fill_addresses(src: Source, tok: str, count: int) -> list[str]:
+    """``count`` ended server-issued addresses, still reserved for this caller."""
+    held = []
+    for _ in range(count):
+        got = register(src, tok)
+        src.ok(tok, "close_agent_session", session_id=got["session_id"], lease=got["lease"])
+        held.append(got["session_id"])
+    return held
+
+
+def _addresses(src: Source, *, listed: int) -> int:
+    return int(
+        src.reg.db.execute(
+            "SELECT COUNT(*) FROM registry_agent_sessions WHERE listed_only = ?", (listed,)
+        )[0][0]
+    )
+
+
+def test_at_the_address_limit_a_new_session_is_listed_without_a_mailbox(source, monkeypatch):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    owner = "person-a@example.com"
+    member = source.add_member(owner)
+    admin = source.login("admin", ADMIN_PASSWORD)
+    tok = source.token("agent", "agent-a", owner=owner)
+    held = _fill_addresses(source, tok, 2)
+
+    listed = register(source, tok, task="still working", workstation="devbox")
+    address = listed["session_id"]
+    assert address.startswith(agent_network.LISTED_PREFIX)
+    assert listed["messaging"] == "unavailable"
+    assert listed["messaging_reason"] == agent_network.MESSAGING_UNAVAILABLE
+    # The reserved addresses are untouched and still count; the listed one does not.
+    assert all(source.net._get_session(a) is not None for a in held)
+    assert (_addresses(source, listed=0), _addresses(source, listed=1)) == (2, 1)
+
+    # Listed for everyone, and nobody may message it: not even its owner.
+    owner_tok = source.token("human", owner)
+    found = {i["id"]: i for i in source.ok(owner_tok, "find_agent_sessions")["items"]}
+    assert found[address]["can_message"] is False
+    assert found[address]["messaging"] == "unavailable"
+    assert found[address]["task"] == "still working"
+    reply = member.get(f"/api/registry/agents/{address}")
+    assert reply.status_code == 200, reply.text
+    detail = reply.json()
+    assert detail["can_message"] is False and detail["access"] == "owner"
+    assert detail["messaging_reason"] == agent_network.MESSAGING_UNAVAILABLE
+    rows = {i["id"]: i for i in admin.get("/api/registry/agents").json()["items"]}
+    assert rows[address]["messaging"] == "unavailable"
+    assert agent_network.MESSAGING_UNAVAILABLE in source.err(
+        owner_tok, "send_agent_message", to=address, body="hello"
+    )
+    for browser in (member, admin):
+        refused = browser.post(f"/api/registry/agents/{address}/messages", json={"body": "hello"})
+        assert refused.status_code == 400
+        assert refused.json()["detail"] == agent_network.MESSAGING_UNAVAILABLE
+    source.net.set_org_allows_all(True, by="admin")
+    assert agent_network.MESSAGING_UNAVAILABLE in source.err(
+        owner_tok, "send_agent_message", to=address, body="hello"
+    )
+    assert source.reg.db.execute("SELECT COUNT(*) FROM registry_agent_messages")[0][0] == 0
+
+    # Otherwise a session like any other: it renews, streams, sends and re-registers.
+    source.ok(tok, "renew_agent_session", session_id=address, lease=listed["lease"], pr="7")
+    with source.stream(tok, address, listed["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+    peer = register(source, source.token("agent", "agent-b", owner=owner), session_id="peer")
+    sent = source.ok(tok, "send_agent_message", to="peer", body="hi", from_session=address)
+    assert sent["sender"]["session"] == address
+    again = register(source, tok, session_id=address)
+    assert (again["session_id"], again["epoch"]) == (address, listed["epoch"] + 1)
+    assert again["messaging"] == "unavailable"
+    assert peer["messaging"] == "available"
+
+    # Caller-chosen and pinned addresses are still refused at the limit, and
+    # nobody else may take a listed address over.
+    assert "too many session addresses" in source.err(
+        tok, "register_agent_session", session_id="chosen"
+    )
+    pinned = source.token("agent", "agent-a", owner=owner, session="pinned-1")
+    assert "too many session addresses" in source.err(pinned, "register_agent_session")
+    intruder = source.token("agent", "agent-x", owner="person-x@example.com")
+    assert "held by another caller" in source.err(
+        intruder, "register_agent_session", session_id=address
+    )
+    source.ok(tok, "close_agent_session", session_id=address, lease=again["lease"])
+    assert address not in {i["id"] for i in source.ok(owner_tok, "find_agent_sessions")["items"]}
+
+
+def test_a_listed_session_moves_to_a_real_address_once_one_is_free(source, monkeypatch):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    sender = source.token("human", "person-a@example.com")
+    held = _fill_addresses(source, tok, 2)
+    listed = register(source, tok)
+    address = listed["session_id"]
+    with source.stream(tok, address, listed["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        # Still at the limit: the same listed address again.
+        assert register(source, tok, session_id=address)["session_id"] == address
+
+    # The reservations end and are pruned; the next registration gets a mailbox.
+    source.clock.now += agent_network.ADDRESS_RESERVATION_SECONDS + 1
+    source.ok(tok, "find_agent_sessions")
+    assert all(source.net._get_session(a) is None for a in held)
+    moved = register(source, tok, session_id=address)
+    assert moved["session_id"].startswith(agent_network.GENERATED_PREFIX)
+    assert not moved["session_id"].startswith(agent_network.LISTED_PREFIX)
+    assert moved["messaging"] == "available"
+    assert source.net._get_session(address)["status"] == "closed"
+    with source.stream(tok, moved["session_id"], moved["lease"]) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        sent = source.ok(sender, "send_agent_message", to=moved["session_id"], body="now")
+        assert frames_until(ws, "message")["message"]["id"] == sent["id"]
+    ids = {i["id"] for i in source.ok(sender, "find_agent_sessions")["items"]}
+    assert moved["session_id"] in ids and address not in ids
+
+
+def test_an_unknown_listed_address_answers_ended_and_registers_afresh(source, monkeypatch):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    other = source.token("agent", "agent-b", owner="person-b@example.com")
+    _fill_addresses(source, tok, 1)
+    listed = register(source, tok)
+    address = listed["session_id"]
+    source.ok(tok, "close_agent_session", session_id=address, lease=listed["lease"])
+
+    # Deleted a week after it ended: it reserved nothing.
+    source.clock.now += agent_network.RETENTION_SECONDS + agent_network.PRUNE_INTERVAL_SECONDS
+    source.ok(tok, "find_agent_sessions")
+    assert source.net._get_session(address) is None
+    for caller in (tok, other):
+        with source.stream(caller, address, listed["lease"]) as ws:
+            assert ws.receive_json()["code"] == "ended"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_json()
+        assert closed.value.code == agent_stream.CLOSE_ENDED
+    # Registering it again issues a new address, never the old one back.
+    fresh = register(source, tok, session_id=address)
+    assert fresh["session_id"] != address
+    assert fresh["session_id"].startswith(agent_network.LISTED_PREFIX)
+    # A made-up listed address is never granted as given either.
+    made_up = f"{agent_network.LISTED_PREFIX}made-up"
+    assert register(source, other, session_id=made_up)["session_id"] != made_up
+
+
+def test_listed_sessions_are_bounded_per_caller_oldest_ended_first(source, monkeypatch):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    monkeypatch.setattr(agent_network, "MAX_LISTED_PER_PRINCIPAL", 2)
+    tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    _fill_addresses(source, tok, 1)
+    first = register(source, tok)
+    source.clock.now += 1
+    second = register(source, tok)
+    # Both live: no room, and nothing live is evicted.
+    assert "too many live sessions" in source.err(tok, "register_agent_session")
+    source.ok(tok, "close_agent_session", session_id=second["session_id"], lease=second["lease"])
+    third = register(source, tok)
+    assert third["session_id"].startswith(agent_network.LISTED_PREFIX)
+    assert source.net._get_session(second["session_id"]) is None
+    assert source.net._get_session(first["session_id"])["status"] == "live"
+    assert _addresses(source, listed=1) == 2

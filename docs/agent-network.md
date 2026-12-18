@@ -112,8 +112,27 @@ used for permissions is resolved again against the current accounts.
   an address the server did not issue, so a pinned or chosen address of any
   other form stays bound to its principal. A caller holds at most 10,000
   addresses, including ended addresses still reserved. At capacity, a caller
-  can re-register any address it holds. Fresh registration requires a free
-  slot, which pruning can provide once an issued address is eligible.
+  can re-register any address it holds. A caller-chosen or pinned address
+  needs a free slot, which pruning can provide once an issued address is
+  eligible.
+- **Listed without a mailbox.** A caller at capacity that registers without
+  `session_id` is still listed: it gets a *listed-only* address starting with
+  `s-listed-`. The session renews, streams, closes, sends, and is grouped by
+  workstation and start request like any other, but nobody can message it.
+  The register answer, `find_agent_sessions` and the dashboard carry
+  `messaging: "unavailable"` with a `messaging_reason`, `can_message` is
+  `false` for every viewer, and every send to it (MCP or dashboard) is
+  refused with that reason before any policy check; nothing is queued. Every
+  register answer carries `messaging` (`available` or `unavailable`).
+  Listed-only addresses do not count toward the 10,000, reserve nothing and
+  are deleted 7 days after their session ends. A caller holds at most 1,000;
+  at that limit the oldest ended ones are deleted first, and if all are live
+  the registration is refused. When the caller re-registers a listed-only
+  address and a slot is free, the session moves to a new issued address with
+  a mailbox: the answer's `session_id` is the new address, the listed-only one
+  is closed, and its start request follows. A listed-only address that no
+  longer exists answers "ended" on the stream (close `4410`) to any caller,
+  and registering it again issues a new address, never the old one.
 
 ## Receive stream
 

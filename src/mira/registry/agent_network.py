@@ -81,6 +81,18 @@ PRUNE_INTERVAL_SECONDS = 600.0
 GENERATED_PREFIX = "s-"
 ADDRESS_RESERVATION_SECONDS = 90 * 24 * 3600.0
 MAX_ADDRESSES_PER_PRINCIPAL = 10_000
+# A caller at that limit who asks for a new issued address still gets listed:
+# the session registers without a mailbox, under LISTED_PREFIX (inside the
+# reserved namespace; never a hexadecimal issued address). It renews, streams,
+# closes and groups by workstation like any session, but nobody can message it.
+# Listed-only rows do not count toward the address limit, reserve nothing and
+# are deleted RETENTION_SECONDS after they end. A principal holds at most
+# MAX_LISTED_PER_PRINCIPAL of them; the oldest ended ones make room first.
+LISTED_PREFIX = f"{GENERATED_PREFIX}listed-"
+MAX_LISTED_PER_PRINCIPAL = 1000
+MESSAGING_UNAVAILABLE = (
+    "this session is listed but cannot receive messages: its owner's account has no free address"
+)
 # Serializes every agent-network write across service instances (PostgreSQL
 # advisory lock, MySQL named lock); SQLite writers already serialize.
 LOCK_KEY = 1530_9001
@@ -115,6 +127,7 @@ _SESSION_COLUMNS = (
     "server_issued",
     "workstation_id",
     "launch_request",
+    "listed_only",
 )
 _MESSAGE_COLUMNS = (
     "id",
@@ -149,6 +162,15 @@ class SessionFenced(Forbidden):
 
 class SessionEnded(NotFound):
     """The session is closed or expired. Register the same address again."""
+
+
+class MessagingUnavailable(RegistryError):
+    """The recipient is listed without a mailbox: nobody can message it."""
+
+
+def is_listed_only(address: str) -> bool:
+    """True for an address in the listed-only namespace (no mailbox)."""
+    return address.casefold().startswith(LISTED_PREFIX.casefold())
 
 
 def resolve_person(value: str, accounts: Iterable[str]) -> str:
@@ -374,7 +396,15 @@ class AgentNetwork:
             "registered_at": row["registered_at"],
             "renewed_at": row["renewed_at"],
             "expires_at": row["expires_at"],
+            **AgentNetwork.messaging(row),
         }
+
+    @staticmethod
+    def messaging(row: dict) -> dict:
+        """Whether a session has a mailbox at all, for every viewer alike."""
+        if int(row.get("listed_only") or 0):
+            return {"messaging": "unavailable", "messaging_reason": MESSAGING_UNAVAILABLE}
+        return {"messaging": "available", "messaging_reason": ""}
 
     @staticmethod
     def public_message(row: dict) -> dict:
@@ -440,6 +470,13 @@ class AgentNetwork:
             if now - self._pruned_at >= PRUNE_INTERVAL_SECONDS:
                 self._pruned_at = now
                 cutoff = now - RETENTION_SECONDS
+                # A listed-only address reserves nothing: it never had a
+                # mailbox, so nobody can have saved it as a destination.
+                self.db.execute(
+                    "DELETE FROM registry_agent_sessions WHERE listed_only = 1 "
+                    "AND status <> 'live' AND ended_at > 0 AND ended_at < ?",
+                    (cutoff,),
+                )
                 self.db.execute(
                     "DELETE FROM registry_agent_messages WHERE status <> 'queued' "
                     "AND created_at < ?",
@@ -487,10 +524,11 @@ class AgentNetwork:
         restart, a reconnect, or expiry) keeps one row and fences the old lease.
         """
         self.expire_stale()
-        address = self._claimed_address(actor, args.get("session_id"))
+        requested = args.get("session_id")
+        address = self._claimed_address(actor, requested)
         # Issued by the server just now: the only way a new address in the
         # reserved namespace is created, and the only kind retention deletes.
-        issued = not actor.session and args.get("session_id") in (None, "")
+        issued = not actor.session and requested in (None, "")
         meta = {name: _text(args, name) for name in METADATA_FIELDS}
         if meta["parent_session"]:
             meta["parent_session"] = _address(meta["parent_session"], "parent_session")
@@ -504,6 +542,28 @@ class AgentNetwork:
             now = self.clock()
             expires = now + SESSION_TTL_SECONDS
             row = self._get_session(address)
+            if row is None and not actor.session and not issued and is_listed_only(address):
+                # A listed-only address reserves nothing and may have been
+                # deleted: the session registers again under a new address.
+                address, issued = self._new_address(), True
+            upgraded = None
+            if (
+                row is not None
+                and int(row["listed_only"])
+                and row["principal"] == principal
+                and not actor.session
+                and self._held(principal) < MAX_ADDRESSES_PER_PRINCIPAL
+            ):
+                # An address came free: the session moves to a real one, and
+                # its start request follows it.
+                upgraded, row = row, None
+                address, issued = self._new_address(), True
+                self.workstations.rebind_launch(upgraded["id"], address)
+            listed = bool(row and int(row["listed_only"]))
+            if row is None and issued and self._held(principal) >= MAX_ADDRESSES_PER_PRINCIPAL:
+                listed = True
+                address = f"{LISTED_PREFIX}{uuid.uuid4().hex}"
+                self._make_listed_room(principal)
             # Optional: a token the session's workstation got on its own stream,
             # and the start request that launched the session. Neither is ever
             # trusted as given; a session without them registers as before.
@@ -528,12 +588,7 @@ class AgentNetwork:
                     "omit session_id for a new one"
                 )
             if row is None:
-                held = self.db.execute(
-                    "SELECT COUNT(*) FROM registry_agent_sessions "
-                    "WHERE principal_key = ? AND principal = ?",
-                    (principal_key(principal), principal),
-                )[0][0]
-                if int(held) >= MAX_ADDRESSES_PER_PRINCIPAL:
+                if not listed and self._held(principal) >= MAX_ADDRESSES_PER_PRINCIPAL:
                     raise RegistryError(
                         "this caller holds too many session addresses; "
                         "register an address it already holds"
@@ -568,6 +623,7 @@ class AgentNetwork:
                         1 if issued else 0,
                         workstation_id,
                         launch,
+                        1 if listed else 0,
                     ),
                 )
                 epoch = 1
@@ -604,8 +660,16 @@ class AgentNetwork:
                 )
             if launch:
                 self.workstations.bind_launch(launch, address)
+            if upgraded is not None:
+                self.db.execute(
+                    "UPDATE registry_agent_sessions SET status = 'closed', ended_at = ? "
+                    "WHERE id = ?",
+                    (now, upgraded["id"]),
+                )
         # A connection holding the old lease must notice at once.
         self.notifier.notify(address)
+        if upgraded is not None:
+            self.notifier.notify(upgraded["id"])
         return {
             "session_id": address,
             "lease": lease,
@@ -615,7 +679,52 @@ class AgentNetwork:
             "session_ttl_seconds": SESSION_TTL_SECONDS,
             "workstation_id": workstation_id,
             "launch_request": launch,
+            **self.messaging({"listed_only": listed}),
         }
+
+    @staticmethod
+    def _new_address() -> str:
+        return f"{GENERATED_PREFIX}{uuid.uuid4().hex}"
+
+    def _held(self, principal: str) -> int:
+        """Addresses this principal holds toward the limit (listed-only ones excluded)."""
+        return int(
+            self.db.execute(
+                "SELECT COUNT(*) FROM registry_agent_sessions "
+                "WHERE principal_key = ? AND principal = ? AND listed_only = 0",
+                (principal_key(principal), principal),
+            )[0][0]
+        )
+
+    def _make_listed_room(self, principal: str) -> None:
+        """Room for one more listed-only session: delete the oldest ended ones first."""
+        key = principal_key(principal)
+        held = int(
+            self.db.execute(
+                "SELECT COUNT(*) FROM registry_agent_sessions "
+                "WHERE principal_key = ? AND principal = ? AND listed_only = 1",
+                (key, principal),
+            )[0][0]
+        )
+        excess = held - MAX_LISTED_PER_PRINCIPAL + 1
+        if excess <= 0:
+            return
+        ended = [
+            str(r[0])
+            for r in self.db.execute(
+                "SELECT id FROM registry_agent_sessions WHERE principal_key = ? "
+                "AND principal = ? AND listed_only = 1 AND status <> 'live' "
+                "ORDER BY ended_at, id LIMIT ?",
+                (key, principal, excess),
+            )
+        ]
+        if len(ended) < excess:
+            raise RegistryError(
+                "this caller holds too many session addresses and too many live sessions "
+                "without one; close a session or register an address it already holds"
+            )
+        marks = ", ".join("?" * len(ended))
+        self.db.execute(f"DELETE FROM registry_agent_sessions WHERE id IN ({marks})", tuple(ended))
 
     def bound(self, actor: Actor, session_id: Any, lease: Any) -> dict:
         """The session, if this caller holds its current lease and it is live.
@@ -630,6 +739,9 @@ class AgentNetwork:
         if not isinstance(lease, str) or not lease:
             raise RegistryError("lease is required")
         row = self._get_session(address)
+        if row is None and is_listed_only(address):
+            # Deleted after it ended (it reserved nothing), for any caller.
+            raise SessionEnded("this session ended; register again")
         if row is None or row["principal"] != session_principal(actor):
             raise NotFound(f"no agent session {address} for this caller")
         if not hmac.compare_digest(row["lease_sha256"], lease_digest(lease)):
@@ -758,7 +870,12 @@ class AgentNetwork:
             ):
                 continue
             decision = self.decide(sender, row, org=org, members=members, policy=policy)
-            items.append({**self.public_session(row), "can_message": decision.allowed})
+            items.append(
+                {
+                    **self.public_session(row),
+                    "can_message": decision.allowed and not int(row["listed_only"]),
+                }
+            )
         return {"items": items, "organization_allows_all": org}
 
     def session(self, viewer: Actor, session_id: str) -> dict:
@@ -773,7 +890,7 @@ class AgentNetwork:
         decision = self.decide(viewer, row)
         return {
             **self.public_session(row),
-            "can_message": decision.allowed,
+            "can_message": decision.allowed and not int(row["listed_only"]),
             "access": decision.reason,
         }
 
@@ -1014,6 +1131,9 @@ class AgentNetwork:
             recipient = self._get_session(to)
             if recipient is None or recipient["status"] != "live" or recipient["expires_at"] <= now:
                 raise NotFound(f"no live agent session {to}")
+            if int(recipient["listed_only"]):
+                # Refused for every sender, before any policy: nothing is queued.
+                raise MessagingUnavailable(MESSAGING_UNAVAILABLE)
             team = self.members()
             if not self.decide(sender, recipient, members=team).allowed:
                 raise Forbidden("the recipient's owner has not granted you communication access")
@@ -1237,7 +1357,9 @@ TOOLS = [
         "message it. Pass the same session_id after a restart or reconnect to keep one "
         "address; that issues a new lease and fences every older connection. The owner "
         "comes from your token. Renew within renew_within_seconds or the session expires. "
-        "Open the receive stream at /mcp/agent-stream to get messages while idle.",
+        "Open the receive stream at /mcp/agent-stream to get messages while idle. "
+        "messaging is 'unavailable' when your account has no free address: the session "
+        "is listed but cannot receive messages until a later registration moves it.",
         {"session_id": _STR, **_METADATA},
         [],
     ),
