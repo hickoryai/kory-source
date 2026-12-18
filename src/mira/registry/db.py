@@ -19,6 +19,7 @@ from typing import Any
 
 from mira.db.url import backend, is_server
 from mira.registry.model import RegistryError
+from mira.tracing import datadog
 
 # Postgres syntax; the MySQL connection translates it.
 _READ_ONLY = "SET default_transaction_read_only = on"
@@ -347,6 +348,17 @@ class RegistryDB:
     def _sql(self, sql: str) -> str:
         return sql.replace("?", "%s") if self.server else sql
 
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the connection lock. A wait for another thread is traced."""
+        if not self._lock.acquire(blocking=False):
+            with datadog.span("mira.db.lock_wait"):
+                self._lock.acquire()
+        try:
+            yield
+        finally:
+            self._lock.release()
+
     def check_search_deadline(self) -> None:
         if self.search_deadline is not None and time.monotonic() >= self.search_deadline:
             raise DecisionSearchTimeout()
@@ -359,7 +371,8 @@ class RegistryDB:
         admission slots can use an unpooled connection to leave those idle
         readers available. Each use gets its own deadline.
         """
-        reader = self._checkout_reader(deadline, pooled=pooled)
+        with datadog.span("mira.db.reader_checkout", tags={"mira.pooled": pooled}):
+            reader = self._checkout_reader(deadline, pooled=pooled)
         healthy = False
         try:
             reader.wording_cache_key = self.wording_cache_key or self
@@ -387,6 +400,7 @@ class RegistryDB:
                 with self._readers_lock:
                     if self._readers:
                         reader, idle_since = self._readers.pop()
+            datadog.tag_current({"mira.reused": reader is not None})
             if reader is None:
                 try:
                     return RegistryDB(
@@ -429,7 +443,14 @@ class RegistryDB:
         return self._run(sql, params)[1]
 
     def _run(self, sql: str, params: tuple | list) -> tuple[list[tuple], int]:
-        with self._lock:
+        if "pg_advisory" in sql and datadog.enabled():
+            # The statement returns when the lock is granted: its time is the wait.
+            with datadog.span("mira.db.advisory_lock"):
+                return self._run_locked(sql, params)
+        return self._run_locked(sql, params)
+
+    def _run_locked(self, sql: str, params: tuple | list) -> tuple[list[tuple], int]:
+        with self._locked():
             self.check_search_deadline()
             if self.server and (self._depth or self.search_deadline is not None):
                 # Inside a transaction a reconnect would silently drop the
@@ -464,7 +485,7 @@ class RegistryDB:
         statement runs. A failure after that still raises. On MySQL, locks
         taken with ``pg_advisory_xact_lock`` are released when the block ends.
         """
-        with self._lock:
+        with self._locked():
             if self._depth:
                 self._depth += 1
                 try:

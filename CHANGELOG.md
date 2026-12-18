@@ -8,6 +8,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Opt-in Datadog tracing.** `MIRA_DATADOG_TRACING=1` at run time sends traces
+  to Datadog APM for HTTP requests, PostgreSQL statements (psycopg 3), outbound
+  HTTP calls, MCP tools, review queue wait and execution, seat work, the hourly
+  registry jobs and the import and indexing commands. Time spent waiting for a
+  database lock or a shared connection has its own span. Statements carry
+  Datadog's `full` Database Monitoring comment, so a query sample links to its
+  trace. The `route_timing` line gains `dd.trace_id` and `dd.span_id`, and timed
+  responses carry `X-Trace-Id`. Exported data is limited by an allow-list:
+  route templates, statement text without literals, hosts and exception types.
+  Off by default, with no Datadog setting in the image; the `serve` extra now
+  installs `ddtrace`. With tracing on, statements are not prepared on the
+  server. See `docs/datadog-tracing.md`.
+
 - **A finding that needs a person's decision blocks the merge.** The reviewer
   marks such a finding `decision_required`, and a change that contradicts an
   earlier decision with no approval becomes one too. Each is a Blocker, never

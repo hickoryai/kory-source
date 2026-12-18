@@ -60,6 +60,7 @@ from mira.review_api.snapshot import (
     SnapshotError,
     SnapshotReader,
 )
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -817,12 +818,22 @@ class AutoReviewExecutor:
 
         pulse = asyncio.create_task(heartbeat())
         try:
-            await asyncio.wait_for(
-                execute_request(
-                    self.store, job, self.reader_factory, on_request_changed=request_changed
-                ),
-                timeout=DEADLINE_SECONDS,
-            )
+            # Its own trace, linked to the request that queued it when this
+            # process saw that request.
+            with datadog.span(
+                "mira.review.run",
+                tags={"mira.role": job.role},
+                link=datadog.take_origin(f"auto_review:{job.id}"),
+                detached=True,
+            ) as run_span:
+                waited = datadog.record_wait("mira.review.queue_wait", job.created_at)
+                datadog.set_tags(run_span, {"mira.queue_wait_ms": waited})
+                await asyncio.wait_for(
+                    execute_request(
+                        self.store, job, self.reader_factory, on_request_changed=request_changed
+                    ),
+                    timeout=DEADLINE_SECONDS,
+                )
         except TimeoutError:
             self.store.mark_skipped(
                 job.id,

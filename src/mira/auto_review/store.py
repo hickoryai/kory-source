@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from mira.dashboard.db import AppDatabase
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -580,6 +581,7 @@ class AutoReviewStore:
             existing = self.get_by_head(owner, repo, pr_number, head_sha, platform, role=role)
             return existing or final, False
         request_id = "ar_" + uuid.uuid4().hex
+        datadog.remember_origin(f"auto_review:{request_id}")
         now = time.time()
         with self._cursor() as cur:
             cur.execute(

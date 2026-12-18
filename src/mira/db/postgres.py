@@ -12,29 +12,33 @@ from contextlib import suppress
 from typing import Any
 
 from mira.db.url import backend
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
 
 def connect(url: str, *, timeout: int | None = None) -> Any:
-    if backend(url) == "mysql":
-        from mira.db import mysql
+    kind = backend(url)
+    with datadog.span("mira.db.connect", tags={"mira.backend": kind}):
+        if kind == "mysql":
+            from mira.db import mysql
 
-        return mysql.connect(url) if timeout is None else mysql.connect(url, timeout=timeout)
+            return mysql.connect(url) if timeout is None else mysql.connect(url, timeout=timeout)
 
-    import psycopg
+        import psycopg
 
-    kwargs = {} if timeout is None else {"connect_timeout": timeout}
-    return psycopg.connect(url, autocommit=True, **kwargs)
+        kwargs = {} if timeout is None else {"connect_timeout": timeout}
+        return psycopg.connect(url, autocommit=True, **kwargs)
 
 
 def reconnect(url: str, conn: Any | None) -> Any:
     """Close a stale handle and open a fresh connection."""
     logger.warning("Database connection stale, reconnecting")
-    if conn is not None:
-        with suppress(Exception):
-            conn.close()
-    return connect(url)
+    with datadog.span("mira.db.reconnect"):
+        if conn is not None:
+            with suppress(Exception):
+                conn.close()
+        return connect(url)
 
 
 def is_lost_connection(exc: BaseException) -> bool:
@@ -69,6 +73,7 @@ class ReconnectingCursor:
         self._on_reconnect = on_reconnect
 
     def _retry(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        datadog.connection_wait(self._cur)
         try:
             return getattr(self._cur, method)(*args, **kwargs)
         except Exception as exc:

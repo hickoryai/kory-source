@@ -12,6 +12,12 @@ it only together with whatever reads it.
 ``route`` is the matched route template, never the raw path, query or ids.
 Static assets and the health check are not logged. Timing never changes a
 response: any failure to build or write the line is swallowed.
+
+While Datadog tracing is on (``mira.tracing.datadog``), the line also carries
+``dd.trace_id`` and ``dd.span_id`` of the request's trace, after the six
+contract fields, and the response carries the trace id in ``X-Trace-Id``. The
+trace is named by the same route template. With tracing off the line and the
+response are unchanged.
 """
 
 from __future__ import annotations
@@ -27,6 +33,8 @@ from starlette.requests import ClientDisconnect
 from starlette.routing import Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from mira.tracing import datadog
+
 logger = logging.getLogger(__name__)
 
 EVENT = "route_timing"
@@ -38,6 +46,7 @@ _SPA_TEMPLATE = "/{full_path:path}"
 _METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
 _write_failed = False
+_TRACE_HEADER = datadog.TRACE_HEADER.lower().encode("ascii")
 
 
 def _skipped(path: str) -> bool:
@@ -145,6 +154,15 @@ def _emit(record: dict[str, Any]) -> None:
             logger.debug("route timing line not written", exc_info=True)
 
 
+def _with_trace_header(message: Message, trace_id: str) -> Message:
+    """A copy of a response-start message with the trace id header added."""
+    try:
+        headers = [*message.get("headers", ()), (_TRACE_HEADER, trace_id.encode("ascii"))]
+        return {**message, "headers": headers}
+    except Exception:
+        return message
+
+
 class RouteTimingMiddleware:
     """Pure ASGI middleware: time each HTTP request and write one ``route_timing`` line."""
 
@@ -160,6 +178,9 @@ class RouteTimingMiddleware:
         status: int | None = None
         finished = False
         disconnected = False
+        # Read once, while the request's span is the active one.
+        request_span = datadog.active_span()
+        trace_ids = datadog.correlation(request_span) if request_span is not None else {}
 
         async def timed_receive() -> Message:
             nonlocal disconnected
@@ -168,11 +189,22 @@ class RouteTimingMiddleware:
                 disconnected = True
             return message
 
+        def name_trace() -> str:
+            route = route_template(scope)
+            method = str(scope.get("method", "")).upper()
+            datadog.set_route(request_span, method if method in _METHODS else "OTHER", route)
+            return route
+
         async def timed_send(message: Message) -> None:
             nonlocal status, finished
             kind = message.get("type")
             if kind == "http.response.start":
                 status = message.get("status")
+                if trace_ids:
+                    message = _with_trace_header(message, trace_ids["dd.trace_id"])
+                    # Now, not after the response: the tracer may close the
+                    # request span as soon as the body has been sent.
+                    name_trace()
             elif kind == "http.response.body" and not message.get("more_body", False):
                 finished = True
             await send(message)
@@ -186,17 +218,22 @@ class RouteTimingMiddleware:
         finally:
             try:
                 method = str(scope.get("method", "")).upper()
+                method = method if method in _METHODS else "OTHER"
                 outcome = _outcome(status, error, disconnected)
-                _emit(
-                    {
-                        "event": EVENT,
-                        "route": route_template(scope),
-                        "method": method if method in _METHODS else "OTHER",
-                        # An unhandled exception is a server error whatever was sent.
-                        "status_class": _status_class(None if outcome == "exception" else status),
-                        "outcome": outcome,
-                        "duration_ms": round((time.perf_counter() - start) * 1000, 1),
-                    }
-                )
+                route = route_template(scope)
+                record: dict[str, Any] = {
+                    "event": EVENT,
+                    "route": route,
+                    "method": method,
+                    # An unhandled exception is a server error whatever was sent.
+                    "status_class": _status_class(None if outcome == "exception" else status),
+                    "outcome": outcome,
+                    "duration_ms": round((time.perf_counter() - start) * 1000, 1),
+                }
+                if trace_ids:
+                    record.update(trace_ids)
+                    if status is None:
+                        name_trace()
+                _emit(record)
             except Exception:
                 logger.debug("route timing skipped", exc_info=True)

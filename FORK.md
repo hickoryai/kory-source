@@ -1016,3 +1016,45 @@ Upstream files touched, and why:
   finding, or a pull request comment naming a recorded finding id, goes to the
   citation judge instead of reject, free-form reply or a command; a coding
   agent's bot may send one.
+
+## Datadog tracing (HAI-15934)
+
+Opt-in Datadog APM and Database Monitoring propagation. `MIRA_DATADOG_TRACING`
+turns it on at run time; unset, `ddtrace` is never imported and every helper
+is a no-op. The image carries no Datadog setting. `docs/datadog-tracing.md`
+describes what is traced and what leaves the process.
+
+Fork-owned files, new or changed:
+
+- `src/mira/tracing/datadog.py` (new): the switch, the fixed span names and
+  tags, the allow-list filter every exported span passes through, span links
+  for work that outlives its request, log and `route_timing` correlation.
+- `src/mira/registry/db.py`: spans for waits on the connection lock, the
+  reader pool and advisory locks.
+- `src/mira/registry/__init__.py`: one trace per background registry job and
+  one span per stage. `src/mira/registry/mcp.py`: one span per tool call.
+  `linear.py` and `github_history.py`: one span per import stage. Every
+  `python -m mira.registry.<module>` command runs as one trace.
+- `src/mira/dashboard/route_timing.py`: trace and span ids on the timing line,
+  the `X-Trace-Id` response header, and the request trace named by its route
+  template. The six contract fields are unchanged.
+- `src/mira/auto_review/runner.py`, `store.py`, `worker.py`,
+  `src/mira/review_api/executor.py`, `store.py`,
+  `src/mira/platforms/repository_work.py`: queue wait and execution spans, and
+  the link from a queued job or webhook task back to its request.
+- `tests/test_datadog_tracing.py`, `tests/datadog_scenarios.py` (new),
+  `docs/datadog-tracing.md` (new).
+
+Upstream files touched, and why. This is outside the fork-delta policy above
+and is recorded here as intentional delta; each edit is a few lines that do
+nothing while tracing is off:
+
+- `src/mira/db/postgres.py`: `connect`, `reconnect` and the retrying cursor
+  open a span. Every server-database store goes through these three, so the
+  connection and reconnect spans are written once.
+- `src/mira/cli.py`: `serve` starts tracing before its imports open database
+  connections; `index-repos` and `backfill-contributors` run as one trace.
+- `src/mira/dashboard/api.py`, `src/mira/dashboard/routers/admin.py`,
+  `repos.py`: the backfill and indexing tasks a request starts run as their
+  own linked trace. `api.py` also exposes `X-Trace-Id` to the dev origins.
+- `pyproject.toml`, `uv.lock`: `ddtrace>=4.1,<5` in the `serve` extra.

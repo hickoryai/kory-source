@@ -19,6 +19,7 @@ from mira.registry.db import RegistryDB, default_location
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.realization import observe_github
 from mira.registry.service import Registry
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -209,12 +210,24 @@ def _index_search_words(registry: Any) -> dict | None:
     return done
 
 
+async def _stage(name: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run one blocking job stage in a worker thread, as one traced stage."""
+    with datadog.span("mira.registry.job_stage", tags={"mira.stage": name}):
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+
+def _job(name: str) -> Any:
+    """One pass of a background registry job, as its own trace."""
+    return datadog.span("mira.registry.jobs", resource=name, detached=True)
+
+
 async def _search_words_loop(interval: float = SEARCH_WORDS_INTERVAL_SECONDS) -> None:
     """Keep the word index complete: rows copied or written by an older release."""
     while True:
         try:
             registry = get_registry(create=False)
-            done = await asyncio.to_thread(_index_search_words, registry)
+            with _job("search_words"):
+                done = await asyncio.to_thread(_index_search_words, registry)
             # A long backfill continues at once; a complete index waits.
             if done and done.get("pending") and not done.get("locked"):
                 await asyncio.sleep(1.0)
@@ -230,10 +243,11 @@ async def _split_after_startup(registry: Any) -> None:
     """The split's first pass, then the startup jobs again over the rows it copied."""
     if registry is None:
         return
-    await asyncio.to_thread(_split_catch_up, registry)
-    await asyncio.to_thread(_settle_approved_tiers, registry)
-    await asyncio.to_thread(_classify_wording, registry)
-    fixed = await asyncio.to_thread(registry.refresh_confidence)
+    with _job("startup_split"):
+        await _stage("split_catch_up", _split_catch_up, registry)
+        await _stage("settle_approved_tiers", _settle_approved_tiers, registry)
+        await _stage("classify_wording", _classify_wording, registry)
+        fixed = await _stage("refresh_confidence", registry.refresh_confidence)
     if fixed:
         logger.info("Registry confidence refreshed on %d copied rows", fixed)
 
@@ -283,7 +297,8 @@ async def _recheck_conflicts_loop(interval: float = RECHECK_INTERVAL_SECONDS) ->
             event.clear()
             wait = interval
             try:
-                counts = await _recheck_conflicts_once()
+                with _job("conflict_recheck"):
+                    counts = await _recheck_conflicts_once()
                 if counts and counts.get("yielded"):
                     wait = min(interval, RECHECK_YIELD_RETRY_SECONDS)
             except asyncio.CancelledError:
@@ -388,16 +403,21 @@ async def _run_jobs(interval: float, initial_delay: float) -> None:
             try:
                 registry = get_registry()
                 assert registry is not None
-                await asyncio.to_thread(_split_catch_up, registry)
-                await asyncio.to_thread(_settle_approved_tiers, registry)
-                await asyncio.to_thread(_classify_wording, registry)
-                revived = await asyncio.to_thread(_recover_expired, registry)
-                await asyncio.to_thread(registry.settle_waiting_links)
-                repos = await asyncio.to_thread(_known_repos)
-                totals = await asyncio.to_thread(import_learned_rules, registry, repos)
-                if revived or totals.get("created") or totals.get("retired"):
-                    logger.info("Registry jobs: revived %d, learned rules %s", revived, totals)
-                agent_rules = await asyncio.to_thread(sync_configured, registry, trigger="hourly")
+                with _job("hourly"):
+                    await _stage("split_catch_up", _split_catch_up, registry)
+                    await _stage("settle_approved_tiers", _settle_approved_tiers, registry)
+                    await _stage("classify_wording", _classify_wording, registry)
+                    revived = await _stage("recover_expired", _recover_expired, registry)
+                    await _stage("settle_waiting_links", registry.settle_waiting_links)
+                    repos = await _stage("known_repos", _known_repos)
+                    totals = await _stage(
+                        "import_learned_rules", import_learned_rules, registry, repos
+                    )
+                    if revived or totals.get("created") or totals.get("retired"):
+                        logger.info("Registry jobs: revived %d, learned rules %s", revived, totals)
+                    agent_rules = await _stage(
+                        "sync_agent_rules", sync_configured, registry, trigger="hourly"
+                    )
                 for run in agent_rules:
                     if run.get("status") not in ("unchanged", None):
                         logger.info("AGENTS.md rule sync: %s", run)

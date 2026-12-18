@@ -41,6 +41,7 @@ from mira.dashboard.repository_scope import (
 )
 from mira.index.store import IndexStore
 from mira.registry.repository_scope import AmbiguousRepository
+from mira.tracing import datadog
 
 
 class RepositoryInventoryItem(RepoListItem):
@@ -591,7 +592,7 @@ async def trigger_index(
     if any(j.repo == full_name and j.platform == platform for j in tracker.get_active()):
         return {"status": "already_indexing"}
     tracker.start(full_name, platform=platform)
-    asyncio.create_task(_do_index())
+    asyncio.create_task(datadog.detached("mira.background", _do_index(), resource="index_repo"))
     return {"status": "indexing", "full": full}
 
 

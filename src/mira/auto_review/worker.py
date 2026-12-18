@@ -37,6 +37,7 @@ from mira.auto_review.config import (
     worker_host,
 )
 from mira.legacy_names import env as kory_env
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -262,8 +263,16 @@ async def _process_item(
     outages: _Outages | None = None,
 ) -> None:
     started = time.monotonic()
+    kind = "corpus_import" if item.get("kind") == "corpus_import" else "review_call"
+    wait = item.get("queue_wait_seconds")
+    tags: dict[str, Any] = {"mira.kind": kind}
+    if isinstance(wait, (int, float)) and not isinstance(wait, bool) and 0 <= wait <= 86400:
+        tags["mira.queue_wait_ms"] = round(wait * 1000, 1)
     try:
-        error = await _complete_item(http, source, complete, item, worker)
+        # Its own trace: the poll that received the item has already ended.
+        with datadog.span("mira.seat.work", tags=tags, detached=True) as work_span:
+            error = await _complete_item(http, source, complete, item, worker)
+            datadog.set_tags(work_span, {"mira.outcome": error or "ok"})
         if outages is not None:
             outages.note(error)
     finally:
@@ -457,7 +466,12 @@ async def stop_local_reviewer() -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    raise SystemExit(asyncio.run(run_worker()))
+    datadog.setup("auto-review-worker")
+    try:
+        code = asyncio.run(run_worker())
+    finally:
+        datadog.flush()
+    raise SystemExit(code)
 
 
 if __name__ == "__main__":

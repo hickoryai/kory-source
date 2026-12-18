@@ -30,6 +30,7 @@ from mira.dashboard.api import (
     router,
 )
 from mira.index.store import IndexStore
+from mira.tracing import datadog
 
 
 async def _sync_platform_repos(
@@ -83,7 +84,7 @@ async def _register_and_index_repo(platform: str, env_token: str, body: BaseMode
             if store is not None:
                 store.close()
 
-    asyncio.create_task(_index())
+    asyncio.create_task(datadog.detached("mira.background", _index(), resource="index_repo"))
     return {"status": "indexing", "owner": owner, "repo": repo, "platform": platform}
 
 
@@ -511,6 +512,12 @@ async def complete_setup(body: SetupRequest, request: Request) -> dict:
     if enabled_count > 0:
         import asyncio
 
-        asyncio.create_task(_run_initial_indexing(body.index_mode))
+        asyncio.create_task(
+            datadog.detached(
+                "mira.background",
+                _run_initial_indexing(body.index_mode),
+                resource="initial_indexing",
+            )
+        )
 
     return {"status": "indexing" if enabled_count else "skipped", "repos": enabled_count}

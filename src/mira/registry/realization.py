@@ -20,6 +20,8 @@ from contextlib import closing
 from datetime import UTC, datetime
 from typing import Any
 
+from mira.tracing import datadog
+
 logger = logging.getLogger(__name__)
 
 _PR_ACTIONS = ("opened", "reopened", "ready_for_review", "synchronize", "closed")
@@ -155,6 +157,7 @@ def follow_tickets(tickets: list[str] | None = None, *, apply: bool = False) -> 
         return Registry(db).follow_tickets(tickets)
 
 
+@datadog.command("registry.realization")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.realization")
     commands = parser.add_subparsers(dest="command", required=True)

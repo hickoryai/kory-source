@@ -77,6 +77,7 @@ from mira.registry.imports import (
 from mira.registry.model import Actor
 from mira.registry.provenance import ProvenanceStore, SourceRevision
 from mira.registry.service import Registry
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -1071,7 +1072,8 @@ class LinearImporter:
                     },
                 )
             try:
-                result = self._walk(stream, apply, incremental_only=incremental_only)
+                with datadog.span("mira.import.stage", tags={"mira.stage": stream}):
+                    result = self._walk(stream, apply, incremental_only=incremental_only)
             except LinearError as exc:
                 if self._run is not None:
                     self.runs.finish(self._run, complete=False, errors=[str(exc)])
@@ -2092,6 +2094,7 @@ class LinearImporter:
             self._store(rev, attrs, counts, withdrawn=issue_withdrawn(node.get("issue") or {}))
 
 
+@datadog.command("registry.linear")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.linear")
     parser.add_argument("command", choices=("inventory", "import"))
