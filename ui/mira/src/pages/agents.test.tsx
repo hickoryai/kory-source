@@ -512,8 +512,8 @@ describe("AgentsPage", () => {
         expect(field.value).toBe("")
         expect(field.disabled).toBe(true)
         expect(
-          screen.queryByRole("button", { name: "Dismiss this request" })
-        ).toBeNull()
+          await screen.findByRole("button", { name: "Dismiss this request" })
+        ).toBeTruthy()
         expect(
           screen
             .getByRole("button", { name: "Starting…" })
@@ -558,6 +558,60 @@ describe("AgentsPage", () => {
         "true"
       )
       expect(post).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it.each(["expired", "claimed", "lost reply"])(
+    "only unlocks a missing restored start after Source expires its key (%s)",
+    async (result) => {
+      window.localStorage.setItem(
+        "kory-source.agents.v1",
+        JSON.stringify({ starts: { [MINE.id]: "client:ui-1" } })
+      )
+      vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+        directory({ workstations: [MINE] })
+      )
+      const post = vi.spyOn(agentsApi, "startSession")
+      const poll = vi
+        .spyOn(agentsApi, "getStart")
+        .mockRejectedValue(new Error("API error 404: missing"))
+      const dismiss = vi.spyOn(agentsApi, "dismissMissingStart")
+      const expired = start({ status: "expired", code: "dismissed" })
+      if (result === "lost reply")
+        dismiss.mockRejectedValue(new Error("offline"))
+      else
+        dismiss.mockResolvedValue(
+          result === "expired"
+            ? expired
+            : start({ status: "claimed", claimed_at: NOW })
+        )
+      page()
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Start a session on devbox" })
+      )
+      await screen.findByText(/Source has no record/)
+      const box = screen.getByLabelText("First message") as HTMLTextAreaElement
+      expect(box.disabled).toBe(true)
+      fireEvent.click(
+        screen.getByRole("button", { name: "Dismiss this request" })
+      )
+      expect(dismiss).toHaveBeenCalledWith(MINE.id, "ui-1")
+      if (result === "claimed") {
+        await screen.findByText(/Starting. The workstation is launching/)
+        expect(box.disabled).toBe(true)
+        expect(
+          screen.queryByRole("button", { name: "Dismiss this request" })
+        ).toBeNull()
+      } else {
+        if (result === "lost reply") {
+          await screen.findByText(/Could not check this start/)
+          expect(box.disabled).toBe(true)
+          poll.mockResolvedValue(expired)
+        }
+        await waitFor(() => expect(box.disabled).toBe(false), { timeout: 3000 })
+        expect(box.value).toBe("")
+      }
+      expect(post).not.toHaveBeenCalled()
     }
   )
 

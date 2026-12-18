@@ -822,6 +822,45 @@ class Workstations:
         self.net.notifier.notify(notify_key(request["workstation_id"]))
         return self.public_request(request)
 
+    def dismiss_missing(
+        self, requester: str, *, is_admin: bool, workstation_id: str, request_id: str
+    ) -> dict:
+        """Resolve a lost submission under the same write lock as submit.
+
+        An accepted start always wins. Otherwise reserve the caller's key as
+        expired so a delayed POST cannot enqueue work after the UI unlocks.
+        """
+        requester = requester.strip()
+        if not requester or not _REQUEST_ID.fullmatch(request_id):
+            raise StartRefused("invalid_request", "invalid requester or request_id")
+        with self.net._locked():
+            existing = self._requested(requester, request_id)
+            if existing is not None:
+                if existing["workstation_id"] != workstation_id:
+                    raise StartRefused(
+                        "request_id_reused", "key belongs to another workstation", 409
+                    )
+                return self.public_request(existing)
+            row = self._get(workstation_id)
+            if row is None or not self._may_start(row, requester, is_admin, self.net.members()):
+                raise StartRefused("forbidden", "cannot dismiss starts here", 403)
+            now = self.clock()
+            rid = f"{REQUEST_PREFIX}{uuid.uuid4().hex}"
+            self.db.execute(
+                "INSERT INTO registry_workstation_starts "
+                "(id, client_request_id, requester, requester_key, workstation_id, "
+                "connection_id, repository, message, content_sha256, status, code, "
+                "created_at, finished_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, '', '', '', '', 'expired', 'dismissed', ?, ?, ?)",
+                (rid, request_id, requester, _sha(requester), workstation_id, now, now, now),
+            )
+            expired = self._get_request(rid)
+            assert expired is not None
+            self._audit(
+                "expired", request=expired, workstation=row, outcome="expired", code="dismissed"
+            )
+            return self.public_request(expired)
+
     def _requested(
         self, requester: str, request_id: str, content: str | None = None
     ) -> dict | None:
@@ -833,6 +872,8 @@ class Workstations:
         if not rows:
             return None
         existing = self._r(rows[0])
+        if existing["status"] == "expired" and existing["code"] == "dismissed":
+            return existing
         if content is not None and existing["content_sha256"] != content:
             raise StartRefused(
                 "request_id_reused", "request_id was already used for another request", 409
@@ -990,7 +1031,8 @@ class Workstations:
             if request["status"] in ("claimed", "unconfirmed"):
                 if request["session_id"] and session_id != request["session_id"]:
                     raise RegistryError("outcome does not match the registered session")
-                if request["message"] and request["message"].strip() in reason:
+                prompt = " ".join(request["message"].casefold().split())
+                if prompt and prompt in " ".join(reason.casefold().split()):
                     raise RegistryError("outcome reason must not include the first message")
                 if not request["message"]:
                     # Late outcomes arrive after the prompt has been erased;

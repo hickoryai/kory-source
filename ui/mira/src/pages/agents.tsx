@@ -475,6 +475,7 @@ function StartDialog({
   sending,
   locked,
   conflict,
+  missing,
   now,
   onDraft,
   onSend,
@@ -489,6 +490,7 @@ function StartDialog({
   sending: boolean
   locked: boolean
   conflict: boolean
+  missing: boolean
   now: number
   onDraft: (draft: Draft) => void
   onSend: (draft: Draft) => void
@@ -627,7 +629,7 @@ function StartDialog({
             )}
           </div>
           <DialogFooter>
-            {(phase === "unconfirmed" || conflict) && (
+            {(phase === "unconfirmed" || conflict || missing) && (
               <Button type="button" variant="outline" onClick={onDismiss}>
                 Dismiss this request
               </Button>
@@ -904,7 +906,11 @@ export function AgentsPage() {
   // missing client key may be retried, but only under that same key.
   const tracked = useRef(prefs.starts)
   const checking = useRef(new Map<string, symbol>())
-  const [retryable, setRetryable] = useState<Record<string, boolean>>({})
+  // Only a client-key 404 sets an entry. Without the original payload the
+  // user can ask Source to retire an unused key, but cannot replay it.
+  const [retryable, setRetryable] = useState<Partial<Record<string, boolean>>>(
+    {}
+  )
   // An immutable payload for same-key retries. Never persist prompt text.
   const submitted = useRef(new Map<string, Draft>())
 
@@ -971,6 +977,7 @@ export function AgentsPage() {
       }
       const message = submitted.current.get(workstationId)?.message ?? ""
       forget(workstationId)
+      if (status === "expired" && request.code === "dismissed") return
       if (status === "started" || status === "partial") {
         setDrafts((d) => without(d, workstationId))
         setDialogFor((d) => (d === workstationId ? null : d))
@@ -1004,10 +1011,10 @@ export function AgentsPage() {
   )
 
   const check = useCallback(
-    (workstationId: string, id: string) => {
+    (workstationId: string, id: string, dismissMissing = false) => {
       if (
         id.startsWith("conflict:") ||
-        checking.current.has(id) ||
+        (!dismissMissing && checking.current.has(id)) ||
         tracked.current[workstationId] !== id
       )
         return
@@ -1016,15 +1023,22 @@ export function AgentsPage() {
       const current = () =>
         checking.current.get(id) === token &&
         tracked.current[workstationId] === id
-      agentsApi
-        .getStart(id)
+      // Dismissal supersedes an outstanding lookup. Only Source can tell
+      // whether a delayed POST won the race or its key is now retired.
+      const result = dismissMissing
+        ? agentsApi.dismissMissingStart(
+            workstationId,
+            id.slice("client:".length)
+          )
+        : agentsApi.getStart(id)
+      result
         .then((request) => {
           // Ignore late replies after explicit dismissal or a new start.
           if (current()) settle(workstationId, request)
         })
         .catch((e: unknown) => {
           if (!current()) return
-          if (apiErrorDetail(e).status === 404) {
+          if (!dismissMissing && apiErrorDetail(e).status === 404) {
             if (!id.startsWith("client:")) {
               forget(workstationId)
               return
@@ -1037,7 +1051,7 @@ export function AgentsPage() {
               ...errors,
               [workstationId]: canRetry
                 ? "Source has no record of this start yet. We’ll keep checking. You can retry the same request. It will not start twice."
-                : "Source has no record of this start yet. We’ll keep checking. The original request may still arrive. Your draft was not saved, so it cannot be resent.",
+                : "Source has no record of this start yet. We’ll keep checking. The original request may still arrive. Check the workstation before dismissing. Source will only dismiss a request it has not accepted.",
             }))
           } else {
             setStartErrors((errors) => ({
@@ -1300,6 +1314,7 @@ export function AgentsPage() {
           request={requests[dialogFor]}
           locked={Boolean(prefs.starts[dialogFor])}
           conflict={Boolean(prefs.starts[dialogFor]?.startsWith("conflict:"))}
+          missing={retryable[dialogFor] === false}
           error={
             prefs.starts[dialogFor]?.startsWith("conflict:")
               ? startErrorText("request_id_reused", "")
@@ -1314,7 +1329,20 @@ export function AgentsPage() {
           now={now}
           onDraft={(draft) => setDrafts((d) => ({ ...d, [dialogFor]: draft }))}
           onSend={(draft) => void send(dialogFor, draft)}
-          onDismiss={() => forget(dialogFor)}
+          onDismiss={() => {
+            const id = prefs.starts[dialogFor]
+            if (tracked.current[dialogFor] !== id) return
+            if (id?.startsWith("client:") && retryable[dialogFor] === false) {
+              setRetryable((r) => without(r, dialogFor))
+              check(dialogFor, id, true)
+            } else if (
+              id?.startsWith("conflict:") ||
+              requests[dialogFor]?.status === "unconfirmed"
+            ) {
+              forget(dialogFor)
+              setStartErrors((e) => without(e, dialogFor))
+            }
+          }}
           onClose={() => setDialogFor(null)}
           onCloseAutoFocus={returnToStartOpener}
         />

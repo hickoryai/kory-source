@@ -220,6 +220,7 @@ These need a dashboard session. The caller is the signed-in person.
 |-------|---------|
 | `GET /api/registry/agents` | The live directory with `can_message`, plus `workstations` (every registered workstation), `is_admin` and `now` (the server's clock). |
 | `POST /api/registry/workstations/{id}/starts` | Ask a workstation to start a session: `{repository, message, request_id}`. Owner or administrator only. |
+| `POST /api/registry/workstations/{id}/starts/dismiss-missing` | Resolve a missing start with `{request_id}`. Returns the signed-in requester’s existing start or records the unused key as expired. |
 | `GET /api/registry/workstation-starts/{id}` | One start request, for its requester or an administrator. Use `client:{request_id}` in place of the server ID to recover a lost POST reply using the signed-in requester’s own key. |
 | `GET /api/registry/agents/{id}` | One session, with the caller's messages to it and their status. |
 | `POST /api/registry/agents/{id}/messages` | Send as the signed-in person: `{body, mode, message_id?}`. |
@@ -447,7 +448,13 @@ the ID for reloads. If both writes fail, the page still tracks the request
 in memory across dashboard routes until the dashboard unmounts or reloads. A lookup that finds no record yet
 keeps polling because the original submission may still arrive. A retry
 uses the same key and original payload. Once the draft is gone, the page
-can check the request but cannot resend it. A key conflict stays visible
+can check the request but cannot resend it. Dismissing a missing start
+asks Source to expire the unused key under the same lock as submission.
+If submission won, the page follows that start. Otherwise Source returns
+`expired` with code `dismissed` and a delayed submission using that key
+cannot launch a session during the normal seven-day retention period.
+Until Source replies or a poll confirms the outcome, Send stays locked.
+A key conflict stays visible
 until dismissed and never opens the unrelated session.
 
 `+` is off, with the reason, for anyone but the owner and

@@ -188,6 +188,11 @@ export const agentsApi = {
       `/api/registry/workstations/${encodeURIComponent(workstationId)}/starts`,
       body
     ),
+  dismissMissingStart: (workstationId: string, requestId: string) =>
+    postJson<StartRequest>(
+      `/api/registry/workstations/${encodeURIComponent(workstationId)}/starts/dismiss-missing`,
+      { request_id: requestId }
+    ),
   getStart: (id: string) =>
     fetchJson<StartRequest>(
       `/api/registry/workstation-starts/${encodeURIComponent(id)}`

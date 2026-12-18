@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import threading
 import time
 from unittest.mock import AsyncMock
@@ -794,7 +795,7 @@ def test_a_workstation_reports_a_failed_launch_with_a_code(source, people):
                 "type": "outcome",
                 "request_id": request["id"],
                 "outcome": "failed",
-                "reason": "echo: " + PROMPT,
+                "reason": "echo: " + PROMPT.upper().replace(" ", "  \n "),
             }
         )
         assert PROMPT not in frames_until(ws, "error")["error"]
@@ -914,3 +915,44 @@ def test_claim_expires_without_a_browser(source, people, stream):
         source.net.expire_stale()
     row = service._get_request(rid)
     assert (row["status"], row["message"]) == ("unconfirmed", "")
+
+
+def test_disconnect_error_preserves_socket_close(source, monkeypatch):
+    tok = box_token(source)
+    box = register_box(source, tok)
+
+    def fail(*args):
+        raise sqlite3.OperationalError("unavailable")
+
+    monkeypatch.setattr(source.net.workstations, "disconnect", fail)
+    monkeypatch.setattr(workstation_stream, "_serve", AsyncMock(return_value=(4409, "replaced")))
+    with open_box(source, tok, box) as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 4409
+
+
+def test_dismiss_missing_serializes_with_late_submit(source, people):
+    tok = box_token(source)
+    box = register_box(source, tok)
+    url = f"/api/registry/workstations/{box['workstation_id']}/starts/dismiss-missing"
+    owner = people["owner"]
+    with open_box(source, tok, box) as ws:
+        ready(ws)
+        checkin(ws)
+        key = {"request_id": "lost"}
+        assert people["other"].post(url, json=key).status_code == 403
+        expired = owner.post(url, json=key).json()
+        assert (expired["status"], expired["code"]) == ("expired", "dismissed")
+        assert owner.post(url, json=key).json() == expired
+        assert submit(owner, box, **key).json() == expired
+        assert start_status(owner, "client:lost").json() == expired
+        # Another requester owns a separate namespace even for the same key.
+        other = submit(people["admin"], box, **key).json()
+        assert other["status"] == "pending"
+        assert frames_until(ws, "start_request")["request"]["id"] == other["id"]
+        # If submission won instead, dismissal must return that exact start.
+        accepted = submit(owner, box, request_id="accepted").json()
+        assert owner.post(url, json={"request_id": "accepted"}).json() == accepted
+        assert claim(ws, accepted["id"])["ok"]
+        assert owner.post(url, json={"request_id": "accepted"}).json()["status"] == "claimed"

@@ -293,6 +293,7 @@ NO_DECISION_TEXT = {
     ("PUT", "/api/registry/agent-settings/personal"),
     ("PUT", "/api/registry/agent-settings/organization"),
     ("POST", "/api/registry/workstations/{workstation_id}/starts"),
+    ("POST", "/api/registry/workstations/{workstation_id}/starts/dismiss-missing"),
     ("GET", "/api/registry/workstation-starts/{request_id}"),
     ("POST", "/api/registry/learned-rules/sync"),
     ("POST", "/api/registry/agent-rules/sync"),

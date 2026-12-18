@@ -151,9 +151,13 @@ async def workstation_stream(ws: WebSocket) -> None:
     finally:
         with CancelScope(shield=True), contextlib.suppress(RegistryError):
             opened = await connecting
-            await asyncio.to_thread(
-                service.disconnect, opened["workstation_id"], opened["connection_id"]
-            )
+            try:
+                await asyncio.to_thread(
+                    service.disconnect, opened["workstation_id"], opened["connection_id"]
+                )
+            except Exception:
+                # Preserve the close code (or cancellation) even if cleanup fails.
+                logger.warning("Workstation disconnect failed; awaiting presence expiry")
     if close is not None:
         await close_with(*close)
 

@@ -33,10 +33,13 @@ class SendBody(BaseModel):
     message_id: str | None = None
 
 
-class StartBody(BaseModel):
+class StartKey(BaseModel):
+    request_id: str = Field(max_length=200)
+
+
+class StartBody(StartKey):
     repository: str = Field(max_length=200)
     message: str = Field(max_length=MAX_BODY)
-    request_id: str = Field(max_length=200)
 
 
 class PersonalBody(BaseModel):
@@ -105,6 +108,19 @@ def start_session(workstation_id: str, body: StartBody, request: Request) -> dic
         workstation_id=workstation_id,
         repository=body.repository,
         message=body.message,
+        request_id=body.request_id,
+    )
+
+
+@router.post("/workstations/{workstation_id}/starts/dismiss-missing")
+def dismiss_missing_start(workstation_id: str, body: StartKey, request: Request) -> dict:
+    """Return the existing start or atomically expire the caller's unused key."""
+    user = _user(request)
+    return _call(
+        get_network().workstations.dismiss_missing,
+        user.username,
+        is_admin=bool(user.is_admin),
+        workstation_id=workstation_id,
         request_id=body.request_id,
     )
 
