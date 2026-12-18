@@ -57,6 +57,29 @@ UPSTREAM_FINDINGS = {
 }
 
 
+# PyPI ddtrace 4.17.3 cp312 manylinux2014_x86_64, SHA-256 in uv.lock:
+# 49e67b0caf6a834b2fcf8e5a53595a14970f40fff102f20117ef9d9bae5ef33b
+# Its RECORD-verified extension embeds hickory-dns crate paths and Rust
+# symbols, including reqwest 0.13.4's src/dns/hickory.rs adapter. The
+# project name itself is absent. Recheck every match before updating.
+_DDTRACE_PATH = (
+    "usr/local/lib/python3.12/site-packages/ddtrace/internal/native/"
+    "_native.cpython-312-x86_64-linux-gnu.so"
+)
+_DDTRACE_SHA256 = "9768b1fef4641a66db6747e6fd846f4dab696e11abbe28f75ac99d0513e152a5"
+_DDTRACE_DNS = (
+    b"hickory-net-0.26.1/src/",
+    b"hickory-proto-0.26.1/src/",
+    b"hickory-resolver-0.26.1/src/",
+    b"hickory_net",
+    b"hickory_proto",
+    b"hickory_resolver",
+    b"reqwest-0.13.4/src/dns/hickory.rs",
+    b"reqwest3dns7hickory",
+    b"HickoryDnsResolver",
+)
+
+
 # Reviewed upstream strings. In the file at exactly this path, exactly these
 # byte strings may match a pattern: the names of an unrelated DNS library and
 # its crates, the address the agent CLI's updater downloads from, a run of
@@ -146,6 +169,10 @@ def scan(data: bytes, allowed: tuple[bytes, ...] = ()) -> set[str]:
 
 
 def scan_stream(stream, name: str = "") -> set[str]:
+    if name == _DDTRACE_PATH:
+        data = stream.read()
+        allowed = _DDTRACE_DNS if hashlib.sha256(data).hexdigest() == _DDTRACE_SHA256 else ()
+        return scan(data, allowed)
     allowed = UPSTREAM_STRINGS.get(name, ())
     if allowed:
         # Read whole, so an allowed string is never split across two windows.
