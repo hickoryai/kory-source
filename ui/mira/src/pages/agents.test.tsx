@@ -611,6 +611,8 @@ describe("AgentsPage", () => {
         await waitFor(() => expect(box.disabled).toBe(false), { timeout: 3000 })
         expect(box.value).toBe("")
       }
+      expect(screen.queryByText(/Source has no record/)).toBeNull()
+      expect(screen.queryByText(/Could not check this start/)).toBeNull()
       expect(post).not.toHaveBeenCalled()
     }
   )

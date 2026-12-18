@@ -141,6 +141,23 @@ def _sha(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _echoes_prompt(message: str, reason: str) -> bool:
+    """Compare consecutive whole words across case and separator changes."""
+    if not message or not reason:
+        return False
+
+    def tokens(text: str) -> list[str]:
+        return re.findall(r"[^\W_]+", text.casefold())
+
+    prompt = tokens(message)
+    if not prompt:
+        # Preserve protection for literal emoji or punctuation-only prompts.
+        return message.strip() in reason
+    words = tokens(reason)
+    width = len(prompt)
+    return any(words[i : i + width] == prompt for i in range(len(words) - width + 1))
+
+
 def _dashboard_admins() -> set[str]:
     """Usernames of this instance's dashboard administrators."""
     try:
@@ -1031,8 +1048,7 @@ class Workstations:
             if request["status"] in ("claimed", "unconfirmed"):
                 if request["session_id"] and session_id != request["session_id"]:
                     raise RegistryError("outcome does not match the registered session")
-                prompt = " ".join(request["message"].casefold().split())
-                if prompt and prompt in " ".join(reason.casefold().split()):
+                if _echoes_prompt(request["message"], reason):
                     raise RegistryError("outcome reason must not include the first message")
                 if not request["message"]:
                     # Late outcomes arrive after the prompt has been erased;
