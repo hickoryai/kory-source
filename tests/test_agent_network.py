@@ -2239,3 +2239,35 @@ def test_a_token_pinned_to_a_moved_address_cannot_follow_it(source, monkeypatch)
     retry = register(source, tok, session_id=old)
     assert retry["session_id"] == moved["session_id"]
     assert retry["epoch"] == moved["epoch"] + 1
+
+
+def test_a_token_pinned_to_the_successor_registers_it_and_never_loads_the_old_address(
+    source, monkeypatch
+):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    owner = "person-a@example.com"
+    tok = source.token("agent", "agent-a", owner=owner)
+    _fill_addresses(source, tok, 1)
+    old = register(source, tok)["session_id"]
+    _free_slots(source)
+    moved = register(source, tok, session_id=old)
+    successor = moved["session_id"]
+    pinned = source.token("agent", "agent-a", owner=owner, session=successor)
+
+    # Omitted or matching id: its own row, re-registered in place.
+    epoch = moved["epoch"]
+    for arguments in ({}, {"session_id": successor}):
+        got = register(source, pinned, **arguments)
+        assert got["session_id"] == successor and got["moved_from"] == ""
+        assert got["epoch"] == epoch + 1
+        epoch = got["epoch"]
+    # The old address is refused before any row is read, so the moved row's
+    # guard is never reached by this token, and nothing changes.
+    before = source.net._get_session(successor)
+    assert "only act for its own session" in source.err(
+        pinned, "register_agent_session", session_id=old
+    )
+    after = source.net._get_session(successor)
+    assert (after["lease_sha256"], after["epoch"]) == (before["lease_sha256"], before["epoch"])
+    assert source.net._get_session(old)["moved_to"] == successor
+    assert _live_rows(source, "agent-a") == [successor]
