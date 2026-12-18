@@ -204,7 +204,7 @@ function record<T>(
   return out
 }
 
-export function loadPrefs(): AgentsPrefs {
+function storedPrefs(): AgentsPrefs {
   try {
     const raw = window.localStorage.getItem(PREFS_KEY)
     if (!raw) return EMPTY_PREFS
@@ -220,11 +220,31 @@ export function loadPrefs(): AgentsPrefs {
   }
 }
 
-export function savePrefs(prefs: AgentsPrefs): boolean {
+// When local storage is blocked or full, keep just the outstanding IDs on
+// this history entry. Preserve React Router's state and leave the URL alone.
+export function loadPrefs(): AgentsPrefs {
+  const prefs = storedPrefs()
+  const fallback = window.history.state?.[PREFS_KEY]
+  return fallback
+    ? {
+        ...prefs,
+        starts: record(fallback, (v): v is string => typeof v === "string"),
+      }
+    : prefs
+}
+
+export function savePrefs(prefs: AgentsPrefs): void {
+  const state = { ...window.history.state }
   try {
     window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs))
-    return true
+    if (!(PREFS_KEY in state)) return
+    delete state[PREFS_KEY]
   } catch {
-    return false
+    state[PREFS_KEY] = prefs.starts
+  }
+  try {
+    window.history.replaceState(state, "")
+  } catch {
+    // Even without either persistence mechanism, track the key in memory.
   }
 }

@@ -464,61 +464,131 @@ describe("AgentsPage", () => {
     ).toBe("")
   })
 
-  it("recovers an accepted start after a dropped reply and reload without another launch", async () => {
-    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
-      directory({ workstations: [MINE] })
-    )
-    const launches = new Set<string>()
-    let saved = ""
+  it("keeps checking after a 404 and highlights the late launch without another Send", async () => {
+    const list = vi
+      .spyOn(agentsApi, "listAgents")
+      .mockResolvedValue(directory({ workstations: [MINE] }))
     const post = vi
       .spyOn(agentsApi, "startSession")
-      .mockImplementation(async (_, body) => {
-        saved = window.localStorage.getItem("kory-source.agents.v1")!
-        launches.add(body.request_id)
-        throw new Error("reply dropped")
-      })
+      .mockRejectedValue(new Error("reply lost"))
     const poll = vi
       .spyOn(agentsApi, "getStart")
-      .mockRejectedValueOnce(new Error("offline"))
-      .mockImplementation(async (id) => {
-        const [key] = launches
-        if (id !== "client:" + key && id !== "r-1") throw new Error("wrong key")
-        return start({ request_id: key, status: "claimed", claimed_at: NOW })
-      })
+      .mockRejectedValueOnce(new Error("API error 404: missing"))
+      .mockResolvedValue(start({ status: "claimed", claimed_at: NOW }))
     page()
     fireEvent.click(
       await screen.findByRole("button", { name: "Start a session on devbox" })
     )
-    const box = (await screen.findByLabelText(
-      "First message"
-    )) as HTMLTextAreaElement
-    fireEvent.change(box, { target: { value: "Private draft" } })
+    fireEvent.change(await screen.findByLabelText("First message"), {
+      target: { value: "Delayed work" },
+    })
     fireEvent.click(screen.getByRole("button", { name: "Send" }))
-    const [key] = launches
-    expect(JSON.parse(saved).starts["w-mine"]).toBe("client:" + key)
-    expect(saved).not.toContain("Private draft")
-    await waitFor(() => expect(poll).toHaveBeenCalledWith("client:" + key))
-    expect(box.value).toBe("Private draft")
-    expect(box.disabled).toBe(true)
-    cleanup()
-    page()
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Start a session on devbox" })
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "no record"
     )
-    await screen.findByText(/Starting. The workstation is launching/)
-    const retry = screen.getByRole("button", { name: "Starting…" })
-    expect(retry.hasAttribute("disabled")).toBe(true)
-    fireEvent.click(retry)
-    poll.mockResolvedValue(
-      start({ request_id: key, status: "started", session_id: "s-new" })
+    const key = "client:" + post.mock.calls[0][1].request_id
+    await screen.findByText(
+      /Starting. The workstation is launching/,
+      {},
+      { timeout: 3000 }
     )
+    expect(poll.mock.calls.slice(0, 2)).toEqual([[key], [key]])
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(
+      screen.getByRole("button", { name: "Starting…" }).hasAttribute("disabled")
+    ).toBe(true)
+    list.mockResolvedValue(
+      directory({
+        workstations: [MINE],
+        items: [
+          session({
+            id: "s-late",
+            workstation_id: MINE.id,
+            task: "Delayed work",
+          }),
+        ],
+      })
+    )
+    poll.mockResolvedValue(start({ status: "started", session_id: "s-late" }))
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), {
       timeout: 3000,
     })
-    expect(poll).toHaveBeenCalledWith("r-1")
+    const rows = await screen.findAllByText("Delayed work")
+    expect(rows).toHaveLength(1)
+    expect(rows[0].closest("button")?.getAttribute("data-highlight")).toBe(
+      "true"
+    )
     expect(post).toHaveBeenCalledTimes(1)
-    expect(launches.size).toBe(1)
   })
+
+  it.each([false, true])(
+    "recovers a dropped reply after reload with local storage blocked=%s",
+    async (blocked) => {
+      if (blocked) {
+        vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+          throw new Error("storage blocked")
+        })
+      }
+      vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+        directory({ workstations: [MINE] })
+      )
+      const launches = new Set<string>()
+      let saved = ""
+      const post = vi
+        .spyOn(agentsApi, "startSession")
+        .mockImplementation(async (_, body) => {
+          saved = blocked
+            ? JSON.stringify({
+                starts: window.history.state?.["kory-source.agents.v1"],
+              })
+            : window.localStorage.getItem("kory-source.agents.v1")!
+          launches.add(body.request_id)
+          throw new Error("reply dropped")
+        })
+      const poll = vi
+        .spyOn(agentsApi, "getStart")
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockImplementation(async (id) => {
+          const [key] = launches
+          if (id !== "client:" + key && id !== "r-1")
+            throw new Error("wrong key")
+          return start({ request_id: key, status: "claimed", claimed_at: NOW })
+        })
+      page()
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Start a session on devbox" })
+      )
+      const box = (await screen.findByLabelText(
+        "First message"
+      )) as HTMLTextAreaElement
+      fireEvent.change(box, { target: { value: "Private draft" } })
+      fireEvent.click(screen.getByRole("button", { name: "Send" }))
+      const [key] = launches
+      expect(JSON.parse(saved).starts["w-mine"]).toBe("client:" + key)
+      expect(saved).not.toContain("Private draft")
+      await waitFor(() => expect(poll).toHaveBeenCalledWith("client:" + key))
+      expect(box.value).toBe("Private draft")
+      expect(box.disabled).toBe(true)
+      cleanup()
+      page()
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Start a session on devbox" })
+      )
+      await screen.findByText(/Starting. The workstation is launching/)
+      const retry = screen.getByRole("button", { name: "Starting…" })
+      expect(retry.hasAttribute("disabled")).toBe(true)
+      fireEvent.click(retry)
+      poll.mockResolvedValue(
+        start({ request_id: key, status: "started", session_id: "s-new" })
+      )
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), {
+        timeout: 3000,
+      })
+      expect(poll).toHaveBeenCalledWith("r-1")
+      expect(post).toHaveBeenCalledTimes(1)
+      expect(launches.size).toBe(1)
+    }
+  )
 
   it("keeps the draft on an error and retries an unknown outcome under the same key", async () => {
     vi.spyOn(agentsApi, "listAgents").mockResolvedValue(

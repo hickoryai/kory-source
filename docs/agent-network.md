@@ -435,7 +435,13 @@ Each registered workstation is an expandable bar with its name, owner,
 status, agent count and a separate `+`. Unverified names and "Unknown
 workstation" follow. The signed-in person's own groups start open. Which
 groups are open and the owner and workstation filters are saved in the
-browser, as is the id of a start still in flight, so a reload reconciles the
-same request. `+` is off, with the reason, for anyone but the owner and
+browser. Before sending, the page saves the request ID without the message.
+If local storage is unavailable, the current browser history entry holds
+the ID for reloads. If both writes fail, the page still tracks the request
+in memory until navigation or reload. A lookup that finds no record yet
+keeps polling because the original submission may still arrive. A retry
+uses the same key.
+
+`+` is off, with the reason, for anyone but the owner and
 administrators, for a workstation that is not connected, and for unverified
 groups. An agent opens in a dialog at `/agents/{session_id}`.

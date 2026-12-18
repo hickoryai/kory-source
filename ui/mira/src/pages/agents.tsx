@@ -863,7 +863,7 @@ export function AgentsPage() {
   // Track a client key before POST, then the server ID once known. A
   // missing client key may be retried, but only under that same key.
   const tracked = useRef(prefs.starts)
-  const checking = useRef(new Set<string>())
+  const checking = useRef(new Map<string, symbol>())
   const [retryable, setRetryable] = useState<Record<string, boolean>>({})
   const draftsRef = useRef(drafts)
   useEffect(() => {
@@ -920,6 +920,7 @@ export function AgentsPage() {
         status === "claimed" ||
         status === "unconfirmed"
       ) {
+        setRetryable((r) => without(r, workstationId))
         tracked.current = { ...tracked.current, [workstationId]: request.id }
         setRequests((r) => ({ ...r, [workstationId]: request }))
         setPrefs((p) =>
@@ -965,16 +966,19 @@ export function AgentsPage() {
     (workstationId: string, id: string) => {
       if (checking.current.has(id) || tracked.current[workstationId] !== id)
         return
-      checking.current.add(id)
+      const token = Symbol()
+      checking.current.set(id, token)
+      const current = () =>
+        checking.current.get(id) === token &&
+        tracked.current[workstationId] === id
       agentsApi
         .getStart(id)
         .then((request) => {
           // Ignore late replies after explicit dismissal or a new start.
-          if (tracked.current[workstationId] === id)
-            settle(workstationId, request)
+          if (current()) settle(workstationId, request)
         })
         .catch((e: unknown) => {
-          if (tracked.current[workstationId] !== id) return
+          if (!current()) return
           if (apiErrorDetail(e).status === 404) {
             if (!id.startsWith("client:")) {
               forget(workstationId)
@@ -985,7 +989,7 @@ export function AgentsPage() {
             setStartErrors((errors) => ({
               ...errors,
               [workstationId]:
-                "Source has no record of this start yet. You can retry the same request. It will not start twice.",
+                "Source has no record of this start yet. We’ll keep checking. You can retry the same request. It will not start twice.",
             }))
           } else {
             setStartErrors((errors) => ({
@@ -995,7 +999,9 @@ export function AgentsPage() {
             }))
           }
         })
-        .finally(() => checking.current.delete(id))
+        .finally(() => {
+          if (checking.current.get(id) === token) checking.current.delete(id)
+        })
     },
     [forget, settle]
   )
@@ -1014,7 +1020,7 @@ export function AgentsPage() {
   useInterval(() => {
     ticks.current += 1
     for (const [workstationId, id] of Object.entries(prefs.starts)) {
-      if (sending[workstationId] || retryable[workstationId]) continue
+      if (sending[workstationId]) continue
       if (
         requests[workstationId]?.status === "unconfirmed" &&
         ticks.current % 5
@@ -1031,14 +1037,10 @@ export function AgentsPage() {
       const id = previous ?? `client:${newMessageId()}`
       const starts = { ...tracked.current, [workstationId]: id }
       // A React effect could run after navigation or a lost reply.
-      if (!savePrefs({ ...prefs, starts })) {
-        setStartErrors((errors) => ({
-          ...errors,
-          [workstationId]:
-            "Could not save the request ID. Enable browser storage before starting a session.",
-        }))
-        return
-      }
+      savePrefs({ ...prefs, starts })
+      // A retry supersedes any concurrent lookup of the same key. A late
+      // 404 must not re-enable Send while this POST is in progress.
+      checking.current.delete(id)
       tracked.current = starts
       setPrefs((p) => ({ ...p, starts }))
       setRetryable((r) => without(r, workstationId))
