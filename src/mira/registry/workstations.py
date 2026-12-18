@@ -269,9 +269,6 @@ class Workstations:
 
     def public_request(self, row: dict) -> dict:
         """A start request as its requester sees it. Never the message."""
-        session_id = row["session_id"]
-        if not session_id and row["status"] in ("claimed", "unconfirmed"):
-            session_id = self._launched_session(row)
         return {
             "id": row["id"],
             "request_id": row["client_request_id"],
@@ -281,21 +278,20 @@ class Workstations:
             "status": row["status"],
             "code": row["code"],
             "reason": row["reason"],
-            "session_id": session_id,
+            "session_id": row["session_id"],
             "created_at": row["created_at"],
             "claimed_at": row["claimed_at"],
             "finished_at": row["finished_at"],
             "expires_at": row["expires_at"],
         }
 
-    def _launched_session(self, request: dict) -> str:
-        """A live session that registered as this request's launch, if any."""
-        rows = self.db.execute(
-            "SELECT id FROM registry_agent_sessions WHERE launch_request = ? "
-            "AND workstation_id = ? AND status = 'live' AND expires_at > ? ORDER BY id LIMIT 1",
-            (request["id"], request["workstation_id"], self.clock()),
+    def bind_launch(self, request_id: str, session_id: str) -> None:
+        """Pin the first successful registration under the session write lock."""
+        self.db.execute(
+            "UPDATE registry_workstation_starts SET session_id = ? "
+            "WHERE id = ? AND session_id = '' AND status IN ('claimed', 'unconfirmed')",
+            (session_id, request_id),
         )
-        return str(rows[0][0]) if rows else ""
 
     # ── audit ─────────────────────────────────────────────────────────
 
@@ -545,9 +541,10 @@ class Workstations:
     def stream_poll(self, workstation_id: str, connection_id: str, exclude: set[str]) -> dict:
         """One stream step: is the connection current, and what is waiting for it.
 
-        Reads only. A request is offered without its message, which the
+        A request is offered without its message, which the
         workstation gets when its claim is accepted.
         """
+        self.expire_stale()
         row = self._current(workstation_id, connection_id)
         now = self.clock()
         offers = []
@@ -606,7 +603,7 @@ class Workstations:
             return ""
         return row["id"]
 
-    def verified_launch(self, request_id: Any, workstation_id: str) -> str:
+    def verified_launch(self, request_id: Any, workstation_id: str, session_id: str) -> str:
         """The start request a session says launched it, if that workstation claimed it."""
         if not workstation_id or not isinstance(request_id, str) or not request_id.strip():
             return ""
@@ -614,6 +611,7 @@ class Workstations:
         if (
             request is None
             or request["workstation_id"] != workstation_id
+            or request["session_id"] not in ("", session_id)
             or request["status"] not in ("claimed", "unconfirmed", "started", "partial")
         ):
             return ""
@@ -670,6 +668,7 @@ class Workstations:
         event: str = "",
     ) -> None:
         """Under the lock: settle a request, clear its message and audit it."""
+        session_id = request["session_id"] or session_id
         now = self.clock()
         self.db.execute(
             "UPDATE registry_workstation_starts SET status = ?, code = ?, reason = ?, "
@@ -913,6 +912,12 @@ class Workstations:
 
         if not isinstance(request_id, str):
             return refuse("unknown_request", "request_id must be a string")
+        # Dashboard I/O must not stall all network writes. Re-read the
+        # connection and request under the lock after taking this snapshot.
+        try:
+            admins = self.admins()
+        except Exception:
+            raise RegistryError("cannot check administrator access; retry the claim") from None
         with self.net._locked():
             row = self._current(workstation_id, connection_id)
             now = self.clock()
@@ -931,7 +936,7 @@ class Workstations:
                     return refuse("expired", "this start request expired")
                 requester = request["requester"]
                 members = self.net.members()
-                is_admin = requester in self.admins()
+                is_admin = requester in admins
                 if not (
                     (is_admin or requester in members)
                     and self._may_start(row, requester, is_admin, members)
@@ -983,6 +988,14 @@ class Workstations:
             if request is None or request["workstation_id"] != workstation_id:
                 raise RegistryError("no such start request for this workstation")
             if request["status"] in ("claimed", "unconfirmed"):
+                if request["session_id"] and session_id != request["session_id"]:
+                    raise RegistryError("outcome does not match the registered session")
+                if request["message"] and request["message"].strip() in reason:
+                    raise RegistryError("outcome reason must not include the first message")
+                if not request["message"]:
+                    # Late outcomes arrive after the prompt has been erased;
+                    # there is no longer a safe way to check free text.
+                    reason = ""
                 self._finish(request, outcome, code=code, reason=reason, session_id=session_id)
             elif request["status"] not in OUTCOMES:
                 raise RegistryError("this start request was not claimed")

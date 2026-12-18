@@ -372,7 +372,9 @@ outcome frame is delayed.
    its own repository and capacity, then sends `claim`.
 3. Source checks the requester's right again. On `ok: true` the request is
    `claimed` and the workstation has the message. It starts one session and
-   submits the message through its normal session path.
+   submits the message through its normal session path. If Source cannot
+   check admin access, it returns an error frame and leaves the request
+   pending. Retry the same claim before its deadline.
 4. The workstation sends `outcome`:
    - `started` with `session_id`, the address the session registered;
    - `partial` with `session_id` when the session exists but the first
@@ -380,7 +382,8 @@ outcome frame is delayed.
    - `failed` when no session exists, with a `code` such as
      `repository_unavailable`, `capacity_exhausted` or `launch_failed` (the
      default), and an optional `reason` of at most 500 characters. Never put
-     the message in `reason`.
+     the message in `reason`. Source rejects a reason containing the prompt
+     and drops free text from late outcomes after the prompt is erased.
 
 Guarantees and limits:
 
@@ -397,6 +400,9 @@ Guarantees and limits:
   instead of starting another. After 15 minutes without an outcome the request
   is `unconfirmed` (code `not_confirmed`). Source never sends it again; a later
   outcome is still recorded.
+- **Session identity.** The first session to register or renew with a valid
+  launch request binds its address to that request. An outcome must agree
+  with this address. An outcome may also arrive before registration.
 - **The first outcome is kept.** A repeated or contrary outcome returns the
   stored one.
 - **The message** is stored only until the request finishes, is never logged,
@@ -438,9 +444,11 @@ groups are open and the owner and workstation filters are saved in the
 browser. Before sending, the page saves the request ID without the message.
 If local storage is unavailable, the current browser history entry holds
 the ID for reloads. If both writes fail, the page still tracks the request
-in memory until navigation or reload. A lookup that finds no record yet
+in memory across dashboard routes until the dashboard unmounts or reloads. A lookup that finds no record yet
 keeps polling because the original submission may still arrive. A retry
-uses the same key.
+uses the same key and original payload. Once the draft is gone, the page
+can check the request but cannot resend it. A key conflict stays visible
+until dismissed and never opens the unrelated session.
 
 `+` is off, with the reason, for anyone but the owner and
 administrators, for a workstation that is not connected, and for unverified

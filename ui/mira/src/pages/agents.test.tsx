@@ -760,19 +760,22 @@ describe("AgentsPage", () => {
     )
     expect(box.value).toBe("Fix the importer")
 
-    fireEvent.change(box, { target: { value: "Edited draft" } })
+    expect(box.disabled).toBe(true)
+    expect(
+      within(dialog).getByLabelText("Repository").hasAttribute("disabled")
+    ).toBe(true)
     fireEvent.click(within(dialog).getByRole("button", { name: "Send" }))
     await waitFor(() => expect(post).toHaveBeenCalledTimes(2))
     // The lost reply is retried under the same key, so Source reconciles it.
-    expect(post.mock.calls[1][1].request_id).toBe(
-      post.mock.calls[0][1].request_id
-    )
+    expect(post.mock.calls[1][1]).toEqual(post.mock.calls[0][1])
     await waitFor(() =>
       expect(within(dialog).getByRole("alert").textContent).toContain(
         "no free session slot"
       )
     )
-    expect(box.value).toBe("Edited draft")
+    expect(box.value).toBe("Fix the importer")
+    expect(box.disabled).toBe(false)
+    fireEvent.change(box, { target: { value: "Edited draft" } })
 
     // A refusal created nothing, so the next Send is a new request.
     fireEvent.click(within(dialog).getByRole("button", { name: "Send" }))
@@ -877,6 +880,76 @@ describe("AgentsPage", () => {
         .hasAttribute("disabled")
     ).toBe(false)
     expect(post).not.toHaveBeenCalled()
+  })
+
+  it("keeps a conflicting request locked until dismissed without adopting its session", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE] })
+    )
+    const poll = vi
+      .spyOn(agentsApi, "getStart")
+      .mockResolvedValue(start({ status: "partial", session_id: "wrong" }))
+    const post = vi
+      .spyOn(agentsApi, "startSession")
+      .mockRejectedValue(
+        new Error(
+          'API error 409: {"detail":{"code":"request_id_reused","message":"different"}}'
+        )
+      )
+    page()
+    const launch = { name: "Start a session on devbox" }
+    fireEvent.click(await screen.findByRole("button", launch))
+    const box = (await screen.findByLabelText(
+      "First message"
+    )) as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: "My draft" } })
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    await screen.findByText(/already used for a different repository/)
+    expect(box.value).toBe("My draft")
+    expect(box.disabled).toBe(true)
+    expect(
+      screen.getByRole("button", { name: "Send" }).hasAttribute("disabled")
+    ).toBe(true)
+    cleanup()
+    page()
+    fireEvent.click(await screen.findByRole("button", launch))
+    await screen.findByText(/already used for a different repository/)
+    expect(screen.getByTestId("where").textContent).toBe("/agents")
+    expect(poll).not.toHaveBeenCalled()
+    expect(post).toHaveBeenCalledTimes(1)
+    fireEvent.click(
+      screen.getByRole("button", { name: "Dismiss this request" })
+    )
+    expect(
+      screen.getByLabelText("First message").hasAttribute("disabled")
+    ).toBe(false)
+  })
+
+  it("explains a missing first message after reloading a partial start", async () => {
+    const agent = session({ task: "New work", workstation_id: MINE.id })
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE], items: [agent] })
+    )
+    vi.spyOn(agentsApi, "getAgent").mockResolvedValue({
+      ...agent,
+      access: "owner",
+      messages: [],
+    } as AgentDetail)
+    vi.spyOn(agentsApi, "getStart").mockResolvedValue(
+      start({ status: "partial", session_id: agent.id })
+    )
+    window.localStorage.setItem(
+      "kory-source.agents.v1",
+      JSON.stringify({ starts: { [MINE.id]: "r-1" } })
+    )
+    page()
+    const dialog = await screen.findByRole("dialog", { name: "New work" })
+    expect(dialog.textContent).toContain("Enter the message again")
+    expect(dialog.textContent).not.toContain("ready to send")
+    expect(
+      (within(dialog).getByLabelText("Message to agent") as HTMLTextAreaElement)
+        .value
+    ).toBe("")
   })
 
   it("opens a partly started session with its undelivered message ready to send", async () => {

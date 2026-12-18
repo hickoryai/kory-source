@@ -6,8 +6,11 @@ as ``test_agent_network`` does.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
@@ -486,6 +489,23 @@ def test_an_owner_starts_a_session_and_the_prompt_is_never_logged(source, people
             workstation_association=association,
             launch_request=offer["id"],
         )
+        second = register(
+            source,
+            agent,
+            session_id="a-session",
+            workstation_association=association,
+            launch_request=offer["id"],
+        )
+        assert second["launch_request"] == ""
+        ws.send_json(
+            {
+                "type": "outcome",
+                "request_id": offer["id"],
+                "outcome": "started",
+                "session_id": "a-session",
+            }
+        )
+        assert "does not match" in frames_until(ws, "error")["error"]
         assert launched["launch_request"] == offer["id"]
         assert start_status(people["owner"], request["id"]).json()["session_id"] == "launched"
 
@@ -769,6 +789,16 @@ def test_a_workstation_reports_a_failed_launch_with_a_code(source, people):
         request = submit(people["owner"], box).json()
         frames_until(ws, "start_request")
         claim(ws, request["id"])
+        ws.send_json(
+            {
+                "type": "outcome",
+                "request_id": request["id"],
+                "outcome": "failed",
+                "reason": "echo: " + PROMPT,
+            }
+        )
+        assert PROMPT not in frames_until(ws, "error")["error"]
+        assert start_status(people["owner"], request["id"]).json()["status"] == "claimed"
         # Another workstation cannot claim or settle this one's request.
         with open_box(source, box_token(source, OTHER, "relay-2"), other_box) as intruder:
             ready(intruder)
@@ -805,3 +835,82 @@ def test_the_tool_is_listed_and_existing_registrations_need_no_new_field(source)
     row = source.ok(tok, "find_agent_sessions")["items"][0]
     assert (row["workstation"], row["workstation_id"]) == ("devbox", "")
     assert "register_workstation" in workstations.TOOL_NAMES
+
+
+def test_cancel_during_connect_disconnects_the_committed_connection(source, monkeypatch):
+    tok = box_token(source)
+    box = register_box(source, tok)
+    service = source.net.workstations
+    original = service.connect
+    committed = threading.Event()
+    release = threading.Event()
+
+    def connect(*args):
+        opened = original(*args)
+        committed.set()
+        assert release.wait(5)
+        return opened
+
+    monkeypatch.setattr(service, "connect", connect)
+    ws = AsyncMock()
+    ws.headers = {
+        "authorization": f"Bearer {tok}",
+        "x-kory-workstation": box["workstation_id"],
+        "x-kory-workstation-secret": box["secret"],
+    }
+
+    async def cancel():
+        task = asyncio.create_task(workstation_stream.workstation_stream(ws))
+        try:
+            assert await asyncio.to_thread(committed.wait, 5)
+            task.cancel()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel())
+    assert not service._get(box["workstation_id"])["connection_id"]
+
+
+def test_admin_lookup_failure_leaves_the_stream_and_pending_requests_intact(source, people):
+    tok = box_token(source)
+    box = register_box(source, tok)
+    service = source.net.workstations
+
+    def unavailable():
+        raise RuntimeError("database unavailable")
+
+    with open_box(source, tok, box) as ws:
+        ready(ws)
+        checkin(ws)
+        ids = [
+            submit(people["owner"], box, request_id=key).json()["id"] for key in ("first", "second")
+        ]
+        service.admins = unavailable
+        ws.send_json({"type": "claim", "request_id": ids[0]})
+        assert "retry" in frames_until(ws, "error")["error"]
+        assert all(service._get_request(i)["status"] == "pending" for i in ids)
+        wire_admins(source)
+        for i in ids:
+            assert claim(ws, i)["ok"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_claim_expires_without_a_browser(source, people, stream):
+    tok = box_token(source)
+    box = register_box(source, tok)
+    service = source.net.workstations
+    with open_box(source, tok, box) as ws:
+        ready(ws)
+        checkin(ws)
+        rid = submit(people["owner"], box).json()["id"]
+        assert claim(ws, rid)["ok"]
+        if stream:
+            source.clock.now += UNCONFIRMED_AFTER_SECONDS + 1
+            eventually(lambda: service._get_request(rid)["status"] == "unconfirmed")
+    if not stream:
+        source.clock.now += UNCONFIRMED_AFTER_SECONDS + 1
+        source.net.expire_stale()
+    row = service._get_request(rid)
+    assert (row["status"], row["message"]) == ("unconfirmed", "")

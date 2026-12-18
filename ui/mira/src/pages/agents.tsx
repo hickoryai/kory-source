@@ -439,8 +439,10 @@ function focused(): HTMLElement | null {
 
 // Hand focus back to what opened a dialog, if it is still on the page.
 function giveBack(e: Event, opener: { current: HTMLElement | null }) {
-  e.preventDefault()
-  if (opener.current?.isConnected) opener.current.focus()
+  if (opener.current?.isConnected) {
+    e.preventDefault()
+    opener.current.focus()
+  }
   opener.current = null
 }
 
@@ -471,6 +473,8 @@ function StartDialog({
   request,
   error,
   sending,
+  locked,
+  conflict,
   now,
   onDraft,
   onSend,
@@ -483,6 +487,8 @@ function StartDialog({
   request: StartRequest | undefined
   error: string | undefined
   sending: boolean
+  locked: boolean
+  conflict: boolean
   now: number
   onDraft: (draft: Draft) => void
   onSend: (draft: Draft) => void
@@ -490,7 +496,9 @@ function StartDialog({
   onClose: () => void
   onCloseAutoFocus: (event: Event) => void
 }) {
-  const repository = chosenRepository(workstation, draft)
+  const repository = locked
+    ? request?.repository || draft.repository
+    : chosenRepository(workstation, draft)
   const busy = sending || inFlight(request)
   const phase = request ? startPhase(request, now) : null
   const blocked = workstation.can_start
@@ -505,6 +513,7 @@ function StartDialog({
   const full = workstation.capacity?.free === 0
   const ready =
     !busy &&
+    !conflict &&
     !blocked &&
     !full &&
     phase !== "unconfirmed" &&
@@ -535,7 +544,7 @@ function StartDialog({
             <Select
               value={repository}
               onValueChange={(v) => onDraft({ ...draft, repository: v })}
-              disabled={busy || workstation.repositories.length === 0}
+              disabled={locked || workstation.repositories.length === 0}
             >
               <SelectTrigger
                 id="start-repository"
@@ -580,7 +589,7 @@ function StartDialog({
               value={draft.message}
               onChange={(e) => onDraft({ ...draft, message: e.target.value })}
               placeholder="What should the new session work on?"
-              disabled={busy}
+              disabled={locked}
               maxLength={MAX_MESSAGE}
               required
               className="min-h-28"
@@ -618,7 +627,9 @@ function StartDialog({
             )}
           </div>
           <DialogFooter>
-            {phase === "unconfirmed" && (
+            {(phase === "unconfirmed" ||
+              conflict ||
+              (locked && !busy && !draft.message)) && (
               <Button type="button" variant="outline" onClick={onDismiss}>
                 Dismiss this request
               </Button>
@@ -896,10 +907,8 @@ export function AgentsPage() {
   const tracked = useRef(prefs.starts)
   const checking = useRef(new Map<string, symbol>())
   const [retryable, setRetryable] = useState<Record<string, boolean>>({})
-  const draftsRef = useRef(drafts)
-  useEffect(() => {
-    draftsRef.current = drafts
-  }, [drafts])
+  // An immutable payload for same-key retries. Never persist prompt text.
+  const submitted = useRef(new Map<string, Draft>())
 
   const load = useCallback(() => {
     agentsApi
@@ -935,6 +944,7 @@ export function AgentsPage() {
   )
 
   const forget = useCallback((workstationId: string) => {
+    submitted.current.delete(workstationId)
     tracked.current = without(tracked.current, workstationId)
     setRetryable((r) => without(r, workstationId))
     setRequests((r) => without(r, workstationId))
@@ -961,9 +971,9 @@ export function AgentsPage() {
         )
         return
       }
+      const message = submitted.current.get(workstationId)?.message ?? ""
       forget(workstationId)
       if (status === "started" || status === "partial") {
-        const message = draftsRef.current[workstationId]?.message ?? ""
         setDrafts((d) => without(d, workstationId))
         setDialogFor((d) => (d === workstationId ? null : d))
         setPrefs((p) => ({
@@ -976,7 +986,9 @@ export function AgentsPage() {
           // The session exists, so sending again would start a second one.
           // Open it with the message ready to send instead.
           setNotice(
-            "The session started, but its first message was not delivered. The message is ready to send in the agent's dialog."
+            message
+              ? "The session started, but its first message was not delivered. The message is ready to send in the agent's dialog."
+              : "The session started, but its first message was not delivered. Enter the message again in the agent's dialog."
           )
           setPrefill({ id: request.session_id, body: message })
           pick(request.session_id)
@@ -995,7 +1007,11 @@ export function AgentsPage() {
 
   const check = useCallback(
     (workstationId: string, id: string) => {
-      if (checking.current.has(id) || tracked.current[workstationId] !== id)
+      if (
+        id.startsWith("conflict:") ||
+        checking.current.has(id) ||
+        tracked.current[workstationId] !== id
+      )
         return
       const token = Symbol()
       checking.current.set(id, token)
@@ -1019,8 +1035,9 @@ export function AgentsPage() {
             setRetryable((r) => ({ ...r, [workstationId]: true }))
             setStartErrors((errors) => ({
               ...errors,
-              [workstationId]:
-                "Source has no record of this start yet. We’ll keep checking. You can retry the same request. It will not start twice.",
+              [workstationId]: submitted.current.has(workstationId)
+                ? "Source has no record of this start yet. We’ll keep checking. You can retry the same request. It will not start twice."
+                : "Source has no record of this start yet. We’ll keep checking. Your draft was not saved. The original request may still arrive, so check the workstation before dismissing it.",
             }))
           } else {
             setStartErrors((errors) => ({
@@ -1065,6 +1082,11 @@ export function AgentsPage() {
     async (workstationId: string, draft: Draft) => {
       const previous = tracked.current[workstationId]
       if (previous && !retryable[workstationId]) return
+      const payload = previous
+        ? submitted.current.get(workstationId)
+        : { ...draft, message: draft.message.trim() }
+      if (!payload) return
+      submitted.current.set(workstationId, payload)
       const id = previous ?? `client:${newMessageId()}`
       const starts = { ...tracked.current, [workstationId]: id }
       // A React effect could run after navigation or a lost reply.
@@ -1082,19 +1104,28 @@ export function AgentsPage() {
       setStartErrors((e) => without(e, workstationId))
       try {
         const request = await agentsApi.startSession(workstationId, {
-          repository: draft.repository,
-          message: draft.message.trim(),
+          repository: payload.repository,
+          message: payload.message,
           request_id: id.slice("client:".length),
         })
-        settle(workstationId, request)
+        if (tracked.current[workstationId] === id)
+          settle(workstationId, request)
       } catch (e) {
+        if (tracked.current[workstationId] !== id) return
         const detail = apiErrorDetail(e)
-        if (
-          detail.status >= 400 &&
-          detail.status < 500 &&
-          detail.code !== "request_id_reused"
-        ) {
-          forget(workstationId)
+        if (detail.status >= 400 && detail.status < 500) {
+          if (detail.code === "request_id_reused") {
+            // This key identifies a different payload. Never adopt its session
+            // or prefill our draft, including after a refresh.
+            const conflict = "conflict:" + id
+            tracked.current = { ...tracked.current, [workstationId]: conflict }
+            setPrefs((p) => ({
+              ...p,
+              starts: { ...p.starts, [workstationId]: conflict },
+            }))
+          } else {
+            forget(workstationId)
+          }
           setStartErrors((errors) => ({
             ...errors,
             [workstationId]: startErrorText(detail.code, detail.message),
@@ -1267,9 +1298,16 @@ export function AgentsPage() {
           workstation={dialogWorkstation}
           draft={drafts[dialogFor] ?? EMPTY_DRAFT}
           request={requests[dialogFor]}
-          error={startErrors[dialogFor]}
+          locked={Boolean(prefs.starts[dialogFor])}
+          conflict={Boolean(prefs.starts[dialogFor]?.startsWith("conflict:"))}
+          error={
+            prefs.starts[dialogFor]?.startsWith("conflict:")
+              ? startErrorText("request_id_reused", "")
+              : startErrors[dialogFor]
+          }
           sending={Boolean(
             prefs.starts[dialogFor] &&
+            !prefs.starts[dialogFor].startsWith("conflict:") &&
             !requests[dialogFor] &&
             !retryable[dialogFor]
           )}

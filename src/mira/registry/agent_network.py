@@ -417,6 +417,7 @@ class AgentNetwork:
 
     def expire_stale(self) -> None:
         """End sessions past their renewal deadline and expire undeliverable messages."""
+        self.workstations.expire_stale()
         now = self.clock()
         with self._locked():
             self.db.execute(
@@ -509,7 +510,9 @@ class AgentNetwork:
             workstation_id = self.workstations.verified_workstation(
                 args.get("workstation_association")
             )
-            launch = self.workstations.verified_launch(args.get("launch_request"), workstation_id)
+            launch = self.workstations.verified_launch(
+                args.get("launch_request"), workstation_id, address
+            )
             platform = bind_endpoint(
                 meta["repo"],
                 _text(args, "repo_platform")
@@ -599,6 +602,8 @@ class AgentNetwork:
                         address,
                     ),
                 )
+            if launch:
+                self.workstations.bind_launch(launch, address)
         # A connection holding the old lease must notice at once.
         self.notifier.notify(address)
         return {
@@ -659,10 +664,12 @@ class AgentNetwork:
             launch = row["launch_request"]
             if "launch_request" in args or workstation_id != row["workstation_id"]:
                 launch = self.workstations.verified_launch(
-                    args.get("launch_request", launch), workstation_id
+                    args.get("launch_request", launch), workstation_id, row["id"]
                 )
                 changes["launch_request"] = launch
             expires = self._extend(row, changes)
+            if launch and "launch_request" in changes:
+                self.workstations.bind_launch(launch, row["id"])
         return {
             "session_id": row["id"],
             "epoch": int(row["epoch"]),

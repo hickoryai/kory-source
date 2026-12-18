@@ -47,6 +47,7 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from anyio import CancelScope
@@ -59,6 +60,7 @@ from mira.registry.workstations import (
     CHECKIN_INTERVAL_SECONDS,
     INACTIVE_AFTER_SECONDS,
     ConnectionReplaced,
+    Workstations,
     notify_key,
 )
 
@@ -126,21 +128,43 @@ async def workstation_stream(ws: WebSocket) -> None:
             await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=SEND_TIMEOUT_SECONDS)
 
     await ws.accept()
+    # Cancelling an asyncio waiter cannot stop a thread that is already
+    # committing the connection. Keep its result for the matching disconnect.
+    connecting = asyncio.create_task(
+        asyncio.to_thread(service.connect, actor, workstation_id, secret)
+    )
     try:
-        # Keep the connection ID for cleanup if the client goes away during setup.
-        with CancelScope(shield=True):
-            opened = await asyncio.to_thread(service.connect, actor, workstation_id, secret)
-    except RegistryError as exc:
-        code, reason = CLOSE_FORBIDDEN, "forbidden"
         try:
-            await send({"type": "error", "error": str(exc), "code": reason})
-        except _TokenExpired:
-            code, reason = CLOSE_TOKEN_EXPIRED, "token expired"
-        except WebSocketDisconnect:
+            with CancelScope(shield=True):
+                opened = await asyncio.shield(connecting)
+        except RegistryError as exc:
+            code, reason = CLOSE_FORBIDDEN, "forbidden"
+            try:
+                await send({"type": "error", "error": str(exc), "code": reason})
+            except _TokenExpired:
+                code, reason = CLOSE_TOKEN_EXPIRED, "token expired"
+            except WebSocketDisconnect:
+                return
+            await close_with(code, reason)
             return
-        await close_with(code, reason)
-        return
+        close = await _serve(ws, service, opened, token_exp, send)
+    finally:
+        with CancelScope(shield=True), contextlib.suppress(RegistryError):
+            opened = await connecting
+            await asyncio.to_thread(
+                service.disconnect, opened["workstation_id"], opened["connection_id"]
+            )
+    if close is not None:
+        await close_with(*close)
 
+
+async def _serve(
+    ws: WebSocket,
+    service: Workstations,
+    opened: dict,
+    token_exp: float,
+    send: Callable[[dict], Awaitable[None]],
+) -> tuple[int, str] | None:
     workstation_id = opened["workstation_id"]
     connection_id = opened["connection_id"]
     notifier = service.net.notifier
@@ -276,11 +300,6 @@ async def workstation_stream(ws: WebSocket) -> None:
     finally:
         notifier.unsubscribe(notify_key(workstation_id), entry)
         reader.cancel()
-        # ASGI cancellation must not interrupt expiry of requests bound to this socket.
-        with CancelScope(shield=True):
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await reader
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(service.disconnect, workstation_id, connection_id)
-    if close is not None:
-        await close_with(*close)
+        with CancelScope(shield=True), contextlib.suppress(asyncio.CancelledError, Exception):
+            await reader
+    return close

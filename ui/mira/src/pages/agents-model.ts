@@ -130,6 +130,8 @@ const NOTHING_STARTED = "Nothing was started."
 /** The words for a refused submission or a request that ended without a session. */
 export function startErrorText(code: string, detail: string): string {
   switch (code) {
+    case "request_id_reused":
+      return "This request ID was already used for a different repository or message. This send did not change that request. Check the workstation before dismissing it."
     case "forbidden":
       return "Only the workstation's owner and Source admins can start a session here."
     case "workstation_offline":
