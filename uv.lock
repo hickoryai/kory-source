@@ -888,7 +888,7 @@ requires-dist = [
     { name = "boto3", marker = "extra == 'bedrock'", specifier = ">=1.35" },
     { name = "click", specifier = ">=8.1" },
     { name = "cryptography", marker = "extra == 'dev'", specifier = ">=42.0" },
-    { name = "ddtrace", marker = "extra == 'serve'", specifier = ">=4.17.3,<5" },
+    { name = "ddtrace", marker = "extra == 'serve'", specifier = "==4.17.3" },
     { name = "fastapi", marker = "extra == 'serve'", specifier = ">=0.110" },
     { name = "graphql-core", specifier = ">=3.2" },
     { name = "httpx", specifier = ">=0.27" },

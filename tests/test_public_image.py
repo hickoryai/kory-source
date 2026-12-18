@@ -3,6 +3,7 @@
 import io
 import json
 import tarfile
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -328,6 +329,13 @@ def test_upstream_exception_requires_exact_path_and_bytes(monkeypatch):
         io.BytesIO(data + b"changed"), "vendor/binary"
     )
     assert "organization-reference" in audit.scan_stream(io.BytesIO(data), "other/binary")
+
+
+def test_image_installs_the_reviewed_ddtrace_version():
+    # pip resolves the serve extra independently of uv.lock in the image.
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    assert "ddtrace==4.17.3" in project["optional-dependencies"]["serve"]
 
 
 def test_ddtrace_dns_exception_requires_path_digest_and_reviewed_strings(tmp_path, monkeypatch):

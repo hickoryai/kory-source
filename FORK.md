@@ -1088,4 +1088,6 @@ nothing while tracing is off:
 - `src/mira/dashboard/api.py`, `src/mira/dashboard/routers/admin.py`,
   `repos.py`: the backfill and indexing tasks a request starts run as their
   own linked trace. `api.py` also exposes `X-Trace-Id` to the dev origins.
-- `pyproject.toml`, `uv.lock`: `ddtrace>=4.1,<5` in the `serve` extra.
+- `pyproject.toml`, `uv.lock`: `ddtrace==4.17.3` in the `serve` extra.
+  Image installs resolve from wheel metadata. Reverify the native extension
+  against the public image audit before changing the pin.
