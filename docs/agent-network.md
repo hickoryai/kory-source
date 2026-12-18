@@ -119,18 +119,25 @@ used for permissions is resolved again against the current accounts.
   `session_id` is still listed: it gets a *listed-only* address starting with
   `s-listed-`. The session renews, streams, closes, sends, and is grouped by
   workstation and start request like any other, but nobody can message it.
-  The register answer, `find_agent_sessions` and the dashboard carry
-  `messaging: "unavailable"` with a `messaging_reason`, `can_message` is
-  `false` for every viewer, and every send to it (MCP or dashboard) is
-  refused with that reason before any policy check; nothing is queued. Every
-  register answer carries `messaging` (`available` or `unavailable`).
+  `can_message` is `false` for every viewer and nothing is ever queued for
+  it. Only a viewer the recipient policy lets message the session learns
+  why: `find_agent_sessions` and the dashboard give that viewer
+  `messaging: "unavailable"` with a `messaging_reason`, and a send from that
+  viewer is refused with that reason. Anyone else sees
+  `messaging: "not_permitted"` and gets the usual access refusal, so the
+  owner's account state is not revealed. Every register answer carries
+  `messaging` (`available` or `unavailable`) for the registering caller.
   Listed-only addresses do not count toward the 10,000, reserve nothing and
   are deleted 7 days after their session ends. A caller holds at most 1,000;
   at that limit the oldest ended ones are deleted first, and if all are live
   the registration is refused. When the caller re-registers a listed-only
   address and a slot is free, the session moves to a new issued address with
-  a mailbox: the answer's `session_id` is the new address, the listed-only one
-  is closed, and its start request follows. A listed-only address that no
+  a mailbox: the answer's `session_id` is the new address, `moved_from` names
+  the old one, the listed-only one is closed and remembers where it moved, and
+  its start request follows. A retry with the old address, for example after
+  a lost answer, re-registers the address it moved to (a new lease, fencing
+  the lost one) and never allocates another or lists the old one again, with
+  or without a free slot, so one session stays one live row. A listed-only address that no
   longer exists answers "ended" on the stream (close `4410`) to any caller,
   and registering it again issues a new address, never the old one.
 

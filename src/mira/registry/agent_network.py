@@ -128,6 +128,7 @@ _SESSION_COLUMNS = (
     "workstation_id",
     "launch_request",
     "listed_only",
+    "moved_to",
 )
 _MESSAGE_COLUMNS = (
     "id",
@@ -396,12 +397,18 @@ class AgentNetwork:
             "registered_at": row["registered_at"],
             "renewed_at": row["renewed_at"],
             "expires_at": row["expires_at"],
-            **AgentNetwork.messaging(row),
         }
 
     @staticmethod
-    def messaging(row: dict) -> dict:
-        """Whether a session has a mailbox at all, for every viewer alike."""
+    def messaging(row: dict, allowed: bool = True) -> dict:
+        """Whether a viewer may learn that a session has no mailbox.
+
+        Only a viewer the recipient policy lets message the session learns
+        it; to anyone else it is ``not_permitted``, which ``can_message``
+        already says, so the owner's account state is never revealed.
+        """
+        if not allowed:
+            return {"messaging": "not_permitted", "messaging_reason": ""}
         if int(row.get("listed_only") or 0):
             return {"messaging": "unavailable", "messaging_reason": MESSAGING_UNAVAILABLE}
         return {"messaging": "available", "messaging_reason": ""}
@@ -542,6 +549,16 @@ class AgentNetwork:
             now = self.clock()
             expires = now + SESSION_TTL_SECONDS
             row = self._get_session(address)
+            moved_from = None
+            if row is not None and row["moved_to"] and row["principal"] == principal:
+                # A retry with an address that already moved (its answer may
+                # have been lost): register where it moved, never a second one.
+                moved_from = row
+                row = self._successor(row, principal)
+                if row is None:
+                    address, issued = self._new_address(), True
+                else:
+                    address = row["id"]
             if row is None and not actor.session and not issued and is_listed_only(address):
                 # A listed-only address reserves nothing and may have been
                 # deleted: the session registers again under a new address.
@@ -550,6 +567,7 @@ class AgentNetwork:
             if (
                 row is not None
                 and int(row["listed_only"])
+                and not row["moved_to"]
                 and row["principal"] == principal
                 and not actor.session
                 and self._held(principal) < MAX_ADDRESSES_PER_PRINCIPAL
@@ -558,12 +576,17 @@ class AgentNetwork:
                 # its start request follows it.
                 upgraded, row = row, None
                 address, issued = self._new_address(), True
-                self.workstations.rebind_launch(upgraded["id"], address)
             listed = bool(row and int(row["listed_only"]))
             if row is None and issued and self._held(principal) >= MAX_ADDRESSES_PER_PRINCIPAL:
                 listed = True
                 address = f"{LISTED_PREFIX}{uuid.uuid4().hex}"
                 self._make_listed_room(principal)
+            # Every address this registration replaces: its start request
+            # follows, and a retry with it lands here.
+            replaced = [r["id"] for r in (moved_from, upgraded) if r is not None]
+            for old in replaced:
+                if old != address:
+                    self.workstations.rebind_launch(old, address)
             # Optional: a token the session's workstation got on its own stream,
             # and the start request that launched the session. Neither is ever
             # trusted as given; a session without them registers as before.
@@ -624,6 +647,7 @@ class AgentNetwork:
                         workstation_id,
                         launch,
                         1 if listed else 0,
+                        "",
                     ),
                 )
                 epoch = 1
@@ -660,16 +684,19 @@ class AgentNetwork:
                 )
             if launch:
                 self.workstations.bind_launch(launch, address)
-            if upgraded is not None:
+            for old in replaced:
+                if old == address:
+                    continue
                 self.db.execute(
-                    "UPDATE registry_agent_sessions SET status = 'closed', ended_at = ? "
-                    "WHERE id = ?",
-                    (now, upgraded["id"]),
+                    "UPDATE registry_agent_sessions SET status = 'closed', "
+                    "ended_at = CASE WHEN status = 'live' THEN ? ELSE ended_at END, "
+                    "moved_to = ? WHERE id = ?",
+                    (now, address, old),
                 )
         # A connection holding the old lease must notice at once.
         self.notifier.notify(address)
-        if upgraded is not None:
-            self.notifier.notify(upgraded["id"])
+        for old in replaced:
+            self.notifier.notify(old)
         return {
             "session_id": address,
             "lease": lease,
@@ -680,7 +707,20 @@ class AgentNetwork:
             "workstation_id": workstation_id,
             "launch_request": launch,
             **self.messaging({"listed_only": listed}),
+            # The address the caller asked for, when this answer is another one.
+            "moved_from": (moved_from or upgraded or {"id": ""})["id"],
         }
+
+    def _successor(self, row: dict, principal: str) -> dict | None:
+        """Where a moved address ended up, following each move; None if it is gone."""
+        seen = {row["id"]}
+        while row["moved_to"]:
+            nxt = self._get_session(row["moved_to"])
+            if nxt is None or nxt["principal"] != principal or nxt["id"] in seen:
+                return None
+            seen.add(nxt["id"])
+            row = nxt
+        return row
 
     @staticmethod
     def _new_address() -> str:
@@ -873,6 +913,7 @@ class AgentNetwork:
             items.append(
                 {
                     **self.public_session(row),
+                    **self.messaging(row, decision.allowed),
                     "can_message": decision.allowed and not int(row["listed_only"]),
                 }
             )
@@ -890,6 +931,7 @@ class AgentNetwork:
         decision = self.decide(viewer, row)
         return {
             **self.public_session(row),
+            **self.messaging(row, decision.allowed),
             "can_message": decision.allowed and not int(row["listed_only"]),
             "access": decision.reason,
         }
@@ -1131,12 +1173,13 @@ class AgentNetwork:
             recipient = self._get_session(to)
             if recipient is None or recipient["status"] != "live" or recipient["expires_at"] <= now:
                 raise NotFound(f"no live agent session {to}")
-            if int(recipient["listed_only"]):
-                # Refused for every sender, before any policy: nothing is queued.
-                raise MessagingUnavailable(MESSAGING_UNAVAILABLE)
             team = self.members()
             if not self.decide(sender, recipient, members=team).allowed:
                 raise Forbidden("the recipient's owner has not granted you communication access")
+            if int(recipient["listed_only"]):
+                # Refused for every sender, after the policy check so that only
+                # someone allowed to message it learns why. Nothing is queued.
+                raise MessagingUnavailable(MESSAGING_UNAVAILABLE)
             self._check_quota(sender, to)
             message_id = f"m-{uuid.uuid4().hex}"
             row = {

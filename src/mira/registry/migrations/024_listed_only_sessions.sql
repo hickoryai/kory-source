@@ -5,3 +5,7 @@
 -- count toward the address limit, reserve nothing, and are deleted a week
 -- after they end. 0 for every existing row.
 ALTER TABLE registry_agent_sessions ADD COLUMN listed_only BIGINT NOT NULL DEFAULT 0;
+-- moved_to names the address a listed-only session moved to once a slot came
+-- free. A retry with the old address (say, after a lost answer) re-registers
+-- that address instead of allocating another, so one session is one live row.
+ALTER TABLE registry_agent_sessions ADD COLUMN moved_to TEXT NOT NULL DEFAULT '';

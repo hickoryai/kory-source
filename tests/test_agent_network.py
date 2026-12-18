@@ -2121,3 +2121,97 @@ def test_listed_sessions_are_bounded_per_caller_oldest_ended_first(source, monke
     assert source.net._get_session(second["session_id"]) is None
     assert source.net._get_session(first["session_id"])["status"] == "live"
     assert _addresses(source, listed=1) == 2
+
+
+def _live_rows(src: Source, sub: str) -> list[str]:
+    return [
+        str(r[0])
+        for r in src.reg.db.execute(
+            "SELECT id FROM registry_agent_sessions WHERE sub = ? AND status = 'live'", (sub,)
+        )
+    ]
+
+
+def _free_slots(src: Source) -> None:
+    """Prune every ended reserved address, so its slot comes free."""
+    src.clock.now += agent_network.ADDRESS_RESERVATION_SECONDS + 1
+    src.net._pruned_at = 0.0
+    src.net.expire_stale()
+
+
+def test_retrying_a_moved_listed_address_with_capacity_left_reuses_its_mailbox(source, monkeypatch):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    _fill_addresses(source, tok, 2)
+    listed = register(source, tok)
+    old = listed["session_id"]
+    _free_slots(source)  # both reserved addresses go: two free slots
+
+    moved = register(source, tok, session_id=old)
+    assert moved["moved_from"] == old and moved["messaging"] == "available"
+    # The answer was lost: the client retries the old address. It lands on the
+    # same mailbox (a new lease fences the lost one) and allocates nothing.
+    retry = register(source, tok, session_id=old)
+    assert retry["session_id"] == moved["session_id"]
+    assert retry["epoch"] == moved["epoch"] + 1 and retry["moved_from"] == old
+    assert _live_rows(source, "agent-a") == [moved["session_id"]]
+    assert _addresses(source, listed=0) == 1
+    assert source.net._get_session(old)["status"] == "closed"
+    # The old lease reports ended, so the client registers again and lands here.
+    with source.stream(tok, old, listed["lease"]) as ws:
+        assert ws.receive_json()["code"] == "ended"
+
+
+def test_retrying_a_moved_listed_address_at_full_capacity_revives_no_listing(source, monkeypatch):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    tok = source.token("agent", "agent-a", owner="person-a@example.com")
+    viewer = source.token("human", "person-a@example.com")
+    _fill_addresses(source, tok, 1)
+    listed = register(source, tok)
+    old = listed["session_id"]
+    _free_slots(source)
+    moved = register(source, tok, session_id=old)  # takes the last free slot
+    assert moved["messaging"] == "available"
+    assert _addresses(source, listed=0) == 1
+
+    for _ in range(2):
+        retry = register(source, tok, session_id=old)
+        assert retry["session_id"] == moved["session_id"]
+        assert retry["messaging"] == "available"
+    assert _live_rows(source, "agent-a") == [moved["session_id"]]
+    assert _addresses(source, listed=1) == 1  # the closed old row, not a new listing
+    ids = [i["id"] for i in source.ok(viewer, "find_agent_sessions")["items"]]
+    assert ids.count(moved["session_id"]) == 1 and old not in ids
+
+
+def test_only_a_permitted_sender_learns_that_a_session_has_no_mailbox(source, monkeypatch):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    owner = "person-a@example.com"
+    source.add_member(owner)
+    tok = source.token("agent", "agent-a", owner=owner)
+    _fill_addresses(source, tok, 1)
+    address = register(source, tok)["session_id"]
+    # The owner turns team access off: an outsider and a teammate are not permitted.
+    source.net.set_preferences(owner, allow_team=False, grants=["granted@example.com"])
+    source.add_member("teammate@example.com")
+    for name in ("teammate@example.com", "outsider@example.com"):
+        stranger = source.token("human", name)
+        error = source.err(stranger, "send_agent_message", to=address, body="hi")
+        assert "not granted you communication access" in error
+        assert "no free address" not in error
+        item = next(
+            i for i in source.ok(stranger, "find_agent_sessions")["items"] if i["id"] == address
+        )
+        assert (item["messaging"], item["messaging_reason"], item["can_message"]) == (
+            "not_permitted",
+            "",
+            False,
+        )
+    # A granted sender learns why, and still nothing is queued.
+    granted = source.token("human", "granted@example.com")
+    assert agent_network.MESSAGING_UNAVAILABLE in source.err(
+        granted, "send_agent_message", to=address, body="hi"
+    )
+    item = next(i for i in source.ok(granted, "find_agent_sessions")["items"] if i["id"] == address)
+    assert item["messaging"] == "unavailable"
+    assert source.reg.db.execute("SELECT COUNT(*) FROM registry_agent_messages")[0][0] == 0
