@@ -6,7 +6,13 @@ import {
   waitFor,
   within,
 } from "@testing-library/react"
-import { MemoryRouter, Route, Routes, useLocation } from "react-router"
+import {
+  BrowserRouter,
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+} from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
@@ -159,6 +165,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  window.history.replaceState(null, "", "/")
   vi.restoreAllMocks()
 })
 
@@ -518,6 +525,68 @@ describe("AgentsPage", () => {
     expect(rows[0].closest("button")?.getAttribute("data-highlight")).toBe(
       "true"
     )
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
+  it("recovers a lost start after reloading each agent dialog history entry", async () => {
+    window.history.replaceState(null, "", "/agents")
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage blocked")
+    })
+    const agent = session({ task: "Existing work", workstation_id: MINE.id })
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE], items: [agent] })
+    )
+    vi.spyOn(agentsApi, "getAgent").mockResolvedValue({
+      ...agent,
+      access: "owner",
+      messages: [],
+    } as AgentDetail)
+    const post = vi
+      .spyOn(agentsApi, "startSession")
+      .mockRejectedValue(new Error("reply lost"))
+    const poll = vi
+      .spyOn(agentsApi, "getStart")
+      .mockRejectedValue(new Error("offline"))
+    function mount() {
+      render(
+        <BrowserRouter>
+          <Routes>
+            <Route path="agents/:sessionId?" element={<AgentsPage />} />
+          </Routes>
+        </BrowserRouter>
+      )
+    }
+    mount()
+    const launch = { name: "Start a session on devbox" }
+    fireEvent.click(await screen.findByRole("button", launch))
+    fireEvent.change(await screen.findByLabelText("First message"), {
+      target: { value: "Private draft" },
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    await waitFor(() => expect(poll).toHaveBeenCalled())
+    const key = "client:" + post.mock.calls[0][1].request_id
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })
+    fireEvent.click(await screen.findByText("Existing work"))
+
+    async function reload(path: string) {
+      await waitFor(() => expect(window.location.pathname).toBe(path))
+      expect(JSON.stringify(window.history.state)).not.toContain(
+        "Private draft"
+      )
+      cleanup()
+      poll.mockClear()
+      mount()
+      await waitFor(() => expect(poll).toHaveBeenCalledWith(key))
+    }
+    await reload("/agents/s-1")
+    fireEvent.click(await screen.findByRole("button", { name: "Close agent" }))
+    await reload("/agents")
+    fireEvent.click(await screen.findByRole("button", launch))
+    expect(
+      ((await screen.findByLabelText("First message")) as HTMLTextAreaElement)
+        .disabled
+    ).toBe(true)
     expect(post).toHaveBeenCalledTimes(1)
   })
 

@@ -1,6 +1,14 @@
 import { ChevronRight, Plus, X } from "lucide-react"
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
-import { useNavigate, useParams } from "react-router"
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
+import { useLocation, useNavigate, useParams } from "react-router"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -843,9 +851,12 @@ export function AgentsPage() {
   const [data, setData] = useState<AgentDirectory | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [prefs, setPrefs] = useState<AgentsPrefs>(loadPrefs)
-  useEffect(() => {
+  const { key: entryKey } = useLocation()
+  // Opening or closing an agent creates a history entry even when prefs stay
+  // unchanged. Copy outstanding IDs to that entry before paint if storage fails.
+  useLayoutEffect(() => {
     savePrefs(prefs)
-  }, [prefs])
+  }, [prefs, entryKey])
 
   // Starting a session. Drafts and errors are kept per workstation, so closing
   // the dialog or a failed start never loses what was typed.
