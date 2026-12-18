@@ -112,8 +112,36 @@ used for permissions is resolved again against the current accounts.
   an address the server did not issue, so a pinned or chosen address of any
   other form stays bound to its principal. A caller holds at most 10,000
   addresses, including ended addresses still reserved. At capacity, a caller
-  can re-register any address it holds. Fresh registration requires a free
-  slot, which pruning can provide once an issued address is eligible.
+  can re-register any address it holds. A caller-chosen or pinned address
+  needs a free slot, which pruning can provide once an issued address is
+  eligible.
+- **Listed without a mailbox.** A caller at capacity that registers without
+  `session_id` is still listed: it gets a *listed-only* address starting with
+  `s-listed-`. The session renews, streams, closes, sends, and is grouped by
+  workstation and start request like any other, but nobody can message it.
+  `can_message` is `false` for every viewer and nothing is ever queued for
+  it. Only a viewer the recipient policy lets message the session learns
+  why: `find_agent_sessions` and the dashboard give that viewer
+  `messaging: "unavailable"` with a `messaging_reason`, and a send from that
+  viewer is refused with that reason. Anyone else sees
+  `messaging: "not_permitted"` and gets the usual access refusal, so the
+  owner's account state is not revealed. Every register answer carries
+  `messaging` (`available` or `unavailable`) for the registering caller.
+  Listed-only addresses do not count toward the 10,000, reserve nothing and
+  are deleted 7 days after their session ends. A caller holds at most 1,000;
+  at that limit the oldest ended ones are deleted first, and if all are live
+  the registration is refused. When the caller re-registers a listed-only
+  address and a slot is free, the session moves to a new issued address with
+  a mailbox: the answer's `session_id` is the new address, `moved_from` names
+  the old one, the listed-only one is closed and remembers where it moved, and
+  its start request follows. A retry with the old address, for example after
+  a lost answer, re-registers the address it moved to (a new lease, fencing
+  the lost one) and never allocates another or lists the old one again, with
+  or without a free slot, so one session stays one live row. A token whose
+  `session` claim pins the old address is refused there, before anything is
+  followed or any lease changes: it may only act for its own session. A listed-only address that no
+  longer exists answers "ended" on the stream (close `4410`) to any caller,
+  and registering it again issues a new address, never the old one.
 
 ## Receive stream
 

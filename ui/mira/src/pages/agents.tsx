@@ -305,6 +305,7 @@ function AgentPanel({
   }
 
   const allowed = Boolean(detail?.can_message) && !offline
+  const noMailbox = detail?.messaging === "unavailable"
   // Until offline history arrives, keep the messages already loaded.
   const messages =
     (offline ? (history ?? detail?.messages) : detail?.messages) ?? []
@@ -343,6 +344,11 @@ function AgentPanel({
               " / "
             )}
           </p>
+          {noMailbox && (
+            <p className="mt-2">
+              <Badge variant="secondary">Can't receive messages</Badge>
+            </p>
+          )}
           <form onSubmit={send} className="mt-4 space-y-2">
             <label htmlFor="agent-message" className="text-sm font-medium">
               Message to agent
@@ -389,7 +395,9 @@ function AgentPanel({
             >
               {allowed
                 ? "Sending as you. The agent sees your identity."
-                : "This owner has not granted you communication access."}
+                : noMailbox
+                  ? sentence(detail.messaging_reason)
+                  : "This owner has not granted you communication access."}
             </p>
             {sendError && (
               <p className="text-sm text-destructive">{sendError}</p>
@@ -664,6 +672,13 @@ function groupStatus(group: Group, now: number) {
     : { label: "Idle", variant: "secondary" as const, note: "" }
 }
 
+/** A server reason as a sentence: capitalized, with a final period. */
+function sentence(text: string): string {
+  const t = text.trim()
+  if (!t) return "This agent can't receive messages."
+  return `${t[0].toUpperCase()}${t.slice(1)}${t.endsWith(".") ? "" : "."}`
+}
+
 function AgentRow({
   session,
   current,
@@ -691,6 +706,14 @@ function AgentRow({
         </small>
         {highlighted && (
           <small className="block font-medium text-primary">New session</small>
+        )}
+        {session.messaging === "unavailable" && (
+          <small
+            className="block text-muted-foreground"
+            title={session.messaging_reason}
+          >
+            Can't receive messages
+          </small>
         )}
       </span>
       <span
