@@ -4,6 +4,10 @@
 always a person, identified by the session's username. A human send from the
 composer goes through the same recipient policy as an MCP send.
 
+The directory also lists every registered workstation. Starting a session on
+one needs the signed-in person to be its owner or a dashboard administrator;
+the right to message an agent gives no right to start one (``workstations.py``).
+
 Every member reads and edits only their own communication preferences. Only a
 dashboard administrator can change the organization override, and the
 override never edits anyone's saved preferences.
@@ -18,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from mira.registry.agent_network import MAX_BODY, MODES, get_network
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
+from mira.registry.workstations import StartRefused
 
 router = APIRouter(prefix="/api/registry", tags=["agents"])
 
@@ -26,6 +31,15 @@ class SendBody(BaseModel):
     body: str = Field(max_length=MAX_BODY)
     mode: str = "queue"
     message_id: str | None = None
+
+
+class StartKey(BaseModel):
+    request_id: str = Field(max_length=200)
+
+
+class StartBody(StartKey):
+    repository: str = Field(max_length=200)
+    message: str = Field(max_length=MAX_BODY)
 
 
 class PersonalBody(BaseModel):
@@ -51,6 +65,9 @@ def _actor(request: Request) -> Actor:
 def _call(fn: Any, *args: Any, **kwargs: Any) -> Any:
     try:
         return fn(*args, **kwargs)
+    except StartRefused as exc:
+        detail = {"code": exc.code, "message": str(exc)}
+        raise HTTPException(status_code=exc.http_status, detail=detail) from None
     except NotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
     except Forbidden as exc:
@@ -62,9 +79,62 @@ def _call(fn: Any, *args: Any, **kwargs: Any) -> Any:
 @router.get("/agents")
 def list_agents(request: Request) -> dict:
     """The live directory, each row with whether the caller may message it."""
+    user = _user(request)
     actor = _actor(request)
-    found = _call(get_network().find, actor, {})
-    return {**found, "me": actor.sub, "modes": list(MODES)}
+    net = get_network()
+    found = _call(net.find, actor, {})
+    is_admin = bool(user.is_admin)
+    return {
+        **found,
+        "me": actor.sub,
+        "modes": list(MODES),
+        "is_admin": is_admin,
+        # Every registered workstation, including one with no session. The
+        # server's clock travels with it, so the page never judges presence
+        # by the browser's.
+        "workstations": net.workstations.directory(actor.sub, is_admin=is_admin),
+        "now": net.clock(),
+    }
+
+
+@router.post("/workstations/{workstation_id}/starts")
+def start_session(workstation_id: str, body: StartBody, request: Request) -> dict:
+    """Ask a workstation to start a session. Owner or administrator only."""
+    user = _user(request)
+    return _call(
+        get_network().workstations.submit,
+        user.username,
+        is_admin=bool(user.is_admin),
+        workstation_id=workstation_id,
+        repository=body.repository,
+        message=body.message,
+        request_id=body.request_id,
+    )
+
+
+@router.post("/workstations/{workstation_id}/starts/dismiss-missing")
+def dismiss_missing_start(workstation_id: str, body: StartKey, request: Request) -> dict:
+    """Return the existing start or atomically expire the caller's unused key."""
+    user = _user(request)
+    return _call(
+        get_network().workstations.dismiss_missing,
+        user.username,
+        is_admin=bool(user.is_admin),
+        workstation_id=workstation_id,
+        request_id=body.request_id,
+    )
+
+
+@router.get("/workstation-starts/{request_id}")
+def start_status(request_id: str, request: Request) -> dict:
+    """One start request, for the person who made it or an administrator."""
+    user = _user(request)
+    return _call(
+        get_network().workstations.request,
+        user.username,
+        is_admin=bool(user.is_admin),
+        request_id=request_id,
+    )
 
 
 @router.get("/agents/{session_id}")

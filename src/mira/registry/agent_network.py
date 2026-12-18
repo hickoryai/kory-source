@@ -113,6 +113,8 @@ _SESSION_COLUMNS = (
     "expires_at",
     "ended_at",
     "server_issued",
+    "workstation_id",
+    "launch_request",
 )
 _MESSAGE_COLUMNS = (
     "id",
@@ -305,6 +307,16 @@ class AgentNetwork:
         self.members = members
         self.notifier = notifier
         self._pruned_at = 0.0
+        self._workstations: Any = None
+
+    @property
+    def workstations(self) -> Any:
+        """The workstation directory over the same database and write lock."""
+        if self._workstations is None:
+            from mira.registry.workstations import Workstations
+
+            self._workstations = Workstations(self)
+        return self._workstations
 
     @contextlib.contextmanager
     def _locked(self):
@@ -347,6 +359,10 @@ class AgentNetwork:
             "model": row["model"],
             "client": row["client"],
             "workstation": row["workstation"],
+            # The registered workstation this session proved it runs on ("" when
+            # it sent no association: it is then listed under the name it reports).
+            "workstation_id": row["workstation_id"],
+            "launch_request": row["launch_request"],
             "repo": row["repo"],
             "repo_platform": row["repo_platform"],
             "task": row["task"],
@@ -401,6 +417,7 @@ class AgentNetwork:
 
     def expire_stale(self) -> None:
         """End sessions past their renewal deadline and expire undeliverable messages."""
+        self.workstations.expire_stale()
         now = self.clock()
         with self._locked():
             self.db.execute(
@@ -434,11 +451,12 @@ class AgentNetwork:
                 self.db.execute(
                     "UPDATE registry_agent_sessions SET model = '', client = '', "
                     "workstation = '', repo = '', task = '', ticket = '', pr = '', "
-                    "parent_session = '', lease_sha256 = '' WHERE status <> 'live' "
+                    "parent_session = '', lease_sha256 = '', workstation_id = '', "
+                    "launch_request = '' WHERE status <> 'live' "
                     "AND ended_at > 0 AND ended_at < ? "
                     "AND (model <> '' OR client <> '' OR workstation <> '' OR repo <> '' "
                     "OR task <> '' OR ticket <> '' OR pr <> '' OR parent_session <> '' "
-                    "OR lease_sha256 <> '')",
+                    "OR lease_sha256 <> '' OR workstation_id <> '' OR launch_request <> '')",
                     (cutoff,),
                 )
                 self.db.execute(
@@ -486,6 +504,15 @@ class AgentNetwork:
             now = self.clock()
             expires = now + SESSION_TTL_SECONDS
             row = self._get_session(address)
+            # Optional: a token the session's workstation got on its own stream,
+            # and the start request that launched the session. Neither is ever
+            # trusted as given; a session without them registers as before.
+            workstation_id = self.workstations.verified_workstation(
+                args.get("workstation_association")
+            )
+            launch = self.workstations.verified_launch(
+                args.get("launch_request"), workstation_id, address
+            )
             platform = bind_endpoint(
                 meta["repo"],
                 _text(args, "repo_platform")
@@ -539,6 +566,8 @@ class AgentNetwork:
                         expires,
                         0.0,
                         1 if issued else 0,
+                        workstation_id,
+                        launch,
                     ),
                 )
                 epoch = 1
@@ -550,8 +579,8 @@ class AgentNetwork:
                     "UPDATE registry_agent_sessions SET owner = ?, model = ?, client = ?, "
                     "workstation = ?, repo = ?, repo_platform = ?, task = ?, ticket = ?, pr = ?, "
                     "parent_session = ?, status = 'live', epoch = ?, lease_sha256 = ?, "
-                    "registered_at = ?, renewed_at = ?, expires_at = ?, ended_at = 0 "
-                    "WHERE id = ?",
+                    "registered_at = ?, renewed_at = ?, expires_at = ?, ended_at = 0, "
+                    "workstation_id = ?, launch_request = ? WHERE id = ?",
                     (
                         owner,
                         actor.model,
@@ -568,9 +597,13 @@ class AgentNetwork:
                         now,
                         now,
                         expires,
+                        workstation_id,
+                        launch,
                         address,
                     ),
                 )
+            if launch:
+                self.workstations.bind_launch(launch, address)
         # A connection holding the old lease must notice at once.
         self.notifier.notify(address)
         return {
@@ -580,6 +613,8 @@ class AgentNetwork:
             "expires_at": expires,
             "renew_within_seconds": RENEW_INTERVAL_SECONDS,
             "session_ttl_seconds": SESSION_TTL_SECONDS,
+            "workstation_id": workstation_id,
+            "launch_request": launch,
         }
 
     def bound(self, actor: Actor, session_id: Any, lease: Any) -> dict:
@@ -620,12 +655,28 @@ class AgentNetwork:
                     _text(args, "repo_platform")
                     or (row["repo_platform"] if row["repo"] == repo else ""),
                 )
+            workstation_id = row["workstation_id"]
+            if "workstation_association" in args:
+                workstation_id = self.workstations.verified_workstation(
+                    args["workstation_association"]
+                )
+                changes["workstation_id"] = workstation_id
+            launch = row["launch_request"]
+            if "launch_request" in args or workstation_id != row["workstation_id"]:
+                launch = self.workstations.verified_launch(
+                    args.get("launch_request", launch), workstation_id, row["id"]
+                )
+                changes["launch_request"] = launch
             expires = self._extend(row, changes)
+            if launch and "launch_request" in changes:
+                self.workstations.bind_launch(launch, row["id"])
         return {
             "session_id": row["id"],
             "epoch": int(row["epoch"]),
             "expires_at": expires,
             "renew_within_seconds": RENEW_INTERVAL_SECONDS,
+            "workstation_id": workstation_id,
+            "launch_request": launch,
         }
 
     def _extend(self, row: dict, changes: dict | None = None) -> float:
@@ -1159,6 +1210,15 @@ _METADATA = {
     "pr": _STR,
     "client": {"type": "string", "description": "Where it runs, such as a CLI."},
     "parent_session": {"type": "string", "description": "The session that spawned this one."},
+    "workstation_association": {
+        "type": "string",
+        "description": "Optional: the association token this machine's workstation stream "
+        "received, so the session is listed under that registered workstation.",
+    },
+    "launch_request": {
+        "type": "string",
+        "description": "Optional: the start request this session was launched for.",
+    },
 }
 
 

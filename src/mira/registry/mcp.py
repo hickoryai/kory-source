@@ -31,7 +31,14 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
-from mira.registry import agent_network, compact_results, mcp_limits, search_rank, tool_memory
+from mira.registry import (
+    agent_network,
+    compact_results,
+    mcp_limits,
+    search_rank,
+    tool_memory,
+    workstations,
+)
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
 from mira.registry.auth import AuthError, ReceiveOnlyToken, verify_header
 from mira.registry.db import SEARCH_SECONDS, DecisionSearchTimeout
@@ -514,6 +521,7 @@ TOOLS = [
         ["decision_ids", "tested_revision", "method", "result"],
     ),
     *agent_network.TOOLS,
+    *workstations.TOOLS,
 ]
 
 
@@ -824,6 +832,8 @@ async def _call_tool(
         # Sessions and messages: identity from the token, no corpus access involved.
         # Blocking database work runs off the event loop that serves the streams.
         return await asyncio.to_thread(agent_network.call_tool, name, args, actor)
+    if name in workstations.TOOL_NAMES:
+        return await asyncio.to_thread(workstations.call_tool, name, args, actor)
     reg = get_registry()
     assert reg is not None
     if name in _BACKFILL_TOOLS:
@@ -1246,6 +1256,9 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         name = str(params.get("name") or "")
         if name not in {t["name"] for t in TOOLS}:
             return _error(msg_id, -32602, f"unknown tool {name}")
+        if name in workstations.TOOL_NAMES and "repos" in (claims or {}):
+            text = "a repository-scoped credential cannot register a workstation"
+            return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         if name in agent_network.TOOL_NAMES and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot use the agent network"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})

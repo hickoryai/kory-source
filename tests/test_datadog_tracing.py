@@ -209,6 +209,10 @@ def test_a_tracer_that_cannot_start_leaves_the_process_untraced(
         ("SELECT /* don't */ 'secret'", "SELECT   ?"),
         ("SELECT /* outer /* inner */ secret */ 1", "SELECT   ?"),
         ("SELECT '/* secret */', \"/*identifier*/\"", 'SELECT ?, "/*identifier*/"'),
+        # PostgreSQL ends a comment at CR or LF. A string starting after
+        # a bare CR can span the next LF and must be redacted in full.
+        ("SELECT 1 -- note\r, 'first\nsecret'", "SELECT ?  \r, ?"),
+        ("SELECT 1 -- secret\r\nFROM t", "SELECT ?  \r\nFROM t"),
         ("SELECT 1 -- secret\rFROM t", "SELECT ?  \rFROM t"),
         ("SELECT \"it's\" FROM t WHERE x = 'secret'", 'SELECT "it\'s" FROM t WHERE x = ?'),
         ("SELECT $tag$ se'cret $tag$, $$secret$$", "SELECT ?, ?"),
