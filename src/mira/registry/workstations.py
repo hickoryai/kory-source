@@ -1,0 +1,1028 @@
+"""Workstation directory, presence and remote start requests.
+
+A workstation is a machine that runs agent sessions. It registers itself once,
+keeps one outbound stream open (``workstation_stream.py``) and checks in on a
+fixed cadence, so the Agents page can list it even while it runs no session.
+Its owner, or a dashboard administrator, can ask it to start a session.
+
+Identity and rights never come from a request body or a display name:
+
+- A workstation's owner is the person its registering token's issuer vouches
+  for, by the rule ``agent_network`` uses for a session. A token that names no
+  person cannot register one.
+- Registration returns a per-workstation secret once. Only its SHA-256 is
+  stored. Re-registering and connecting need the id, the secret and a token for
+  the same person, so a restart reuses the row and a forged id gets nothing.
+- The secret only registers and connects its workstation. It never sends a
+  message, acts for a session or reads the directory.
+- A start request is accepted only from a signed-in dashboard person who is
+  the workstation's owner or an administrator. That is checked when the request
+  is submitted and again when the workstation claims it. Message grants, team
+  access and the organization override give no right to start a session.
+
+Presence uses this server's clock only. ``last_seen_at`` is stamped when a
+check-in arrives; a workstation not heard from for ``INACTIVE_AFTER_SECONDS``
+(three missed check-ins) is inactive. It stays listed.
+
+A start request is bound to the one connection that was live when it was
+submitted, names one repository the workstation advertised, and carries one
+message. Unclaimed, it expires when that connection ends or after
+``START_CLAIM_SECONDS``. A repeated ``request_id`` from the same requester
+returns the first request. The message is cleared when the request finishes
+and is never logged; ``registry_workstation_audit`` keeps who asked, whose
+workstation, the repository, the outcome and the session.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import re
+import secrets
+import time
+import uuid
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+from mira.registry.model import Actor, Forbidden, RegistryError
+
+if TYPE_CHECKING:
+    from mira.registry.agent_network import AgentNetwork
+
+logger = logging.getLogger(__name__)
+
+CHECKIN_INTERVAL_SECONDS = 20.0
+MISSED_CHECKINS = 3
+INACTIVE_AFTER_SECONDS = CHECKIN_INTERVAL_SECONDS * MISSED_CHECKINS
+# An unclaimed start request expires after this long, or when its connection ends.
+START_CLAIM_SECONDS = 60.0
+# A claimed request with no outcome by then is shown as not confirmed. Source
+# never sends it again; a late outcome is still recorded.
+UNCONFIRMED_AFTER_SECONDS = 15 * 60.0
+ASSOCIATION_TTL_SECONDS = 15 * 60.0
+ASSOCIATION_PREFIX = "wsa1"
+WORKSTATION_PREFIX = "w-"
+REQUEST_PREFIX = "r-"
+MAX_NAME = 120
+MAX_REPOSITORIES = 200
+MAX_REASON = 500
+MAX_WORKSTATIONS_PER_OWNER = 200
+MAX_OPEN_REQUESTS_PER_WORKSTATION = 20
+RETENTION_SECONDS = 7 * 24 * 3600.0
+PRUNE_INTERVAL_SECONDS = 600.0
+
+OPEN_STATUSES = ("pending", "claimed")
+OUTCOMES = ("started", "partial", "failed")
+# pending -> claimed -> started | partial | failed; pending -> expired | failed
+# (refused at claim); claimed -> unconfirmed -> started | partial | failed.
+STATUSES = ("pending", "claimed", "started", "partial", "failed", "expired", "unconfirmed")
+
+_REPOSITORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}$")
+_REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+_CODE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+
+_W_COLUMNS = (
+    "id",
+    "name",
+    "owner_claim",
+    "owner_key",
+    "owner",
+    "secret_sha256",
+    "association_key",
+    "client",
+    "connection_id",
+    "connected_at",
+    "last_seen_at",
+    "repositories_json",
+    "capacity_free",
+    "capacity_total",
+    "created_at",
+    "registered_at",
+)
+_R_COLUMNS = (
+    "id",
+    "client_request_id",
+    "requester",
+    "requester_key",
+    "workstation_id",
+    "connection_id",
+    "repository",
+    "message",
+    "content_sha256",
+    "status",
+    "code",
+    "reason",
+    "session_id",
+    "created_at",
+    "claimed_at",
+    "finished_at",
+    "expires_at",
+)
+_W = ", ".join(_W_COLUMNS)
+_R = ", ".join(_R_COLUMNS)
+
+
+class StartRefused(RegistryError):
+    """A start request Source did not accept, with a stable ``code`` for clients."""
+
+    def __init__(self, code: str, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.http_status = status
+
+
+class ConnectionReplaced(Forbidden):
+    """This connection is no longer the workstation's current one."""
+
+
+def _sha(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _dashboard_admins() -> set[str]:
+    """Usernames of this instance's dashboard administrators."""
+    try:
+        from mira.dashboard.api import _app_db
+    except Exception:  # pragma: no cover - dashboard not importable
+        return set()
+    if _app_db is None:
+        return set()
+    return {u.username for u in _app_db.list_users() if u.is_admin}
+
+
+def _string(value: Any, name: str, limit: int, *, required: bool = False) -> str:
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise RegistryError(f"{name} must be a string")
+    value = value.strip()
+    if len(value) > limit:
+        raise RegistryError(f"{name} is longer than {limit} characters")
+    if required and not value:
+        raise RegistryError(f"{name} is required")
+    return value
+
+
+def parse_repositories(value: Any) -> list[dict]:
+    """The repositories a workstation advertises, validated and bounded.
+
+    Each is ``{"key", "label"?, "available"?, "reason"?}``. ``key`` is what a
+    start request names; it is an opaque identifier the workstation maps to a
+    checkout itself, never a path or a command.
+    """
+    if not isinstance(value, list) or len(value) > MAX_REPOSITORIES:
+        raise RegistryError(f"repositories must be a list of at most {MAX_REPOSITORIES} entries")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise RegistryError("each repository is an object with a key")
+        key = entry.get("key")
+        if not isinstance(key, str) or not _REPOSITORY.match(key):
+            raise RegistryError(
+                "a repository key is 1-200 characters of letters, digits, "
+                "'.', '_', '/', ':', '@' or '-'"
+            )
+        if key in seen:
+            raise RegistryError(f"repository {key} is advertised twice")
+        seen.add(key)
+        available = entry.get("available", True)
+        if not isinstance(available, bool):
+            raise RegistryError("repository available must be true or false")
+        out.append(
+            {
+                "key": key,
+                "label": _string(entry.get("label"), "repository label", 200) or key,
+                "available": available,
+                "reason": _string(entry.get("reason"), "repository reason", 300),
+            }
+        )
+    return out
+
+
+def parse_capacity(value: Any) -> tuple[int, int]:
+    """``(free, total)`` session slots, or ``(-1, -1)`` when the workstation gave none."""
+    if value is None:
+        return -1, -1
+    if not isinstance(value, dict):
+        raise RegistryError("capacity is an object with free and total")
+    numbers = []
+    for name in ("free", "total"):
+        number = value.get(name)
+        if isinstance(number, bool) or not isinstance(number, int) or not 0 <= number <= 100_000:
+            raise RegistryError(f"capacity {name} must be a whole number from 0 to 100000")
+        numbers.append(number)
+    return numbers[0], numbers[1]
+
+
+class Workstations:
+    """The workstation service. Shares the agent network's database and write lock."""
+
+    def __init__(
+        self, net: AgentNetwork, *, admins: Callable[[], set[str]] = _dashboard_admins
+    ) -> None:
+        self.net = net
+        self.db = net.db
+        self.admins = admins
+        self._pruned_at = 0.0
+
+    def clock(self) -> float:
+        return self.net.clock()
+
+    # ── rows ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _w(row: tuple) -> dict:
+        return dict(zip(_W_COLUMNS, row, strict=True))
+
+    @staticmethod
+    def _r(row: tuple) -> dict:
+        return dict(zip(_R_COLUMNS, row, strict=True))
+
+    def _get(self, workstation_id: str) -> dict | None:
+        rows = self.db.execute(
+            f"SELECT {_W} FROM registry_workstations WHERE id = ?", (workstation_id,)
+        )
+        return self._w(rows[0]) if rows else None
+
+    def _get_request(self, request_id: str) -> dict | None:
+        rows = self.db.execute(
+            f"SELECT {_R} FROM registry_workstation_starts WHERE id = ?", (request_id,)
+        )
+        return self._r(rows[0]) if rows else None
+
+    def _owner(self, row: dict, members: set[str] | None = None) -> str:
+        """The owner resolved against today's accounts, as a session's owner is."""
+        from mira.registry.agent_network import resolve_person
+
+        return resolve_person(
+            row["owner_claim"], members if members is not None else self.net.members()
+        )
+
+    def _online(self, row: dict, now: float) -> bool:
+        return now - float(row["last_seen_at"]) < INACTIVE_AFTER_SECONDS
+
+    def _connected(self, row: dict, now: float) -> bool:
+        return bool(row["connection_id"]) and self._online(row, now)
+
+    def public_request(self, row: dict) -> dict:
+        """A start request as its requester sees it. Never the message."""
+        session_id = row["session_id"]
+        if not session_id and row["status"] in ("claimed", "unconfirmed"):
+            session_id = self._launched_session(row)
+        return {
+            "id": row["id"],
+            "request_id": row["client_request_id"],
+            "workstation_id": row["workstation_id"],
+            "repository": row["repository"],
+            "requested_by": row["requester"],
+            "status": row["status"],
+            "code": row["code"],
+            "reason": row["reason"],
+            "session_id": session_id,
+            "created_at": row["created_at"],
+            "claimed_at": row["claimed_at"],
+            "finished_at": row["finished_at"],
+            "expires_at": row["expires_at"],
+        }
+
+    def _launched_session(self, request: dict) -> str:
+        """A live session that registered as this request's launch, if any."""
+        rows = self.db.execute(
+            "SELECT id FROM registry_agent_sessions WHERE launch_request = ? "
+            "AND workstation_id = ? AND status = 'live' AND expires_at > ? ORDER BY id LIMIT 1",
+            (request["id"], request["workstation_id"], self.clock()),
+        )
+        return str(rows[0][0]) if rows else ""
+
+    # ── audit ─────────────────────────────────────────────────────────
+
+    def _audit(
+        self,
+        event: str,
+        *,
+        request: dict | None = None,
+        workstation: dict | None = None,
+        requester: str = "",
+        repository: str = "",
+        outcome: str = "",
+        code: str = "",
+        session_id: str = "",
+    ) -> None:
+        """Record one audit event. The message is never passed here."""
+        request = request or {}
+        workstation = workstation or {}
+        record = {
+            # Sortable: events written at the same clock reading keep their order.
+            "id": f"a-{time.time_ns():020d}-{uuid.uuid4().hex[:12]}",
+            "at": self.clock(),
+            "event": event,
+            "request_id": request.get("id", ""),
+            "requester": requester or request.get("requester", ""),
+            "owner": self._owner(workstation) if workstation else "",
+            "workstation_id": workstation.get("id", "") or request.get("workstation_id", ""),
+            "workstation_name": workstation.get("name", ""),
+            "repository": repository or request.get("repository", ""),
+            "outcome": outcome,
+            "code": code,
+            "session_id": session_id,
+        }
+        self.db.execute(
+            f"INSERT INTO registry_workstation_audit ({', '.join(record)}) "
+            f"VALUES ({', '.join('?' * len(record))})",
+            tuple(record.values()),
+        )
+        logger.info(
+            "workstation start audit: event=%s request=%s requester=%s owner=%s "
+            "workstation=%s repository=%s outcome=%s code=%s session=%s",
+            *(record[k] for k in ("event", "request_id", "requester", "owner")),
+            *(record[k] for k in ("workstation_id", "repository", "outcome", "code")),
+            record["session_id"],
+        )
+
+    def audit_log(self, *, limit: int = 100) -> list[dict]:
+        """The latest audit events, newest first."""
+        columns = (
+            "id",
+            "at",
+            "event",
+            "request_id",
+            "requester",
+            "owner",
+            "workstation_id",
+            "workstation_name",
+            "repository",
+            "outcome",
+            "code",
+            "session_id",
+        )
+        rows = self.db.execute(
+            f"SELECT {', '.join(columns)} FROM registry_workstation_audit "
+            "ORDER BY at DESC, id DESC LIMIT ?",
+            (limit,),
+        )
+        return [dict(zip(columns, r, strict=True)) for r in rows]
+
+    # ── registration and presence ─────────────────────────────────────
+
+    def _held(self, actor: Actor, workstation_id: Any, secret: Any) -> dict:
+        """The workstation, if this caller holds its secret and is its owner's token.
+
+        An unknown id and a wrong secret get the same words.
+        """
+        refused = Forbidden("unknown workstation or wrong secret")
+        if not isinstance(workstation_id, str) or not isinstance(secret, str) or not secret:
+            raise refused
+        row = self._get(workstation_id.strip())
+        if row is None or not hmac.compare_digest(row["secret_sha256"], _sha(secret)):
+            raise refused
+        person = self.net.person(actor)
+        if not person or person != self._owner(row):
+            raise Forbidden("this workstation is registered to another person")
+        return row
+
+    def register(self, actor: Actor, args: dict) -> dict:
+        """Register a workstation, or re-register one after a restart.
+
+        Without ``workstation_id`` a new workstation is created and its secret
+        is returned, once. With ``workstation_id`` and ``secret`` the same row
+        is reused and no secret is returned.
+        """
+        name = _string(args.get("name"), "name", MAX_NAME, required=True)
+        client = _string(args.get("client"), "client", 300) or actor.client
+        person = self.net.person(actor)
+        if not person:
+            raise Forbidden("a workstation needs a token that identifies a person")
+        claim = actor.owner or actor.sub
+        secret = ""
+        with self.net._locked():
+            now = self.clock()
+            if args.get("workstation_id") not in (None, ""):
+                row = self._held(actor, args.get("workstation_id"), args.get("secret"))
+                self.db.execute(
+                    "UPDATE registry_workstations SET name = ?, client = ?, owner = ?, "
+                    "registered_at = ? WHERE id = ?",
+                    (name, client, person, now, row["id"]),
+                )
+                workstation_id = row["id"]
+            else:
+                held = self.db.execute(
+                    "SELECT COUNT(*) FROM registry_workstations "
+                    "WHERE owner_key = ? AND owner_claim = ?",
+                    (_sha(claim), claim),
+                )[0][0]
+                if int(held) >= MAX_WORKSTATIONS_PER_OWNER:
+                    raise RegistryError(
+                        "this person has too many workstations; re-register one with its "
+                        "workstation_id and secret"
+                    )
+                workstation_id = f"{WORKSTATION_PREFIX}{uuid.uuid4().hex}"
+                secret = secrets.token_urlsafe(32)
+                record = {
+                    "id": workstation_id,
+                    "name": name,
+                    "owner_claim": claim,
+                    "owner_key": _sha(claim),
+                    "owner": person,
+                    "secret_sha256": _sha(secret),
+                    "association_key": secrets.token_urlsafe(32),
+                    "client": client,
+                    "connection_id": "",
+                    "connected_at": 0.0,
+                    "last_seen_at": 0.0,
+                    "repositories_json": "[]",
+                    "capacity_free": -1,
+                    "capacity_total": -1,
+                    "created_at": now,
+                    "registered_at": now,
+                }
+                self.db.execute(
+                    f"INSERT INTO registry_workstations ({_W}) "
+                    f"VALUES ({', '.join('?' * len(_W_COLUMNS))})",
+                    tuple(record[c] for c in _W_COLUMNS),
+                )
+        result = {
+            "workstation_id": workstation_id,
+            "name": name,
+            "owner": person,
+            "checkin_interval_seconds": CHECKIN_INTERVAL_SECONDS,
+            "inactive_after_seconds": INACTIVE_AFTER_SECONDS,
+            "stream_path": "/mcp/workstation-stream",
+        }
+        if secret:
+            result["secret"] = secret
+        return result
+
+    def connect(self, actor: Actor, workstation_id: Any, secret: Any) -> dict:
+        """Open the workstation's one live connection, replacing any older one."""
+        connection_id = f"c-{uuid.uuid4().hex}"
+        with self.net._locked():
+            row = self._held(actor, workstation_id, secret)
+            now = self.clock()
+            if row["connection_id"]:
+                self._drop_connection(row, row["connection_id"])
+            # What the last connection advertised is forgotten: the new one
+            # checks in at once, and a start is refused until it has.
+            self.db.execute(
+                "UPDATE registry_workstations SET connection_id = ?, connected_at = ?, "
+                "last_seen_at = ?, repositories_json = '[]', capacity_free = -1, "
+                "capacity_total = -1 WHERE id = ?",
+                (connection_id, now, now, row["id"]),
+            )
+            row = {**row, "connection_id": connection_id, "last_seen_at": now}
+            awaiting = [
+                str(r[0])
+                for r in self.db.execute(
+                    "SELECT id FROM registry_workstation_starts WHERE workstation_id = ? "
+                    "AND status IN ('claimed', 'unconfirmed') ORDER BY created_at, id",
+                    (row["id"],),
+                )
+            ]
+        # A stream holding the older connection must notice at once.
+        self.net.notifier.notify(notify_key(row["id"]))
+        return {
+            "workstation_id": row["id"],
+            "connection_id": connection_id,
+            "association": self.association(row, now),
+            "awaiting_outcome": awaiting,
+        }
+
+    def _drop_connection(self, row: dict, connection_id: str) -> None:
+        """Under the lock: expire what was bound to a connection that is gone."""
+        for raw in self.db.execute(
+            f"SELECT {_R} FROM registry_workstation_starts WHERE workstation_id = ? "
+            "AND connection_id = ? AND status = 'pending'",
+            (row["id"], connection_id),
+        ):
+            self._finish(self._r(raw), "expired", code="disconnected", workstation=row)
+
+    def disconnect(self, workstation_id: str, connection_id: str) -> None:
+        """The stream ended. Unclaimed requests bound to it expire now."""
+        with self.net._locked():
+            row = self._get(workstation_id)
+            if row is None:
+                return
+            self._drop_connection(row, connection_id)
+            if row["connection_id"] == connection_id:
+                self.db.execute(
+                    "UPDATE registry_workstations SET connection_id = '' "
+                    "WHERE id = ? AND connection_id = ?",
+                    (workstation_id, connection_id),
+                )
+
+    def _current(self, workstation_id: str, connection_id: str) -> dict:
+        row = self._get(workstation_id)
+        if row is None or row["connection_id"] != connection_id:
+            raise ConnectionReplaced("this workstation connection was replaced by a newer one")
+        return row
+
+    def checkin(self, workstation_id: str, connection_id: str, frame: dict) -> dict:
+        """One check-in. Stamps this server's clock; replaces what the frame carries."""
+        changes: dict[str, Any] = {}
+        if "repositories" in frame:
+            changes["repositories_json"] = json.dumps(
+                parse_repositories(frame["repositories"]), separators=(",", ":")
+            )
+        if "capacity" in frame:
+            changes["capacity_free"], changes["capacity_total"] = parse_capacity(frame["capacity"])
+        with self.net._locked():
+            row = self._current(workstation_id, connection_id)
+            now = self.clock()
+            changes["last_seen_at"] = now
+            self.db.execute(
+                f"UPDATE registry_workstations SET {', '.join(f'{c} = ?' for c in changes)} "
+                "WHERE id = ? AND connection_id = ?",
+                (*changes.values(), workstation_id, connection_id),
+            )
+        return {
+            "association": self.association(row, now),
+            "checkin_interval_seconds": CHECKIN_INTERVAL_SECONDS,
+            "inactive_after_seconds": INACTIVE_AFTER_SECONDS,
+        }
+
+    def stream_poll(self, workstation_id: str, connection_id: str, exclude: set[str]) -> dict:
+        """One stream step: is the connection current, and what is waiting for it.
+
+        Reads only. A request is offered without its message, which the
+        workstation gets when its claim is accepted.
+        """
+        row = self._current(workstation_id, connection_id)
+        now = self.clock()
+        offers = []
+        for raw in self.db.execute(
+            f"SELECT {_R} FROM registry_workstation_starts WHERE workstation_id = ? "
+            "AND connection_id = ? AND status = 'pending' AND expires_at > ? "
+            "ORDER BY created_at, id",
+            (workstation_id, connection_id, now),
+        ):
+            request = self._r(raw)
+            if request["id"] not in exclude:
+                offers.append(
+                    {
+                        "id": request["id"],
+                        "repository": request["repository"],
+                        "requested_by": request["requester"],
+                        "expires_at": request["expires_at"],
+                    }
+                )
+        return {"offers": offers, "online": self._online(row, now)}
+
+    # ── association ───────────────────────────────────────────────────
+
+    def association(self, row: dict, now: float) -> dict:
+        """A short-lived token a session presents to be listed under this workstation."""
+        expires = int(now + ASSOCIATION_TTL_SECONDS)
+        return {
+            "token": f"{ASSOCIATION_PREFIX}.{row['id']}.{expires}.{self._signature(row, expires)}",
+            "expires_at": expires,
+        }
+
+    @staticmethod
+    def _signature(row: dict, expires: int) -> str:
+        return hmac.new(
+            row["association_key"].encode("utf-8"),
+            f"{row['id']}.{expires}".encode(),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def verified_workstation(self, token: Any) -> str:
+        """The workstation an association token was issued for, or ``""``.
+
+        An expired, malformed or forged token names no workstation. A session
+        that presents one still registers, as an unverified session.
+        """
+        if not isinstance(token, str):
+            return ""
+        parts = token.strip().split(".")
+        if len(parts) != 4 or parts[0] != ASSOCIATION_PREFIX or not parts[2].isdigit():
+            return ""
+        expires = int(parts[2])
+        if expires <= self.clock():
+            return ""
+        row = self._get(parts[1])
+        if row is None or not hmac.compare_digest(self._signature(row, expires), parts[3]):
+            return ""
+        return row["id"]
+
+    def verified_launch(self, request_id: Any, workstation_id: str) -> str:
+        """The start request a session says launched it, if that workstation claimed it."""
+        if not workstation_id or not isinstance(request_id, str) or not request_id.strip():
+            return ""
+        request = self._get_request(request_id.strip())
+        if (
+            request is None
+            or request["workstation_id"] != workstation_id
+            or request["status"] not in ("claimed", "unconfirmed", "started", "partial")
+        ):
+            return ""
+        return request["id"]
+
+    # ── directory ─────────────────────────────────────────────────────
+
+    def directory(self, viewer: str, *, is_admin: bool) -> list[dict]:
+        """Every registered workstation, with whether ``viewer`` may start a session on it.
+
+        ``viewer`` is a signed-in dashboard username. What a workstation
+        advertises (repositories, capacity) is shown only to someone who may
+        start a session on it.
+        """
+        self.expire_stale()
+        members = self.net.members()
+        now = self.clock()
+        items = []
+        for raw in self.db.execute(f"SELECT {_W} FROM registry_workstations ORDER BY name, id"):
+            row = self._w(raw)
+            owner = self._owner(row, members)
+            may = bool(is_admin or (viewer and viewer == owner))
+            connected = self._connected(row, now)
+            free, total = int(row["capacity_free"]), int(row["capacity_total"])
+            items.append(
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "owner": owner,
+                    "client": row["client"],
+                    "status": "online" if self._online(row, now) else "inactive",
+                    "connected": connected,
+                    "last_seen_at": row["last_seen_at"],
+                    "registered_at": row["registered_at"],
+                    "can_start": may and connected,
+                    "start_blocked": "" if may and connected else "offline" if may else "not_owner",
+                    "repositories": json.loads(row["repositories_json"]) if may else [],
+                    "capacity": {"free": free, "total": total} if may and free >= 0 else None,
+                }
+            )
+        return items
+
+    # ── start requests ────────────────────────────────────────────────
+
+    def _finish(
+        self,
+        request: dict,
+        status: str,
+        *,
+        code: str = "",
+        reason: str = "",
+        session_id: str = "",
+        workstation: dict | None = None,
+        event: str = "",
+    ) -> None:
+        """Under the lock: settle a request, clear its message and audit it."""
+        now = self.clock()
+        self.db.execute(
+            "UPDATE registry_workstation_starts SET status = ?, code = ?, reason = ?, "
+            "session_id = ?, finished_at = ?, message = '' WHERE id = ? AND status = ?",
+            (status, code, reason, session_id, now, request["id"], request["status"]),
+        )
+        self._audit(
+            event or status,
+            request=request,
+            workstation=workstation or self._get(request["workstation_id"]),
+            outcome=status,
+            code=code,
+            session_id=session_id,
+        )
+
+    def expire_stale(self) -> None:
+        """Expire unclaimed requests past their deadline or connection, and mark
+        long-unanswered claims as not confirmed. Takes the write lock only when
+        something is due."""
+        now = self.clock()
+        due = self.db.execute(
+            "SELECT 1 FROM registry_workstation_starts WHERE status = 'pending' "
+            "OR (status = 'claimed' AND claimed_at <= ?) LIMIT 1",
+            (now - UNCONFIRMED_AFTER_SECONDS,),
+        )
+        prune = now - self._pruned_at >= PRUNE_INTERVAL_SECONDS
+        if not due and not prune:
+            return
+        with self.net._locked():
+            now = self.clock()
+            for raw in self.db.execute(
+                f"SELECT {_R} FROM registry_workstation_starts WHERE status = 'pending'"
+            ):
+                request = self._r(raw)
+                row = self._get(request["workstation_id"])
+                if (
+                    row is None
+                    or row["connection_id"] != request["connection_id"]
+                    or not self._online(row, now)
+                ):
+                    self._finish(request, "expired", code="disconnected", workstation=row)
+                elif request["expires_at"] <= now:
+                    self._finish(request, "expired", code="not_claimed", workstation=row)
+            for raw in self.db.execute(
+                f"SELECT {_R} FROM registry_workstation_starts WHERE status = 'claimed' "
+                "AND claimed_at <= ?",
+                (now - UNCONFIRMED_AFTER_SECONDS,),
+            ):
+                self._finish(self._r(raw), "unconfirmed", code="not_confirmed")
+            if prune:
+                self._pruned_at = now
+                self.db.execute(
+                    "DELETE FROM registry_workstation_starts WHERE status NOT IN "
+                    "('pending', 'claimed') AND created_at < ?",
+                    (now - RETENTION_SECONDS,),
+                )
+
+    def submit(
+        self,
+        requester: str,
+        *,
+        is_admin: bool,
+        workstation_id: str,
+        repository: Any,
+        message: Any,
+        request_id: Any,
+    ) -> dict:
+        """Ask a workstation to start a session. Idempotent on ``request_id``.
+
+        ``requester`` is the signed-in dashboard username and ``is_admin`` that
+        account's administrator flag, both from the dashboard session.
+        """
+        from mira.registry.agent_network import MAX_BODY
+
+        requester = (requester or "").strip()
+        if not requester:
+            raise StartRefused("forbidden", "sign in to start a session", 403)
+        if not isinstance(request_id, str) or not _REQUEST_ID.match(request_id):
+            raise StartRefused(
+                "invalid_request",
+                "request_id must be 1-200 characters of letters, digits, '.', '_', ':' or '-'",
+            )
+        if not isinstance(repository, str) or not _REPOSITORY.match(repository):
+            raise StartRefused("invalid_request", "choose a repository")
+        if not isinstance(message, str) or not message.strip():
+            raise StartRefused("invalid_request", "a message is required")
+        if len(message) > MAX_BODY:
+            raise StartRefused(
+                "invalid_request", f"the message is longer than {MAX_BODY} characters"
+            )
+        content = _sha(json.dumps([workstation_id, repository, message], separators=(",", ":")))
+        self.expire_stale()
+        refused: StartRefused | None = None
+        row: dict | None = None
+        try:
+            with self.net._locked():
+                now = self.clock()
+                existing = self._requested(requester, request_id, content)
+                if existing is not None:
+                    return self.public_request(existing)
+                row = self._get(workstation_id)
+                refused = self._refusal(row, requester, is_admin, repository, now)
+                if refused is None:
+                    assert row is not None
+                    request = {
+                        "id": f"{REQUEST_PREFIX}{uuid.uuid4().hex}",
+                        "client_request_id": request_id,
+                        "requester": requester,
+                        "requester_key": _sha(requester),
+                        "workstation_id": row["id"],
+                        "connection_id": row["connection_id"],
+                        "repository": repository,
+                        "message": message,
+                        "content_sha256": content,
+                        "status": "pending",
+                        "code": "",
+                        "reason": "",
+                        "session_id": "",
+                        "created_at": now,
+                        "claimed_at": 0.0,
+                        "finished_at": 0.0,
+                        "expires_at": now + START_CLAIM_SECONDS,
+                    }
+                    self.db.execute(
+                        f"INSERT INTO registry_workstation_starts ({_R}) "
+                        f"VALUES ({', '.join('?' * len(_R_COLUMNS))})",
+                        tuple(request[c] for c in _R_COLUMNS),
+                    )
+                    self._audit("submitted", request=request, workstation=row)
+        except Exception as exc:
+            from mira.registry.db import is_unique_violation
+
+            # A concurrent repeat with the same request_id inserted first.
+            if not is_unique_violation(exc):
+                raise
+            existing = self._requested(requester, request_id, content)
+            if existing is None:
+                raise
+            return self.public_request(existing)
+        if refused is not None:
+            with self.net._locked():
+                self._audit(
+                    "refused",
+                    workstation=row,
+                    requester=requester,
+                    repository=repository,
+                    outcome="refused",
+                    code=refused.code,
+                )
+            raise refused
+        self.net.notifier.notify(notify_key(request["workstation_id"]))
+        return self.public_request(request)
+
+    def _requested(self, requester: str, request_id: str, content: str) -> dict | None:
+        rows = self.db.execute(
+            f"SELECT {_R} FROM registry_workstation_starts "
+            "WHERE requester_key = ? AND requester = ? AND client_request_id = ?",
+            (_sha(requester), requester, request_id),
+        )
+        if not rows:
+            return None
+        existing = self._r(rows[0])
+        if existing["content_sha256"] != content:
+            raise StartRefused(
+                "request_id_reused", "request_id was already used for another request", 409
+            )
+        return existing
+
+    def _may_start(self, row: dict, requester: str, is_admin: bool, members: set[str]) -> bool:
+        return bool(is_admin or (requester and requester == self._owner(row, members)))
+
+    def _refusal(
+        self, row: dict | None, requester: str, is_admin: bool, repository: str, now: float
+    ) -> StartRefused | None:
+        """Why a submission is refused, or ``None``. Rights are checked first."""
+        if row is None:
+            return StartRefused("workstation_not_found", "no such workstation", 404)
+        if not self._may_start(row, requester, is_admin, self.net.members()):
+            return StartRefused(
+                "forbidden",
+                "only the workstation's owner and administrators can start a session on it",
+                403,
+            )
+        if not self._connected(row, now):
+            return StartRefused("workstation_offline", "the workstation is not connected", 409)
+        advertised = {r["key"]: r for r in json.loads(row["repositories_json"])}
+        chosen = advertised.get(repository)
+        if chosen is None:
+            return StartRefused(
+                "repository_unknown", "the workstation does not offer that repository", 400
+            )
+        if not chosen["available"]:
+            return StartRefused(
+                "repository_unavailable",
+                chosen["reason"] or "that repository is not available on the workstation",
+                409,
+            )
+        if int(row["capacity_free"]) == 0:
+            return StartRefused(
+                "capacity_exhausted", "the workstation has no free session slot", 409
+            )
+        open_requests = self.db.execute(
+            "SELECT COUNT(*) FROM registry_workstation_starts WHERE workstation_id = ? "
+            "AND status IN ('pending', 'claimed')",
+            (row["id"],),
+        )[0][0]
+        if int(open_requests) >= MAX_OPEN_REQUESTS_PER_WORKSTATION:
+            return StartRefused(
+                "too_many_requests", "the workstation has too many starts in progress", 429
+            )
+        return None
+
+    def request(self, viewer: str, *, is_admin: bool, request_id: str) -> dict:
+        """One start request, for its requester or an administrator."""
+        from mira.registry.model import NotFound
+
+        self.expire_stale()
+        row = self._get_request(request_id)
+        if row is None or not (is_admin or (viewer and viewer == row["requester"])):
+            raise NotFound(f"no start request {request_id}")
+        return self.public_request(row)
+
+    def claim(self, workstation_id: str, connection_id: str, request_id: Any) -> dict:
+        """The workstation takes a request. Rights are checked again here.
+
+        Returns ``{"ok": True, "request": {...with the message}}`` or
+        ``{"ok": False, "code", "error"}``. Repeating a claim on the same
+        connection returns the request again.
+        """
+
+        def refuse(code: str, error: str) -> dict:
+            echoed = request_id if isinstance(request_id, str) else None
+            return {"ok": False, "request_id": echoed, "code": code, "error": error}
+
+        if not isinstance(request_id, str):
+            return refuse("unknown_request", "request_id must be a string")
+        with self.net._locked():
+            row = self._current(workstation_id, connection_id)
+            now = self.clock()
+            request = self._get_request(request_id)
+            if request is None or request["workstation_id"] != workstation_id:
+                return refuse("unknown_request", "no such start request for this workstation")
+            again = request["status"] == "claimed" and request["connection_id"] == connection_id
+            if request["status"] != "pending" and not again:
+                return refuse(request["status"], "this start request is no longer waiting")
+            if not again:
+                if request["connection_id"] != connection_id:
+                    self._finish(request, "expired", code="disconnected", workstation=row)
+                    return refuse("expired", "this start request was bound to an older connection")
+                if request["expires_at"] <= now:
+                    self._finish(request, "expired", code="not_claimed", workstation=row)
+                    return refuse("expired", "this start request expired")
+                requester = request["requester"]
+                members = self.net.members()
+                is_admin = requester in self.admins()
+                if not (
+                    (is_admin or requester in members)
+                    and self._may_start(row, requester, is_admin, members)
+                ):
+                    self._finish(
+                        request, "failed", code="forbidden", workstation=row, event="claim_refused"
+                    )
+                    return refuse("forbidden", "the requester may no longer start a session here")
+                self.db.execute(
+                    "UPDATE registry_workstation_starts SET status = 'claimed', claimed_at = ? "
+                    "WHERE id = ? AND status = 'pending'",
+                    (now, request["id"]),
+                )
+                self._audit("claimed", request=request, workstation=row)
+        return {
+            "ok": True,
+            "request_id": request["id"],
+            "request": {
+                "id": request["id"],
+                "repository": request["repository"],
+                "message": request["message"],
+                "requested_by": request["requester"],
+            },
+        }
+
+    def outcome(self, workstation_id: str, frame: dict) -> dict:
+        """The workstation reports what happened to a request it claimed.
+
+        The first outcome is kept; a repeat returns the stored one. It is
+        accepted on any of the workstation's connections, so an outcome lost
+        with one connection can be reported again on the next.
+        """
+        from mira.registry.agent_network import _address
+
+        request_id = frame.get("request_id")
+        outcome = frame.get("outcome")
+        if not isinstance(request_id, str):
+            raise RegistryError("request_id must be a string")
+        if outcome not in OUTCOMES:
+            raise RegistryError(f"outcome must be one of {', '.join(OUTCOMES)}")
+        session_id = "" if outcome == "failed" else _address(frame.get("session_id"))
+        code = frame.get("code") or ""
+        if not isinstance(code, str) or (code and not _CODE.match(code)):
+            raise RegistryError("code is a short lowercase identifier")
+        code = code or {"failed": "launch_failed", "partial": "message_failed"}.get(outcome, "")
+        reason = _string(frame.get("reason"), "reason", MAX_REASON)
+        with self.net._locked():
+            request = self._get_request(request_id)
+            if request is None or request["workstation_id"] != workstation_id:
+                raise RegistryError("no such start request for this workstation")
+            if request["status"] in ("claimed", "unconfirmed"):
+                self._finish(request, outcome, code=code, reason=reason, session_id=session_id)
+            elif request["status"] not in OUTCOMES:
+                raise RegistryError("this start request was not claimed")
+            stored = self._get_request(request_id)
+        assert stored is not None
+        return {
+            "request_id": stored["id"],
+            "status": stored["status"],
+            "session_id": stored["session_id"],
+        }
+
+
+def notify_key(workstation_id: str) -> str:
+    """The notifier key that wakes a workstation's stream. No session address has a space."""
+    return f"workstation {workstation_id}"
+
+
+# ── MCP tools ─────────────────────────────────────────────────────────
+
+_STR = {"type": "string"}
+TOOLS = [
+    {
+        "name": "register_workstation",
+        "description": (
+            "Register this machine as a workstation so it is listed on the Agents page even "
+            "with no session running. The owner comes from your token. The first call returns "
+            "a secret once: store it, and pass workstation_id and secret after a restart to "
+            "keep the same workstation. Then open /mcp/workstation-stream and check in."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "The name people see."},
+                "workstation_id": _STR,
+                "secret": _STR,
+                "client": {"type": "string", "description": "The program registering it."},
+            },
+            "required": ["name"],
+        },
+    }
+]
+TOOL_NAMES = frozenset(t["name"] for t in TOOLS)
+
+
+def call_tool(name: str, args: dict, actor: Actor) -> dict:
+    from mira.registry.agent_network import get_network
+
+    if name == "register_workstation":
+        return get_network().workstations.register(actor, args)
+    raise RegistryError(f"unknown tool {name}")

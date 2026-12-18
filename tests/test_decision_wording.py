@@ -473,6 +473,8 @@ AGENT_NETWORK = {
     "receive_agent_messages",
     "ack_agent_message",
     "get_agent_message_status",
+    # Registers a machine; it reads and returns no decision text.
+    "register_workstation",
 }
 
 

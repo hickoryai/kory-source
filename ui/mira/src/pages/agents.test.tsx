@@ -1,0 +1,710 @@
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react"
+import { MemoryRouter, Route, Routes, useLocation } from "react-router"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import {
+  agentsApi,
+  apiErrorDetail,
+  type AgentDetail,
+  type AgentDirectory,
+  type AgentSession,
+  type StartRequest,
+  type Workstation,
+} from "@/lib/api/agents"
+
+import { AgentsPage } from "./agents"
+import { buildGroups, startBlockedReason } from "./agents-model"
+
+const ME = "me@example.com"
+const OTHER = "other@example.com"
+const NOW = 1_800_000_000
+
+function session(fields: Partial<AgentSession>): AgentSession {
+  return {
+    id: "s-1",
+    owner: ME,
+    owner_known: true,
+    agent: "agent-1",
+    actor_kind: "agent",
+    model: "example-model-1",
+    client: "",
+    workstation: "",
+    workstation_id: "",
+    launch_request: "",
+    repo: "example/service",
+    task: "",
+    ticket: "",
+    pr: "",
+    parent_session: "",
+    status: "live",
+    epoch: 1,
+    registered_at: NOW,
+    renewed_at: NOW,
+    expires_at: NOW + 90,
+    can_message: true,
+    ...fields,
+  }
+}
+
+function workstation(fields: Partial<Workstation>): Workstation {
+  return {
+    id: "w-mine",
+    name: "devbox",
+    owner: ME,
+    client: "",
+    status: "online",
+    connected: true,
+    last_seen_at: NOW - 5,
+    registered_at: NOW - 1000,
+    can_start: true,
+    start_blocked: "",
+    repositories: [
+      {
+        key: "example/service",
+        label: "example/service",
+        available: true,
+        reason: "",
+      },
+    ],
+    capacity: { free: 1, total: 2 },
+    ...fields,
+  }
+}
+
+function directory(fields: Partial<AgentDirectory>): AgentDirectory {
+  return {
+    items: [],
+    organization_allows_all: false,
+    me: ME,
+    modes: ["queue", "interrupt"],
+    is_admin: false,
+    workstations: [],
+    now: NOW,
+    ...fields,
+  }
+}
+
+function start(fields: Partial<StartRequest>): StartRequest {
+  return {
+    id: "r-1",
+    request_id: "ui-1",
+    workstation_id: "w-mine",
+    repository: "example/service",
+    requested_by: ME,
+    status: "pending",
+    code: "",
+    reason: "",
+    session_id: "",
+    created_at: NOW,
+    claimed_at: 0,
+    finished_at: 0,
+    expires_at: NOW + 60,
+    ...fields,
+  }
+}
+
+const MINE = workstation({})
+const THEIRS = workstation({
+  id: "w-theirs",
+  name: "devbox",
+  owner: OTHER,
+  can_start: false,
+  start_blocked: "not_owner",
+  repositories: [],
+  capacity: null,
+})
+const EMPTY_INACTIVE = workstation({
+  id: "w-idle",
+  name: "sleeper",
+  status: "inactive",
+  connected: false,
+  last_seen_at: NOW - 600,
+  can_start: false,
+  start_blocked: "offline",
+})
+
+function Where() {
+  return <output data-testid="where">{useLocation().pathname}</output>
+}
+
+function page(path = "/agents") {
+  return render(
+    <MemoryRouter initialEntries={[path]}>
+      <Routes>
+        <Route path="agents/:sessionId?" element={<AgentsPage />} />
+      </Routes>
+      <Where />
+    </MemoryRouter>
+  )
+}
+
+function group(name: RegExp | string) {
+  return screen.getByRole("region", { name })
+}
+
+function bar(region: HTMLElement) {
+  return within(region).getAllByRole("button")[0]
+}
+
+beforeEach(() => {
+  window.localStorage.clear()
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe("grouping", () => {
+  it("never merges a session into a registered workstation by name alone", () => {
+    const groups = buildGroups(
+      [MINE, THEIRS],
+      [
+        session({
+          id: "verified",
+          workstation: "devbox",
+          workstation_id: "w-mine",
+        }),
+        session({ id: "legacy", workstation: "devbox" }),
+        session({ id: "nameless" }),
+      ]
+    )
+    expect(groups.map((g) => [g.key, g.sessions.map((s) => s.id)])).toEqual([
+      ["ws:w-mine", ["verified"]],
+      ["ws:w-theirs", []],
+      ["box:devbox", ["legacy"]],
+      ["unknown-box", ["nameless"]],
+    ])
+    expect(startBlockedReason(groups[0])).toBe("")
+    expect(startBlockedReason(groups[1])).toContain(
+      `Only ${OTHER} and Source admins`
+    )
+    expect(startBlockedReason(groups[2])).toContain("cannot verify")
+  })
+
+  it("reads the code and message of a refused request", () => {
+    const refused = new Error(
+      'API error 409: {"detail":{"code":"capacity_exhausted","message":"no slot"}}'
+    )
+    expect(apiErrorDetail(refused)).toEqual({
+      status: 409,
+      code: "capacity_exhausted",
+      message: "no slot",
+    })
+    expect(apiErrorDetail(new Error("Failed to fetch")).status).toBe(0)
+  })
+})
+
+describe("AgentsPage", () => {
+  it("lists every workstation, opens only the viewer's own, and keeps their choices", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        workstations: [MINE, THEIRS, EMPTY_INACTIVE],
+        items: [
+          session({
+            id: "mine-1",
+            task: "Fix importer",
+            workstation_id: "w-mine",
+          }),
+          session({
+            id: "theirs-1",
+            task: "Review",
+            owner: OTHER,
+            workstation_id: "w-theirs",
+          }),
+          session({
+            id: "old-1",
+            task: "Legacy",
+            owner: OTHER,
+            workstation: "laptop",
+          }),
+          session({ id: "lost-1", task: "Nameless", owner: OTHER }),
+        ],
+      })
+    )
+    const first = page()
+    await screen.findByText("Fix importer")
+    const regions = screen.getAllByRole("region")
+    expect(regions.map((r) => r.getAttribute("data-group"))).toEqual([
+      "ws:w-mine",
+      "ws:w-theirs",
+      "ws:w-idle",
+      "box:laptop",
+      "unknown-box",
+    ])
+    // Mine are open (including my box with no agents); other people's are closed.
+    expect(regions.map((r) => bar(r).getAttribute("aria-expanded"))).toEqual([
+      "true",
+      "false",
+      "true",
+      "false",
+      "false",
+    ])
+    const idle = group("Workstation sleeper")
+    expect(idle.textContent).toContain("Inactive")
+    expect(idle.textContent).toContain("Last contact 10 min ago")
+    expect(idle.textContent).toContain("0 agents")
+    expect(idle.textContent).toContain(
+      "No agents. This workstation is not checking in."
+    )
+    expect(regions[0].textContent).toContain("Online")
+    expect(regions[0].textContent).toContain("1 agent")
+    expect(group("Workstation laptop").textContent).toContain("Unverified")
+    expect(group("Workstation Unknown workstation").textContent).toContain(
+      "1 agent"
+    )
+    expect(screen.queryByText("Review")).toBeNull()
+
+    // The viewer's choices survive a refresh of the page.
+    fireEvent.click(bar(regions[1]))
+    expect(screen.getByText("Review")).toBeTruthy()
+    fireEvent.click(bar(regions[0]))
+    expect(screen.queryByText("Fix importer")).toBeNull()
+    first.unmount()
+    page()
+    await screen.findByText("Review")
+    expect(
+      screen
+        .getAllByRole("region")
+        .map((r) => bar(r).getAttribute("aria-expanded"))
+    ).toEqual(["false", "true", "true", "false", "false"])
+  })
+
+  it("shows an online workstation with no agents as Idle", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE] })
+    )
+    page()
+    const region = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    expect(region.textContent).toContain("Idle")
+    expect(region.textContent).toContain(
+      "No agents are running on this workstation."
+    )
+  })
+
+  it("explains why + is off for other viewers, offline boxes and unverified groups", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        workstations: [MINE, THEIRS, EMPTY_INACTIVE],
+        items: [session({ id: "old-1", workstation: "laptop" })],
+      })
+    )
+    page()
+    await screen.findByRole("region", { name: "Workstation sleeper" })
+    const plus = (region: HTMLElement) =>
+      within(region).getByRole("button", { name: /^Start a session on/ })
+    const [mine, theirs, sleeper, laptop] = screen.getAllByRole("region")
+    expect(plus(mine).getAttribute("aria-disabled")).toBeNull()
+    for (const [region, words] of [
+      [theirs, `Only ${OTHER} and Source admins can start sessions`],
+      [sleeper, "is not connected"],
+      [laptop, "cannot verify the workstation"],
+    ] as const) {
+      const button = plus(region)
+      expect(button.getAttribute("aria-disabled")).toBe("true")
+      const reason = document.getElementById(
+        button.getAttribute("aria-describedby")!
+      )!
+      expect(reason.textContent).toContain(words)
+      fireEvent.click(button)
+    }
+    expect(screen.queryByRole("dialog")).toBeNull()
+  })
+
+  it("starts a session once, then reveals and marks the new agent past a filter", async () => {
+    window.localStorage.setItem(
+      "kory-source.agents.v1",
+      JSON.stringify({
+        open: { "ws:w-mine": false },
+        owner: `owner:${OTHER}`,
+        box: "__all__",
+      })
+    )
+    const list = vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        workstations: [MINE],
+        items: [
+          session({
+            id: "theirs-1",
+            task: "Review",
+            owner: OTHER,
+            workstation: "laptop",
+          }),
+        ],
+      })
+    )
+    const post = vi
+      .spyOn(agentsApi, "startSession")
+      .mockResolvedValue(start({ status: "pending" }))
+    const poll = vi
+      .spyOn(agentsApi, "getStart")
+      .mockResolvedValue(start({ status: "claimed", claimed_at: NOW }))
+    page()
+    // The owner filter hides my own empty workstation; clear it to reach +.
+    await screen.findByRole("region", { name: "Workstation laptop" })
+    expect(
+      screen.queryByRole("region", { name: "Workstation devbox" })
+    ).toBeNull()
+    window.localStorage.setItem(
+      "kory-source.agents.v1",
+      JSON.stringify({
+        open: { "ws:w-mine": false },
+        owner: `owner:${ME}`,
+        box: "__all__",
+      })
+    )
+    cleanup()
+    page()
+    const region = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    expect(bar(region).getAttribute("aria-expanded")).toBe("false")
+    const plus = within(region).getByRole("button", {
+      name: "Start a session on devbox",
+    })
+    plus.focus()
+    fireEvent.click(plus)
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Start a session",
+    })
+    expect(dialog.textContent).toContain("On devbox")
+    expect(dialog.textContent).toContain(ME)
+    const send = within(dialog).getByRole("button", { name: "Send" })
+    // A message is required.
+    expect(send.hasAttribute("disabled")).toBe(true)
+    fireEvent.change(within(dialog).getByLabelText("First message"), {
+      target: { value: "Fix the importer" },
+    })
+    fireEvent.click(send)
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+    const sent = post.mock.calls[0]
+    expect(sent[0]).toBe("w-mine")
+    expect(sent[1]).toMatchObject({
+      repository: "example/service",
+      message: "Fix the importer",
+    })
+    expect(sent[1].request_id).toMatch(/^ui-/)
+    await within(dialog).findByText(/Starting\. The workstation is launching/)
+    // While it is in flight, Send is off: a second click cannot start another.
+    expect(
+      within(dialog)
+        .getByRole("button", { name: "Starting…" })
+        .hasAttribute("disabled")
+    ).toBe(true)
+    await waitFor(() => expect(poll).toHaveBeenCalledWith("r-1"), {
+      timeout: 3000,
+    })
+
+    // Confirmation: the session is under my workstation, owned by someone the filter hides.
+    list.mockResolvedValue(
+      directory({
+        workstations: [MINE],
+        items: [
+          session({
+            id: "theirs-1",
+            task: "Review",
+            owner: OTHER,
+            workstation: "laptop",
+          }),
+          session({
+            id: "s-new",
+            task: "New work",
+            owner: OTHER,
+            workstation_id: "w-mine",
+          }),
+        ],
+      })
+    )
+    poll.mockResolvedValue(start({ status: "started", session_id: "s-new" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), {
+      timeout: 3000,
+    })
+    const row = await screen.findByText("New work")
+    const button = row.closest("button")!
+    expect(button.getAttribute("data-highlight")).toBe("true")
+    expect(button.textContent).toContain("New session")
+    const after = screen.getByRole("region", { name: "Workstation devbox" })
+    expect(bar(after).getAttribute("aria-expanded")).toBe("true")
+    expect(post).toHaveBeenCalledTimes(1)
+    // Focus went back to the + that opened the dialog.
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("aria-label")).toBe(
+        "Start a session on devbox"
+      )
+    )
+    // The draft is gone: the next start begins empty.
+    fireEvent.click(
+      within(after).getByRole("button", { name: "Start a session on devbox" })
+    )
+    const again = await screen.findByRole("dialog", { name: "Start a session" })
+    expect(
+      (within(again).getByLabelText("First message") as HTMLTextAreaElement)
+        .value
+    ).toBe("")
+  })
+
+  it("keeps the draft on an error and retries an unknown outcome under the same key", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE] })
+    )
+    const post = vi
+      .spyOn(agentsApi, "startSession")
+      .mockRejectedValueOnce(new Error("Failed to fetch"))
+      .mockRejectedValueOnce(
+        new Error(
+          'API error 409: {"detail":{"code":"capacity_exhausted","message":"no free slot"}}'
+        )
+      )
+      .mockResolvedValue(
+        start({
+          status: "failed",
+          code: "repository_unavailable",
+          reason: "No free checkout",
+        })
+      )
+    page()
+    const region = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    fireEvent.click(
+      within(region).getByRole("button", { name: "Start a session on devbox" })
+    )
+    const dialog = await screen.findByRole("dialog", {
+      name: "Start a session",
+    })
+    const box = within(dialog).getByLabelText(
+      "First message"
+    ) as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: "Fix the importer" } })
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Send" }))
+    expect((await within(dialog).findByRole("alert")).textContent).toContain(
+      "it will not start twice"
+    )
+    expect(box.value).toBe("Fix the importer")
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Send" }))
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(2))
+    // The lost reply is retried under the same key, so Source reconciles it.
+    expect(post.mock.calls[1][1].request_id).toBe(
+      post.mock.calls[0][1].request_id
+    )
+    await waitFor(() =>
+      expect(within(dialog).getByRole("alert").textContent).toContain(
+        "no free session slot"
+      )
+    )
+    expect(box.value).toBe("Fix the importer")
+
+    // A refusal created nothing, so the next Send is a new request.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Send" }))
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(3))
+    expect(post.mock.calls[2][1].request_id).not.toBe(
+      post.mock.calls[0][1].request_id
+    )
+    await waitFor(() =>
+      expect(within(dialog).getByRole("alert").textContent).toContain(
+        "not available on the workstation: No free checkout"
+      )
+    )
+    expect(box.value).toBe("Fix the importer")
+    // Closing keeps the draft, and the bar says the start failed.
+    fireEvent.keyDown(dialog, { key: "Escape" })
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(
+      screen.getByRole("region", { name: "Workstation devbox" }).textContent
+    ).toContain("Start failed")
+    fireEvent.click(
+      screen.getByRole("button", { name: "Start a session on devbox" })
+    )
+    const reopened = await screen.findByRole("dialog", {
+      name: "Start a session",
+    })
+    expect(
+      (within(reopened).getByLabelText("First message") as HTMLTextAreaElement)
+        .value
+    ).toBe("Fix the importer")
+  })
+
+  it("shows a delayed confirmation as pending and reconciles it after a reload", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE], now: NOW + 100 })
+    )
+    const post = vi.spyOn(agentsApi, "startSession")
+    const poll = vi
+      .spyOn(agentsApi, "getStart")
+      .mockResolvedValue(start({ status: "claimed", claimed_at: NOW }))
+    window.localStorage.setItem(
+      "kory-source.agents.v1",
+      JSON.stringify({
+        open: {},
+        owner: "__all__",
+        box: "__all__",
+        starts: { "w-mine": "r-1" },
+      })
+    )
+    page()
+    const region = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    await waitFor(() => expect(poll).toHaveBeenCalledWith("r-1"))
+    await waitFor(() =>
+      expect(region.textContent).toContain("Awaiting confirmation")
+    )
+    fireEvent.click(
+      within(region).getByRole("button", { name: "Start a session on devbox" })
+    )
+    const dialog = await screen.findByRole("dialog", {
+      name: "Start a session",
+    })
+    expect(dialog.textContent).toContain("it is never sent twice")
+    expect(
+      within(dialog)
+        .getByRole("button", { name: "Starting…" })
+        .hasAttribute("disabled")
+    ).toBe(true)
+
+    poll.mockResolvedValue(
+      start({ status: "unconfirmed", code: "not_confirmed", claimed_at: NOW })
+    )
+    await waitFor(
+      () =>
+        expect(dialog.textContent).toContain("Source will not send it again"),
+      {
+        timeout: 3000,
+      }
+    )
+    expect(region.textContent).toContain("Not confirmed")
+    expect(
+      within(dialog)
+        .getByRole("button", { name: "Send" })
+        .hasAttribute("disabled")
+    ).toBe(true)
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it("opens a partly started session with its undelivered message ready to send", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        workstations: [MINE],
+        items: [
+          session({ id: "s-new", task: "New work", workstation_id: "w-mine" }),
+        ],
+      })
+    )
+    vi.spyOn(agentsApi, "startSession").mockResolvedValue(
+      start({ status: "partial", code: "message_failed", session_id: "s-new" })
+    )
+    vi.spyOn(agentsApi, "getAgent").mockResolvedValue({
+      ...session({ id: "s-new", task: "New work", workstation_id: "w-mine" }),
+      access: "owner",
+      messages: [],
+    } as AgentDetail)
+    page()
+    const region = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    fireEvent.click(
+      within(region).getByRole("button", { name: "Start a session on devbox" })
+    )
+    const dialog = await screen.findByRole("dialog", {
+      name: "Start a session",
+    })
+    fireEvent.change(within(dialog).getByLabelText("First message"), {
+      target: { value: "Fix the importer" },
+    })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Send" }))
+    const agent = await screen.findByRole("dialog", { name: "New work" })
+    expect(
+      (within(agent).getByLabelText("Message to agent") as HTMLTextAreaElement)
+        .value
+    ).toBe("Fix the importer")
+    expect(within(agent).getByRole("status").textContent).toContain(
+      "first message was not delivered"
+    )
+    expect(screen.getByTestId("where").textContent).toBe("/agents/s-new")
+  })
+
+  it("opens an agent in a dialog from a row or a direct link, and Escape returns", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        workstations: [MINE],
+        items: [
+          session({
+            id: "mine-1",
+            task: "Fix importer",
+            workstation_id: "w-mine",
+          }),
+        ],
+      })
+    )
+    const detail = vi.spyOn(agentsApi, "getAgent").mockResolvedValue({
+      ...session({ id: "mine-1", task: "Fix importer", workstation: "devbox" }),
+      access: "owner",
+      messages: [
+        {
+          id: "m-1",
+          client_message_id: "ui-m-1",
+          to: "mine-1",
+          mode: "interrupt",
+          body: "Earlier message",
+          status: "accepted",
+          status_reason: "",
+          sender: {
+            kind: "human",
+            sub: ME,
+            owner: ME,
+            model: "",
+            session: "",
+            client: "",
+          },
+          attempts: 1,
+          created_at: NOW,
+          last_delivered_at: NOW,
+          acked_at: NOW,
+          expires_at: NOW + 86400,
+        },
+      ],
+    } as AgentDetail)
+    const first = page()
+    const row = (await screen.findByText("Fix importer")).closest("button")!
+    row.focus()
+    fireEvent.click(row)
+    const dialog = await screen.findByRole("dialog", { name: "Fix importer" })
+    expect(screen.getByTestId("where").textContent).toBe("/agents/mine-1")
+    expect(detail).toHaveBeenCalledWith("mine-1")
+    // History, delivery status, the interrupt mode and the composer are all there.
+    expect(dialog.textContent).toContain("Earlier message")
+    expect(dialog.textContent).toContain("Delivered to router")
+    expect(dialog.textContent).toContain("Interrupt active turn")
+    expect(within(dialog).getByLabelText("Message to agent")).toBeTruthy()
+    expect(
+      within(dialog).getByText("Sending as you. The agent sees your identity.")
+    ).toBeTruthy()
+    expect(dialog.contains(document.activeElement)).toBe(true)
+
+    fireEvent.keyDown(dialog, { key: "Escape" })
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(screen.getByTestId("where").textContent).toBe("/agents")
+    await waitFor(() => expect(document.activeElement).toBe(row))
+    first.unmount()
+
+    // A direct link opens the same dialog.
+    page("/agents/mine-1")
+    expect(
+      await screen.findByRole("dialog", { name: "Fix importer" })
+    ).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "Close agent" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  })
+})

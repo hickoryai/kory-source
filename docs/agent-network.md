@@ -67,6 +67,12 @@ Identity comes only from the verified token, never from a request body:
 Metadata fields are `task`, `repo`, `workstation`, `ticket`, `pr`, `client`
 and `parent_session` (the session that spawned this one).
 
+`register_agent_session` and `renew_agent_session` also take two optional
+fields, described under [Workstations](#workstations-and-remote-starts):
+`workstation_association` and `launch_request`. Both calls return
+`workstation_id` and `launch_request` as Source accepted them (`""` when it
+did not). A client that sends neither works as before.
+
 Renew, close, receive and acknowledge need a token with the registering
 token's `kind`, `sub` and `owner` claim exactly as signed, plus the current
 `lease`. The address belongs to that principal even if the owner later signs
@@ -212,9 +218,224 @@ These need a dashboard session. The caller is the signed-in person.
 
 | Route | Purpose |
 |-------|---------|
-| `GET /api/registry/agents` | The live directory with `can_message`. |
+| `GET /api/registry/agents` | The live directory with `can_message`, plus `workstations` (every registered workstation), `is_admin` and `now` (the server's clock). |
+| `POST /api/registry/workstations/{id}/starts` | Ask a workstation to start a session: `{repository, message, request_id}`. Owner or administrator only. |
+| `GET /api/registry/workstation-starts/{id}` | One start request, for its requester or an administrator. |
 | `GET /api/registry/agents/{id}` | One session, with the caller's messages to it and their status. |
 | `POST /api/registry/agents/{id}/messages` | Send as the signed-in person: `{body, mode, message_id?}`. |
 | `GET /api/registry/agent-settings` | The caller's own preferences, the team members they can grant, and the override. |
 | `PUT /api/registry/agent-settings/personal` | `{allow_team, grants}` for the caller only. |
 | `PUT /api/registry/agent-settings/organization` | `{allow_all}`, administrators only. |
+
+## Workstations and remote starts
+
+A workstation is a machine that runs agent sessions. It registers itself,
+keeps one outbound WebSocket open and checks in every 20 seconds, so the
+Agents page lists it even with no session running. Its owner, or a dashboard
+administrator, can ask it to start a session.
+
+Everything here is optional for existing clients. A session that sends no
+association still registers and is listed under the workstation name it
+reports, or under "Unknown workstation". Such a group is unverified: it has no
+owner of its own and cannot start sessions. A session is listed under a
+registered workstation only when Source verified its association; a matching
+name never merges the two, so during a rollout one machine can appear as a
+registered workstation and as an unverified group.
+
+### Identity and rights
+
+- **Owner.** A workstation's owner is the person its registering token's
+  issuer vouches for, by the same rule as a session's owner. A token that
+  names no person cannot register a workstation. Nothing in a request body or
+  a display name decides the owner.
+- **Credential.** Registration returns a `secret` once. Source stores only its
+  SHA-256. Re-registering and connecting need the `workstation_id`, the
+  `secret` and an ordinary registry JWT for the same person. An unknown id and
+  a wrong secret get the same answer. The secret alone opens nothing: it sends
+  no message, acts for no session and reads no directory.
+- **Tokens refused.** A receive-only token and a repository-scoped credential
+  can neither register nor connect a workstation.
+- **Who may start a session.** A signed-in dashboard person who is the
+  workstation's owner, or a dashboard administrator. Source checks this when
+  the request is submitted and again when the workstation claims it; if the
+  person lost the right in between, the claim is refused and the workstation
+  never receives the message. Message grants, "all team members" and the
+  organization override give no right to start a session, and no MCP tool
+  submits a start request.
+- **Organization.** As for sessions: the instance's database, signing key and
+  dashboard accounts are the boundary. A token or workstation from another
+  instance means nothing here.
+
+### Registering
+
+`register_workstation` (MCP tool on `/mcp`, ordinary registry JWT):
+
+| Argument | Meaning |
+|----------|---------|
+| `name` | Required. The display name, at most 120 characters. Two workstations may share one. |
+| `workstation_id`, `secret` | Optional, together: reuse the workstation registered earlier, after a restart. |
+| `client` | Optional. The program registering it. |
+
+It returns `workstation_id`, `name`, `owner`, `checkin_interval_seconds`
+(20), `inactive_after_seconds` (60), `stream_path`, and, only when a new
+workstation was created, `secret`. Store the id and the secret where they
+survive a restart. A person holds at most 200 workstations.
+
+### Workstation stream
+
+```
+GET /mcp/workstation-stream   (WebSocket)
+Authorization: Bearer <registry JWT>
+X-Kory-Workstation: <workstation_id>
+X-Kory-Workstation-Secret: <secret>
+```
+
+A handshake without a valid ordinary token is refused (HTTP 403). The
+workstation has one live connection: a newer one replaces the older. Frames
+are JSON text, at most 256 KiB.
+
+Server frames:
+
+| Frame | When |
+|-------|------|
+| `{"type": "ready", "workstation_id", "connection_id", "checkin_interval_seconds", "inactive_after_seconds", "association", "awaiting_outcome"}` | Once, first. `awaiting_outcome` lists start requests this workstation claimed and has not reported on. |
+| `{"type": "checkin_result", "association", "checkin_interval_seconds", "inactive_after_seconds"}` | Answer to `checkin`. |
+| `{"type": "start_request", "request": {"id", "repository", "requested_by", "expires_at"}}` | A request is waiting on this connection. It does not carry the message. |
+| `{"type": "claim_result", "request_id", "ok": true, "request": {"id", "repository", "message", "requested_by"}}` | The claim was accepted. Start the session now. |
+| `{"type": "claim_result", "request_id", "ok": false, "code", "error"}` | The claim was refused. Start nothing. `code` is `forbidden`, `expired`, `unknown_request`, or the request's status. |
+| `{"type": "outcome_result", "request_id", "status", "session_id"}` | Answer to `outcome`: what Source stored. |
+| `{"type": "pong"}` | Answer to `ping`. |
+| `{"type": "error", "error", "request_id"?}` | A refused frame. |
+
+Client frames:
+
+| Frame | Meaning |
+|-------|---------|
+| `{"type": "checkin", "repositories"?, "capacity"?}` | Send at once after `ready`, then every 20 seconds. Each field that is present replaces what Source holds. |
+| `{"type": "claim", "request_id"}` | Before starting a session. Repeating it on the same connection returns the same request. |
+| `{"type": "outcome", "request_id", "outcome", "session_id"?, "code"?, "reason"?}` | After the attempt. |
+| `{"type": "ping"}` | Optional. |
+
+`repositories` is a list of at most 200 `{"key", "label"?, "available"?,
+"reason"?}`. `key` is what a start request names: 1 to 200 characters of
+letters, digits, `.`, `_`, `/`, `:`, `@` or `-`. It is an opaque identifier
+that the workstation maps to a checkout itself, never a path or a command.
+`available` defaults to true; `reason` says why a repository is not
+available. `capacity` is `{"free", "total"}` session slots. A new connection
+starts with nothing advertised, so a start is refused until its first
+check-in.
+
+| Close code | Meaning | Client action |
+|------------|---------|---------------|
+| `4401` | The token expired. | Reconnect with a fresh token. |
+| `4403` | The token or secret cannot act for this workstation. | Stop; check the id, secret and the token's person. |
+| `4408` | No check-in for 60 seconds. | Reconnect and check in. |
+| `4409` | A newer connection replaced this one. | Stop. This connection is obsolete. |
+
+### Presence
+
+Source judges presence on its own clock: it stamps each check-in when it
+arrives and ignores any time a client sends. A workstation is **inactive**
+after 60 seconds without a check-in (three missed) and shows when it was last
+heard from. It stays listed. An online workstation with no session is
+**idle**. A session that ends or disconnects only affects that session while
+the workstation still checks in. `+` needs a live connection, so a
+workstation whose socket dropped cannot be started on even before it turns
+inactive.
+
+### Associating a session with its workstation
+
+`ready` and every `checkin_result` carry `association`: `{"token",
+"expires_at"}`, valid for 15 minutes. The workstation hands the current token
+to each session it runs. The session passes it as `workstation_association`
+to `register_agent_session` (on every registration, including a reconnect) or
+to `renew_agent_session`. Source verifies the token and lists the session
+under that workstation. A missing, expired or forged token never fails the
+call: the session registers unverified, and the result's `workstation_id` is
+`""`. A renewal that omits the field keeps the association; a registration
+that omits it clears it.
+
+A session started for a start request also passes that request's id as
+`launch_request`. Source accepts it only for a request its verified
+workstation claimed. The requester then sees which session it is even if the
+outcome frame is delayed.
+
+### Start requests
+
+1. A person submits `POST /api/registry/workstations/{id}/starts` with
+   `{repository, message, request_id}`. `request_id` is their idempotency
+   key. Source checks the right to start, that the workstation is connected,
+   that it advertises the repository as available, and that it has a free
+   slot. The request is `pending`, bound to the workstation's current
+   connection, and expires in 60 seconds.
+2. Source sends `start_request` on that connection. The workstation rechecks
+   its own repository and capacity, then sends `claim`.
+3. Source checks the requester's right again. On `ok: true` the request is
+   `claimed` and the workstation has the message. It starts one session and
+   submits the message through its normal session path.
+4. The workstation sends `outcome`:
+   - `started` with `session_id`, the address the session registered;
+   - `partial` with `session_id` when the session exists but the first
+     message was not delivered (`code` defaults to `message_failed`);
+   - `failed` when no session exists, with a `code` such as
+     `repository_unavailable`, `capacity_exhausted` or `launch_failed` (the
+     default), and an optional `reason` of at most 500 characters. Never put
+     the message in `reason`.
+
+Guarantees and limits:
+
+- **One launch.** A repeated `request_id` from the same person returns the
+  first request, in any state, and queues nothing. Reusing it for a different
+  workstation, repository or message is refused (`request_id_reused`). Source
+  offers a request to one connection and never offers it again.
+- **Unclaimed requests expire** when their connection ends (`expired`, code
+  `disconnected`) or after 60 seconds (`expired`, code `not_claimed`).
+- **Lost confirmation.** A claimed request survives a dropped connection. The
+  next `ready` lists it in `awaiting_outcome`, and `outcome` is accepted on any
+  of the workstation's connections. The workstation must keep its own
+  request-to-session record so it reports the session it already started
+  instead of starting another. After 15 minutes without an outcome the request
+  is `unconfirmed` (code `not_confirmed`). Source never sends it again; a later
+  outcome is still recorded.
+- **The first outcome is kept.** A repeated or contrary outcome returns the
+  stored one.
+- **The message** is stored only until the request finishes, is never logged,
+  and is never in an audit record or a status reply.
+- A workstation holds at most 20 open requests.
+
+`POST .../starts` errors carry `{"detail": {"code", "message"}}`:
+
+| Status | `code` | Meaning |
+|--------|--------|---------|
+| 400 | `invalid_request` | A missing message, a malformed repository key or `request_id`. |
+| 400 | `repository_unknown` | The workstation does not advertise that repository. |
+| 403 | `forbidden` | The caller is neither the owner nor an administrator. |
+| 404 | `workstation_not_found` | No such workstation. |
+| 409 | `workstation_offline` | The workstation has no live connection. |
+| 409 | `repository_unavailable` | Advertised, but not available; `message` is the workstation's reason. |
+| 409 | `capacity_exhausted` | The workstation advertised no free slot. |
+| 409 | `request_id_reused` | The key was used for a different request. |
+| 429 | `too_many_requests` | Too many starts are in progress on the workstation. |
+
+A start request's `status` is `pending`, `claimed`, `started`, `partial`,
+`failed`, `expired` or `unconfirmed`, with `code`, `reason` and `session_id`.
+
+### Audit
+
+`registry_workstation_audit` records each step of a start: `submitted`,
+`refused`, `claimed`, `claim_refused`, `started`, `partial`, `failed`,
+`expired` and `unconfirmed`, with the requester, the workstation and its
+owner, the repository, the outcome, a code and the session. The same fields
+are logged at INFO as `workstation start audit: ...`. Neither holds the
+message. There is no screen for these records yet.
+
+### The Agents page
+
+Each registered workstation is an expandable bar with its name, owner,
+status, agent count and a separate `+`. Unverified names and "Unknown
+workstation" follow. The signed-in person's own groups start open. Which
+groups are open and the owner and workstation filters are saved in the
+browser, as is the id of a start still in flight, so a reload reconciles the
+same request. `+` is off, with the reason, for anyone but the owner and
+administrators, for a workstation that is not connected, and for unverified
+groups. An agent opens in a dialog at `/agents/{session_id}`.

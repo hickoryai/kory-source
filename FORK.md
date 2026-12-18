@@ -731,6 +731,37 @@ dashboard pages. No upstream file is edited.
 the dashboard middleware does not see it, and it authenticates the registry
 JWT itself.
 
+## Workstation directory and remote starts (HAI-15930)
+
+Registered workstations with presence, start requests an owner or an
+administrator sends to a workstation, and the Agents page grouped by
+workstation. The contract is in `docs/agent-network.md`, "Workstations and
+remote starts". The delta stays inside the fork-owned `registry` package, one
+migration, and dashboard pages. No upstream file is edited.
+
+- `src/mira/registry/workstations.py` (new): registration and the
+  per-workstation secret, presence, association tokens, start requests,
+  their audit, and the `register_workstation` MCP tool;
+- `src/mira/registry/workstation_stream.py` (new): the
+  `/mcp/workstation-stream` WebSocket;
+- `src/mira/registry/migrations/023_workstations.sql` (new): three additive
+  tables and two columns on `registry_agent_sessions`;
+- `src/mira/registry/agent_network.py`: the optional `workstation_association`
+  and `launch_request` on registration and renewal, and `workstation_id` on
+  each listed session;
+- `src/mira/registry/agents_api.py`: `workstations` in the directory, and the
+  two start-request routes;
+- `src/mira/registry/mcp.py` (tool list and dispatch) and
+  `src/mira/registry/__init__.py` (mounts the router);
+- `ui/mira/src/pages/agents.tsx`, `ui/mira/src/pages/agents-model.ts` (new)
+  and `ui/mira/src/lib/api/agents.ts`;
+- `tests/test_workstations.py`, `ui/mira/src/pages/agents.test.tsx`, and the
+  tool lists in `tests/test_decision_registry.py` and
+  `tests/test_decision_wording.py`.
+
+Every new field is optional: a client that sends none of them registers and
+is listed as before.
+
 ## Decision wording privacy (HAI-15390)
 
 A decision's hand-typed wording reaches only the person who typed it. Each
