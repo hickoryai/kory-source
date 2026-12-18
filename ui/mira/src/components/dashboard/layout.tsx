@@ -30,8 +30,7 @@ import { api } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { workKeyLabel } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
-
-const API_BASE = import.meta.env.VITE_API_URL || ""
+import { apiFetch } from "@/lib/api/http"
 
 import {
   Breadcrumb,
@@ -231,7 +230,7 @@ export function DashboardLayout() {
   // the endpoint) — the chrome stays clean instead of showing "unknown".
   const [version, setVersion] = useState<string | null>(null)
   useEffect(() => {
-    fetch(`${API_BASE}/api/version`, { credentials: "include" })
+    apiFetch("/api/version")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.version) setVersion(data.version)
@@ -361,7 +360,7 @@ export function DashboardLayout() {
 }
 
 function UserMenu() {
-  const { user, logout } = useAuth()
+  const { user, provider, logout } = useAuth()
   const { theme, setTheme } = useTheme()
   const navigate = useNavigate()
   if (!user) return null
@@ -376,10 +375,9 @@ function UserMenu() {
     const newTheme = isDark ? "light" : "dark"
     setTheme(newTheme)
     // Persist to the user profile in the DB.
-    fetch(`${API_BASE}/api/auth/theme`, {
+    apiFetch("/api/auth/theme", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      credentials: "include",
       body: JSON.stringify({ theme: newTheme }),
     }).catch(() => {})
   }
@@ -402,12 +400,14 @@ function UserMenu() {
             {isDark ? <Sun /> : <Moon />}
             {isDark ? "Light mode" : "Dark mode"}
           </DropdownMenuItem>
-          <DropdownMenuItem
-            onClick={() => navigate("/account/password")}
-            className="gap-2 py-1 text-xs [&_svg]:size-3.5"
-          >
-            <KeyRound /> Change password
-          </DropdownMenuItem>
+          {provider !== "iap" && (
+            <DropdownMenuItem
+              onClick={() => navigate("/account/password")}
+              className="gap-2 py-1 text-xs [&_svg]:size-3.5"
+            >
+              <KeyRound /> Change password
+            </DropdownMenuItem>
+          )}
           <DropdownMenuSeparator />
           <DropdownMenuItem
             variant="destructive"
