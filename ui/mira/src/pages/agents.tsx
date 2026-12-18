@@ -627,9 +627,7 @@ function StartDialog({
             )}
           </div>
           <DialogFooter>
-            {(phase === "unconfirmed" ||
-              conflict ||
-              (locked && !busy && !draft.message)) && (
+            {(phase === "unconfirmed" || conflict) && (
               <Button type="button" variant="outline" onClick={onDismiss}>
                 Dismiss this request
               </Button>
@@ -1032,12 +1030,14 @@ export function AgentsPage() {
               return
             }
             // A slow POST might still arrive after this lookup.
-            setRetryable((r) => ({ ...r, [workstationId]: true }))
+            // Only a retained payload can be replayed under the same key.
+            const canRetry = submitted.current.has(workstationId)
+            setRetryable((r) => ({ ...r, [workstationId]: canRetry }))
             setStartErrors((errors) => ({
               ...errors,
-              [workstationId]: submitted.current.has(workstationId)
+              [workstationId]: canRetry
                 ? "Source has no record of this start yet. We’ll keep checking. You can retry the same request. It will not start twice."
-                : "Source has no record of this start yet. We’ll keep checking. Your draft was not saved. The original request may still arrive, so check the workstation before dismissing it.",
+                : "Source has no record of this start yet. We’ll keep checking. The original request may still arrive. Your draft was not saved, so it cannot be resent.",
             }))
           } else {
             setStartErrors((errors) => ({

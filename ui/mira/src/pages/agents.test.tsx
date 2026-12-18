@@ -474,62 +474,92 @@ describe("AgentsPage", () => {
     ).toBe("")
   })
 
-  it("keeps checking after a 404 and highlights the late launch without another Send", async () => {
-    const list = vi
-      .spyOn(agentsApi, "listAgents")
-      .mockResolvedValue(directory({ workstations: [MINE] }))
-    const post = vi
-      .spyOn(agentsApi, "startSession")
-      .mockRejectedValue(new Error("reply lost"))
-    const poll = vi
-      .spyOn(agentsApi, "getStart")
-      .mockRejectedValueOnce(new Error("API error 404: missing"))
-      .mockResolvedValue(start({ status: "claimed", claimed_at: NOW }))
-    page()
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Start a session on devbox" })
-    )
-    fireEvent.change(await screen.findByLabelText("First message"), {
-      target: { value: "Delayed work" },
-    })
-    fireEvent.click(screen.getByRole("button", { name: "Send" }))
-    expect((await screen.findByRole("alert")).textContent).toContain(
-      "no record"
-    )
-    const key = "client:" + post.mock.calls[0][1].request_id
-    await screen.findByText(
-      /Starting. The workstation is launching/,
-      {},
-      { timeout: 3000 }
-    )
-    expect(poll.mock.calls.slice(0, 2)).toEqual([[key], [key]])
-    expect(screen.queryByRole("alert")).toBeNull()
-    expect(
-      screen.getByRole("button", { name: "Starting…" }).hasAttribute("disabled")
-    ).toBe(true)
-    list.mockResolvedValue(
-      directory({
-        workstations: [MINE],
-        items: [
-          session({
-            id: "s-late",
-            workstation_id: MINE.id,
-            task: "Delayed work",
-          }),
-        ],
+  it.each([false, true])(
+    "keeps checking after a 404 and highlights the late launch without another Send (reload=%s)",
+    async (reload) => {
+      const list = vi
+        .spyOn(agentsApi, "listAgents")
+        .mockResolvedValue(directory({ workstations: [MINE] }))
+      const post = vi
+        .spyOn(agentsApi, "startSession")
+        .mockRejectedValue(new Error("reply lost"))
+      const poll = vi
+        .spyOn(agentsApi, "getStart")
+        .mockRejectedValueOnce(new Error("API error 404: missing"))
+        .mockResolvedValue(start({ status: "claimed", claimed_at: NOW }))
+      page()
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Start a session on devbox" })
+      )
+      fireEvent.change(await screen.findByLabelText("First message"), {
+        target: { value: "Delayed work" },
       })
-    )
-    poll.mockResolvedValue(start({ status: "started", session_id: "s-late" }))
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), {
-      timeout: 3000,
-    })
-    const rows = await screen.findAllByText("Delayed work")
-    expect(rows).toHaveLength(1)
-    expect(rows[0].closest("button")?.getAttribute("data-highlight")).toBe(
-      "true"
-    )
-    expect(post).toHaveBeenCalledTimes(1)
-  })
+      fireEvent.click(screen.getByRole("button", { name: "Send" }))
+      if (reload) {
+        await screen.findByRole("alert")
+        cleanup()
+        poll.mockClear()
+        poll.mockRejectedValueOnce(new Error("API error 404: missing"))
+        page()
+        fireEvent.click(
+          await screen.findByRole("button", {
+            name: "Start a session on devbox",
+          })
+        )
+        const field = (await screen.findByLabelText(
+          "First message"
+        )) as HTMLTextAreaElement
+        expect(field.value).toBe("")
+        expect(field.disabled).toBe(true)
+        expect(
+          screen.queryByRole("button", { name: "Dismiss this request" })
+        ).toBeNull()
+        expect(
+          screen
+            .getByRole("button", { name: "Starting…" })
+            .hasAttribute("disabled")
+        ).toBe(true)
+      }
+      expect((await screen.findByRole("alert")).textContent).toContain(
+        "no record"
+      )
+      const key = "client:" + post.mock.calls[0][1].request_id
+      await screen.findByText(
+        /Starting. The workstation is launching/,
+        {},
+        { timeout: 3000 }
+      )
+      expect(poll.mock.calls.slice(0, 2)).toEqual([[key], [key]])
+      expect(screen.queryByRole("alert")).toBeNull()
+      expect(
+        screen
+          .getByRole("button", { name: "Starting…" })
+          .hasAttribute("disabled")
+      ).toBe(true)
+      list.mockResolvedValue(
+        directory({
+          workstations: [MINE],
+          items: [
+            session({
+              id: "s-late",
+              workstation_id: MINE.id,
+              task: "Delayed work",
+            }),
+          ],
+        })
+      )
+      poll.mockResolvedValue(start({ status: "started", session_id: "s-late" }))
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), {
+        timeout: 3000,
+      })
+      const rows = await screen.findAllByText("Delayed work")
+      expect(rows).toHaveLength(1)
+      expect(rows[0].closest("button")?.getAttribute("data-highlight")).toBe(
+        "true"
+      )
+      expect(post).toHaveBeenCalledTimes(1)
+    }
+  )
 
   it("keeps the original start across sidebar navigation when storage writes fail", async () => {
     window.history.replaceState(null, "", "/agents")
