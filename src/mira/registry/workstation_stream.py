@@ -49,6 +49,7 @@ import logging
 import time
 from typing import Any
 
+from anyio import CancelScope
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from mira.registry.agent_network import get_network
@@ -126,7 +127,9 @@ async def workstation_stream(ws: WebSocket) -> None:
 
     await ws.accept()
     try:
-        opened = await asyncio.to_thread(service.connect, actor, workstation_id, secret)
+        # Keep the connection ID for cleanup if the client goes away during setup.
+        with CancelScope(shield=True):
+            opened = await asyncio.to_thread(service.connect, actor, workstation_id, secret)
     except RegistryError as exc:
         code, reason = CLOSE_FORBIDDEN, "forbidden"
         try:
@@ -273,9 +276,11 @@ async def workstation_stream(ws: WebSocket) -> None:
     finally:
         notifier.unsubscribe(notify_key(workstation_id), entry)
         reader.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await reader
-        with contextlib.suppress(Exception):
-            await asyncio.to_thread(service.disconnect, workstation_id, connection_id)
+        # ASGI cancellation must not interrupt expiry of requests bound to this socket.
+        with CancelScope(shield=True):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(service.disconnect, workstation_id, connection_id)
     if close is not None:
         await close_with(*close)
