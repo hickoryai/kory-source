@@ -151,9 +151,16 @@ def _echoes_prompt(message: str, reason: str) -> bool:
 
     prompt = tokens(message)
     if not prompt:
-        # Keep the symbols themselves while ignoring whitespace changes.
-        folded = " ".join(message.casefold().split())
-        return bool(folded) and folded in " ".join(reason.casefold().split())
+        # Workstations may use underscores or zero-width spaces between symbols.
+        def fold_symbols(text: str) -> str:
+            return re.sub(r"[\s_\u200b]+", " ", text.casefold()).strip()
+
+        folded = fold_symbols(message)
+        if folded:
+            return folded in fold_symbols(reason)
+        # A separator can itself be the entire message.
+        literal = " ".join(message.split())
+        return bool(literal) and literal in " ".join(reason.split())
     words = tokens(reason)
     width = len(prompt)
     return any(words[i : i + width] == prompt for i in range(len(words) - width + 1))
