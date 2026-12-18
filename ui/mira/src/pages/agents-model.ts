@@ -220,10 +220,11 @@ export function loadPrefs(): AgentsPrefs {
   }
 }
 
-export function savePrefs(prefs: AgentsPrefs): void {
+export function savePrefs(prefs: AgentsPrefs): boolean {
   try {
     window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs))
+    return true
   } catch {
-    // Storage is unavailable or full: the choices last for this visit only.
+    return false
   }
 }

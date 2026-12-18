@@ -823,7 +823,9 @@ class Workstations:
         self.net.notifier.notify(notify_key(request["workstation_id"]))
         return self.public_request(request)
 
-    def _requested(self, requester: str, request_id: str, content: str) -> dict | None:
+    def _requested(
+        self, requester: str, request_id: str, content: str | None = None
+    ) -> dict | None:
         rows = self.db.execute(
             f"SELECT {_R} FROM registry_workstation_starts "
             "WHERE requester_key = ? AND requester = ? AND client_request_id = ?",
@@ -832,7 +834,7 @@ class Workstations:
         if not rows:
             return None
         existing = self._r(rows[0])
-        if existing["content_sha256"] != content:
+        if content is not None and existing["content_sha256"] != content:
             raise StartRefused(
                 "request_id_reused", "request_id was already used for another request", 409
             )
@@ -887,7 +889,12 @@ class Workstations:
         from mira.registry.model import NotFound
 
         self.expire_stale()
-        row = self._get_request(request_id)
+        # A lost POST reply leaves only the caller's idempotency key. Even
+        # administrators look up client keys in their own namespace.
+        if request_id.startswith("client:"):
+            row = self._requested(viewer, request_id.removeprefix("client:"))
+        else:
+            row = self._get_request(request_id)
         if row is None or not (is_admin or (viewer and viewer == row["requester"])):
             raise NotFound(f"no start request {request_id}")
         return self.public_request(row)

@@ -617,6 +617,9 @@ def test_a_repeated_send_reconciles_one_request_and_never_launches_twice(source,
         first = submit(people["owner"], box).json()
         again = submit(people["owner"], box).json()
         assert again["id"] == first["id"]
+        lookup = "client:" + first["request_id"]
+        assert start_status(people["owner"], lookup).json() == first
+        assert start_status(people["admin"], lookup).status_code == 404
         offer = frames_until(ws, "start_request")["request"]
         # A repeated claim on this connection returns the same request.
         assert claim(ws, offer["id"])["ok"] and claim(ws, offer["id"])["ok"]
@@ -638,6 +641,8 @@ def test_a_repeated_send_reconciles_one_request_and_never_launches_twice(source,
         assert reused.json()["detail"]["code"] == "request_id_reused"
         other = submit(people["admin"], box)
         assert other.status_code == 200 and other.json()["id"] != first["id"]
+        assert start_status(people["admin"], lookup).json()["id"] == other.json()["id"]
+        assert start_status(people["owner"], lookup).json()["session_id"] == "s1"
     assert [e for e, _ in events(source)].count("claimed") == 1
 
 

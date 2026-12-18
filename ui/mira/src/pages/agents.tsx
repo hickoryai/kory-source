@@ -580,7 +580,7 @@ function StartDialog({
                 The workstation has no free session slot right now.
               </p>
             )}
-            {sending && !request && <p>Sending…</p>}
+            {sending && !request && <p>Checking start request…</p>}
             {phase === "starting" && (
               <p>Starting. The workstation is launching the session…</p>
             )}
@@ -843,7 +843,9 @@ export function AgentsPage() {
   const [data, setData] = useState<AgentDirectory | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [prefs, setPrefs] = useState<AgentsPrefs>(loadPrefs)
-  useEffect(() => savePrefs(prefs), [prefs])
+  useEffect(() => {
+    savePrefs(prefs)
+  }, [prefs])
 
   // Starting a session. Drafts and errors are kept per workstation, so closing
   // the dialog or a failed start never loses what was typed.
@@ -858,17 +860,15 @@ export function AgentsPage() {
   const [prefill, setPrefill] = useState<{ id: string; body: string } | null>(
     null
   )
-  // The idempotency key of a start whose fate is not known yet. Sending the
-  // same repository and message again reuses it, so a lost reply or a second
-  // click reconciles the same request and never launches a second session.
-  const attempts = useRef<Record<string, { key: string; id: string }>>({})
-  const finished = useRef(new Set<string>())
+  // Track a client key before POST, then the server ID once known. A
+  // missing client key may be retried, but only under that same key.
+  const tracked = useRef(prefs.starts)
+  const checking = useRef(new Set<string>())
+  const [retryable, setRetryable] = useState<Record<string, boolean>>({})
   const draftsRef = useRef(drafts)
-  const requestsRef = useRef(requests)
   useEffect(() => {
     draftsRef.current = drafts
-    requestsRef.current = requests
-  }, [drafts, requests])
+  }, [drafts])
 
   const load = useCallback(() => {
     agentsApi
@@ -904,7 +904,8 @@ export function AgentsPage() {
   )
 
   const forget = useCallback((workstationId: string) => {
-    delete attempts.current[workstationId]
+    tracked.current = without(tracked.current, workstationId)
+    setRetryable((r) => without(r, workstationId))
     setRequests((r) => without(r, workstationId))
     setPrefs((p) => ({ ...p, starts: without(p.starts, workstationId) }))
   }, [])
@@ -912,13 +913,14 @@ export function AgentsPage() {
   // Apply what the server says about a start request, from Send or from a check.
   const settle = useCallback(
     (workstationId: string, request: StartRequest) => {
-      if (finished.current.has(request.id)) return
+      setStartErrors((e) => without(e, workstationId))
       const { status } = request
       if (
         status === "pending" ||
         status === "claimed" ||
         status === "unconfirmed"
       ) {
+        tracked.current = { ...tracked.current, [workstationId]: request.id }
         setRequests((r) => ({ ...r, [workstationId]: request }))
         setPrefs((p) =>
           p.starts[workstationId] === request.id
@@ -927,12 +929,10 @@ export function AgentsPage() {
         )
         return
       }
-      finished.current.add(request.id)
       forget(workstationId)
       if (status === "started" || status === "partial") {
         const message = draftsRef.current[workstationId]?.message ?? ""
         setDrafts((d) => without(d, workstationId))
-        setStartErrors((e) => without(e, workstationId))
         setDialogFor((d) => (d === workstationId ? null : d))
         setPrefs((p) => ({
           ...p,
@@ -963,13 +963,39 @@ export function AgentsPage() {
 
   const check = useCallback(
     (workstationId: string, id: string) => {
+      if (checking.current.has(id) || tracked.current[workstationId] !== id)
+        return
+      checking.current.add(id)
       agentsApi
         .getStart(id)
-        .then((request) => settle(workstationId, request))
-        .catch((e: unknown) => {
-          // The request is gone (pruned, or not this person's): stop tracking it.
-          if (apiErrorDetail(e).status === 404) forget(workstationId)
+        .then((request) => {
+          // Ignore late replies after explicit dismissal or a new start.
+          if (tracked.current[workstationId] === id)
+            settle(workstationId, request)
         })
+        .catch((e: unknown) => {
+          if (tracked.current[workstationId] !== id) return
+          if (apiErrorDetail(e).status === 404) {
+            if (!id.startsWith("client:")) {
+              forget(workstationId)
+              return
+            }
+            // A slow POST might still arrive after this lookup.
+            setRetryable((r) => ({ ...r, [workstationId]: true }))
+            setStartErrors((errors) => ({
+              ...errors,
+              [workstationId]:
+                "Source has no record of this start yet. You can retry the same request. It will not start twice.",
+            }))
+          } else {
+            setStartErrors((errors) => ({
+              ...errors,
+              [workstationId]:
+                "Could not check this start. Source will keep checking the same request.",
+            }))
+          }
+        })
+        .finally(() => checking.current.delete(id))
     },
     [forget, settle]
   )
@@ -987,50 +1013,65 @@ export function AgentsPage() {
   const ticks = useRef(0)
   useInterval(() => {
     ticks.current += 1
-    for (const [workstationId, request] of Object.entries(
-      requestsRef.current
-    )) {
-      // A request that was never confirmed is still checked, less often: a
-      // late report from the workstation is recorded and shown.
-      if (request.status === "unconfirmed" && ticks.current % 5) continue
-      check(workstationId, request.id)
+    for (const [workstationId, id] of Object.entries(prefs.starts)) {
+      if (sending[workstationId] || retryable[workstationId]) continue
+      if (
+        requests[workstationId]?.status === "unconfirmed" &&
+        ticks.current % 5
+      )
+        continue
+      check(workstationId, id)
     }
   }, START_POLL_MS)
 
   const send = useCallback(
     async (workstationId: string, draft: Draft) => {
-      const message = draft.message.trim()
-      const key = `${draft.repository}\n${message}`
-      if (attempts.current[workstationId]?.key !== key) {
-        attempts.current[workstationId] = { key, id: newMessageId() }
+      const previous = tracked.current[workstationId]
+      if (previous && !retryable[workstationId]) return
+      const id = previous ?? `client:${newMessageId()}`
+      const starts = { ...tracked.current, [workstationId]: id }
+      // A React effect could run after navigation or a lost reply.
+      if (!savePrefs({ ...prefs, starts })) {
+        setStartErrors((errors) => ({
+          ...errors,
+          [workstationId]:
+            "Could not save the request ID. Enable browser storage before starting a session.",
+        }))
+        return
       }
+      tracked.current = starts
+      setPrefs((p) => ({ ...p, starts }))
+      setRetryable((r) => without(r, workstationId))
       setDrafts((d) => ({ ...d, [workstationId]: draft }))
       setSending((s) => ({ ...s, [workstationId]: true }))
       setStartErrors((e) => without(e, workstationId))
       try {
         const request = await agentsApi.startSession(workstationId, {
           repository: draft.repository,
-          message,
-          request_id: attempts.current[workstationId].id,
+          message: draft.message.trim(),
+          request_id: id.slice("client:".length),
         })
         settle(workstationId, request)
       } catch (e) {
         const detail = apiErrorDetail(e)
-        const refused = detail.status >= 400 && detail.status < 500
-        // A refusal created nothing, so the next Send is a new request. An
-        // unknown fate keeps the key, so the retry reconciles the same one.
-        if (refused) delete attempts.current[workstationId]
-        setStartErrors((errors) => ({
-          ...errors,
-          [workstationId]: refused
-            ? startErrorText(detail.code, detail.message)
-            : "Source could not be reached, so it is not known whether the request arrived. Send again to check: it will not start twice.",
-        }))
+        if (
+          detail.status >= 400 &&
+          detail.status < 500 &&
+          detail.code !== "request_id_reused"
+        ) {
+          forget(workstationId)
+          setStartErrors((errors) => ({
+            ...errors,
+            [workstationId]: startErrorText(detail.code, detail.message),
+          }))
+        } else {
+          check(workstationId, id)
+        }
       } finally {
         setSending((s) => without(s, workstationId))
       }
     },
-    [settle]
+    [check, forget, prefs, retryable, settle]
   )
 
   const sessions = useMemo(() => data?.items ?? [], [data])
@@ -1155,19 +1196,16 @@ export function AgentsPage() {
       <div className="space-y-3">
         {shown.map(({ group, visible }) => {
           const id = group.workstation?.id
-          const holdsRevealed = visible.some((s) => s.id === revealed)
           return (
             <WorkstationGroup
               key={group.key}
               group={group}
               sessions={visible}
               // The viewer's own choice wins; otherwise their own groups open.
-              open={
-                holdsRevealed || (prefs.open[group.key] ?? isMine(group, me))
-              }
+              open={prefs.open[group.key] ?? isMine(group, me)}
               now={now}
               request={id ? requests[id] : undefined}
-              failed={Boolean(id && startErrors[id])}
+              failed={Boolean(id && startErrors[id] && !prefs.starts[id])}
               selected={sessionId}
               revealed={revealed}
               onToggle={() =>
@@ -1195,7 +1233,11 @@ export function AgentsPage() {
           draft={drafts[dialogFor] ?? EMPTY_DRAFT}
           request={requests[dialogFor]}
           error={startErrors[dialogFor]}
-          sending={Boolean(sending[dialogFor])}
+          sending={Boolean(
+            prefs.starts[dialogFor] &&
+            !requests[dialogFor] &&
+            !retryable[dialogFor]
+          )}
           now={now}
           onDraft={(draft) => setDrafts((d) => ({ ...d, [dialogFor]: draft }))}
           onSend={(draft) => void send(dialogFor, draft)}

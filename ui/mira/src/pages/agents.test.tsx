@@ -442,9 +442,20 @@ describe("AgentsPage", () => {
         "Start a session on devbox"
       )
     )
+    fireEvent.click(bar(after))
+    expect(bar(after).getAttribute("aria-expanded")).toBe("false")
+    expect(screen.queryByText("New work")).toBeNull()
+    cleanup()
+    page()
+    const restored = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    expect(bar(restored).getAttribute("aria-expanded")).toBe("false")
     // The draft is gone: the next start begins empty.
     fireEvent.click(
-      within(after).getByRole("button", { name: "Start a session on devbox" })
+      within(restored).getByRole("button", {
+        name: "Start a session on devbox",
+      })
     )
     const again = await screen.findByRole("dialog", { name: "Start a session" })
     expect(
@@ -453,9 +464,68 @@ describe("AgentsPage", () => {
     ).toBe("")
   })
 
+  it("recovers an accepted start after a dropped reply and reload without another launch", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE] })
+    )
+    const launches = new Set<string>()
+    let saved = ""
+    const post = vi
+      .spyOn(agentsApi, "startSession")
+      .mockImplementation(async (_, body) => {
+        saved = window.localStorage.getItem("kory-source.agents.v1")!
+        launches.add(body.request_id)
+        throw new Error("reply dropped")
+      })
+    const poll = vi
+      .spyOn(agentsApi, "getStart")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementation(async (id) => {
+        const [key] = launches
+        if (id !== "client:" + key && id !== "r-1") throw new Error("wrong key")
+        return start({ request_id: key, status: "claimed", claimed_at: NOW })
+      })
+    page()
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Start a session on devbox" })
+    )
+    const box = (await screen.findByLabelText(
+      "First message"
+    )) as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: "Private draft" } })
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    const [key] = launches
+    expect(JSON.parse(saved).starts["w-mine"]).toBe("client:" + key)
+    expect(saved).not.toContain("Private draft")
+    await waitFor(() => expect(poll).toHaveBeenCalledWith("client:" + key))
+    expect(box.value).toBe("Private draft")
+    expect(box.disabled).toBe(true)
+    cleanup()
+    page()
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Start a session on devbox" })
+    )
+    await screen.findByText(/Starting. The workstation is launching/)
+    const retry = screen.getByRole("button", { name: "Starting…" })
+    expect(retry.hasAttribute("disabled")).toBe(true)
+    fireEvent.click(retry)
+    poll.mockResolvedValue(
+      start({ request_id: key, status: "started", session_id: "s-new" })
+    )
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), {
+      timeout: 3000,
+    })
+    expect(poll).toHaveBeenCalledWith("r-1")
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(launches.size).toBe(1)
+  })
+
   it("keeps the draft on an error and retries an unknown outcome under the same key", async () => {
     vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
       directory({ workstations: [MINE] })
+    )
+    vi.spyOn(agentsApi, "getStart").mockRejectedValueOnce(
+      new Error("API error 404: missing")
     )
     const post = vi
       .spyOn(agentsApi, "startSession")
@@ -489,10 +559,11 @@ describe("AgentsPage", () => {
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Send" }))
     expect((await within(dialog).findByRole("alert")).textContent).toContain(
-      "it will not start twice"
+      "It will not start twice"
     )
     expect(box.value).toBe("Fix the importer")
 
+    fireEvent.change(box, { target: { value: "Edited draft" } })
     fireEvent.click(within(dialog).getByRole("button", { name: "Send" }))
     await waitFor(() => expect(post).toHaveBeenCalledTimes(2))
     // The lost reply is retried under the same key, so Source reconciles it.
@@ -504,7 +575,7 @@ describe("AgentsPage", () => {
         "no free session slot"
       )
     )
-    expect(box.value).toBe("Fix the importer")
+    expect(box.value).toBe("Edited draft")
 
     // A refusal created nothing, so the next Send is a new request.
     fireEvent.click(within(dialog).getByRole("button", { name: "Send" }))
@@ -517,7 +588,7 @@ describe("AgentsPage", () => {
         "not available on the workstation: No free checkout"
       )
     )
-    expect(box.value).toBe("Fix the importer")
+    expect(box.value).toBe("Edited draft")
     // Closing keeps the draft, and the bar says the start failed.
     fireEvent.keyDown(dialog, { key: "Escape" })
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
@@ -533,7 +604,7 @@ describe("AgentsPage", () => {
     expect(
       (within(reopened).getByLabelText("First message") as HTMLTextAreaElement)
         .value
-    ).toBe("Fix the importer")
+    ).toBe("Edited draft")
   })
 
   it("shows a delayed confirmation as pending and reconciles it after a reload", async () => {
@@ -543,6 +614,7 @@ describe("AgentsPage", () => {
     const post = vi.spyOn(agentsApi, "startSession")
     const poll = vi
       .spyOn(agentsApi, "getStart")
+      .mockRejectedValueOnce(new Error("temporary lookup failure"))
       .mockResolvedValue(start({ status: "claimed", claimed_at: NOW }))
     window.localStorage.setItem(
       "kory-source.agents.v1",
@@ -558,16 +630,22 @@ describe("AgentsPage", () => {
       name: "Workstation devbox",
     })
     await waitFor(() => expect(poll).toHaveBeenCalledWith("r-1"))
-    await waitFor(() =>
-      expect(region.textContent).toContain("Awaiting confirmation")
-    )
     fireEvent.click(
       within(region).getByRole("button", { name: "Start a session on devbox" })
     )
     const dialog = await screen.findByRole("dialog", {
       name: "Start a session",
     })
-    expect(dialog.textContent).toContain("it is never sent twice")
+    expect(
+      (within(dialog).getByLabelText("First message") as HTMLTextAreaElement)
+        .disabled
+    ).toBe(true)
+    await waitFor(
+      () => expect(dialog.textContent).toContain("it is never sent twice"),
+      { timeout: 3000 }
+    )
+    expect(poll.mock.calls.slice(0, 2)).toEqual([["r-1"], ["r-1"]])
+    expect(region.textContent).toContain("Awaiting confirmation")
     expect(
       within(dialog)
         .getByRole("button", { name: "Starting…" })
@@ -590,6 +668,17 @@ describe("AgentsPage", () => {
         .getByRole("button", { name: "Send" })
         .hasAttribute("disabled")
     ).toBe(true)
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Dismiss this request" })
+    )
+    fireEvent.change(within(dialog).getByLabelText("First message"), {
+      target: { value: "New work" },
+    })
+    expect(
+      within(dialog)
+        .getByRole("button", { name: "Send" })
+        .hasAttribute("disabled")
+    ).toBe(false)
     expect(post).not.toHaveBeenCalled()
   })
 

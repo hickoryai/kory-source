@@ -220,7 +220,7 @@ These need a dashboard session. The caller is the signed-in person.
 |-------|---------|
 | `GET /api/registry/agents` | The live directory with `can_message`, plus `workstations` (every registered workstation), `is_admin` and `now` (the server's clock). |
 | `POST /api/registry/workstations/{id}/starts` | Ask a workstation to start a session: `{repository, message, request_id}`. Owner or administrator only. |
-| `GET /api/registry/workstation-starts/{id}` | One start request, for its requester or an administrator. |
+| `GET /api/registry/workstation-starts/{id}` | One start request, for its requester or an administrator. Use `client:{request_id}` in place of the server ID to recover a lost POST reply using the signed-in requester’s own key. |
 | `GET /api/registry/agents/{id}` | One session, with the caller's messages to it and their status. |
 | `POST /api/registry/agents/{id}/messages` | Send as the signed-in person: `{body, mode, message_id?}`. |
 | `GET /api/registry/agent-settings` | The caller's own preferences, the team members they can grant, and the override. |
