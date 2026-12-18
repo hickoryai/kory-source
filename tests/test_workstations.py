@@ -790,16 +790,6 @@ def test_a_workstation_reports_a_failed_launch_with_a_code(source, people):
         request = submit(people["owner"], box).json()
         frames_until(ws, "start_request")
         claim(ws, request["id"])
-        ws.send_json(
-            {
-                "type": "outcome",
-                "request_id": request["id"],
-                "outcome": "failed",
-                "reason": "echo: " + PROMPT.upper().replace(" ", "  \n "),
-            }
-        )
-        assert PROMPT not in frames_until(ws, "error")["error"]
-        assert start_status(people["owner"], request["id"]).json()["status"] == "claimed"
         # Another workstation cannot claim or settle this one's request.
         with open_box(source, box_token(source, OTHER, "relay-2"), other_box) as intruder:
             ready(intruder)
@@ -979,3 +969,54 @@ def test_echo_matching_requires_consecutive_whole_words():
     assert workstations._echoes_prompt("⚡", "Error: ⚡")
     assert not workstations._echoes_prompt("OK", "token expired")
     assert not workstations._echoes_prompt("Ship now", "ship it now")
+
+
+@pytest.mark.parametrize(
+    ("message", "reason", "outcome", "code", "session_id"),
+    [
+        ("repository", "repository unavailable", "failed", "repository_unavailable", ""),
+        (
+            PROMPT,
+            "echo: " + PROMPT.upper().replace(" ", "  \n "),
+            "partial",
+            "message_failed",
+            "s-1",
+        ),
+    ],
+)
+def test_possible_prompt_echo_drops_only_the_reason(
+    source, people, message, reason, outcome, code, session_id
+):
+    tok = box_token(source)
+    box = register_box(source, tok)
+    with open_box(source, tok, box) as ws:
+        ready(ws)
+        checkin(ws)
+        rid = submit(people["owner"], box, message=message).json()["id"]
+        frames_until(ws, "start_request")
+        assert claim(ws, rid)["ok"]
+        ws.send_json(
+            {
+                "type": "outcome",
+                "request_id": rid,
+                "outcome": outcome,
+                "code": code,
+                "session_id": session_id,
+                "reason": reason,
+            }
+        )
+        assert ws.receive_json() == {
+            "type": "outcome_result",
+            "request_id": rid,
+            "status": outcome,
+            "session_id": session_id,
+        }
+        stored = source.net.workstations._get_request(rid)
+        assert stored["message"] == stored["reason"] == ""
+        public = start_status(people["owner"], rid).json()
+        assert (public["status"], public["code"], public["session_id"], public["reason"]) == (
+            outcome,
+            code,
+            session_id,
+            "",
+        )

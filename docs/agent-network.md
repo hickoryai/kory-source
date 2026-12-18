@@ -383,8 +383,9 @@ outcome frame is delayed.
    - `failed` when no session exists, with a `code` such as
      `repository_unavailable`, `capacity_exhausted` or `launch_failed` (the
      default), and an optional `reason` of at most 500 characters. Never put
-     the message in `reason`. Source rejects a reason containing the prompt
-     and drops free text from late outcomes after the prompt is erased.
+     the message in `reason`. Source discards the reason if it may echo
+     the prompt or if the prompt was already erased. It still records the
+     outcome, code and session ID.
 
 Guarantees and limits:
 

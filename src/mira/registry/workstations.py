@@ -1048,11 +1048,10 @@ class Workstations:
             if request["status"] in ("claimed", "unconfirmed"):
                 if request["session_id"] and session_id != request["session_id"]:
                     raise RegistryError("outcome does not match the registered session")
-                if _echoes_prompt(request["message"], reason):
-                    raise RegistryError("outcome reason must not include the first message")
-                if not request["message"]:
-                    # Late outcomes arrive after the prompt has been erased;
-                    # there is no longer a safe way to check free text.
+                # A common word can match a legitimate failure reason. Keep the
+                # structured outcome even when the text overlaps the prompt
+                # or the prompt has already been erased and cannot be checked.
+                if not request["message"] or _echoes_prompt(request["message"], reason):
                     reason = ""
                 self._finish(request, outcome, code=code, reason=reason, session_id=session_id)
             elif request["status"] not in OUTCOMES:
