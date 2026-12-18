@@ -2215,3 +2215,27 @@ def test_only_a_permitted_sender_learns_that_a_session_has_no_mailbox(source, mo
     item = next(i for i in source.ok(granted, "find_agent_sessions")["items"] if i["id"] == address)
     assert item["messaging"] == "unavailable"
     assert source.reg.db.execute("SELECT COUNT(*) FROM registry_agent_messages")[0][0] == 0
+
+
+def test_a_token_pinned_to_a_moved_address_cannot_follow_it(source, monkeypatch):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    owner = "person-a@example.com"
+    tok = source.token("agent", "agent-a", owner=owner)
+    _fill_addresses(source, tok, 1)
+    old = register(source, tok)["session_id"]
+    _free_slots(source)
+    moved = register(source, tok, session_id=old)
+    before = source.net._get_session(moved["session_id"])
+
+    pinned = source.token("agent", "agent-a", owner=owner, session=old)
+    for arguments in ({}, {"session_id": old}):
+        error = source.err(pinned, "register_agent_session", **arguments)
+        assert "only act for its own session" in error
+    after = source.net._get_session(moved["session_id"])
+    assert (after["lease_sha256"], after["epoch"]) == (before["lease_sha256"], before["epoch"])
+    assert source.net._get_session(old)["status"] == "closed"
+    # The successor's lease still works, and an unpinned retry still lands on it.
+    source.ok(tok, "renew_agent_session", session_id=moved["session_id"], lease=moved["lease"])
+    retry = register(source, tok, session_id=old)
+    assert retry["session_id"] == moved["session_id"]
+    assert retry["epoch"] == moved["epoch"] + 1

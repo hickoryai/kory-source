@@ -550,6 +550,10 @@ class AgentNetwork:
             expires = now + SESSION_TTL_SECONDS
             row = self._get_session(address)
             moved_from = None
+            if row is not None and row["moved_to"] and actor.session:
+                # A token pinned to this session cannot act for the address it
+                # moved to: refused before following it or touching any lease.
+                raise Forbidden("this token may only act for its own session")
             if row is not None and row["moved_to"] and row["principal"] == principal:
                 # A retry with an address that already moved (its answer may
                 # have been lost): register where it moved, never a second one.

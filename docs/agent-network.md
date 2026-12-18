@@ -137,7 +137,9 @@ used for permissions is resolved again against the current accounts.
   its start request follows. A retry with the old address, for example after
   a lost answer, re-registers the address it moved to (a new lease, fencing
   the lost one) and never allocates another or lists the old one again, with
-  or without a free slot, so one session stays one live row. A listed-only address that no
+  or without a free slot, so one session stays one live row. A token whose
+  `session` claim pins the old address is refused there, before anything is
+  followed or any lease changes: it may only act for its own session. A listed-only address that no
   longer exists answers "ended" on the stream (close `4410`) to any caller,
   and registering it again issues a new address, never the old one.
 
