@@ -8,6 +8,26 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The Agents page groups agents by workstation, and an owner can start a
+  session on theirs.** A machine registers itself as a workstation and checks
+  in every 20 seconds, so it is listed even with no agent running: Idle when
+  online, Inactive with its last contact time after three missed check-ins.
+  Each workstation is an expandable bar with its name, owner, status, agent
+  count and a `+`. Your own groups start open, and the groups you open or
+  close and your filters are kept in the browser. `+` opens a dialog with the
+  target, a repository the workstation offers and a required first message.
+  Only the workstation's owner and administrators can use it, on a connected
+  workstation, and the right is checked again when the workstation takes the
+  request. A request is sent once: a repeated Send or a lost confirmation
+  reconciles the same request. Clicking an agent, or opening its link, now
+  shows its message panel in a dialog. Sessions from clients that send no
+  workstation association stay listed under the name they report, or under
+  "Unknown workstation", and cannot be started on. New MCP tool
+  `register_workstation`, WebSocket `/mcp/workstation-stream`, and optional
+  `workstation_association` and `launch_request` on session registration.
+  Start requests are audited without their message. Migration `023` adds
+  three tables and two columns. See `docs/agent-network.md`.
+
 - **A finding that needs a person's decision blocks the merge.** The reviewer
   marks such a finding `decision_required`, and a change that contradicts an
   earlier decision with no approval becomes one too. Each is a Blocker, never

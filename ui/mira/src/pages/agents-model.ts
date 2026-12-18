@@ -1,0 +1,266 @@
+// Pure helpers for the Agents page: grouping sessions under workstations, the
+// viewer's saved choices, and the words for start-request states and errors.
+
+import { createContext } from "react"
+
+import type { AgentSession, StartRequest, Workstation } from "@/lib/api/agents"
+
+export const ALL = "__all__"
+export const UNKNOWN_OWNER = "unknown"
+export const UNKNOWN_GROUP = "unknown-box"
+
+export interface Group {
+  // Stable across refreshes: "ws:<id>" for a registered workstation,
+  // "box:<name>" for a name sessions report, or UNKNOWN_GROUP.
+  key: string
+  kind: "registered" | "reported" | "unknown"
+  name: string
+  // Only a registered workstation has a verified owner.
+  workstation: Workstation | null
+  sessions: AgentSession[]
+}
+
+export function ownerLabel(s: AgentSession): string {
+  return s.owner_known ? s.owner : "Unknown owner"
+}
+
+// Filter values are prefixed so a real owner named "Unknown owner", an unowned
+// session, and a workstation spelled like the "all" option stay distinct.
+export function ownerValue(s: AgentSession): string {
+  return s.owner_known ? `owner:${s.owner}` : UNKNOWN_OWNER
+}
+
+/**
+ * Every registered workstation, then the names older sessions report, then
+ * sessions that report none. A session joins a registered workstation only
+ * when the server verified it; a matching name alone never merges them.
+ */
+export function buildGroups(
+  workstations: Workstation[],
+  sessions: AgentSession[]
+): Group[] {
+  const registered = new Map<string, Group>()
+  for (const w of workstations) {
+    registered.set(w.id, {
+      key: `ws:${w.id}`,
+      kind: "registered",
+      name: w.name,
+      workstation: w,
+      sessions: [],
+    })
+  }
+  const reported = new Map<string, Group>()
+  const unknown: Group = {
+    key: UNKNOWN_GROUP,
+    kind: "unknown",
+    name: "Unknown workstation",
+    workstation: null,
+    sessions: [],
+  }
+  for (const s of sessions) {
+    const verified = s.workstation_id && registered.get(s.workstation_id)
+    if (verified) {
+      verified.sessions.push(s)
+    } else if (s.workstation) {
+      let group = reported.get(s.workstation)
+      if (!group) {
+        group = {
+          key: `box:${s.workstation}`,
+          kind: "reported",
+          name: s.workstation,
+          workstation: null,
+          sessions: [],
+        }
+        reported.set(s.workstation, group)
+      }
+      group.sessions.push(s)
+    } else {
+      unknown.sessions.push(s)
+    }
+  }
+  const byName = (a: Group, b: Group) =>
+    a.name.localeCompare(b.name) || a.key.localeCompare(b.key)
+  return [
+    ...[...registered.values()].sort(byName),
+    ...[...reported.values()].sort(byName),
+    ...(unknown.sessions.length ? [unknown] : []),
+  ]
+}
+
+/** Whether a group is the viewer's own, which decides if it starts open. */
+export function isMine(group: Group, me: string): boolean {
+  if (group.workstation) return group.workstation.owner === me
+  return group.sessions.some((s) => s.owner_known && s.owner === me)
+}
+
+export function groupOwnerValues(group: Group): Set<string> {
+  const values = new Set(group.sessions.map(ownerValue))
+  if (group.workstation) values.add(`owner:${group.workstation.owner}`)
+  return values
+}
+
+export function ago(seconds: number): string {
+  const s = Math.max(0, seconds)
+  if (s < 90) return `${Math.max(1, Math.round(s))} s ago`
+  if (s < 5400) return `${Math.round(s / 60)} min ago`
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`
+  return `${Math.round(s / 86400)} d ago`
+}
+
+/** Why the + button is off, or "" when the viewer can start a session. */
+export function startBlockedReason(group: Group): string {
+  const w = group.workstation
+  if (group.kind === "unknown") {
+    return "These sessions reported no workstation. Source cannot verify where they run, so it cannot start sessions here."
+  }
+  if (!w) {
+    return "Sessions here reported this name themselves. Source cannot verify the workstation, so it cannot start sessions on it."
+  }
+  if (w.start_blocked === "not_owner") {
+    return `Only ${w.owner} and Source admins can start sessions on this workstation.`
+  }
+  if (w.start_blocked === "offline" || !w.can_start) {
+    return "This workstation is not connected, so it cannot start a session right now."
+  }
+  return ""
+}
+
+const NOTHING_STARTED = "Nothing was started."
+
+/** The words for a refused submission or a request that ended without a session. */
+export function startErrorText(code: string, detail: string): string {
+  switch (code) {
+    case "request_id_reused":
+      return "This request ID was already used for a different repository or message. This send did not change that request. Check the workstation before dismissing it."
+    case "forbidden":
+      return "Only the workstation's owner and Source admins can start a session here."
+    case "workstation_offline":
+      return "This workstation is not connected right now. Your draft is kept."
+    case "workstation_not_found":
+      return "This workstation is no longer registered."
+    case "repository_unknown":
+      return "The workstation no longer offers that repository. Choose another."
+    case "repository_unavailable":
+      return `That repository is not available on the workstation${detail ? `: ${detail}` : "."}`
+    case "capacity_exhausted":
+      return "The workstation has no free session slot. Try again when one frees up."
+    case "too_many_requests":
+      return "The workstation has too many starts in progress. Try again shortly."
+    case "not_claimed":
+      return `The workstation did not pick up the request in time. ${NOTHING_STARTED}`
+    case "disconnected":
+      return `The workstation disconnected before it picked up the request. ${NOTHING_STARTED}`
+    default:
+      return `The workstation could not start the session${detail ? `: ${detail}` : "."}`
+  }
+}
+
+export function requestErrorText(request: StartRequest): string {
+  return startErrorText(request.code, request.reason)
+}
+
+// A claimed request this long without an outcome reads as delayed.
+export const DELAYED_AFTER_SECONDS = 20
+
+export type StartPhase = "starting" | "awaiting" | "unconfirmed"
+
+export function startPhase(request: StartRequest, now: number): StartPhase {
+  if (request.status === "unconfirmed") return "unconfirmed"
+  if (
+    request.status === "claimed" &&
+    now - request.claimed_at > DELAYED_AFTER_SECONDS
+  ) {
+    return "awaiting"
+  }
+  return "starting"
+}
+
+export const PHASE_LABELS: Record<StartPhase, string> = {
+  starting: "Starting…",
+  awaiting: "Awaiting confirmation",
+  unconfirmed: "Not confirmed",
+}
+
+// ── saved choices (per browser) ─────────────────────────────────────────
+
+const PREFS_KEY = "kory-source.agents.v1"
+
+export interface AgentsPrefs {
+  // Only groups the viewer opened or closed themselves; others follow the default.
+  open: Record<string, boolean>
+  owner: string
+  box: string
+  // Start requests still in flight, by workstation id, so a reload reconciles
+  // the same request instead of losing track of it. Never the message.
+  starts: Record<string, string>
+}
+
+const EMPTY_PREFS: AgentsPrefs = { open: {}, owner: ALL, box: ALL, starts: {} }
+
+function record<T>(
+  value: unknown,
+  guard: (v: unknown) => v is T
+): Record<string, T> {
+  const out: Record<string, T> = {}
+  if (value && typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) if (guard(v)) out[k] = v
+  }
+  return out
+}
+
+function storedPrefs(): AgentsPrefs {
+  try {
+    const raw = window.localStorage.getItem(PREFS_KEY)
+    if (!raw) return EMPTY_PREFS
+    const saved = JSON.parse(raw) as Partial<AgentsPrefs>
+    return {
+      open: record(saved.open, (v): v is boolean => typeof v === "boolean"),
+      owner: typeof saved.owner === "string" ? saved.owner : ALL,
+      box: typeof saved.box === "string" ? saved.box : ALL,
+      starts: record(saved.starts, (v): v is string => typeof v === "string"),
+    }
+  } catch {
+    return EMPTY_PREFS
+  }
+}
+
+// The dashboard shell survives sidebar navigation. Keep only request IDs
+// there when storage fails, including an empty map after the last dismissal.
+type PendingStarts = AgentsPrefs["starts"] | null
+export const PendingStartsContext = createContext<
+  [PendingStarts, (starts: PendingStarts) => void] | null
+>(null)
+
+export function historyStarts(): PendingStarts {
+  const fallback = window.history.state?.[PREFS_KEY]
+  return fallback
+    ? record(fallback, (v): v is string => typeof v === "string")
+    : null
+}
+
+export function loadPrefs(starts: PendingStarts): AgentsPrefs {
+  const prefs = storedPrefs()
+  return starts ? { ...prefs, starts } : prefs
+}
+
+export function savePrefs(prefs: AgentsPrefs): PendingStarts {
+  try {
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs))
+    return null
+  } catch {
+    return prefs.starts
+  }
+}
+
+// Preserve React Router's state and leave the URL alone.
+export function saveHistoryStarts(starts: PendingStarts): void {
+  const state = { ...window.history.state }
+  if (starts) state[PREFS_KEY] = starts
+  else if (PREFS_KEY in state) delete state[PREFS_KEY]
+  else return
+  try {
+    window.history.replaceState(state, "")
+  } catch {
+    // Even without either persistence mechanism, track the key in memory.
+  }
+}

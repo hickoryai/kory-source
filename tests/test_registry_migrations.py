@@ -153,6 +153,8 @@ def _undo_016(conn: Any) -> None:
         "registry_agent_sessions",
     ):
         conn.execute(f"ALTER TABLE {table} DROP COLUMN repo_platform")
+    for column in ("workstation_id", "launch_request"):
+        conn.execute(f"ALTER TABLE registry_agent_sessions DROP COLUMN {column}")
 
     for table in _TABLES_016:
         conn.execute(f"DROP TABLE IF EXISTS {table}")
@@ -478,7 +480,7 @@ def test_015_keeps_provenance_and_only_a_persons_approval_gives_explicit_human(t
     _legacy_lifecycle_event(db, "reg_0000000000a4", "restored", "automation:registry")
     _legacy_lifecycle_event(db, "reg_0000000000a7", "approved", "agent:importer")
 
-    assert migrations.migrate(db) == [15, 16, 17, 18, 19, 20, 21, 22]
+    assert migrations.migrate(db) == [15, 16, 17, 18, 19, 20, 21, 22, 23]
     # Startup creates 016's tables; the registry jobs copy the rows into them.
     from mira.registry import split
 

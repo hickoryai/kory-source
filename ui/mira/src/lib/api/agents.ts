@@ -14,6 +14,10 @@ export interface AgentSession {
   model: string
   client: string
   workstation: string
+  // The registered workstation the session proved it runs on, or "" for a
+  // session that is listed under the name it reports.
+  workstation_id: string
+  launch_request: string
   repo: string
   task: string
   ticket: string
@@ -50,11 +54,94 @@ export interface AgentMessage {
   expires_at: number
 }
 
+export interface WorkstationRepository {
+  key: string
+  label: string
+  available: boolean
+  reason: string
+}
+
+export interface Workstation {
+  id: string
+  name: string
+  owner: string
+  client: string
+  // Judged on the server's clock: inactive after three missed check-ins.
+  status: "online" | "inactive"
+  connected: boolean
+  last_seen_at: number
+  registered_at: number
+  can_start: boolean
+  start_blocked: "" | "offline" | "not_owner"
+  // Empty unless the viewer may start a session on it.
+  repositories: WorkstationRepository[]
+  capacity: { free: number; total: number } | null
+}
+
+export type StartStatus =
+  | "pending"
+  | "claimed"
+  | "started"
+  | "partial"
+  | "failed"
+  | "expired"
+  | "unconfirmed"
+
+export interface StartRequest {
+  id: string
+  request_id: string
+  workstation_id: string
+  repository: string
+  requested_by: string
+  status: StartStatus
+  code: string
+  reason: string
+  session_id: string
+  created_at: number
+  claimed_at: number
+  finished_at: number
+  expires_at: number
+}
+
 export interface AgentDirectory {
   items: AgentSession[]
   organization_allows_all: boolean
   me: string
   modes: DeliveryMode[]
+  is_admin: boolean
+  workstations: Workstation[]
+  // The server's clock, so presence is never judged by the browser's.
+  now: number
+}
+
+/** The status and `{code, message}` of a refused request, from a thrown API error. */
+export function apiErrorDetail(error: unknown): {
+  status: number
+  code: string
+  message: string
+} {
+  const text = error instanceof Error ? error.message : String(error)
+  const match = /^API error (\d+): ([\s\S]*)$/.exec(text)
+  if (!match) return { status: 0, code: "", message: text }
+  const status = Number(match[1])
+  try {
+    const detail = (JSON.parse(match[2]) as { detail?: unknown }).detail
+    if (detail && typeof detail === "object") {
+      const d = detail as { code?: unknown; message?: unknown }
+      return {
+        status,
+        code: typeof d.code === "string" ? d.code : "",
+        message: typeof d.message === "string" ? d.message : "",
+      }
+    }
+    return {
+      status,
+      code: "",
+      message: typeof detail === "string" ? detail : "",
+    }
+  } catch {
+    return { status, code: "", message: match[2] }
+  }
 }
 
 export interface AgentDetail extends AgentSession {
@@ -90,6 +177,25 @@ export const agentsApi = {
     postJson<AgentMessage>(
       `/api/registry/agents/${encodeURIComponent(id)}/messages`,
       body
+    ),
+  // Ask a workstation to start a session. `request_id` is the idempotency key:
+  // sending it again returns the first request instead of starting another.
+  startSession: (
+    workstationId: string,
+    body: { repository: string; message: string; request_id: string }
+  ) =>
+    postJson<StartRequest>(
+      `/api/registry/workstations/${encodeURIComponent(workstationId)}/starts`,
+      body
+    ),
+  dismissMissingStart: (workstationId: string, requestId: string) =>
+    postJson<StartRequest>(
+      `/api/registry/workstations/${encodeURIComponent(workstationId)}/starts/dismiss-missing`,
+      { request_id: requestId }
+    ),
+  getStart: (id: string) =>
+    fetchJson<StartRequest>(
+      `/api/registry/workstation-starts/${encodeURIComponent(id)}`
     ),
   getAgentSettings: () =>
     fetchJson<AgentSettings>("/api/registry/agent-settings"),

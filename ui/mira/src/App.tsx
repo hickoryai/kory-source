@@ -9,7 +9,7 @@ import { api } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { ActivityPage } from "@/pages/activity"
 import { AgentSettingsPage } from "@/pages/agent-settings"
-import { AgentsPage } from "@/pages/agents"
+import { AgentsPage, PendingStartsProvider } from "@/pages/agents"
 import { AnchorsPage } from "@/pages/anchors"
 import { ContributorDetailPage } from "@/pages/contributor-detail"
 import { ContributorsPage } from "@/pages/contributors"
@@ -178,7 +178,9 @@ function AppShell() {
         open={showInstallPopup && !pendingUninstall}
         onComplete={() => setShowInstallPopup(false)}
       />
-      <DashboardLayout />
+      <PendingStartsProvider>
+        <DashboardLayout />
+      </PendingStartsProvider>
     </>
   )
 }
