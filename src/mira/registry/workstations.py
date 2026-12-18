@@ -151,8 +151,9 @@ def _echoes_prompt(message: str, reason: str) -> bool:
 
     prompt = tokens(message)
     if not prompt:
-        # Preserve protection for literal emoji or punctuation-only prompts.
-        return message.strip() in reason
+        # Keep the symbols themselves while ignoring whitespace changes.
+        folded = " ".join(message.casefold().split())
+        return bool(folded) and folded in " ".join(reason.casefold().split())
     words = tokens(reason)
     width = len(prompt)
     return any(words[i : i + width] == prompt for i in range(len(words) - width + 1))

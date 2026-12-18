@@ -967,6 +967,9 @@ def test_short_prompt_inside_a_larger_word_does_not_block_a_failure(source, peop
 def test_echo_matching_requires_consecutive_whole_words():
     assert workstations._echoes_prompt("Ship it now", "Failed: SHIP_it\u200bnow!")
     assert workstations._echoes_prompt("⚡", "Error: ⚡")
+    assert workstations._echoes_prompt("⚡ ⚡", "Error: ⚡\n⚡")
+    assert workstations._echoes_prompt("⚡ 🔥", "failed: ⚡\t  🔥")
+    assert not workstations._echoes_prompt("   ", "failed")
     assert not workstations._echoes_prompt("OK", "token expired")
     assert not workstations._echoes_prompt("Ship now", "ship it now")
 
@@ -974,6 +977,7 @@ def test_echo_matching_requires_consecutive_whole_words():
 @pytest.mark.parametrize(
     ("message", "reason", "outcome", "code", "session_id"),
     [
+        ("⚡ 🔥", "failed: ⚡\n🔥", "failed", "launch_failed", ""),
         ("repository", "repository unavailable", "failed", "repository_unavailable", ""),
         (
             PROMPT,
