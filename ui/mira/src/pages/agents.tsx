@@ -1,6 +1,8 @@
 import { ChevronRight, Plus, X } from "lucide-react"
 import {
+  type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -45,6 +47,9 @@ import { cn } from "@/lib/utils"
 import {
   ALL,
   PHASE_LABELS,
+  PendingStartsContext,
+  historyStarts,
+  saveHistoryStarts,
   ago,
   buildGroups,
   groupOwnerValues,
@@ -844,19 +849,34 @@ function WorkstationGroup({
   )
 }
 
+export function PendingStartsProvider({ children }: { children: ReactNode }) {
+  const pending = useState(historyStarts)
+  const [starts] = pending
+  const { key } = useLocation()
+  // A reload can happen on any dashboard entry, including another sidebar page.
+  useLayoutEffect(() => {
+    saveHistoryStarts(starts)
+  }, [key, starts])
+  return (
+    <PendingStartsContext.Provider value={pending}>
+      {children}
+    </PendingStartsContext.Provider>
+  )
+}
+
 export function AgentsPage() {
   useDocumentTitle("Agents")
   const { sessionId } = useParams()
   const navigate = useNavigate()
   const [data, setData] = useState<AgentDirectory | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [prefs, setPrefs] = useState<AgentsPrefs>(loadPrefs)
-  const { key: entryKey } = useLocation()
-  // Opening or closing an agent creates a history entry even when prefs stay
-  // unchanged. Copy outstanding IDs to that entry before paint if storage fails.
+  const pending = useContext(PendingStartsContext)
+  if (!pending) throw new Error("AgentsPage requires PendingStartsProvider")
+  const [startsOnMount, setPending] = pending
+  const [prefs, setPrefs] = useState(() => loadPrefs(startsOnMount))
   useLayoutEffect(() => {
-    savePrefs(prefs)
-  }, [prefs, entryKey])
+    setPending(savePrefs(prefs))
+  }, [prefs, setPending])
 
   // Starting a session. Drafts and errors are kept per workstation, so closing
   // the dialog or a failed start never loses what was typed.
@@ -1048,7 +1068,9 @@ export function AgentsPage() {
       const id = previous ?? `client:${newMessageId()}`
       const starts = { ...tracked.current, [workstationId]: id }
       // A React effect could run after navigation or a lost reply.
-      savePrefs({ ...prefs, starts })
+      const fallback = savePrefs({ ...prefs, starts })
+      saveHistoryStarts(fallback)
+      setPending(fallback)
       // A retry supersedes any concurrent lookup of the same key. A late
       // 404 must not re-enable Send while this POST is in progress.
       checking.current.delete(id)
@@ -1084,7 +1106,7 @@ export function AgentsPage() {
         setSending((s) => without(s, workstationId))
       }
     },
-    [check, forget, prefs, retryable, settle]
+    [check, forget, prefs, retryable, setPending, settle]
   )
 
   const sessions = useMemo(() => data?.items ?? [], [data])

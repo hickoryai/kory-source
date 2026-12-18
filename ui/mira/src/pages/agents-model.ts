@@ -1,6 +1,8 @@
 // Pure helpers for the Agents page: grouping sessions under workstations, the
 // viewer's saved choices, and the words for start-request states and errors.
 
+import { createContext } from "react"
+
 import type { AgentSession, StartRequest, Workstation } from "@/lib/api/agents"
 
 export const ALL = "__all__"
@@ -220,28 +222,40 @@ function storedPrefs(): AgentsPrefs {
   }
 }
 
-// When local storage is blocked or full, keep just the outstanding IDs on
-// this history entry. Preserve React Router's state and leave the URL alone.
-export function loadPrefs(): AgentsPrefs {
-  const prefs = storedPrefs()
+// The dashboard shell survives sidebar navigation. Keep only request IDs
+// there when storage fails, including an empty map after the last dismissal.
+type PendingStarts = AgentsPrefs["starts"] | null
+export const PendingStartsContext = createContext<
+  [PendingStarts, (starts: PendingStarts) => void] | null
+>(null)
+
+export function historyStarts(): PendingStarts {
   const fallback = window.history.state?.[PREFS_KEY]
   return fallback
-    ? {
-        ...prefs,
-        starts: record(fallback, (v): v is string => typeof v === "string"),
-      }
-    : prefs
+    ? record(fallback, (v): v is string => typeof v === "string")
+    : null
 }
 
-export function savePrefs(prefs: AgentsPrefs): void {
-  const state = { ...window.history.state }
+export function loadPrefs(starts: PendingStarts): AgentsPrefs {
+  const prefs = storedPrefs()
+  return starts ? { ...prefs, starts } : prefs
+}
+
+export function savePrefs(prefs: AgentsPrefs): PendingStarts {
   try {
     window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs))
-    if (!(PREFS_KEY in state)) return
-    delete state[PREFS_KEY]
+    return null
   } catch {
-    state[PREFS_KEY] = prefs.starts
+    return prefs.starts
   }
+}
+
+// Preserve React Router's state and leave the URL alone.
+export function saveHistoryStarts(starts: PendingStarts): void {
+  const state = { ...window.history.state }
+  if (starts) state[PREFS_KEY] = starts
+  else if (PREFS_KEY in state) delete state[PREFS_KEY]
+  else return
   try {
     window.history.replaceState(state, "")
   } catch {

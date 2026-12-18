@@ -9,6 +9,7 @@ import {
 import {
   BrowserRouter,
   MemoryRouter,
+  NavLink,
   Route,
   Routes,
   useLocation,
@@ -25,7 +26,7 @@ import {
   type Workstation,
 } from "@/lib/api/agents"
 
-import { AgentsPage } from "./agents"
+import { AgentsPage, PendingStartsProvider } from "./agents"
 import { buildGroups, startBlockedReason } from "./agents-model"
 
 const ME = "me@example.com"
@@ -143,9 +144,11 @@ function Where() {
 function page(path = "/agents") {
   return render(
     <MemoryRouter initialEntries={[path]}>
-      <Routes>
-        <Route path="agents/:sessionId?" element={<AgentsPage />} />
-      </Routes>
+      <PendingStartsProvider>
+        <Routes>
+          <Route path="agents/:sessionId?" element={<AgentsPage />} />
+        </Routes>
+      </PendingStartsProvider>
       <Where />
     </MemoryRouter>
   )
@@ -528,6 +531,59 @@ describe("AgentsPage", () => {
     expect(post).toHaveBeenCalledTimes(1)
   })
 
+  it("keeps the original start across sidebar navigation when storage writes fail", async () => {
+    window.history.replaceState(null, "", "/agents")
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage blocked")
+    })
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE] })
+    )
+    const post = vi
+      .spyOn(agentsApi, "startSession")
+      .mockRejectedValue(new Error("reply lost"))
+    const poll = vi
+      .spyOn(agentsApi, "getStart")
+      .mockRejectedValue(new Error("offline"))
+    render(
+      <BrowserRouter>
+        <nav>
+          <NavLink to="/activity">Activity</NavLink>
+          <NavLink to="/agents">Agents</NavLink>
+        </nav>
+        <PendingStartsProvider>
+          <Routes>
+            <Route path="agents/:sessionId?" element={<AgentsPage />} />
+            <Route path="activity" element={<h1>Activity</h1>} />
+          </Routes>
+        </PendingStartsProvider>
+      </BrowserRouter>
+    )
+    const launch = { name: "Start a session on devbox" }
+    fireEvent.click(await screen.findByRole("button", launch))
+    fireEvent.change(await screen.findByLabelText("First message"), {
+      target: { value: "Private draft" },
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Send" }))
+    await waitFor(() => expect(poll).toHaveBeenCalled())
+    const key = "client:" + post.mock.calls[0][1].request_id
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })
+    fireEvent.click(screen.getByRole("link", { name: "Activity" }))
+    await screen.findByRole("heading", { name: "Activity" })
+    poll.mockClear()
+    fireEvent.click(screen.getByRole("link", { name: "Agents" }))
+    fireEvent.click(await screen.findByRole("button", launch))
+    expect(poll).toHaveBeenCalledWith(key)
+    const message = (await screen.findByLabelText(
+      "First message"
+    )) as HTMLTextAreaElement
+    expect(message.value).toBe("")
+    expect(message.disabled).toBe(true)
+    expect(JSON.stringify(window.history.state)).not.toContain("Private draft")
+    fireEvent.click(screen.getByRole("button", { name: "Starting…" }))
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
   it("recovers a lost start after reloading each agent dialog history entry", async () => {
     window.history.replaceState(null, "", "/agents")
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
@@ -551,9 +607,11 @@ describe("AgentsPage", () => {
     function mount() {
       render(
         <BrowserRouter>
-          <Routes>
-            <Route path="agents/:sessionId?" element={<AgentsPage />} />
-          </Routes>
+          <PendingStartsProvider>
+            <Routes>
+              <Route path="agents/:sessionId?" element={<AgentsPage />} />
+            </Routes>
+          </PendingStartsProvider>
         </BrowserRouter>
       )
     }
