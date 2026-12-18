@@ -88,8 +88,10 @@ fixed allow-list:
 
 - request spans keep the route template, method and status. The path, query
   string, headers, client address and user agent are dropped;
-- SQL spans keep the statement text with comments removed and every string
-  and numeric literal replaced by `?`. Parameters are never attached, and the
+- SQL spans keep the statement text with comments, including nested block
+  comments, removed and string and numeric literals replaced by `?`. If the
+  scanner encounters ambiguous quoting or an unsupported token, the span keeps
+  only its generic query resource. Parameters are never attached, and the
   database user is dropped;
 - outbound spans keep `scheme://host` only;
 - an error keeps its exception type. The message and stack trace are dropped;

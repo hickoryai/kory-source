@@ -136,17 +136,34 @@ _INTERNAL_DENIED = ("_dd.appsec", "_dd.iast", "_dd.llmobs")
 _SAFE_VALUE = re.compile(r"[A-Za-z0-9_.:/{}\-]{1,96}")
 _SAFE_ROUTE = re.compile(r"[A-Za-z0-9_.:/{}\-~]{1,200}")
 _METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
-# One left-to-right pass, so an apostrophe inside a comment or a quoted
-# identifier never pairs with the quote of a later literal.
+# Match only at the current position. In particular, an unrecognised opening
+# delimiter must never let its contents be matched as ordinary SQL.
 _SQL_TOKEN = re.compile(
     r"""
-    (?P<comment>--[^\n]*|/\*.*?\*/)
-    |(?P<identifier>"(?:[^"]|"")*")
-    |(?P<string>'(?:[^']|'')*'|\$(?P<tag>[A-Za-z_]*)\$.*?\$(?P=tag)\$)
+    (?P<line_comment>--[^\r\n]*)
+    |(?P<block_comment>/\*)
+    |(?P<dollar>\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z_0-9\x80-\U0010ffff]*)?\$)
+    |(?P<literal>
+        [Ee]'(?:[^'\\]|''|\\.)*+'
+        |[Uu]&'(?:[^']|'')*+'
+        |[BbXxNn]?'(?:[^'\\]|'')*+'
+        |[Uu]&"(?:[^"]|"")*+"
+        |-?(?:0[xX](?:_?[0-9A-Fa-f])+
+             |0[oO](?:_?[0-7])+
+             |0[bB](?:_?[01])+
+             |(?:[0-9](?:_?[0-9])*(?:\.(?!\.)(?:[0-9](?:_?[0-9])*)?)?
+                |\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?)
+        (?![A-Za-z_0-9$\x80-\U0010ffff])
+    )
+    |"(?:[^"]|"")*+"
+    |[A-Za-z_\x80-\U0010ffff][A-Za-z_0-9$\x80-\U0010ffff]*
+    |\$[0-9]+
+    |[ \t\n\r\f\v]+
+    |[(),;.:\[\]+*/<>=~!@\#%^&|?\-]
     """,
     re.DOTALL | re.VERBOSE,
 )
-_SQL_NUMBER = re.compile(r"(?<![A-Za-z0-9_$])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])")
+_SQL_BLOCK_DELIMITER = re.compile(r"/\*|\*/")
 _SQL_MAX = 4000
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -253,19 +270,42 @@ def _safe_value(value: Any) -> str:
 
 
 def scrub_sql(sql: str) -> str:
-    """SQL text with comments removed and string and numeric literals replaced by ``?``."""
+    """Return redacted PostgreSQL text, or an empty string for uncertain input.
 
-    def token(match: re.Match[str]) -> str:
-        if match.group("identifier"):
-            return match.group("identifier")
-        return " " if match.group("comment") else "?"
-
-    text = _SQL_TOKEN.sub(token, sql)
-    # A quote left over is an unterminated literal: drop everything after it.
-    stray = _SQL_TOKEN.sub(lambda m: " " * len(m.group(0)), text).find("'")
-    if stray >= 0:
-        text = text[:stray] + "?"
-    return _SQL_NUMBER.sub("?", text)[:_SQL_MAX]
+    Backslashes in bare strings depend on the connection's
+    standard_conforming_strings setting. Export a generic query resource for
+    those statements, incomplete tokens and unsupported syntax.
+    """
+    parts = []
+    pos = 0
+    while pos < len(sql):
+        match = _SQL_TOKEN.match(sql, pos)
+        if match is None:
+            return ""
+        pos = match.end()
+        token = match.group(0)
+        if match.lastgroup == "block_comment":
+            depth = 1
+            for delimiter in _SQL_BLOCK_DELIMITER.finditer(sql, pos):
+                depth += 1 if delimiter.group(0) == "/*" else -1
+                if depth == 0:
+                    pos = delimiter.end()
+                    break
+            else:
+                return ""
+            token = " "
+        elif match.lastgroup == "line_comment":
+            token = " "
+        elif match.lastgroup == "dollar":
+            end = sql.find(token, pos)
+            if end == -1:
+                return ""
+            pos = end + len(token)
+            token = "?"
+        elif match.lastgroup == "literal":
+            token = "?"
+        parts.append(token)
+    return "".join(parts)[:_SQL_MAX]
 
 
 def _origin_only(url: str) -> str:

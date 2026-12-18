@@ -207,9 +207,24 @@ def test_a_tracer_that_cannot_start_leaves_the_process_untraced(
         ("SET statement_timeout = 3000", "SET statement_timeout = ?"),
         ("SELECT 1 -- it's a note\nWHERE x = 'secret'", "SELECT ?  \nWHERE x = ?"),
         ("SELECT /* don't */ 'secret'", "SELECT   ?"),
+        ("SELECT /* outer /* inner */ secret */ 1", "SELECT   ?"),
+        ("SELECT '/* secret */', \"/*identifier*/\"", 'SELECT ?, "/*identifier*/"'),
+        ("SELECT 1 -- secret\rFROM t", "SELECT ?  \rFROM t"),
         ("SELECT \"it's\" FROM t WHERE x = 'secret'", 'SELECT "it\'s" FROM t WHERE x = ?'),
         ("SELECT $tag$ se'cret $tag$, $$secret$$", "SELECT ?, ?"),
-        ("SELECT 1 WHERE x = 'secret without an end", "SELECT ? WHERE x = ?"),
+        ("SELECT $t42$secret$t42$, $é1$secret$é1$, $1, col$1", "SELECT ?, ?, $1, col$1"),
+        (r"SELECT E'escaped\'secret', U&'d\0061ta', N'secret'", "SELECT ?, ?, ?"),
+        (r"""SELECT U&"id\0065nt" UESCAPE '!', B'101', x'ff'""", "SELECT ? UESCAPE ?, ?, ?"),
+        ("SELECT 0xFE, 0o77, 0b101, 1_000, .25, 3., 2.4e-10", "SELECT ?, ?, ?, ?, ?, ?, ?"),
+        ("SELECT 0x_FE, 0o_77, 0b_101", "SELECT ?, ?, ?"),
+        ("SELECT 1 WHERE x = 'secret without an end", ""),
+        ("SELECT /* open /* closed */ secret", ""),
+        ("SELECT $tag1$secret", ""),
+        ('SELECT "unterminated identifier', ""),
+        (r"SELECT 'maybe\'secret'", ""),
+        (r"SELECT E'first' -- continuation" "\n" r"'maybe\'secret'", ""),
+        ("SELECT 0xsecret", ""),
+        ("SELECT 1\n\\copy t from 'secret'", ""),
     ],
 )
 def test_sql_text_keeps_no_literal(sql: str, expected: str) -> None:
@@ -351,7 +366,13 @@ def _comment(statement: str) -> dict[str, str]:
 
 def test_statements_return_the_same_results_with_tracing_on_and_off(scenario) -> None:
     on, off = scenario("db", True)["result"], scenario("db", False)["result"]
-    changed = {"statement_seen_by_postgres", "statement_after_reconnect", "ids", "server_prepared"}
+    changed = {
+        "statement_seen_by_postgres",
+        "statement_with_nested_comment",
+        "statement_after_reconnect",
+        "ids",
+        "server_prepared",
+    }
     assert {k: v for k, v in on.items() if k not in changed} == {
         k: v for k, v in off.items() if k not in changed
     }
@@ -389,6 +410,30 @@ def test_postgres_receives_the_full_dbm_comment_for_its_span(scenario) -> None:
         assert statement.split("*/ ", 1)[1].startswith("SELECT query FROM pg_stat_activity")
     first = _comment(doc["result"]["statement_seen_by_postgres"])["traceparent"].split("-")[1]
     assert first == doc["result"]["ids"]["dd.trace_id"]
+
+
+def test_nested_sql_comments_are_absent_from_exported_spans_and_dbm_metadata(scenario) -> None:
+    doc = scenario("db", True)
+    statement = doc["result"]["statement_with_nested_comment"]
+    assert SECRETS["nested_comment"] in statement.split("*/ ", 1)[1]
+    comment = _comment(statement)
+    assert SECRETS["nested_comment"] not in repr(comment)
+    _, trace_id, span_id, _ = comment["traceparent"].split("-")
+    (span,) = [s for s in doc["spans"] if s["span_id"] == span_id]
+    assert span["trace_id"] == trace_id
+    assert span["tags"]["_dd.dbm_trace_injected"] == "true"
+    assert " ".join(span["resource"].split()) == (
+        "SELECT query FROM pg_stat_activity WHERE pid = pg_backend_pid() AND %s = %s"
+    )
+    _assert_clean(doc)
+
+
+def test_ambiguous_sql_keeps_only_the_generic_query_resource(scenario) -> None:
+    doc = scenario("db", True)
+    assert doc["result"]["bare_backslash"] == [[f"\\{SECRETS['bare_backslash']}"]]
+    (span,) = [s for s in _named(doc, "postgres.query") if s["resource"] == "postgres.query"]
+    assert span["tags"]["_dd.dbm_trace_injected"] == "true"
+    _assert_clean(doc)
 
 
 def test_full_propagation_stops_automatic_server_side_prepare(scenario) -> None:

@@ -34,6 +34,8 @@ SECRETS = {
     "comment": "SECRETCOMMENTBODY6",
     "literal": "SECRETSQLLITERAL7",
     "jwt_key": "SECRETSIGNINGKEY8-0123456789abcdef0123456789",
+    "nested_comment": "SECRETNESTEDCOMMENT9",
+    "bare_backslash": "SECRETBAREBACKSLASH10",
 }
 
 SPANS: list[dict[str, Any]] = []
@@ -78,10 +80,11 @@ def flush() -> None:
     datadog.flush()
 
 
-def _own_statement(execute: Any) -> str:
+def _own_statement(execute: Any, comment: str = "") -> str:
     """The statement text PostgreSQL received for this very query."""
     rows = execute(
-        "SELECT query FROM pg_stat_activity WHERE pid = pg_backend_pid() AND ? = ?", ("a", "a")
+        f"SELECT {comment}query FROM pg_stat_activity WHERE pid = pg_backend_pid() AND ? = ?",
+        ("a", "a"),
     )
     return str(rows[0][0])
 
@@ -107,6 +110,10 @@ def scenario_db(url: str) -> dict[str, Any]:
         out["parameterized"] = db.execute("SELECT ?::text, ?::int", (SECRETS["param"], 7))
         out["literal"] = db.execute(f"SELECT '{SECRETS['literal']}'::text, 41 + 1")
         out["statement_seen_by_postgres"] = _own_statement(db.execute)
+        out["statement_with_nested_comment"] = _own_statement(
+            db.execute, f"/* outer /* inner */ {SECRETS['nested_comment']} */ "
+        )
+        out["bare_backslash"] = db.execute(rf"SELECT '\{SECRETS['bare_backslash']}'::text")
         out["ids"] = datadog.correlation()
 
     with datadog.span("mira.cli.command", resource="prepared"):
