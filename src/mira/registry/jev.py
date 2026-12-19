@@ -92,11 +92,11 @@ def _post(url: str, *, headers: dict, json: dict, timeout: float) -> httpx.Respo
     with _client.stream("POST", url, headers=headers, json=json, timeout=limit) as response:
         body = bytearray()
         for chunk in response.iter_bytes():
-            body += chunk
-            if time.monotonic() > deadline:
+            if time.monotonic() >= deadline:
                 raise httpx.ReadTimeout("Jev response exceeded its deadline")
-            if len(body) > MAX_RESPONSE_BYTES:
+            if len(chunk) > MAX_RESPONSE_BYTES - len(body):
                 raise ValueError("Jev response too large")
+            body += chunk
         return httpx.Response(response.status_code, content=bytes(body), request=response.request)
 
 

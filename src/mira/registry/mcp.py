@@ -778,12 +778,17 @@ async def _bounded_decision_search(
     reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
 ) -> _DecisionPage:
     deadline = time.monotonic() + SEARCH_SECONDS
-    token = jev.key() if args.get("query") and args.get("cursor") is None else ""
-    picks: list[str] | None = None if token else []
+    token = ""
+    picks: list[str] | None = None
 
     def read() -> _DecisionPage | jev.SearchPool:
+        nonlocal token
+        if picks is None and args.get("query") and args.get("cursor") is None:
+            token = jev.key()
         with reg.decision_search_reader(deadline) as reader:
-            page = _decision_search(reader, args, actor, access, grouped=grouped, picks=picks)
+            page = _decision_search(
+                reader, args, actor, access, grouped=grouped, picks=picks if token else []
+            )
             if isinstance(page, jev.SearchPool):
                 return page
             assert isinstance(page, _DecisionPage)

@@ -104,7 +104,7 @@ def test_a_judged_stale_record_is_no_longer_counted_as_left_out():
 def test_a_trickling_response_stops_at_the_total_deadline(monkeypatch):
     from contextlib import contextmanager
 
-    clock = iter(range(100))
+    clock = iter(range(4))
     monkeypatch.setattr(jev.time, "monotonic", lambda: next(clock))
 
     @contextmanager
