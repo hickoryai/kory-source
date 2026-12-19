@@ -391,13 +391,19 @@ class RelationshipStore:
         """All known indexed repos."""
         return sorted(self._stores.keys())
 
-    def resolve_edges(self, *, batch_refs: bool = False) -> list[RepoEdge]:
+    def resolve_edges(
+        self, *, batch_refs: bool = False, target_repo: str | None = None
+    ) -> list[RepoEdge]:
         """Resolve external_refs into edges between known indexed repos.
 
         Respects overrides (denied edges are excluded) and includes custom edges.
         Stats can batch refs because it only uses counts and ref kinds. Review
-        callers use the existing order when selecting sample refs for prompts.
+        callers can scope resolution to a target while keeping the existing ref
+        order when selecting samples for prompts.
         """
+        if target_repo is not None and target_repo not in self._stores:
+            return []
+
         denied = {
             (self._resolved_label(o.source_repo), self._resolved_label(o.target_repo))
             for o in self.list_overrides()
@@ -407,16 +413,40 @@ class RelationshipStore:
         edges: dict[tuple[str, str, str], RepoEdge] = {}
 
         for source_repo, store in self._stores.items():
+            if target_repo is not None and (
+                source_repo == target_repo or (source_repo, target_repo) in denied
+            ):
+                continue
             if batch_refs:
                 refs_by_target = store.get_external_refs_by_target()
             else:
-                refs_by_target = {target: [] for target in store.get_all_external_targets()}
-                for ref in store.get_external_refs_for_paths(list(store.all_paths())):
+                refs_by_target = {
+                    target: []
+                    for target in store.get_all_external_targets()
+                    if target_repo is None
+                    or self._resolved_label(target, external=True) == target_repo
+                }
+                if target_repo is None:
+                    paths = list(store.all_paths())
+                else:
+                    candidates: set[str] = set()
+                    for target in refs_by_target:
+                        candidates.update(store.get_external_ref_paths(target))
+                    # Keep the legacy path traversal and per-path ref order.
+                    # all_paths also excludes orphan refs in older indexes.
+                    paths = (
+                        [path for path in store.all_paths() if path in candidates]
+                        if candidates
+                        else []
+                    )
+                for ref in store.get_external_refs_for_paths(paths):
                     if ref.target in refs_by_target:
                         refs_by_target[ref.target].append(ref)
 
             for target_str, refs in refs_by_target.items():
                 matched_repo = self._resolved_label(target_str, external=True)
+                if target_repo is not None and matched_repo != target_repo:
+                    continue
                 if matched_repo in self._stores and matched_repo != source_repo:
                     if (source_repo, matched_repo) in denied:
                         continue
@@ -432,6 +462,8 @@ class RelationshipStore:
         for ce in self.list_custom_edges():
             source = self._resolved_label(ce.source_repo)
             target = self._resolved_label(ce.target_repo)
+            if target_repo is not None and target != target_repo:
+                continue
             if source not in self._stores or target not in self._stores or source == target:
                 continue
             key = (source, target, "custom")

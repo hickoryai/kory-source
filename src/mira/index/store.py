@@ -1299,6 +1299,13 @@ class IndexStore(_StoreSharedMixin):
         rows = self._conn.execute("SELECT DISTINCT target FROM external_refs").fetchall()
         return [r[0] for r in rows]
 
+    def get_external_ref_paths(self, target: str) -> set[str]:
+        """Return candidate paths for this exact external ref target."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT file_path FROM external_refs WHERE target = ?", (target,)
+        ).fetchall()
+        return {row[0] for row in rows}
+
     def get_external_refs_by_target(self) -> dict[str, list[ExternalRef]]:
         rows = self._conn.execute(
             "SELECT r.target, r.file_path, r.kind, r.description, f.path "

@@ -303,11 +303,25 @@ class TestVulnerabilityCRUD:
 @pytest.mark.parametrize("poll_scope", ["repo", "org"])
 @pytest.mark.parametrize("reverse_rows", [False, True])
 async def test_npm_poll_retains_each_resolved_version_and_prunes_removed_one(
-    store, monkeypatch, poll_scope, reverse_rows
+    tmp_path, monkeypatch, request, poll_scope, reverse_rows
 ):
     # The real SQLite store exercises advisory retention. Only PostgreSQL
     # acquisition is substituted, since a disposable server is unavailable here.
+    # The poller runs database stages on a worker thread (one at a time), so
+    # this stand-in connection must accept calls from more than one thread.
+    import sqlite3
+
     from mira.index import pg_store
+
+    connect = sqlite3.connect
+    with monkeypatch.context() as patch_connect:
+        patch_connect.setattr(
+            sqlite3,
+            "connect",
+            lambda *args, **kwargs: connect(*args, **{"check_same_thread": False, **kwargs}),
+        )
+        store = IndexStore(str(tmp_path / "t.db"))
+    request.addfinalizer(store.close)
 
     def package(version, path):
         return {
