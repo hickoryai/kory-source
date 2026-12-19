@@ -29,8 +29,6 @@ THRESHOLD = 0.5
 SEARCH = "Does this decision govern or directly apply to the request, even if phrased differently?"
 CONFLICT = "Could the proposed change contradict, narrow or reverse this decision?"
 _workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jev")
-# One client per process keeps TLS connections alive between requests.
-_client = httpx.Client(limits=httpx.Limits(max_connections=4, max_keepalive_connections=4))
 _slots = threading.BoundedSemaphore(4)
 
 
@@ -87,17 +85,30 @@ def _post(url: str, *, headers: dict, json: dict, timeout: float) -> httpx.Respo
     busy without limit.
     """
     deadline = time.monotonic() + timeout
-    # Each phase gets at most the whole budget. The loop below enforces the total.
-    limit = httpx.Timeout(timeout, pool=0.05)
-    with _client.stream("POST", url, headers=headers, json=json, timeout=limit) as response:
-        body = bytearray()
-        for chunk in response.iter_bytes():
-            if time.monotonic() >= deadline:
-                raise httpx.ReadTimeout("Jev response exceeded its deadline")
-            if len(chunk) > MAX_RESPONSE_BYTES - len(body):
-                raise ValueError("Jev response too large")
-            body += chunk
-        return httpx.Response(response.status_code, content=bytes(body), request=response.request)
+
+    async def send() -> httpx.Response:
+        # Cancel the transport even if it stops yielding chunks mid-response.
+        async with (
+            asyncio.timeout(deadline - time.monotonic()),
+            httpx.AsyncClient(timeout=timeout) as client,
+            client.stream("POST", url, headers=headers, json=json) as response,
+        ):
+            body = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=65536):
+                if time.monotonic() >= deadline:
+                    raise httpx.ReadTimeout("Jev response exceeded its deadline")
+                if len(chunk) > MAX_RESPONSE_BYTES - len(body):
+                    raise ValueError("Jev response too large")
+                body += chunk
+            return httpx.Response(
+                response.status_code, content=bytes(body), request=response.request
+            )
+
+    # Scoring and key validation both run on worker threads.
+    try:
+        return asyncio.run(send())
+    except TimeoutError as exc:
+        raise httpx.ReadTimeout("Jev response exceeded its deadline") from exc
 
 
 def request_scores(

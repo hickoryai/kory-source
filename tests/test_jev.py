@@ -101,21 +101,40 @@ def test_a_judged_stale_record_is_no_longer_counted_as_left_out():
     assert remainder == 0
 
 
-def test_a_trickling_response_stops_at_the_total_deadline(monkeypatch):
-    from contextlib import contextmanager
+@pytest.mark.parametrize("stall", [True, False])
+def test_slow_body_closes_at_the_total_deadline(monkeypatch, stall):
+    import asyncio
+    from contextlib import asynccontextmanager
 
-    clock = iter(range(4))
-    monkeypatch.setattr(jev.time, "monotonic", lambda: next(clock))
+    closed = False
+    interrupted = False
 
-    @contextmanager
-    def stream(method, url, **kwargs):
-        response = httpx.Response(200, request=httpx.Request(method, url))
-        response.iter_bytes = lambda: iter([b"{"] * 50)
-        yield response
+    async def chunks(chunk_size):
+        nonlocal interrupted
+        assert chunk_size == 65536
+        yield b"{"
+        for _ in range(100):
+            try:
+                await asyncio.sleep(5 if stall else 0.01)
+            except asyncio.CancelledError:
+                interrupted = True
+                raise
+            yield b" "
 
-    monkeypatch.setattr(jev._client, "stream", stream)
+    @asynccontextmanager
+    async def stream(self, method, url, **kwargs):
+        nonlocal closed
+        try:
+            yield SimpleNamespace(aiter_bytes=chunks)
+        finally:
+            closed = True
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", stream)
+    client = httpx.AsyncClient()
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
     with pytest.raises(httpx.ReadTimeout):
-        jev._post("https://example.com", headers={}, json={}, timeout=3)
+        jev._post("https://example.com", headers={}, json={}, timeout=0.2)
+    assert closed and (interrupted or not stall)
 
 
 def test_a_busy_pool_skips_jev_and_says_so(monkeypatch, caplog):
