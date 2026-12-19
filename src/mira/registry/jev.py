@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
 
+logger = logging.getLogger(__name__)
+
 POOL_SIZE = 24
+# Search may promote at most this many records. A cursor carries them.
+MAX_PROMOTED = 8
+# The longest a search may spend on Jev. The search deadline is extended by
+# the time actually spent, so lexical work keeps its own budget.
+SEARCH_SECONDS = 1.5
+MAX_RESPONSE_BYTES = 1 << 20
 THRESHOLD = 0.5
 SEARCH = "Does this decision govern or directly apply to the request, even if phrased differently?"
 CONFLICT = "Could the proposed change contradict, narrow or reverse this decision?"
@@ -45,6 +56,24 @@ def save(value: str) -> None:
             Path(tmp.name).unlink(missing_ok=True)
 
 
+def _post(url: str, *, headers: dict, json: dict, timeout: float) -> httpx.Response:
+    """POST bounded by ``timeout`` in total, not only per connect, read or write.
+
+    A server that trickles bytes would otherwise keep a worker, and its slot,
+    busy without limit.
+    """
+    deadline = time.monotonic() + timeout
+    with httpx.stream("POST", url, headers=headers, json=json, timeout=timeout) as response:
+        body = bytearray()
+        for chunk in response.iter_bytes():
+            body += chunk
+            if time.monotonic() > deadline:
+                raise httpx.ReadTimeout("Jev response exceeded its deadline")
+            if len(body) > MAX_RESPONSE_BYTES:
+                raise ValueError("Jev response too large")
+        return httpx.Response(response.status_code, content=bytes(body), request=response.request)
+
+
 def request_scores(
     token: str, state: str, instruction: str, texts: list[str], timeout: float
 ) -> list[float]:
@@ -52,7 +81,7 @@ def request_scores(
         f"d{i}": {"type": "noul", "instructions": {"question": instruction, "decision": text}}
         for i, text in enumerate(texts)
     }
-    response = httpx.post(
+    response = _post(
         "https://api.typesafe.ai/v1/systemone",
         headers={"Authorization": f"Bearer {token}"},
         json={"model": "jev-latest", "state": state[:2000], "questions": questions},
@@ -74,24 +103,56 @@ def excerpt(row: dict) -> str:
     return "\n".join(str(row.get(k) or "") for k in ("title", "summary", "body"))[:1000]
 
 
-def rank(token: str, state: str, instruction: str, public: list[dict], budget: float) -> list[str]:
-    """Fail back as a unit. Bound wall time even if a socket keeps trickling data."""
-    if not public or budget <= 0 or not _slots.acquire(blocking=False):
-        return []
+_ERRORS = (TimeoutError, httpx.HTTPError, ValueError, LookupError, TypeError)
+
+
+def _submit(
+    token: str, state: str, instruction: str, public: list[dict], budget: float
+) -> Future | None:
+    if not public or budget <= 0:
+        return None
+    if not _slots.acquire(blocking=False):
+        logger.warning("Jev skipped: every request slot is busy")
+        return None
     try:
         future = _workers.submit(
             request_scores, token, state, instruction, [excerpt(r) for r in public], budget
         )
     except RuntimeError:
         _slots.release()
-        return []
+        return None
     future.add_done_callback(lambda _: _slots.release())
-    try:
-        scores = future.result(timeout=budget)
-    except (TimeoutError, httpx.HTTPError, ValueError, LookupError, TypeError):
-        return []
+    return future
+
+
+def _flagged(public: list[dict], scores: list[float]) -> list[str]:
     return [
         public[i]["id"]
         for i in sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
         if scores[i] >= THRESHOLD
     ]
+
+
+def rank(token: str, state: str, instruction: str, public: list[dict], budget: float) -> list[str]:
+    """Ids scoring at least ``THRESHOLD``, best first. Any failure returns []."""
+    future = _submit(token, state, instruction, public, budget)
+    if future is None:
+        return []
+    try:
+        return _flagged(public, future.result(timeout=budget))
+    except _ERRORS:
+        return []
+
+
+async def rank_async(
+    token: str, state: str, instruction: str, public: list[dict], budget: float
+) -> list[str]:
+    """``rank`` without holding an event-loop executor thread while waiting."""
+    future = _submit(token, state, instruction, public, budget)
+    if future is None:
+        return []
+    try:
+        scores = await asyncio.wait_for(asyncio.wrap_future(future), budget)
+        return _flagged(public, scores)
+    except _ERRORS:
+        return []

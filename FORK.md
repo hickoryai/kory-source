@@ -242,9 +242,11 @@ uses synthetic text. A failed validation leaves the previous setting intact.
 Enabling Jev sends MCP search queries or redacted proposals and up to 24
 eligible decision excerpts per request to TypeSafe. Review your data sharing
 requirements before enabling it. Search includes high-confidence decisions
-outside the word matches. Conflict screening keeps anchor and concept checks
-first and passes flagged human decisions to the existing judge. If scoring
-fails, the original candidate order applies.
+outside the word matches. They alternate with the word matches, so the best
+word match stays first, and later pages reuse the first page's results.
+Conflict screening keeps anchor, concept and word-matched checks first.
+Flagged human decisions only fill the remaining slots, and the existing judge
+decides them. If scoring fails, the original candidate order applies.
 
 Keep the runtime index directory private and persistent. The server stores
 the key in an owner-only file at `$MIRA_INDEX_DIR/.jev-key` (default
