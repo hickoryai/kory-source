@@ -547,7 +547,7 @@ def test_a_listed_only_session_is_grouped_and_its_start_follows_it_to_a_mailbox(
     from mira.registry import agent_network
 
     monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
-    monkeypatch.setattr(agent_network, "ADDRESS_RESERVATION_SECONDS", 60.0)
+    monkeypatch.setattr(agent_network, "FREE_ADDRESS_TARGET", 0)
     tok = box_token(source)
     box = register_box(source, tok)
     wid = box["workstation_id"]
@@ -581,9 +581,8 @@ def test_a_listed_only_session_is_grouped_and_its_start_follows_it_to_a_mailbox(
         assert frames_until(ws, "outcome_result")["status"] == "started"
 
         # A slot frees up: the next registration moves the session and its start.
-        source.clock.now += agent_network.PRUNE_INTERVAL_SECONDS + 61
+        monkeypatch.setattr(agent_network, "FREE_ADDRESS_TARGET", 100)
         association = checkin(ws)["association"]["token"]
-        source.net.expire_stale()
         moved = register(
             source,
             agent,
