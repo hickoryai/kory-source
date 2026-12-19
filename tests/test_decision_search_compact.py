@@ -582,3 +582,24 @@ def test_a_cursor_with_promotions_but_no_query_words_is_rejected(reg, client):
     result = tool(client, "search_decisions", {"limit": 1, "cursor": forged})
     assert result["isError"] is True
     assert "restart without a cursor" in result["content"][0]["text"]
+
+
+def test_a_promoted_cursor_survives_unrelated_writes(reg, client, monkeypatch, tmp_path):
+    from mira.registry import Actor, jev
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    ids = corpus.seed(reg, fillers=0)
+    calls: list = []
+    monkeypatch.setattr(jev, "_post", _jev_scores(calls, "every audit passes"))
+    jev.save("example")
+    args = {"query": "merge upstream commit", "limit": 1}
+    first = ok(client, "search_decisions", args)
+    # Push the promoted record out of the top of the scored pool.
+    with reg.db.transaction():
+        for i in range(jev.POOL_SIZE + 2):
+            row = reg._blank("decision", Actor("agent", "example-agent", model="example-model"))
+            row.update(title=f"Unrelated example {i}", summary="Nothing shared.", confidence=1.0)
+            reg._write(row, insert=True)
+    second = ok(client, "search_decisions", {**args, "cursor": first["next_cursor"]})
+    assert second["items"][0]["id"] == ids["release"]
+    assert len(calls) == 1

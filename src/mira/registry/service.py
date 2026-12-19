@@ -260,18 +260,18 @@ class _JevScreen:
     request: tuple[str, str, str, list[dict], float]
     ranked: list[dict]
     remainder: int
-    keep: int
     pool: dict[str, dict]
     counted: set[str]
 
     def merge(self, flagged: list[str]) -> tuple[list[dict], int]:
-        """Flagged records take free slots, then legacy org rule slots. Nothing else moves."""
-        room = MAX_CANDIDATES - self.keep
-        added = [self.pool[oid] for oid in flagged if oid in self.pool][:room]
+        """Flagged records take only free slots. No other candidate moves."""
+        room = MAX_CANDIDATES - len(self.ranked)
+        taken = {r["id"] for r in self.ranked}
+        added = [self.pool[oid] for oid in flagged if oid in self.pool and oid not in taken]
+        added = added[:room]
         if not added:
             return self.ranked, self.remainder
-        rest = [r for r in self.ranked[self.keep :] if r["id"] not in self.pool]
-        ranked = [*self.ranked[: self.keep], *added, *rest][:MAX_CANDIDATES]
+        ranked = [*self.ranked, *added]
         # A judged record that the word ranking counted as left out is no longer left out.
         return ranked, max(0, self.remainder - len(self.counted & {r["id"] for r in added}))
 
@@ -2228,7 +2228,6 @@ class Registry:
         remainder += dropped
         seen.update(c["id"] for c in humans)
         ranked += humans
-        keep = len(ranked)
         if len(ranked) < MAX_CANDIDATES:
             org = [
                 c for c in self._select(f"scope = 'org' AND {legacy_live}") if c["id"] not in seen
@@ -2241,9 +2240,7 @@ class Registry:
             )
             org = [c for c in org if mine & _words(f"{c['title']} {c['summary']} {c['body']}")]
             ranked += org[: MAX_CANDIDATES - len(ranked)]
-        screen = self._jev_screen(
-            obj, access, ranked, remainder, keep, seen, bool(_index_words(mine))
-        )
+        screen = self._jev_screen(obj, access, ranked, remainder, seen, bool(_index_words(mine)))
         return ranked, remainder, screen
 
     def _jev_screen(
@@ -2252,21 +2249,19 @@ class Registry:
         access: Any,
         ranked: list[dict],
         remainder: int,
-        keep: int,
         seen: set[str],
         indexed: bool,
     ) -> _JevScreen | None:
-        """A Jev request for human decisions that could fill the slots after ``keep``.
+        """A Jev request for human decisions that could fill the free slots.
 
-        Anchor, concept and word-matched human candidates (the first ``keep``)
-        are never displaced. Flagged records take free slots, then the slots
-        of legacy org rules, which were never counted as left out.
+        Flagged records take only slots that no candidate uses, so no anchor,
+        concept, word-matched human or legacy org rule is ever displaced.
         """
         token = jev.key()
-        if not token or keep >= MAX_CANDIDATES or access is _UNFILTERED:
+        if not token or len(ranked) >= MAX_CANDIDATES or access is _UNFILTERED:
             return None
         where, params = self._live_human_where(access)
-        taken = {obj["id"], *(r["id"] for r in ranked[:keep])}
+        taken = {obj["id"], *(r["id"] for r in ranked)}
         extra = self._select(
             f"{where} ORDER BY created_at DESC, id LIMIT ?", [*params, jev.POOL_SIZE + len(taken)]
         )
@@ -2286,7 +2281,6 @@ class Registry:
             request=(token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45),
             ranked=ranked,
             remainder=remainder,
-            keep=keep,
             pool=pool,
             counted=counted,
         )
@@ -4922,8 +4916,16 @@ class Registry:
                 )
                 pool.update((r["id"], r) for r in extra)
                 pool = dict(list(pool.items())[: jev.POOL_SIZE])
-                if reused and not set(reused) <= pool.keys():
-                    raise RegistryError("decision search results changed; restart without a cursor")
+                if reused:
+                    # Check against the scope, not the scored top N, which every write can change.
+                    marks = ", ".join("?" for _ in reused)
+                    still = self._select(
+                        f"({wide_where}) AND id IN ({marks})", [*wide_params, *reused]
+                    )
+                    if len(still) != len(set(reused)):
+                        raise RegistryError(
+                            "decision search results changed; restart without a cursor"
+                        )
                 if token:
                     public = _wording.public_records(self.db, list(pool.values()))
 

@@ -60,41 +60,38 @@ def test_admin_lifecycle(provider, caplog, tmp_path):
     assert len(provider) == 4
 
 
-def _screen(ranked, keep, pool, remainder=0, counted=()):
+def _screen(ranked, pool, remainder=0, counted=()):
     from mira.registry.service import _JevScreen
 
     return _JevScreen(
         request=("", "", "", [], 0),
         ranked=[{"id": oid} for oid in ranked],
         remainder=remainder,
-        keep=keep,
         pool={oid: {"id": oid} for oid in pool},
         counted=set(counted),
     )
 
 
-def test_flagged_records_never_displace_word_or_anchor_candidates():
+def test_flagged_records_never_displace_any_candidate():
     from mira.registry.service import MAX_CANDIDATES
 
-    full = [f"d{i}" for i in range(MAX_CANDIDATES)]
-    screen = _screen(full, MAX_CANDIDATES, ["new"], remainder=3)
+    full = [f"d{i}" for i in range(MAX_CANDIDATES - 1)] + ["org1"]
+    screen = _screen(full, ["new"], remainder=3)
     assert screen.merge(["new"]) == (screen.ranked, 3)
 
 
-def test_flagged_records_take_free_then_org_slots_without_counting_them():
+def test_flagged_records_take_only_free_slots():
     from mira.registry.service import MAX_CANDIDATES
 
-    keep = MAX_CANDIDATES - 2
-    ranked = [*(f"d{i}" for i in range(keep)), "org1", "org2"]
-    screen = _screen(ranked, keep, ["a", "b", "c"])
-    merged, remainder = screen.merge(["c", "a"])
-    assert [r["id"] for r in merged] == [*ranked[:keep], "c", "a"]
-    # Legacy org rules beyond the cap were never counted as left out.
+    ranked = [*(f"d{i}" for i in range(MAX_CANDIDATES - 3)), "org1"]
+    screen = _screen(ranked, ["a", "b", "c"])
+    merged, remainder = screen.merge(["c", "a", "b"])
+    assert [r["id"] for r in merged] == [*ranked, "c", "a"]
     assert remainder == 0
 
 
 def test_a_judged_stale_record_is_no_longer_counted_as_left_out():
-    screen = _screen(["d0"], 1, ["stale", "fresh"], remainder=1, counted=["stale"])
+    screen = _screen(["d0"], ["stale", "fresh"], remainder=1, counted=["stale"])
     merged, remainder = screen.merge(["stale"])
     assert [r["id"] for r in merged] == ["d0", "stale"]
     assert remainder == 0
