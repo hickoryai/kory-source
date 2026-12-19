@@ -47,6 +47,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from contextvars import copy_context
 from threading import BoundedSemaphore
 from typing import Any
@@ -59,6 +60,7 @@ from mira.registry.imports import ImportRuns
 from mira.registry.model import CLAIM_KINDS, LIVE_STATUSES, NotFound, RegistryError
 from mira.registry.provenance import ProvenanceStore
 from mira.registry.service import is_person_record
+from mira.tracing.datadog import span
 
 VERDICTS = (
     "confirmed_supersession",
@@ -209,13 +211,18 @@ class QuestionService:
             raise QuestionTimeout("worker admission (all question workers are busy)")
 
         def work() -> dict:
-            budget.check("database connection")
-            with self.registry.decision_search_reader(budget.deadline, pooled=False) as reader:
+            with ExitStack() as stack:
+                with span("mira.registry.question_stage", resource="database_connection"):
+                    budget.check("database connection")
+                    reader = stack.enter_context(
+                        self.registry.decision_search_reader(budget.deadline, pooled=False)
+                    )
                 result = answer(QuestionService(reader))
                 if self.present_answer is not None:
-                    budget.check("presentation")
-                    result = self.present_answer(reader, result)
-                    budget.done("presentation")
+                    with span("mira.registry.question_stage", resource="presentation"):
+                        budget.check("presentation")
+                        result = self.present_answer(reader, result)
+                        budget.done("presentation")
                 return result
 
         try:
@@ -284,7 +291,7 @@ class QuestionService:
                     ),
                 )
             except QuestionTimeout as exc:
-                logger.warning("Source question timed out: %s", budget.summary())
+                logger.warning("Source question timed out: %s at %s", budget.summary(), exc.stage)
                 return self._history_timeout(repo, paths or [], symbols or [], question, exc)
         if _HISTORY_Q.search(question) and not repo:
             return self._needs("repo plus a path or symbol, or a pull request number")
@@ -304,8 +311,9 @@ class QuestionService:
             raise AccessDenied()
         budget = _Budget(QUESTION_SECONDS)
         try:
-            async with asyncio.timeout(budget.remaining()):
-                snap = await self.snapshot(repo, pr_number)
+            with span("mira.registry.question_stage", resource="snapshot"):
+                async with asyncio.timeout(budget.remaining()):
+                    snap = await self.snapshot(repo, pr_number)
         except TimeoutError:
             logger.warning("Source question timed out: %s at snapshot", budget.summary())
             return self._insufficient(repo, pr_number, self._timeout_limit("snapshot"))
@@ -320,7 +328,7 @@ class QuestionService:
                 ),
             )
         except QuestionTimeout as exc:
-            logger.warning("Source question timed out: %s", budget.summary())
+            logger.warning("Source question timed out: %s at %s", budget.summary(), exc.stage)
             return self._insufficient(repo, pr_number, self._timeout_limit(exc.stage))
         logger.info(
             "Source question: %s; files=%d findings=%d",
@@ -355,19 +363,23 @@ class QuestionService:
             {f["filename"] for f in files}
             | {f["previous_filename"] for f in files if f.get("previous_filename")}
         )
-        budget.check("anchored")
-        prior, anchored = self._anchored(repo, paths, access)
-        budget.done("anchored")
-        budget.check("stated")
-        stated, stale_stated, import_limit = self._stated_in_pr(repo, pr_number, snap, access)
-        if import_limit:
-            revision_limits.append(import_limit)
-        tickets = self._ticket_decisions(f"{snap.get('title', '')}\n{snap.get('body', '')}", access)
-        for oid in tickets:
-            prior.setdefault(oid, {"why": "linked ticket (unanchored)", "anchors": []})
-        for oid in stated | stale_stated:
-            prior.pop(oid, None)
-        budget.done("stated")
+        with span("mira.registry.question_stage", resource="anchored"):
+            budget.check("anchored")
+            prior, anchored = self._anchored(repo, paths, access)
+            budget.done("anchored")
+        with span("mira.registry.question_stage", resource="stated"):
+            budget.check("stated")
+            stated, stale_stated, import_limit = self._stated_in_pr(repo, pr_number, snap, access)
+            if import_limit:
+                revision_limits.append(import_limit)
+            tickets = self._ticket_decisions(
+                f"{snap.get('title', '')}\n{snap.get('body', '')}", access
+            )
+            for oid in tickets:
+                prior.setdefault(oid, {"why": "linked ticket (unanchored)", "anchors": []})
+            for oid in stated | stale_stated:
+                prior.pop(oid, None)
+            budget.done("stated")
         if len(prior) > MAX_START_DECISIONS:
             # Anchored first, then linked tickets; ids keep the order stable.
             keep = sorted(prior, key=lambda oid: (prior[oid]["why"].startswith("linked"), oid))
@@ -376,69 +388,73 @@ class QuestionService:
                 "were examined, so narrow the question with paths or symbols"
             )
             prior = {oid: prior[oid] for oid in keep[:MAX_START_DECISIONS]}
-        budget.check("graph")
-        graph = walk(self.registry, sorted({*prior, *stated}), access)
-        budget.done("graph")
-        budget.check("coverage")
-        # A retired, superseded or rejected record no longer holds. It stays a
-        # finding only when an edge ties it to a decision this PR states, so a
-        # supersession by this PR is still explained.
-        tied = {
-            end
-            for e in graph["edges"]
-            if {e["source_id"], e["target_id"]} & stated
-            for end in (e["source_id"], e["target_id"])
-        }
-        for oid in list(prior):
-            if oid not in tied and self.registry.get(oid)["status"] not in LIVE_STATUSES:
-                prior.pop(oid)
-        if graph["truncated"]:
-            limits += graph["truncated"]
-        if graph["hidden_links"]:
-            limits.append("some related decisions are outside your readable corpus")
-        coverage = self._coverage(repo, access)
-        if not coverage["github_complete"]:
-            limits.append("GitHub history import for this repository is not complete")
-        budget.done("coverage")
+        with span("mira.registry.question_stage", resource="graph"):
+            budget.check("graph")
+            graph = walk(self.registry, sorted({*prior, *stated}), access)
+            budget.done("graph")
+        with span("mira.registry.question_stage", resource="coverage"):
+            budget.check("coverage")
+            # A retired, superseded or rejected record no longer holds. It stays a
+            # finding only when an edge ties it to a decision this PR states, so a
+            # supersession by this PR is still explained.
+            tied = {
+                end
+                for e in graph["edges"]
+                if {e["source_id"], e["target_id"]} & stated
+                for end in (e["source_id"], e["target_id"])
+            }
+            for oid in list(prior):
+                if oid not in tied and self.registry.get(oid)["status"] not in LIVE_STATUSES:
+                    prior.pop(oid)
+            if graph["truncated"]:
+                limits += graph["truncated"]
+            if graph["hidden_links"]:
+                limits.append("some related decisions are outside your readable corpus")
+            coverage = self._coverage(repo, access)
+            if not coverage["github_complete"]:
+                limits.append("GitHub history import for this repository is not complete")
+            budget.done("coverage")
         receipts: dict[str, dict] = {}
         findings = []
-        for oid, info in prior.items():
-            budget.check("judge")
-            findings.append(self._judge(oid, info, stated, graph, anchored, access, receipts))
-        budget.done("judge")
+        with span("mira.registry.question_stage", resource="judge"):
+            for oid, info in prior.items():
+                budget.check("judge")
+                findings.append(self._judge(oid, info, stated, graph, anchored, access, receipts))
+            budget.done("judge")
         findings.sort(key=lambda f: (_RANK[f["verdict"]], f["decision"]["id"]))
         verdict = self._overall(findings, limits + revision_limits)
         limits = revision_limits + limits
-        budget.check("citations")
-        citations = self._citations(
-            [f["decision"]["id"] for f in findings] + sorted(stated), access
-        )
-        answer = {
-            "kind": "pr_decisions",
-            "repo": repo,
-            "pr": {
-                "number": pr_number,
-                "url": snap.get("url", ""),
-                "title": snap.get("title", ""),
-                "base_sha": snap["base_sha"],
-                "head_sha": snap["head_sha"],
-                "merge_base_sha": snap.get("merge_base_sha", ""),
-                "changed_files": files,
-            },
-            "verdict": verdict,
-            "findings": findings,
-            "pr_decisions": sorted(stated),
-            "stale_pr_decisions": sorted(stale_stated),
-            "graph": graph,
-            "coverage": coverage,
-            "limits": limits,
-            "revision_bound": not revision_limits,
-            "citations": citations,
-            "receipts": receipts,
-            "read_only": True,
-        }
-        answer["narrative"] = render_narrative(answer, self._public_titles(answer))
-        budget.done("citations")
+        with span("mira.registry.question_stage", resource="citations"):
+            budget.check("citations")
+            citations = self._citations(
+                [f["decision"]["id"] for f in findings] + sorted(stated), access
+            )
+            answer = {
+                "kind": "pr_decisions",
+                "repo": repo,
+                "pr": {
+                    "number": pr_number,
+                    "url": snap.get("url", ""),
+                    "title": snap.get("title", ""),
+                    "base_sha": snap["base_sha"],
+                    "head_sha": snap["head_sha"],
+                    "merge_base_sha": snap.get("merge_base_sha", ""),
+                    "changed_files": files,
+                },
+                "verdict": verdict,
+                "findings": findings,
+                "pr_decisions": sorted(stated),
+                "stale_pr_decisions": sorted(stale_stated),
+                "graph": graph,
+                "coverage": coverage,
+                "limits": limits,
+                "revision_bound": not revision_limits,
+                "citations": citations,
+                "receipts": receipts,
+                "read_only": True,
+            }
+            answer["narrative"] = render_narrative(answer, self._public_titles(answer))
+            budget.done("citations")
         return answer
 
     def decision_history(
@@ -454,9 +470,10 @@ class QuestionService:
     ) -> dict:
         self._require(access)
         budget = budget or _Budget(QUESTION_SECONDS)
-        budget.check("anchored")
-        prior, _ = self._anchored(repo, paths, access, symbols)
-        budget.done("anchored")
+        with span("mira.registry.question_stage", resource="anchored"):
+            budget.check("anchored")
+            prior, _ = self._anchored(repo, paths, access, symbols)
+            budget.done("anchored")
         limits: list[str] = []
         if len(prior) > MAX_START_DECISIONS:
             limits.append(
@@ -464,9 +481,10 @@ class QuestionService:
                 f"{MAX_START_DECISIONS} were examined, so narrow the paths or symbols"
             )
             prior = {oid: prior[oid] for oid in sorted(prior)[:MAX_START_DECISIONS]}
-        budget.check("graph")
-        graph = walk(self.registry, sorted(prior), access)
-        budget.done("graph")
+        with span("mira.registry.question_stage", resource="graph"):
+            budget.check("graph")
+            graph = walk(self.registry, sorted(prior), access)
+            budget.done("graph")
         limits += graph["truncated"]
         if graph["hidden_links"]:
             limits.append("some related decisions are outside your readable corpus")
@@ -480,22 +498,23 @@ class QuestionService:
                 "registry records, not proof of what held at that commit",
             )
         verdict = "insufficient_evidence" if not ids or limits else "history"
-        budget.check("citations")
-        answer = {
-            "kind": "decision_history",
-            "question": question,
-            "repo": repo,
-            "paths": paths,
-            "symbols": symbols,
-            "as_of_commit": as_of_commit or "",
-            "as_of_supported": False,
-            "verdict": verdict,
-            "graph": graph,
-            "limits": limits,
-            "citations": self._citations(ids, access),
-            "read_only": True,
-        }
-        answer["narrative"] = render_narrative(answer, self._public_titles(answer))
+        with span("mira.registry.question_stage", resource="citations"):
+            budget.check("citations")
+            answer = {
+                "kind": "decision_history",
+                "question": question,
+                "repo": repo,
+                "paths": paths,
+                "symbols": symbols,
+                "as_of_commit": as_of_commit or "",
+                "as_of_supported": False,
+                "verdict": verdict,
+                "graph": graph,
+                "limits": limits,
+                "citations": self._citations(ids, access),
+                "read_only": True,
+            }
+            answer["narrative"] = render_narrative(answer, self._public_titles(answer))
         return answer
 
     # ── helpers ───────────────────────────────────────────────────────

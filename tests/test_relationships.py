@@ -181,6 +181,41 @@ class TestRelationshipResolution:
 
         return RelationshipStore(index_dir=str(tmp_path))
 
+    def test_scoped_edges_preserve_review_refs_and_skip_unrelated_paths(
+        self, tmp_path, monkeypatch
+    ):
+        target = "org/target-repo"
+        rs = self._setup_two_repos(tmp_path, "github.com/org/target-repo")
+        rs.close()
+        refs = [
+            ExternalRef(f"file-{i}.py", kind, address)
+            for i in range(8)
+            for kind, address in (
+                ("go_import", "github.com/org/target-repo/pkg"),
+                ("git_url", "github.com/org/target-repo"),
+                ("api_endpoint", "https://example.com"),
+            )
+        ]
+        refs.append(ExternalRef("unrelated.py", "api_endpoint", "https://example.com"))
+        _make_store_with_refs(tmp_path, "org", "source-repo", refs).close()
+
+        rs = RelationshipStore(index_dir=str(tmp_path))
+        try:
+            expected = [edge for edge in rs.resolve_edges() if edge.target_repo == target]
+            assert len(expected) == 1
+            assert len(expected[0].refs) > 5
+
+            def check_paths(self, paths):
+                assert "unrelated.py" not in paths
+                return load_refs(self, paths)
+
+            load_refs = IndexStore.get_external_refs_for_paths
+            monkeypatch.setattr(IndexStore, "get_external_refs_for_paths", check_paths)
+            assert rs.resolve_edges(target_repo=target) == expected
+            assert rs.resolve_edges(target_repo="") == []
+        finally:
+            rs.close()
+
     def test_docker_image_matches_repo(self, tmp_path: Path) -> None:
         # Create repos
         org_dir = tmp_path / "myorg"

@@ -13,7 +13,10 @@ import logging
 import os
 import time
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from typing import Any, TypeVar
 
 from mira.core.repository_control import RepositoryKey, repository_work_allowed
 from mira.db.url import is_server
@@ -23,6 +26,9 @@ from mira.security.osv import (
     osv_ecosystem,
     query_batch,
 )
+from mira.tracing import datadog
+
+_T = TypeVar("_T")
 
 
 def _prefer_resolved(rows: list[dict]) -> list[dict]:
@@ -63,6 +69,44 @@ logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = int(os.environ.get("MIRA_VULN_POLL_INTERVAL", "3600"))
 
+# Keep each scan's write stages serial, including when its async caller is
+# cancelled. Concurrent replacements can interleave their DELETE and INSERT.
+_write_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vuln-poll-write")
+
+# Fixed span names for the poller. Each scan is one ``POLL_SPAN`` (resource
+# ``org`` or ``repo``); each stage under it is one ``STAGE_SPAN`` tagged with
+# ``mira.stage``. Database stages run on a worker thread so a slow database
+# never stalls the HTTP event loop; the OSV queries stay on the loop.
+POLL_SPAN = "mira.security.vuln_poll"
+STAGE_SPAN = "mira.security.vuln_poll_stage"
+
+
+def _vuln_dicts(vulns: Iterable) -> list[dict]:
+    return [
+        {
+            "cve_id": v.cve_id,
+            "summary": v.summary,
+            "severity": v.severity,
+            "advisory_url": v.advisory_url,
+            "fixed_in": v.fixed_in,
+        }
+        for v in vulns
+        if v.cve_id
+    ]
+
+
+async def _stage(stage: str, fn: Callable[..., _T], *args: Any) -> _T:
+    """Run blocking stage ``fn`` on a worker thread inside its stage span."""
+    with datadog.span(STAGE_SPAN, resource=stage, tags={"mira.stage": stage}):
+        if stage in {"prune", "persist"}:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(_write_executor, copy_context().run, fn, *args)
+        return await asyncio.to_thread(fn, *args)
+
+
+def _outcome(poll_span: Any, outcome: str) -> None:
+    datadog.set_tags(poll_span, {"mira.outcome": outcome})
+
 
 async def poll_org_wide() -> dict[str, int]:
     """Run a full vulnerability scan across every indexed repo.
@@ -74,7 +118,17 @@ async def poll_org_wide() -> dict[str, int]:
     if not is_server(db_url):
         logger.debug("Skipping vuln poll: DATABASE_URL is not a Postgres or MySQL server")
         return {}
+    with datadog.span(POLL_SPAN, resource="org", tags={"mira.kind": "org"}) as poll_span:
+        counts = await _poll_org_wide(db_url)
+        if counts is None:
+            _outcome(poll_span, "empty")
+            return {}
+        _outcome(poll_span, "found" if counts else "clean")
+        return counts
 
+
+async def _poll_org_wide(db_url: str) -> dict[str, int] | None:
+    """The body of ``poll_org_wide``. Returns None when there was nothing to scan."""
     from mira.dashboard.api import _app_db
     from mira.index.pg_store import (
         PgIndexStore,
@@ -82,27 +136,39 @@ async def poll_org_wide() -> dict[str, int]:
     )
 
     started = time.time()
-    controls = _app_db.repository_controls()
+    # One store per repository for the whole scan. A store holds only its
+    # owner, repo and URL; every call uses the current shared connection.
+    stores: dict[tuple[str, str], Any] = {}
+
+    def store_for(owner: str, repo: str) -> Any:
+        store = stores.get((owner, repo))
+        if store is None:
+            store = stores[(owner, repo)] = PgIndexStore(owner, repo, db_url)
+        return store
 
     def allowed(owner: str, repo: str) -> bool:
         return repository_work_allowed(
             RepositoryKey.from_storage(owner, repo), started_at=started, controls=_app_db
         )
 
-    rows = [
-        row
-        for row in list_packages_org_wide(db_url)
-        if (state := controls.get(RepositoryKey.from_storage(row["owner"], row["repo"]))) is None
-        or state.enabled
-    ]
+    def list_packages() -> list[dict]:
+        controls = _app_db.repository_controls()
+        rows = [
+            row
+            for row in list_packages_org_wide(db_url)
+            if (state := controls.get(RepositoryKey.from_storage(row["owner"], row["repo"])))
+            is None
+            or state.enabled
+        ]
+        # Per (owner, repo, ecosystem, name), prefer the lockfile entry
+        # (resolved version) over the manifest entry (constraint like
+        # ">=1.30") so OSV gets accurate concrete versions to match against.
+        return _prefer_resolved(rows)
+
+    rows = await _stage("list", list_packages)
     if not rows:
         logger.debug("Vuln poller: no packages to scan")
-        return {}
-
-    # Per (owner, repo, ecosystem, name), prefer the lockfile entry (resolved
-    # version) over the manifest entry (constraint like ">=1.30") so OSV
-    # gets accurate concrete versions to match against.
-    rows = _prefer_resolved(rows)
+        return None
 
     # Build OSV queries — dedupe by (ecosystem, name, version) so we don't
     # hit the API multiple times for the same tuple appearing in many repos.
@@ -114,7 +180,7 @@ async def poll_org_wide() -> dict[str, int]:
         unique_packages[key].append((r["owner"], r["repo"]))
 
     if not unique_packages:
-        return {}
+        return None
 
     # Build the set of (name, ecosystem, version) tuples each repo currently
     # depends on, so stale rows from previous package versions can be GC'd.
@@ -127,13 +193,16 @@ async def poll_org_wide() -> dict[str, int]:
         for owner, repo in repos:
             active_per_repo[(owner, repo)].add((name, eco, version))
 
-    for (owner, repo), active in active_per_repo.items():
-        if not allowed(owner, repo):
-            continue
-        try:
-            PgIndexStore(owner, repo, db_url).prune_stale_vulnerabilities(active)
-        except Exception as exc:
-            logger.warning("Failed to prune stale vulns for %s/%s: %s", owner, repo, exc)
+    def prune() -> None:
+        for (owner, repo), active in active_per_repo.items():
+            if not allowed(owner, repo):
+                continue
+            try:
+                store_for(owner, repo).prune_stale_vulnerabilities(active)
+            except Exception as exc:
+                logger.warning("Failed to prune stale vulns for %s/%s: %s", owner, repo, exc)
+
+    await _stage("prune", prune)
 
     queries = [PackageQuery(ecosystem=k[0], name=k[1], version=k[2]) for k in unique_packages]
 
@@ -144,46 +213,37 @@ async def poll_org_wide() -> dict[str, int]:
     )
 
     # OSV's batch endpoint accepts up to 1000 queries; chunk to be safe.
-    chunks = _chunk(queries, 1000)
     all_results: dict[tuple[str, str, str], list] = {}
-    for batch in chunks:
-        results = await query_batch(batch)
-        all_results.update(results)
+    with datadog.span(STAGE_SPAN, resource="query", tags={"mira.stage": "query"}):
+        for batch in _chunk(queries, 1000):
+            results = await query_batch(batch)
+            all_results.update(results)
 
     # Persist per-(repo, package) so each repo's vulnerabilities row stays
     # accurate even if the same package version appears in multiple repos.
-    severity_counts: dict[str, int] = defaultdict(int)
-    repos_processed: set[tuple[str, str]] = set()
+    def persist() -> tuple[dict[str, int], int]:
+        severity_counts: dict[str, int] = defaultdict(int)
+        repos_processed: set[tuple[str, str]] = set()
+        for key, repos in unique_packages.items():
+            ecosystem, name, version = key
+            vuln_dicts = _vuln_dicts(all_results.get(key, []))
+            for owner, repo in repos:
+                if not allowed(owner, repo):
+                    continue
+                store_for(owner, repo).replace_vulnerabilities_for_package(
+                    name, ecosystem, version, vuln_dicts
+                )
+                repos_processed.add((owner, repo))
+                for v in vuln_dicts:
+                    severity_counts[v["severity"]] += 1
+        return dict(severity_counts), len(repos_processed)
 
-    for key, repos in unique_packages.items():
-        ecosystem, name, version = key
-        vulns = all_results.get(key, [])
-        vuln_dicts = [
-            {
-                "cve_id": v.cve_id,
-                "summary": v.summary,
-                "severity": v.severity,
-                "advisory_url": v.advisory_url,
-                "fixed_in": v.fixed_in,
-            }
-            for v in vulns
-            if v.cve_id
-        ]
-        for owner, repo in repos:
-            if not allowed(owner, repo):
-                continue
-            store = PgIndexStore(owner, repo, db_url)
-            store.replace_vulnerabilities_for_package(name, ecosystem, version, vuln_dicts)
-            repos_processed.add((owner, repo))
-            for v in vuln_dicts:
-                severity_counts[v["severity"]] += 1
-
-    counts = dict(severity_counts)
+    counts, repo_count = await _stage("persist", persist)
     if counts:
         logger.info(
             "Vuln poll: found %s across %d repos",
             ", ".join(f"{n} {sev}" for sev, n in sorted(counts.items())),
-            len(repos_processed),
+            repo_count,
         )
     else:
         logger.info("Vuln poll: no open vulnerabilities found")
@@ -200,34 +260,48 @@ async def poll_repo(
     db_url = os.environ.get("DATABASE_URL", "")
     if not is_server(db_url):
         return {}
+    with datadog.span(POLL_SPAN, resource="repo", tags={"mira.kind": "repo"}) as poll_span:
+        outcome, counts = await _poll_repo(owner, repo, platform, queued_at, db_url)
+        _outcome(poll_span, outcome)
+        return counts
 
+
+async def _poll_repo(
+    owner: str, repo: str, platform: str, queued_at: float | None, db_url: str
+) -> tuple[str, dict[str, int]]:
+    """The body of ``poll_repo``: an outcome for the span, and the counts."""
     from mira.index.pg_store import PgIndexStore
 
-    key = RepositoryKey(platform, owner, repo)
+    repo_key = RepositoryKey(platform, owner, repo)
     started = time.time() if queued_at is None else queued_at
-    if not repository_work_allowed(key, started_at=started):
-        return {}
     storage_owner = owner if platform == "github" else f"_{platform}/{owner}"
-    store = PgIndexStore(storage_owner, repo, db_url)
-    pkgs = store.list_manifest_packages()
-    if not pkgs:
-        return {}
 
-    # Prefer the lockfile entry over the manifest entry for the same package
-    # (see _prefer_resolved comment for why).
-    deduped = _prefer_resolved(
-        [
-            {
-                "owner": owner,
-                "repo": repo,
-                "kind": p.kind,
-                "name": p.name,
-                "version": p.version,
-                "file_path": p.file_path,
-            }
-            for p in pkgs
-        ]
-    )
+    def list_packages() -> tuple[Any, list[dict]] | None:
+        if not repository_work_allowed(repo_key, started_at=started):
+            return None
+        store = PgIndexStore(storage_owner, repo, db_url)
+        pkgs = store.list_manifest_packages()
+        # Prefer the lockfile entry over the manifest entry for the same
+        # package (see _prefer_resolved comment for why).
+        deduped = _prefer_resolved(
+            [
+                {
+                    "owner": owner,
+                    "repo": repo,
+                    "kind": p.kind,
+                    "name": p.name,
+                    "version": p.version,
+                    "file_path": p.file_path,
+                }
+                for p in pkgs
+            ]
+        )
+        return store, deduped
+
+    listed = await _stage("list", list_packages)
+    if listed is None:
+        return "disabled", {}
+    store, deduped = listed
 
     queries = [
         PackageQuery(ecosystem=r["kind"], name=r["name"], version=r["version"])
@@ -235,7 +309,7 @@ async def poll_repo(
         if osv_ecosystem(r["kind"])
     ]
     if not queries:
-        return {}
+        return "empty", {}
 
     # GC vulnerability rows whose (name, ecosystem, version) is no longer in
     # this repo's dep set — covers the manifest→lockfile transition.
@@ -244,34 +318,40 @@ async def poll_repo(
         for r in deduped
         if osv_ecosystem(r["kind"])
     }
-    store.prune_stale_vulnerabilities(active)
 
-    results = await query_batch(queries)
-    if not repository_work_allowed(key, started_at=started):
-        return {}
+    def prune() -> bool:
+        if not repository_work_allowed(repo_key, started_at=started):
+            return False
+        store.prune_stale_vulnerabilities(active)
+        return True
 
-    severity_counts: dict[str, int] = defaultdict(int)
-    for r in deduped:
-        if not osv_ecosystem(r["kind"]):
-            continue
-        key = (r["kind"], r["name"], r["version"])
-        vulns = results.get(key, [])
-        vuln_dicts = [
-            {
-                "cve_id": v.cve_id,
-                "summary": v.summary,
-                "severity": v.severity,
-                "advisory_url": v.advisory_url,
-                "fixed_in": v.fixed_in,
-            }
-            for v in vulns
-            if v.cve_id
-        ]
-        store.replace_vulnerabilities_for_package(r["name"], r["kind"], r["version"], vuln_dicts)
-        for v in vuln_dicts:
-            severity_counts[v["severity"]] += 1
+    if not await _stage("prune", prune):
+        return "disabled", {}
 
-    return dict(severity_counts)
+    with datadog.span(STAGE_SPAN, resource="query", tags={"mira.stage": "query"}):
+        results = await query_batch(queries)
+
+    def persist() -> dict[str, int] | None:
+        # Re-check after the OSV round trip: a repository disabled (or
+        # disabled and re-enabled) meanwhile must not receive the results.
+        if not repository_work_allowed(repo_key, started_at=started):
+            return None
+        severity_counts: dict[str, int] = defaultdict(int)
+        for r in deduped:
+            if not osv_ecosystem(r["kind"]):
+                continue
+            vuln_dicts = _vuln_dicts(results.get((r["kind"], r["name"], r["version"]), []))
+            store.replace_vulnerabilities_for_package(
+                r["name"], r["kind"], r["version"], vuln_dicts
+            )
+            for v in vuln_dicts:
+                severity_counts[v["severity"]] += 1
+        return dict(severity_counts)
+
+    counts = await _stage("persist", persist)
+    if counts is None:
+        return "disabled", {}
+    return ("found" if counts else "clean"), counts
 
 
 def _chunk(items: Iterable, size: int) -> list[list]:

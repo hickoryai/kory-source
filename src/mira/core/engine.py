@@ -41,7 +41,7 @@ from mira.delta_scope import (
     strip_description_completeness,
 )
 from mira.exceptions import ResponseParseError
-from mira.index.context import build_code_context
+from mira.index.context import ProviderSourceFetcher
 from mira.index.manifests import _is_lockfile_path, is_manifest
 from mira.index.store import IndexStore
 from mira.llm.agentic_tools import AGENTIC_TOOLS
@@ -73,6 +73,7 @@ from mira.providers.base import BaseProvider
 from mira.registry.prompt import SEARCH_DECISIONS_TOOL, apply_registry, finish_registry
 from mira.registry.repo_rules.review import for_engine as pin_repository_rules
 from mira.registry.required_decisions import split_required
+from mira.registry.review_context import build_review_context
 
 # Moved to the publish route; the name stays importable from here.
 from mira.review_publish import (  # noqa: F401
@@ -898,104 +899,6 @@ class ReviewEngine:
                 logger.warning("Walkthrough generation failed, skipping: %s", exc)
                 return None
 
-        async def _build_context() -> str:
-            if not self.config.review.code_context:
-                return ""
-            try:
-                pr_info = getattr(self, "_pr_info", None)
-                if pr_info is not None:
-                    store = IndexStore.open(pr_info.owner, pr_info.repo, platform=pr_info.platform)
-                    source_fetcher = None
-                    if self.provider and pr_info:
-                        from mira.index.context import ProviderSourceFetcher
-
-                        source_fetcher = ProviderSourceFetcher(
-                            self.provider, pr_info, pr_info.head_branch
-                        )
-                    changed_paths = [f.path for f in filtered]
-                    ctx = await build_code_context(
-                        changed_paths=changed_paths,
-                        store=store,
-                        token_budget=self.config.review.context_token_budget,
-                        source_fetcher=source_fetcher,
-                    )
-                    doc_context = review_rules.dashboard_text(store.get_all_review_context_text())
-                    if doc_context:
-                        ctx = ctx + "\n\n" + doc_context
-
-                    # `_jit_needed` and `_index_was_empty` aren't the same signal —
-                    # see the field comments in __init__ before changing this.
-                    index_has_data_for_changed = bool(store.get_summaries(changed_paths))
-                    self._jit_needed = not index_has_data_for_changed
-                    self._index_was_empty = not bool(store.all_paths())
-
-                    # Hoisted: agentic fetcher/tree setup runs whenever a source fetcher exists
-                    # (indexed or not), so the reviewer tools are available on indexed repos too.
-                    tree_paths: set[str] | None = None
-                    if source_fetcher is not None and (
-                        self.config.review.agentic_tools or not index_has_data_for_changed
-                    ):
-                        self._agentic_source_fetcher = source_fetcher
-                        if hasattr(self.provider, "get_repo_tree"):
-                            try:
-                                tree_paths = set(
-                                    await self.provider.get_repo_tree(pr_info, pr_info.head_branch)
-                                )
-                            except Exception as exc:
-                                logger.debug("Repo tree fetch failed: %s", exc)
-                        self._agentic_repo_tree = sorted(tree_paths) if tree_paths else []
-
-                    if not index_has_data_for_changed and source_fetcher is not None:
-                        try:
-                            from mira.index.jit_context import (
-                                build_jit_cross_file_context,
-                            )
-
-                            jit = await build_jit_cross_file_context(
-                                changed_files=filtered,
-                                source_fetcher=source_fetcher,
-                                repo_tree=tree_paths,
-                                char_budget=(self.config.review.context_token_budget * 4),
-                                enable_java_go=self.config.review.jit_java_go,
-                            )
-                            if jit:
-                                ctx = ctx + "\n\n" + jit
-                        except Exception as exc:
-                            logger.debug("JIT context build failed: %s", exc)
-
-                    try:
-                        from mira.dashboard.api import _app_db
-                        from mira.index.relationships import RelationshipStore
-
-                        rs = RelationshipStore(app_db=_app_db)
-                        full_name = rs.repo_label(pr_info.owner, pr_info.repo, pr_info.platform)
-                        edges = rs.resolve_edges()
-                        cross_parts: list[str] = []
-                        for e in edges:
-                            if e.target_repo == full_name and e.refs:
-                                ref_details = []
-                                for r in e.refs[:5]:
-                                    ref_details.append(f"`{r.file_path}` ({r.kind})")
-                                cross_parts.append(
-                                    f"- **{e.source_repo}** — {len(e.refs)} reference(s): "
-                                    + ", ".join(ref_details)
-                                )
-                        if cross_parts:
-                            ctx += "\n\n### Cross-Repo Impact\n"
-                            ctx += "Other repositories depend on code in this repo. "
-                            ctx += "Breaking changes here may affect:\n"
-                            ctx += "\n".join(cross_parts)
-                            ctx += "\n"
-                        rs.close()
-                    except Exception as exc:
-                        logger.debug("Cross-repo context lookup failed: %s", exc)
-
-                    store.close()
-                    return ctx
-            except Exception as exc:
-                logger.warning("Code context lookup failed, continuing without: %s", exc)
-            return ""
-
         # The walkthrough runs alongside the chunk review.
         walkthrough_task = _asyncio.create_task(_generate_walkthrough())
 
@@ -1015,8 +918,8 @@ class ReviewEngine:
 
         review_rules = await pin_repository_rules(self)  # one default-branch revision
         team_conventions = review_rules.conventions(team_conventions)
-        code_context_block, file_history = await _asyncio.gather(
-            _build_context(),
+        (code_context_block, learned_rules, custom_rules), file_history = await _asyncio.gather(
+            build_review_context(self, filtered, review_rules),
             _fetch_file_history(),
         )
 
@@ -1028,35 +931,6 @@ class ReviewEngine:
             provider=self.llm,
         )
 
-        learned_rules: list[str] = []
-        custom_rules: list[dict[str, str]] = []
-        try:
-            pr_info = getattr(self, "_pr_info", None)
-            if pr_info is not None:
-                _rules_store = IndexStore.open(
-                    pr_info.owner, pr_info.repo, platform=pr_info.platform
-                )
-
-                learned_rules = _rules_store.get_learned_rules_text()
-
-                for ctx in review_rules.dashboard(_rules_store.list_review_context()):
-                    custom_rules.append({"title": ctx.title, "content": ctx.content})
-
-                _rules_store.close()
-
-                try:
-                    from mira.dashboard.api import _app_db
-
-                    if _app_db is not None and not review_rules.git_only:
-                        for rule_text in _app_db.get_global_rules_text():
-                            parts = rule_text.split(": ", 1)
-                            title = parts[0] if len(parts) > 1 else "Global Rule"
-                            content = parts[1] if len(parts) > 1 else rule_text
-                            custom_rules.insert(0, {"title": title, "content": content})
-                except Exception:
-                    pass
-        except Exception:
-            pass
         try:
             pr_info = getattr(self, "_pr_info", None)
             if pr_info is not None and self.registry_context:
@@ -1257,8 +1131,6 @@ class ReviewEngine:
                 except Exception as exc:
                     logger.debug("Manifest package lookup failed: %s", exc)
                 if self.provider is not None:
-                    from mira.index.context import ProviderSourceFetcher
-
                     pr_source_fetcher = ProviderSourceFetcher(
                         self.provider, pr_info, pr_info.head_branch
                     )

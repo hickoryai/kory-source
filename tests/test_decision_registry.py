@@ -1383,8 +1383,11 @@ def _diff_lines(path: str) -> int | None:
 # dedupe against older threads and the critic: one import and two lines, with
 # the logic in mira.registry.required_decisions. engine.py measures 650
 # (252 insertions, 398 deletions), and the cap moves to 651.
+# HAI-16065 moves review context and rule loading into registry.review_context.
+# Replacing the inline blocks with one call leaves 734 changed lines
+# (211 insertions, 523 deletions). The cap moves to 735.
 @pytest.mark.parametrize(
-    ("path", "cap"), [("src/mira/core/engine.py", 651), ("src/mira/platforms/server.py", 31)]
+    ("path", "cap"), [("src/mira/core/engine.py", 735), ("src/mira/platforms/server.py", 31)]
 )
 def test_upstream_edit_stays_under_cap(path, cap):
     changed = _diff_lines(path)

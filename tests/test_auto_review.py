@@ -1266,7 +1266,7 @@ async def test_registry_context_skips_registry_hooks(
     monkeypatch.setattr("mira.core.engine.finish_registry", _finish)
     monkeypatch.setattr("mira.registry.prompt.with_registry_tool", _wrap)
     monkeypatch.setattr("mira.core.engine.agentic_review_loop", _loop)
-    monkeypatch.setattr("mira.core.engine.build_code_context", _context)
+    monkeypatch.setattr("mira.registry.review_context.render_code_context", _context)
 
     config = trial_mira_config()
     config.review.security_pass = False
