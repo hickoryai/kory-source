@@ -26,6 +26,8 @@ THRESHOLD = 0.5
 SEARCH = "Does this decision govern or directly apply to the request, even if phrased differently?"
 CONFLICT = "Could the proposed change contradict, narrow or reverse this decision?"
 _workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jev")
+# One client per process keeps TLS connections alive between requests.
+_client = httpx.Client(limits=httpx.Limits(max_connections=4, max_keepalive_connections=4))
 _slots = threading.BoundedSemaphore(4)
 
 
@@ -63,7 +65,9 @@ def _post(url: str, *, headers: dict, json: dict, timeout: float) -> httpx.Respo
     busy without limit.
     """
     deadline = time.monotonic() + timeout
-    with httpx.stream("POST", url, headers=headers, json=json, timeout=timeout) as response:
+    # Each phase gets at most the whole budget. The loop below enforces the total.
+    limit = httpx.Timeout(timeout, pool=0.05)
+    with _client.stream("POST", url, headers=headers, json=json, timeout=limit) as response:
         body = bytearray()
         for chunk in response.iter_bytes():
             body += chunk

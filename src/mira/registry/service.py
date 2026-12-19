@@ -15,6 +15,7 @@ invisible and indistinguishable from absent ones.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
@@ -257,7 +258,8 @@ def _check_status(reason: str, judged: bool, remainder: int) -> tuple[str, str]:
 class _JevScreen:
     """A pending Jev request for a conflict check, and how to apply its answer."""
 
-    request: tuple[str, str, str, list[dict], float]
+    # Holds the API key. Keep it out of logs and tracebacks.
+    request: tuple[str, str, str, list[dict], float] = dataclasses.field(repr=False)
     ranked: list[dict]
     remainder: int
     pool: dict[str, dict]

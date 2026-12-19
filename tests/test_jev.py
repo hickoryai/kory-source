@@ -109,7 +109,7 @@ def test_a_trickling_response_stops_at_the_total_deadline(monkeypatch):
         response.iter_bytes = lambda: iter([b"{"] * 50)
         yield response
 
-    monkeypatch.setattr(httpx, "stream", stream)
+    monkeypatch.setattr(jev._client, "stream", stream)
     with pytest.raises(httpx.ReadTimeout):
         jev._post("https://example.com", headers={}, json={}, timeout=3)
 
@@ -119,3 +119,12 @@ def test_a_busy_pool_skips_jev_and_says_so(monkeypatch, caplog):
     jev._slots.acquire()
     assert jev.rank("t", "s", jev.SEARCH, [{"id": "d1", "title": "x"}], 1) == []
     assert "slot" in caplog.text
+
+
+def test_the_screen_repr_omits_the_key():
+    from mira.registry.service import _JevScreen
+
+    screen = _JevScreen(
+        request=("secret-example", "", "", [], 0), ranked=[], remainder=0, pool={}, counted=set()
+    )
+    assert "secret-example" not in repr(screen)
