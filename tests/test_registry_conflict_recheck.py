@@ -215,13 +215,13 @@ async def test_recheck_reads_candidates_with_the_records_own_corpus(db):
     reg, judge, old_id = await _registry(db)
     new_id = await _skipped_write(reg)
     seen: list = []
-    original = reg.conflict_candidates
+    original = reg._lexical_conflict_candidates
 
     def spy(obj, access=registry_service._UNFILTERED):
         seen.append(access)
         return original(obj, access)
 
-    reg.conflict_candidates = spy
+    reg._lexical_conflict_candidates = spy
     await reg.recheck_conflicts()
     corpus = reg.get(new_id)["corpus_id"]
     assert len(seen) == 1
@@ -439,13 +439,13 @@ async def test_slow_lookup_without_a_judge_is_not_queued(db, monkeypatch):
     reg, _, _ = await _registry(db)
     reg.judge = None
     monkeypatch.setattr(registry_service, "WRITE_JUDGE_TIMEOUT_SECONDS", 0.05)
-    real = reg.conflict_candidates
+    real = reg._lexical_conflict_candidates
 
     def slow(*args):
         time.sleep(0.3)
         return real(*args)
 
-    monkeypatch.setattr(reg, "conflict_candidates", slow)
+    monkeypatch.setattr(reg, "_lexical_conflict_candidates", slow)
     written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
     assert written["conflict_check"] == "failed"
     assert written["conflict_check_reason"] == "timeout"
@@ -492,3 +492,36 @@ def test_late_worker_answers_outlive_the_recheck_wait_and_its_backoff():
     assert auto_store.LATE_ANSWER_KEEP_SECONDS > (
         registry_service.RECHECK_BACKOFF_SECONDS + registry_pkg.RECHECK_INTERVAL_SECONDS
     )
+
+
+async def test_jev_flags_without_word_overlap_but_judge_decides(db, monkeypatch, tmp_path):
+    from mira.registry import jev
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    reg, judge, old_id = await _registry(db)
+    title = "Store inventory outdoors."
+    calls = []
+
+    def score(token, state, instruction, texts, timeout):
+        calls.append((instruction, texts))
+        return [0.9] * len(texts)
+
+    monkeypatch.setattr(jev, "request_scores", score)
+
+    # A high score alone cannot create a conflict.
+    async def dismiss(new, existing):
+        judge.calls.append((new["id"], existing["id"]))
+        return {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
+
+    reg.judge = dismiss
+    jev.save("example")
+    result = await reg.put_object({**FIELDS, "title": title}, AGENT)
+    oid = result["object"]["id"]
+    assert not calls and not judge.calls
+    assert result["conflict_check"] == "pending"
+    await reg.recheck_conflicts()
+    assert calls and calls[0][0] == jev.CONFLICT
+    assert judge.calls == [(oid, old_id)]
+    assert not reg.relationships(oid, direction="out", type="conflicts_with")
+    jev.save("")
+    assert reg.conflict_candidates(reg.get(oid), None) == ([], 0)

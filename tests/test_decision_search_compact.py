@@ -429,3 +429,194 @@ def test_a_cited_answer_is_short_and_full_on_request():
     assert finding["decision"]["source_url"] == "https://tracker.example.com/1"
     assert finding["reasons"] == ["a", "b"]
     assert short["findings_total"] == 1
+
+
+def test_jev_promotes_public_paraphrase_and_restores_original_page(
+    reg, client, monkeypatch, tmp_path
+):
+    import httpx
+
+    from mira.registry import jev
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    ids = corpus.seed(reg, fillers=0)
+    hidden = reg.get(ids["imports"])
+    hidden.update(corpus_id="unreadable", plain_title="Restricted example")
+    reg._write(hidden)
+    calls = []
+
+    def post(url, *, headers, json, timeout):
+        calls.append(json)
+        answers = {}
+        for name, question in json["questions"].items():
+            text = question["instructions"]["decision"]
+            answers[name] = {
+                "type": "noul",
+                "noul": 0.99 if "Merge upstream with" in text else 0.01,
+            }
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"answers": answers})
+
+    monkeypatch.setattr(jev, "_post", post)
+    # Use a question with no literal overlap with the owner's decision.
+    args = {"query": "Can I flatten vendor changes?", "limit": 1}
+    original = ok(client, "search_decisions", args)
+    assert not calls and not original["items"]
+    jev.save("example")
+    found = ok(client, "search_decisions", args)
+    assert found["items"][0]["id"] == ids["merge"]
+    assert found["items"][0]["url"] == f"{DASHBOARD}/decisions/{ids['merge']}"
+    assert "Restricted example" not in str(calls)
+    assert "Upstream merges use a merge commit" not in str(calls)
+    assert calls[0]["state"] == args["query"]
+    assert len(calls[0]["questions"]) <= jev.POOL_SIZE
+    jev.save("")
+    assert ok(client, "search_decisions", args) == original
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("failure", [401, 503, "timeout", "missing", "malformed"])
+def test_jev_failure_retains_search_and_review(reg, client, monkeypatch, tmp_path, failure):
+    import httpx
+
+    from mira.registry import jev
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    ids = corpus.seed(reg, fillers=0)
+    args = {"query": "merge upstream commit"}
+    original = ok(client, "search_decisions", args)
+    assert original["items"]
+    obj = reg.get(ids["merge"])
+    baseline = reg.conflict_candidates(obj, None)
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(url)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("example")
+        status = failure if isinstance(failure, int) else 200
+        bad = {"d0": {"type": "noul", "noul": True}} if failure == "malformed" else {}
+        return httpx.Response(status, request=httpx.Request("POST", url), json={"answers": bad})
+
+    monkeypatch.setattr(jev, "_post", post)
+    jev.save("example")
+    assert ok(client, "search_decisions", args) == original
+    assert reg.conflict_candidates(obj, None) == baseline
+    assert len(calls) == 2
+
+
+def _jev_scores(calls, promote: str):
+    import httpx
+
+    def post(url, *, headers, json, timeout):
+        calls.append(json)
+        answers = {
+            name: {
+                "type": "noul",
+                "noul": 0.99 if promote in question["instructions"]["decision"] else 0.01,
+            }
+            for name, question in json["questions"].items()
+        }
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"answers": answers})
+
+    return post
+
+
+def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(
+    reg, client, monkeypatch, tmp_path
+):
+    import base64
+    from threading import BoundedSemaphore
+
+    import httpx
+
+    from mira.registry import jev, mcp
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    ids = corpus.seed(reg, fillers=0)
+    args = {"query": "merge upstream commit", "limit": 1}
+    lexical = ok(client, "search_decisions", args)
+    calls: list = []
+    slots = BoundedSemaphore(1)
+    monkeypatch.setattr(mcp, "_search_slots", slots)
+
+    def score(url, **kwargs):
+        assert slots.acquire(blocking=False)
+        slots.release()
+        return _jev_scores(calls, "every audit passes")(url, **kwargs)
+
+    monkeypatch.setattr(jev, "_post", score)
+    jev.save("example")
+    first = ok(client, "search_decisions", args)
+    # A promoted record cannot push the best word match off the first page.
+    assert first["items"][0]["id"] == lexical["items"][0]["id"]
+    assert first["next_cursor"]
+    second = ok(client, "search_decisions", {**args, "cursor": first["next_cursor"]})
+    assert second["items"][0]["id"] == ids["release"]
+
+    payload = json.loads(base64.urlsafe_b64decode(first["next_cursor"]))
+    payload["promoted"] = [first["items"][0]["id"]]
+    forged = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    rejected = tool(client, "search_decisions", {**args, "cursor": forged})
+    assert "invalid decision search cursor" in rejected["content"][0]["text"]
+
+    # A later page reuses the first page's promotions, even when Jev now fails.
+    def broken(url, **kwargs):
+        calls.append(url)
+        raise httpx.ReadTimeout("example")
+
+    monkeypatch.setattr(jev, "_post", broken)
+    assert ok(client, "search_decisions", {**args, "cursor": first["next_cursor"]}) == second
+    assert len(calls) == 1
+
+
+def test_a_cursor_cannot_promote_a_record_outside_the_pool(reg, client, monkeypatch, tmp_path):
+    import base64
+
+    from mira.registry import jev
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    corpus.seed(reg, fillers=0)
+    calls: list = []
+    monkeypatch.setattr(jev, "_post", _jev_scores(calls, "every audit passes"))
+    jev.save("example")
+    args = {"query": "merge upstream commit", "limit": 1}
+    first = ok(client, "search_decisions", args)
+    payload = json.loads(base64.urlsafe_b64decode(first["next_cursor"]))
+    payload["promoted"] = ["dec_notreal"]
+    forged = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    result = tool(client, "search_decisions", {**args, "cursor": forged})
+    assert result["isError"] is True
+
+
+def test_a_cursor_with_promotions_but_no_query_words_is_rejected(reg, client):
+    import base64
+
+    corpus.seed(reg, fillers=0)
+    first = ok(client, "search_decisions", {"limit": 1})
+    payload = json.loads(base64.urlsafe_b64decode(first["next_cursor"]))
+    payload["promoted"] = ["dec_notreal"]
+    forged = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    result = tool(client, "search_decisions", {"limit": 1, "cursor": forged})
+    assert result["isError"] is True
+    assert "restart without a cursor" in result["content"][0]["text"]
+
+
+def test_a_promoted_cursor_survives_unrelated_writes(reg, client, monkeypatch, tmp_path):
+    from mira.registry import Actor, jev
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    ids = corpus.seed(reg, fillers=0)
+    calls: list = []
+    monkeypatch.setattr(jev, "_post", _jev_scores(calls, "every audit passes"))
+    jev.save("example")
+    args = {"query": "merge upstream commit", "limit": 1}
+    first = ok(client, "search_decisions", args)
+    # Push the promoted record out of the top of the scored pool.
+    with reg.db.transaction():
+        for i in range(jev.POOL_SIZE + 2):
+            row = reg._blank("decision", Actor("agent", "example-agent", model="example-model"))
+            row.update(title=f"Unrelated example {i}", summary="Nothing shared.", confidence=1.0)
+            reg._write(row, insert=True)
+    second = ok(client, "search_decisions", {**args, "cursor": first["next_cursor"]})
+    assert second["items"][0]["id"] == ids["release"]
+    assert len(calls) == 1
