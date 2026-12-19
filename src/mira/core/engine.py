@@ -31,7 +31,7 @@ from mira.core.passes import (
     self_critique,
 )
 from mira.core.priority import rank_files
-from mira.core.repository_checks import repository_review_pass
+from mira.core.repository_checks import RepositoryReviewOutcome, repository_review_pass
 from mira.core.review_entrypoints import _review_diff_internal, review_snapshot
 from mira.core.review_finish import finish_review
 from mira.core.threads import resolve_verified_threads, short_thread_description
@@ -1289,6 +1289,7 @@ class ReviewEngine:
             else _asyncio.sleep(0, result=[])
         )
 
+        repository_outcome = RepositoryReviewOutcome()
         (
             chunk_results,
             security_comments,
@@ -1313,6 +1314,7 @@ class ReviewEngine:
                 incremental=incremental,
                 audit=audit,
                 revision=review_rules.pin,
+                outcome=repository_outcome,
             ),
         )
 
@@ -1472,4 +1474,5 @@ class ReviewEngine:
             total_paths=all_paths,
             audit=audit,
             rules_section=review_rules.finish(audit, filtered, patch.files),
+            required_check_incomplete=repository_outcome.required_check_incomplete,
         )
