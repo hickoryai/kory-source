@@ -21,6 +21,7 @@ from typing import Any
 from mira.review_api.runner import JobOutcome, ReaderFactory, run_job
 from mira.review_api.settings import ReviewApiSettings
 from mira.review_api.store import ReviewJob, ReviewJobStore
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -166,9 +167,20 @@ class ReviewExecutor:
         try:
             if repository_work_allowed(key, started_at=job.created_at):
                 remaining = max(1.0, job.deadline_at - time.time())
-                outcome = await asyncio.wait_for(
-                    self._runner(job, self.reader_factory, set_stage), timeout=remaining
-                )
+                # Its own trace, linked to the submitting request when this
+                # process saw it.
+                with datadog.span(
+                    "mira.review_api.job",
+                    tags={"mira.role": job.role, "mira.kind": job.execution_mode},
+                    link=datadog.take_origin(f"review_api:{job.id}"),
+                    detached=True,
+                ) as job_span:
+                    waited = datadog.record_wait("mira.review_api.queue_wait", job.created_at)
+                    datadog.set_tags(job_span, {"mira.queue_wait_ms": waited})
+                    outcome = await asyncio.wait_for(
+                        self._runner(job, self.reader_factory, set_stage), timeout=remaining
+                    )
+                    datadog.set_tags(job_span, {"mira.outcome": outcome.state})
             else:
                 outcome = disabled
         except TimeoutError:

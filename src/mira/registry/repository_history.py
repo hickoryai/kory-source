@@ -56,6 +56,7 @@ from mira.registry.imports import (
     record_cursor,
 )
 from mira.registry.provenance import ProvenanceStore, SourceRevision
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -1742,6 +1743,7 @@ class RepositoryHistoryImporter:
             )
 
 
+@datadog.command("registry.repository_history")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.repository_history")
     parser.add_argument("command", choices=("import",))

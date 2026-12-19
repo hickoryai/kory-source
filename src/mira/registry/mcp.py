@@ -64,6 +64,7 @@ from mira.registry.pair_comparisons import (
 )
 from mira.registry.service import compact_work
 from mira.registry.wording import present, viewer_for_actor
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -1269,11 +1270,13 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         # Decision searches and reads by id have their own slots and deadline:
         # a long question or context read never makes them wait or refuses them.
-        if name in mcp_limits.HEAVY_TOOLS and not _bounded_read_call(
-            name, params.get("arguments") or {}
-        ):
-            return await _heavy_tool_reply(msg_id, name, params, actor, claims)
-        return await _bounded_tool_reply(msg_id, name, params, actor, claims)
+        # ``name`` is one of the fixed tool names checked above.
+        with datadog.span("mira.mcp.tool", resource=name):
+            if name in mcp_limits.HEAVY_TOOLS and not _bounded_read_call(
+                name, params.get("arguments") or {}
+            ):
+                return await _heavy_tool_reply(msg_id, name, params, actor, claims)
+            return await _bounded_tool_reply(msg_id, name, params, actor, claims)
     return _error(msg_id, -32601, f"method not found: {method}")
 
 

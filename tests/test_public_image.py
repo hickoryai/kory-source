@@ -3,6 +3,7 @@
 import io
 import json
 import tarfile
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -328,6 +329,40 @@ def test_upstream_exception_requires_exact_path_and_bytes(monkeypatch):
         io.BytesIO(data + b"changed"), "vendor/binary"
     )
     assert "organization-reference" in audit.scan_stream(io.BytesIO(data), "other/binary")
+
+
+def test_image_installs_the_reviewed_ddtrace_version():
+    # pip resolves the serve extra independently of uv.lock in the image.
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    assert "ddtrace==4.17.3" in project["optional-dependencies"]["serve"]
+
+
+def test_ddtrace_dns_exception_requires_path_digest_and_reviewed_strings(tmp_path, monkeypatch):
+    import hashlib
+
+    from scripts import audit_public_image as audit
+
+    path = (
+        "usr/local/lib/python3.12/site-packages/ddtrace/internal/native/"
+        "_native.cpython-312-x86_64-linux-gnu.so"
+    )
+    data = b"hickory_proto\x00reqwest3dns7hickory18HickoryDnsResolver"
+
+    def findings(name, content):
+        return audit_image(_image(tmp_path, {"layer.tar": {name: content}}))
+
+    reason = "organization-reference"
+    assert findings(path, data) == [(path, reason)]
+    monkeypatch.setattr(audit, "_DDTRACE_SHA256", hashlib.sha256(data).hexdigest())
+    assert findings(path, data) == []
+    assert findings(path, data + b"!") == [(path, reason)]
+    assert findings("other/" + path, data) == [("other/" + path, reason)]
+
+    # Even a matching digest cannot suppress unrelated matches in the same file.
+    mixed = data + b"\x00hickory-example HAI-999999"
+    monkeypatch.setattr(audit, "_DDTRACE_SHA256", hashlib.sha256(mixed).hexdigest())
+    assert set(findings(path, mixed)) == {(path, reason), (path, "internal-ticket")}
 
 
 def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):

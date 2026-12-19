@@ -42,6 +42,7 @@ from mira.registry.provenance import (
     evidence_id_for,
     sha256_text,
 )
+from mira.tracing import datadog
 
 DATABASE_ERRORS: tuple[type[Exception], ...]
 try:
@@ -1111,6 +1112,7 @@ def _author_names(*, apply: bool) -> dict:
         return AuthorNames(Registry(db)).run()
 
 
+@datadog.command("registry.session_history")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.session_history")
     commands = parser.add_subparsers(dest="command", required=True)

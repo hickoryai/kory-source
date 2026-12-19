@@ -53,6 +53,7 @@ import httpx
 from mira.registry import decision_backfill, imports, plain_text, wording
 from mira.registry.access import AccessDenied
 from mira.registry.model import Forbidden, NotFound, RegistryError
+from mira.tracing import datadog
 
 ANTHROPIC_VERSION = "vertex-2023-10-16"
 MAX_RECORDS = 1000
@@ -748,6 +749,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+@datadog.command("registry.plain_backfill")
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     quiet_client_logs()

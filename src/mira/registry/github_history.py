@@ -58,6 +58,7 @@ from mira.registry.imports import (
     materialize,
 )
 from mira.registry.provenance import ProvenanceStore, SourceRevision
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -205,10 +206,13 @@ class GitHubHistoryImporter:
         out: dict[str, Any] = {"apply": apply, "corpus_id": policy.corpus_id, "repos": {}}
         for repo in repos:
             since = self.watermark(repo, policy.corpus_id) if self.incremental else None
-            if since is None:
-                out["repos"][repo] = self._repo(repo, apply)
-            else:
-                out["repos"][repo] = self._repo_since(repo, apply, since)
+            # One span per repository; its name is not recorded.
+            stage = "pulls_full" if since is None else "pulls_incremental"
+            with datadog.span("mira.import.stage", tags={"mira.stage": stage}):
+                if since is None:
+                    out["repos"][repo] = self._repo(repo, apply)
+                else:
+                    out["repos"][repo] = self._repo_since(repo, apply, since)
         return out
 
     def watermark(self, repo: str, corpus_id: str) -> float | None:
@@ -606,6 +610,7 @@ class GitHubHistoryImporter:
         counts["restored_passages"] += changed["restored"]
 
 
+@datadog.command("registry.github_history")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.github_history")
     parser.add_argument("command", choices=("import",))

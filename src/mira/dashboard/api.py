@@ -21,6 +21,7 @@ from mira.dashboard.db import AppDatabase, RepoRecord
 from mira.dashboard.route_timing import RouteTimingMiddleware
 from mira.index.relationships import RelationshipStore
 from mira.index.store import IndexStore
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ def register_dashboard(app: FastAPI) -> None:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Total-Count"],
+        expose_headers=["X-Total-Count", "X-Trace-Id"],
     )
     app.add_middleware(AuthMiddleware, db=_app_db)
     # Added last so it runs first: the timing covers CORS, auth and the route.
@@ -993,7 +994,13 @@ async def refresh_contributors(request: Request, include_commits: bool = True) -
     auth = _build_app_auth()
     from mira.platforms.github.contributor_backfill import backfill_all_repos
 
-    asyncio.create_task(backfill_all_repos(auth, include_commits=include_commits))
+    asyncio.create_task(
+        datadog.detached(
+            "mira.background",
+            backfill_all_repos(auth, include_commits=include_commits),
+            resource="contributor_backfill",
+        )
+    )
     return {"status": "refreshing"}
 
 
@@ -1012,8 +1019,16 @@ async def refresh_contributors_repo(
     from mira.platforms.github.contributor_backfill import backfill_repo_contributions
 
     asyncio.create_task(
-        backfill_repo_contributions(
-            owner, repo, auth, installation_id=rec.installation_id, include_commits=include_commits
+        datadog.detached(
+            "mira.background",
+            backfill_repo_contributions(
+                owner,
+                repo,
+                auth,
+                installation_id=rec.installation_id,
+                include_commits=include_commits,
+            ),
+            resource="contributor_backfill",
         )
     )
     return {"status": "refreshing"}

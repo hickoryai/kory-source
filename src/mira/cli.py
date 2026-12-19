@@ -17,6 +17,7 @@ from mira.exceptions import MiraError
 from mira.llm import create_llm
 from mira.models import ReviewResult, Severity
 from mira.review_text import any_ci_config, is_ci_config_path, strip_check_status
+from mira.tracing import datadog
 
 
 def _format_text(result: ReviewResult) -> str:
@@ -390,6 +391,8 @@ def serve(
     verbose: bool,
 ) -> None:
     """Run the Mira webhook server for GitHub, GitLab, and/or Forgejo."""
+    # Before the imports below: they open database connections and build the app.
+    datadog.setup("serve")
     try:
         import asyncio
 
@@ -528,6 +531,19 @@ def backfill_contributors(
     verbose: bool,
 ) -> None:
     """Backfill historical contributor activity (PRs, reviews, commits) from GitHub."""
+    datadog.command("backfill-contributors")(_backfill_contributors)(
+        repo_spec, app_id, private_key, since, no_commits, verbose
+    )
+
+
+def _backfill_contributors(
+    repo_spec: str | None,
+    app_id: str,
+    private_key: str,
+    since: str | None,
+    no_commits: bool,
+    verbose: bool,
+) -> None:
     import asyncio
     from datetime import datetime
 
@@ -610,6 +626,10 @@ def index_repos(repo_specs: tuple[str, ...], symbols_only: bool) -> None:
     Pass --repo owner/repo or --repo owner/repo=/checkout explicitly, or set
     MIRA_INDEX_REPOS. Configure database access and credentials at runtime.
     """
+    datadog.command("index-repos")(_index_repos)(repo_specs, symbols_only)
+
+
+def _index_repos(repo_specs: tuple[str, ...], symbols_only: bool) -> None:
     import asyncio
     import os
     import time

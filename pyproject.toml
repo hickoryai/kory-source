@@ -56,6 +56,11 @@ serve = [
     # (SQLite is the default), but bundled so the Docker image works with
     # either backend out of the box.
     "psycopg[binary]>=3.1",
+    # Datadog APM and DBM. Imported only when MIRA_DATADOG_TRACING is set at
+    # run time (mira.tracing.datadog); the image carries no Datadog settings.
+    # Image builds use wheel metadata. Keep the exact version reviewed in
+    # scripts/audit_public_image.py until the next native binary is verified.
+    "ddtrace==4.17.3",
 ]
 bedrock = [
     "boto3>=1.35",
