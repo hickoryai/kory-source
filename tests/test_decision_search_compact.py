@@ -429,3 +429,76 @@ def test_a_cited_answer_is_short_and_full_on_request():
     assert finding["decision"]["source_url"] == "https://tracker.example.com/1"
     assert finding["reasons"] == ["a", "b"]
     assert short["findings_total"] == 1
+
+
+def test_jev_promotes_public_paraphrase_and_restores_original_page(
+    reg, client, monkeypatch, tmp_path
+):
+    import httpx
+
+    from mira.registry import jev
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    ids = corpus.seed(reg, fillers=0)
+    hidden = reg.get(ids["imports"])
+    hidden.update(corpus_id="unreadable", plain_title="Restricted example")
+    reg._write(hidden)
+    calls = []
+
+    def post(url, *, headers, json, timeout):
+        calls.append(json)
+        answers = {}
+        for name, question in json["questions"].items():
+            text = question["instructions"]["decision"]
+            answers[name] = {
+                "type": "noul",
+                "noul": 0.99 if "Merge upstream with" in text else 0.01,
+            }
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"answers": answers})
+
+    monkeypatch.setattr(httpx, "post", post)
+    # Use a question with no literal overlap with the owner's decision.
+    args = {"query": "Can I flatten vendor changes?", "limit": 1}
+    original = ok(client, "search_decisions", args)
+    assert not calls and not original["items"]
+    jev.save("example")
+    found = ok(client, "search_decisions", args)
+    assert found["items"][0]["id"] == ids["merge"]
+    assert found["items"][0]["url"] == f"{DASHBOARD}/decisions/{ids['merge']}"
+    assert "Restricted example" not in str(calls)
+    assert "Upstream merges use a merge commit" not in str(calls)
+    assert calls[0]["state"] == args["query"]
+    assert len(calls[0]["questions"]) <= jev.POOL_SIZE
+    jev.save("")
+    assert ok(client, "search_decisions", args) == original
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("failure", [401, 503, "timeout", "missing", "malformed"])
+def test_jev_failure_retains_search_and_review(reg, client, monkeypatch, tmp_path, failure):
+    import httpx
+
+    from mira.registry import jev
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    ids = corpus.seed(reg, fillers=0)
+    args = {"query": "merge upstream commit"}
+    original = ok(client, "search_decisions", args)
+    assert original["items"]
+    obj = reg.get(ids["merge"])
+    baseline = reg.conflict_candidates(obj, None)
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(url)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("example")
+        status = failure if isinstance(failure, int) else 200
+        bad = {"d0": {"type": "noul", "noul": True}} if failure == "malformed" else {}
+        return httpx.Response(status, request=httpx.Request("POST", url), json={"answers": bad})
+
+    monkeypatch.setattr(httpx, "post", post)
+    jev.save("example")
+    assert ok(client, "search_decisions", args) == original
+    assert reg.conflict_candidates(obj, None) == baseline
+    assert len(calls) == 2

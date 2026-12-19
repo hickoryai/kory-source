@@ -33,7 +33,7 @@ from typing import Any, TypeVar
 
 from mira.exceptions import LLMError
 from mira.registry import access as _access
-from mira.registry import decision_evidence, plain_text
+from mira.registry import decision_evidence, jev, plain_text
 from mira.registry import search_rank as _search_rank
 from mira.registry import search_words as _search_words
 from mira.registry import split as _split
@@ -2171,6 +2171,7 @@ class Registry:
             ranked += sorted(batch, key=_candidate_rank)
         remainder = max(0, len(ranked) - MAX_CANDIDATES)
         ranked = ranked[:MAX_CANDIDATES]
+        mandatory = len(ranked)
         mine = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
         humans, dropped = self._human_word_candidates(
             mine, seen, MAX_CANDIDATES - len(ranked), access
@@ -2190,6 +2191,27 @@ class Registry:
             )
             org = [c for c in org if mine & _words(f"{c['title']} {c['summary']} {c['body']}")]
             ranked += org[: MAX_CANDIDATES - len(ranked)]
+        token = jev.key()
+        if token and mandatory < MAX_CANDIDATES and access is not _UNFILTERED:
+            where, params = self._live_human_where(access)
+            extra = self._select(
+                f"{where} ORDER BY created_at DESC, id LIMIT ?", [*params, jev.POOL_SIZE]
+            )
+            pool = {r["id"]: r for r in humans + extra if r["id"] != obj["id"]}
+            for row in ranked[:mandatory]:
+                pool.pop(row["id"], None)
+            if pool:
+                public = _wording.public_records(
+                    self.db, [obj, *list(pool.values())[: jev.POOL_SIZE]]
+                )
+                flagged = jev.rank(token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45)
+                if flagged:
+                    # Keep all anchor/concept checks first. Only the judge sees original evidence.
+                    ordered = {r["id"]: r for r in ranked[:mandatory]}
+                    ordered.update((oid, pool[oid]) for oid in flagged)
+                    ordered.update((r["id"], r) for r in ranked)
+                    remainder += max(0, len(ordered) - MAX_CANDIDATES)
+                    ranked = list(ordered.values())[:MAX_CANDIDATES]
         return ranked, remainder
 
     def live_candidate_chunks(self, obj: dict) -> Iterator[list[dict]]:
@@ -4721,6 +4743,7 @@ class Registry:
         offset: int,
         expected_view: str | None,
         grouped: bool,
+        natural_query: str | None = None,
         tickets: Iterable[str] | None = None,
         session: str | None = None,
     ) -> tuple[dict, int | None, str, list[int]]:
@@ -4744,9 +4767,11 @@ class Registry:
                     offset=offset,
                     expected_view=expected_view,
                     grouped=grouped,
+                    natural_query=natural_query,
                     tickets=tickets,
                     session=session,
                 )
+        original_query = natural_query or query
         terms = _search_rank.query_terms(query) if query.split() else []
         query = " ".join(terms)
         with self.db.transaction(snapshot=True):
@@ -4787,11 +4812,40 @@ class Registry:
                             [*params, *order_params],
                         )
                     ]
-            view = hashlib.sha256(json.dumps(candidates).encode()).hexdigest()
-            if expected_view is not None and expected_view != view:
-                raise RegistryError("decision search results changed; restart without a cursor")
-            if offset and offset >= len(candidates):
-                raise RegistryError("invalid decision search cursor")
+            token = jev.key() if terms else ""
+            broad = self._search_where("", **scope) if token else None
+            public: list[dict] = []
+            if broad:
+                wide_where, wide_params, wide_order, _, _ = broad
+                # Reserve half the request for decisions with no shared vocabulary.
+                head = candidates[: jev.POOL_SIZE // 2]
+                pool: dict[str, dict] = {}
+                if head:
+                    marks = ", ".join("?" for _ in head)
+                    rows = self._select(
+                        f"({wide_where}) AND id IN ({marks})", [*wide_params, *head]
+                    )
+                    by_id = {r["id"]: r for r in rows}
+                    pool.update((oid, by_id[oid]) for oid in head if oid in by_id)
+                extra = self._select(
+                    f"{wide_where} {wide_order} LIMIT ?", [*wide_params, jev.POOL_SIZE]
+                )
+                pool.update((r["id"], r) for r in extra)
+                public = _wording.public_records(self.db, list(pool.values())[: jev.POOL_SIZE])
+
+        # Do not hold the rank snapshot across a network call.
+        promoted = []
+        if public:
+            budget = min(1.5, self.db.search_deadline - time.monotonic() - 0.5)
+            promoted = jev.rank(token, original_query, jev.SEARCH, public, budget)
+            if promoted:
+                where, params = wide_where, wide_params
+                candidates = list(dict.fromkeys([*promoted, *candidates]))
+        view = hashlib.sha256(json.dumps(candidates).encode()).hexdigest()
+        if expected_view is not None and expected_view != view:
+            raise RegistryError("decision search results changed; restart without a cursor")
+        if offset and offset >= len(candidates):
+            raise RegistryError("invalid decision search cursor")
 
         # Read and redact only the needed batches after the rank snapshot.
         # Reapply visibility and the other filters in case a row changed
@@ -4811,8 +4865,13 @@ class Registry:
                 )
             }
             rows = [by_id[object_id] for object_id in ids if object_id in by_id]
-            if redact:
+            if redact and not promoted:
                 rows = self._readable_matches(rows, query, "any", viewer, "decision")
+            elif redact:
+                lexical = [r for r in rows if r["id"] not in promoted]
+                readable = self._readable_matches(lexical, query, "any", viewer, "decision")
+                allowed = set(promoted).union(r["id"] for r in readable)
+                rows = [r for r in rows if r["id"] in allowed]
             if len(records) + len(rows) > limit:
                 remaining = limit - len(records)
                 next_offset = start + ids.index(rows[remaining]["id"])

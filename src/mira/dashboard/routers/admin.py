@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 
+import httpx
 from fastapi import HTTPException, Request
 from pydantic import BaseModel
 
@@ -30,6 +31,7 @@ from mira.dashboard.api import (
     router,
 )
 from mira.index.store import IndexStore
+from mira.registry import jev
 
 
 async def _sync_platform_repos(
@@ -147,6 +149,58 @@ async def register_forgejo_repo(body: ForgejoRepoRegister, request: Request) -> 
     """
     _require_admin(request)
     return await _register_and_index_repo("forgejo", "MIRA_FORGEJO_TOKEN", body)
+
+
+@router.get("/api/settings/jev")
+def get_jev(request: Request) -> dict:
+    _require_admin(request)
+    return {"enabled": bool(jev.key())}
+
+
+@router.put("/api/settings/jev")
+async def set_jev(request: Request) -> dict:
+    _require_admin(request)
+    # Framework validation errors can echo input. Parse only after authorization.
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
+        raise HTTPException(400, "Choose whether to enable Jev.")
+    token = ""
+    if body["enabled"]:
+        value = body.get("api_key")
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or not all(33 <= ord(c) <= 126 for c in value.strip())
+        ):
+            raise HTTPException(400, "Enter a valid TypeSafe API key.")
+        token = value.strip()
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    jev.request_scores, token, "Test connection", jev.SEARCH, ["Test decision"], 5
+                ),
+                6,
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (401, 403):
+                raise HTTPException(
+                    400, "TypeSafe rejected this key. Check the key and its permissions."
+                ) from None
+            raise HTTPException(502, "TypeSafe unavailable. Retry validation later.") from None
+        except (TimeoutError, httpx.HTTPError, ValueError, LookupError, TypeError):
+            raise HTTPException(
+                502, "Could not verify the key with TypeSafe. Try again later."
+            ) from None
+    try:
+        jev.save(token)
+    except OSError:
+        raise HTTPException(
+            500, "Could not update Jev. Check runtime directory permissions."
+        ) from None
+    return {"enabled": bool(token)}
 
 
 @router.get("/api/settings/models", response_model=ModelsResponse)

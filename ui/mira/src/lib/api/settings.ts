@@ -2,6 +2,12 @@ import { fetchJson, putJson } from "./http"
 
 // Model selection, cost estimate, and admin review-config overrides.
 export const settingsApi = {
+  getJev: () => fetchJson<{ enabled: boolean }>("/api/settings/jev"),
+  saveJev: (key: string | null) =>
+    putJson<{ enabled: boolean }>(
+      "/api/settings/jev",
+      key === null ? { enabled: false } : { enabled: true, api_key: key }
+    ),
   getModels: () =>
     fetchJson<{
       indexing_model: string
@@ -20,7 +26,11 @@ export const settingsApi = {
         recommended?: boolean
       }[]
       review_options: { value: string; label: string; recommended?: boolean }[]
-      security_options: { value: string; label: string; recommended?: boolean }[]
+      security_options: {
+        value: string
+        label: string
+        recommended?: boolean
+      }[]
       review_thinking_mode: string
       thinking_options: {
         value: string

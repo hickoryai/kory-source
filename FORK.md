@@ -233,6 +233,25 @@ keep that generated credential out of Git.
 The baseline smoke check used `GET http://127.0.0.1:8765/health` and received
 `{"status":"ok"}`, then fetched the dashboard HTML from `/`.
 
+## Optional Jev decision screening
+
+Jev starts off. In **Settings → Models**, an admin can verify a TypeSafe API
+key to enable Jev, replace it, or disable Jev and remove the key. Validation
+uses synthetic text. A failed validation leaves the previous setting intact.
+
+Enabling Jev sends MCP search queries or redacted proposals and up to 24
+eligible decision excerpts per request to TypeSafe. Review your data sharing
+requirements before enabling it. Search includes high-confidence decisions
+outside the word matches. Conflict screening keeps anchor and concept checks
+first and passes flagged human decisions to the existing judge. If scoring
+fails, the original candidate order applies.
+
+Keep the runtime index directory private and persistent. The server stores
+the key in an owner-only file at `$MIRA_INDEX_DIR/.jev-key` (default
+`/data/indexes/.jev-key`). Protect this volume and its backups as secrets.
+Replicas must share the directory to see the same setting, even when they
+share a database.
+
 ## Upstream sync
 
 Upstream `miracodeai/mira` is merged into this fork with a merge commit.

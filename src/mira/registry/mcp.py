@@ -675,6 +675,8 @@ def _decision_search(
     offset, expected_view = _decode_cursor(args.get("cursor"), filters_hash)
     result, next_offset, view, offsets = reg.decision_search_page(
         **filters,
+        # The lexical cursor normalizes word order. Jev needs the original sentence.
+        natural_query=str(args.get("query") or ""),
         limit=limit,
         offset=offset,
         access=access,

@@ -492,3 +492,33 @@ def test_late_worker_answers_outlive_the_recheck_wait_and_its_backoff():
     assert auto_store.LATE_ANSWER_KEEP_SECONDS > (
         registry_service.RECHECK_BACKOFF_SECONDS + registry_pkg.RECHECK_INTERVAL_SECONDS
     )
+
+
+async def test_jev_flags_without_word_overlap_but_judge_decides(db, monkeypatch, tmp_path):
+    from mira.registry import jev
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    reg, judge, old_id = await _registry(db)
+    title = "Store inventory outdoors."
+    calls = []
+
+    def score(token, state, instruction, texts, timeout):
+        calls.append((instruction, texts))
+        return [0.9] * len(texts)
+
+    monkeypatch.setattr(jev, "request_scores", score)
+
+    # A high score alone cannot create a conflict.
+    async def dismiss(new, existing):
+        judge.calls.append((new["id"], existing["id"]))
+        return {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
+
+    reg.judge = dismiss
+    jev.save("example")
+    result = await reg.put_object({**FIELDS, "title": title}, AGENT)
+    oid = result["object"]["id"]
+    assert calls and calls[0][0] == jev.CONFLICT
+    assert judge.calls == [(oid, old_id)]
+    assert not reg.relationships(oid, direction="out", type="conflicts_with")
+    jev.save("")
+    assert reg.conflict_candidates(reg.get(oid), None) == ([], 0)
