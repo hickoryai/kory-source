@@ -15,9 +15,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
+from github import GithubException
 
-from mira.auto_review.poster import post_if_current, publish_gate_status, render_secondary_review
-from mira.auto_review.result_codec import dump_result
+from mira.auto_review.poster import (
+    ReviewPostDeferred,
+    post_if_current,
+    publish_gate_status,
+    render_secondary_review,
+)
+from mira.auto_review.result_codec import dump_result, load_result
 from mira.auto_review.runner import build_trial_engine, execute_request
 from mira.auto_review.store import SEAT_RETRY_EXHAUSTED_CODE, AutoReviewStore
 from mira.core.attention import attention_as_notes
@@ -732,6 +738,40 @@ async def test_incomplete_blocker_review_can_adopt_its_own_comment(db, monkeypat
     assert github.statuses == [(HEAD, "failure", "1 blocker(s), 0 warning(s)")]
 
 
+async def test_incomplete_gate_defers_a_failed_status_write_before_skipping(db, monkeypatch):
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    monkeypatch.setattr("mira.auto_review.store.SEAT_RETRY_DELAYS", ())
+    monkeypatch.setattr("mira.auto_review.poster.POST_RETRY_BASE_DELAY_SECONDS", 0)
+    store = AutoReviewStore(db)
+    github = _GitHub()
+    result = _result()
+    result.required_check_incomplete = True
+    write = github.post_commit_status
+
+    async def write_status(*args):
+        current = store.get_by_head(OWNER, REPO, NUMBER, HEAD, role="gate")
+        assert (current.state, current.posted_review_id) == ("running", "pending")
+        if not current.post_attempts:
+            raise GithubException(503, {"message": "temporarily unavailable"})
+        await write(*args)
+
+    github.post_commit_status = write_status
+    with pytest.raises(ReviewPostDeferred):
+        await _post(store, github, result)
+    job = store.claim_next("next-worker", lease_seconds=30, deadline_seconds=30)
+    assert job is not None
+    resumed = load_result(job.retry_result_json)
+    assert resumed is not None and resumed.required_check_incomplete
+    assert (
+        await post_if_current(store, job.id, github, _pr(), resumed, HEAD, diff_text=DIFF) is None
+    )
+    assert store.get(job.id).error_code == SEAT_RETRY_EXHAUSTED_CODE
+    assert github.statuses == [
+        (HEAD, "error", "Required decision check incomplete: no verdict after retries")
+    ]
+    assert not github.reviews
+
+
 async def test_t11_one_publish_route_records_each_required_finding(
     db: AppDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -761,6 +801,7 @@ async def test_t6_a_live_owner_decision_resolves_that_finding_for_that_head(
     result.required_check_incomplete = incomplete
     if incomplete:
         result.summary = "The seat reported Confidence: 5/5 before the required check."
+        result.comments[0].body += " The seat reported Confidence: 5/5 before the required check."
     await _post(store, github, result)
     assert github.statuses == [(HEAD, "failure", "1 blocker(s), 0 warning(s)")]
     if incomplete:
@@ -769,6 +810,7 @@ async def test_t6_a_live_owner_decision_resolves_that_finding_for_that_head(
         assert "Confidence: 5/5" not in github.rendered.body_with_all_findings
         assert _gate_counts_it(github.rendered.inline[0].body)
         assert "Role: gate" not in github.rendered.inline[0].body
+        assert "Confidence: 5/5" not in github.rendered.inline[0].body
     seat = _Seat([_approved()])
     handled = await rd.handle_thread_reply(
         store,

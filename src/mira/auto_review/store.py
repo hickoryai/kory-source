@@ -1127,16 +1127,17 @@ class AutoReviewStore:
                 (now, now, req.id, req.lease_owner),
             )
 
-    def retry_seat_failure(self, req: AutoReviewRequest, reason: str) -> bool:
+    def retry_seat_failure(self, req: AutoReviewRequest, reason: str) -> None:
         """Defer a failed seat attempt under its current lease, or record exhaustion."""
         if req.seat_retry_count >= len(SEAT_RETRY_DELAYS):
-            return self.mark_skipped(
+            self.mark_skipped(
                 req.id,
                 SEAT_RETRY_EXHAUSTED_CODE,
                 reason,
                 lease_owner=req.lease_owner,
                 unposted_only=True,
             )
+            return
         now = time.time()
         with self._cursor() as cur:
             cur.execute(
@@ -1144,6 +1145,7 @@ class AutoReviewStore:
                 "seat_retry_count = seat_retry_count + 1, error_code = ?, error_message = ?, "
                 "lease_owner = '', lease_expires_at = 0, started_at = 0, finished_at = 0, "
                 "retry_result_json = '', verify_pending_post = 0, "
+                "post_attempts = 0, post_retry_since = 0, "
                 "retry_at = ?, updated_at = ? WHERE id = ? AND state = 'running' "
                 "AND posted_review_id = '' AND lease_owner = ? AND seat_retry_count = ?",
                 (
@@ -1156,7 +1158,6 @@ class AutoReviewStore:
                     req.seat_retry_count,
                 ),
             )
-            return cur.rowcount == 1
 
     def defer_recovery(
         self, request_id: str, *, retry_at: float, code: str, message: str, lease_owner: str

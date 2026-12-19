@@ -241,10 +241,13 @@ async def repository_review_pass(
                 "No repository review rule pack on the default branch; skipping optional pass"
             )
             return [], []
-        pack = RulePack.model_validate(yaml.safe_load(raw_pack))
+        pack_data = yaml.safe_load(raw_pack)
+        required_checks = bool(
+            files and isinstance(pack_data, dict) and pack_data.get("human_decision_checks")
+        )
+        pack = RulePack.model_validate(pack_data)
         if not files:
             return [], []
-        required_checks = bool(pack.human_decision_checks)
         base_commit = ""
 
         async def read_file(added: bool, path: str) -> str:

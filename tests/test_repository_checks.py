@@ -10,6 +10,7 @@ from mira.core.diff_parser import parse_diff
 from mira.core.noise_filter import filter_noise
 from mira.core.repository_checks import (
     RULE_PACK_PATH,
+    RepositoryReviewOutcome,
     RulePack,
     repository_review_pass,
     select_lenses,
@@ -152,3 +153,27 @@ async def test_bad_pack_logs_once_and_skips_pass(caplog):
     assert await repository_review_pass(llm, provider, info, [], [], "", "") == ([], [])
     llm.complete_agentic.assert_not_called()
     assert len(caplog.records) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [False, True])
+async def test_invalid_pack_retains_its_required_check_declaration(required):
+    pack = {
+        **PACK,
+        "human_decision_checks": ["reuse"] if required else [],
+        "trigger": {**PACK["trigger"], "lenses": ["missing"]},
+    }
+    provider = AsyncMock()
+    provider.get_default_branch_file.return_value = yaml.safe_dump(pack)
+    info = PRInfo(
+        "title", "", "default", "head", "https://example.test/1", 1, "org", "repo", head_sha="head"
+    )
+    files = diff("access.py", "@@ -1 +1 @@\n-pass\n+one()\n")
+    llm = AsyncMock()
+    outcome = RepositoryReviewOutcome()
+
+    assert await repository_review_pass(
+        llm, provider, info, files, files, "", "", outcome=outcome
+    ) == ([], [])
+    assert outcome.required_check_incomplete is required
+    llm.complete_agentic.assert_not_awaited()

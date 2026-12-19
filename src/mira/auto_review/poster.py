@@ -210,6 +210,10 @@ def render_secondary_review(
         body_with_all_findings=rendered.body_with_all_findings.replace(
             "Confidence: ", "Confidence "
         ),
+        inline=tuple(
+            replace(item, body=item.body.replace("Confidence: ", "Confidence "))
+            for item in rendered.inline
+        ),
     )
 
 
@@ -335,19 +339,23 @@ async def post_if_current(
     role = existing.role or "opinion"
     # Rendered once: the posted body and the stored confidence come from it.
     rendered = render_secondary_review(result, head_sha, role, routing, diff_text)
-    if result.required_check_incomplete and not any(
-        comment.severity == Severity.BLOCKER for comment in result.comments
-    ):
-        retried = store.retry_seat_failure(existing, REQUIRED_CHECK_INCOMPLETE)
-        if retried and role == "gate" and store.repository_allows(existing):
-            await publish_gate_status(provider, pr_info, result, head_sha)
-        return None
     marker = _review_marker(head_sha, role, result.required_check_incomplete)
     if not store.begin_post(
         request_id,
         result_json=dump_result(result),
         lease_owner=lease_owner if lease_owner is not None else existing.lease_owner,
     ):
+        return None
+    if result.required_check_incomplete and not any(
+        comment.severity == Severity.BLOCKER for comment in result.comments
+    ):
+        if role == "gate" and store.repository_allows(existing):
+            try:
+                await publish_gate_status(provider, pr_info, result, head_sha, raise_transient=True)
+            except Exception as exc:
+                _defer(store, existing, result, exc)
+        store.cancel_post(existing.id, lease_owner=existing.lease_owner)
+        store.retry_seat_failure(existing, REQUIRED_CHECK_INCOMPLETE)
         return None
     try:
         adopted = await find_posted_review(
@@ -593,8 +601,9 @@ async def publish_gate_status(
     head_sha: str,
     *,
     adopted_confidence: int | None = None,
+    raise_transient: bool = False,
 ) -> bool:
-    """Opt-in GitHub commit status for a gate review. Never raises.
+    """Opt-in GitHub commit status for a gate review.
 
     ``failure`` when the review has a Blocker, ``error`` when a required check
     is incomplete, and ``success`` when the gate passes. The review
@@ -605,6 +614,8 @@ async def publish_gate_status(
     pull request, which this result did not post. A score at the Blocker
     ceiling or below reports ``failure`` even when the local findings have no
     Blocker. An unverified score (0) leaves the local findings to decide.
+    ``raise_transient`` leaves a recoverable write failure to the caller's
+    posting retry while it still holds the post reservation.
     """
     if not commit_status_enabled() or not head_sha:
         return False
@@ -622,6 +633,8 @@ async def publish_gate_status(
     try:
         await post(pr_info, head_sha, state, description, GATE_STATUS_CONTEXT, pr_info.url)
     except Exception as exc:
+        if raise_transient and is_transient_post_error(exc):
+            raise
         logger.warning("auto review: gate commit status not posted: %s", exc)
         return False
     return True
