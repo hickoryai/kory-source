@@ -1,0 +1,157 @@
+# Ticket dispatch
+
+Source owns one durable assignment per Linear organization, GitHub repository,
+and stable Linear issue UUID. A workstation relay owns the local session and
+Auto-ship grant. Ticket dispatch is disabled by default. The existing review
+worker keeps polling its review queue independently.
+
+## Configuration
+
+Supply these settings at runtime.
+
+| Setting | Purpose |
+| --- | --- |
+| `KORY_SOURCE_TICKET_ENABLED` | Set to `1` after rollout approval. |
+| `KORY_SOURCE_TICKET_LINEAR_ORGANIZATION` | Stable Linear organization ID verified by the read-only Linear request. |
+| `KORY_SOURCE_TICKET_REPOSITORIES` | JSON object mapping each GitHub `owner/name` to its allowed Linear team ID. Defaults to an empty object. |
+| `KORY_SOURCE_TICKET_WORKSTATIONS` | Comma-separated verified workstation registration IDs, in preference order. Supply exactly one for the pilot. Defaults to an empty list. |
+| `KORY_SOURCE_TICKET_SEATS` | Maximum active ticket assignments per workstation. Defaults to one. |
+| `KORY_SOURCE_TICKET_REVIEW_RESERVE` | Number of advertised free slots held back from tickets for review work. Defaults to one. |
+| `KORY_SOURCE_TICKET_INTAKE_TOKEN` | Dedicated bearer secret for the trusted intake runner. |
+| `KORY_SOURCE_TICKET_GITHUB_TOKEN` | Read-only GitHub token with access to pull requests in the configured repositories. |
+| `LINEAR_SYNC_API_KEY` | Read-only Linear credential. |
+| `KORY_SOURCE_AUTO_REVIEW_TOKEN` | Existing review worker bearer. |
+
+The owner authorizes ticket execution by repository on the workstation's Agents
+bar. Owners and administrators can revoke it. Enabling it again creates a new
+authorization after revocation. Existing claims stay bound to the original
+authorization. A workstation must keep its registration stream connected and
+check in with repository availability and checkout capacity. Pending starts and
+active assignments count against the dispatch capacity, even while the worker
+is recovering a session.
+
+## Intake
+
+`POST /api/registry/ticket-dispatch/intake` accepts the intake bearer and this
+JSON shape:
+
+```json
+{
+  "repository": "example/service",
+  "issue_id": "00000000-0000-0000-0000-000000000001",
+  "legacy_started": false
+}
+```
+
+The trusted caller supplies the stable issue UUID and reports whether the legacy
+runner already started work. Source reads Linear for the corresponding
+organization, team, issue state and exact `agent` label. It checks for a live
+ticket-bound session, a saved PR link, and an existing open GitHub PR. Existing
+work produces a `held` assignment. Requests with the same key return the same
+assignment even after label edits. Intake returns `{"status":"disabled"}` while
+dispatch is off. A provider read failure gives HTTP 503 and leaves the intake
+outcome unresolved until a successful retry.
+
+The intake runner should update its existing Engineering To-Do progress and PR
+link from the linked assignment and current session. Duplicate delivery recovers
+the same row. During cutover, intake and the legacy runner must agree on one
+runner before either starts a ticket. A network error carries an ambiguous
+outcome, so retry intake before treating the work as eligible for legacy
+execution. Keep the current To-Do status and PR link when no newer evidence is
+available.
+
+## Review worker handoff
+
+Send the review worker bearer **and** the current
+`X-Kory-Source-Workstation-Association` token issued at workstation check-in.
+Use HTTPS. The association proves which registered workstation is polling.
+Renew it through the existing registration stream.
+
+1. `GET /api/auto-review/tickets` returns `offers` containing the next candidate
+   assignment ID and repository, and `unconfirmed` containing this
+   workstation's outstanding claims. Polls do not reserve a seat. A worker with
+   no local ticket capacity can leave offers pending and continue reporting
+   existing work.
+2. `POST /api/auto-review/tickets/{id}/claim` atomically reserves one seat
+   and returns the assignment ID, ticket identifier and URL, repository,
+   `claim_id`, `authorized_owner`, and `authorization_id`. A duplicate claim
+   returns the existing record with `launch_allowed: false`, so the worker
+   must recover the local assignment rather than treating it as a new offer.
+   A claim lost before the response appears under `unconfirmed` on the next
+   poll. Conflict responses carry an error code and leave work queued or
+   assigned to the winning workstation.
+3. Before starting, the relay must check the assignment and fencing ID, verify
+   the live local owner grant, validate repository access and capacity, and
+   call `POST /api/auto-review/tickets/{id}/launch-policy` with
+   `{"claim_id":"…","operation":"launch"}`. Continue only if `allowed` is true.
+   This check re-reads the ticket and existing-work evidence. Run it after
+   checking durable local state and immediately before launch. A claim
+   response alone gives no execution authority. For later privileged steps use
+   `operation: "privileged_step"` and recheck the relay's live local grant and
+   existing review, CI, merge and deployment gates.
+4. Persist the local assignment-to-session link before acknowledging. On
+   retry or reconnect, begin by looking up that link by assignment ID and
+   submit the existing session. Register the session with the same workstation,
+   owner, ticket and repository through the normal Agents registration. Then
+   post `{"claim_id":"…","outcome":"started","session_id":"…"}` to
+   `POST /api/auto-review/tickets/{id}/receipt`. Retry
+   `registration_pending` with the same session address if registration
+   arrives late. The first confirmed start is binding.
+5. Report `{"claim_id":"…","outcome":"unknown"}` if local launch status cannot
+   be proven. Recover the original claim and never start a replacement session
+   in this state. Use `{"claim_id":"…","outcome":"not_started","reason":"launch_failed"}`
+   only after proving that no session exists for the claim and **durably
+   fencing that claim against all future starts on this workstation**.
+   `capacity_lost` and `policy_denied` are also valid reasons. Only this receipt
+   can release a claimed seat. If existing work is already correlated with
+   the ticket, this receipt moves the assignment to `held` and keeps the
+   existing session or PR link. Source issues a new fencing ID if it reassigns
+   a released ticket. A stale receipt for an older claim cannot change it.
+
+## Tracking and recovery
+
+Report progress to `POST /api/auto-review/tickets/{id}/progress` after Source
+accepts the start receipt. Send the current state about every 20 seconds, even
+when it has not changed. Keep both counters durable across restart. Increment
+`sequence` on every new report and `progress` only on substantive progress,
+including opening the PR, updating the revision or resolving a wait.
+An exact retry uses the same sequence. Late sequences are ignored.
+
+```json
+{
+  "claim_id": "00000000000000000000000000000001",
+  "sequence": 12,
+  "progress": 2,
+  "state": "waiting_ci",
+  "pr_number": 12
+}
+```
+
+Report `working`, `waiting_ci`, `waiting_review`, `stopped`, `policy_hold`, or
+`grant_revoked` when those conditions apply. Actionable states are `pr_missing`,
+`review_feedback`, `checks_failed`, and `session_idle`. Report an actionable
+state only when the current session can resume work and the named condition
+has been observed. Report the canonical PR number once known. Source accepts
+it when Linear links that PR or its GitHub title, body, or head branch
+references the ticket identifier. Retry a `pr_unlinked` response once that link
+is visible. Source checks
+GitHub for an unshipped PR or an unexpectedly open PR before waking the
+existing session using normal agent messaging. It requires a recent worker
+report and at least five minutes without progress, and sends at most one
+message per progress counter. If the same condition persists after the wake,
+the linked session's details show the stall reason.
+
+A `shipped` report names `pr_number` and `merge_sha` after the local relay's
+ship gates are satisfied. Source confirms the same pull request and merge SHA
+against GitHub before closing the assignment. A PR opening, worker disconnect,
+or session becoming idle does not release capacity. Applications reading the
+Agents detail can display the assignment state and PR link.
+
+An administrator can pause ticket execution with
+`POST /api/registry/ticket-dispatch/pause` and `{"paused":true}` using a
+dashboard session. Unconfirmed claims and receipts remain available for
+reconciliation. Before restoring legacy intake, reconcile the existing claims,
+sessions and PRs and hand back only work that has never been claimed or has a
+confirmed, fenced release. Verify routing first with synthetic tickets and
+simulated workstations. Use a disposable merge/deploy fixture when validating
+the pilot and compare review latency and To-Do progress before live cutover.

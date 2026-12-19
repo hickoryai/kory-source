@@ -41,12 +41,15 @@ _PUBLIC_PATHS = {
 _PUBLIC_SVG = re.compile(r"/api/repos/[^/]+/[^/]+/blast-radius\.svg")
 _REVIEW_API = re.compile(r"/api/reviews(?:/[^/]+(?:/report|/work/[^/]+)?)?")
 # Seat-worker bearer. It does not authenticate any other dashboard route.
-_AUTO_REVIEW_WORK = re.compile(r"/api/auto-review/work(?:/[^/]+)?")
+_AUTO_REVIEW_WORK = re.compile(
+    r"/api/auto-review/(?:work(?:/[^/]+)?|tickets(?:/[^/]+/(?:claim|launch-policy|receipt|progress))?)"
+)
 # Agent API key exchange. The route authenticates the key itself and never
 # accepts a session; no other route accepts an agent API key.
 _REGISTRY_TOKEN = "/api/registry/token"
 # CI merge reports. The route verifies its repo-scoped registry JWT itself.
 _REGISTRY_OBSERVE_MERGE = "/api/registry/observe-merge"
+_TICKET_INTAKE = "/api/registry/ticket-dispatch/intake"
 
 
 class LoginRequest(BaseModel):
@@ -302,13 +305,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if not request.url.path.startswith("/api/"):
             return await call_next(request)
         if (
-            request.url.path in (_REGISTRY_TOKEN, _REGISTRY_OBSERVE_MERGE)
+            request.url.path in (_REGISTRY_TOKEN, _REGISTRY_OBSERVE_MERGE, _TICKET_INTAKE)
             and request.method == "POST"
         ):
             return await call_next(request)
 
-        # Review-API bearer tokens reach /api/reviews only. The seat worker
-        # bearer reaches /api/auto-review/work only. Neither opens the dashboard.
+        # Review-API bearer tokens reach /api/reviews. Seat-worker bearers
+        # reach review work and ticket handoff. Neither opens the dashboard.
         authorization = request.headers.get("authorization", "")
         if authorization[:7].lower() == "bearer ":
             bearer = authorization[7:].strip()

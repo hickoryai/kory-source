@@ -1,4 +1,4 @@
-import { ChevronRight, Plus, X } from "lucide-react"
+import { ChevronRight, Plus, Ticket, X } from "lucide-react"
 import {
   type ReactNode,
   useCallback,
@@ -39,6 +39,8 @@ import {
   type AgentSession,
   type DeliveryMode,
   type StartRequest,
+  type TicketAssignment,
+  type TicketExecution,
   type Workstation,
 } from "@/lib/api/agents"
 import { useDocumentTitle } from "@/lib/hooks"
@@ -62,6 +64,10 @@ import {
   startBlockedReason,
   startErrorText,
   startPhase,
+  statusWords,
+  prReference,
+  ticketErrorText,
+  ticketRepositories,
   type AgentsPrefs,
   type Group,
 } from "./agents-model"
@@ -172,6 +178,49 @@ function StatusBadge({ message }: { message: AgentMessage }) {
         ? "outline"
         : "destructive"
   return <Badge variant={variant}>{STATUS_LABELS[message.status]}</Badge>
+}
+
+function TicketAssignmentInfo({
+  assignment,
+}: {
+  assignment: TicketAssignment
+}) {
+  const pr = assignment.pr ? prReference(assignment.pr) : null
+  return (
+    <section
+      aria-label="Ticket assignment"
+      className="mt-3 space-y-1 rounded-md border px-3 py-2 text-sm"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="font-medium">Ticket assignment</h3>
+        <Badge variant={assignment.stall_reason ? "destructive" : "secondary"}>
+          {statusWords(assignment.status)}
+        </Badge>
+      </div>
+      {pr && (
+        <p className="break-words">
+          Pull request:{" "}
+          {pr.href ? (
+            <a
+              href={pr.href}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="text-primary underline"
+            >
+              {pr.label}
+            </a>
+          ) : (
+            <span className="font-mono text-xs">{pr.label}</span>
+          )}
+        </p>
+      )}
+      {assignment.stall_reason && (
+        <p className="break-words text-destructive">
+          Stalled: {assignment.stall_reason}
+        </p>
+      )}
+    </section>
+  )
 }
 
 // The message panel for one agent, shown inside the agent dialog. The dialog
@@ -344,6 +393,9 @@ function AgentPanel({
               " / "
             )}
           </p>
+          {detail.ticket_assignment && (
+            <TicketAssignmentInfo assignment={detail.ticket_assignment} />
+          )}
           {noMailbox && (
             <p className="mt-2">
               <Badge variant="secondary">Can't receive messages</Badge>
@@ -655,6 +707,109 @@ function StartDialog({
   )
 }
 
+// Per-repository ticket execution for one workstation. One change at a time
+// per workstation, since each reply carries the whole setting.
+function TicketDialog({
+  workstation,
+  saving,
+  error,
+  onChange,
+  onClose,
+  onCloseAutoFocus,
+}: {
+  workstation: Workstation
+  // The repository being changed, if any.
+  saving: string | undefined
+  error: string | undefined
+  onChange: (repository: string, enabled: boolean) => void
+  onClose: () => void
+  onCloseAutoFocus: (event: Event) => void
+}) {
+  const execution = workstation.ticket_execution
+  const repositories = ticketRepositories(workstation)
+  const canEnable = Boolean(execution?.can_enable)
+  const canRevoke = Boolean(execution?.can_revoke)
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent
+        onCloseAutoFocus={onCloseAutoFocus}
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto text-sm sm:max-w-lg"
+      >
+        <DialogHeader>
+          <DialogTitle className="text-base">Ticket execution</DialogTitle>
+          <DialogDescription>
+            On <b className="text-foreground">{workstation.name}</b> · owned by{" "}
+            <Breakable text={workstation.owner} />
+          </DialogDescription>
+        </DialogHeader>
+        <p className="text-muted-foreground">
+          The ticket dispatcher may start sessions on this workstation only for
+          repositories enabled here. Every repository is off until enabled.
+        </p>
+        {repositories.length === 0 ? (
+          <p className="text-muted-foreground">
+            This workstation has not listed any repositories you can see.
+          </p>
+        ) : (
+          <ul aria-label="Repositories" className="divide-y rounded-md border">
+            {repositories.map((r) => {
+              const allowed = r.enabled ? canRevoke : canEnable
+              const busy = saving === r.key
+              return (
+                <li
+                  key={r.key}
+                  className="flex flex-wrap items-center gap-2 px-3 py-2"
+                >
+                  <span className="min-w-0 flex-1 font-mono text-xs break-all">
+                    {r.label}
+                  </span>
+                  <Badge variant={r.enabled ? "secondary" : "outline"}>
+                    {r.enabled ? "Enabled" : "Off"}
+                  </Badge>
+                  {allowed && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={r.enabled ? "outline" : "default"}
+                      aria-label={`${r.enabled ? "Revoke" : "Enable"} ticket execution for ${r.label}`}
+                      disabled={Boolean(saving)}
+                      onClick={() => onChange(r.key, !r.enabled)}
+                    >
+                      {busy ? "Saving…" : r.enabled ? "Revoke" : "Enable"}
+                    </Button>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        )}
+        <div aria-live="polite" className="space-y-1">
+          {!canEnable && !canRevoke && (
+            <p className="text-muted-foreground">
+              You can view this setting but not change it.
+            </p>
+          )}
+          {canRevoke && !canEnable && (
+            <p className="text-muted-foreground">
+              You can revoke ticket execution here but not enable it.
+            </p>
+          )}
+          {error && (
+            <p role="alert" className="text-destructive">
+              {error}
+            </p>
+          )}
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={onClose}>
+            Close
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 function groupStatus(group: Group, now: number) {
   const w = group.workstation
   if (!w) return { label: "Unverified", variant: "outline" as const, note: "" }
@@ -742,6 +897,7 @@ function WorkstationGroup({
   revealed,
   onToggle,
   onStart,
+  onTickets,
   onPick,
 }: {
   group: Group
@@ -755,6 +911,7 @@ function WorkstationGroup({
   revealed: string | null
   onToggle: () => void
   onStart: () => void
+  onTickets: () => void
   onPick: (id: string) => void
 }) {
   const panelId = useId()
@@ -767,6 +924,11 @@ function WorkstationGroup({
       ? `${total} ${total === 1 ? "agent" : "agents"}`
       : `${sessions.length} of ${total} agents`
   const w = group.workstation
+  const execution = w?.ticket_execution
+  const enabledCount = execution?.repositories.length ?? 0
+  const ticketSummary = enabledCount
+    ? `Ticket execution on for ${enabledCount} ${enabledCount === 1 ? "repository" : "repositories"}`
+    : "Ticket execution off"
   return (
     <section
       data-group={group.key}
@@ -814,6 +976,7 @@ function WorkstationGroup({
               <Badge variant="destructive">Start failed</Badge>
             )}
             <Badge variant={status.variant}>{status.label}</Badge>
+            {enabledCount > 0 && <Badge variant="outline">Takes tickets</Badge>}
             {status.note && (
               <span
                 className="text-xs text-muted-foreground"
@@ -846,6 +1009,19 @@ function WorkstationGroup({
         >
           <Plus />
         </Button>
+        {execution && (
+          <Button
+            type="button"
+            variant="outline"
+            size="icon"
+            aria-label={`Ticket execution on ${group.name}`}
+            title={ticketSummary}
+            onClick={onTickets}
+            className="shrink-0"
+          >
+            <Ticket />
+          </Button>
+        )}
         {blocked && (
           <span id={reasonId} className="sr-only">
             {blocked}
@@ -937,12 +1113,29 @@ export function AgentsPage() {
   // An immutable payload for same-key retries. Never persist prompt text.
   const submitted = useRef(new Map<string, Draft>())
 
+  // Ticket execution, by workstation id. A change's reply is shown until a
+  // directory load that began after it, so an older load never undoes it.
+  const [ticketsFor, setTicketsFor] = useState<string | null>(null)
+  const [ticketSaving, setTicketSaving] = useState<Record<string, string>>({})
+  const [ticketErrors, setTicketErrors] = useState<Record<string, string>>({})
+  const [ticketChanges, setTicketChanges] = useState<
+    Record<string, { value: TicketExecution; at: number }>
+  >({})
+  const changes = useRef(0)
+
   const load = useCallback(() => {
+    const at = changes.current
     agentsApi
       .listAgents()
       .then((d) => {
         setData(d)
         setError(null)
+        setTicketChanges((c) => {
+          const kept = Object.entries(c).filter(([, v]) => v.at > at)
+          return kept.length === Object.keys(c).length
+            ? c
+            : Object.fromEntries(kept)
+        })
       })
       .catch((e: Error) => setError(e.message))
   }, [])
@@ -1177,10 +1370,48 @@ export function AgentsPage() {
     [check, forget, prefs, retryable, setPending, settle]
   )
 
+  const changeTickets = useCallback(
+    async (workstationId: string, repository: string, enabled: boolean) => {
+      setTicketSaving((s) => ({ ...s, [workstationId]: repository }))
+      setTicketErrors((e) => without(e, workstationId))
+      try {
+        const value = await agentsApi.setTicketExecution(workstationId, {
+          repository,
+          enabled,
+        })
+        changes.current += 1
+        const at = changes.current
+        setTicketChanges((c) => ({ ...c, [workstationId]: { value, at } }))
+      } catch (e) {
+        const detail = apiErrorDetail(e)
+        setTicketErrors((errors) => ({
+          ...errors,
+          [workstationId]: ticketErrorText(
+            detail.status,
+            detail.message,
+            enabled
+          ),
+        }))
+      } finally {
+        setTicketSaving((s) => without(s, workstationId))
+      }
+    },
+    []
+  )
+
+  const workstations = useMemo(
+    () =>
+      (data?.workstations ?? []).map((w) =>
+        ticketChanges[w.id]
+          ? { ...w, ticket_execution: ticketChanges[w.id].value }
+          : w
+      ),
+    [data, ticketChanges]
+  )
   const sessions = useMemo(() => data?.items ?? [], [data])
   const groups = useMemo(
-    () => buildGroups(data?.workstations ?? [], sessions),
-    [data, sessions]
+    () => buildGroups(workstations, sessions),
+    [workstations, sessions]
   )
   const owners = useMemo(() => {
     const byValue = new Map<string, string>()
@@ -1245,7 +1476,10 @@ export function AgentsPage() {
   }
   const me = data?.me ?? ""
   const now = data?.now ?? 0
-  const dialogWorkstation = data?.workstations.find((w) => w.id === dialogFor)
+  const dialogWorkstation = workstations.find((w) => w.id === dialogFor)
+  const ticketWorkstation = workstations.find(
+    (w) => w.id === ticketsFor && w.ticket_execution
+  )
   const registered = groups.filter((g) => g.workstation).length
   const waiting =
     revealed && data && !sessions.some((s) => s.id === revealed)
@@ -1325,6 +1559,11 @@ export function AgentsPage() {
                 startOpener.current = focused()
                 setDialogFor(id)
               }}
+              onTickets={() => {
+                if (!id) return
+                startOpener.current = focused()
+                setTicketsFor(id)
+              }}
               onPick={pick}
             />
           )
@@ -1367,6 +1606,21 @@ export function AgentsPage() {
             }
           }}
           onClose={() => setDialogFor(null)}
+          onCloseAutoFocus={returnToStartOpener}
+        />
+      )}
+      {ticketsFor && ticketWorkstation && (
+        <TicketDialog
+          workstation={ticketWorkstation}
+          saving={ticketSaving[ticketsFor]}
+          error={ticketErrors[ticketsFor]}
+          onChange={(repository, enabled) =>
+            void changeTickets(ticketsFor, repository, enabled)
+          }
+          onClose={() => {
+            setTicketErrors((e) => without(e, ticketsFor))
+            setTicketsFor(null)
+          }}
           onCloseAutoFocus={returnToStartOpener}
         />
       )}

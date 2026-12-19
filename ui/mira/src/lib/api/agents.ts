@@ -66,6 +66,16 @@ export interface WorkstationRepository {
   reason: string
 }
 
+// Whether this workstation takes tickets from the dispatcher, per repository.
+// Absent on a workstation where the feature is not configured; off by default.
+export interface TicketExecution {
+  can_enable: boolean
+  can_revoke: boolean
+  // Keys of the repositories ticket execution is enabled for.
+  repositories: string[]
+  eligible_repositories?: string[]
+}
+
 export interface Workstation {
   id: string
   name: string
@@ -81,6 +91,7 @@ export interface Workstation {
   // Empty unless the viewer may start a session on it.
   repositories: WorkstationRepository[]
   capacity: { free: number; total: number } | null
+  ticket_execution?: TicketExecution
 }
 
 export type StartStatus =
@@ -149,9 +160,17 @@ export function apiErrorDetail(error: unknown): {
   }
 }
 
+// The dispatched ticket a session is working on.
+export interface TicketAssignment {
+  status: string
+  pr: string
+  stall_reason: string
+}
+
 export interface AgentDetail extends AgentSession {
   access: string
   messages: AgentMessage[]
+  ticket_assignment?: TicketAssignment | null
 }
 
 export interface PersonalPreferences {
@@ -201,6 +220,15 @@ export const agentsApi = {
   getStart: (id: string) =>
     fetchJson<StartRequest>(
       `/api/registry/workstation-starts/${encodeURIComponent(id)}`
+    ),
+  // Turn ticket execution on or off for one repository on a workstation.
+  setTicketExecution: (
+    workstationId: string,
+    body: { repository: string; enabled: boolean }
+  ) =>
+    putJson<TicketExecution>(
+      `/api/registry/workstations/${encodeURIComponent(workstationId)}/ticket-execution`,
+      body
     ),
   getAgentSettings: () =>
     fetchJson<AgentSettings>("/api/registry/agent-settings"),
