@@ -178,30 +178,38 @@ async def set_jev(request: Request) -> dict:
         ):
             raise HTTPException(400, "Enter a valid TypeSafe API key.")
         token = value.strip()
-        try:
-            await asyncio.wait_for(
-                asyncio.to_thread(
-                    jev.request_scores, token, "Test connection", jev.SEARCH, ["Test decision"], 5
-                ),
-                6,
-            )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in (401, 403):
-                raise HTTPException(
-                    400, "TypeSafe rejected this key. Check the key and its permissions."
-                ) from None
-            raise HTTPException(502, "TypeSafe unavailable. Retry validation later.") from None
-        except (TimeoutError, httpx.HTTPError, ValueError, LookupError, TypeError):
-            raise HTTPException(
-                502, "Could not verify the key with TypeSafe. Try again later."
-            ) from None
     try:
-        jev.save(token)
+        with jev.settings_lock():
+            if token:
+                await _validate_jev(token)
+            jev.save(token)
+    except BlockingIOError:
+        raise HTTPException(409, "Another Jev update is in progress.") from None
     except OSError:
         raise HTTPException(
             500, "Could not update Jev. Check runtime directory permissions."
         ) from None
     return {"enabled": bool(token)}
+
+
+async def _validate_jev(token: str) -> None:
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                jev.request_scores, token, "Test connection", jev.SEARCH, ["Test decision"], 5
+            ),
+            6,
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            raise HTTPException(
+                400, "TypeSafe rejected this key. Check the key and its permissions."
+            ) from None
+        raise HTTPException(502, "TypeSafe unavailable. Retry validation later.") from None
+    except (TimeoutError, httpx.HTTPError, ValueError, LookupError, TypeError):
+        raise HTTPException(
+            502, "Could not verify the key with TypeSafe. Try again later."
+        ) from None
 
 
 @router.get("/api/settings/models", response_model=ModelsResponse)

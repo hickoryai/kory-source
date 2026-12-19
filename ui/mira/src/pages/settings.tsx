@@ -588,7 +588,7 @@ function JevSettings() {
     api
       .getJev()
       .then(({ enabled }) => setEnabled(enabled))
-      .catch(() => setError("Could not load Jev settings. Refresh to retry."))
+      .catch(() => setError("Could not load Jev settings. Check admin access."))
   }, [])
 
   async function save(value: string | null) {
@@ -608,10 +608,14 @@ function JevSettings() {
       const message = err instanceof Error ? err.message : ""
       if (message.startsWith("API error 400:")) {
         setError("Check the TypeSafe API key and its permissions, then retry.")
+      } else if (message.startsWith("API error 409:")) {
+        setError("Another Jev update is in progress. Try again shortly.")
+      } else if (message.startsWith("API error 500:")) {
+        setError("Check write permissions on the server’s index directory.")
       } else if (message.startsWith("API error 502:")) {
         setError("Could not verify the key with TypeSafe. Try again later.")
       } else {
-        setError("Could not save Jev settings. Refresh and try again.")
+        setError("Could not save Jev settings. Check admin access and retry.")
       }
     } finally {
       setBusy(false)

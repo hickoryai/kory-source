@@ -50,6 +50,10 @@ def test_admin_lifecycle(provider, caplog, tmp_path):
     assert enable("first-key").json() == {"enabled": True}
     assert enable("invalid").status_code == 400
     assert jev.key() == "first-key"
+    with jev.settings_lock():
+        assert enable("overlapping").status_code == 409
+        assert client.put(path, json={"enabled": False}).status_code == 409
+    assert jev.key() == "first-key"
     assert enable("second-key").json() == {"enabled": True}
     assert jev.key() == "second-key"
     assert (tmp_path / ".jev-key").stat().st_mode & 0o777 == 0o600
