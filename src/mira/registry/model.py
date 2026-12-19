@@ -114,6 +114,25 @@ class SourceWriteFailed(RegistryError):
 
 
 @dataclass(frozen=True)
+class OriginalTicketSession:
+    """Trusted execution evidence identifying the original session for a claim."""
+
+    assignment_id: str
+    claim_id: str
+    session_id: str
+    registration_principal: str
+
+
+@dataclass(frozen=True)
+class TicketDispatchBinding:
+    """Workstation identity supplied by the authenticated gateway adapter."""
+
+    workstation_id: str
+    connection_id: str
+    original_session: OriginalTicketSession | None = None
+
+
+@dataclass(frozen=True)
 class Actor:
     """Who is calling. Comes from the JWT or the dashboard session, never the body."""
 
@@ -126,6 +145,9 @@ class Actor:
     owner: str = ""
     client: str = ""
     session: str = ""
+    # Only the trusted gateway adapter may populate this. Ordinary JWTs,
+    # including signed session claims, confer no ticket dispatch authority.
+    ticket_dispatch: TicketDispatchBinding | None = None
 
     @property
     def is_human(self) -> bool:

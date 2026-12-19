@@ -38,6 +38,7 @@ from mira.registry import (
     jev,
     mcp_limits,
     search_rank,
+    ticket_tools,
     tool_memory,
     workstations,
 )
@@ -56,6 +57,7 @@ from mira.registry.model import (
     STATUSES,
     Actor,
     Forbidden,
+    NotFound,
     RegistryError,
     normalize_status,
 )
@@ -524,6 +526,7 @@ TOOLS = [
     ),
     *agent_network.TOOLS,
     *workstations.TOOLS,
+    *ticket_tools.TOOLS,
 ]
 
 
@@ -899,6 +902,8 @@ async def _call_tool(
         return await asyncio.to_thread(agent_network.call_tool, name, args, actor)
     if name in workstations.TOOL_NAMES:
         return await asyncio.to_thread(workstations.call_tool, name, args, actor)
+    if name in ticket_tools.TOOL_NAMES:
+        return await asyncio.to_thread(ticket_tools.call_tool, name, args, actor)
     reg = get_registry()
     assert reg is not None
     if name in _BACKFILL_TOOLS:
@@ -1108,6 +1113,9 @@ async def _call_tool_reply(
 ) -> dict:
     """Run one ``tools/call`` and build its JSON-RPC reply."""
 
+    if name in ticket_tools.TOOL_NAMES:
+        return await _ticket_tool_reply(msg_id, name, params.get("arguments", {}), actor, claims)
+
     def bytes_left(payload: dict) -> int:
         return limit - len(JSONResponse(_tool_success(msg_id, payload)).body)
 
@@ -1148,6 +1156,24 @@ async def _call_tool_reply(
         payload = await asyncio.to_thread(_present, payload, actor)
     payload = _shape(name, params.get("arguments") or {}, payload)
     return _tool_success(msg_id, payload)
+
+
+async def _ticket_tool_reply(
+    msg_id: Any, name: str, args: Any, actor: Actor, claims: dict | None
+) -> dict:
+    try:
+        if "repos" in (claims or {}):
+            raise Forbidden("A repository-scoped credential cannot use ticket dispatch")
+        return _tool_success(msg_id, await _call_tool(name, args, actor, None))
+    except workstations.StartRefused as exc:
+        code, message = exc.code, str(exc)
+    except NotFound as exc:
+        code, message = "not_found", str(exc)
+    except Forbidden as exc:
+        code, message = "forbidden", str(exc)
+    except RegistryError as exc:
+        code, message = "invalid_request", str(exc)
+    return _tool_error(msg_id, _text({"code": code, "message": message}))
 
 
 def _shape(name: str, args: dict, payload: dict) -> dict:

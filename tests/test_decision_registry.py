@@ -1265,6 +1265,11 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "ack_agent_message",
         "get_agent_message_status",
         "register_workstation",
+        "poll_ticket_dispatch",
+        "claim_ticket_dispatch",
+        "check_ticket_dispatch_policy",
+        "report_ticket_dispatch_receipt",
+        "report_ticket_dispatch_progress",
     }
     res = rpc(
         mcp_client,

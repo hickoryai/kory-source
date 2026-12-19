@@ -60,6 +60,65 @@ outcome, so retry intake before treating the work as eligible for legacy
 execution. Keep the current To-Do status and PR link when no newer evidence is
 available.
 
+## MCP handoff
+
+Agent clients use the five ticket dispatch tools on `/mcp`. These tools use
+the same assignments, capacity limits, claim fences and report validation as
+the review worker endpoints.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `poll_ticket_dispatch` | An empty object | `offers` and `unconfirmed` for the verified workstation. |
+| `claim_ticket_dispatch` | `assignment_id` | The assignment, `claim_id`, and `launch_allowed`. A retry returns the existing claim with `launch_allowed: false`. |
+| `check_ticket_dispatch_policy` | `assignment_id`, `claim_id`, and optional `operation`. The default is `launch`. Also accepts `first_prompt` and `privileged_step`. | `allowed`. |
+| `report_ticket_dispatch_receipt` | `assignment_id`, `claim_id`, and `outcome`. Send `session_id` for `started`, `reason` for `not_started`, and neither for `unknown`. | The assignment's current state. |
+| `report_ticket_dispatch_progress` | `assignment_id`, `claim_id`, `sequence`, `progress`, `state`, and optional `pr_number` and `merge_sha`. | The assignment's current state. Source verifies ship evidence during reconciliation. |
+
+Assignment and claim IDs are 32 lowercase hexadecimal characters. The MCP
+tool schemas reject unknown fields and validate types, states and counters.
+Send these arguments to check first-prompt policy.
+
+```json
+{
+  "assignment_id": "00000000000000000000000000000001",
+  "claim_id": "00000000000000000000000000000002",
+  "operation": "first_prompt"
+}
+```
+
+Success is returned in `structuredContent` and as JSON text. On failure the
+MCP result has `isError: true` and JSON text with a `code` and `message`.
+Retry `evidence_unavailable` once provider reads recover, and retry
+`registration_pending` with the same session address. On `unavailable`,
+poll again for an offer. On `not_found`, reconcile the assignment and claim
+before acting. `forbidden` requires a live verified identity. For a lost claim
+reply, poll for the unconfirmed claim and recover its local state.
+
+Source requires an authenticated agent owner and a verified workstation
+binding on every call, including calls made before a session exists. Source
+checks that the binding names the current live Agents connection, that the
+owner still owns that registration, and that an existing claim belongs to that
+owner and workstation. The binding is internal to the authenticated actor
+context. Tool arguments, MCP metadata, ordinary JWTs and review credentials
+carry no dispatch authority.
+
+Before admitting the first prompt, Source rechecks the live grant, pilot
+gate, claim fence, repository and ticket eligibility, and conflicting sessions
+and PRs. It can admit an eligible claim before registration or a started
+receipt. If a session has registered, Source requires trusted execution
+evidence that binds its address and registration principal to the assignment
+and current claim. It compares that evidence with the live registration,
+ticket, repository, workstation, owner and any session saved on the
+assignment. It checks for other work even when the original matches. Policy
+checks leave the assignment untouched. An unknown start outcome holds the
+claim until the worker reconciles it using the receipt contract below.
+
+The gateway integration must supply the verified owner and workstation
+binding through the authenticated actor boundary. The execution integration
+must supply original-session proof and define caller ordering. Until those
+integrations are present, ordinary MCP callers fail closed. Receipt and
+progress reporting follow the existing worker contract.
+
 ## Review worker handoff
 
 Send the review worker bearer **and** the current
