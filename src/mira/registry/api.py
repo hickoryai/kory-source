@@ -96,9 +96,6 @@ class WorkPresentedRoute(PresentedRoute):
     work_read = True
 
 
-work_router = APIRouter(route_class=WorkPresentedRoute)
-
-
 class RetireBody(BaseModel):
     reason: str = ""
 
@@ -478,7 +475,6 @@ def _work_filters(
     }
 
 
-@work_router.get("/work")
 def works(
     request: Request,
     response: Response,
@@ -507,7 +503,6 @@ def works(
         return _with_agents(reader, items, filters["access"])
 
 
-@work_router.get("/work-counts")
 def work_counts(
     request: Request,
     q: str = "",
@@ -533,7 +528,6 @@ async def create_work(body: WorkBody, request: Request) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
-@work_router.get("/work/{work_id}")
 def work_view(work_id: str, request: Request) -> dict:
     """``WorkView``. The work, its linked records and its comments say whose agent wrote them.
 
@@ -567,7 +561,15 @@ def work_view(work_id: str, request: Request) -> dict:
     return view
 
 
-router.include_router(work_router)
+# Keep the registry prefix on the route definitions so timing middleware can
+# match the full templates even when authentication ends the request early.
+router.add_api_route("/work", works, methods=["GET"], route_class_override=WorkPresentedRoute)
+router.add_api_route(
+    "/work-counts", work_counts, methods=["GET"], route_class_override=WorkPresentedRoute
+)
+router.add_api_route(
+    "/work/{work_id}", work_view, methods=["GET"], route_class_override=WorkPresentedRoute
+)
 
 
 @router.patch("/work/{work_id}")
