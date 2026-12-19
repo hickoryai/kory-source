@@ -324,15 +324,19 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
     """
     from mira import loop_lag
     from mira.registry.repo_rules.mirror import run_forever as sync_repository_rules
+    from mira.registry.ticket_api import run_ticket_reconciliation
 
     lag_task = asyncio.create_task(loop_lag.watch())
     # Repository rules sync hourly whether or not a registry is configured.
     rules_task = asyncio.create_task(sync_repository_rules())
+    ticket_task = asyncio.create_task(run_ticket_reconciliation())
     try:
         await _run_jobs(interval, initial_delay)
     finally:
         lag_task.cancel()
         rules_task.cancel()
+        ticket_task.cancel()
+        await asyncio.gather(ticket_task, return_exceptions=True)
 
 
 async def _run_jobs(interval: float, initial_delay: float) -> None:
@@ -451,12 +455,14 @@ def install(app: Any) -> None:
     from mira.registry.mcp import router as mcp_router
     from mira.registry.merge_api import router as merge_router
     from mira.registry.slack_events import router as slack_events_router
+    from mira.registry.ticket_api import router as ticket_router
     from mira.registry.token_api import router as token_router
     from mira.registry.workstation_stream import router as workstation_stream_router
 
     app.include_router(token_router)
     app.include_router(merge_router)
     app.include_router(agents_router)
+    app.include_router(ticket_router)
     app.include_router(router)
     app.include_router(mcp_router)
     app.include_router(agent_stream_router)

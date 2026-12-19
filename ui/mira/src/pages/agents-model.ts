@@ -181,6 +181,91 @@ export const PHASE_LABELS: Record<StartPhase, string> = {
   unconfirmed: "Not confirmed",
 }
 
+// ── ticket dispatcher ───────────────────────────────────────────────────
+
+/** A server status word for display: "in_progress" reads "In progress". */
+export function statusWords(status: string): string {
+  const t = status.trim().replace(/[_-]+/g, " ")
+  return t ? `${t[0].toUpperCase()}${t.slice(1)}` : "Unknown"
+}
+
+/**
+ * A pull request reference as a link only when it is an http(s) URL, so a
+ * reported value can never become a script or other scheme. Anything else is
+ * shown as text.
+ */
+export function prReference(pr: string):
+  | { href: string; label: string }
+  | {
+      href: null
+      label: string
+    } {
+  const raw = pr.trim()
+  if (/^\d+$/.test(raw)) return { href: null, label: `PR #${raw}` }
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const url = new URL(raw)
+      if (url.protocol === "http:" || url.protocol === "https:") {
+        const number = /\/pull\/(\d+)/.exec(url.pathname)?.[1]
+        return { href: url.href, label: number ? `PR #${number}` : raw }
+      }
+    } catch {
+      // Not a valid URL: show it as text.
+    }
+  }
+  return { href: null, label: raw }
+}
+
+export interface TicketRepository {
+  key: string
+  label: string
+  enabled: boolean
+}
+
+/**
+ * The repositories a ticket execution control lists: those the workstation
+ * offers, then any enabled repository it no longer lists, so an enabled one can
+ * always be revoked.
+ */
+export function ticketRepositories(
+  workstation: Workstation
+): TicketRepository[] {
+  const enabled = new Set(workstation.ticket_execution?.repositories ?? [])
+  const eligible = workstation.ticket_execution?.eligible_repositories
+  const out: TicketRepository[] = workstation.repositories
+    .map((r) => ({
+      key: r.key.toLowerCase(),
+      label: r.label || r.key,
+      enabled: enabled.has(r.key.toLowerCase()),
+    }))
+    .filter((r) => !eligible || r.enabled || eligible.includes(r.key))
+  const listed = new Set(out.map((r) => r.key))
+  for (const key of [...enabled].sort()) {
+    if (!listed.has(key)) out.push({ key, label: key, enabled: true })
+  }
+  return out
+}
+
+/** The words for a refused ticket execution change. */
+export function ticketErrorText(
+  status: number,
+  message: string,
+  enabled: boolean
+): string {
+  const verb = enabled ? "enable" : "revoke"
+  if (status === 403) {
+    return `You are not allowed to ${verb} ticket execution on this workstation.`
+  }
+  if (status === 404) {
+    return "This workstation or repository is no longer registered."
+  }
+  const reason = message.trim()
+  if (status >= 400 && status < 500 && reason) {
+    return `Could not ${verb} ticket execution: ${reason}`
+  }
+  return `Could not ${verb} ticket execution. Try again.`
+}
+
 // ── saved choices (per browser) ─────────────────────────────────────────
 
 const PREFS_KEY = "kory-source.agents.v1"
