@@ -18,6 +18,7 @@ from mira.registry import linear
 from mira.registry.access import AccessContext, AccessDenied, require_import
 from mira.registry.imports import ImportRuns, read_cursors
 from mira.registry.repository_history import IMPORTER_VERSION, GitReader, inventory
+from mira.tracing import datadog
 
 
 def inventory_ids(ids) -> dict:
@@ -247,6 +248,7 @@ class CoverageReport:
         }
 
 
+@datadog.command("registry.coverage")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.coverage")
     parser.add_argument("command", choices=("report",))

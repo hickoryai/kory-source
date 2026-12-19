@@ -29,6 +29,7 @@ from mira.registry.decision_llm import (
 from mira.registry.decision_passages import nominate
 from mira.registry.imports import Candidate, ImportRuns, materialize, read_cursors, record_cursor
 from mira.registry.provenance import ProvenanceStore, SourceRevision
+from mira.tracing import datadog
 
 SOURCE = "slack"
 IMPORTER = "kory-source.slack"
@@ -612,6 +613,7 @@ class _ChannelImport:
         counts["restored_passages"] += changed["restored"]
 
 
+@datadog.command("registry.slack")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.slack")
     parser.add_argument("command", choices=("import",))

@@ -48,6 +48,7 @@ from mira.registry.import_work import (
 )
 from mira.registry.imports import ImportRuns
 from mira.registry.model import CLAIM_KINDS, LIVE_STATUSES, Actor, RegistryError
+from mira.tracing import datadog
 
 __all__ = ["OwnerCorrections", "OwnerIdentity", "preview_counts", "relation_counts"]
 
@@ -572,6 +573,7 @@ def relation_counts(registry: Any, corpus_id: str) -> dict:
     return out
 
 
+@datadog.command("registry.owner_corrections")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.owner_corrections")
     parser.add_argument("command", choices=("run", "report"))

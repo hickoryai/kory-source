@@ -32,6 +32,7 @@ from typing import Any
 import httpx
 
 from mira.registry.access import AccessContext, AccessDenied, require_import
+from mira.tracing import datadog
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ASKPASS = '#!/bin/sh\nprintf "%s" "$KORY_SOURCE_CLONE_TOKEN"\n'
@@ -132,6 +133,7 @@ def checkout(repo: str, dest: str, *, access: AccessContext, **kwargs: Any) -> d
     return {"repo": repo, "checkout": dest, "head": clone(repo, dest, token)}
 
 
+@datadog.command("registry.checkout")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.checkout")
     parser.add_argument("--repo", required=True)

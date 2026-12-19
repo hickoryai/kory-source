@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 
 from mira.core.repository_control import RepositoryKey, repository_work_allowed
+from mira.tracing import datadog
 
 _current_work: ContextVar[RepositoryWork | None] = ContextVar("repository_work", default=None)
 
@@ -52,8 +54,19 @@ def check_webhook_work() -> None:
         raise RepositoryWorkStopped
 
 
+async def _traced_work(link, work: RepositoryWork | None, handler, *args) -> None:
+    """Run webhook work as its own trace, linked to the delivery that queued it."""
+    with datadog.span("mira.background", resource="webhook_work", link=link, detached=True):
+        if work is None:
+            await handler(*args)
+        else:
+            await work.run(handler, *args)
+
+
 def add_repository_task(tasks, work: RepositoryWork | None, handler, *args) -> None:
-    if work is None:
+    if datadog.enabled() and (work is not None or inspect.iscoroutinefunction(handler)):
+        tasks.add_task(_traced_work, datadog.capture(), work, handler, *args)
+    elif work is None:
         tasks.add_task(handler, *args)
     else:
         tasks.add_task(work.run, handler, *args)

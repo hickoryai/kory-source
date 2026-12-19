@@ -29,6 +29,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
+from mira.tracing import datadog
+
 logger = logging.getLogger(__name__)
 
 # The relay keeps this many days and rejects a larger ``days`` query.
@@ -255,6 +257,7 @@ def read_snapshot(db: Any) -> dict | None:
     }
 
 
+@datadog.command("registry.agent_calls")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.agent_calls")
     parser.add_argument("command", choices=("ingest",))

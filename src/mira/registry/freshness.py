@@ -39,6 +39,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from mira.registry.access import AccessContext, CorpusPolicy, current_policy, require_import
+from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
 
@@ -325,6 +326,7 @@ def exit_code(result: dict) -> int:
     return 3
 
 
+@datadog.command("registry.freshness")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.freshness")
     parser.add_argument("command", choices=("report",))

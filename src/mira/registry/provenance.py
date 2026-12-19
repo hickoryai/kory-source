@@ -32,6 +32,7 @@ from mira.registry.access import AccessContext, CorpusPolicy
 from mira.registry.attribution import Attribution, normalize_model
 from mira.registry.authority import AUTHORITY_POLICY_VERSION
 from mira.registry.model import NotFound, RegistryError
+from mira.tracing import datadog
 
 REVISION_COLS = (
     "evidence_id",
@@ -972,6 +973,7 @@ class ProvenanceStore:
         }
 
 
+@datadog.command("registry.provenance")
 def main(argv: list[str] | None = None) -> int:
     """``python -m mira.registry.provenance classify-legacy [--apply]``."""
     import argparse

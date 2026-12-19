@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from mira.dashboard.db import AppDatabase
+from mira.tracing import datadog
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_api_jobs (
@@ -271,6 +272,7 @@ class ReviewJobStore:
         """
         assert execution_mode in EXECUTION_MODES
         job_id = "rev_" + uuid.uuid4().hex
+        datadog.remember_origin(f"review_api:{job_id}")
         now = time.time()
         params: tuple[Any, ...] = (
             job_id,

@@ -327,6 +327,17 @@ dashboard itself render in the browser, so a page's wait shows up as the API
 routes it calls. The field set above is a contract: a log-based metric that
 reads it must change with it.
 
+### Datadog tracing
+
+Set `MIRA_DATADOG_TRACING=1` at run time to send traces to Datadog APM and link
+PostgreSQL statements to Database Monitoring. It is off by default, and the
+image carries no Datadog settings: the service name, environment and Agent
+address come from the standard `DD_*` variables. While it is on, the
+`route_timing` line also carries `dd.trace_id` and `dd.span_id` after the six
+fields above, and each timed response carries `X-Trace-Id`. See
+`docs/datadog-tracing.md` for what is traced, what leaves the process, and the
+effect on prepared statements.
+
 ### Automatic review throughput
 
 Automatic reviews have no concurrency cap. The service starts every queued
