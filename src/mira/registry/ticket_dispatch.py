@@ -140,6 +140,15 @@ class TicketDispatch:
             raise NotFound("Unknown ticket assignment")
         return rows[0]
 
+    def _session_assigned(self, session_id: str) -> bool:
+        return bool(
+            session_id
+            and self.db.execute(
+                "SELECT id FROM registry_ticket_assignments WHERE session_id = ? LIMIT 1",
+                (session_id,),
+            )
+        )
+
     def _update(self, row: dict, **changes: object) -> dict:
         changes["updated_at"] = self.net.clock()
         fields = ", ".join(f"{column} = ?" for column in changes)
@@ -359,7 +368,7 @@ class TicketDispatch:
                 "ticket": issue["identifier"],
                 "ticket_url": issue["url"],
                 "status": "held" if hold else "queued",
-                "session_id": session,
+                "session_id": "" if self._session_assigned(session) else session,
                 "pr_number": number,
                 "stall_reason": "Existing ticket work" if hold else "",
                 "created_at": now,
@@ -471,7 +480,7 @@ class TicketDispatch:
                 row = self._update(
                     row,
                     status="held",
-                    session_id=session,
+                    session_id="" if self._session_assigned(session) else session,
                     pr_number=number,
                     stall_reason="Existing ticket work"
                     if session or number
@@ -570,7 +579,9 @@ class TicketDispatch:
                         self._update(
                             row,
                             status="held",
-                            session_id=existing_session,
+                            session_id=""
+                            if self._session_assigned(existing_session)
+                            else existing_session,
                             pr_number=number,
                             stall_reason="Existing ticket work",
                         )
@@ -582,9 +593,7 @@ class TicketDispatch:
                 raise StartRefused("registration_pending", "Session has not registered yet", 409)
             if not self._matches_session(row, session):
                 raise Forbidden("The registered session does not match the ticket claim")
-            if self._rows(
-                "session_id = ? AND id <> ? AND status <> 'held'", (session_id, row["id"])
-            ):
+            if self._session_assigned(session_id):
                 raise StartRefused(
                     "session_in_use", "Session already belongs to another claim", 409
                 )

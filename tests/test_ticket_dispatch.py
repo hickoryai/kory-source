@@ -365,8 +365,8 @@ def report(service, claim, box, seq, state, *, progress=1, number=0, merge_sha="
     )
 
 
-@pytest.mark.parametrize("newer_without_pr", [False, True])
-def test_fenced_no_start_holds_existing_work_and_releases_capacity(network, newer_without_pr):
+@pytest.mark.parametrize("newer", ["absent", "live_without_pr", "closed_with_pr"])
+def test_fenced_no_start_holds_existing_work_and_releases_capacity(network, newer):
     net, _ = network
     box = connect(net)
     service = dispatch(net, Evidence(), box)
@@ -384,13 +384,25 @@ def test_fenced_no_start_holds_existing_work_and_releases_capacity(network, newe
         },
     )
     expected_session, expected_pr = "existing-session", PR
-    if newer_without_pr:
+    if newer != "absent":
         net.clock.now += 1
-        expected_session, expected_pr = "newer-session", ""
-        net.register(
-            Actor("agent", "other-runner", owner=OWNER),
-            {"session_id": expected_session, "repo": REPO, "ticket": claim["ticket"]},
+        actor = Actor("agent", "other-runner", owner=OWNER)
+        newer_pr = f"https://github.com/{REPO}/pull/99" if newer == "closed_with_pr" else ""
+        newer_session = net.register(
+            actor,
+            {
+                "session_id": "newer-session",
+                "repo": REPO,
+                "ticket": claim["ticket"],
+                "pr": newer_pr,
+            },
         )
+        if newer == "closed_with_pr":
+            net.close(
+                actor, {"session_id": newer_session["session_id"], "lease": newer_session["lease"]}
+            )
+        else:
+            expected_session, expected_pr = "newer-session", ""
     args = (claim["id"], box_id, claim["claim_id"])
     receipt = {"outcome": "not_started", "session_id": "", "reason": "policy_denied"}
     result = service.receipt(*args, **receipt)
@@ -406,6 +418,64 @@ def test_fenced_no_start_holds_existing_work_and_releases_capacity(network, newe
     assert service.poll(box_id) == {
         "offers": [{"id": waiting["id"], "repository": REPO}],
         "unconfirmed": [],
+    }
+
+
+def test_second_assignment_cannot_reuse_a_held_session(network):
+    net, _ = network
+    box = connect(net)
+    service = dispatch(net, Evidence(), box)
+    authorize(service, box)
+    box_id = box["workstation_id"]
+    first = service.claim(queue(service)["id"], box_id)
+    second = queue(service, 2)
+    actor = Actor("agent", "runner", owner=OWNER)
+
+    def register(ticket):
+        net.register(
+            actor,
+            {
+                "session_id": "shared-session",
+                "repo": REPO,
+                "ticket": ticket,
+                "workstation_association": box["association"],
+            },
+        )
+
+    register(first["ticket"])
+    service.receipt(
+        first["id"],
+        box_id,
+        first["claim_id"],
+        outcome="not_started",
+        session_id="",
+        reason="policy_denied",
+    )
+    second = service.claim(second["id"], box_id)
+    register(second["ticket"])
+    with pytest.raises(StartRefused, match="belongs to another claim"):
+        service.receipt(
+            second["id"],
+            box_id,
+            second["claim_id"],
+            outcome="started",
+            session_id="shared-session",
+            reason="",
+        )
+    held = service.receipt(
+        second["id"],
+        box_id,
+        second["claim_id"],
+        outcome="not_started",
+        session_id="",
+        reason="policy_denied",
+    )
+    assert held["status"] == "held" and held["session_id"] == ""
+    assert service.poll(box_id)["unconfirmed"] == []
+    assert service.detail("shared-session") == {
+        "status": "held",
+        "pr": "",
+        "stall_reason": "Existing ticket work",
     }
 
 
