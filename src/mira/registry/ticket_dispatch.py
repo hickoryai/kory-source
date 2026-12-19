@@ -322,6 +322,20 @@ class TicketDispatch:
         )
         return "", next((number for (pr,) in decisions if (number := pr_number(repo, pr))), 0)
 
+    def _assignment_local_work(self, row: dict, issue: dict | None) -> tuple[str, int]:
+        repo, issue_id = row["repository"], row["issue_id"]
+        saved = row["ticket"], row["ticket_url"]
+        session, number = self._local_work(repo, issue_id, *saved)
+        if session or not issue:
+            return session, number
+        current = issue["identifier"], issue["url"]
+        if current != saved:
+            current_session, current_number = self._local_work(repo, issue_id, *current)
+            if current_session:
+                return current_session, current_number
+            number = number or current_number
+        return session, number
+
     def _saved(self, repository: str, issue_id: str) -> dict | None:
         rows = self._rows(
             "organization = ? AND repository = ? AND issue_id = ?",
@@ -463,21 +477,7 @@ class TicketDispatch:
             if not candidate or candidate[0] != workstation_id:
                 raise StartRefused("unavailable", "Ticket or workstation is unavailable", 409)
             repo = row["repository"]
-            session, number = self._local_work(
-                repo, row["issue_id"], row["ticket"], row["ticket_url"]
-            )
-            if (
-                not session
-                and issue
-                and (issue["identifier"], issue["url"]) != (row["ticket"], row["ticket_url"])
-            ):
-                renamed_session, renamed_number = self._local_work(
-                    repo, row["issue_id"], issue["identifier"], issue["url"]
-                )
-                if renamed_session:
-                    session, number = renamed_session, renamed_number
-                elif not number:
-                    number = renamed_number
+            session, number = self._assignment_local_work(row, issue)
             if not session:
                 number = number or pr_number(repo, pr)
             if session or number or not issue or not issue["eligible"]:
@@ -535,9 +535,7 @@ class TicketDispatch:
             return {"allowed": False}
         with self.net._locked():
             current = self._claim(assignment_id, workstation_id, claim_id)
-            session, number = self._local_work(
-                row["repository"], row["issue_id"], row["ticket"], row["ticket_url"]
-            )
+            session, number = self._assignment_local_work(current, issue)
             return {
                 "allowed": bool(
                     current == row

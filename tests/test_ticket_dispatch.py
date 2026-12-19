@@ -271,6 +271,39 @@ def test_intake_dedup_and_existing_work(network):
     assert queue(service, 5)["status"] == "queued"
 
 
+@pytest.mark.parametrize(
+    "identity", ["issue_id", "saved_identifier", "saved_url", "current_identifier", "current_url"]
+)
+def test_launch_denied_for_existing_session_after_ticket_rename(network, monkeypatch, identity):
+    net, _ = network
+    box = connect(net)
+    evidence = Evidence()
+    service = dispatch(net, evidence, box)
+    authorize(service, box)
+    box_id = box["workstation_id"]
+    claim = service.claim(queue(service)["id"], box_id)
+    assert claim["launch_allowed"]
+
+    current = evidence.issue(claim["issue_id"], ORGANIZATION, TEAM)
+    current.update(identifier="EX-99", url="https://linear.app/example/issue/EX-99")
+    monkeypatch.setattr(evidence, "issue", lambda *args: current)
+    args = (claim["id"], box_id, claim["claim_id"])
+    assert service.launch_policy(*args, privileged=False)["allowed"]
+
+    identities = {
+        "issue_id": claim["issue_id"],
+        "saved_identifier": claim["ticket"],
+        "saved_url": claim["ticket_url"],
+        "current_identifier": current["identifier"],
+        "current_url": current["url"],
+    }
+    net.register(
+        Actor("agent", "external-runner", owner=OWNER),
+        {"session_id": "existing-session", "repo": REPO, "ticket": identities[identity]},
+    )
+    assert service.launch_policy(*args, privileged=False) == {"allowed": False}
+
+
 def test_unknown_start_reconnect_fenced_release_and_delayed_registration(network):
     net, _ = network
     pilot, second = connect(net), connect(net)
