@@ -542,12 +542,16 @@ class TicketDispatch:
         with self.net._locked():
             row = self._claim(assignment_id, workstation_id, claim_id)
             if row["status"] != "claimed":
-                if (
+                already_started = (
                     outcome == "started"
                     and row["session_id"] == session_id
-                    or outcome == "not_started"
-                    and row["status"] == "released"
-                ):
+                    and row["status"] in ("started", "stalled", "shipped")
+                )
+                already_unstarted = outcome == "not_started" and row["status"] in (
+                    "released",
+                    "held",
+                )
+                if already_started or already_unstarted:
                     return self.view(row)
                 raise StartRefused("settled", "Ticket claim is already settled", 409)
             if outcome == "unknown":
@@ -557,7 +561,15 @@ class TicketDispatch:
                     row["repository"], row["issue_id"], row["ticket"], row["ticket_url"]
                 )
                 if existing_session or number:
-                    raise StartRefused("existing_work", "Reconcile existing ticket work first", 409)
+                    return self.view(
+                        self._update(
+                            row,
+                            status="held",
+                            session_id=existing_session,
+                            pr_number=number,
+                            stall_reason="Existing ticket work",
+                        )
+                    )
                 # The worker durably fences this claim before sending this receipt.
                 return self.view(self._update(row, status="released", stall_reason=reason))
             session = self.net._get_session(session_id)
@@ -608,6 +620,19 @@ class TicketDispatch:
         number: int,
         merge_sha: str,
     ) -> dict:
+        verified_pr = False
+        if number:
+            row = self._claim(assignment_id, workstation_id, claim_id)
+            if (
+                row["status"] in ("started", "stalled")
+                and sequence > row["report_sequence"]
+                and not row["pr_number"]
+            ):
+                repo = row["repository"]
+                if row["organization"] != self.config.organization or not self._repo_allowed(repo):
+                    raise Forbidden("Repository is outside the ticket dispatch allowlist")
+                pull = self.evidence.pull(repo, number, ticket=row["ticket"])
+                verified_pr = self._belongs_to_ticket(row, number, pull)
         with self.net._locked():
             row = self._claim(assignment_id, workstation_id, claim_id)
             if row["status"] == "shipped":
@@ -619,6 +644,12 @@ class TicketDispatch:
             if progress < row["progress"] or (number and row["pr_number"] not in (0, number)):
                 raise RegistryError(
                     "Progress cannot move backward or replace a linked pull request"
+                )
+            if number and not row["pr_number"] and not verified_pr:
+                raise StartRefused(
+                    "pr_unlinked",
+                    "No verified link between this pull request and ticket",
+                    409,
                 )
             number = number or row["pr_number"]
             if state == "shipped" and not (number and merge_sha):
@@ -638,6 +669,18 @@ class TicketDispatch:
             elif row["status"] == "stalled" and state not in ACTIONABLE:
                 changes.update(status="started", stall_reason="")
             return self.view(self._update(row, **changes))
+
+    def _belongs_to_ticket(self, row: dict, number: int, pull: dict) -> bool:
+        if pull.get("references_ticket") is True:
+            return True
+        repo = row["repository"]
+        issue = self.evidence.issue(
+            row["issue_id"],
+            row["organization"],
+            self.config.repositories[repo],
+            include_closed=True,
+        )
+        return bool(issue and any(pr_number(repo, url) == number for url in issue.get("prs", ())))
 
     def _wake_eligible(self, row: dict) -> bool:
         now = self.net.clock()
@@ -666,7 +709,14 @@ class TicketDispatch:
             return
         if row["organization"] != self.config.organization or not self._repo_allowed(repo):
             return
-        pull = self.evidence.pull(repo, number) if number else None
+        pull = self.evidence.pull(repo, number, ticket=row["ticket"]) if number else None
+        if state == "shipped" and not (
+            pull
+            and pull.get("merged") is True
+            and pull.get("merge_commit_sha") == row["merge_sha"]
+            and self._belongs_to_ticket(row, number, pull)
+        ):
+            return
         if pull is None:
             existing = self.evidence.existing_pr(
                 repo, {"identifier": row["ticket"], "url": row["ticket_url"], "pr": ""}
@@ -687,12 +737,7 @@ class TicketDispatch:
             if any(current[field] != row[field] for field in fields):
                 return
             if state == "shipped":
-                if (
-                    pull
-                    and pull.get("merged") is True
-                    and pull.get("merge_commit_sha") == row["merge_sha"]
-                ):
-                    self._update(current, status="shipped", stall_reason="")
+                self._update(current, status="shipped", stall_reason="")
                 return
             if not self._wake_eligible(current) or (pull and pull.get("state") != "open"):
                 return

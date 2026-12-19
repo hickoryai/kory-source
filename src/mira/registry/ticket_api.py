@@ -167,7 +167,8 @@ def receipt(assignment_id: str, body: Receipt, workstation: Worker) -> dict:
 @router.post(WORKER_PATH + "/{assignment_id}/progress")
 def progress(assignment_id: str, body: Progress, workstation: Worker) -> dict:
     service = _call(dispatcher)
-    return _call(
+    return _dispatch_call(
+        service,
         service.progress,
         assignment_id,
         workstation,

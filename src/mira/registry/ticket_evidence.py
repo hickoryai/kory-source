@@ -298,7 +298,9 @@ class TicketEvidence:
             raise EvidenceUnavailable("Linear answered without data")
         return data
 
-    def issue(self, issue_id: str, organization: str, team_id: str) -> dict | None:
+    def issue(
+        self, issue_id: str, organization: str, team_id: str, *, include_closed: bool = False
+    ) -> dict | None:
         """The live issue, or None when it is gone, moved, or finished.
 
         None: Linear holds no issue ``issue_id`` under that exact id; it is in
@@ -308,7 +310,8 @@ class TicketEvidence:
         named exactly ``agent``; ``prs`` lists the canonical GitHub pull request
         URLs attached to it, newest first, and ``pr`` is the first of them or "".
         Attachments are returned even when the issue is no longer eligible, so a
-        dispatched ticket keeps its pull request.
+        dispatched ticket keeps its pull request. Pass include_closed to read
+        attachments on finished issues without making them eligible.
 
         Raises ``EvidenceUnavailable`` when the Linear key belongs to another
         organization, or when any part of the answer is missing or malformed.
@@ -346,13 +349,10 @@ class TicketEvidence:
             raise EvidenceUnavailable("Linear gave a malformed trashed flag")
         if team["id"] != team_id:
             return None
-        if (
-            node.get("archivedAt")
-            or node.get("trashed")
-            or node.get("completedAt")
-            or node.get("canceledAt")
-            or state["type"] in CLOSED_STATES
-        ):
+        if node.get("archivedAt") or node.get("trashed"):
+            return None
+        closed = node.get("completedAt") or node.get("canceledAt") or state["type"] in CLOSED_STATES
+        if closed and not include_closed:
             return None
         identifier = node.get("identifier")
         url = node.get("url")
@@ -364,7 +364,7 @@ class TicketEvidence:
             raise EvidenceUnavailable("Linear gave a malformed issue URL")
         labels = self._rest(issue_id, node, "labels", ISSUE_LABELS_QUERY)
         attachments = self._rest(issue_id, node, "attachments", ISSUE_ATTACHMENTS_QUERY)
-        eligible = any(
+        eligible = not closed and any(
             isinstance(label, dict)
             and label.get("name") == AGENT_LABEL
             and label.get("isGroup") is not True
@@ -456,11 +456,11 @@ class TicketEvidence:
         if not isinstance(identifier, str) or not _IDENTIFIER.match(identifier):
             raise EvidenceUnavailable("the ticket has no valid identifier")
         pattern = _references(identifier)
-        matches: set[int] = set()
-        for pull in self._open_pulls(owner, name):
-            texts = (pull["title"], pull["body"], pull["head"]["ref"])
-            if any(isinstance(text, str) and pattern.search(text) for text in texts):
-                matches.add(pull["number"])
+        matches = {
+            pull["number"]
+            for pull in self._open_pulls(owner, name)
+            if _pull_references(pull, pattern)
+        }
         if len(matches) > 1:
             raise EvidenceUnavailable("more than one open pull request names the ticket")
         return pr_url(repository, matches.pop()) if matches else ""
@@ -496,12 +496,12 @@ class TicketEvidence:
             path, params = following, None
         raise EvidenceUnavailable("the repository has more open pull requests than this reads")
 
-    def pull(self, repository: str, number: int) -> dict:
+    def pull(self, repository: str, number: int, *, ticket: str = "") -> dict:
         """Pull request ``number`` as GitHub holds it now, for merge and stall checks.
 
         Returns ``{"number", "url", "state", "draft", "merged", "merged_at",
         "closed_at", "updated_at", "head_sha", "merge_commit_sha", "mergeable",
-        "mergeable_state"}``
+        "mergeable_state", "references_ticket"}``
         and nothing from the pull request's text. Raises ``EvidenceUnavailable``
         unless GitHub answers 200 for this exact pull request with its base in
         this repository: a moved or renamed repository's redirect is not followed.
@@ -557,10 +557,16 @@ class TicketEvidence:
             "mergeable_state": (
                 mergeable_state if mergeable_state in MERGEABLE_STATES else "unknown"
             ),
+            "references_ticket": bool(ticket and _pull_references(data, _references(ticket))),
         }
 
 
 # ── shapes ─────────────────────────────────────────────────────────────
+
+
+def _pull_references(pull: dict, pattern: re.Pattern[str]) -> bool:
+    texts = (pull.get("title"), pull.get("body"), (pull.get("head") or {}).get("ref"))
+    return any(isinstance(text, str) and pattern.search(text) for text in texts)
 
 
 def _attached_prs(attachments: list) -> list[str]:

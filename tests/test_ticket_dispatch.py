@@ -41,8 +41,10 @@ class Evidence:
     existing = ""
     pull_state = {"state": "open", "merged": False}
     unavailable = False
+    references_ticket = True
+    attachments: tuple[str, ...] = ()
 
-    def issue(self, issue_id, organization, team_id):
+    def issue(self, issue_id, organization, team_id, *, include_closed=False):
         assert (organization, team_id) == (ORGANIZATION, TEAM)
         index = UUID(issue_id).int
         return {
@@ -50,6 +52,7 @@ class Evidence:
             "identifier": f"EX-{index}",
             "eligible": self.eligible,
             "url": f"https://linear.app/example/issue/EX-{index}",
+            "prs": self.attachments,
         }
 
     def existing_pr(self, repository, ticket):
@@ -57,9 +60,9 @@ class Evidence:
             raise EvidenceUnavailable("fixture evidence unavailable")
         return self.existing
 
-    def pull(self, repository, number):
+    def pull(self, repository, number, *, ticket=""):
         assert repository == REPO and number == 12
-        return self.pull_state
+        return {**self.pull_state, "references_ticket": self.references_ticket}
 
     def close(self):
         pass
@@ -362,6 +365,63 @@ def report(service, claim, box, seq, state, *, progress=1, number=0, merge_sha="
     )
 
 
+def test_fenced_no_start_holds_existing_work_and_releases_capacity(network):
+    net, _ = network
+    box = connect(net)
+    service = dispatch(net, Evidence(), box)
+    authorize(service, box)
+    box_id = box["workstation_id"]
+    claim = service.claim(queue(service)["id"], box_id)
+    waiting = queue(service, 2)
+    net.register(
+        Actor("agent", "external-runner", owner=OWNER),
+        {
+            "session_id": "existing-session",
+            "repo": REPO,
+            "ticket": claim["ticket"],
+            "pr": PR,
+        },
+    )
+    args = (claim["id"], box_id, claim["claim_id"])
+    receipt = {"outcome": "not_started", "session_id": "", "reason": "policy_denied"}
+    result = service.receipt(*args, **receipt)
+    assert (result["status"], result["session_id"], result["pr"]) == (
+        "held",
+        "existing-session",
+        PR,
+    )
+    assert service.receipt(*args, **receipt) == result
+    with pytest.raises(StartRefused, match="already settled"):
+        service.receipt(*args, outcome="started", session_id="existing-session", reason="")
+    assert service.poll(box_id) == {
+        "offers": [{"id": waiting["id"], "repository": REPO}],
+        "unconfirmed": [],
+    }
+
+
+def test_ship_requires_the_pull_request_to_belong_to_the_ticket(network):
+    net, _ = network
+    box = connect(net)
+    evidence = Evidence()
+    service = dispatch(net, evidence, box)
+    authorize(service, box)
+    claim = service.claim(queue(service)["id"], box["workstation_id"])
+    start(service, claim, box)
+    evidence.pull_state = {"state": "closed", "merged": True, "merge_commit_sha": SHA}
+    evidence.references_ticket = False
+    with pytest.raises(StartRefused, match="verified link"):
+        report(service, claim, box, 1, "shipped", number=12, merge_sha=SHA)
+    assert service.detail("session-1") == {"status": "started", "pr": "", "stall_reason": ""}
+    evidence.attachments = (PR,)
+    report(service, claim, box, 1, "shipped", number=12, merge_sha=SHA)
+    evidence.attachments = ()
+    service.reconcile()
+    assert service.detail("session-1")["status"] == "started"
+    evidence.attachments = (PR,)
+    service.reconcile()
+    assert service.detail("session-1")["status"] == "shipped"
+
+
 def messages(net):
     return net.db.execute(
         "SELECT body, sender_owner FROM registry_agent_messages ORDER BY created_at"
@@ -503,5 +563,30 @@ def test_http_authentication_pause_and_workstation_association(tmp_path, monkeyp
         ).json() == {"allowed": True}
         fixture.config = replace(fixture.config, enabled=False)
         assert not bare.get(ticket_api.WORKER_PATH, headers=review).json()["offers"]
+    finally:
+        set_registry(None)
+
+
+def test_invalid_dispatch_config_preserves_agents_reads(tmp_path, monkeypatch):
+    source = build_source(tmp_path, monkeypatch, "agents-invalid-config", SECRET_A)
+    set_registry(source.reg)
+    try:
+        owner = source.add_member(OWNER)
+        connect(source.net)
+        source.net.register(Actor("agent", "runner", owner=OWNER), {"session_id": "demo-session"})
+        monkeypatch.setenv("KORY_SOURCE_TICKET_REPOSITORIES", "invalid JSON")
+        monkeypatch.setenv("KORY_SOURCE_TICKET_INTAKE_TOKEN", "intake-fixture")
+        listing = owner.get("/api/registry/agents")
+        assert listing.status_code == 200
+        assert "ticket_execution" not in listing.json()["workstations"][0]
+        detail = owner.get("/api/registry/agents/demo-session")
+        assert detail.status_code == 200
+        assert detail.json()["ticket_assignment"] is None
+        denied = source.client.post(
+            ticket_api.INTAKE_PATH,
+            headers={"Authorization": "Bearer intake-fixture"},
+            json={"repository": REPO, "issue_id": str(UUID(int=1)), "legacy_started": False},
+        )
+        assert denied.status_code == 400
     finally:
         set_registry(None)

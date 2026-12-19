@@ -103,8 +103,10 @@ Renew it through the existing registration stream.
    only after proving that no session exists for the claim and **durably
    fencing that claim against all future starts on this workstation**.
    `capacity_lost` and `policy_denied` are also valid reasons. Only this receipt
-   can release a claimed seat. Source issues a new fencing ID if it reassigns
-   the released ticket. A stale receipt for an older claim cannot change it.
+   can release a claimed seat. If existing work is already correlated with
+   the ticket, this receipt moves the assignment to `held` and keeps the
+   existing session or PR link. Source issues a new fencing ID if it reassigns
+   a released ticket. A stale receipt for an older claim cannot change it.
 
 ## Tracking and recovery
 
@@ -129,7 +131,10 @@ Report `working`, `waiting_ci`, `waiting_review`, `stopped`, `policy_hold`, or
 `grant_revoked` when those conditions apply. Actionable states are `pr_missing`,
 `review_feedback`, `checks_failed`, and `session_idle`. Report an actionable
 state only when the current session can resume work and the named condition
-has been observed. Report the canonical PR number once known. Source checks
+has been observed. Report the canonical PR number once known. Source accepts
+it when Linear links that PR or its GitHub title, body, or head branch
+references the ticket identifier. Retry a `pr_unlinked` response once that link
+is visible. Source checks
 GitHub for an unshipped PR or an unexpectedly open PR before waking the
 existing session using normal agent messaging. It requires a recent worker
 report and at least five minutes without progress, and sends at most one

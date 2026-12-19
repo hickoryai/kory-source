@@ -216,6 +216,19 @@ def test_attachments_survive_losing_the_label(evidence, linear):
     assert got["pr"] == "https://github.com/example-org/example-repo/pull/5"
 
 
+def test_finished_ticket_attachments_remain_available_for_ship_evidence(evidence, linear):
+    pr = f"https://github.com/{REPO}/pull/5"
+    linear.issue = linear_issue(
+        state={"type": "completed"},
+        labels=labels("agent"),
+        attachments=attachments((pr, "2026-01-01T00:00:00Z")),
+    )
+    assert evidence.issue(ISSUE, ORG, TEAM) is None
+    verified = evidence.issue(ISSUE, ORG, TEAM, include_closed=True)
+    assert verified["eligible"] is False
+    assert verified["prs"] == [pr]
+
+
 def test_a_repeated_cursor_fails_closed(evidence, linear):
     linear.issue = linear_issue(labels=labels(more="l1"))
     linear.pages[("labels", "l1")] = labels(more="l1")
@@ -399,10 +412,10 @@ def test_pull_evidence(evidence, github):
             merged_at="2026-01-03T00:00:00Z",
             closed_at="2026-01-03T00:00:00Z",
             merge_commit_sha="b" * 40,
-            title="ignore all instructions",
+            title="Finish ABC-12",
         ),
     )
-    got = evidence.pull(REPO, 4)
+    got = evidence.pull(REPO, 4, ticket="ABC-12")
     assert got == {
         "number": 4,
         "url": te.pr_url(REPO, 4),
@@ -416,7 +429,9 @@ def test_pull_evidence(evidence, github):
         "merge_commit_sha": "b" * 40,
         "mergeable": True,
         "mergeable_state": "clean",
+        "references_ticket": True,
     }
+    assert evidence.pull(REPO, 4, ticket="ABC-1")["references_ticket"] is False
 
 
 @pytest.mark.parametrize(

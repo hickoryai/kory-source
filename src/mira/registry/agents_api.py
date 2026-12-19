@@ -15,7 +15,7 @@ override never edits anyone's saved preferences.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -23,6 +23,9 @@ from pydantic import BaseModel, Field
 from mira.registry.agent_network import MAX_BODY, MODES, get_network
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.workstations import StartRefused
+
+if TYPE_CHECKING:
+    from mira.registry.ticket_dispatch import TicketDispatch
 
 router = APIRouter(prefix="/api/registry", tags=["agents"])
 
@@ -81,6 +84,16 @@ def _call(fn: Any, *args: Any, **kwargs: Any) -> Any:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
+def _ticket_metadata() -> TicketDispatch | None:
+    from mira.registry.ticket_api import dispatcher
+
+    try:
+        return dispatcher()
+    except RegistryError:
+        # Malformed dispatch settings must not take the Agents directory offline.
+        return None
+
+
 @router.get("/agents")
 def list_agents(request: Request) -> dict:
     """The live directory, each row with whether the caller may message it."""
@@ -90,18 +103,16 @@ def list_agents(request: Request) -> dict:
     found = _call(net.find, actor, {})
     is_admin = bool(user.is_admin)
     workstations = net.workstations.directory(actor.sub, is_admin=is_admin)
-    from mira.registry.ticket_api import dispatcher
-
-    tickets = _call(dispatcher)
-    ticket_workstations = tickets.authorization_workstations()
-    for workstation in workstations:
-        if workstation["id"] not in ticket_workstations or (
-            workstation["owner"] != actor.sub and not is_admin
-        ):
-            continue
-        box = net.workstations._get(workstation["id"])
-        if box and (authorization := tickets.authorization(box, actor.sub, is_admin)):
-            workstation["ticket_execution"] = authorization
+    if tickets := _ticket_metadata():
+        ticket_workstations = tickets.authorization_workstations()
+        for workstation in workstations:
+            if workstation["id"] not in ticket_workstations or (
+                workstation["owner"] != actor.sub and not is_admin
+            ):
+                continue
+            box = net.workstations._get(workstation["id"])
+            if box and (authorization := tickets.authorization(box, actor.sub, is_admin)):
+                workstation["ticket_execution"] = authorization
     return {
         **found,
         "me": actor.sub,
@@ -177,12 +188,11 @@ def agent_detail(session_id: str, request: Request) -> dict:
     actor = _actor(request)
     net = get_network()
     session = _call(net.session, actor, session_id)
-    from mira.registry.ticket_api import dispatcher
-
+    tickets = _ticket_metadata()
     return {
         **session,
         "messages": _call(net.sent_to, actor, session_id),
-        "ticket_assignment": _call(dispatcher).detail(session_id),
+        "ticket_assignment": tickets.detail(session_id) if tickets else None,
     }
 
 
