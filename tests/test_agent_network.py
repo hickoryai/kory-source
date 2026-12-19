@@ -284,8 +284,14 @@ def test_idle_recipient_gets_pushed_messages_and_again_after_reconnecting(source
         assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
 
 
+def _legacy_address_limit(monkeypatch, limit):
+    """Reproduce a pool filled before early cleanup, with only age-based pruning."""
+    monkeypatch.setattr(agent_network, "FREE_ADDRESS_TARGET", 0)
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", limit)
+
+
 def test_registration_and_reconnect_at_issued_address_cap(source, monkeypatch):
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    _legacy_address_limit(monkeypatch, 2)
     source.members.add("person-a@example.com")
     tok = source.token("agent", "agent-a", owner="person-a@example.com")
     sender = source.token("human", "person-a@example.com")
@@ -321,7 +327,8 @@ def test_registration_and_reconnect_at_issued_address_cap(source, monkeypatch):
     assert source.net._get_session(address) is not None
 
 
-def test_send_rechecks_explicit_sender_address_after_prune(source, monkeypatch):
+@pytest.mark.parametrize("pressure", [False, True])
+def test_send_rechecks_explicit_sender_address_after_prune(source, monkeypatch, pressure):
     tok = source.token("agent", "agent-a", owner="person-a@example.com")
     sender = register(source, tok)
     address = sender["session_id"]
@@ -333,7 +340,10 @@ def test_send_rechecks_explicit_sender_address_after_prune(source, monkeypatch):
 
     def prune_before_queue(*args):
         # Model another request pruning just before this send acquires the lock.
-        source.clock.now += 1
+        if pressure:
+            monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 101)
+        else:
+            source.clock.now += 1
         source.net.expire_stale()
         return queue(*args)
 
@@ -1050,7 +1060,7 @@ def test_retained_addresses_are_cleared_once_bounded_and_released(source, monkey
     assert source.net.db._conn.total_changes == before  # already cleared: nothing rewritten
 
     # A caller holds a bounded number of addresses; ones it holds still re-register.
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    _legacy_address_limit(monkeypatch, 2)
     register(source, tok, session_id="second")
     assert "too many session addresses" in source.err(
         tok, "register_agent_session", session_id="third"
@@ -1064,6 +1074,7 @@ def test_retained_addresses_are_cleared_once_bounded_and_released(source, monkey
     assert "held by another caller" in source.err(
         stranger, "register_agent_session", session_id="second"
     )
+    monkeypatch.setattr(agent_network, "FREE_ADDRESS_TARGET", 0)
     monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 100)
     issued = register(source, tok)
     assert issued["session_id"].startswith(agent_network.GENERATED_PREFIX)
@@ -1978,8 +1989,130 @@ def _addresses(src: Source, *, listed: int) -> int:
     )
 
 
+@pytest.mark.parametrize("free", [101, 100, 99, 0])
+def test_periodic_cleanup_stops_at_target(source, monkeypatch, free):
+    net = source.net
+    actor = Actor("agent", "worker", "model")
+    other = Actor("agent", "other", "model")
+    untouched = net.register(other, {})
+    net.close(other, untouched)
+    ended = []
+    for _ in range(104 - free):
+        reg = net.register(actor, {})
+        net.close(actor, reg)
+        ended.append(reg["session_id"])
+    # Make the lexically last address oldest. All other end times tie.
+    oldest = max(ended)
+    net.db.execute(
+        "UPDATE registry_agent_sessions SET ended_at = ended_at - 1 WHERE id = ?", (oldest,)
+    )
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 104)
+    ordered = [oldest, *sorted(set(ended) - {oldest})]
+    for _ in range(2):
+        source.clock.now += agent_network.PRUNE_INTERVAL_SECONDS
+        net.expire_stale()
+        assert [a for a in ordered if net._get_session(a)] == ordered[max(100 - free, 0) :]
+        assert net._get_session(untouched["session_id"])
+
+
+def test_concurrent_allocations_restore_capacity_after_using_slot_100(source, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    tok = source.token("agent", "worker")
+    ended = sorted(_fill_addresses(source, tok, 3))
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 103)
+    start = threading.Barrier(2)
+
+    def allocate():
+        start.wait(timeout=5)
+        return source.net.register(Actor("agent", "worker", "model"), {})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(allocate) for _ in range(2)]
+        assert len({future.result()["session_id"] for future in results}) == 2
+    assert _addresses(source, listed=0) == 3
+    assert [a for a in ended if source.net._get_session(a)] == ended[2:]
+    pinned = source.token("agent", "worker", session=ended[0])
+    assert "issued by the server" in source.err(pinned, "register_agent_session")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_renewal_recovers_exhausted_principal_without_moving_lease(source, monkeypatch, stream):
+    actor = Actor("agent", "worker", "model")
+    net = source.net
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 101)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(agent_network, "FREE_ADDRESS_TARGET", 0)
+        for _ in range(101):
+            net.close(actor, net.register(actor, {}))
+        listed = net.register(actor, {})
+    address = listed["session_id"]
+    assert listed["messaging"] == "unavailable"
+    monkeypatch.setattr(agent_network, "PRUNE_INTERVAL_SECONDS", 10)
+    source.clock.now += 11
+    if stream:
+        net.stream_poll(actor, address, listed["lease"], renew=False, exclude=[])
+        assert _addresses(source, listed=0) == 101
+        net.stream_poll(actor, address, listed["lease"], renew=True, exclude=[])
+    else:
+        net.renew(actor, {"session_id": address, "lease": listed["lease"]})
+    assert _addresses(source, listed=0) == 1
+    assert net.bound(actor, address, listed["lease"])["listed_only"]
+    moved = net.register(actor, {"session_id": address})
+    assert moved["messaging"] == "available"
+    assert net.register(actor, {"session_id": address})["session_id"] == moved["session_id"]
+    assert _addresses(source, listed=0) == 1
+
+
+def test_reconnect_wins_over_due_cleanup_and_full_pool_allocation(source, monkeypatch):
+    tok = source.token("agent", "worker")
+    ended = sorted(_fill_addresses(source, tok, 3))
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 3)
+    source.clock.now += agent_network.PRUNE_INTERVAL_SECONDS
+    resumed = register(source, tok, session_id=ended[0])
+    assert resumed["epoch"] == 2
+    assert _addresses(source, listed=0) == 1
+    source.ok(tok, "close_agent_session", session_id=ended[0], lease=resumed["lease"])
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    assert register(source, tok, session_id="chosen")["messaging"] == "available"
+    assert source.net._get_session(ended[0]) is None
+
+
+def test_pressure_preserves_message_endpoints_permanent_bindings_and_live_rows(source, monkeypatch):
+    tok = source.token("agent", "worker", owner="admin")
+    pinned = source.token("agent", "worker", owner="admin", session="pinned")
+    sender, recipient, live = (register(source, tok) for _ in range(3))
+    source.ok(
+        tok,
+        "send_agent_message",
+        from_session=sender["session_id"],
+        to=recipient["session_id"],
+        body="hello",
+    )
+    for reg in (
+        sender,
+        recipient,
+        register(source, pinned),
+        register(source, tok, session_id="chosen"),
+    ):
+        source.ok(tok, "close_agent_session", session_id=reg["session_id"], lease=reg["lease"])
+    [eligible] = _fill_addresses(source, tok, 1)
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 6)
+    assert register(source, tok)["messaging"] == "available"
+    assert source.net._get_session(eligible) is None
+    assert register(source, tok)["messaging"] == "unavailable"
+    for address in (
+        sender["session_id"],
+        recipient["session_id"],
+        live["session_id"],
+        "pinned",
+        "chosen",
+    ):
+        assert source.net._get_session(address)
+
+
 def test_at_the_address_limit_a_new_session_is_listed_without_a_mailbox(source, monkeypatch):
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    _legacy_address_limit(monkeypatch, 2)
     owner = "person-a@example.com"
     member = source.add_member(owner)
     admin = source.login("admin", ADMIN_PASSWORD)
@@ -2049,7 +2182,7 @@ def test_at_the_address_limit_a_new_session_is_listed_without_a_mailbox(source, 
 
 
 def test_a_listed_session_moves_to_a_real_address_once_one_is_free(source, monkeypatch):
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    _legacy_address_limit(monkeypatch, 2)
     tok = source.token("agent", "agent-a", owner="person-a@example.com")
     sender = source.token("human", "person-a@example.com")
     held = _fill_addresses(source, tok, 2)
@@ -2078,7 +2211,7 @@ def test_a_listed_session_moves_to_a_real_address_once_one_is_free(source, monke
 
 
 def test_an_unknown_listed_address_answers_ended_and_registers_afresh(source, monkeypatch):
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    _legacy_address_limit(monkeypatch, 1)
     tok = source.token("agent", "agent-a", owner="person-a@example.com")
     other = source.token("agent", "agent-b", owner="person-b@example.com")
     _fill_addresses(source, tok, 1)
@@ -2106,7 +2239,7 @@ def test_an_unknown_listed_address_answers_ended_and_registers_afresh(source, mo
 
 
 def test_listed_sessions_are_bounded_per_caller_oldest_ended_first(source, monkeypatch):
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    _legacy_address_limit(monkeypatch, 1)
     monkeypatch.setattr(agent_network, "MAX_LISTED_PER_PRINCIPAL", 2)
     tok = source.token("agent", "agent-a", owner="person-a@example.com")
     _fill_addresses(source, tok, 1)
@@ -2140,7 +2273,7 @@ def _free_slots(src: Source) -> None:
 
 
 def test_retrying_a_moved_listed_address_with_capacity_left_reuses_its_mailbox(source, monkeypatch):
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 2)
+    _legacy_address_limit(monkeypatch, 2)
     tok = source.token("agent", "agent-a", owner="person-a@example.com")
     _fill_addresses(source, tok, 2)
     listed = register(source, tok)
@@ -2163,7 +2296,7 @@ def test_retrying_a_moved_listed_address_with_capacity_left_reuses_its_mailbox(s
 
 
 def test_retrying_a_moved_listed_address_at_full_capacity_revives_no_listing(source, monkeypatch):
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    _legacy_address_limit(monkeypatch, 1)
     tok = source.token("agent", "agent-a", owner="person-a@example.com")
     viewer = source.token("human", "person-a@example.com")
     _fill_addresses(source, tok, 1)
@@ -2185,7 +2318,7 @@ def test_retrying_a_moved_listed_address_at_full_capacity_revives_no_listing(sou
 
 
 def test_only_a_permitted_sender_learns_that_a_session_has_no_mailbox(source, monkeypatch):
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    _legacy_address_limit(monkeypatch, 1)
     owner = "person-a@example.com"
     source.add_member(owner)
     tok = source.token("agent", "agent-a", owner=owner)
@@ -2218,7 +2351,7 @@ def test_only_a_permitted_sender_learns_that_a_session_has_no_mailbox(source, mo
 
 
 def test_a_token_pinned_to_a_moved_address_cannot_follow_it(source, monkeypatch):
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    _legacy_address_limit(monkeypatch, 1)
     owner = "person-a@example.com"
     tok = source.token("agent", "agent-a", owner=owner)
     _fill_addresses(source, tok, 1)
@@ -2244,7 +2377,7 @@ def test_a_token_pinned_to_a_moved_address_cannot_follow_it(source, monkeypatch)
 def test_a_token_pinned_to_the_successor_registers_it_and_never_loads_the_old_address(
     source, monkeypatch
 ):
-    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    _legacy_address_limit(monkeypatch, 1)
     owner = "person-a@example.com"
     tok = source.token("agent", "agent-a", owner=owner)
     _fill_addresses(source, tok, 1)

@@ -104,14 +104,26 @@ used for permissions is resolved again against the current accounts.
   Only the server can create a new address starting with `s-` (in any letter
   case); register without `session_id` to get one. While its row exists, the
   same principal can re-register it by passing it as `session_id` or through
-  a pinned `session` claim. An issued address becomes eligible for pruning
+  a pinned `session` claim. An issued address normally becomes eligible for pruning
   once its session has been ended for more than 90 days and no stored message
   names it as sender or recipient, even if a token pins it. Its principal can
-  still re-register it until the periodic prune deletes it. Once pruned,
+  still re-register it until cleanup deletes it. Once pruned,
   nobody can register it again, including with a pinned token. Retention never deletes
   an address the server did not issue, so a pinned or chosen address of any
   other form stays bound to its principal. A caller holds at most 10,000
-  addresses, including ended addresses still reserved. At capacity, a caller
+  addresses, including ended addresses still reserved. Each registration
+  without an ID can leave another reservation even after the session ends.
+- **Keeping 100 addresses free.** Registration accounts for the incoming
+  mailbox and periodic cleanup checks all principals after expiring sessions
+  and pruning old messages. Ordinary renewals and idle stream renewals also
+  trigger due cleanup. Below 100 free slots, cleanup releases the oldest
+  ended server-issued reservations first, breaking ties by address. It stops
+  at 100 free slots or when no eligible reservations remain. This can shorten
+  the 90-day window. Live sessions, permanent bindings and addresses named by
+  any stored message as sender or recipient remain protected. A reconnect
+  reuses an existing reservation before applying this capacity rule.
+  Renewal keeps the current address and lease, including for listed-only
+  sessions. At capacity, a caller
   can re-register any address it holds. A caller-chosen or pinned address
   needs a free slot, which pruning can provide once an issued address is
   eligible.

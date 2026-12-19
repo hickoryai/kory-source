@@ -74,13 +74,14 @@ RETENTION_SECONDS = 7 * 24 * 3600.0
 PRUNE_INTERVAL_SECONDS = 600.0
 # An address a caller chose (or a token pinned) stays bound to its principal for
 # good, so a saved destination never reaches someone else. An address the
-# server issued is recorded as such and deleted this long after its session
+# server issued is recorded as such and normally deleted this long after its session
 # ended. Issued addresses use GENERATED_PREFIX, which no caller or token can
 # claim in any letter case, so a deleted one can never be registered again. A principal holds at
 # most MAX_ADDRESSES_PER_PRINCIPAL addresses at a time.
 GENERATED_PREFIX = "s-"
 ADDRESS_RESERVATION_SECONDS = 90 * 24 * 3600.0
 MAX_ADDRESSES_PER_PRINCIPAL = 10_000
+FREE_ADDRESS_TARGET = 100
 # A caller at that limit who asks for a new issued address still gets listed:
 # the session registers without a mailbox, under LISTED_PREFIX (inside the
 # reserved namespace; never a hexadecimal issued address). It renews, streams,
@@ -452,7 +453,7 @@ class AgentNetwork:
 
     # ── housekeeping ──────────────────────────────────────────────────
 
-    def expire_stale(self) -> None:
+    def expire_stale(self, *, registering: str | None = None) -> None:
         """End sessions past their renewal deadline and expire undeliverable messages."""
         self.workstations.expire_stale()
         now = self.clock()
@@ -511,6 +512,39 @@ class AgentNetwork:
                     (now - ADDRESS_RESERVATION_SECONDS,),
                 )
 
+                # Registration handles its own principal after resolving any
+                # reconnect, so the address being resumed survives this sweep.
+                for principal, held in self.db.execute(
+                    "SELECT principal, COUNT(*) FROM registry_agent_sessions "
+                    "WHERE listed_only = 0 GROUP BY principal_key, principal "
+                    "HAVING COUNT(*) > ?",
+                    (MAX_ADDRESSES_PER_PRINCIPAL - FREE_ADDRESS_TARGET,),
+                ):
+                    if principal != registering:
+                        self._restore_capacity(principal, int(held))
+
+    def _restore_capacity(self, principal: str, held: int, *, incoming: int = 0) -> int:
+        """Under the network lock, return the remaining count after early pruning."""
+        shortfall = held + incoming + FREE_ADDRESS_TARGET - MAX_ADDRESSES_PER_PRINCIPAL
+        if shortfall <= 0 or not FREE_ADDRESS_TARGET:
+            return held
+        ended = self.db.execute(
+            "SELECT id FROM registry_agent_sessions WHERE principal_key = ? "
+            "AND principal = ? AND listed_only = 0 AND server_issued = 1 "
+            "AND status <> 'live' AND ended_at > 0 "
+            "AND id NOT IN (SELECT recipient_session FROM registry_agent_messages) "
+            "AND id NOT IN (SELECT sender_session FROM registry_agent_messages) "
+            "ORDER BY ended_at, id LIMIT ?",
+            (principal_key(principal), principal, shortfall),
+        )
+        if ended:
+            marks = ", ".join("?" * len(ended))
+            self.db.execute(
+                f"DELETE FROM registry_agent_sessions WHERE id IN ({marks})",
+                tuple(row[0] for row in ended),
+            )
+        return held - len(ended)
+
     # ── sessions ──────────────────────────────────────────────────────
 
     def _claimed_address(self, actor: Actor, requested: Any) -> str:
@@ -530,7 +564,6 @@ class AgentNetwork:
         Re-registering an address the same principal already holds (after a
         restart, a reconnect, or expiry) keeps one row and fences the old lease.
         """
-        self.expire_stale()
         requested = args.get("session_id")
         address = self._claimed_address(actor, requested)
         # Issued by the server just now: the only way a new address in the
@@ -542,6 +575,7 @@ class AgentNetwork:
         meta["client"] = meta["client"] or actor.client
         owner = self.person(actor)
         principal = session_principal(actor)
+        self.expire_stale(registering=principal)
         lease = secrets.token_urlsafe(32)
         from mira.registry.repository_scope import bind_endpoint, ownership_transaction
 
@@ -567,21 +601,27 @@ class AgentNetwork:
                 # A listed-only address reserves nothing and may have been
                 # deleted: the session registers again under a new address.
                 address, issued = self._new_address(), True
-            upgraded = None
-            if (
+            can_upgrade = (
                 row is not None
                 and int(row["listed_only"])
                 and not row["moved_to"]
                 and row["principal"] == principal
                 and not actor.session
-                and self._held(principal) < MAX_ADDRESSES_PER_PRINCIPAL
-            ):
+            )
+            # Include the prospective mailbox so crossing the threshold and
+            # making room at the hard limit both need just one ordered prune.
+            allocating = row is None or can_upgrade
+            held = self._held(principal)
+            if allocating:
+                held = self._restore_capacity(principal, held, incoming=1)
+            upgraded = None
+            if can_upgrade and held < MAX_ADDRESSES_PER_PRINCIPAL:
                 # An address came free: the session moves to a real one, and
                 # its start request follows it.
                 upgraded, row = row, None
                 address, issued = self._new_address(), True
             listed = bool(row and int(row["listed_only"]))
-            if row is None and issued and self._held(principal) >= MAX_ADDRESSES_PER_PRINCIPAL:
+            if row is None and issued and held >= MAX_ADDRESSES_PER_PRINCIPAL:
                 listed = True
                 address = f"{LISTED_PREFIX}{uuid.uuid4().hex}"
                 self._make_listed_room(principal)
@@ -615,7 +655,7 @@ class AgentNetwork:
                     "omit session_id for a new one"
                 )
             if row is None:
-                if not listed and self._held(principal) >= MAX_ADDRESSES_PER_PRINCIPAL:
+                if not listed and held >= MAX_ADDRESSES_PER_PRINCIPAL:
                     raise RegistryError(
                         "this caller holds too many session addresses; "
                         "register an address it already holds"
@@ -697,6 +737,8 @@ class AgentNetwork:
                     "moved_to = ? WHERE id = ?",
                     (now, address, old),
                 )
+            if not allocating:
+                self._restore_capacity(principal, held)
         # A connection holding the old lease must notice at once.
         self.notifier.notify(address)
         for old in replaced:
@@ -856,8 +898,9 @@ class AgentNetwork:
         Optionally renews, then returns up to a batch of queued messages not in
         ``exclude`` and the ids of every message still queued for the session.
         """
-        # No expire_stale() here: bound() and _deliver() compare deadlines
-        # themselves, and every stream tick would otherwise take the write lock twice.
+        # An idle stream may be the only traffic driving periodic pruning.
+        if renew and self.clock() - self._pruned_at >= PRUNE_INTERVAL_SECONDS:
+            self.expire_stale()
         with self._locked():
             row = self.bound(actor, session_id, lease)
             expires = self._extend(row) if renew else None
