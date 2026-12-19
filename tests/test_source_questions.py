@@ -903,7 +903,7 @@ async def test_a_slow_history_question_leaves_the_loop_free(reg, world, monkeypa
     assert lag < 0.2
 
 
-async def test_a_question_past_its_budget_is_insufficient_evidence(reg, world, monkeypatch):
+async def test_a_question_past_its_budget_is_insufficient_evidence(reg, world, monkeypatch, caplog):
     def stuck(self, *args, **kwargs):
         raise QuestionTimeout("graph")
 
@@ -911,6 +911,10 @@ async def test_a_question_past_its_budget_is_insufficient_evidence(reg, world, m
     out = await _explain(reg)
     assert out["verdict"] == "insufficient_evidence"
     assert "budget at graph" in out["limits"][0]
+    assert any(
+        msg.startswith("Source question timed out:") and msg.endswith(" at graph")
+        for msg in caplog.messages
+    )
 
 
 async def test_blocked_question_workers_do_not_delay_decision_reads(

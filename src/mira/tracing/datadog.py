@@ -65,11 +65,15 @@ SPAN_NAMES = frozenset(
         "mira.mcp.tool",
         "mira.registry.job_stage",
         "mira.registry.jobs",
+        "mira.registry.question_stage",
+        "mira.review.context",
         "mira.review.queue_wait",
         "mira.review.run",
         "mira.review_api.job",
         "mira.review_api.queue_wait",
         "mira.seat.work",
+        "mira.security.vuln_poll",
+        "mira.security.vuln_poll_stage",
         OTHER,
     }
 )

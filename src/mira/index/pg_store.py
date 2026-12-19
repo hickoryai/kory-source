@@ -1390,6 +1390,14 @@ class PgIndexStore(_StoreSharedMixin):
         )
         return [r[0] for r in rows]
 
+    def get_external_ref_paths(self, target: str) -> set[str]:
+        """Return candidate paths for this exact external ref target."""
+        rows = self._fetchall(
+            "SELECT DISTINCT file_path FROM external_refs WHERE owner=%s AND repo=%s AND target=%s",
+            (self._owner, self._repo, target),
+        )
+        return {row[0] for row in rows}
+
     def get_external_refs_by_target(self) -> dict[str, list[ExternalRef]]:
         rows = self._fetchall(
             "SELECT r.target, r.file_path, r.kind, r.description, f.path "

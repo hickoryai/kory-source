@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -186,6 +187,55 @@ class TestReviewEngine:
         # walkthrough + review via tool calling
         mock_llm.walkthrough.assert_called_once()
         mock_llm.review.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_review_snapshot_loads_index_on_worker(
+        self, mock_llm, mock_provider, sample_diff_text, monkeypatch, tmp_path
+    ):
+        from mira.index import context
+        from mira.index.store import FileSummary, IndexStore
+
+        monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.setattr("mira.dashboard.api._app_db", None)
+        info = mock_provider.get_pr_info.return_value
+        with_index = IndexStore.open(info.owner, info.repo)
+        path = parse_diff(sample_diff_text).files[0].path
+        with_index.upsert_summary(FileSummary(path=path, language="python", summary="Test index"))
+        with_index.close()
+
+        loop_thread = threading.get_ident()
+        threads = {}
+
+        def load_index(*args):
+            threads["index"] = threading.get_ident()
+            return context.load_code_context(*args)
+
+        def load_rules(_store):
+            threads["rules"] = threading.get_ident()
+            return ["Use the shared input validator."]
+
+        async def fetch(*_args):
+            threads["provider"] = threading.get_ident()
+            return "def example():\n    return True\n"
+
+        monkeypatch.setattr("mira.registry.review_context.load_code_context", load_index)
+        monkeypatch.setattr(IndexStore, "get_learned_rules_text", load_rules)
+        mock_provider.get_file_content.side_effect = fetch
+        config = MiraConfig()
+        config.review.code_context = True
+        config.review.agentic_tools = False
+        config.review.security_pass = False
+        config.review.dependency_overlap = False
+        config.review.self_critique = False
+        engine = ReviewEngine(config=config, llm=mock_llm, provider=mock_provider)
+
+        await engine.review_snapshot(info, sample_diff_text)
+
+        assert threads["index"] == threads["rules"] != loop_thread
+        assert threads["provider"] == loop_thread
+        assert engine._jit_needed is False
+        assert engine._index_was_empty is False
 
     @pytest.mark.asyncio
     async def test_review_pr(self, mock_llm: LLMProvider, mock_provider: AsyncMock):

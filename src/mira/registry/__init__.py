@@ -336,7 +336,7 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
         lag_task.cancel()
         rules_task.cancel()
         ticket_task.cancel()
-        await asyncio.gather(ticket_task, return_exceptions=True)
+        await asyncio.gather(lag_task, ticket_task, return_exceptions=True)
 
 
 async def _run_jobs(interval: float, initial_delay: float) -> None:

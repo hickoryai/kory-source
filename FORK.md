@@ -1116,3 +1116,18 @@ nothing while tracing is off:
 - `pyproject.toml`, `uv.lock`: `ddtrace==4.17.3` in the `serve` extra.
   Image installs resolve from wheel metadata. Reverify the native extension
   against the public image audit before changing the pin.
+
+## Review preparation and registry latency (HAI-16065)
+
+Review preparation reads index data and rules on a dedicated two-thread
+executor in `mira.registry.review_context`. The engine calls it before
+chunk review, and provider requests still run asynchronously on the request
+loop. The review looks up inbound cross-repository references for the reviewed
+repository and retains the existing prompt sample order.
+
+The engine's drift cap moves to 735 to account for removing the inline
+context and rule blocks. The index store and relationship resolver expose
+the review's scoped lookup. Vulnerability polling moves database work off the
+request loop and serializes poller write stages. The registry question stages
+and review preparation emit fixed-name spans, and the loop watchdog records a
+bounded stack sample without local values when a stall crosses the threshold.

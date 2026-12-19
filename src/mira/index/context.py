@@ -6,12 +6,13 @@ Now async with support for fetching real source code from the PR's head branch.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from mira.core.file_types import language_from_extension
 from mira.index.extract import extract_symbols, find_symbol_by_name
-from mira.index.store import IndexStore
+from mira.index.store import BlastRadiusEntry, DirectorySummary, FileSummary, IndexStore
 from mira.models import PRInfo
 from mira.providers.base import BaseProvider
 
@@ -71,19 +72,47 @@ async def build_code_context(
 
     Returns a formatted string ready to inject into the review prompt.
     """
-    char_budget = token_budget * _CHARS_PER_TOKEN
-    parts: list[str] = []
-    parts.append("## Codebase Context\n")
+    return await render_code_context(
+        load_code_context(changed_paths, store), token_budget, source_fetcher
+    )
 
-    # Rank changed files by inbound edge count so the most-depended-on files
-    # get priority in the token budget.
+
+@dataclass
+class CodeContextInputs:
+    changed_paths: list[str]
+    directories: dict[str, DirectorySummary]
+    summaries: dict[str, FileSummary]
+    imports: dict[str, FileSummary]
+    blast_radius: list[BlastRadiusEntry]
+
+
+def load_code_context(changed_paths: list[str], store: IndexStore) -> CodeContextInputs:
+    """Load the index inputs on the thread that owns the store."""
     try:
         edge_counts = store.get_inbound_edge_counts(changed_paths)
         changed_paths = sorted(changed_paths, key=lambda p: edge_counts.get(p, 0), reverse=True)
     except Exception:
         pass  # Fall through with original order
 
-    # Calculate tier budgets
+    parent_dirs = sorted({str(Path(p).parent) for p in changed_paths if str(Path(p).parent) != "."})
+    directories = store.get_directory_summaries(parent_dirs) if parent_dirs else {}
+    summaries = store.get_summaries(changed_paths)
+    import_paths = {path for summary in summaries.values() for path in summary.imports}
+    import_paths.difference_update(changed_paths)
+    imports = store.get_summaries(list(import_paths)) if import_paths else {}
+    return CodeContextInputs(
+        changed_paths, directories, summaries, imports, store.get_blast_radius(changed_paths)
+    )
+
+
+async def render_code_context(
+    inputs: CodeContextInputs, token_budget: int, source_fetcher: SourceFetcher | None
+) -> str:
+    """Format loaded inputs and fetch live source on the provider's event loop."""
+    changed_paths = inputs.changed_paths
+    char_budget = token_budget * _CHARS_PER_TOKEN
+    parts = ["## Codebase Context\n"]
+
     if source_fetcher:
         source_budget = int(char_budget * 0.60)
         summary_budget = int(char_budget * 0.30)
@@ -98,15 +127,12 @@ async def build_code_context(
 
     # 1. Directory summaries (10% budget)
     dir_parts: list[str] = []
-    parent_dirs = sorted({str(Path(p).parent) for p in changed_paths if str(Path(p).parent) != "."})
-    if parent_dirs:
-        dir_summaries = store.get_directory_summaries(parent_dirs)
-        if dir_summaries:
-            dir_parts.append("### Repository Structure")
-            for dir_path in sorted(dir_summaries):
-                ds = dir_summaries[dir_path]
-                dir_parts.append(f"- `{ds.path}/`: {ds.summary} ({ds.file_count} files)")
-            dir_parts.append("")
+    if inputs.directories:
+        dir_parts.append("### Repository Structure")
+        for dir_path in sorted(inputs.directories):
+            ds = inputs.directories[dir_path]
+            dir_parts.append(f"- `{ds.path}/`: {ds.summary} ({ds.file_count} files)")
+        dir_parts.append("")
 
     dir_text = "\n".join(dir_parts)
     if len(dir_text) > dir_budget:
@@ -117,13 +143,13 @@ async def build_code_context(
     if dir_text.strip():
         parts.append(dir_text)
 
+    blast_radius = inputs.blast_radius
+
     # 2. Real source code (60% budget, when source_fetcher available)
     if source_fetcher and source_budget > 0:
         source_parts: list[str] = []
         source_chars_used = 0
 
-        # Get blast radius to know which files + symbols are affected
-        blast_radius = store.get_blast_radius(changed_paths)
         blast_by_path = {e.path: e for e in blast_radius}
 
         # Fetch source for changed files, then blast radius ranked by
@@ -197,7 +223,7 @@ async def build_code_context(
 
     # 3. Changed files with full summary + symbol list (30% budget)
     summary_parts: list[str] = []
-    changed_summaries = store.get_summaries(changed_paths)
+    changed_summaries = inputs.summaries
     if changed_summaries:
         summary_parts.append("### Changed Files")
         for path in sorted(changed_summaries):
@@ -213,24 +239,15 @@ async def build_code_context(
         summary_parts.append("")
 
     # Related files (imported by changed files)
-    import_paths: set[str] = set()
-    for path in changed_paths:
-        changed_fs = changed_summaries.get(path)
-        if changed_fs:
-            import_paths.update(changed_fs.imports)
-    import_paths -= set(changed_paths)
-    import_paths -= files_with_source  # Dedup
-
-    if import_paths:
-        import_summaries = store.get_summaries(list(import_paths))
-        if import_summaries:
-            summary_parts.append("### Related Files (imported by changed files)")
-            for path in sorted(import_summaries):
-                fs = import_summaries[path]
-                summary_parts.append(f"- `{fs.path}`: {fs.summary}")
-                for sym in fs.symbols:
-                    summary_parts.append(f"  - `{sym.signature}`: {sym.description}")
-            summary_parts.append("")
+    related_paths = inputs.imports.keys() - files_with_source
+    if related_paths:
+        summary_parts.append("### Related Files (imported by changed files)")
+        for path in sorted(related_paths):
+            fs = inputs.imports[path]
+            summary_parts.append(f"- `{fs.path}`: {fs.summary}")
+            for sym in fs.symbols:
+                summary_parts.append(f"  - `{sym.signature}`: {sym.description}")
+        summary_parts.append("")
 
     summary_text = "\n".join(summary_parts)
     if len(summary_text) > summary_budget:
@@ -242,7 +259,6 @@ async def build_code_context(
         parts.append(summary_text)
 
     # 4. Blast radius (from remaining summary budget)
-    blast_radius = store.get_blast_radius(changed_paths)
     blast_parts: list[str] = []
     if blast_radius:
         blast_parts.append("### Blast Radius (code that depends on changed files)")
