@@ -4902,6 +4902,9 @@ class Registry:
             token = jev.key() if terms and promoted is None and not offset else ""
             broad = self._search_where("", **scope) if terms and (token or reused) else None
             public: list[dict] = []
+            if reused and broad is None:
+                # The cursor's search no longer has words or matches nothing in scope.
+                raise RegistryError("decision search results changed; restart without a cursor")
             if broad:
                 wide_where, wide_params, wide_order, _, _ = broad
                 # Reserve half the request for decisions with no shared vocabulary.

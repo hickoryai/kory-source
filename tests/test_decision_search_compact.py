@@ -569,3 +569,16 @@ def test_a_cursor_cannot_promote_a_record_outside_the_pool(reg, client, monkeypa
     forged = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
     result = tool(client, "search_decisions", {**args, "cursor": forged})
     assert result["isError"] is True
+
+
+def test_a_cursor_with_promotions_but_no_query_words_is_rejected(reg, client):
+    import base64
+
+    corpus.seed(reg, fillers=0)
+    first = ok(client, "search_decisions", {"limit": 1})
+    payload = json.loads(base64.urlsafe_b64decode(first["next_cursor"]))
+    payload["promoted"] = ["dec_notreal"]
+    forged = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    result = tool(client, "search_decisions", {"limit": 1, "cursor": forged})
+    assert result["isError"] is True
+    assert "restart without a cursor" in result["content"][0]["text"]
