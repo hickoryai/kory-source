@@ -12,6 +12,7 @@ import os
 import re
 import time
 from contextvars import ContextVar
+from dataclasses import replace
 from typing import Any
 
 from mira.auto_review.activity import record_posted_review
@@ -112,7 +113,7 @@ def is_transient_post_error(exc: BaseException) -> bool:
 
 
 async def find_posted_review(
-    provider: object, pr_info: PRInfo, head_sha: str, role: str, *, required: bool = False
+    provider: object, pr_info: PRInfo, marker: str, *, required: bool = False
 ) -> int | None:
     """Id of a review already on the pull request for this head and role.
 
@@ -123,7 +124,7 @@ async def find_posted_review(
         if required:
             raise RuntimeError("provider cannot verify the outcome of the previous review post")
         return None
-    found = await find(pr_info, review_preamble(head_sha, role))
+    found = await find(pr_info, marker)
     return int(found) if found else None
 
 
@@ -161,9 +162,23 @@ review_routing_context: ContextVar[ReviewerRouting | None] = ContextVar(
 )
 
 
-def _publish_options(head_sha: str, role: str, routing: dict[str, Any] | None) -> PublishOptions:
-    """The secondary reviewer's labels: head preamble, comment prefix, routing footer."""
+REQUIRED_CHECK_INCOMPLETE = "Required decision check incomplete: no verdict after retries"
+
+
+def _review_marker(head_sha: str, role: str, incomplete: bool) -> str:
     preamble = review_preamble(head_sha, role)
+    if incomplete:
+        preamble = preamble.removesuffix(f"Role: {role}") + (
+            f"Role: incomplete\n\n{REQUIRED_CHECK_INCOMPLETE}"
+        )
+    return preamble
+
+
+def _publish_options(
+    head_sha: str, role: str, routing: dict[str, Any] | None, *, incomplete: bool = False
+) -> PublishOptions:
+    """The secondary reviewer's labels: head preamble, comment prefix, routing footer."""
+    preamble = _review_marker(head_sha, role, incomplete)
     return PublishOptions(
         bot_name="kory-source",
         heading=preamble,
@@ -182,7 +197,20 @@ def render_secondary_review(
     diff_text: str | None = None,
 ) -> RenderedReview:
     """The exact review the secondary reviewer posts, through the shared renderer."""
-    return render_review(result, diff_text, _publish_options(head_sha, role, routing))
+    options = _publish_options(head_sha, role, routing, incomplete=result.required_check_incomplete)
+    if result.required_check_incomplete and result.walkthrough is not None:
+        result = replace(result, walkthrough=replace(result.walkthrough, confidence_score=None))
+    rendered = render_review(result, diff_text, options)
+    if not result.required_check_incomplete:
+        return rendered
+    # The ship waiter also reads ratings in free text, including the fallback body.
+    return replace(
+        rendered,
+        body=rendered.body.replace("Confidence: ", "Confidence "),
+        body_with_all_findings=rendered.body_with_all_findings.replace(
+            "Confidence: ", "Confidence "
+        ),
+    )
 
 
 def posted_confidence(
@@ -224,12 +252,14 @@ async def post_secondary_review(
     """
     if REVIEW_EVENT != "COMMENT":
         raise RuntimeError("secondary review event must stay COMMENT")
+    if rendered is None:
+        rendered = render_secondary_review(result, head_sha, role, routing, diff_text)
     published = await publish_review(
         provider,
         pr_info,
         result,
         diff_text,
-        _publish_options(head_sha, role, routing),
+        _publish_options(head_sha, role, routing, incomplete=result.required_check_incomplete),
         rendered=rendered,
     )
     if on_published is not None:
@@ -278,12 +308,17 @@ async def post_if_current(
     is marked ``post_failed``. Any other failure is marked ``post_failed``
     and re-raised. The request that records the post also records one
     dashboard review event; ``lines_changed`` is its diff size.
+
+    An incomplete required check uses the seat retry schedule unless there
+    are Blockers to publish. Those findings are labeled as incomplete.
     """
     existing = store.get(request_id)
     if existing is None:
         return None
     if existing.state == "posted" and existing.posted_review_id not in {"", "pending"}:
         return int(existing.posted_review_id or 0)
+    if lease_owner is not None and existing.lease_owner != lease_owner:
+        return None
     if not store.repository_allows(existing):
         store.mark_skipped(
             request_id,
@@ -300,6 +335,14 @@ async def post_if_current(
     role = existing.role or "opinion"
     # Rendered once: the posted body and the stored confidence come from it.
     rendered = render_secondary_review(result, head_sha, role, routing, diff_text)
+    if result.required_check_incomplete and not any(
+        comment.severity == Severity.BLOCKER for comment in result.comments
+    ):
+        retried = store.retry_seat_failure(existing, REQUIRED_CHECK_INCOMPLETE)
+        if retried and role == "gate" and store.repository_allows(existing):
+            await publish_gate_status(provider, pr_info, result, head_sha)
+        return None
+    marker = _review_marker(head_sha, role, result.required_check_incomplete)
     if not store.begin_post(
         request_id,
         result_json=dump_result(result),
@@ -308,7 +351,7 @@ async def post_if_current(
         return None
     try:
         adopted = await find_posted_review(
-            provider, pr_info, head_sha, role, required=bool(existing.verify_pending_post)
+            provider, pr_info, marker, required=bool(existing.verify_pending_post)
         )
     except Exception as exc:
         if existing.verify_pending_post or is_transient_post_error(exc):
@@ -370,7 +413,7 @@ async def post_if_current(
             raise
         # GitHub can create the review and still answer with a server error.
         try:
-            adopted = await find_posted_review(provider, pr_info, head_sha, role)
+            adopted = await find_posted_review(provider, pr_info, marker)
         except Exception:
             adopted = None
         if adopted:
@@ -539,7 +582,7 @@ def gate_status(
     if adopted_confidence and adopted_confidence <= BLOCKER_CEILING:
         return "failure", f"Posted review scored {adopted_confidence}/5"
     if required_check_incomplete:
-        return "error", "Required decision check incomplete: no verdict after retries"
+        return "error", REQUIRED_CHECK_INCOMPLETE
     return "success", f"0 blocker(s), {warnings} warning(s)" if warnings else "No blockers"
 
 

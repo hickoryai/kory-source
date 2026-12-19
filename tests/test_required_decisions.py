@@ -17,8 +17,9 @@ import pytest
 import yaml
 
 from mira.auto_review.poster import post_if_current, publish_gate_status, render_secondary_review
+from mira.auto_review.result_codec import dump_result
 from mira.auto_review.runner import build_trial_engine, execute_request
-from mira.auto_review.store import AutoReviewStore
+from mira.auto_review.store import SEAT_RETRY_EXHAUSTED_CODE, AutoReviewStore
 from mira.core.attention import attention_as_notes
 from mira.core.repository_checks import RULE_PACK_PATH
 from mira.core.review_finish import finish_review
@@ -516,22 +517,31 @@ def _two_required_and_a_blocker() -> ReviewResult:
 
 
 @pytest.mark.parametrize(
-    ("required", "failed_attempts", "violation", "status"),
+    ("required", "failed_attempts", "violation", "statuses_enabled", "status"),
     [
-        (True, 6, False, ("error", "Required decision check incomplete: no verdict after retries")),
-        (True, 0, True, ("failure", "1 blocker(s), 0 warning(s)")),
-        (False, 6, False, ("success", "No blockers")),
-        (True, 0, False, ("success", "No blockers")),
-        (True, 3, False, ("success", "No blockers")),
+        (
+            True,
+            6,
+            False,
+            True,
+            ("error", "Required decision check incomplete: no verdict after retries"),
+        ),
+        (True, 6, False, False, None),
+        (True, 0, True, True, ("failure", "1 blocker(s), 0 warning(s)")),
+        (False, 6, False, True, ("success", "No blockers")),
+        (True, 0, False, True, ("success", "No blockers")),
+        (True, 3, False, True, ("success", "No blockers")),
+        (True, 0, False, False, None),
     ],
 )
 async def test_repository_check_outcome_reaches_the_github_gate(
-    db, monkeypatch, required, failed_attempts, violation, status
+    db, monkeypatch, required, failed_attempts, violation, statuses_enabled, status
 ):
     from tests.test_review_api import FakeSeat
 
-    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1" if statuses_enabled else "0")
     monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.setattr("mira.auto_review.store.SEAT_RETRY_DELAYS", (0, 0))
     pr = _pr()
     snapshot = FrozenSnapshot(
         meta=PullMeta(
@@ -640,27 +650,86 @@ async def test_repository_check_outcome_reaches_the_github_gate(
 
     assert attempts == min(failed_attempts + 1, 6)
     assert seat.prompts
-    assert store.get(job.id).state == "posted"
-    assert github.statuses == [(HEAD, *status)]
+    final = store.get(job.id)
+    if required and failed_attempts == 6:
+        assert final.state == "queued"
+        assert final.seat_retry_count == 1
+        # With no review or inline comments there is neither a gate review nor a 5/5.
+        assert not github.reviews
+        assert github.last_review_id == 0
+    else:
+        assert final.state == "posted"
+        assert f"Reviewed head `{HEAD}`\nRole: gate" in github.reviews[900]
+    assert github.statuses == ([(HEAD, *status)] if status else [])
+    if required and failed_attempts == 6 and not statuses_enabled:
+        retry = store.claim_next("worker", lease_seconds=30, deadline_seconds=30)
+        assert retry is not None
+        await execute_request(
+            store, retry, AsyncMock(return_value=reader), engine_factory=engine_factory, poster=post
+        )
+        assert attempts == 7
+        assert store.get(job.id).state == "posted"
+        assert f"Reviewed head `{HEAD}`\nRole: gate" in github.reviews[900]
+        assert not github.statuses
 
 
-@pytest.mark.parametrize("adopted_score", [2, 5])
-async def test_adopted_gate_with_an_incomplete_required_check(db, monkeypatch, adopted_score):
-    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+async def test_incomplete_gate_retry_neither_adopts_a_passing_review_nor_reuses_its_result(
+    db, monkeypatch
+):
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "0")
+    monkeypatch.setattr("mira.auto_review.store.SEAT_RETRY_DELAYS", (0,))
+    store = AutoReviewStore(db)
     github = _GitHub()
-    github.reviews[900] = render_secondary_review(_result(score=adopted_score), HEAD, "gate").body
+    matching_review = render_secondary_review(_result(), HEAD, "gate").body
+    github.reviews[900] = matching_review
     github.find_review_with_marker = AsyncMock(return_value=900)
     result = _result()
     result.required_check_incomplete = True
 
+    store.enqueue(
+        platform="github",
+        owner=OWNER,
+        repo=REPO,
+        pr_number=NUMBER,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=1,
+        role="gate",
+        skill="review-gate",
+    )
+    job = store.claim_next("worker", lease_seconds=30, deadline_seconds=30)
+    assert store.begin_post(job.id, result_json=dump_result(result), lease_owner=job.lease_owner)
+    assert store.interrupt_expired(now=job.lease_expires_at + 1) == 1
+    job = store.claim_next("worker", lease_seconds=30, deadline_seconds=30)
+    assert job.retry_result_json
+    assert job.verify_pending_post
+
+    assert await post_if_current(store, job.id, github, _pr(), result, HEAD, diff_text=DIFF) is None
+    job = store.claim_next("worker", lease_seconds=30, deadline_seconds=30)
+    assert not job.retry_result_json
+    assert not job.verify_pending_post
+    assert await post_if_current(store, job.id, github, _pr(), result, HEAD, diff_text=DIFF) is None
+
+    final = store.get(job.id)
+    assert (final.state, final.error_code) == ("skipped", SEAT_RETRY_EXHAUSTED_CODE)
+    github.find_review_with_marker.assert_not_awaited()
+    assert github.reviews == {900: matching_review}
+    assert not github.statuses
+
+
+async def test_incomplete_blocker_review_can_adopt_its_own_comment(db, monkeypatch):
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    github = _GitHub()
+    result = _result(_finding())
+    result.required_check_incomplete = True
+    github.reviews[900] = render_secondary_review(result, HEAD, "gate", diff_text=DIFF).body
+    github.find_review_with_marker = AsyncMock(
+        side_effect=lambda pr, marker: 900 if marker in github.reviews[900] else None
+    )
+
     assert await _post(AutoReviewStore(db), github, result) == 900
     assert github.last_review_id == 0
-    expected = (
-        ("failure", "Posted review scored 2/5")
-        if adopted_score == 2
-        else ("error", "Required decision check incomplete: no verdict after retries")
-    )
-    assert github.statuses == [(HEAD, *expected)]
+    assert github.statuses == [(HEAD, "failure", "1 blocker(s), 0 warning(s)")]
 
 
 async def test_t11_one_publish_route_records_each_required_finding(
@@ -690,8 +759,16 @@ async def test_t6_a_live_owner_decision_resolves_that_finding_for_that_head(
     github = _GitHub()
     result = _result(_finding())
     result.required_check_incomplete = incomplete
+    if incomplete:
+        result.summary = "The seat reported Confidence: 5/5 before the required check."
     await _post(store, github, result)
     assert github.statuses == [(HEAD, "failure", "1 blocker(s), 0 warning(s)")]
+    if incomplete:
+        assert f"Reviewed head `{HEAD}`\nRole: incomplete" in github.reviews[900]
+        assert "Confidence: 5/5" not in github.reviews[900]
+        assert "Confidence: 5/5" not in github.rendered.body_with_all_findings
+        assert _gate_counts_it(github.rendered.inline[0].body)
+        assert "Role: gate" not in github.rendered.inline[0].body
     seat = _Seat([_approved()])
     handled = await rd.handle_thread_reply(
         store,
