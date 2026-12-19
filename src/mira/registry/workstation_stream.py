@@ -54,7 +54,7 @@ from anyio import CancelScope
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from mira.registry.agent_network import get_network
-from mira.registry.auth import AuthError, verify_header
+from mira.registry.auth import AuthError, verify_workstation_header
 from mira.registry.model import RegistryError
 from mira.registry.workstations import (
     CHECKIN_INTERVAL_SECONDS,
@@ -97,16 +97,14 @@ def _echo(value: Any) -> str | None:
 
 @router.websocket(STREAM_PATH)
 async def workstation_stream(ws: WebSocket) -> None:
+    workstation_id = ws.headers.get(WORKSTATION_HEADER, "").strip()
     try:
-        # No allow_receive_only: a receive-only token is refused here.
-        actor, claims = verify_header(ws.headers.get("authorization", ""))
+        actor, claims = verify_workstation_header(
+            ws.headers.get("authorization", ""), workstation_id
+        )
     except AuthError:
         await ws.close(code=1008)  # refused before accept: the handshake gets 403
         return
-    if "repos" in claims:
-        await ws.close(code=1008)
-        return
-    workstation_id = ws.headers.get(WORKSTATION_HEADER, "").strip()
     secret = ws.headers.get(SECRET_HEADER, "").strip()
     service = get_network().workstations
     token_exp = float(claims.get("exp") or 0)

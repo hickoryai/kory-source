@@ -11,13 +11,17 @@ import logging
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from starlette.websockets import WebSocketDisconnect
 
 from mira.registry import set_registry, workstation_stream, workstations
-from mira.registry.auth import STREAM_AUDIENCE
+from mira.registry.auth import STREAM_AUDIENCE, WORKSTATION_STREAM_AUDIENCE
 from mira.registry.workstations import (
     ASSOCIATION_TTL_SECONDS,
     INACTIVE_AFTER_SECONDS,
@@ -63,6 +67,35 @@ def source(tmp_path, monkeypatch):
 
 def box_token(src: Source, owner: str = OWNER, sub: str = "relay-1") -> str:
     return src.token("agent", sub, owner=owner)
+
+
+@pytest.fixture(scope="module")
+def gateway_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture
+def workstation_token(gateway_key, monkeypatch):
+    public_key = gateway_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    monkeypatch.setenv("REGISTRY_JWT_PUBLIC_KEY", public_key.decode())
+
+    def issue(box, **overrides):
+        now = int(time.time())
+        claims = {
+            "kind": "agent",
+            "sub": "relay-1",
+            "model": "example-model-1",
+            "owner": OWNER,
+            "iat": now,
+            "exp": now + 300,
+            "aud": WORKSTATION_STREAM_AUDIENCE,
+            "workstation": box["workstation_id"],
+        }
+        return jwt.encode({**claims, **overrides}, gateway_key, algorithm="RS256")
+
+    return issue
 
 
 def box_tool(src: Source, tok: str, arguments: dict) -> dict:
@@ -297,6 +330,159 @@ def test_another_organization_knows_neither_the_token_nor_the_workstation(tmp_pa
         set_registry(None)
 
 
+def test_workstation_token_cannot_displace_a_connection_for_another_box(
+    source, people, workstation_token
+):
+    tok = box_token(source)
+    first = register_box(source, tok)
+    second = register_box(source, tok, name="second")
+    with open_box(source, workstation_token(second), second) as current:
+        connection = ready(current)["connection_id"]
+        checkin(current)
+        request = submit(people["owner"], second).json()
+        frames_until(current, "start_request")
+
+        with (
+            pytest.raises(WebSocketDisconnect) as closed,
+            open_box(source, workstation_token(first), second),
+        ):
+            pytest.fail("a token for a different workstation completed the handshake")
+        assert closed.value.code == 1008
+
+        for bad_token, secret in (
+            (workstation_token(second), "wrong-secret"),
+            (workstation_token(second, owner=OTHER), second["secret"]),
+        ):
+            with open_box(source, bad_token, second, secret) as refused:
+                assert refused.receive_json()["type"] == "error"
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    refused.receive_json()
+                assert closed.value.code == workstation_stream.CLOSE_FORBIDDEN
+
+        assert source.net.workstations._get(second["workstation_id"])["connection_id"] == connection
+        assert start_status(people["owner"], request["id"]).json()["status"] == "pending"
+        assert claim(current, request["id"])["ok"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"aud": [WORKSTATION_STREAM_AUDIENCE]},
+        {"aud": [WORKSTATION_STREAM_AUDIENCE, STREAM_AUDIENCE]},
+        {"aud": ""},
+        {"aud": None},
+        {"workstation": None},
+        {"workstation": ["w-" + "a" * 32]},
+        {"owner": None},
+        {"owner": " "},
+        {"owner": ["owner@example.com"]},
+        {"kind": "human"},
+        {"model": None},
+        {"model": ["example-model-1"]},
+        {"repos": []},
+        {"session": ""},
+        {"gateway_proof": None},
+        {"decision_evidence_sha256": None},
+        {"exp": []},
+        {"exp": 0},
+    ],
+)
+def test_invalid_workstation_tokens_fail_the_handshake(source, workstation_token, overrides):
+    box = register_box(source, box_token(source))
+    with (
+        pytest.raises(WebSocketDisconnect) as closed,
+        open_box(source, workstation_token(box, **overrides), box),
+    ):
+        pytest.fail("an invalid workstation token completed the handshake")
+    assert closed.value.code == 1008
+
+
+def test_workstation_token_requires_the_configured_signing_key(
+    source, workstation_token, monkeypatch
+):
+    box = register_box(source, box_token(source))
+    token = workstation_token(box)
+    foreign_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = foreign_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    monkeypatch.setenv("REGISTRY_JWT_PUBLIC_KEY", public_key.decode())
+    with pytest.raises(WebSocketDisconnect) as closed, open_box(source, token, box):
+        pytest.fail("a token signed by another organization's key completed the handshake")
+    assert closed.value.code == 1008
+
+
+def test_workstation_stream_expires_and_reconnects_with_a_fresh_token(
+    source, workstation_token, monkeypatch
+):
+    box = register_box(source, box_token(source))
+    expires_at = int(time.time()) + 60
+    token = workstation_token(box, exp=expires_at)
+    with open_box(source, token, box) as ws:
+        original = ready(ws)["connection_id"]
+        checkin(ws)
+        with monkeypatch.context() as clock:
+            clock.setattr(
+                workstation_stream,
+                "time",
+                SimpleNamespace(time=lambda: expires_at, monotonic=time.monotonic),
+            )
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_json()
+            assert closed.value.code == workstation_stream.CLOSE_TOKEN_EXPIRED
+    with open_box(source, workstation_token(box), box) as ws:
+        opened = ready(ws)
+        assert opened["workstation_id"] == box["workstation_id"]
+        assert opened["connection_id"] != original
+        checkin(ws)
+
+
+def test_workstation_token_cannot_use_mcp_messaging_merge_or_browser_starts(
+    source, workstation_token
+):
+    ordinary = box_token(source)
+    box = register_box(source, ordinary)
+    agent = register(source, ordinary, session_id="agent-1")
+    token = workstation_token(box)
+    headers = {"Authorization": f"Bearer {token}"}
+    reply = source.client.post(
+        "/mcp",
+        headers=headers,
+        json=[
+            {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": tool}}
+            for i, tool in enumerate(
+                (
+                    "register_workstation",
+                    "register_agent_session",
+                    "send_agent_message",
+                    "receive_agent_messages",
+                    "ack_agent_message",
+                )
+            )
+        ],
+    )
+    assert reply.status_code == 401
+    with (
+        pytest.raises(WebSocketDisconnect) as closed,
+        source.stream(token, "agent-1", agent["lease"]),
+    ):
+        pytest.fail("a workstation token opened the agent stream")
+    assert closed.value.code == 1008
+    reply = source.client.post("/api/registry/observe-merge", headers=headers, json={"repo": REPO})
+    assert reply.status_code == 401
+
+    with open_box(source, token, box) as ws:
+        ready(ws)
+        checkin(ws)
+        reply = source.client.post(
+            f"/api/registry/workstations/{box['workstation_id']}/starts",
+            headers=headers,
+            json={"repository": REPO, "message": PROMPT, "request_id": "ui-1"},
+        )
+        assert reply.status_code == 401
+    assert events(source) == []
+
+
 # ── presence ────────────────────────────────────────────────────────────
 
 
@@ -450,13 +636,16 @@ def test_only_a_valid_association_groups_a_session_under_a_workstation(source, p
 # ── start requests ──────────────────────────────────────────────────────
 
 
-def test_an_owner_starts_a_session_and_the_prompt_is_never_logged(source, people, caplog):
+@pytest.mark.parametrize("scoped", [False, True], ids=["ordinary", "workstation-only"])
+def test_an_owner_starts_a_session_and_the_prompt_is_never_logged(
+    source, people, caplog, workstation_token, scoped
+):
     tok = box_token(source)
     box = register_box(source, tok)
     wid = box["workstation_id"]
     agent = source.token("agent", "agent-1", owner=OWNER)
     caplog.set_level(logging.DEBUG)
-    with open_box(source, tok, box) as ws:
+    with open_box(source, workstation_token(box) if scoped else tok, box) as ws:
         association = ready(ws)["association"]["token"]
         checkin(ws, capacity={"free": 2, "total": 4})
         mine = boxes(people["owner"])[wid]

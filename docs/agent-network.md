@@ -331,9 +331,23 @@ X-Kory-Workstation: <workstation_id>
 X-Kory-Workstation-Secret: <secret>
 ```
 
-A handshake without a valid ordinary token is refused (HTTP 403). The
-workstation has one live connection: a newer one replaces the older. Frames
-are JSON text, at most 256 KiB.
+The stream accepts an ordinary registry JWT or a short-lived, workstation-only
+JWT. The latter must have the string audience `kory-source:workstation-stream`,
+agent identity claims (`kind`, `sub`, `model` and `owner`), an expiration
+(`exp`), and a signed `workstation` claim equal to `X-Kory-Workstation`.
+It may also carry `iat`, `nbf` and `client`. It has no session or repository
+scope, gateway proof, or decision evidence. Use an ordinary token for MCP
+registration and the existing agent credentials for messaging.
+
+Invalid JWTs are refused during the handshake (HTTP 403). Both credential
+types require the registered workstation secret and matching owner. A
+workstation has one live connection. A successful new connection replaces the
+older one. On expiry, open a new connection with a fresh token. Frames are JSON
+text, at most 256 KiB.
+
+Deploy Source support before switching workstation clients to the scoped
+credential. Earlier Source versions refuse its audience. Existing clients
+can continue to use ordinary tokens during the rollout.
 
 Server frames:
 
