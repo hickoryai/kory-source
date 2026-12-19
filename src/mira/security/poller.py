@@ -331,27 +331,24 @@ async def _poll_repo(
     with datadog.span(STAGE_SPAN, resource="query", tags={"mira.stage": "query"}):
         results = await query_batch(queries)
 
-    def persist() -> dict[str, int] | None:
-        # Re-check after the OSV round trip: a repository disabled (or
-        # disabled and re-enabled) meanwhile must not receive the results.
-        if not repository_work_allowed(repo_key, started_at=started):
-            return None
+    def persist() -> tuple[str, dict[str, int]]:
         severity_counts: dict[str, int] = defaultdict(int)
         for r in deduped:
             if not osv_ecosystem(r["kind"]):
                 continue
             vuln_dicts = _vuln_dicts(results.get((r["kind"], r["name"], r["version"]), []))
+            # A control change can arrive while the worker writes a package.
+            # Compare against the original start even if the repo is enabled again.
+            if not repository_work_allowed(repo_key, started_at=started):
+                return "disabled", dict(severity_counts)
             store.replace_vulnerabilities_for_package(
                 r["name"], r["kind"], r["version"], vuln_dicts
             )
             for v in vuln_dicts:
                 severity_counts[v["severity"]] += 1
-        return dict(severity_counts)
+        return ("found" if severity_counts else "clean"), dict(severity_counts)
 
-    counts = await _stage("persist", persist)
-    if counts is None:
-        return "disabled", {}
-    return ("found" if counts else "clean"), counts
+    return await _stage("persist", persist)
 
 
 def _chunk(items: Iterable, size: int) -> list[list]:

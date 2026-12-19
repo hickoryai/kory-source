@@ -26,6 +26,7 @@ class FakeControls:
         self.events = events
         self.disabled: set[RepositoryKey] = set()
         self.listing_disabled: set[RepositoryKey] = set()
+        self.changed_at: dict[RepositoryKey, float] = {}
 
     def repository_controls(self) -> dict[RepositoryKey, RepositoryControl]:
         self.events.append(("controls", threading.get_ident()))
@@ -33,7 +34,9 @@ class FakeControls:
 
     def repository_control(self, key: RepositoryKey) -> RepositoryControl:
         self.events.append(("control", key.slug, threading.get_ident()))
-        return RepositoryControl(enabled=key not in self.disabled)
+        return RepositoryControl(
+            enabled=key not in self.disabled, changed_at=self.changed_at.get(key, 0)
+        )
 
 
 class Package:
@@ -237,6 +240,7 @@ async def test_repo_uses_one_store_and_keeps_order(env):
         "query",
         "control",
         "replace",
+        "control",
         "replace",
     ]
 
@@ -350,6 +354,40 @@ async def test_repo_disabled_during_query_persists_nothing(env):
 
     assert await poller.poll_repo("o", "r") == {}
     assert "replace" not in _kinds(env["events"])
+
+
+@pytest.mark.parametrize("reenable", [False, True], ids=["disable", "disable-reenable"])
+async def test_repo_control_change_after_first_write_stops_scan(env, monkeypatch, reenable):
+    from mira.index import pg_store
+
+    env["packages"][("o", "r")] = [Package("one", "1.0.0"), Package("two", "2.0.0")]
+    controls = env["controls"]
+    key = RepositoryKey("github", "o", "r")
+    loop = asyncio.get_running_loop()
+    replace = pg_store.PgIndexStore.replace_vulnerabilities_for_package
+
+    async def change_control() -> None:
+        controls.disabled.add(key)
+        controls.changed_at[key] = 11.0
+        if reenable:
+            controls.disabled.remove(key)
+            controls.changed_at[key] = 12.0
+
+    def replace_and_change_control(store, name, ecosystem, version, vulns):
+        assert threading.get_ident() != env["loop_thread"]
+        count = replace(store, name, ecosystem, version, vulns)
+        if name == "one":
+            asyncio.run_coroutine_threadsafe(change_control(), loop).result(timeout=5)
+        return count
+
+    monkeypatch.setattr(
+        pg_store.PgIndexStore, "replace_vulnerabilities_for_package", replace_and_change_control
+    )
+
+    counts = await poller.poll_repo("o", "r", queued_at=10.0)
+
+    assert [e[2] for e in env["events"] if e[0] == "replace"] == ["one"]
+    assert counts == {"high": 1}
 
 
 async def test_repo_with_no_packages_skips_prune_and_query(env):
