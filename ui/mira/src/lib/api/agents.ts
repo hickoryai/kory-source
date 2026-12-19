@@ -28,6 +28,11 @@ export interface AgentSession {
   registered_at: number
   renewed_at: number
   expires_at: number
+  // "unavailable" for a session listed without a mailbox: nobody can message
+  // it, and messaging_reason says why. Only a viewer allowed to message the
+  // session learns this; anyone else gets "not_permitted".
+  messaging: "available" | "unavailable" | "not_permitted"
+  messaging_reason: string
   can_message: boolean
 }
 

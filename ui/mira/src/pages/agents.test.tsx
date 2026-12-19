@@ -55,6 +55,8 @@ function session(fields: Partial<AgentSession>): AgentSession {
     registered_at: NOW,
     renewed_at: NOW,
     expires_at: NOW + 90,
+    messaging: "available",
+    messaging_reason: "",
     can_message: true,
     ...fields,
   }
@@ -1078,6 +1080,53 @@ describe("AgentsPage", () => {
       "first message was not delivered"
     )
     expect(screen.getByTestId("where").textContent).toBe("/agents/s-new")
+  })
+
+  it("marks a session without a mailbox and turns its composer off with the reason", async () => {
+    const reason =
+      "this session is listed but cannot receive messages: its owner's account has no free address"
+    const listed = session({
+      id: "s-listed-1",
+      task: "Still working",
+      workstation_id: "w-mine",
+      messaging: "unavailable",
+      messaging_reason: reason,
+      can_message: false,
+    })
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE], items: [listed] })
+    )
+    vi.spyOn(agentsApi, "getAgent").mockResolvedValue({
+      ...listed,
+      access: "owner",
+      messages: [],
+    } as AgentDetail)
+    const send = vi.spyOn(agentsApi, "sendAgentMessage")
+    page()
+    const row = (await screen.findByText("Still working")).closest("button")!
+    expect(within(row).getByText("Can't receive messages")).toBeTruthy()
+    fireEvent.click(row)
+    const dialog = await screen.findByRole("dialog", { name: "Still working" })
+    await waitFor(() =>
+      expect(within(dialog).getByText("Can't receive messages")).toBeTruthy()
+    )
+    expect(
+      within(dialog).getByText(
+        "This session is listed but cannot receive messages: its owner's account has no free address."
+      )
+    ).toBeTruthy()
+    expect(
+      (within(dialog).getByLabelText("Message to agent") as HTMLTextAreaElement)
+        .disabled
+    ).toBe(true)
+    expect(
+      (
+        within(dialog).getByRole("button", {
+          name: "Send message",
+        }) as HTMLButtonElement
+      ).disabled
+    ).toBe(true)
+    expect(send).not.toHaveBeenCalled()
   })
 
   it("opens an agent in a dialog from a row or a direct link, and Escape returns", async () => {
