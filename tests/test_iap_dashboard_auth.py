@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import jwt
 import pytest
@@ -19,6 +20,7 @@ from mira.dashboard import db as db_module
 from mira.dashboard import iap_auth
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase
+from mira.registry import ticket_api
 from tests.server_db import BACKENDS, app_database
 
 ORIGIN = "https://source.example.com"
@@ -250,6 +252,46 @@ def test_machine_routes_and_assets_keep_their_own_authentication(iap_client):
     assert iap_client.post("/api/registry/token").status_code == 200
     bearer = iap_client.get("/api/auth/me", headers={"Authorization": "Bearer unused"})
     assert bearer.json() == {"error": "Bearer tokens are for /api/reviews only"}
+
+
+def test_ticket_dispatch_keeps_machine_auth_in_iap_mode(iap_client, signing_key, monkeypatch):
+    iap_client.app.include_router(ticket_api.router)
+    monkeypatch.setenv("KORY_SOURCE_TICKET_INTAKE_TOKEN", "intake-fixture")
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "worker-fixture")
+    dispatcher = Mock()
+    dispatcher.intake.return_value = {"status": "disabled"}
+    dispatcher.poll.return_value = {"offers": []}
+    monkeypatch.setattr(ticket_api, "dispatcher", lambda: dispatcher)
+
+    intake_headers = {"Authorization": "Bearer intake-fixture"}
+    worker_headers = {"Authorization": "Bearer worker-fixture"}
+    iap_headers = {HEADER: assertion(signing_key)}
+    payload = {
+        "repository": "example/demo",
+        "issue_id": "00000000-0000-0000-0000-000000000001",
+        "legacy_started": False,
+    }
+    intake = ticket_api.INTAKE_PATH
+    worker = ticket_api.WORKER_PATH
+    assert iap_client.post(intake, json=payload, headers=iap_headers).status_code == 401
+    assert iap_client.post(intake, json=payload, headers=worker_headers).status_code == 401
+    assert iap_client.post(intake, json=payload, headers=intake_headers).json() == {
+        "status": "disabled"
+    }
+    dispatcher.intake.assert_called_once_with(
+        payload["repository"], payload["issue_id"], legacy_started=False
+    )
+
+    network = Mock()
+    network.workstations.verified_workstation.side_effect = {"association": "workstation"}.get
+    monkeypatch.setattr(ticket_api, "get_network", lambda: network)
+    assert iap_client.get(worker, headers=iap_headers).status_code == 401
+    assert iap_client.get(worker, headers=intake_headers).status_code == 401
+    assert iap_client.get(worker, headers=worker_headers).status_code == 403
+    worker_headers["X-Kory-Source-Workstation-Association"] = "association"
+    assert iap_client.get(worker, headers=worker_headers).json() == {"offers": []}
+    dispatcher.poll.assert_called_once_with("workstation")
+    assert iap_client.get("/api/auth/me", headers=worker_headers).status_code == 401
 
 
 def test_existing_google_account_is_reused_and_conflicts_refused(iap_client, db, signing_key):

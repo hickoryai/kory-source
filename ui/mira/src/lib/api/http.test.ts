@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { apiFetch, fetchJson, loadAuthConfig, navigation, postJson, resetAuthConfig } from "./http"
+import { reposApi } from "./repos"
+import type { RepoListItem } from "./types"
 
 type Reply = { status: number; body?: unknown }
 
@@ -84,5 +86,44 @@ describe("loadAuthConfig", () => {
     expect(await loadAuthConfig()).toEqual({ provider: "unavailable", configured: false })
     await loadAuthConfig()
     expect(calls).toHaveLength(2)
+  })
+})
+
+describe("setRepoEnabled", () => {
+  const repo: RepoListItem = {
+    owner: "example/group name",
+    repo: "demo#repo",
+    platform: "gitlab",
+    enabled: true,
+    status: "indexed",
+    index_mode: "full",
+    file_count: 0,
+    file_count_estimate: 0,
+    installation_id: 0,
+    error: "",
+    last_indexed: null,
+  }
+
+  it("reloads after IAP expiry without replaying the repository mutation", async () => {
+    const calls = serve(IAP, { status: 401, body: { detail: "Sign-in expired" } })
+    await expect(reposApi.setRepoEnabled(repo, false)).rejects.toThrow("Sign-in expired")
+    await settle()
+
+    expect(navigation.reload).toHaveBeenCalledTimes(1)
+    const mutations = calls.filter((call) => call.init.method === "PUT")
+    expect(mutations).toHaveLength(1)
+    const [{ url, init }] = mutations
+    expect(url).toMatch(/\/api\/repos\/example\/group%20name\/demo%23repo\/enabled$/)
+    expect(init.credentials).toBe("include")
+    expect(init.body).toBe(JSON.stringify({ platform: "gitlab", enabled: false }))
+    const headers = new Headers(init.headers)
+    expect(headers.get("Content-Type")).toBe("application/json")
+    expect(headers.get("X-Requested-With")).toBe("XMLHttpRequest")
+  })
+
+  it("preserves structured errors from the repository endpoint", async () => {
+    serve(IAP, { status: 409, body: { detail: { message: "Repository update rejected" } } })
+    await expect(reposApi.setRepoEnabled(repo, false)).rejects.toThrow("Repository update rejected")
+    expect(navigation.reload).not.toHaveBeenCalled()
   })
 })
