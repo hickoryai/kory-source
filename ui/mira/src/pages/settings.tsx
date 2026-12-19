@@ -329,6 +329,8 @@ export function SettingsPage() {
         </p>
       </div>
 
+      {section === "models" && <JevSettings />}
+
       {section === "models" && (
         <Card>
           <CardHeader>
@@ -572,5 +574,111 @@ export function SettingsPage() {
         </Card>
       )}
     </div>
+  )
+}
+
+function JevSettings() {
+  const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [key, setKey] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const [notice, setNotice] = useState("")
+
+  useEffect(() => {
+    api
+      .getJev()
+      .then(({ enabled }) => setEnabled(enabled))
+      .catch(() => setError("Could not load Jev settings. Check admin access."))
+  }, [])
+
+  async function save(value: string | null) {
+    setBusy(true)
+    setError("")
+    setNotice("")
+    try {
+      const result = await api.saveJev(value)
+      setEnabled(result.enabled)
+      setKey("")
+      setNotice(
+        result.enabled
+          ? "Key verified and saved."
+          : "Jev disabled and key removed."
+      )
+    } catch (err) {
+      const message = err instanceof Error ? err.message : ""
+      if (message.startsWith("API error 400:")) {
+        setError("Check the TypeSafe API key and its permissions, then retry.")
+      } else if (message.startsWith("API error 409:")) {
+        setError("Another Jev update is in progress. Try again shortly.")
+      } else if (message.startsWith("API error 500:")) {
+        setError("Check write permissions on the server’s index directory.")
+      } else if (message.startsWith("API error 502:")) {
+        setError("Could not verify the key with TypeSafe. Try again later.")
+      } else {
+        setError("Could not save Jev settings. Check admin access and retry.")
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Jev decision screening</CardTitle>
+        <CardDescription>
+          When enabled, Kory sends search queries and excerpts of eligible
+          decisions to TypeSafe for ranking and conflict screening. The existing
+          reviewer makes the final judgment. Disabling Jev removes the saved
+          key.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {enabled !== null && (
+          <>
+            <p className="text-sm font-medium">
+              Jev is {enabled ? "on" : "off"}
+            </p>
+            <label htmlFor="jev-key" className="text-sm">
+              {enabled ? "Replace TypeSafe API key" : "TypeSafe API key"}
+            </label>
+            <Input
+              id="jev-key"
+              type="password"
+              autoComplete="new-password"
+              disabled={busy}
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+            />
+            <div className="flex flex-wrap gap-2">
+              <Button
+                disabled={busy || !key.trim()}
+                onClick={() => save(key.trim())}
+              >
+                {busy && <Loader2 className="animate-spin" />}
+                {enabled ? "Verify and replace key" : "Verify and enable Jev"}
+              </Button>
+              {enabled && (
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => save(null)}
+                >
+                  Disable Jev
+                </Button>
+              )}
+            </div>
+          </>
+        )}
+        {error && (
+          <p className="text-sm text-destructive" role="alert">
+            {error}
+          </p>
+        )}
+        <p className="text-sm text-muted-foreground" role="status">
+          {notice}
+        </p>
+      </CardContent>
+    </Card>
   )
 }

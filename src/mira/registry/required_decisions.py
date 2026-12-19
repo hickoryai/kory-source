@@ -1158,7 +1158,7 @@ async def _publish_review_body(
     return confirmed
 
 
-def _current_gate_rows(store: Any, pr_info: Any, head_sha: str) -> list[Any]:
+def _current_gate_rows(store: Any, pr_info: Any, head_sha: str, request: Any) -> list[Any]:
     """The gate rows of the head's current gate review, the one its request posted."""
     rows = [
         r
@@ -1169,9 +1169,6 @@ def _current_gate_rows(store: Any, pr_info: Any, head_sha: str) -> list[Any]:
         return []
     current = 0
     try:
-        request = store.get_by_head(
-            pr_info.owner, pr_info.repo, pr_info.number, head_sha, role="gate"
-        )
         current = int(request.posted_review_id) if request is not None else 0
     except (TypeError, ValueError):
         current = 0
@@ -1190,19 +1187,18 @@ async def refresh_gate_status(
     cleared only once its badge shows it. True when the status is current
     (posted, or commit statuses are off, or nothing on this head is recorded).
     """
-    from mira.auto_review.poster import GATE_STATUS_CONTEXT, commit_status_enabled
+    from mira.auto_review.poster import GATE_STATUS_CONTEXT, commit_status_enabled, gate_status
 
-    gate = _current_gate_rows(store, pr_info, head_sha)
+    request = store.get_by_head(pr_info.owner, pr_info.repo, pr_info.number, head_sha, role="gate")
+    gate = _current_gate_rows(store, pr_info, head_sha, request)
     cleared = [r for r in gate if is_cleared(r)]
     post = getattr(provider, "post_commit_status", None)
     if gate and commit_status_enabled() and post is not None:
         blockers = max(0, gate[0].gate_blockers - len(cleared))
-        warnings = gate[0].gate_warnings
-        state = "failure" if blockers else "success"
-        description = (
-            f"{blockers} blocker(s), {warnings} warning(s)"
-            if blockers or warnings
-            else "No blockers"
+        state, description = gate_status(
+            blockers,
+            gate[0].gate_warnings,
+            required_check_incomplete=bool(request and request.required_check_incomplete),
         )
         try:
             await lease.call(

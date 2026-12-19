@@ -18,6 +18,7 @@ import asyncio
 import base64
 import functools
 import hashlib
+import hmac
 import json
 import logging
 import time
@@ -34,6 +35,7 @@ from fastapi.responses import JSONResponse
 from mira.registry import (
     agent_network,
     compact_results,
+    jev,
     mcp_limits,
     search_rank,
     tool_memory,
@@ -551,16 +553,43 @@ def _work_search(reg: Any, args: dict, access: Any, *, statuses: Any) -> dict:
     return {"items": [compact_work(item) for item in items], "has_more": has_more}
 
 
-def _decode_cursor(cursor: Any, filters_hash: str) -> tuple[int, str | None]:
+def _cursor_mac(payload: dict) -> str:
+    token = jev.key()
+    if not token:
+        raise RegistryError("decision search results changed; restart without a cursor")
+    message = b"jev-search-v1\0" + json.dumps(payload, sort_keys=True).encode()
+    return hmac.digest(token.encode(), message, "sha256").hex()
+
+
+def _decode_cursor(cursor: Any, filters_hash: str) -> tuple[int, str | None, list[str] | None]:
+    """The offset, view hash and Jev-promoted ids of a cursor (all None-ish without one)."""
     if cursor is None:
-        return 0, None
-    if not isinstance(cursor, str) or len(cursor) > 256:
+        return 0, None, None
+    if not isinstance(cursor, str) or len(cursor) > 1024:
         raise RegistryError("invalid decision search cursor")
     try:
         payload = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
     except ValueError as exc:
         raise RegistryError("invalid decision search cursor") from exc
-    if not isinstance(payload, dict) or set(payload) != {"offset", "filters", "view"}:
+    if not isinstance(payload, dict) or not (
+        {"offset", "filters", "view"}
+        <= set(payload)
+        <= {"offset", "filters", "view", "promoted", "mac"}
+    ):
+        raise RegistryError("invalid decision search cursor")
+    mac = payload.pop("mac", None)
+    if ("promoted" in payload or mac is not None) and (
+        not isinstance(mac, str)
+        or not mac.isascii()
+        or not hmac.compare_digest(mac, _cursor_mac(payload))
+    ):
+        raise RegistryError("invalid decision search cursor; restart without a cursor")
+    promoted = payload.get("promoted", [])
+    if (
+        not isinstance(promoted, list)
+        or len(promoted) > jev.MAX_PROMOTED
+        or not all(isinstance(oid, str) and 0 < len(oid) <= 64 for oid in promoted)
+    ):
         raise RegistryError("invalid decision search cursor")
     offset = payload["offset"]
     if type(offset) is not int or not 0 < offset < 2**63:
@@ -570,11 +599,14 @@ def _decode_cursor(cursor: Any, filters_hash: str) -> tuple[int, str | None]:
     view = payload["view"]
     if not isinstance(view, str) or len(view) != 64:
         raise RegistryError("invalid decision search cursor")
-    return offset, view
+    return offset, view, promoted
 
 
-def _encode_cursor(offset: int, filters_hash: str, view: str) -> str:
-    payload = {"offset": offset, "filters": filters_hash, "view": view}
+def _encode_cursor(offset: int, filters_hash: str, view: str, promoted: list[str]) -> str:
+    payload: dict[str, Any] = {"offset": offset, "filters": filters_hash, "view": view}
+    if promoted:
+        payload["promoted"] = promoted
+        payload["mac"] = _cursor_mac(payload)
     return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
 
 
@@ -587,9 +619,10 @@ class _DecisionPage:
     full: bool = False
     grouped: bool = False
     replaced_by: dict[str, list[str]] = field(default_factory=dict)
+    promoted: list[str] = field(default_factory=list)
 
     def cursor(self, offset: int) -> str:
-        return _encode_cursor(offset, self.filters_hash, self.view)
+        return _encode_cursor(offset, self.filters_hash, self.view, self.promoted)
 
 
 class DecisionReadTimeout(RegistryError):
@@ -617,8 +650,14 @@ def _bounded_read_call(name: str, args: dict) -> bool:
 
 
 def _decision_search(
-    reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
-) -> dict | _DecisionPage:
+    reg: Any,
+    args: dict,
+    actor: Actor,
+    access: Any,
+    *,
+    grouped: bool,
+    picks: list[str] | None = None,
+) -> dict | _DecisionPage | jev.SearchPool:
     if grouped and (ids := args.get("ids")) is not None:
         if not isinstance(ids, list) or not all(isinstance(record_id, str) for record_id in ids):
             raise RegistryError("ids must be a list of strings")
@@ -673,9 +712,10 @@ def _decision_search(
             [grouped, actor.kind, actor.sub, sorted(viewer.identities), filters], sort_keys=True
         ).encode()
     ).hexdigest()
-    offset, expected_view = _decode_cursor(args.get("cursor"), filters_hash)
-    result, next_offset, view, offsets = reg.decision_search_page(
+    offset, expected_view, promoted = _decode_cursor(args.get("cursor"), filters_hash)
+    ranked = reg.decision_search_page(
         **filters,
+        promoted=promoted if expected_view is not None else picks,
         limit=limit,
         offset=offset,
         access=access,
@@ -683,10 +723,15 @@ def _decision_search(
         expected_view=expected_view,
         grouped=grouped,
     )
+    if isinstance(ranked, jev.SearchPool):
+        return ranked
+    result, next_offset, view, offsets, promoted = ranked
     result["next_cursor"] = (
-        _encode_cursor(next_offset, filters_hash, view) if next_offset is not None else None
+        _encode_cursor(next_offset, filters_hash, view, promoted)
+        if next_offset is not None
+        else None
     )
-    return _DecisionPage(result, offsets, filters_hash, view, full, grouped)
+    return _DecisionPage(result, offsets, filters_hash, view, full, grouped, promoted=promoted)
 
 
 async def _bounded_read(
@@ -733,10 +778,19 @@ async def _bounded_decision_search(
     reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
 ) -> _DecisionPage:
     deadline = time.monotonic() + SEARCH_SECONDS
+    token = ""
+    picks: list[str] | None = None
 
-    def read() -> _DecisionPage:
+    def read() -> _DecisionPage | jev.SearchPool:
+        nonlocal token
+        if picks is None and args.get("query") and args.get("cursor") is None:
+            token = jev.key()
         with reg.decision_search_reader(deadline) as reader:
-            page = _decision_search(reader, args, actor, access, grouped=grouped)
+            page = _decision_search(
+                reader, args, actor, access, grouped=grouped, picks=picks if token else []
+            )
+            if isinstance(page, jev.SearchPool):
+                return page
             assert isinstance(page, _DecisionPage)
             page.payload = present(reader.db, page.payload, viewer_for_actor(actor))
             if not page.full and not grouped:
@@ -754,15 +808,26 @@ async def _bounded_decision_search(
             reader.db.check_search_deadline()
             return page
 
-    page = await _bounded_read(
-        read,
-        deadline=deadline,
-        admission_seconds=_SEARCH_SLOT_WAIT_SECONDS,
-        slots=_search_slots,
-        executor=_search_executor,
-        busy="Decision search is busy. Retry with a narrower query.",
-        timeout=DecisionSearchTimeout,
-    )
+    async def load() -> _DecisionPage | jev.SearchPool:
+        return await _bounded_read(
+            read,
+            deadline=deadline,
+            admission_seconds=_SEARCH_SLOT_WAIT_SECONDS,
+            slots=_search_slots,
+            executor=_search_executor,
+            busy="Decision search is busy. Retry with a narrower query.",
+            timeout=DecisionSearchTimeout,
+        )
+
+    page = await load()
+    if isinstance(page, jev.SearchPool):
+        # The worker has returned its connection and released its search slot.
+        started = time.monotonic()
+        budget = min(jev.SEARCH_SECONDS, deadline - started)
+        scores = await jev.rank_async(token, str(args["query"]), jev.SEARCH, page.public, budget)
+        picks = scores[: jev.MAX_PROMOTED]
+        deadline += time.monotonic() - started
+        page = await load()
     assert isinstance(page, _DecisionPage)
     return page
 

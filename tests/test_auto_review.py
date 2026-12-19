@@ -2187,6 +2187,7 @@ def test_stored_review_result_round_trips() -> None:
         ),
         actual_models=["m"],
         decisions_section="decisions",
+        required_check_incomplete=True,
         audit=[{"dropped": 1}],
     )
     loaded = load_result(dump_result(result))

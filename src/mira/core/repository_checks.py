@@ -13,6 +13,7 @@ import yaml
 from pydantic import BaseModel, Field, model_validator
 
 from mira.core.passes import agentic_review_loop
+from mira.exceptions import ResponseParseError
 from mira.index.context import ProviderSourceFetcher
 from mira.llm.agentic_tools import AgenticToolExecutor
 from mira.llm.base import LLMProviderProtocol
@@ -77,6 +78,11 @@ class ChangedLine:
     added: bool
     number: int
     text: str
+
+
+@dataclass
+class RepositoryReviewOutcome:
+    required_check_incomplete: bool = False
 
 
 def _hunk_lines(file: FileDiff) -> Iterator[ChangedLine]:
@@ -213,14 +219,17 @@ async def repository_review_pass(
     incremental: bool = False,
     audit: list[dict] | None = None,
     revision: str | None = None,
+    outcome: RepositoryReviewOutcome | None = None,
 ) -> tuple[list[ReviewComment], list[dict[str, str]]]:
     """Load one default-branch blob. Never interpret PR content as runtime rules.
 
     ``revision`` is the default-branch commit pinned for the whole review; the
     pack is read there so every rule in the review comes from one revision.
+    ``outcome`` records whether a loaded required check failed to complete.
     """
     if provider is None or info is None or not info.head_sha:
         return [], []
+    required_checks = False
     try:
         raw_pack = (
             await provider.get_default_branch_file(info, RULE_PACK_PATH, ref=revision)
@@ -232,7 +241,11 @@ async def repository_review_pass(
                 "No repository review rule pack on the default branch; skipping optional pass"
             )
             return [], []
-        pack = RulePack.model_validate(yaml.safe_load(raw_pack))
+        pack_data = yaml.safe_load(raw_pack)
+        required_checks = bool(
+            files and isinstance(pack_data, dict) and pack_data.get("human_decision_checks")
+        )
+        pack = RulePack.model_validate(pack_data)
         if not files:
             return [], []
         base_commit = ""
@@ -272,6 +285,8 @@ async def repository_review_pass(
         if not raw:
             raw = await llm.complete_with_tools(messages=messages, tools=[tool], temperature=0.0)
         result = parse_llm_response(raw)
+        if required_checks and "comments" not in result.model_fields_set:
+            raise ResponseParseError("Repository review response omitted its comments list")
         accepted = []
         for comment in result.comments:
             rule_id = comment.category
@@ -309,6 +324,10 @@ async def repository_review_pass(
         return findings, rules
     except Exception as exc:
         logger.warning(
-            "Repository review rules unavailable (%s); skipping optional pass", type(exc).__name__
+            "Repository review pass incomplete (%s, required checks: %s)",
+            type(exc).__name__,
+            required_checks,
         )
+        if outcome is not None:
+            outcome.required_check_incomplete = required_checks
         return [], []

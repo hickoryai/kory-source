@@ -15,6 +15,7 @@ invisible and indistinguishable from absent ones.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
@@ -26,14 +27,15 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import copy_context
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from functools import partial
+from itertools import zip_longest
 from threading import BoundedSemaphore
 from typing import Any, TypeVar
 
 from mira.exceptions import LLMError
 from mira.registry import access as _access
-from mira.registry import decision_evidence, plain_text
+from mira.registry import decision_evidence, jev, plain_text
 from mira.registry import search_rank as _search_rank
 from mira.registry import search_words as _search_words
 from mira.registry import split as _split
@@ -250,6 +252,30 @@ def _check_status(reason: str, judged: bool, remainder: int) -> tuple[str, str]:
     if remainder:
         return "partial", "candidate_limit"
     return "done", ""
+
+
+@dataclass
+class _JevScreen:
+    """A pending Jev request for a conflict check, and how to apply its answer."""
+
+    # Holds the API key. Keep it out of logs and tracebacks.
+    request: tuple[str, str, str, list[dict], float] = dataclasses.field(repr=False)
+    ranked: list[dict]
+    remainder: int
+    pool: dict[str, dict]
+    counted: set[str]
+
+    def merge(self, flagged: list[str]) -> tuple[list[dict], int]:
+        """Flagged records take only free slots. No other candidate moves."""
+        room = MAX_CANDIDATES - len(self.ranked)
+        taken = {r["id"] for r in self.ranked}
+        added = [self.pool[oid] for oid in flagged if oid in self.pool and oid not in taken]
+        added = added[:room]
+        if not added:
+            return self.ranked, self.remainder
+        ranked = [*self.ranked, *added]
+        # A judged record that the word ranking counted as left out is no longer left out.
+        return ranked, max(0, self.remainder - len(self.counted & {r["id"] for r in added}))
 
 
 def _in_use(slots: Any) -> bool:
@@ -2136,6 +2162,32 @@ class Registry:
     def conflict_candidates(self, obj: dict, access: Any = _UNFILTERED) -> tuple[list[dict], int]:
         """Live claims to judge against ``obj`` and how many were left out.
 
+        See ``_lexical_conflict_candidates``. With Jev enabled, human decisions
+        it flags may also take slots that nothing else needs.
+        """
+        ranked, remainder, screen = self._lexical_conflict_candidates(obj, access)
+        if screen is None:
+            return ranked, remainder
+        return screen.merge(jev.rank(*screen.request))
+
+    async def _conflict_candidates_async(
+        self, obj: dict, access: Any, db_call: Callable[..., Any]
+    ) -> tuple[list[dict], int]:
+        """``conflict_candidates`` with only the database work on ``db_call``.
+
+        The Jev request waits on its own workers, so a write does not hold a
+        decision-db thread across a network call.
+        """
+        ranked, remainder, screen = await db_call(self._lexical_conflict_candidates, obj, access)
+        if screen is None:
+            return ranked, remainder
+        return screen.merge(await jev.rank_async(*screen.request))
+
+    def _lexical_conflict_candidates(
+        self, obj: dict, access: Any = _UNFILTERED, screen_jev: bool = True
+    ) -> tuple[list[dict], int, _JevScreen | None]:
+        """Live claims to judge against ``obj``, how many were left out, and a Jev request.
+
         Shared-anchor and shared-concept candidates come first and count toward
         the cap. Live explicit_human records the caller may read fill the
         remaining slots next, ranked by word overlap, so an agent record that
@@ -2190,7 +2242,54 @@ class Registry:
             )
             org = [c for c in org if mine & _words(f"{c['title']} {c['summary']} {c['body']}")]
             ranked += org[: MAX_CANDIDATES - len(ranked)]
-        return ranked, remainder
+        if not screen_jev:
+            return ranked, remainder, None
+        screen = self._jev_screen(obj, access, ranked, remainder, seen, bool(_index_words(mine)))
+        return ranked, remainder, screen
+
+    def _jev_screen(
+        self,
+        obj: dict,
+        access: Any,
+        ranked: list[dict],
+        remainder: int,
+        seen: set[str],
+        indexed: bool,
+    ) -> _JevScreen | None:
+        """A Jev request for human decisions that could fill the free slots.
+
+        Flagged records take only slots that no candidate uses, so no anchor,
+        concept, word-matched human or legacy org rule is ever displaced.
+        """
+        token = jev.key()
+        if not token or len(ranked) >= MAX_CANDIDATES or access is _UNFILTERED:
+            return None
+        where, params = self._live_human_where(access)
+        taken = {obj["id"], *(r["id"] for r in ranked)}
+        extra = self._select(
+            f"{where} ORDER BY created_at DESC, id LIMIT ?", [*params, jev.POOL_SIZE + len(taken)]
+        )
+        pool = {r["id"]: r for r in extra if r["id"] not in taken}
+        pool = dict(list(pool.items())[: jev.POOL_SIZE])
+        if not pool:
+            return None
+        # A record whose word index is stale was already counted as left out.
+        marks = ", ".join("?" for _ in pool)
+        counted = (
+            set(self._stale_word_ids(f"{where} AND id IN ({marks})", [*params, *pool], seen))
+            if indexed
+            else set()
+        )
+        public = _wording.public_records(self.db, [obj, *pool.values()])
+        if len(public) < 2 or public[0].get("id") != obj["id"]:
+            return None
+        return _JevScreen(
+            request=(token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45),
+            ranked=ranked,
+            remainder=remainder,
+            pool=pool,
+            counted=counted,
+        )
 
     def live_candidate_chunks(self, obj: dict) -> Iterator[list[dict]]:
         """Every live claim sharing an anchor, ticket or concept with ``obj``.
@@ -2358,7 +2457,7 @@ class Registry:
         object_id = obj["id"]
         judgments: list[dict] = []
         reason = ""
-        remainder = False
+        remainder = 0
         # Hand over only to a recheck that can reach a model; otherwise say
         # the check timed out, as the write always did.
         can_queue = self.judge is not None and background_judging_enabled(self.judge)
@@ -2374,8 +2473,9 @@ class Registry:
                     ),
                 )
             ):
-                candidates, remainder = await _decision_db_call(
-                    self.conflict_candidates, obj, access
+                # Reserve the entire write window for the normal candidates.
+                candidates, remainder, _ = await _decision_db_call(
+                    self._lexical_conflict_candidates, obj, access, False
                 )
                 if candidates and self.judge is None:
                     reason = "no_model_available"
@@ -2388,6 +2488,13 @@ class Registry:
                     reason = await self._judge_write_candidates(obj, candidates, judgments)
                     if reason == "timeout":
                         reason = late
+                if (
+                    not reason
+                    and can_queue
+                    and len(candidates) < MAX_CANDIDATES
+                    and await asyncio.to_thread(jev.key)
+                ):
+                    reason = QUEUED
         except TimeoutError:
             reason = late
         status, reason = _check_status(reason, bool(judgments), remainder)
@@ -2641,7 +2748,9 @@ class Registry:
             purpose="read",
             corpus_ids=frozenset({corpus}) if corpus else frozenset(),
         )
-        candidates, remainder = await asyncio.to_thread(self.conflict_candidates, obj, access)
+        candidates, remainder = await self._conflict_candidates_async(
+            obj, access, asyncio.to_thread
+        )
         judgments: list[dict] = []
         reason = ""
         if candidates:
@@ -4721,13 +4830,19 @@ class Registry:
         offset: int,
         expected_view: str | None,
         grouped: bool,
+        promoted: list[str] | None = None,
         tickets: Iterable[str] | None = None,
         session: str | None = None,
-    ) -> tuple[dict, int | None, str, list[int]]:
+    ) -> tuple[dict, int | None, str, list[int], list[str]] | jev.SearchPool:
         """Read one MCP page, with the original rank offsets for ungrouped rows.
 
         A word query is ranked by relevance (``search_rank``): common words
         are dropped and a record must match enough of the rest.
+
+        With Jev enabled, the first read returns public excerpts for scoring.
+        A second read interleaves the picks with the word matches. Later
+        pages pass the returned ``promoted`` ids back, so Jev never reorders a
+        search part way through.
         """
         if self.db.search_deadline is None:
             with self.decision_search_reader(time.monotonic() + SEARCH_SECONDS) as reader:
@@ -4744,6 +4859,7 @@ class Registry:
                     offset=offset,
                     expected_view=expected_view,
                     grouped=grouped,
+                    promoted=promoted,
                     tickets=tickets,
                     session=session,
                 )
@@ -4787,11 +4903,55 @@ class Registry:
                             [*params, *order_params],
                         )
                     ]
-            view = hashlib.sha256(json.dumps(candidates).encode()).hexdigest()
-            if expected_view is not None and expected_view != view:
+            reused = list(promoted or [])
+            broad = (
+                self._search_where("", **scope) if terms and (promoted is None or reused) else None
+            )
+            if reused and broad is None:
                 raise RegistryError("decision search results changed; restart without a cursor")
-            if offset and offset >= len(candidates):
-                raise RegistryError("invalid decision search cursor")
+            if broad:
+                wide_where, wide_params, wide_order, _, _ = broad
+                if reused:
+                    # Check against the scope, not the scored top N, which every write can change.
+                    marks = ", ".join("?" for _ in reused)
+                    still = self._select(
+                        f"({wide_where}) AND id IN ({marks})", [*wide_params, *reused]
+                    )
+                    if len(still) != len(set(reused)):
+                        raise RegistryError(
+                            "decision search results changed; restart without a cursor"
+                        )
+                elif promoted is None and not offset:
+                    # Reserve half the request for decisions with no shared vocabulary.
+                    head = candidates[: jev.POOL_SIZE // 2]
+                    pool: dict[str, dict] = {}
+                    if head:
+                        marks = ", ".join("?" for _ in head)
+                        rows = self._select(
+                            f"({wide_where}) AND id IN ({marks})", [*wide_params, *head]
+                        )
+                        by_id = {r["id"]: r for r in rows}
+                        pool.update((oid, by_id[oid]) for oid in head if oid in by_id)
+                    extra = self._select(
+                        f"{wide_where} {wide_order} LIMIT ?", [*wide_params, jev.POOL_SIZE]
+                    )
+                    pool.update((r["id"], r) for r in extra)
+                    pool = dict(list(pool.items())[: jev.POOL_SIZE])
+                    public = _wording.public_records(self.db, list(pool.values()))
+                    if public:
+                        return jev.SearchPool(public)
+
+        promoted = reused
+        if promoted:
+            where, params = wide_where, wide_params
+            # Alternate with the word matches. The best word match stays first.
+            mixed = [oid for pair in zip_longest(candidates, promoted) for oid in pair if oid]
+            candidates = list(dict.fromkeys(mixed))
+        view = hashlib.sha256(json.dumps(candidates).encode()).hexdigest()
+        if expected_view is not None and expected_view != view:
+            raise RegistryError("decision search results changed; restart without a cursor")
+        if offset and offset >= len(candidates):
+            raise RegistryError("invalid decision search cursor")
 
         # Read and redact only the needed batches after the rank snapshot.
         # Reapply visibility and the other filters in case a row changed
@@ -4811,8 +4971,13 @@ class Registry:
                 )
             }
             rows = [by_id[object_id] for object_id in ids if object_id in by_id]
-            if redact:
+            if redact and not promoted:
                 rows = self._readable_matches(rows, query, "any", viewer, "decision")
+            elif redact:
+                lexical = [r for r in rows if r["id"] not in promoted]
+                readable = self._readable_matches(lexical, query, "any", viewer, "decision")
+                allowed = set(promoted).union(r["id"] for r in readable)
+                rows = [r for r in rows if r["id"] in allowed]
             if len(records) + len(rows) > limit:
                 remaining = limit - len(records)
                 next_offset = start + ids.index(rows[remaining]["id"])
@@ -4826,6 +4991,7 @@ class Registry:
                 next_offset,
                 view,
                 [],
+                promoted,
             )
         ranks = {record_id: i for i, record_id in enumerate(candidates[offset:end], offset)}
         return (
@@ -4833,6 +4999,7 @@ class Registry:
             next_offset,
             view,
             [ranks[row["id"]] for row in records],
+            promoted,
         )
 
     def _indexed_ranked_ids(
