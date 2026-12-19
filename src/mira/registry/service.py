@@ -4815,6 +4815,11 @@ class Registry:
         with self.db.search_reader(deadline, pooled=pooled) as db:
             yield Registry(db, anchor_lookup=self.anchor_lookup, clock=self.clock)
 
+    @contextmanager
+    def work_reader(self) -> Iterator[Registry]:
+        with self.db.reader() as db:
+            yield Registry(db, anchor_lookup=self.anchor_lookup, clock=self.clock)
+
     def decision_search_page(
         self,
         query: str,

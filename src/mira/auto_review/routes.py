@@ -7,6 +7,7 @@ env flag on.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -125,10 +126,15 @@ async def poll_work(request: Request) -> Response:
         return _error(
             422, "invalid_request", "Body must be {exclude: [...], import_capacity, claim}."
         )
+    return await asyncio.to_thread(_poll_work, body, worker_id(request))
+
+
+def _poll_work(body: PollBody, worker: str) -> Response:
+    exclude = tuple(body.exclude)
     if not body.claim:
-        _store().claim_work(worker_id(request), tuple(body.exclude), claim=False)
+        _store().claim_work(worker, exclude, claim=False)
         return Response(status_code=204)
-    return _next_work(tuple(body.exclude), body.import_capacity, worker_id(request))
+    return _next_work(exclude, body.import_capacity, worker)
 
 
 @router.get("/work")

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import jwt
 import pytest
 
-from mira.registry import access, freshness, set_registry
+from mira.registry import Actor, access, freshness, set_registry
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
 from tests import registry_policy as rp
@@ -234,13 +235,28 @@ def test_path_answer_keeps_items_and_adds_stale(mcp, reg):
     assert {r["reason"] for r in out["stale_sources"]} == {"cursor_missing"}
 
 
-def test_ticket_answer_keeps_work_fields_and_adds_stale(mcp, reg):
+@pytest.mark.parametrize("key", ["ticket", "work_id"])
+def test_work_context_includes_freshness_without_waiting_on_the_writer(mcp, reg, key):
     fresh_corpus(reg)
-    # A ticket key resolves to imported work, then answers through the same work context.
-    work = mcp("put_work", {"title": "Ship it", "repo": REPOS[1], "ticket": "ABC-1"})[
-        "structuredContent"
-    ]
-    out = mcp("get_context", {"work_id": work["id"]})["structuredContent"]
+    reg.import_items(
+        "linear",
+        [
+            {
+                "kind": "work",
+                "source_id": "issue-1",
+                "source_version": 1,
+                "ticket": "ABC-1",
+                "title": "Ship it",
+            }
+        ],
+        Actor("human", rp.OPERATOR),
+        corpus=rp.CORPUS_TAG,
+    )
+    value = "ABC-1" if key == "ticket" else "abc-1"
+    with ThreadPoolExecutor() as executor, reg.db._locked():
+        out = executor.submit(mcp, "get_context", {key: value}).result(timeout=3)[
+            "structuredContent"
+        ]
     assert out["work"]["title"] == "Ship it"
     assert (out["stale"], out["stale_sources"]) == (False, [])
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -25,6 +26,7 @@ from mira.registry.review_decisions import (
     MAX_STEPS,
     SCRIPT_PATH,
     UNCHECKED,
+    _DecisionReads,
     attach_review_decisions,
     format_decisions,
     render_stdout,
@@ -699,6 +701,38 @@ def _registry() -> MagicMock:
     registry.chain.return_value = []
     registry.context_for_paths.return_value = []
     return registry
+
+
+@pytest.mark.parametrize(
+    ("name", "method", "args"),
+    [
+        ("search_decisions", "_search", {}),
+        ("get_decision_chain", "_chain", {"id": "dec_example"}),
+        ("get_context", "_context", {}),
+    ],
+)
+async def test_review_decision_reads_and_presentation_leave_the_loop(
+    monkeypatch, name, method, args
+):
+    loop_thread = threading.get_ident()
+    worker_threads = []
+
+    def read(arguments):
+        assert arguments == args
+        worker_threads.append(threading.get_ident())
+        return {"items": []}
+
+    def present(db, payload):
+        worker_threads.append(threading.get_ident())
+        return payload
+
+    reads = _DecisionReads(_registry(), _snapshot())
+    monkeypatch.setattr(reads, method, read)
+    monkeypatch.setattr("mira.registry.review_decisions.present", present)
+
+    assert json.loads(await reads.execute(name, args)) == {"items": []}
+    assert len(worker_threads) == 2
+    assert all(thread != loop_thread for thread in worker_threads)
 
 
 async def _run(

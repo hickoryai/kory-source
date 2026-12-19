@@ -864,10 +864,6 @@ async def _bounded_id_read(reg: Any, args: dict, actor: Actor, access: Any) -> _
 
 
 def _context(reg: Any, args: dict, access: Any) -> dict:
-    if args.get("work_id"):
-        return reg.work_context(args["work_id"], access)
-    if args.get("ticket"):
-        return reg.work_context(reg.work_by_ticket(str(args["ticket"]), access)["id"], access)
     return reg.context_for_paths(
         str(args.get("repo") or ""),
         args.get("paths") or [],
@@ -876,6 +872,20 @@ def _context(reg: Any, args: dict, access: Any) -> dict:
         concepts=args.get("concepts") or [],
         access=access,
     )
+
+
+def _work_context(
+    reg: Any, args: dict, access: Any, actor: Actor, *, present_work: bool
+) -> dict | _Presented:
+    from mira.registry import freshness
+
+    with reg.work_reader() as reader:
+        work_id = args.get("work_id") or reader.work_by_ticket(str(args["ticket"]), access)["id"]
+        payload = reader.work_context(work_id, access)
+        if not present_work:
+            return payload
+        payload.update(freshness.for_context(reader, access))
+        return _Presented(_present_for(reader, payload, actor))
 
 
 async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
@@ -890,6 +900,7 @@ async def _call_tool(
     evidence: Evidence | None,
     *,
     bytes_left: Callable[[dict], int] | None = None,
+    present_work: bool = False,
 ) -> Any:
     from mira.registry import get_registry
 
@@ -985,6 +996,10 @@ async def _call_tool(
             functools.partial(reg.link_anchor, args["id"], anchor, actor, access, owner=evidence)
         )
     if name == "get_context":
+        if args.get("work_id") or args.get("ticket"):
+            return await asyncio.to_thread(
+                _work_context, reg, args, access, actor, present_work=present_work
+            )
         return await asyncio.to_thread(_context, reg, args, access)
     if name == "resolve_conflict":
         return await asyncio.to_thread(
@@ -1118,6 +1133,8 @@ async def _call_tool_reply(
             compact_results.wants_full(args)
         if name in _TEXT_CHECK_TOOLS:
             value = await _call_tool(name, args, actor, evidence, bytes_left=bytes_left)
+        elif name == "get_context" and (args.get("work_id") or args.get("ticket")):
+            value = await _call_tool(name, args, actor, evidence, present_work=True)
         else:
             value = await _call_tool(name, args, actor, evidence)
     except (RegistryError, KeyError, ValueError) as exc:

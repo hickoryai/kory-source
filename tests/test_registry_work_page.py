@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -346,6 +347,19 @@ def test_work_route_pages_with_a_total_header_and_keeps_a_list_body(reg):
     assert client.get("/api/registry/work", params={"priority": 9}).status_code == 422
     counts = client.get("/api/registry/work-counts").json()
     assert counts["total"] == 5
+
+
+def test_work_routes_read_while_the_writer_lock_is_held(reg):
+    item = work(reg, "Work in progress", actor=OWNED_AGENT)
+    client = _client()
+    with ThreadPoolExecutor() as executor, reg.db._locked():
+        page = executor.submit(client.get, "/api/registry/work").result(timeout=3)
+        counts = executor.submit(client.get, "/api/registry/work-counts").result(timeout=3)
+        detail = executor.submit(client.get, f"/api/registry/work/{item['id']}").result(timeout=3)
+    assert page.status_code == counts.status_code == detail.status_code == 200
+    assert page.json()[0]["agent_attribution"]["owner"] == "Jordan Patel"
+    assert counts.json()["total"] == 1
+    assert detail.json()["work"]["agent_attribution"]["owner"] == "Jordan Patel"
 
 
 def test_work_view_lists_ticket_decisions_and_who_wrote_each(reg):

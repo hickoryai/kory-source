@@ -22,6 +22,7 @@ import re
 import sys
 import threading
 import time
+from collections import deque
 from types import FrameType
 
 from mira.registry import tool_memory
@@ -30,7 +31,8 @@ logger = logging.getLogger(__name__)
 
 INTERVAL_SECONDS = 0.25
 WARN_SECONDS = 1.0
-MAX_STACK_FRAMES = 12
+MAX_STACK_FRAMES = 20
+OUTER_STACK_FRAMES = 8
 MAX_NAME_CHARS = 80
 
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_.<>]")
@@ -107,16 +109,35 @@ class _StallWatchdog:
 
 
 def loop_stack(frame: FrameType | None, *, limit: int = MAX_STACK_FRAMES) -> list[str]:
-    """``module:function:line`` for the innermost ``limit`` frames, outermost first."""
-    entries: list[str] = []
-    while frame is not None and len(entries) < limit:
-        module = frame.f_globals.get("__name__")
-        code = frame.f_code
-        function = getattr(code, "co_qualname", code.co_name)
-        entries.append(f"{_safe_name(module)}:{_safe_name(function)}:{int(frame.f_lineno or 0)}")
+    """Keep the blocking frames and earlier callers, prioritizing application callers."""
+    if limit <= 0:
+        return []
+    outer_limit = min(OUTER_STACK_FRAMES, limit // 2)
+    inner_limit = limit - outer_limit
+    inner: list[str] = []
+    outer: deque[str] = deque(maxlen=outer_limit)
+    app_callers: list[str] = []
+    while frame is not None:
+        if len(inner) < inner_limit:
+            inner.append(_stack_entry(frame))
+        else:
+            outer.append(_stack_entry(frame))
+            module = frame.f_globals.get("__name__")
+            if isinstance(module, str) and module.startswith("mira.") and len(outer) == outer_limit:
+                app_callers = list(outer)
         frame = frame.f_back
-    entries.reverse()
-    return entries
+        if not outer_limit and len(inner) == inner_limit:
+            break
+    # Start the outer sample at the oldest application frame with enough
+    # downstream frames to fill it. Fall back to the outermost frames.
+    return [*reversed(app_callers or outer), *reversed(inner)]
+
+
+def _stack_entry(frame: FrameType) -> str:
+    module = frame.f_globals.get("__name__")
+    code = frame.f_code
+    function = getattr(code, "co_qualname", code.co_name)
+    return f"{_safe_name(module)}:{_safe_name(function)}:{int(frame.f_lineno or 0)}"
 
 
 def _safe_name(name: object) -> str:

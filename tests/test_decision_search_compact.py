@@ -94,6 +94,32 @@ def test_search_reader_interrupts_a_slow_statement(backend, tmp_path, monkeypatc
         assert db.execute("SELECT 1") == [(1,)]
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_work_and_search_reuse_readers_with_their_own_timeout_settings(backend, tmp_path):
+    sql, search_timeout = {
+        "sqlite": ("PRAGMA busy_timeout", 3000),
+        "postgres": ("SHOW statement_timeout", "3s"),
+        "mysql": ("SELECT @@SESSION.max_execution_time", 3000),
+    }[backend]
+    with ExitStack() as stack:
+        connection = (
+            {"path": str(tmp_path / "readers.db")}
+            if backend == "sqlite"
+            else {"url": stack.enter_context(fresh_database(backend))}
+        )
+        db = stack.enter_context(closing(RegistryDB(**connection)))
+        with db.search_reader(time.monotonic() + 5) as search:
+            assert search.read_only
+            assert search.execute(sql) == [(search_timeout,)]
+        with db.reader() as work:
+            assert work.read_only and work.search_deadline is None
+            assert work.execute(sql) == db.execute(sql)
+        with db.search_reader(time.monotonic() + 5) as search_again:
+            assert search_again is search
+        with db.reader() as work_again:
+            assert work_again is work
+
+
 def ok(client, name: str, arguments: dict) -> dict:
     result = tool(client, name, arguments)
     assert result["isError"] is False, result

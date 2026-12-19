@@ -487,11 +487,11 @@ def works(
     Items come grouped by status, with ``decision_counts``, ``blocked`` and
     ``agent_attribution``. The body stays a plain list.
     """
-    reg = _reg()
     filters = _work_filters(request, q, view, team, priority, owner, has_decisions, repo)
-    items, total = _call(reg.work_page, status=status, limit=limit, offset=offset, **filters)
-    response.headers["X-Total-Count"] = str(total)
-    return _with_agents(reg, items, filters["access"])
+    with _reg().work_reader() as reader:
+        items, total = _call(reader.work_page, status=status, limit=limit, offset=offset, **filters)
+        response.headers["X-Total-Count"] = str(total)
+        return _with_agents(reader, items, filters["access"])
 
 
 @router.get("/work-counts")
@@ -507,7 +507,8 @@ def work_counts(
 ) -> dict:
     """Status-group counts under the Work page's filters, and its filter choices."""
     filters = _work_filters(request, q, view, team, priority, owner, has_decisions, repo)
-    return _call(_reg().work_counts, **filters)
+    with _reg().work_reader() as reader:
+        return _call(reader.work_counts, **filters)
 
 
 @router.post("/work")
@@ -528,25 +529,26 @@ def work_view(work_id: str, request: Request) -> dict:
     """
     from mira.registry.provenance import ProvenanceStore
 
-    reg, ctx = _reg(), _access(request)
-    work_id = _call(reg.work_id_for, work_id, ctx)
-    view = _call(reg.work_view, work_id, ctx)
-    deps = view["dependencies"]
-    records = [
-        view["work"],
-        *view["decisions"],
-        *view["children"],
-        *view["evidence"],
-        *view["documents"],
-        *deps["blocks"],
-        *deps["blocked_by"],
-        *deps["relates"],
-        *([deps["parent"]] if deps["parent"] else []),
-    ]
-    _with_agents(reg, records, ctx)
-    system = view["work"]["source_system"]
-    keys = [(system, c["source_id"]) for c in view["comments"]]
-    summaries = ProvenanceStore(reg).source_summaries(keys, ctx) if system else {}
+    ctx = _access(request)
+    with _reg().work_reader() as reader:
+        work_id = _call(reader.work_id_for, work_id, ctx)
+        view = _call(reader.work_view, work_id, ctx)
+        deps = view["dependencies"]
+        records = [
+            view["work"],
+            *view["decisions"],
+            *view["children"],
+            *view["evidence"],
+            *view["documents"],
+            *deps["blocks"],
+            *deps["blocked_by"],
+            *deps["relates"],
+            *([deps["parent"]] if deps["parent"] else []),
+        ]
+        _with_agents(reader, records, ctx)
+        system = view["work"]["source_system"]
+        keys = [(system, c["source_id"]) for c in view["comments"]]
+        summaries = ProvenanceStore(reader).source_summaries(keys, ctx) if system else {}
     for comment in view["comments"]:
         comment["agent_attribution"] = summaries.get((system, comment["source_id"]))
     return view

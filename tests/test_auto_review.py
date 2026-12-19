@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -1913,6 +1914,29 @@ async def test_poll_excludes_in_flight_work_without_mutating_it(
         )
         assert response.status_code == 422
     assert all(store.get_work(work_id).state == "pending" for work_id in [*in_flight, last])
+
+
+@pytest.mark.parametrize("claim", [True, False])
+async def test_poll_claim_and_renewal_leave_the_loop(db, monkeypatch, claim):
+    _enable(monkeypatch, db)
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "seat-secret")
+    loop_thread = threading.get_ident()
+    claims = []
+
+    def claim_work(self, worker, exclude, *, claim=True):
+        claims.append((threading.get_ident(), worker, exclude, claim))
+
+    monkeypatch.setattr(AutoReviewStore, "claim_work", claim_work)
+    async with AsyncClient(transport=ASGITransport(app=_api(db)), base_url="http://test") as client:
+        response = await client.post(
+            "/api/auto-review/work",
+            headers={"Authorization": "Bearer seat-secret", "X-Kory-Source-Worker": "seat-1"},
+            json={"exclude": ["call-1"], "claim": claim},
+        )
+    assert response.status_code == 204
+    [(thread, worker, exclude, claiming)] = claims
+    assert thread != loop_thread
+    assert (worker, exclude, claiming) == ("seat-1", ("call-1",), claim)
 
 
 # --- Transient GitHub posting failures -------------------------------------
