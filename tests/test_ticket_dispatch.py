@@ -438,6 +438,7 @@ def test_second_assignment_cannot_reuse_a_held_session(network):
                 "session_id": "shared-session",
                 "repo": REPO,
                 "ticket": ticket,
+                "pr": PR,
                 "workstation_association": box["association"],
             },
         )
@@ -470,11 +471,11 @@ def test_second_assignment_cannot_reuse_a_held_session(network):
         session_id="",
         reason="policy_denied",
     )
-    assert held["status"] == "held" and held["session_id"] == ""
+    assert (held["status"], held["session_id"], held["pr"]) == ("held", "", "")
     assert service.poll(box_id)["unconfirmed"] == []
     assert service.detail("shared-session") == {
         "status": "held",
-        "pr": "",
+        "pr": PR,
         "stall_reason": "Existing ticket work",
     }
 

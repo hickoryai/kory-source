@@ -149,6 +149,9 @@ class TicketDispatch:
             )
         )
 
+    def _hold_link(self, session_id: str, number: int) -> tuple[str, int]:
+        return ("", 0) if self._session_assigned(session_id) else (session_id, number)
+
     def _update(self, row: dict, **changes: object) -> dict:
         changes["updated_at"] = self.net.clock()
         fields = ", ".join(f"{column} = ?" for column in changes)
@@ -359,6 +362,7 @@ class TicketDispatch:
             if not session:
                 number = number or pr_number(repository, existing_pr)
             hold = bool(legacy_started or session or number)
+            session, number = self._hold_link(session, number)
             now = self.net.clock()
             row = {
                 "id": uuid.uuid4().hex,
@@ -368,7 +372,7 @@ class TicketDispatch:
                 "ticket": issue["identifier"],
                 "ticket_url": issue["url"],
                 "status": "held" if hold else "queued",
-                "session_id": "" if self._session_assigned(session) else session,
+                "session_id": session,
                 "pr_number": number,
                 "stall_reason": "Existing ticket work" if hold else "",
                 "created_at": now,
@@ -477,14 +481,14 @@ class TicketDispatch:
             if not session:
                 number = number or pr_number(repo, pr)
             if session or number or not issue or not issue["eligible"]:
+                reason = "Existing ticket work" if session or number else "Ticket ineligible"
+                session, number = self._hold_link(session, number)
                 row = self._update(
                     row,
                     status="held",
-                    session_id="" if self._session_assigned(session) else session,
+                    session_id=session,
                     pr_number=number,
-                    stall_reason="Existing ticket work"
-                    if session or number
-                    else "Ticket ineligible",
+                    stall_reason=reason,
                 )
                 return {**self.view(row), "launch_allowed": False}
             row = self._update(
@@ -575,13 +579,12 @@ class TicketDispatch:
                     row["repository"], row["issue_id"], row["ticket"], row["ticket_url"]
                 )
                 if existing_session or number:
+                    existing_session, number = self._hold_link(existing_session, number)
                     return self.view(
                         self._update(
                             row,
                             status="held",
-                            session_id=""
-                            if self._session_assigned(existing_session)
-                            else existing_session,
+                            session_id=existing_session,
                             pr_number=number,
                             stall_reason="Existing ticket work",
                         )
