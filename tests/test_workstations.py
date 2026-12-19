@@ -580,9 +580,11 @@ def test_a_listed_only_session_is_grouped_and_its_start_follows_it_to_a_mailbox(
         )
         assert frames_until(ws, "outcome_result")["status"] == "started"
 
-        # A slot frees up: the next registration moves the session and its start.
-        source.clock.now += agent_network.PRUNE_INTERVAL_SECONDS + 61
-        association = checkin(ws)["association"]["token"]
+    # A slot frees up before reconnect. Advance the clock after closing the
+    # stream so its presence timeout cannot race the next check-in.
+    source.clock.now += agent_network.PRUNE_INTERVAL_SECONDS + 61
+    with open_box(source, tok, box) as ws:
+        association = ready(ws)["association"]["token"]
         source.net.expire_stale()
         moved = register(
             source,
