@@ -67,8 +67,8 @@ class Pause(StrictBody):
     paused: bool
 
 
-def dispatcher() -> TicketDispatch:
-    return TicketDispatch(get_network(), DispatchConfig.from_env())
+def dispatcher(*, evidence: TicketEvidence | None = None) -> TicketDispatch:
+    return TicketDispatch(get_network(), DispatchConfig.from_env(), evidence)
 
 
 def _dispatch_call(service: TicketDispatch, method, *args, **kwargs):

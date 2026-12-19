@@ -46,7 +46,7 @@ def dispatch_mcp(tmp_path, monkeypatch):
     service = dispatch(source.net, Evidence(), a, b)
     authorize(service, a)
     authorize(service, b, user=OTHER)
-    monkeypatch.setattr(ticket_api, "dispatcher", lambda: service)
+    monkeypatch.setattr(ticket_api, "dispatcher", lambda *, evidence=None: service)
 
     bindings = {}
     verify = mcp.verify_header
@@ -157,6 +157,16 @@ def test_mcp_tools_require_verified_workstation_and_owner(dispatch_mcp, monkeypa
     assert dispatch_error(source, worker_a, POLL) == "forbidden"
     bind(worker_a, replacement)
     assert source.ok(worker_a, POLL)["offers"][0]["id"] == row["id"]
+
+
+def test_mcp_poll_and_claim_require_the_same_candidate_owner(dispatch_mcp, monkeypatch):
+    source, service, a, _, worker_a, _, _ = dispatch_mcp
+    row = queue(service)
+    assert source.ok(worker_a, POLL)["offers"] == [{"id": row["id"], "repository": REPO}]
+    mismatched_candidate = (a["workstation_id"], OTHER, "2" * 32)
+    monkeypatch.setattr(service, "candidate", lambda row: mismatched_candidate)
+    assert source.ok(worker_a, POLL)["offers"] == []
+    assert dispatch_error(source, worker_a, CLAIM, assignment_id=row["id"]) == "unavailable"
 
 
 def test_mcp_claim_retry_fenced_release_and_paused_reconciliation(dispatch_mcp):

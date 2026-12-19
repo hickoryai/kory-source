@@ -343,13 +343,24 @@ class TicketDispatch:
     ) -> tuple[str, int]:
         repo, issue_id = row["repository"], row["issue_id"]
         saved = row["ticket"], row["ticket_url"]
-        options = {"original_session": original_session, "include_inactive": include_inactive}
-        session, number = self._local_work(repo, issue_id, *saved, **options)
+        session, number = self._local_work(
+            repo,
+            issue_id,
+            *saved,
+            original_session=original_session,
+            include_inactive=include_inactive,
+        )
         if session or not issue:
             return session, number
         current = issue["identifier"], issue["url"]
         if current != saved:
-            current_session, current_number = self._local_work(repo, issue_id, *current, **options)
+            current_session, current_number = self._local_work(
+                repo,
+                issue_id,
+                *current,
+                original_session=original_session,
+                include_inactive=include_inactive,
+            )
             if current_session:
                 return current_session, current_number
             number = number or current_number
@@ -487,7 +498,11 @@ class TicketDispatch:
         if self.enabled() and workstation_id in self.config.candidates:
             for row in self._rows("status IN ('queued', 'released') ORDER BY created_at, id"):
                 candidate = self.candidate(row)
-                if candidate and candidate[0] == workstation_id:
+                if (
+                    candidate
+                    and candidate[0] == workstation_id
+                    and (not owner or candidate[1] == owner)
+                ):
                     offers.append({"id": row["id"], "repository": row["repository"]})
                     break
         return {
@@ -648,10 +663,10 @@ class TicketDispatch:
                 return False
         elif row["session_id"]:
             return False
-        session, number = self._assignment_local_work(
+        conflicting_session, number = self._assignment_local_work(
             row, issue, original_session=original, include_inactive=True
         )
-        return not session and not number
+        return not conflicting_session and not number
 
     def receipt(
         self,

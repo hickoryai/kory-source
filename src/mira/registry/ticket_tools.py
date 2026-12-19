@@ -1,6 +1,5 @@
 """MCP transport for the workstation ticket dispatcher."""
 
-from contextlib import closing
 from typing import Literal
 
 from pydantic import Field, ValidationError
@@ -9,7 +8,7 @@ from mira.registry import ticket_api
 from mira.registry.model import Actor
 from mira.registry.ticket_api import Claim, Progress, Receipt, StrictBody
 from mira.registry.ticket_dispatch import TicketDispatch
-from mira.registry.ticket_evidence import EvidenceUnavailable
+from mira.registry.ticket_evidence import EvidenceUnavailable, TicketEvidence
 from mira.registry.workstations import StartRefused
 
 
@@ -29,7 +28,7 @@ class DispatchProgress(Assignment, Progress):
     pass
 
 
-_OPERATIONS = {
+_OPERATIONS: dict[str, tuple[type[StrictBody], str]] = {
     "poll_ticket_dispatch": (StrictBody, "Poll for ticket offers and unconfirmed claims."),
     "claim_ticket_dispatch": (Assignment, "Reserve a seat and return the ticket claim fence."),
     "check_ticket_dispatch_policy": (
@@ -65,8 +64,8 @@ def call_tool(name: str, args: object, actor: Actor) -> dict:
         raise StartRefused("invalid_arguments", "Arguments do not match the tool schema") from None
     if isinstance(body, DispatchReceipt) and not body.fields_match_outcome():
         raise StartRefused("invalid_arguments", "Receipt fields do not match the outcome")
-    service = ticket_api.dispatcher()
-    with closing(service.evidence):
+    with TicketEvidence() as evidence:
+        service = ticket_api.dispatcher(evidence=evidence)
         try:
             return _dispatch(service, body, binding.workstation_id, actor)
         except EvidenceUnavailable:
