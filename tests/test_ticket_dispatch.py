@@ -365,7 +365,8 @@ def report(service, claim, box, seq, state, *, progress=1, number=0, merge_sha="
     )
 
 
-def test_fenced_no_start_holds_existing_work_and_releases_capacity(network):
+@pytest.mark.parametrize("newer_without_pr", [False, True])
+def test_fenced_no_start_holds_existing_work_and_releases_capacity(network, newer_without_pr):
     net, _ = network
     box = connect(net)
     service = dispatch(net, Evidence(), box)
@@ -382,17 +383,26 @@ def test_fenced_no_start_holds_existing_work_and_releases_capacity(network):
             "pr": PR,
         },
     )
+    expected_session, expected_pr = "existing-session", PR
+    if newer_without_pr:
+        net.clock.now += 1
+        expected_session, expected_pr = "newer-session", ""
+        net.register(
+            Actor("agent", "other-runner", owner=OWNER),
+            {"session_id": expected_session, "repo": REPO, "ticket": claim["ticket"]},
+        )
     args = (claim["id"], box_id, claim["claim_id"])
     receipt = {"outcome": "not_started", "session_id": "", "reason": "policy_denied"}
     result = service.receipt(*args, **receipt)
     assert (result["status"], result["session_id"], result["pr"]) == (
         "held",
-        "existing-session",
-        PR,
+        expected_session,
+        expected_pr,
     )
+    assert service.detail(expected_session)["pr"] == expected_pr
     assert service.receipt(*args, **receipt) == result
     with pytest.raises(StartRefused, match="already settled"):
-        service.receipt(*args, outcome="started", session_id="existing-session", reason="")
+        service.receipt(*args, outcome="started", session_id=expected_session, reason="")
     assert service.poll(box_id) == {
         "offers": [{"id": waiting["id"], "repository": REPO}],
         "unconfirmed": [],

@@ -295,24 +295,20 @@ class TicketDispatch:
             "ORDER BY registered_at DESC, id",
             (repo, issue_id.lower(), ticket.lower(), url.lower()),
         )
-        live = next(
-            (
-                sid
-                for sid, _, status, deadline in sessions
-                if status == "live" and deadline > self.net.clock()
-            ),
-            "",
-        )
+        now = self.net.clock()
+        for session_id, link, status, deadline in sessions:
+            if status == "live" and deadline > now:
+                return session_id, pr_number(repo, link)
         for _, link, _, _ in sessions:
             if number := pr_number(repo, link):
-                return live, number
+                return "", number
         decisions = self.db.execute(
             "SELECT pr FROM registry_decisions WHERE LOWER(repo) = ? "
             "AND repo_platform IN ('', 'github') AND LOWER(ticket) IN (?, ?, ?) AND pr <> '' "
             "ORDER BY updated_at DESC, id",
             (repo, issue_id.lower(), ticket.lower(), url.lower()),
         )
-        return live, next((number for (pr,) in decisions if (number := pr_number(repo, pr))), 0)
+        return "", next((number for (pr,) in decisions if (number := pr_number(repo, pr))), 0)
 
     def _saved(self, repository: str, issue_id: str) -> dict | None:
         rows = self._rows(
@@ -351,7 +347,8 @@ class TicketDispatch:
             session, number = self._local_work(
                 repository, issue_id, issue["identifier"], issue["url"]
             )
-            number = number or pr_number(repository, existing_pr)
+            if not session:
+                number = number or pr_number(repository, existing_pr)
             hold = bool(legacy_started or session or number)
             now = self.net.clock()
             row = {
@@ -456,12 +453,20 @@ class TicketDispatch:
             session, number = self._local_work(
                 repo, row["issue_id"], row["ticket"], row["ticket_url"]
             )
-            if issue and (issue["identifier"], issue["url"]) != (row["ticket"], row["ticket_url"]):
+            if (
+                not session
+                and issue
+                and (issue["identifier"], issue["url"]) != (row["ticket"], row["ticket_url"])
+            ):
                 renamed_session, renamed_number = self._local_work(
                     repo, row["issue_id"], issue["identifier"], issue["url"]
                 )
-                session, number = session or renamed_session, number or renamed_number
-            number = number or pr_number(repo, pr)
+                if renamed_session:
+                    session, number = renamed_session, renamed_number
+                elif not number:
+                    number = renamed_number
+            if not session:
+                number = number or pr_number(repo, pr)
             if session or number or not issue or not issue["eligible"]:
                 row = self._update(
                     row,
