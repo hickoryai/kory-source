@@ -1,8 +1,10 @@
 import { fetchJson } from "./http"
-import type { OrgStatsModel } from "./types"
+import type { OrgStatsModel, ReviewQueueStatsModel } from "./types"
 
 // Org-wide stats and time-series.
 export const statsApi = {
+  getReviewQueueStats: () => fetchJson<ReviewQueueStatsModel>("/api/stats/review-queue"),
+
   getOrgStats: (period?: "day" | "week" | "month") =>
     fetchJson<OrgStatsModel>(
       period ? `/api/stats?period=${period}` : "/api/stats"

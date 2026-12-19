@@ -14,7 +14,12 @@ from contextlib import contextmanager, suppress
 from typing import Any
 
 from mira.core.repository_control import RepositoryKey
-from mira.index._store_shared import _StoreSharedMixin
+from mira.index._store_shared import (
+    REVIEW_ROUND_STATS_SELECT,
+    ReviewRoundStats,
+    _StoreSharedMixin,
+    combine_review_round_stats,
+)
 from mira.index.anchor_model import IndexedSymbol, IndexRun, SymbolAnchor
 from mira.index.anchor_rows import (
     anchor_from_row,
@@ -161,6 +166,7 @@ CREATE TABLE IF NOT EXISTS review_events (
     reviewed_paths TEXT NOT NULL DEFAULT '',
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_review_events_pr ON review_events (owner, repo, pr_number);
 
 CREATE TABLE IF NOT EXISTS review_comments (
     id SERIAL PRIMARY KEY,
@@ -1066,6 +1072,19 @@ class PgIndexStore(_StoreSharedMixin):
             )
             for r in rows
         ]
+
+    def review_round_stats(self, pr_numbers: list[int]) -> list[ReviewRoundStats]:
+        """Summarize all review rounds for a batch of PRs in this repository."""
+        if not pr_numbers:
+            return []
+        placeholders = ", ".join("%s" for _ in pr_numbers)
+        rows = self._fetchall(
+            REVIEW_ROUND_STATS_SELECT  # noqa: S608
+            + f"WHERE owner=%s AND repo=%s AND pr_number IN ({placeholders}) "
+            "GROUP BY pr_number, categories",
+            (self._owner, self._repo, *pr_numbers),
+        )
+        return combine_review_round_stats(rows)
 
     def list_review_events_for_pr(self, pr_number: int) -> list[ReviewEvent]:
         rows = self._fetchall(

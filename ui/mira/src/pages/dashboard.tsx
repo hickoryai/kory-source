@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react"
-import { useNavigate } from "react-router"
 import {
   Area,
   AreaChart,
@@ -12,7 +11,6 @@ import {
   YAxis,
 } from "recharts"
 
-import { Button } from "@/components/ui/button"
 import {
   Card,
   CardContent,
@@ -27,15 +25,8 @@ import {
   ChartTooltip,
   ChartTooltipContent,
 } from "@/components/ui/chart"
-import { GitHubIcon } from "@/components/ui/github-icon"
 import { Skeleton } from "@/components/ui/skeleton"
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableRow,
-} from "@/components/ui/table"
-import { api, type OrgLearnedRuleModel } from "@/lib/api"
+import { api } from "@/lib/api"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 
 export function DashboardPage() {
@@ -47,15 +38,17 @@ export function DashboardPage() {
     () => api.getTimeseries(period),
     [period],
   )
-  // Vulnerability widget — populated by the OSV poller. Swallow errors so a
-  // missing endpoint or transient failure just hides the card.
-  const { data: vulnSummary } = useAsync(
-    () => api.getVulnerabilitiesSummary().catch(() => null),
+  // Review queue — PRs waiting on a review, rounds in flight, and the mean
+  // wait of rounds started in the last 24h. Swallow errors so a missing
+  // endpoint or transient failure renders em dashes instead of breaking.
+  const { data: queue, loading: queueLoading } = useAsync(
+    () => api.getReviewQueueStats().catch(() => null),
     [],
   )
-  // Pending learnings awaiting admin approval — surfaced as a nudge.
-  const { data: pendingLearnings } = useAsync(
-    () => api.listLearnedRules("pending").catch(() => []),
+  // Vulnerability widget — populated by the OSV poller. Swallow errors so a
+  // missing endpoint or transient failure shows an em dash.
+  const { data: vulnSummary, loading: vulnLoading } = useAsync(
+    () => api.getVulnerabilitiesSummary().catch(() => null),
     [],
   )
 
@@ -127,56 +120,33 @@ export function DashboardPage() {
       )}
 
       {/* Stat cards */}
-      <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-4 md:grid-cols-3">
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>PRs Reviewed</CardDescription>
+            <CardDescription>PRs Awaiting Review</CardDescription>
             <CardTitle className="text-4xl tabular-nums">
-              {statsLoading ? <Skeleton className="h-9 w-16" /> : (rs?.total_reviews ?? 0)}
+              {queueLoading ? (
+                <Skeleton className="h-9 w-16" />
+              ) : queue ? (
+                queue.awaiting
+              ) : (
+                "—"
+              )}
             </CardTitle>
           </CardHeader>
           <CardFooter className="flex-col items-start gap-1 text-sm">
-            {statsLoading ? (
+            {queueLoading ? (
               <>
-                <Skeleton className="h-4 w-40" />
-                <Skeleton className="h-4 w-28" />
-              </>
-            ) : rs && rs.total_reviews > 0 ? (
-              <>
-                <div className="font-medium">
-                  Avg {rs.avg_comments_per_pr.toFixed(1)} comments per PR
-                </div>
-                <div className="text-muted-foreground">
-                  {rs.total_files_reviewed} files scanned
-                </div>
-              </>
-            ) : (
-              <div className="text-muted-foreground">No reviews yet</div>
-            )}
-          </CardFooter>
-        </Card>
-
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>Issues Found</CardDescription>
-            <CardTitle className="text-4xl tabular-nums">
-              {statsLoading ? <Skeleton className="h-9 w-16" /> : (rs?.total_comments ?? 0)}
-            </CardTitle>
-          </CardHeader>
-          <CardFooter className="flex-col items-start gap-1 text-sm">
-            {statsLoading ? (
-              <>
+                <Skeleton className="h-4 w-32" />
                 <Skeleton className="h-4 w-44" />
-                <Skeleton className="h-4 w-28" />
               </>
             ) : (
               <>
                 <div className="font-medium">
-                  {rs?.total_blockers ?? 0} blockers, {rs?.total_warnings ?? 0}{" "}
-                  warnings
+                  {queue ? queue.in_flight : "—"} being reviewed
                 </div>
                 <div className="text-muted-foreground">
-                  {rs?.total_suggestions ?? 0} suggestions
+                  {formatWait(queue?.avg_wait_ms_24h)} avg review wait time
                 </div>
               </>
             )}
@@ -215,42 +185,8 @@ export function DashboardPage() {
           </CardFooter>
         </Card>
 
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>Repositories</CardDescription>
-            <CardTitle className="text-4xl tabular-nums">
-              {statsLoading ? <Skeleton className="h-9 w-12" /> : (stats?.total_repos ?? 0)}
-            </CardTitle>
-          </CardHeader>
-          <CardFooter className="flex-col items-start gap-1 text-sm">
-            {statsLoading ? (
-              <>
-                <Skeleton className="h-4 w-32" />
-                <Skeleton className="h-4 w-40" />
-              </>
-            ) : (
-              <>
-                <div className="font-medium">
-                  {stats?.total_files ?? 0} files indexed
-                </div>
-                <div className="text-muted-foreground">
-                  {stats?.total_edges ?? 0} repository relationships
-                </div>
-              </>
-            )}
-          </CardFooter>
-        </Card>
+        <SecurityAlertsCard summary={vulnSummary ?? null} loading={vulnLoading} />
       </div>
-
-      {/* Security alerts — populated by the OSV poller. */}
-      {vulnSummary && (
-        <SecurityAlertsCard summary={vulnSummary} />
-      )}
-
-      {/* Nudge to review learnings waiting on admin approval. */}
-      {pendingLearnings && pendingLearnings.length > 0 && (
-        <PendingLearningsCard rules={pendingLearnings} />
-      )}
 
       {/* Period selector */}
       <div className="flex gap-1">
@@ -579,81 +515,49 @@ function CategoryBarChart({ categories }: { categories: Record<string, number> }
   )
 }
 
-function PendingLearningsCard({ rules }: { rules: OrgLearnedRuleModel[] }) {
-  const navigate = useNavigate()
-  const top = rules.slice(0, 3)
-  const more = rules.length - top.length
-  const href = "/learnings?tab=pending"
-  return (
-    <Card className="overflow-hidden">
-      <CardHeader className="pb-3">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <CardTitle className="text-base">
-              {rules.length} learning{rules.length !== 1 ? "s" : ""} awaiting approval
-            </CardTitle>
-            <CardDescription>Approve before they affect reviews.</CardDescription>
-          </div>
-          <Button asChild size="sm">
-            <a href={href}>Review &amp; approve</a>
-          </Button>
-        </div>
-      </CardHeader>
-      <CardContent className="px-0 pb-0">
-        <Table className="w-full">
-          <TableBody>
-            {top.map((r) => (
-              <TableRow
-                key={`${r.owner}/${r.repo}#${r.id}`}
-                className="cursor-pointer"
-                onClick={() => navigate(href)}
-              >
-                <TableCell className="w-px whitespace-nowrap font-mono text-xs text-muted-foreground">
-                  <span className="flex items-center gap-1.5">
-                    <GitHubIcon className="h-3.5 w-3.5 shrink-0" />
-                    {r.owner}/{r.repo}
-                  </span>
-                </TableCell>
-                <TableCell className="max-w-0 text-sm text-muted-foreground">
-                  <span className="block truncate">{r.rule_text}</span>
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-        {more > 0 && (
-          <a
-            href={href}
-            className="block border-t px-4 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted"
-          >
-            +{more} more pending
-          </a>
-        )}
-      </CardContent>
-    </Card>
-  )
+// Mean wait of review rounds started in the last 24h, or an em dash when
+// there were no samples.
+function formatWait(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "—"
+  const seconds = Math.round(ms / 1000)
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return rest ? `${hours}h ${rest}m` : `${hours}h`
 }
 
 function SecurityAlertsCard({
   summary,
+  loading,
 }: {
-  summary: import("@/lib/api").VulnerabilitySummary
+  summary: import("@/lib/api").VulnerabilitySummary | null
+  loading: boolean
 }) {
-  const buckets: { label: string; count: number; cls: string }[] = [
-    { label: "Critical", count: summary.critical, cls: "text-red-300" },
-    { label: "High", count: summary.high, cls: "text-orange-300" },
-    { label: "Moderate", count: summary.moderate, cls: "text-yellow-300" },
-    { label: "Low", count: summary.low, cls: "text-zinc-300" },
-  ]
+  const buckets: { label: string; count: number; cls: string }[] = summary
+    ? [
+        { label: "Critical", count: summary.critical, cls: "text-red-300" },
+        { label: "High", count: summary.high, cls: "text-orange-300" },
+        { label: "Moderate", count: summary.moderate, cls: "text-yellow-300" },
+        { label: "Low", count: summary.low, cls: "text-zinc-300" },
+      ]
+    : []
 
   return (
     <Card>
       <CardHeader className="pb-2">
         <div className="flex items-center justify-between">
           <div>
-            <CardDescription>Security alerts</CardDescription>
+            <CardDescription>Security Alerts</CardDescription>
             <CardTitle className="text-4xl tabular-nums">
-              {summary.total}
+              {loading ? (
+                <Skeleton className="h-9 w-12" />
+              ) : summary ? (
+                summary.total
+              ) : (
+                "—"
+              )}
             </CardTitle>
           </div>
           <a
@@ -665,7 +569,13 @@ function SecurityAlertsCard({
         </div>
       </CardHeader>
       <CardFooter>
-        {summary.total === 0 ? (
+        {loading ? (
+          <Skeleton className="h-4 w-40" />
+        ) : !summary ? (
+          <div className="text-sm text-muted-foreground">
+            Security alerts are unavailable.
+          </div>
+        ) : summary.total === 0 ? (
           <div className="text-sm text-muted-foreground">
             No known vulnerabilities across the org.
           </div>

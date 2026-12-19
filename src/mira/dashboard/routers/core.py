@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import UTC, datetime
 
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 
+from mira.auto_review.store import AutoReviewStore, ReviewPRKey
 from mira.core.repository_control import RepositoryKey
 from mira.dashboard import api as _api
 from mira.dashboard.api import (
     ActivityEventModel,
+    ActivityQueuePRModel,
     ActivityResponse,
+    ActivityReviewSummaryModel,
     CostEstimate,
     IndexStatusModel,
     OrgStatsModel,
+    ReviewQueueStatsModel,
     ReviewStatsModel,
     TimeSeriesPoint,
     _open_relationships,
@@ -132,52 +137,51 @@ async def events_stream(request: Request) -> StreamingResponse:
     )
 
 
-def _activity_repositories() -> list[tuple[str, str, str]]:
-    """Registered repositories plus any with a posted automatic review.
-
-    An automatic review records its event whether or not the repository was
-    ever registered or indexed, so its repository is listed here too.
-    """
-    seen = {(r.platform, r.owner, r.repo) for r in _api._app_db.list_repos()}
-    try:
-        from mira.auto_review.store import AutoReviewStore
-
-        seen.update(AutoReviewStore(_api._app_db).posted_repositories())
-    except Exception:
-        logger.warning("Failed to list automatically reviewed repositories", exc_info=True)
-    disabled = _api._app_db.disabled_repository_keys()
-    return sorted(entry for entry in seen if RepositoryKey(*entry) not in disabled)
-
-
 @router.get("/api/activity", response_model=ActivityResponse)
 def list_activity(
     limit: int = 200, repo: str = "", q: str = "", platform: str = ""
 ) -> ActivityResponse:
-    """Org-wide feed of review events across all repos.
+    """Org-wide feed of completed reviews and currently queued or running PRs.
 
     Flattens per-repo review_events into a single list sorted by created_at
     (newest first), attaching owner/repo to each. Supports an optional repo
     filter ("owner/repo") and a case-insensitive search `q` matched across the
     PR title, PR number, repo slug, and categories (multi-word queries AND).
     """
-    terms = [t for t in q.lower().split() if t]
+    terms = q.lower().split()
+    queue = AutoReviewStore(_api._app_db)
+    disabled = _api._app_db.disabled_repository_keys()
+    repos = {(r.platform, r.owner, r.repo) for r in _api._app_db.list_repos()}
+    repos.update(queue.posted_repositories())
+    active = [
+        (key, title)
+        for key, title, _state in queue.active_rounds()
+        if RepositoryKey(*key[:3]) not in disabled
+    ]
+    repos = {entry for entry in repos if RepositoryKey(*entry) not in disabled}
+    visible_repos = repos | {key[:3] for key, _title in active}
+    repo_slugs = sorted({f"{owner}/{name}" for _platform, owner, name in visible_repos})
 
-    repos = _activity_repositories()
-    repo_slugs = sorted({f"{owner}/{name}" for _platform, owner, name in repos})
+    def matches_repo(entry_platform: str, owner: str, name: str) -> bool:
+        return (not repo or f"{owner}/{name}" == repo) and (
+            not platform or platform == entry_platform
+        )
+
+    def matches_search(title: str, number: int, slug: str, categories: str = "") -> bool:
+        haystack = f"{title} #{number} {slug} {categories}".lower()
+        return all(term in haystack for term in terms)
 
     events: list[ActivityEventModel] = []
-    for entry_platform, owner, name in repos:
+    for entry_platform, owner, name in sorted(repos):
         slug = f"{owner}/{name}"
-        if (repo and slug != repo) or (platform and platform != entry_platform):
+        if not matches_repo(entry_platform, owner, name):
             continue
         try:
             store = IndexStore.open(owner, name, platform=entry_platform)
             try:
                 for e in store.list_review_events(limit=500):
-                    if terms:
-                        haystack = f"{e.pr_title} #{e.pr_number} {slug} {e.categories}".lower()
-                        if not all(t in haystack for t in terms):
-                            continue
+                    if not matches_search(e.pr_title, e.pr_number, slug, e.categories):
+                        continue
                     events.append(
                         ActivityEventModel(
                             id=e.id,
@@ -207,7 +211,106 @@ def list_activity(
             logger.warning("Failed to read activity for %s", slug, exc_info=True)
 
     events.sort(key=lambda ev: ev.created_at, reverse=True)
-    return ActivityResponse(events=events[:limit], repos=repo_slugs)
+    latest_matching: dict[ReviewPRKey, ActivityEventModel] = {}
+    for event in events:
+        latest_matching.setdefault(
+            (event.platform, event.owner, event.repo, event.pr_number), event
+        )
+    events = events[:limit]
+    completed_keys = {(e.platform, e.owner, e.repo, e.pr_number) for e in events}
+    active_titles: dict[ReviewPRKey, str] = {}
+    for key, title in active:
+        p, o, r, n = key
+        if matches_repo(p, o, r) and (
+            key in latest_matching or matches_search(title, n, f"{o}/{r}")
+        ):
+            active_titles.setdefault(key, title)
+
+    summaries = queue.queue_activity(sorted(completed_keys | active_titles.keys()))
+    queue_prs = [
+        ActivityQueuePRModel(
+            platform=p,
+            owner=o,
+            repo=r,
+            pr_number=n,
+            pr_title=active_titles.get((p, o, r, n), ""),
+            status=summary.status,
+            last_queued_at=summary.last_queued_at,
+            wait_rounds=summary.wait_rounds,
+            avg_wait_ms=summary.avg_wait_ms,
+            # Keep identity for a live PR outside the capped event feed.
+            latest_review=latest_matching.get((p, o, r, n))
+            if (p, o, r, n) not in completed_keys
+            else None,
+        )
+        for (p, o, r, n), summary in summaries.items()
+        if summary.status != "Completed" or (p, o, r, n) in completed_keys
+    ]
+    visible_keys = completed_keys | {
+        (pr.platform, pr.owner, pr.repo, pr.pr_number) for pr in queue_prs
+    }
+    keys_by_repo: dict[tuple[str, str, str], list[int]] = {}
+    for p, o, r, n in sorted(visible_keys):
+        keys_by_repo.setdefault((p, o, r), []).append(n)
+
+    review_summaries: list[ActivityReviewSummaryModel] = []
+    for (p, o, r), numbers in keys_by_repo.items():
+        try:
+            store = IndexStore.open(o, r, platform=p, create=False)
+            if store is None:
+                continue
+            try:
+                for offset in range(0, len(numbers), 200):
+                    for stats in store.review_round_stats(numbers[offset : offset + 200]):
+                        review_summaries.append(
+                            ActivityReviewSummaryModel(
+                                platform=p,
+                                owner=o,
+                                repo=r,
+                                pr_number=stats.pr_number,
+                                review_count=stats.count,
+                                avg_review_ms=stats.duration_ms / stats.count,
+                                last_reviewed_at=stats.last_reviewed_at,
+                                comments=stats.comments,
+                                blockers=stats.blockers,
+                                warnings=stats.warnings,
+                                suggestions=stats.suggestions,
+                                categories=sorted(stats.categories),
+                            )
+                        )
+            finally:
+                store.close()
+        except Exception:
+            logger.warning("Failed to aggregate review rounds for %s/%s", o, r, exc_info=True)
+
+    return ActivityResponse(
+        events=events, repos=repo_slugs, queue_prs=queue_prs, review_summaries=review_summaries
+    )
+
+
+@router.get("/api/stats/review-queue", response_model=ReviewQueueStatsModel)
+def get_review_queue_stats() -> ReviewQueueStatsModel:
+    queue = AutoReviewStore(_api._app_db)
+    disabled = _api._app_db.disabled_repository_keys()
+    waiting = set()
+    running = set()
+    for key, _title, state in queue.active_rounds():
+        if RepositoryKey(*key[:3]) not in disabled:
+            (running if state == "running" else waiting).add(key)
+
+    count = 0
+    total = 0.0
+    now = time.time()
+    for platform, owner, repo, rounds, seconds in queue.recent_wait_totals(now - 86400, now):
+        if RepositoryKey(platform, owner, repo) not in disabled:
+            count += rounds
+            total += seconds
+
+    return ReviewQueueStatsModel(
+        awaiting=len(waiting - running),
+        in_flight=len(running),
+        avg_wait_ms_24h=total * 1000 / count if count else None,
+    )
 
 
 @router.get("/api/stats", response_model=OrgStatsModel)

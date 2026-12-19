@@ -3,11 +3,12 @@ import type { ActivityDetailModel, ActivityResponse } from "./types"
 
 // Org-wide feed of review events across all repos.
 export const activityApi = {
-  listActivity: (params?: { limit?: number; repo?: string; q?: string }) => {
+  listActivity: (params?: { limit?: number; repo?: string; q?: string; platform?: string }) => {
     const qs = new URLSearchParams()
     if (params?.limit != null) qs.set("limit", String(params.limit))
     if (params?.repo) qs.set("repo", params.repo)
     if (params?.q) qs.set("q", params.q)
+    if (params?.platform) qs.set("platform", params.platform)
     const query = qs.toString()
     return fetchJson<ActivityResponse>(
       query ? `/api/activity?${query}` : "/api/activity"

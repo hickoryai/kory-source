@@ -3,7 +3,6 @@ import {
   Anchor,
   Bot,
   BookOpen,
-  Brain,
   ChevronRight,
   ChevronsUpDown,
   Database,
@@ -87,7 +86,6 @@ const navItems = [
   { to: "/anchors", icon: Anchor, label: "Anchors" },
   { to: "/registry", icon: Landmark, label: "Registry" },
   { to: "/rules", icon: BookOpen, label: "Rules" },
-  { to: "/learnings", icon: Brain, label: "Learnings" },
   { to: "/users", icon: Users, label: "Users", adminOnly: true },
   { to: "/agents", icon: Bot, label: "Agents" },
 ]
@@ -347,7 +345,7 @@ export function DashboardLayout() {
         <SidebarRail />
       </Sidebar>
 
-      <SidebarInset>
+      <SidebarInset className="min-w-0">
         <header className="flex h-12 shrink-0 items-center gap-2 border-b px-4">
           <SidebarTrigger className="-ml-1" />
           <AppBreadcrumb />

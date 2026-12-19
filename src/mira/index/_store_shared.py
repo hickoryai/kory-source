@@ -7,6 +7,7 @@ they don't touch SQL themselves, so they live in one place.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -17,6 +18,49 @@ if TYPE_CHECKING:
         ExternalRef,
         FileSummary,
     )
+
+
+@dataclass
+class ReviewRoundStats:
+    pr_number: int
+    count: int = 0
+    duration_ms: int = 0
+    last_reviewed_at: float = 0
+    comments: int = 0
+    blockers: int = 0
+    warnings: int = 0
+    suggestions: int = 0
+    categories: set[str] = field(default_factory=set)
+
+
+# Group the stored category strings in SQL to avoid transferring a row per round
+# or truncating categories at a database-specific string aggregation limit.
+REVIEW_ROUND_STATS_SELECT = (
+    "SELECT pr_number, categories, COUNT(*), SUM(duration_ms), MAX(created_at), "
+    "SUM(comments_posted), SUM(blockers), SUM(warnings), SUM(suggestions) "
+    "FROM review_events "
+)
+
+
+def combine_review_round_stats(
+    rows: Iterable[tuple[int, str, int, int, float, int, int, int, int]],
+) -> list[ReviewRoundStats]:
+    by_pr: dict[int, ReviewRoundStats] = {}
+    for n, categories, count, duration, latest, comments, blockers, warnings, suggestions in rows:
+        if n not in by_pr:
+            by_pr[n] = ReviewRoundStats(n, last_reviewed_at=latest)
+        stats = by_pr[n]
+        stats.count += count
+        stats.duration_ms += int(duration)
+        stats.last_reviewed_at = max(stats.last_reviewed_at, latest)
+        stats.comments += int(comments)
+        stats.blockers += int(blockers)
+        stats.warnings += int(warnings)
+        stats.suggestions += int(suggestions)
+        stats.categories.update(
+            category for token in categories.split(",") if (category := token.strip())
+        )
+    return [by_pr[number] for number in sorted(by_pr)]
 
 
 class _StoreSharedMixin:

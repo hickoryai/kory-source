@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from mira import __version__
+from mira.auto_review.store import ReviewStatus
 from mira.core.repository_control import PLATFORM_PREFERENCE, RepositoryKey, repository_work_allowed
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase, RepoRecord
@@ -82,9 +83,9 @@ def _open_store(owner: str, repo: str, platform: str = "") -> Generator[IndexSto
 
 @contextmanager
 def _open_activity_store(
-    owner: str, repo: str, platform: str = ""
+    owner: str, repo: str, pr_number: int, platform: str = ""
 ) -> Generator[tuple[IndexStore, str], None, None]:
-    """Select a visible registered or automatically reviewed repository."""
+    """Open review history for a visible repository or a PR in the live queue."""
     from mira.auto_review.store import AutoReviewStore
 
     disabled = _app_db.disabled_repository_keys()
@@ -98,13 +99,22 @@ def _open_activity_store(
         record = _pick_platform_record(records)
         selected = record.platform
     else:
+        queue = AutoReviewStore(_app_db)
         platforms = [
             p
-            for p, o, r in AutoReviewStore(_app_db).posted_repositories()
+            for p, o, r in queue.posted_repositories()
             if (o, r) == (owner, repo)
             and (not platform or platform == p)
             and RepositoryKey(p, o, r) not in disabled
         ]
+        if not platforms:
+            platforms = [
+                p
+                for (p, o, r, number), _title, _state in queue.active_rounds()
+                if (o, r, number) == (owner, repo, pr_number)
+                and (not platform or platform == p)
+                and RepositoryKey(p, o, r) not in disabled
+            ]
         if not platforms:
             raise HTTPException(status_code=404, detail="Repository not found")
         selected = min(platforms, key=lambda p: PLATFORM_PREFERENCE.get(p, 99))
@@ -272,9 +282,45 @@ class ActivityEventModel(ReviewEventModel):
     author_avatar_url: str = ""
 
 
+class ActivityQueuePRModel(BaseModel):
+    platform: str
+    owner: str
+    repo: str
+    pr_number: int
+    pr_title: str = ""
+    status: ReviewStatus
+    last_queued_at: float
+    wait_rounds: int
+    avg_wait_ms: float | None
+    latest_review: ActivityEventModel | None = None
+
+
+class ActivityReviewSummaryModel(BaseModel):
+    platform: str
+    owner: str
+    repo: str
+    pr_number: int
+    review_count: int
+    avg_review_ms: float
+    last_reviewed_at: float
+    comments: int
+    blockers: int
+    warnings: int
+    suggestions: int
+    categories: list[str]
+
+
 class ActivityResponse(BaseModel):
     events: list[ActivityEventModel]
     repos: list[str]
+    queue_prs: list[ActivityQueuePRModel] = Field(default_factory=list)
+    review_summaries: list[ActivityReviewSummaryModel] = Field(default_factory=list)
+
+
+class ReviewQueueStatsModel(BaseModel):
+    awaiting: int
+    in_flight: int
+    avg_wait_ms_24h: float | None
 
 
 class ReviewCommentModel(BaseModel):
@@ -1477,7 +1523,7 @@ def get_activity_detail(
     activity timeline renders."""
     import json as _json
 
-    with _open_activity_store(owner, repo, platform) as (store, selected):
+    with _open_activity_store(owner, repo, pr_number, platform) as (store, selected):
         all_events = store.list_review_events_for_pr(pr_number)
         # Guard against a mis-scoped store: per-repo SQLite DBs have no
         # owner/repo columns, so validate via the pr_url each event recorded.

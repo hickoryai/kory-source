@@ -12,7 +12,12 @@ from dataclasses import dataclass, field
 
 from mira.core.repository_control import RepositoryKey
 from mira.db.url import is_server
-from mira.index._store_shared import _StoreSharedMixin
+from mira.index._store_shared import (
+    REVIEW_ROUND_STATS_SELECT,
+    ReviewRoundStats,
+    _StoreSharedMixin,
+    combine_review_round_stats,
+)
 from mira.index.anchor_model import IndexedSymbol, IndexRun, SymbolAnchor
 from mira.index.anchor_rows import (
     anchor_from_row,
@@ -132,6 +137,8 @@ CREATE TABLE IF NOT EXISTS review_events (
     reviewed_paths TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0
 );
+
+CREATE INDEX IF NOT EXISTS idx_review_events_pr ON review_events (pr_number);
 
 -- Individual review comments Mira posted (one row per comment, per pass).
 CREATE TABLE IF NOT EXISTS review_comments (
@@ -496,13 +503,14 @@ class IndexStore(_StoreSharedMixin):
         self._conn.commit()
 
     @classmethod
-    def open(cls, owner: str, repo: str, platform: str = "github"):  # type: ignore[no-untyped-def]
+    def open(cls, owner: str, repo: str, platform: str = "github", *, create: bool = True):  # type: ignore[no-untyped-def]
         """Open (or create) the index store for a repo.
 
         Returns a PgIndexStore if DATABASE_URL is set, otherwise an IndexStore
         backed by a per-repo SQLite file. Non-GitHub platforms are namespaced
         (``_{platform}/{owner}``) so a same-named repo on another platform gets
         its own store; GitHub paths are unchanged for back-compat.
+        With create=False, a missing SQLite index returns None.
         """
         key_owner = owner if platform == "github" else f"_{platform}/{owner}"
         db_url = os.environ.get("DATABASE_URL", "")
@@ -516,8 +524,10 @@ class IndexStore(_StoreSharedMixin):
 
         index_dir = os.environ.get("MIRA_INDEX_DIR", _INDEX_DIR)
         repo_dir = os.path.join(index_dir, key_owner)
-        os.makedirs(repo_dir, exist_ok=True)
         db_path = os.path.join(repo_dir, f"{repo}.db")
+        if not create and not os.path.isfile(db_path):
+            return None
+        os.makedirs(repo_dir, exist_ok=True)
         return cls(db_path)
 
     def get_summary(self, path: str) -> FileSummary | None:
@@ -944,6 +954,18 @@ class IndexStore(_StoreSharedMixin):
             )
             for r in rows
         ]
+
+    def review_round_stats(self, pr_numbers: list[int]) -> list[ReviewRoundStats]:
+        """Summarize all review rounds for a batch of PRs in this repository."""
+        if not pr_numbers:
+            return []
+        placeholders = ", ".join("?" for _ in pr_numbers)
+        rows = self._conn.execute(
+            REVIEW_ROUND_STATS_SELECT  # noqa: S608
+            + f"WHERE pr_number IN ({placeholders}) GROUP BY pr_number, categories",
+            pr_numbers,
+        )
+        return combine_review_round_stats(rows)
 
     def list_review_events_for_pr(self, pr_number: int) -> list[ReviewEvent]:
         rows = self._conn.execute(

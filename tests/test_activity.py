@@ -3,10 +3,14 @@ supports repo + search filtering."""
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from mira.auto_review.store import AutoReviewStore
+from mira.core.repository_control import RepositoryKey
 from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.routers import core
@@ -105,3 +109,277 @@ def test_search_ands_multiple_terms(patched_db: AppDatabase):
     # "security" matches PRs 1 and 7; adding "web" narrows to just PR 1.
     out = core.list_activity(q="security web")
     assert [e.pr_number for e in out.events] == [1]
+
+
+def _round(
+    queue: AutoReviewStore,
+    number: int,
+    state: str,
+    created: float,
+    started: float = 0,
+    *,
+    repo: str = "web",
+    platform: str = "github",
+    title: str = "Update example",
+) -> str:
+    round_id = f"{platform}:{repo}:{number}:{created}"
+    with queue._cursor() as cur:
+        cur.execute(
+            "INSERT INTO auto_review_requests (id, platform, owner, repo, pr_number, head_sha, "
+            "title, state, created_at, updated_at, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                round_id,
+                platform,
+                "acme",
+                repo,
+                number,
+                round_id,
+                title,
+                state,
+                created,
+                created,
+                started,
+            ),
+        )
+    return round_id
+
+
+def _disable(db: AppDatabase, repo: str) -> None:
+    with db.repository_transaction() as execute:
+        db.write_repository_control(execute, RepositoryKey("github", "acme", repo), False, 1)
+
+
+def test_queue_aggregates_include_rounds_older_than_the_completed_feed(patched_db: AppDatabase):
+    _seed(patched_db)
+    queue = AutoReviewStore(patched_db)
+    _round(queue, 2, "posted", 5, 7)
+    _round(queue, 2, "running", 150, 154)
+    _round(queue, 2, "queued", 310)
+    _round(queue, 2, "posted", 325)  # Legacy row with no start timestamp.
+    _round(queue, 2, "superseded", 330, 500)
+    _round(queue, 2, "skipped", 340, 500)
+
+    out = core.list_activity(limit=1)
+
+    assert [event.pr_number for event in out.events] == [2]
+    (pr,) = out.queue_prs
+    assert (pr.status, pr.avg_wait_ms, pr.wait_rounds, pr.last_queued_at) == (
+        "In-Flight",
+        3000,
+        2,
+        340,
+    )
+
+
+def test_queue_only_prs_are_filtered_before_the_completed_limit(patched_db: AppDatabase):
+    queue = AutoReviewStore(patched_db)
+    _round(queue, 3, "queued", 100, repo="external", title="Update scanner")
+    _round(queue, 4, "running", 110, 112, repo="external", title="Fix scanner")
+    _round(queue, 3, "running", 120, 125, repo="external", platform="gitlab", title="Merge scanner")
+    _round(queue, 5, "queued", 130, repo="disabled", title="Update scanner")
+    _disable(patched_db, "disabled")
+
+    out = core.list_activity(limit=1, repo="acme/external", platform="github", q="SCANNER external")
+    assert not out.events
+    assert out.repos == ["acme/external"]
+    assert [(pr.pr_number, pr.pr_title, pr.status, pr.avg_wait_ms) for pr in out.queue_prs] == [
+        (3, "Update scanner", "Waiting", None),
+        (4, "Fix scanner", "In-Flight", 2000),
+    ]
+    assert not core.list_activity(q="unrelated").queue_prs
+    assert not core.list_activity(repo="acme/disabled").queue_prs
+
+
+def test_active_pr_can_match_review_categories_beyond_the_completed_limit(patched_db: AppDatabase):
+    _seed(patched_db)
+    _round(AutoReviewStore(patched_db), 1, "queued", 400)
+
+    out = core.list_activity(limit=1, q="security")
+    assert [event.pr_number for event in out.events] == [7]
+    (queued,) = out.queue_prs
+    assert (queued.pr_number, queued.status) == (1, "Waiting")
+    assert queued.latest_review is not None
+    assert queued.latest_review.categories == "bug,security"
+
+
+def test_round_summaries_include_history_outside_completed_feed_limit(patched_db: AppDatabase):
+    patched_db.register_repo("acme", "web")
+    store = IndexStore.open("acme", "web")
+    for number, created_at, duration_ms in [(1, 100, 1000), (1, 200, 7000), (2, 300, 5000)]:
+        older_round = created_at == 100
+        store.record_review(
+            pr_number=number,
+            pr_title=f"PR {number}",
+            pr_url=f"https://github.com/acme/web/pull/{number}",
+            comments_posted=6 if older_round else 2,
+            blockers=3 if older_round else 1,
+            warnings=2 if older_round else 0,
+            suggestions=1 if older_round else 0,
+            categories=" earlier, shared " if older_round else "shared",
+            duration_ms=duration_ms,
+            created_at=created_at,
+        )
+    store.close()
+    _round(AutoReviewStore(patched_db), 1, "queued", 400)
+
+    for limit, event_numbers in ((1, [2]), (2, [2, 1])):
+        out = core.list_activity(limit=limit)
+        assert [event.pr_number for event in out.events] == event_numbers
+        assert [(pr.pr_number, pr.status) for pr in out.queue_prs] == [(1, "Waiting")]
+        assert [
+            (pr.pr_number, pr.review_count, pr.avg_review_ms, pr.last_reviewed_at)
+            for pr in out.review_summaries
+        ] == [(1, 2, 4000, 200), (2, 1, 5000, 300)]
+        older_and_newer = out.review_summaries[0]
+        assert (older_and_newer.comments, older_and_newer.blockers) == (8, 4)
+        assert (older_and_newer.warnings, older_and_newer.suggestions) == (2, 1)
+        assert older_and_newer.categories == ["earlier", "shared"]
+        if limit == 1:
+            latest = out.queue_prs[0].latest_review
+            assert latest is not None and latest.created_at == 200
+        else:
+            assert out.queue_prs[0].latest_review is None
+    detail = api.get_activity_detail("acme", "web", 1, "github")
+    assert [review.duration_ms for review in detail.reviews] == [7000, 1000]
+
+
+def test_unregistered_active_pr_can_open_its_completed_history(patched_db: AppDatabase):
+    store = IndexStore.open("acme", "external")
+    for n in (7, 8):
+        store.record_review(
+            pr_number=n,
+            pr_title="Example",
+            pr_url=f"https://github.com/acme/external/pull/{n}",
+            comments_posted=0,
+            blockers=0,
+            warnings=0,
+            duration_ms=1000,
+        )
+    store.close()
+    _round(AutoReviewStore(patched_db), 7, "queued", 400, repo="external")
+
+    out = core.list_activity(limit=1)
+    assert not out.events
+    assert [(pr.pr_number, pr.review_count) for pr in out.review_summaries] == [(7, 1)]
+    assert len(api.get_activity_detail("acme", "external", 7, "github").reviews) == 1
+    with pytest.raises(api.HTTPException, match="Repository not found"):
+        api.get_activity_detail("acme", "external", 8, "github")
+
+
+@pytest.mark.parametrize("pr_count", [1, 500])
+def test_completed_round_lookups_are_batched_and_indexed(
+    patched_db: AppDatabase, monkeypatch, pr_count
+):
+    patched_db.register_repo("acme", "web")
+    store = IndexStore.open("acme", "web")
+    path = store._db_path
+    store._conn.executemany(
+        "INSERT INTO review_events (pr_number, duration_ms, created_at) VALUES (?, ?, ?)",
+        [
+            (number, duration_ms, created_at)
+            for number in range(pr_count)
+            for duration_ms, created_at in ((2000, number + 1000), (4000, number + 1))
+        ],
+    )
+    store._conn.commit()
+    store.close()
+
+    statements: list[str] = []
+    original = IndexStore.open
+
+    def traced_open(*args, **kwargs):
+        store = original(*args, **kwargs)
+        store._conn.set_trace_callback(statements.append)
+        return store
+
+    monkeypatch.setattr(IndexStore, "open", traced_open)
+    out = core.list_activity(limit=pr_count)
+    assert len(out.events) == len(out.review_summaries) == pr_count
+    assert all(pr.review_count == 2 and pr.avg_review_ms == 3000 for pr in out.review_summaries)
+
+    lookups = [sql for sql in statements if "SUM(duration_ms)" in sql]
+    assert len(lookups) == (pr_count + 199) // 200
+    with closing(sqlite3.connect(path)) as conn:
+        for sql in lookups:
+            plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]  # noqa: S608
+            assert any("SEARCH" in line and "idx_review_events_pr" in line for line in plan), plan
+            assert all("SCAN review_events" not in line for line in plan), plan
+
+
+def test_requeued_round_stops_contributing_wait_until_its_next_start(patched_db: AppDatabase):
+    queue = AutoReviewStore(patched_db)
+    round_id = _round(queue, 3, "running", 100, 103)
+    assert core.list_activity().queue_prs[0].avg_wait_ms == 3000
+
+    assert queue.requeue_unposted(round_id)
+    pr = core.list_activity().queue_prs[0]
+    assert (pr.status, pr.avg_wait_ms, pr.wait_rounds, pr.last_queued_at) == (
+        "Waiting",
+        None,
+        0,
+        100,
+    )
+
+    assert queue.claim_next("worker", lease_seconds=30, deadline_seconds=30)
+    pr = core.list_activity().queue_prs[0]
+    assert pr.status == "In-Flight"
+    assert pr.wait_rounds == 1
+
+
+def test_dashboard_queue_counts_distinct_prs_and_recent_rounds(
+    patched_db: AppDatabase, monkeypatch
+):
+    monkeypatch.setattr(core.time, "time", lambda: 186400)
+    queue = AutoReviewStore(patched_db)
+    _round(queue, 1, "queued", 100)
+    _round(queue, 1, "running", 99996, 100000)  # Exactly 24 hours ago.
+    _round(queue, 1, "posted", 109994, 110000)
+    _round(queue, 2, "queued", 120000)
+    _round(queue, 2, "queued", 120001)
+    _round(queue, 3, "posted", 99990, 99999)  # Older than the window.
+    _round(queue, 4, "skipped", 120010, 120030)
+    _round(queue, 5, "superseded", 120020, 120050)
+    _round(queue, 6, "running", 120010, 120030, repo="disabled")
+    _disable(patched_db, "disabled")
+
+    assert core.get_review_queue_stats().model_dump() == {
+        "awaiting": 1,
+        "in_flight": 1,
+        "avg_wait_ms_24h": 5000,
+    }
+    monkeypatch.setattr(core.time, "time", lambda: 286400)
+    assert core.get_review_queue_stats().avg_wait_ms_24h is None
+
+
+@pytest.mark.parametrize("pr_count", [1, 500])
+def test_queue_activity_queries_use_indexes_and_batch_by_pr(patched_db: AppDatabase, pr_count: int):
+    queue = AutoReviewStore(patched_db)
+    for number in range(pr_count):
+        _round(queue, number, "running", number + 1, number + 2, repo=f"repo-{number % 3}")
+
+    statements: list[str] = []
+    conn = patched_db._sqlite_conn
+    assert conn is not None
+    conn.set_trace_callback(statements.append)
+    try:
+        assert len(core.list_activity().queue_prs) == pr_count
+        core.get_review_queue_stats()
+    finally:
+        conn.set_trace_callback(None)
+
+    live = [sql for sql in statements if "state IN ('queued', 'running')" in sql]
+    aggregates = [sql for sql in statements if "MAX(created_at)" in sql]
+    recent = [sql for sql in statements if "WHERE started_at >=" in sql]
+    assert len(live) == 2  # One per endpoint.
+    assert len(aggregates) == (pr_count + 199) // 200
+    assert len(recent) == 1
+
+    for queries, index in (
+        (live, "auto_review_requests_state_idx"),
+        (aggregates, "sqlite_autoindex_auto_review_requests_2"),
+        (recent, "auto_review_requests_started_at_idx"),
+    ):
+        for sql in queries:
+            plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]  # noqa: S608
+            assert any("SEARCH" in line and index in line for line in plan), plan
+            assert all("SCAN auto_review_requests" not in line for line in plan), plan
