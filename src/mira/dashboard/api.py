@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from mira import __version__
+from mira.auto_review.store import ReviewStatus
 from mira.core.repository_control import PLATFORM_PREFERENCE, RepositoryKey, repository_work_allowed
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase, RepoRecord
@@ -272,9 +273,28 @@ class ActivityEventModel(ReviewEventModel):
     author_avatar_url: str = ""
 
 
+class ActivityQueuePRModel(BaseModel):
+    platform: str
+    owner: str
+    repo: str
+    pr_number: int
+    pr_title: str = ""
+    status: ReviewStatus
+    last_queued_at: float
+    wait_rounds: int
+    avg_wait_ms: float | None
+
+
 class ActivityResponse(BaseModel):
     events: list[ActivityEventModel]
     repos: list[str]
+    queue_prs: list[ActivityQueuePRModel] = Field(default_factory=list)
+
+
+class ReviewQueueStatsModel(BaseModel):
+    awaiting: int
+    in_flight: int
+    avg_wait_ms_24h: float | None
 
 
 class ReviewCommentModel(BaseModel):

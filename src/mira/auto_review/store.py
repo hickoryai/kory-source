@@ -26,12 +26,29 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from mira.dashboard.db import AppDatabase
 from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
+
+ReviewPRKey = tuple[str, str, str, int]
+ReviewStatus = Literal["Completed", "Waiting", "In-Flight"]
+
+_WAIT_SECONDS = (
+    "CASE WHEN state IN ('running', 'posted') AND started_at > 0 "
+    "AND started_at >= created_at THEN started_at - created_at END"
+)
+
+
+@dataclass(frozen=True)
+class QueueActivity:
+    status: ReviewStatus
+    last_queued_at: float
+    wait_rounds: int
+    avg_wait_ms: float | None
+
 
 # Standalone decision judgments have no pull request or kept conversation.
 _WORK_ACTIVE = (
@@ -380,6 +397,11 @@ class AutoReviewStore:
             self._ensure_reviewer_routing(cur)
             self._ensure_retry_columns(cur)
             self._ensure_head_role_unique(cur)
+            # A legacy SQLite table rebuild drops its old indexes.
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS auto_review_requests_started_at_idx "
+                "ON auto_review_requests (started_at)"
+            )
             self._ensure_work_claim(cur)
 
     def repository_allows(self, request: AutoReviewRequest) -> bool:
@@ -520,6 +542,71 @@ class AutoReviewStore:
                 "WHERE state = 'posted' ORDER BY platform, owner, repo"
             )
             return [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+
+    def active_rounds(self) -> list[tuple[ReviewPRKey, str, str]]:
+        """Return the title and state of each live round, newest first."""
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT platform, owner, repo, pr_number, title, state "
+                "FROM auto_review_requests WHERE state IN ('queued', 'running') "
+                "ORDER BY created_at DESC, id DESC"
+            )
+            return [((p, o, r, n), title, state) for p, o, r, n, title, state in cur.fetchall()]
+
+    def queue_activity(self, keys: list[ReviewPRKey]) -> dict[ReviewPRKey, QueueActivity]:
+        """Summarize all known rounds for the requested PRs using the unique key prefix."""
+        activity = {}
+        with self._cursor() as cur:
+            for offset in range(0, len(keys), 200):
+                by_repo: dict[tuple[str, str, str], list[int]] = {}
+                for platform, owner, repo, number in keys[offset : offset + 200]:
+                    by_repo.setdefault((platform, owner, repo), []).append(number)
+                predicates = []
+                params: list[str | int] = []
+                for repo_key, numbers in by_repo.items():
+                    placeholders = ", ".join("?" for _ in numbers)
+                    predicates.append(
+                        f"(platform = ? AND owner = ? AND repo = ? AND pr_number IN ({placeholders}))"
+                    )
+                    params.extend((*repo_key, *numbers))
+                where = " OR ".join(predicates)
+                cur.execute(
+                    "SELECT platform, owner, repo, pr_number, "  # noqa: S608
+                    "MAX(CASE WHEN state = 'running' THEN 1 ELSE 0 END), "
+                    "MAX(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), "
+                    "MAX(created_at), COUNT(" + _WAIT_SECONDS + "), "
+                    "AVG(" + _WAIT_SECONDS + ") "
+                    f"FROM auto_review_requests WHERE {where} "
+                    "GROUP BY platform, owner, repo, pr_number",
+                    tuple(params),
+                )
+                for p, o, r, n, running, queued, last, count, avg in cur.fetchall():
+                    status = "In-Flight" if running else "Waiting" if queued else "Completed"
+                    activity[p, o, r, n] = QueueActivity(
+                        status,
+                        float(last),
+                        int(count),
+                        float(avg) * 1000 if avg is not None else None,
+                    )
+        return activity
+
+    def recent_wait_totals(
+        self, since: float, until: float
+    ) -> list[tuple[str, str, str, int, float]]:
+        """Return count and total seconds per repository for the recent wait average."""
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT platform, owner, repo, COUNT(" + _WAIT_SECONDS + "), "
+                "SUM(" + _WAIT_SECONDS + ") "
+                "FROM auto_review_requests WHERE started_at >= ? AND started_at <= ? "
+                "GROUP BY platform, owner, repo",
+                (since, until),
+            )
+            return [
+                (p, o, r, int(count), float(total))
+                for p, o, r, count, total in cur.fetchall()
+                if count
+            ]
 
     def enqueue(
         self,

@@ -182,6 +182,25 @@ export interface ActivityEventModel extends ReviewEventModel {
 export interface ActivityResponse {
   events: ActivityEventModel[]
   repos: string[]
+  queue_prs: ActivityQueuePRModel[]
+}
+
+export interface ActivityQueuePRModel {
+  platform: string
+  owner: string
+  repo: string
+  pr_number: number
+  pr_title: string
+  status: "Completed" | "Waiting" | "In-Flight"
+  last_queued_at: number
+  wait_rounds: number
+  avg_wait_ms: number | null
+}
+
+export interface ReviewQueueStatsModel {
+  awaiting: number
+  in_flight: number
+  avg_wait_ms_24h: number | null
 }
 
 export interface ReviewCommentModel {
