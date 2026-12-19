@@ -517,6 +517,9 @@ async def test_jev_flags_without_word_overlap_but_judge_decides(db, monkeypatch,
     jev.save("example")
     result = await reg.put_object({**FIELDS, "title": title}, AGENT)
     oid = result["object"]["id"]
+    assert not calls and not judge.calls
+    assert result["conflict_check"] == "pending"
+    await reg.recheck_conflicts()
     assert calls and calls[0][0] == jev.CONFLICT
     assert judge.calls == [(oid, old_id)]
     assert not reg.relationships(oid, direction="out", type="conflicts_with")

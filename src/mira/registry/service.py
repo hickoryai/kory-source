@@ -2184,7 +2184,7 @@ class Registry:
         return screen.merge(await jev.rank_async(*screen.request))
 
     def _lexical_conflict_candidates(
-        self, obj: dict, access: Any = _UNFILTERED
+        self, obj: dict, access: Any = _UNFILTERED, screen_jev: bool = True
     ) -> tuple[list[dict], int, _JevScreen | None]:
         """Live claims to judge against ``obj``, how many were left out, and a Jev request.
 
@@ -2242,6 +2242,8 @@ class Registry:
             )
             org = [c for c in org if mine & _words(f"{c['title']} {c['summary']} {c['body']}")]
             ranked += org[: MAX_CANDIDATES - len(ranked)]
+        if not screen_jev:
+            return ranked, remainder, None
         screen = self._jev_screen(obj, access, ranked, remainder, seen, bool(_index_words(mine)))
         return ranked, remainder, screen
 
@@ -2279,6 +2281,8 @@ class Registry:
             else set()
         )
         public = _wording.public_records(self.db, [obj, *pool.values()])
+        if len(public) < 2 or public[0].get("id") != obj["id"]:
+            return None
         return _JevScreen(
             request=(token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45),
             ranked=ranked,
@@ -2453,7 +2457,7 @@ class Registry:
         object_id = obj["id"]
         judgments: list[dict] = []
         reason = ""
-        remainder = False
+        remainder = 0
         # Hand over only to a recheck that can reach a model; otherwise say
         # the check timed out, as the write always did.
         can_queue = self.judge is not None and background_judging_enabled(self.judge)
@@ -2469,8 +2473,9 @@ class Registry:
                     ),
                 )
             ):
-                candidates, remainder = await self._conflict_candidates_async(
-                    obj, access, _decision_db_call
+                # Reserve the entire write window for the normal candidates.
+                candidates, remainder, _ = await _decision_db_call(
+                    self._lexical_conflict_candidates, obj, access, False
                 )
                 if candidates and self.judge is None:
                     reason = "no_model_available"
@@ -2483,6 +2488,8 @@ class Registry:
                     reason = await self._judge_write_candidates(obj, candidates, judgments)
                     if reason == "timeout":
                         reason = late
+                if not reason and can_queue and len(candidates) < MAX_CANDIDATES and jev.key():
+                    reason = QUEUED
         except TimeoutError:
             reason = late
         status, reason = _check_status(reason, bool(judgments), remainder)
@@ -4818,18 +4825,17 @@ class Registry:
         offset: int,
         expected_view: str | None,
         grouped: bool,
-        natural_query: str | None = None,
         promoted: list[str] | None = None,
         tickets: Iterable[str] | None = None,
         session: str | None = None,
-    ) -> tuple[dict, int | None, str, list[int], list[str]]:
+    ) -> tuple[dict, int | None, str, list[int], list[str]] | jev.SearchPool:
         """Read one MCP page, with the original rank offsets for ungrouped rows.
 
         A word query is ranked by relevance (``search_rank``): common words
         are dropped and a record must match enough of the rest.
 
-        With Jev enabled, a first page (``promoted`` is None) asks Jev which
-        decisions apply and interleaves them with the word matches. Later
+        With Jev enabled, the first read returns public excerpts for scoring.
+        A second read interleaves the picks with the word matches. Later
         pages pass the returned ``promoted`` ids back, so Jev never reorders a
         search part way through.
         """
@@ -4848,12 +4854,10 @@ class Registry:
                     offset=offset,
                     expected_view=expected_view,
                     grouped=grouped,
-                    natural_query=natural_query,
                     promoted=promoted,
                     tickets=tickets,
                     session=session,
                 )
-        original_query = natural_query or query
         terms = _search_rank.query_terms(query) if query.split() else []
         query = " ".join(terms)
         with self.db.transaction(snapshot=True):
@@ -4895,29 +4899,13 @@ class Registry:
                         )
                     ]
             reused = list(promoted or [])
-            token = jev.key() if terms and promoted is None and not offset else ""
-            broad = self._search_where("", **scope) if terms and (token or reused) else None
-            public: list[dict] = []
+            broad = (
+                self._search_where("", **scope) if terms and (promoted is None or reused) else None
+            )
             if reused and broad is None:
-                # The cursor's search no longer has words or matches nothing in scope.
                 raise RegistryError("decision search results changed; restart without a cursor")
             if broad:
                 wide_where, wide_params, wide_order, _, _ = broad
-                # Reserve half the request for decisions with no shared vocabulary.
-                head = candidates[: jev.POOL_SIZE // 2]
-                pool: dict[str, dict] = {}
-                if head:
-                    marks = ", ".join("?" for _ in head)
-                    rows = self._select(
-                        f"({wide_where}) AND id IN ({marks})", [*wide_params, *head]
-                    )
-                    by_id = {r["id"]: r for r in rows}
-                    pool.update((oid, by_id[oid]) for oid in head if oid in by_id)
-                extra = self._select(
-                    f"{wide_where} {wide_order} LIMIT ?", [*wide_params, jev.POOL_SIZE]
-                )
-                pool.update((r["id"], r) for r in extra)
-                pool = dict(list(pool.items())[: jev.POOL_SIZE])
                 if reused:
                     # Check against the scope, not the scored top N, which every write can change.
                     marks = ", ".join("?" for _ in reused)
@@ -4928,18 +4916,27 @@ class Registry:
                         raise RegistryError(
                             "decision search results changed; restart without a cursor"
                         )
-                if token:
+                elif promoted is None and not offset:
+                    # Reserve half the request for decisions with no shared vocabulary.
+                    head = candidates[: jev.POOL_SIZE // 2]
+                    pool: dict[str, dict] = {}
+                    if head:
+                        marks = ", ".join("?" for _ in head)
+                        rows = self._select(
+                            f"({wide_where}) AND id IN ({marks})", [*wide_params, *head]
+                        )
+                        by_id = {r["id"]: r for r in rows}
+                        pool.update((oid, by_id[oid]) for oid in head if oid in by_id)
+                    extra = self._select(
+                        f"{wide_where} {wide_order} LIMIT ?", [*wide_params, jev.POOL_SIZE]
+                    )
+                    pool.update((r["id"], r) for r in extra)
+                    pool = dict(list(pool.items())[: jev.POOL_SIZE])
                     public = _wording.public_records(self.db, list(pool.values()))
+                    if public:
+                        return jev.SearchPool(public)
 
-        # Do not hold the rank snapshot across a network call. The time Jev
-        # takes extends the deadline, so the page load keeps its usual budget.
         promoted = reused
-        if public:
-            started = time.monotonic()
-            budget = min(jev.SEARCH_SECONDS, self.db.search_deadline - started)
-            promoted = jev.rank(token, original_query, jev.SEARCH, public, budget)
-            promoted = promoted[: jev.MAX_PROMOTED]
-            self.db.search_deadline += time.monotonic() - started
         if promoted:
             where, params = wide_where, wide_params
             # Alternate with the word matches. The best word match stays first.

@@ -8,7 +8,10 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
@@ -31,6 +34,13 @@ _client = httpx.Client(limits=httpx.Limits(max_connections=4, max_keepalive_conn
 _slots = threading.BoundedSemaphore(4)
 
 
+@dataclass
+class SearchPool:
+    """Public excerpts to score after the search reader has closed."""
+
+    public: list[dict] = field(repr=False)
+
+
 def _path() -> Path:
     return Path(os.environ.get("MIRA_INDEX_DIR", "/data/indexes")) / ".jev-key"
 
@@ -40,6 +50,18 @@ def key() -> str:
         return _path().read_text(encoding="ascii").strip()
     except (OSError, UnicodeError):
         return ""
+
+
+@contextmanager
+def settings_lock() -> Iterator[None]:
+    """Reject overlapping updates across workers sharing the index volume."""
+    import fcntl
+
+    path = _path().with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 def save(value: str) -> None:

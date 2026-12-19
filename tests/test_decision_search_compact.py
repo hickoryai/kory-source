@@ -524,16 +524,27 @@ def _jev_scores(calls, promote: str):
 def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(
     reg, client, monkeypatch, tmp_path
 ):
+    import base64
+    from threading import BoundedSemaphore
+
     import httpx
 
-    from mira.registry import jev
+    from mira.registry import jev, mcp
 
     monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
     ids = corpus.seed(reg, fillers=0)
     args = {"query": "merge upstream commit", "limit": 1}
     lexical = ok(client, "search_decisions", args)
     calls: list = []
-    monkeypatch.setattr(jev, "_post", _jev_scores(calls, "every audit passes"))
+    slots = BoundedSemaphore(1)
+    monkeypatch.setattr(mcp, "_search_slots", slots)
+
+    def score(url, **kwargs):
+        assert slots.acquire(blocking=False)
+        slots.release()
+        return _jev_scores(calls, "every audit passes")(url, **kwargs)
+
+    monkeypatch.setattr(jev, "_post", score)
     jev.save("example")
     first = ok(client, "search_decisions", args)
     # A promoted record cannot push the best word match off the first page.
@@ -541,6 +552,12 @@ def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(
     assert first["next_cursor"]
     second = ok(client, "search_decisions", {**args, "cursor": first["next_cursor"]})
     assert second["items"][0]["id"] == ids["release"]
+
+    payload = json.loads(base64.urlsafe_b64decode(first["next_cursor"]))
+    payload["promoted"] = [first["items"][0]["id"]]
+    forged = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    rejected = tool(client, "search_decisions", {**args, "cursor": forged})
+    assert "invalid decision search cursor" in rejected["content"][0]["text"]
 
     # A later page reuses the first page's promotions, even when Jev now fails.
     def broken(url, **kwargs):
