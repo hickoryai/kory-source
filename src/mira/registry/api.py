@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Coroutine
+from contextlib import nullcontext
 from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -42,7 +43,7 @@ from mira.registry.model import (
 from mira.registry.wording import viewer_for_user
 
 
-def present_response(request: Request, response: Response) -> Response:
+def present_response(request: Request, response: Response, *, work_read: bool = False) -> Response:
     """``response`` as the signed-in account may read it (``wording``)."""
     from mira.registry import get_registry
     from mira.registry.wording import NOBODY, present, viewer_for_user
@@ -59,7 +60,8 @@ def present_response(request: Request, response: Response) -> Response:
         return response
     user = getattr(request.state, "user", None)
     viewer = viewer_for_user(user) if user is not None else NOBODY
-    payload = present(reg.db, json.loads(bytes(body)), viewer)
+    with reg.work_reader() if work_read else nullcontext(reg) as reader:
+        payload = present(reader.db, json.loads(bytes(body)), viewer)
     headers = {
         k: v
         for k, v in response.headers.items()
@@ -73,17 +75,25 @@ def present_response(request: Request, response: Response) -> Response:
 class PresentedRoute(APIRoute):
     """A route whose JSON response is presented to its reader by ``wording``."""
 
+    work_read = False
+
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
 
         async def route(request: Request) -> Response:
             response = await handler(request)
-            return await run_in_threadpool(present_response, request, response)
+            return await run_in_threadpool(
+                present_response, request, response, work_read=self.work_read
+            )
 
         return route
 
 
 router = APIRouter(prefix="/api/registry", tags=["registry"], route_class=PresentedRoute)
+
+
+class WorkPresentedRoute(PresentedRoute):
+    work_read = True
 
 
 class RetireBody(BaseModel):
@@ -465,7 +475,6 @@ def _work_filters(
     }
 
 
-@router.get("/work")
 def works(
     request: Request,
     response: Response,
@@ -487,14 +496,13 @@ def works(
     Items come grouped by status, with ``decision_counts``, ``blocked`` and
     ``agent_attribution``. The body stays a plain list.
     """
-    reg = _reg()
     filters = _work_filters(request, q, view, team, priority, owner, has_decisions, repo)
-    items, total = _call(reg.work_page, status=status, limit=limit, offset=offset, **filters)
-    response.headers["X-Total-Count"] = str(total)
-    return _with_agents(reg, items, filters["access"])
+    with _reg().work_reader() as reader:
+        items, total = _call(reader.work_page, status=status, limit=limit, offset=offset, **filters)
+        response.headers["X-Total-Count"] = str(total)
+        return _with_agents(reader, items, filters["access"])
 
 
-@router.get("/work-counts")
 def work_counts(
     request: Request,
     q: str = "",
@@ -507,7 +515,8 @@ def work_counts(
 ) -> dict:
     """Status-group counts under the Work page's filters, and its filter choices."""
     filters = _work_filters(request, q, view, team, priority, owner, has_decisions, repo)
-    return _call(_reg().work_counts, **filters)
+    with _reg().work_reader() as reader:
+        return _call(reader.work_counts, **filters)
 
 
 @router.post("/work")
@@ -519,7 +528,6 @@ async def create_work(body: WorkBody, request: Request) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
-@router.get("/work/{work_id}")
 def work_view(work_id: str, request: Request) -> dict:
     """``WorkView``. The work, its linked records and its comments say whose agent wrote them.
 
@@ -528,28 +536,40 @@ def work_view(work_id: str, request: Request) -> dict:
     """
     from mira.registry.provenance import ProvenanceStore
 
-    reg, ctx = _reg(), _access(request)
-    work_id = _call(reg.work_id_for, work_id, ctx)
-    view = _call(reg.work_view, work_id, ctx)
-    deps = view["dependencies"]
-    records = [
-        view["work"],
-        *view["decisions"],
-        *view["children"],
-        *view["evidence"],
-        *view["documents"],
-        *deps["blocks"],
-        *deps["blocked_by"],
-        *deps["relates"],
-        *([deps["parent"]] if deps["parent"] else []),
-    ]
-    _with_agents(reg, records, ctx)
-    system = view["work"]["source_system"]
-    keys = [(system, c["source_id"]) for c in view["comments"]]
-    summaries = ProvenanceStore(reg).source_summaries(keys, ctx) if system else {}
+    ctx = _access(request)
+    with _reg().work_reader() as reader:
+        work_id = _call(reader.work_id_for, work_id, ctx)
+        view = _call(reader.work_view, work_id, ctx)
+        deps = view["dependencies"]
+        records = [
+            view["work"],
+            *view["decisions"],
+            *view["children"],
+            *view["evidence"],
+            *view["documents"],
+            *deps["blocks"],
+            *deps["blocked_by"],
+            *deps["relates"],
+            *([deps["parent"]] if deps["parent"] else []),
+        ]
+        _with_agents(reader, records, ctx)
+        system = view["work"]["source_system"]
+        keys = [(system, c["source_id"]) for c in view["comments"]]
+        summaries = ProvenanceStore(reader).source_summaries(keys, ctx) if system else {}
     for comment in view["comments"]:
         comment["agent_attribution"] = summaries.get((system, comment["source_id"]))
     return view
+
+
+# Keep the registry prefix on the route definitions so timing middleware can
+# match the full templates even when authentication ends the request early.
+router.add_api_route("/work", works, methods=["GET"], route_class_override=WorkPresentedRoute)
+router.add_api_route(
+    "/work-counts", work_counts, methods=["GET"], route_class_override=WorkPresentedRoute
+)
+router.add_api_route(
+    "/work/{work_id}", work_view, methods=["GET"], route_class_override=WorkPresentedRoute
+)
 
 
 @router.patch("/work/{work_id}")

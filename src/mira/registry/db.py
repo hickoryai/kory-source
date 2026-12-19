@@ -250,9 +250,10 @@ class RegistryDB:
         self._url = url
         self._path = path
         self._read_only = read_only
+        self._search_limited = search_deadline is not None
         self.search_deadline = search_deadline
         self.wording_cache_key: RegistryDB | None = None
-        # Idle read connections for ``search_reader``: (connection, idle since).
+        # Idle read connections: (connection, idle since).
         self._readers: list[tuple[RegistryDB, float]] = []
         self._readers_lock = threading.Lock()
         if url:
@@ -365,11 +366,16 @@ class RegistryDB:
 
     @contextmanager
     def search_reader(self, deadline: float, *, pooled: bool = True) -> Iterator[RegistryDB]:
+        with self.reader(deadline=deadline, pooled=pooled) as reader:
+            yield reader
+
+    @contextmanager
+    def reader(self, *, deadline: float | None = None, pooled: bool = True) -> Iterator[RegistryDB]:
         """A read-only connection with no access to the writer lock.
 
-        Search and ID reads reuse idle connections. A caller with separate
-        admission slots can use an unpooled connection to leave those idle
-        readers available. Each use gets its own deadline.
+        Search sets connection-level timeouts at open, so reads without a
+        deadline use a different connection from the same bounded idle pool.
+        A caller with separate admission slots can use an unpooled connection.
         """
         with datadog.span("mira.db.reader_checkout", tags={"mira.pooled": pooled}):
             reader = self._checkout_reader(deadline, pooled=pooled)
@@ -382,7 +388,7 @@ class RegistryDB:
             code = getattr(exc, "sqlstate", None)
             mysql_code = exc.args[0] if self.mysql and exc.args else None
             sqlite_code = getattr(exc, "sqlite_errorcode", None)
-            if (
+            if deadline is not None and (
                 time.monotonic() >= deadline
                 or code == "57014"
                 or mysql_code in (1205, 1317, 3024)
@@ -393,13 +399,16 @@ class RegistryDB:
         finally:
             self._checkin_reader(reader, healthy and pooled)
 
-    def _checkout_reader(self, deadline: float, *, pooled: bool) -> RegistryDB:
+    def _checkout_reader(self, deadline: float | None, *, pooled: bool) -> RegistryDB:
+        search_limited = deadline is not None
         while True:
             reader, idle_since = None, 0.0
             if pooled:
                 with self._readers_lock:
-                    if self._readers:
-                        reader, idle_since = self._readers.pop()
+                    for index in range(len(self._readers) - 1, -1, -1):
+                        if self._readers[index][0]._search_limited == search_limited:
+                            reader, idle_since = self._readers.pop(index)
+                            break
             datadog.tag_current({"mira.reused": reader is not None})
             if reader is None:
                 try:
@@ -407,7 +416,7 @@ class RegistryDB:
                         url=self._url, path=self._path, read_only=True, search_deadline=deadline
                     )
                 except Exception as exc:
-                    if time.monotonic() >= deadline:
+                    if deadline is not None and time.monotonic() >= deadline:
                         raise DecisionSearchTimeout() from exc
                     raise
             reader.search_deadline = deadline
@@ -425,9 +434,20 @@ class RegistryDB:
         reader.wording_cache_key = None
         if healthy and not reader.in_transaction:
             with self._readers_lock:
-                if len(self._readers) < READER_POOL_SIZE:
-                    self._readers.append((reader, time.monotonic()))
+                self._readers.append((reader, time.monotonic()))
+                if len(self._readers) <= READER_POOL_SIZE:
                     return
+                # Keep one idle reader of each mode once both are in use.
+                # The returning reader can replace an older one of its own mode.
+                evict = next(
+                    (
+                        i
+                        for i, (idle, _) in enumerate(self._readers[:-1])
+                        if idle._search_limited == reader._search_limited
+                    ),
+                    0,
+                )
+                reader, _ = self._readers.pop(evict)
         reader.close_quietly()
 
     def close_quietly(self) -> None:

@@ -13,6 +13,7 @@ raise.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -453,19 +454,22 @@ class _DecisionReads:
         try:
             if name == "explain_pr_decisions":
                 return json.dumps(await self._explain(args), default=str)
-            if name == "search_decisions":
-                payload: Any = self._search(args)
-            elif name == "get_decision_chain":
-                payload = self._chain(args)
-            elif name == "get_context":
-                payload = self._context(args)
-            else:
-                payload = {"error": "UnknownTool"}
-            # The seat's answer is posted on the PR: it reads only what anyone may.
-            payload = present(self.registry.db, json.loads(json.dumps(payload, default=str)))
-            return json.dumps(payload, default=str)
+            return await asyncio.to_thread(self._execute_sync, name, args)
         except Exception as exc:
             return json.dumps({"error": type(exc).__name__})
+
+    def _execute_sync(self, name: str, args: dict[str, Any]) -> str:
+        if name == "search_decisions":
+            payload: Any = self._search(args)
+        elif name == "get_decision_chain":
+            payload = self._chain(args)
+        elif name == "get_context":
+            payload = self._context(args)
+        else:
+            payload = {"error": "UnknownTool"}
+        # The seat's answer is posted on the PR: it reads only what anyone may.
+        shown = present(self.registry.db, json.loads(json.dumps(payload, default=str)))
+        return json.dumps(shown, default=str)
 
     async def _explain(self, args: dict[str, Any]) -> Any:
         from mira.registry.questions import QuestionService

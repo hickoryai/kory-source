@@ -10,7 +10,7 @@ import jwt
 import pytest
 
 from mira.registry import Actor, compact_results, search_rank, set_registry
-from mira.registry.db import RegistryDB
+from mira.registry.db import READER_POOL_SIZE, RegistryDB
 from mira.registry.service import Registry
 from tests import decision_search_corpus as corpus
 from tests import registry_policy as rp
@@ -92,6 +92,49 @@ def test_search_reader_interrupts_a_slow_statement(backend, tmp_path, monkeypatc
         ):
             reader.execute(sql[backend])
         assert db.execute("SELECT 1") == [(1,)]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_work_and_search_reuse_readers_with_their_own_timeout_settings(backend, tmp_path):
+    sql, search_timeout = {
+        "sqlite": ("PRAGMA busy_timeout", 3000),
+        "postgres": ("SHOW statement_timeout", "3s"),
+        "mysql": ("SELECT @@SESSION.max_execution_time", 3000),
+    }[backend]
+    with ExitStack() as stack:
+        connection = (
+            {"path": str(tmp_path / "readers.db")}
+            if backend == "sqlite"
+            else {"url": stack.enter_context(fresh_database(backend))}
+        )
+        db = stack.enter_context(closing(RegistryDB(**connection)))
+        with db.search_reader(time.monotonic() + 5) as search:
+            assert search.read_only
+            assert search.execute(sql) == [(search_timeout,)]
+        with db.reader() as work:
+            assert work.read_only and work.search_deadline is None
+            assert work.execute(sql) == db.execute(sql)
+        with db.search_reader(time.monotonic() + 5) as search_again:
+            assert search_again is search
+        with db.reader() as work_again:
+            assert work_again is work
+
+
+@pytest.mark.parametrize("warm_search", [True, False])
+def test_a_burst_of_readers_preserves_idle_connections_in_both_modes(reg, warm_search):
+    db = reg.db
+    if warm_search:
+        warm_mode, burst_mode = lambda: db.search_reader(time.monotonic() + 5), db.reader
+    else:
+        warm_mode, burst_mode = db.reader, lambda: db.search_reader(time.monotonic() + 5)
+    with warm_mode() as warm:
+        assert warm.read_only
+    with ExitStack() as stack:
+        burst = [stack.enter_context(burst_mode()) for _ in range(READER_POOL_SIZE)]
+    with warm_mode() as reused:
+        assert reused is warm
+        with burst_mode() as another:
+            assert another in burst
 
 
 def ok(client, name: str, arguments: dict) -> dict:

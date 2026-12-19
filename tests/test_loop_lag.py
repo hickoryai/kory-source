@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import sys
 import threading
 import time
 
@@ -122,11 +123,26 @@ def test_the_stack_is_bounded_and_outermost_first():
     def inner(depth: int):
         if depth:
             return inner(depth - 1)
-        return loop_lag.loop_stack(__import__("sys")._getframe(), limit=5)
+        return loop_lag.loop_stack(sys._getframe(), limit=5)
 
-    stack = inner(20)
+    def framework(depth, handler):
+        if depth:
+            return framework(depth - 1, handler)
+        return handler()
+
+    # Both application callers sit outside the inner sample. The request
+    # handler immediately follows it, with a deep framework stack above.
+    namespace = {"__name__": "mira.example", "inner": inner, "framework": framework}
+    exec(
+        "def request_handler():\n    return inner(2)\n"
+        "def entry():\n    return framework(20, request_handler)",
+        namespace,
+    )
+    stack = namespace["entry"]()
     assert len(stack) == 5
-    assert all(entry.startswith(f"{__name__}:") for entry in stack)
+    assert stack[0].startswith("mira.example:entry:")
+    assert stack[1].startswith("mira.example:request_handler:")
+    assert ":test_the_stack_is_bounded_and_outermost_first.<locals>.inner:" in stack[-1]
     assert all(entry.rsplit(":", 1)[1].isdigit() for entry in stack)
     assert loop_lag.loop_stack(None) == []
 

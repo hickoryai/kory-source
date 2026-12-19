@@ -22,6 +22,8 @@ import re
 import sys
 import threading
 import time
+from collections import deque
+from itertools import islice
 from types import FrameType
 
 from mira.registry import tool_memory
@@ -30,7 +32,8 @@ logger = logging.getLogger(__name__)
 
 INTERVAL_SECONDS = 0.25
 WARN_SECONDS = 1.0
-MAX_STACK_FRAMES = 12
+MAX_STACK_FRAMES = 20
+OUTER_STACK_FRAMES = 8
 MAX_NAME_CHARS = 80
 
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_.<>]")
@@ -107,16 +110,41 @@ class _StallWatchdog:
 
 
 def loop_stack(frame: FrameType | None, *, limit: int = MAX_STACK_FRAMES) -> list[str]:
-    """``module:function:line`` for the innermost ``limit`` frames, outermost first."""
-    entries: list[str] = []
-    while frame is not None and len(entries) < limit:
-        module = frame.f_globals.get("__name__")
-        code = frame.f_code
-        function = getattr(code, "co_qualname", code.co_name)
-        entries.append(f"{_safe_name(module)}:{_safe_name(function)}:{int(frame.f_lineno or 0)}")
+    """Keep the blocking frames and earlier callers, prioritizing application callers."""
+    if limit <= 0:
+        return []
+    outer_limit = min(OUTER_STACK_FRAMES, limit // 2)
+    inner_limit = limit - outer_limit
+    inner: list[FrameType] = []
+    while frame is not None and len(inner) < inner_limit:
+        inner.append(frame)
         frame = frame.f_back
-    entries.reverse()
-    return entries
+
+    app_callers: deque[tuple[int, FrameType]] = deque(maxlen=outer_limit)
+    other_callers: deque[tuple[int, FrameType]] = deque(maxlen=outer_limit)
+    depth = 0
+    while frame is not None and outer_limit:
+        module = frame.f_globals.get("__name__")
+        callers = (
+            app_callers if isinstance(module, str) and module.startswith("mira.") else other_callers
+        )
+        callers.append((depth, frame))
+        depth += 1
+        frame = frame.f_back
+    # Prefer application callers, then fill remaining slots with outer framework frames.
+    fallback = islice(reversed(other_callers), outer_limit - len(app_callers))
+    outer = [*app_callers, *fallback]
+    outer.sort(reverse=True)
+    return [_stack_entry(caller) for _, caller in outer] + [
+        _stack_entry(caller) for caller in reversed(inner)
+    ]
+
+
+def _stack_entry(frame: FrameType) -> str:
+    module = frame.f_globals.get("__name__")
+    code = frame.f_code
+    function = getattr(code, "co_qualname", code.co_name)
+    return f"{_safe_name(module)}:{_safe_name(function)}:{int(frame.f_lineno or 0)}"
 
 
 def _safe_name(name: object) -> str:
