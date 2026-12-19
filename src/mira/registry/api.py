@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Coroutine
+from contextlib import nullcontext
 from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -42,7 +43,7 @@ from mira.registry.model import (
 from mira.registry.wording import viewer_for_user
 
 
-def present_response(request: Request, response: Response) -> Response:
+def present_response(request: Request, response: Response, *, work_read: bool = False) -> Response:
     """``response`` as the signed-in account may read it (``wording``)."""
     from mira.registry import get_registry
     from mira.registry.wording import NOBODY, present, viewer_for_user
@@ -59,7 +60,8 @@ def present_response(request: Request, response: Response) -> Response:
         return response
     user = getattr(request.state, "user", None)
     viewer = viewer_for_user(user) if user is not None else NOBODY
-    payload = present(reg.db, json.loads(bytes(body)), viewer)
+    with reg.work_reader() if work_read else nullcontext(reg) as reader:
+        payload = present(reader.db, json.loads(bytes(body)), viewer)
     headers = {
         k: v
         for k, v in response.headers.items()
@@ -73,17 +75,28 @@ def present_response(request: Request, response: Response) -> Response:
 class PresentedRoute(APIRoute):
     """A route whose JSON response is presented to its reader by ``wording``."""
 
+    work_read = False
+
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
 
         async def route(request: Request) -> Response:
             response = await handler(request)
-            return await run_in_threadpool(present_response, request, response)
+            return await run_in_threadpool(
+                present_response, request, response, work_read=self.work_read
+            )
 
         return route
 
 
 router = APIRouter(prefix="/api/registry", tags=["registry"], route_class=PresentedRoute)
+
+
+class WorkPresentedRoute(PresentedRoute):
+    work_read = True
+
+
+work_router = APIRouter(route_class=WorkPresentedRoute)
 
 
 class RetireBody(BaseModel):
@@ -465,7 +478,7 @@ def _work_filters(
     }
 
 
-@router.get("/work")
+@work_router.get("/work")
 def works(
     request: Request,
     response: Response,
@@ -494,7 +507,7 @@ def works(
         return _with_agents(reader, items, filters["access"])
 
 
-@router.get("/work-counts")
+@work_router.get("/work-counts")
 def work_counts(
     request: Request,
     q: str = "",
@@ -520,7 +533,7 @@ async def create_work(body: WorkBody, request: Request) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
-@router.get("/work/{work_id}")
+@work_router.get("/work/{work_id}")
 def work_view(work_id: str, request: Request) -> dict:
     """``WorkView``. The work, its linked records and its comments say whose agent wrote them.
 
@@ -552,6 +565,9 @@ def work_view(work_id: str, request: Request) -> dict:
     for comment in view["comments"]:
         comment["agent_attribution"] = summaries.get((system, comment["source_id"]))
     return view
+
+
+router.include_router(work_router)
 
 
 @router.patch("/work/{work_id}")

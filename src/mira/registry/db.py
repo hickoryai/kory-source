@@ -437,7 +437,17 @@ class RegistryDB:
                 self._readers.append((reader, time.monotonic()))
                 if len(self._readers) <= READER_POOL_SIZE:
                     return
-                reader, _ = self._readers.pop(0)
+                # Keep one idle reader of each mode once both are in use.
+                # The returning reader can replace an older one of its own mode.
+                evict = next(
+                    (
+                        i
+                        for i, (idle, _) in enumerate(self._readers[:-1])
+                        if idle._search_limited == reader._search_limited
+                    ),
+                    0,
+                )
+                reader, _ = self._readers.pop(evict)
         reader.close_quietly()
 
     def close_quietly(self) -> None:

@@ -28,6 +28,7 @@ from mira.registry.service import (
     work_status,
     work_status_label,
 )
+from mira.registry.wording import HAND_TYPED
 from tests.server_db import BACKENDS, fresh_database
 
 REPO = "example/widget"
@@ -351,15 +352,36 @@ def test_work_route_pages_with_a_total_header_and_keeps_a_list_body(reg):
 
 def test_work_routes_read_while_the_writer_lock_is_held(reg):
     item = work(reg, "Work in progress", actor=OWNED_AGENT)
+    private = "The draft wording uses the amber notebook."
+    typist = Actor("human", "writer@example.com")
+    linked = decision(reg, "Published heading", actor=typist, body=private)
+    reg.db.execute(
+        "UPDATE registry_decisions SET wording_source = ?, typed_by = ? WHERE id = ?",
+        (HAND_TYPED, typist.sub, linked["id"]),
+    )
+    reg.link_work(item["id"], linked["id"], "records", PERSON)
     client = _client()
+    author = _client(typist.sub)
+    detail_path = f"/api/registry/work/{item['id']}"
     with ThreadPoolExecutor() as executor, reg.db._locked():
         page = executor.submit(client.get, "/api/registry/work").result(timeout=3)
         counts = executor.submit(client.get, "/api/registry/work-counts").result(timeout=3)
-        detail = executor.submit(client.get, f"/api/registry/work/{item['id']}").result(timeout=3)
-    assert page.status_code == counts.status_code == detail.status_code == 200
+        detail = executor.submit(client.get, detail_path).result(timeout=3)
+        own_detail = executor.submit(author.get, detail_path).result(timeout=3)
+    assert (
+        page.status_code
+        == counts.status_code
+        == detail.status_code
+        == own_detail.status_code
+        == 200
+    )
+    assert page.headers["X-Total-Count"] == "1"
     assert page.json()[0]["agent_attribution"]["owner"] == "Jordan Patel"
     assert counts.json()["total"] == 1
     assert detail.json()["work"]["agent_attribution"]["owner"] == "Jordan Patel"
+    assert detail.json()["decisions"][0]["id"] == linked["id"]
+    assert private not in detail.text
+    assert own_detail.json()["decisions"][0]["body"] == private
 
 
 def test_work_view_lists_ticket_decisions_and_who_wrote_each(reg):

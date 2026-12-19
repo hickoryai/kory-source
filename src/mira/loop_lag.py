@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from collections import deque
+from itertools import islice
 from types import FrameType
 
 from mira.registry import tool_memory
@@ -114,23 +115,29 @@ def loop_stack(frame: FrameType | None, *, limit: int = MAX_STACK_FRAMES) -> lis
         return []
     outer_limit = min(OUTER_STACK_FRAMES, limit // 2)
     inner_limit = limit - outer_limit
-    inner: list[str] = []
-    outer: deque[str] = deque(maxlen=outer_limit)
-    app_callers: list[str] = []
-    while frame is not None:
-        if len(inner) < inner_limit:
-            inner.append(_stack_entry(frame))
-        else:
-            outer.append(_stack_entry(frame))
-            module = frame.f_globals.get("__name__")
-            if isinstance(module, str) and module.startswith("mira.") and len(outer) == outer_limit:
-                app_callers = list(outer)
+    inner: list[FrameType] = []
+    while frame is not None and len(inner) < inner_limit:
+        inner.append(frame)
         frame = frame.f_back
-        if not outer_limit and len(inner) == inner_limit:
-            break
-    # Start the outer sample at the oldest application frame with enough
-    # downstream frames to fill it. Fall back to the outermost frames.
-    return [*reversed(app_callers or outer), *reversed(inner)]
+
+    app_callers: deque[tuple[int, FrameType]] = deque(maxlen=outer_limit)
+    other_callers: deque[tuple[int, FrameType]] = deque(maxlen=outer_limit)
+    depth = 0
+    while frame is not None and outer_limit:
+        module = frame.f_globals.get("__name__")
+        callers = (
+            app_callers if isinstance(module, str) and module.startswith("mira.") else other_callers
+        )
+        callers.append((depth, frame))
+        depth += 1
+        frame = frame.f_back
+    # Prefer application callers, then fill remaining slots with outer framework frames.
+    fallback = islice(reversed(other_callers), outer_limit - len(app_callers))
+    outer = [*app_callers, *fallback]
+    outer.sort(reverse=True)
+    return [_stack_entry(caller) for _, caller in outer] + [
+        _stack_entry(caller) for caller in reversed(inner)
+    ]
 
 
 def _stack_entry(frame: FrameType) -> str:
