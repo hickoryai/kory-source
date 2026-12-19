@@ -27,7 +27,12 @@ import {
 } from "@/lib/api/agents"
 
 import { AgentsPage, PendingStartsProvider } from "./agents"
-import { buildGroups, startBlockedReason } from "./agents-model"
+import {
+  buildGroups,
+  prReference,
+  startBlockedReason,
+  ticketRepositories,
+} from "./agents-model"
 
 const ME = "me@example.com"
 const OTHER = "other@example.com"
@@ -1200,5 +1205,247 @@ describe("AgentsPage", () => {
     ).toBeTruthy()
     fireEvent.click(screen.getByRole("button", { name: "Close agent" }))
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  })
+})
+
+describe("ticket dispatcher", () => {
+  const TWO_REPOS = [
+    {
+      key: "example/service",
+      label: "example/service",
+      available: true,
+      reason: "",
+    },
+    { key: "example/web", label: "example/web", available: true, reason: "" },
+  ]
+
+  it("shows no ticket control on a workstation without the feature", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE] })
+    )
+    page()
+    const region = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    expect(
+      within(region).queryByRole("button", { name: /^Ticket execution on/ })
+    ).toBeNull()
+    expect(region.textContent).not.toContain("Takes tickets")
+  })
+
+  it("lists enabled repositories, including one the box no longer offers", () => {
+    expect(
+      ticketRepositories(
+        workstation({
+          repositories: TWO_REPOS,
+          ticket_execution: {
+            can_enable: true,
+            can_revoke: true,
+            repositories: ["example/web", "example/retired"],
+          },
+        })
+      )
+    ).toEqual([
+      { key: "example/service", label: "example/service", enabled: false },
+      { key: "example/web", label: "example/web", enabled: true },
+      { key: "example/retired", label: "example/retired", enabled: true },
+    ])
+  })
+
+  it("enables and revokes ticket execution per repository", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        workstations: [
+          workstation({
+            repositories: TWO_REPOS,
+            ticket_execution: {
+              can_enable: true,
+              can_revoke: true,
+              repositories: [],
+            },
+          }),
+        ],
+      })
+    )
+    const put = vi
+      .spyOn(agentsApi, "setTicketExecution")
+      .mockResolvedValueOnce({
+        can_enable: true,
+        can_revoke: true,
+        repositories: ["example/web"],
+      })
+      .mockResolvedValueOnce({
+        can_enable: true,
+        can_revoke: true,
+        repositories: [],
+      })
+    page()
+    const region = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    const control = within(region).getByRole("button", {
+      name: "Ticket execution on devbox",
+    })
+    expect(control.getAttribute("title")).toBe("Ticket execution off")
+    control.focus()
+    fireEvent.click(control)
+    const dialog = await screen.findByRole("dialog", {
+      name: "Ticket execution",
+    })
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: "Enable ticket execution for example/web",
+      })
+    )
+    expect(put).toHaveBeenLastCalledWith("w-mine", {
+      repository: "example/web",
+      enabled: true,
+    })
+    await within(dialog).findByRole("button", {
+      name: "Revoke ticket execution for example/web",
+    })
+    expect(region.textContent).toContain("Takes tickets")
+    expect(control.getAttribute("title")).toBe(
+      "Ticket execution on for 1 repository"
+    )
+    // The other repository is untouched.
+    expect(
+      within(dialog).getByRole("button", {
+        name: "Enable ticket execution for example/service",
+      })
+    ).toBeTruthy()
+
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: "Revoke ticket execution for example/web",
+      })
+    )
+    expect(put).toHaveBeenLastCalledWith("w-mine", {
+      repository: "example/web",
+      enabled: false,
+    })
+    await within(dialog).findByRole("button", {
+      name: "Enable ticket execution for example/web",
+    })
+    fireEvent.keyDown(dialog, { key: "Escape" })
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    await waitFor(() => expect(document.activeElement).toBe(control))
+  })
+
+  it("shows a refused change and only the actions the viewer may take", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        workstations: [
+          workstation({
+            repositories: TWO_REPOS,
+            ticket_execution: {
+              can_enable: false,
+              can_revoke: true,
+              repositories: ["example/service"],
+            },
+          }),
+        ],
+      })
+    )
+    vi.spyOn(agentsApi, "setTicketExecution").mockRejectedValue(
+      new Error('API error 403: {"detail":{"code":"forbidden","message":""}}')
+    )
+    page()
+    const region = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    fireEvent.click(
+      within(region).getByRole("button", { name: "Ticket execution on devbox" })
+    )
+    const dialog = await screen.findByRole("dialog", {
+      name: "Ticket execution",
+    })
+    expect(
+      within(dialog).queryByRole("button", {
+        name: "Enable ticket execution for example/web",
+      })
+    ).toBeNull()
+    expect(dialog.textContent).toContain("but not enable it")
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: "Revoke ticket execution for example/service",
+      })
+    )
+    expect((await within(dialog).findByRole("alert")).textContent).toBe(
+      "You are not allowed to revoke ticket execution on this workstation."
+    )
+    // The setting stays as the server last reported it.
+    expect(
+      within(dialog).getByRole("button", {
+        name: "Revoke ticket execution for example/service",
+      })
+    ).toBeTruthy()
+  })
+
+  it("links a pull request only when it is an http(s) URL", () => {
+    expect(prReference("https://example.com/acme/app/pull/12")).toEqual({
+      href: "https://example.com/acme/app/pull/12",
+      label: "PR #12",
+    })
+    expect(prReference("42")).toEqual({ href: null, label: "PR #42" })
+    expect(prReference("javascript:alert(1)")).toEqual({
+      href: null,
+      label: "javascript:alert(1)",
+    })
+  })
+
+  it("shows the agent's ticket assignment with a safe pull request link", async () => {
+    const working = session({
+      id: "s-ticket",
+      task: "Dispatched work",
+      workstation_id: "w-mine",
+    })
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE], items: [working] })
+    )
+    vi.spyOn(agentsApi, "getAgent").mockResolvedValue({
+      ...working,
+      access: "owner",
+      messages: [],
+      ticket_assignment: {
+        status: "in_review",
+        pr: "https://example.com/acme/app/pull/7",
+        stall_reason: "waiting for checks",
+      },
+    } as AgentDetail)
+    page("/agents/s-ticket")
+    const dialog = await screen.findByRole("dialog", {
+      name: "Dispatched work",
+    })
+    const info = await within(dialog).findByRole("region", {
+      name: "Ticket assignment",
+    })
+    expect(info.textContent).toContain("In review")
+    expect(info.textContent).toContain("Stalled: waiting for checks")
+    const link = within(info).getByRole("link", { name: "PR #7" })
+    expect(link.getAttribute("href")).toBe(
+      "https://example.com/acme/app/pull/7"
+    )
+    expect(link.getAttribute("target")).toBe("_blank")
+    expect(link.getAttribute("rel")).toBe("noreferrer noopener")
+  })
+
+  it("shows no ticket assignment when the detail has none", async () => {
+    const plain = session({ id: "s-plain", task: "Plain work" })
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ items: [plain] })
+    )
+    vi.spyOn(agentsApi, "getAgent").mockResolvedValue({
+      ...plain,
+      access: "owner",
+      messages: [],
+      ticket_assignment: null,
+    } as AgentDetail)
+    page("/agents/s-plain")
+    const dialog = await screen.findByRole("dialog", { name: "Plain work" })
+    await within(dialog).findByLabelText("Message to agent")
+    expect(
+      within(dialog).queryByRole("region", { name: "Ticket assignment" })
+    ).toBeNull()
   })
 })

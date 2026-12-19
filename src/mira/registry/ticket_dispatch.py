@@ -1,0 +1,729 @@
+"""Durable ticket assignments over the workstation registry's write lock."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import uuid
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from mira.registry.agent_network import MessagingUnavailable, claimed_owner, resolve_person
+from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
+from mira.registry.repository_scope import record_visible
+from mira.registry.ticket_evidence import EvidenceUnavailable, TicketEvidence, pr_number, pr_url
+from mira.registry.workstations import StartRefused
+
+if TYPE_CHECKING:
+    from mira.registry.agent_network import AgentNetwork
+
+logger = logging.getLogger(__name__)
+
+REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
+ACTIVE = ("claimed", "started", "stalled")
+ACTIONABLE = {
+    "pr_missing": "Open the pull request for the completed ticket work.",
+    "review_feedback": "Address the outstanding pull request review feedback.",
+    "checks_failed": "Investigate the failing pull request checks.",
+    "session_idle": "Check the current pull request and resume the pending ticket work.",
+}
+ProgressState = Literal[
+    "working",
+    "waiting_ci",
+    "waiting_review",
+    "stopped",
+    "policy_hold",
+    "grant_revoked",
+    "pr_missing",
+    "review_feedback",
+    "checks_failed",
+    "session_idle",
+    "shipped",
+]
+REPORT_FRESH_SECONDS = 90
+STALL_SECONDS = 300
+WAKE_GRACE_SECONDS = 180
+COLUMNS = (
+    "id",
+    "organization",
+    "repository",
+    "issue_id",
+    "ticket",
+    "ticket_url",
+    "status",
+    "workstation_id",
+    "claim_id",
+    "authorized_owner",
+    "authorization_id",
+    "session_id",
+    "pr_number",
+    "merge_sha",
+    "report_sequence",
+    "progress",
+    "progress_state",
+    "report_at",
+    "progress_at",
+    "wake_progress",
+    "wake_at",
+    "stall_reason",
+    "created_at",
+    "updated_at",
+)
+SELECT = f"SELECT {', '.join(COLUMNS)} FROM registry_ticket_assignments"
+
+
+@dataclass(frozen=True)
+class DispatchConfig:
+    enabled: bool
+    organization: str
+    repositories: dict[str, str]
+    candidates: tuple[str, ...]
+    seats: int = 1
+    review_reserve: int = 1
+
+    @classmethod
+    def from_env(cls) -> DispatchConfig:
+        prefix = "KORY_SOURCE_TICKET_"
+        organization = os.environ.get(prefix + "LINEAR_ORGANIZATION", "").strip()
+        candidates = tuple(
+            dict.fromkeys(
+                key.strip()
+                for key in os.environ.get(prefix + "WORKSTATIONS", "").split(",")
+                if key.strip()
+            )
+        )
+        try:
+            mapping = json.loads(os.environ.get(prefix + "REPOSITORIES", "{}"))
+            if not isinstance(mapping, dict) or any(
+                not REPOSITORY.fullmatch(repo) or not isinstance(team, str) or not team.strip()
+                for repo, team in mapping.items()
+            ):
+                raise ValueError
+            seats = int(os.environ.get(prefix + "SEATS", "1"))
+            reserve = int(os.environ.get(prefix + "REVIEW_RESERVE", "1"))
+            if not 1 <= seats <= 100 or not 1 <= reserve <= 100 or len(organization) > 128:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise RegistryError("Invalid ticket dispatch configuration") from None
+        return cls(
+            os.environ.get(prefix + "ENABLED") == "1",
+            organization,
+            {repo.lower(): team.strip() for repo, team in mapping.items()},
+            candidates,
+            seats,
+            reserve,
+        )
+
+
+class TicketDispatch:
+    def __init__(
+        self, net: AgentNetwork, config: DispatchConfig, evidence: TicketEvidence | None = None
+    ) -> None:
+        self.net = net
+        self.db = net.db
+        self.boxes = net.workstations
+        self.config = config
+        self.evidence = evidence if evidence is not None else TicketEvidence()
+
+    def _rows(self, where: str, params: tuple = ()) -> list[dict]:
+        # Every WHERE/ORDER fragment is a constant at its call site.
+        return [
+            dict(zip(COLUMNS, row, strict=True))
+            for row in self.db.execute(f"{SELECT} WHERE {where}", params)  # noqa: S608
+        ]
+
+    def _get(self, assignment_id: str) -> dict:
+        rows = self._rows("id = ?", (assignment_id,))
+        if not rows:
+            raise NotFound("Unknown ticket assignment")
+        return rows[0]
+
+    def _update(self, row: dict, **changes: object) -> dict:
+        changes["updated_at"] = self.net.clock()
+        fields = ", ".join(f"{column} = ?" for column in changes)
+        self.db.execute(
+            f"UPDATE registry_ticket_assignments SET {fields} WHERE id = ?",  # noqa: S608
+            (*changes.values(), row["id"]),
+        )
+        return {**row, **changes}
+
+    def view(self, row: dict) -> dict:
+        return {
+            "id": row["id"],
+            "repository": row["repository"],
+            "issue_id": row["issue_id"],
+            "ticket": row["ticket"],
+            "ticket_url": row["ticket_url"],
+            "status": row["status"],
+            "workstation_id": row["workstation_id"],
+            "claim_id": row["claim_id"],
+            "session_id": row["session_id"],
+            "pr": pr_url(row["repository"], row["pr_number"]) if row["pr_number"] else "",
+            "merge_sha": row["merge_sha"],
+            "stall_reason": row["stall_reason"],
+        }
+
+    def detail(self, session_id: str) -> dict | None:
+        rows = self._rows("session_id = ? ORDER BY created_at DESC LIMIT 1", (session_id,))
+        if not rows:
+            return None
+        view = self.view(rows[0])
+        return {key: view[key] for key in ("status", "pr", "stall_reason")}
+
+    def _worker_view(self, row: dict) -> dict:
+        return {
+            **self.view(row),
+            "authorized_owner": row["authorized_owner"],
+            "authorization_id": row["authorization_id"],
+        }
+
+    def enabled(self) -> bool:
+        return bool(
+            self.config.enabled
+            and self.config.organization
+            and self.config.repositories
+            and self.config.candidates
+            and not self.db.execute(
+                "SELECT id FROM registry_ticket_dispatch_switch WHERE id = 1 AND paused = 1"
+            )
+        )
+
+    def switch(self, paused: bool) -> dict:
+        with self.net._locked():
+            self.db.execute(
+                "INSERT INTO registry_ticket_dispatch_switch (id, paused) VALUES (1, ?) "
+                "ON CONFLICT (id) DO UPDATE SET paused = excluded.paused",
+                (int(paused),),
+            )
+            return {"paused": paused, "enabled": self.enabled()}
+
+    def _repo_allowed(self, repository: str) -> bool:
+        return repository in self.config.repositories and record_visible(
+            {"repo": repository, "repo_platform": "github"}
+        )
+
+    def _grant(self, box: dict, repository: str) -> tuple[str, str] | None:
+        owner = self.boxes._owner(box)
+        if not owner or owner not in self.net.members():
+            return None
+        grants = self.db.execute(
+            "SELECT owner, id FROM registry_ticket_authorizations WHERE workstation_id = ? "
+            "AND repository = ? AND owner = ?",
+            (box["id"], repository, owner),
+        )
+        return grants[0] if grants else None
+
+    def authorization_workstations(self) -> set[str]:
+        previous = self.db.execute(
+            "SELECT DISTINCT workstation_id FROM registry_ticket_authorizations"
+        )
+        return set(self.config.candidates) | {workstation for (workstation,) in previous}
+
+    def authorization(self, box: dict, user: str, is_admin: bool) -> dict | None:
+        owner = self.boxes._owner(box)
+        is_owner = bool(owner and user == owner)
+        if not (is_owner or is_admin):
+            return None
+        rows = self.db.execute(
+            "SELECT repository FROM registry_ticket_authorizations "
+            "WHERE workstation_id = ? ORDER BY repository",
+            (box["id"],),
+        )
+        if not rows and box["id"] not in self.config.candidates:
+            return None
+        return {
+            "can_enable": is_owner and box["id"] in self.config.candidates,
+            "can_revoke": True,
+            "repositories": [repo for (repo,) in rows],
+            "eligible_repositories": [
+                repo
+                for repo in sorted(self.config.repositories)
+                if self._repo_allowed(repo) and self._advertises(box, repo)
+            ],
+        }
+
+    def authorize(
+        self, workstation_id: str, repository: str, user: str, *, is_admin: bool, enabled: bool
+    ) -> dict:
+        repository = repository.lower()
+        with self.net._locked():
+            box = self.boxes._get(workstation_id)
+            if box is None:
+                raise NotFound("Unknown workstation")
+            access = self.authorization(box, user, is_admin)
+            if access is None or (enabled and not access["can_enable"]):
+                raise Forbidden("Only the workstation owner can enable ticket execution")
+            if enabled:
+                if not self._repo_allowed(repository) or not self._advertises(box, repository):
+                    raise RegistryError("Repository is unavailable for ticket execution")
+                if not self._grant(box, repository):
+                    self.db.execute(
+                        "INSERT INTO registry_ticket_authorizations "
+                        "(workstation_id, repository, owner, id) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT (workstation_id, repository) DO UPDATE SET "
+                        "owner = excluded.owner, id = excluded.id",
+                        (workstation_id, repository, user, uuid.uuid4().hex),
+                    )
+            else:
+                self.db.execute(
+                    "DELETE FROM registry_ticket_authorizations "
+                    "WHERE workstation_id = ? AND repository = ?",
+                    (workstation_id, repository),
+                )
+            return self.authorization(box, user, is_admin) or {
+                "can_enable": False,
+                "can_revoke": True,
+                "repositories": [],
+                "eligible_repositories": [],
+            }
+
+    @staticmethod
+    def _advertises(box: dict, repository: str) -> bool:
+        return any(
+            entry["available"] and entry["key"].lower() == repository
+            for entry in json.loads(box["repositories_json"])
+        )
+
+    def _local_work(self, repo: str, issue_id: str, ticket: str, url: str) -> tuple[str, int]:
+        """Read the registry again under the claim lock, including delayed sessions."""
+        sessions = self.db.execute(
+            "SELECT id, pr, status, expires_at FROM registry_agent_sessions "
+            "WHERE LOWER(repo) = ? AND repo_platform IN ('', 'github') "
+            "AND LOWER(ticket) IN (?, ?, ?) AND moved_to = '' "
+            "ORDER BY registered_at DESC, id",
+            (repo, issue_id.lower(), ticket.lower(), url.lower()),
+        )
+        live = next(
+            (
+                sid
+                for sid, _, status, deadline in sessions
+                if status == "live" and deadline > self.net.clock()
+            ),
+            "",
+        )
+        for _, link, _, _ in sessions:
+            if number := pr_number(repo, link):
+                return live, number
+        decisions = self.db.execute(
+            "SELECT pr FROM registry_decisions WHERE LOWER(repo) = ? "
+            "AND repo_platform IN ('', 'github') AND LOWER(ticket) IN (?, ?, ?) AND pr <> '' "
+            "ORDER BY updated_at DESC, id",
+            (repo, issue_id.lower(), ticket.lower(), url.lower()),
+        )
+        return live, next((number for (pr,) in decisions if (number := pr_number(repo, pr))), 0)
+
+    def _saved(self, repository: str, issue_id: str) -> dict | None:
+        rows = self._rows(
+            "organization = ? AND repository = ? AND issue_id = ?",
+            (self.config.organization, repository, issue_id),
+        )
+        return rows[0] if rows else None
+
+    def _issue(self, repo: str, issue_id: str) -> dict | None:
+        return self.evidence.issue(
+            issue_id, self.config.organization, self.config.repositories[repo]
+        )
+
+    def intake(self, repository: str, issue_id: str, *, legacy_started: bool) -> dict:
+        repository = repository.lower()
+        if not self.enabled():
+            return {"status": "disabled"}
+        if not self._repo_allowed(repository):
+            raise Forbidden("Repository is outside the ticket dispatch allowlist")
+        with self.net._locked():
+            if saved := self._saved(repository, issue_id):
+                if legacy_started and saved["status"] in ("queued", "released"):
+                    saved = self._update(saved, status="held", stall_reason="Existing runner")
+                return self.view(saved)
+        issue = self._issue(repository, issue_id)
+        if not issue or not issue["eligible"]:
+            raise Forbidden("Linear ticket is outside the dispatch policy")
+        existing_pr = self.evidence.existing_pr(repository, issue)
+        with self.net._locked():
+            if not self.enabled():
+                return {"status": "disabled"}
+            if saved := self._saved(repository, issue_id):
+                if legacy_started and saved["status"] in ("queued", "released"):
+                    saved = self._update(saved, status="held", stall_reason="Existing runner")
+                return self.view(saved)
+            session, number = self._local_work(
+                repository, issue_id, issue["identifier"], issue["url"]
+            )
+            number = number or pr_number(repository, existing_pr)
+            hold = bool(legacy_started or session or number)
+            now = self.net.clock()
+            row = {
+                "id": uuid.uuid4().hex,
+                "organization": self.config.organization,
+                "repository": repository,
+                "issue_id": issue_id,
+                "ticket": issue["identifier"],
+                "ticket_url": issue["url"],
+                "status": "held" if hold else "queued",
+                "session_id": session,
+                "pr_number": number,
+                "stall_reason": "Existing ticket work" if hold else "",
+                "created_at": now,
+                "updated_at": now,
+            }
+            self.db.execute(
+                f"INSERT INTO registry_ticket_assignments ({', '.join(row)}) "  # noqa: S608
+                f"VALUES ({', '.join('?' for _ in row)})",
+                tuple(row.values()),
+            )
+            return self.view(self._get(row["id"]))
+
+    def _eligible_grant(self, workstation_id: str, row: dict) -> tuple[str, str] | None:
+        repo = row["repository"]
+        if row["organization"] != self.config.organization or not self._repo_allowed(repo):
+            return None
+        box = self.boxes._get(workstation_id)
+        if not box or not self.boxes._connected(box, self.net.clock()):
+            return None
+        if not self._advertises(box, repo):
+            return None
+        return self._grant(box, repo)
+
+    def candidate(self, row: dict) -> tuple[str, str, str] | None:
+        """Find the first suitable configured registration. Claim rechecks under lock."""
+        for workstation_id in self.config.candidates:
+            if not (grant := self._eligible_grant(workstation_id, row)):
+                continue
+            box = self.boxes._get(workstation_id)
+            if not box:
+                continue
+            ((active,),) = self.db.execute(
+                "SELECT COUNT(*) FROM registry_ticket_assignments "
+                "WHERE workstation_id = ? AND status IN (?, ?, ?)",
+                (workstation_id, *ACTIVE),
+            )
+            ((starts,),) = self.db.execute(
+                "SELECT COUNT(*) FROM registry_workstation_starts "
+                "WHERE workstation_id = ? AND status IN ('pending', 'claimed', 'unconfirmed')",
+                (workstation_id,),
+            )
+            free = min(box["capacity_free"], box["capacity_total"])
+            if active < self.config.seats and active + starts < free - self.config.review_reserve:
+                return workstation_id, *grant
+        return None
+
+    def poll(self, workstation_id: str) -> dict:
+        pending = self._rows(
+            "workstation_id = ? AND status = 'claimed' ORDER BY created_at, id",
+            (workstation_id,),
+        )
+        offers = []
+        if self.enabled() and workstation_id in self.config.candidates:
+            for row in self._rows("status IN ('queued', 'released') ORDER BY created_at, id"):
+                candidate = self.candidate(row)
+                if candidate and candidate[0] == workstation_id:
+                    offers.append({"id": row["id"], "repository": row["repository"]})
+                    break
+        return {"offers": offers, "unconfirmed": [self._worker_view(row) for row in pending]}
+
+    def _launch_allowed(self, workstation_id: str, row: dict) -> bool:
+        return bool(
+            self.enabled()
+            and workstation_id in self.config.candidates
+            and self._eligible_grant(workstation_id, row)
+            == (row["authorized_owner"], row["authorization_id"])
+        )
+
+    def _claim_retry(self, row: dict, workstation_id: str) -> dict:
+        if row["workstation_id"] != workstation_id:
+            raise NotFound("Unknown ticket assignment")
+        return {**self._worker_view(row), "launch_allowed": False}
+
+    def claim(self, assignment_id: str, workstation_id: str) -> dict:
+        row = self._get(assignment_id)
+        if row["status"] not in ("queued", "released"):
+            return self._claim_retry(row, workstation_id)
+        candidate = self.candidate(row) if self.enabled() else None
+        if not candidate or candidate[0] != workstation_id:
+            raise StartRefused("unavailable", "Ticket or workstation is unavailable", 409)
+        issue = self._issue(row["repository"], row["issue_id"])
+        pr = self.evidence.existing_pr(row["repository"], issue) if issue else ""
+        with self.net._locked():
+            row = self._get(assignment_id)
+            if row["status"] not in ("queued", "released"):
+                return self._claim_retry(row, workstation_id)
+            candidate = self.candidate(row) if self.enabled() else None
+            if not candidate or candidate[0] != workstation_id:
+                raise StartRefused("unavailable", "Ticket or workstation is unavailable", 409)
+            repo = row["repository"]
+            session, number = self._local_work(
+                repo, row["issue_id"], row["ticket"], row["ticket_url"]
+            )
+            if issue and (issue["identifier"], issue["url"]) != (row["ticket"], row["ticket_url"]):
+                renamed_session, renamed_number = self._local_work(
+                    repo, row["issue_id"], issue["identifier"], issue["url"]
+                )
+                session, number = session or renamed_session, number or renamed_number
+            number = number or pr_number(repo, pr)
+            if session or number or not issue or not issue["eligible"]:
+                row = self._update(
+                    row,
+                    status="held",
+                    session_id=session,
+                    pr_number=number,
+                    stall_reason="Existing ticket work"
+                    if session or number
+                    else "Ticket ineligible",
+                )
+                return {**self.view(row), "launch_allowed": False}
+            row = self._update(
+                row,
+                status="claimed",
+                workstation_id=workstation_id,
+                claim_id=uuid.uuid4().hex,
+                authorized_owner=candidate[1],
+                authorization_id=candidate[2],
+                ticket=issue["identifier"],
+                ticket_url=issue["url"],
+                stall_reason="",
+            )
+            return {**self._worker_view(row), "launch_allowed": True}
+
+    def _claim(self, assignment_id: str, workstation_id: str, claim_id: str) -> dict:
+        row = self._get(assignment_id)
+        if row["workstation_id"] != workstation_id or row["claim_id"] != claim_id:
+            raise NotFound("Unknown ticket claim")
+        return row
+
+    def launch_policy(
+        self,
+        assignment_id: str,
+        workstation_id: str,
+        claim_id: str,
+        *,
+        privileged: bool,
+    ) -> dict:
+        """Check assignment authorization immediately before a start or privileged step."""
+        with self.net._locked():
+            row = self._claim(assignment_id, workstation_id, claim_id)
+            allowed = self._launch_allowed(workstation_id, row)
+            if privileged:
+                return {"allowed": allowed and row["status"] in ("started", "stalled")}
+            if not allowed or row["status"] != "claimed" or row["stall_reason"]:
+                return {"allowed": False}
+        issue = self._issue(row["repository"], row["issue_id"])
+        if (
+            not issue
+            or not issue["eligible"]
+            or self.evidence.existing_pr(row["repository"], issue)
+        ):
+            return {"allowed": False}
+        with self.net._locked():
+            current = self._claim(assignment_id, workstation_id, claim_id)
+            session, number = self._local_work(
+                row["repository"], row["issue_id"], row["ticket"], row["ticket_url"]
+            )
+            return {
+                "allowed": bool(
+                    current == row
+                    and not session
+                    and not number
+                    and self._launch_allowed(workstation_id, current)
+                )
+            }
+
+    def receipt(
+        self,
+        assignment_id: str,
+        workstation_id: str,
+        claim_id: str,
+        *,
+        outcome: str,
+        session_id: str,
+        reason: str,
+    ) -> dict:
+        with self.net._locked():
+            row = self._claim(assignment_id, workstation_id, claim_id)
+            if row["status"] != "claimed":
+                if (
+                    outcome == "started"
+                    and row["session_id"] == session_id
+                    or outcome == "not_started"
+                    and row["status"] == "released"
+                ):
+                    return self.view(row)
+                raise StartRefused("settled", "Ticket claim is already settled", 409)
+            if outcome == "unknown":
+                return self.view(self._update(row, stall_reason="Start outcome unconfirmed"))
+            if outcome == "not_started":
+                existing_session, number = self._local_work(
+                    row["repository"], row["issue_id"], row["ticket"], row["ticket_url"]
+                )
+                if existing_session or number:
+                    raise StartRefused("existing_work", "Reconcile existing ticket work first", 409)
+                # The worker durably fences this claim before sending this receipt.
+                return self.view(self._update(row, status="released", stall_reason=reason))
+            session = self.net._get_session(session_id)
+            if session is None:
+                raise StartRefused("registration_pending", "Session has not registered yet", 409)
+            if not self._matches_session(row, session):
+                raise Forbidden("The registered session does not match the ticket claim")
+            if self._rows(
+                "session_id = ? AND id <> ? AND status <> 'held'", (session_id, row["id"])
+            ):
+                raise StartRefused(
+                    "session_in_use", "Session already belongs to another claim", 409
+                )
+            row = self._update(
+                row,
+                status="started",
+                session_id=session_id,
+                progress_at=self.net.clock(),
+                stall_reason="",
+            )
+            return self.view(row)
+
+    def _matches_session(self, row: dict, session: dict) -> bool:
+        owner = resolve_person(claimed_owner(session), self.net.members())
+        return (
+            session["workstation_id"] == row["workstation_id"]
+            and owner == row["authorized_owner"]
+            and session["repo"].lower() == row["repository"]
+            and session["repo_platform"] in ("", "github")
+            and not session["moved_to"]
+            and session["ticket"].lower()
+            in {
+                row["ticket"].lower(),
+                row["issue_id"],
+                row["ticket_url"].lower(),
+            }
+        )
+
+    def progress(
+        self,
+        assignment_id: str,
+        workstation_id: str,
+        claim_id: str,
+        *,
+        sequence: int,
+        progress: int,
+        state: ProgressState,
+        number: int,
+        merge_sha: str,
+    ) -> dict:
+        with self.net._locked():
+            row = self._claim(assignment_id, workstation_id, claim_id)
+            if row["status"] == "shipped":
+                return self.view(row)
+            if row["status"] not in ("started", "stalled"):
+                raise StartRefused("not_started", "A start receipt is required", 409)
+            if sequence <= row["report_sequence"]:
+                return self.view(row)
+            if progress < row["progress"] or (number and row["pr_number"] not in (0, number)):
+                raise RegistryError(
+                    "Progress cannot move backward or replace a linked pull request"
+                )
+            number = number or row["pr_number"]
+            if state == "shipped" and not (number and merge_sha):
+                raise RegistryError("A shipped report requires a pull request and merge SHA")
+            now = self.net.clock()
+            changes: dict = {
+                "progress_state": state,
+                "report_sequence": sequence,
+                "report_at": now,
+                "pr_number": number,
+                "merge_sha": merge_sha if state == "shipped" else "",
+            }
+            if progress > row["progress"] or number != row["pr_number"]:
+                changes.update(
+                    progress=progress, progress_at=now, status="started", stall_reason=""
+                )
+            elif row["status"] == "stalled" and state not in ACTIONABLE:
+                changes.update(status="started", stall_reason="")
+            return self.view(self._update(row, **changes))
+
+    def _wake_eligible(self, row: dict) -> bool:
+        now = self.net.clock()
+        return (
+            row["progress_state"] in ACTIONABLE
+            and row["status"] in ("started", "stalled")
+            and now - row["progress_at"] >= STALL_SECONDS
+            and now - row["report_at"] < REPORT_FRESH_SECONDS
+            and self._launch_allowed(row["workstation_id"], row)
+        )
+
+    def reconcile(self) -> None:
+        """Verify ship evidence and send at most one recovery message per progress counter."""
+        for row in self._rows(
+            "status IN ('started', 'stalled') AND (progress_state <> '' OR pr_number <> 0) "
+            "ORDER BY created_at, id"
+        ):
+            try:
+                self._reconcile(row)
+            except EvidenceUnavailable:
+                logger.warning("Ticket dispatch could not verify GitHub evidence for %s", row["id"])
+
+    def _reconcile(self, row: dict) -> None:
+        repo, number, state = row["repository"], row["pr_number"], row["progress_state"]
+        if state != "shipped" and not self._wake_eligible(row):
+            return
+        if row["organization"] != self.config.organization or not self._repo_allowed(repo):
+            return
+        pull = self.evidence.pull(repo, number) if number else None
+        if pull is None:
+            existing = self.evidence.existing_pr(
+                repo, {"identifier": row["ticket"], "url": row["ticket_url"], "pr": ""}
+            )
+            if existing:
+                # A delayed worker report may still establish which session owns this PR.
+                return
+        with self.net._locked():
+            current = self._get(row["id"])
+            fields = (
+                "status",
+                "session_id",
+                "progress",
+                "progress_state",
+                "pr_number",
+                "merge_sha",
+            )
+            if any(current[field] != row[field] for field in fields):
+                return
+            if state == "shipped":
+                if (
+                    pull
+                    and pull.get("merged") is True
+                    and pull.get("merge_commit_sha") == row["merge_sha"]
+                ):
+                    self._update(current, status="shipped", stall_reason="")
+                return
+            if not self._wake_eligible(current) or (pull and pull.get("state") != "open"):
+                return
+            if (state == "pr_missing") != (not number) and state != "session_idle":
+                return
+            self._wake(current)
+
+    def _wake(self, row: dict) -> None:
+        if row["wake_progress"] == row["progress"]:
+            if (
+                self.net.clock() - row["wake_at"] >= WAKE_GRACE_SECONDS
+                and row["status"] != "stalled"
+            ):
+                self._update(row, status="stalled", stall_reason=ACTIONABLE[row["progress_state"]])
+            return
+        sender = Actor(kind="agent", sub="Kory Source dispatcher", owner=row["authorized_owner"])
+        session = self.net._get_session(row["session_id"])
+        if session is None or not self._matches_session(row, session):
+            self._update(row, status="stalled", stall_reason="Registered session unavailable")
+            return
+        try:
+            self.net.send(
+                sender,
+                {
+                    "to": row["session_id"],
+                    "mode": "queue",
+                    "message_id": f"ticket-{row['id']}-{row['progress']}",
+                    "body": f"Ticket {row['ticket']}. {ACTIONABLE[row['progress_state']]}",
+                },
+            )
+        except (Forbidden, NotFound, MessagingUnavailable):
+            self._update(row, status="stalled", stall_reason="Recovery message unavailable")
+        else:
+            self._update(row, wake_progress=row["progress"], wake_at=self.net.clock())

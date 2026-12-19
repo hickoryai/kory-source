@@ -324,6 +324,10 @@ class Workstations:
             "UPDATE registry_workstation_starts SET session_id = ? WHERE session_id = ?",
             (new_session, old_session),
         )
+        self.db.execute(
+            "UPDATE registry_ticket_assignments SET session_id = ? WHERE session_id = ?",
+            (new_session, old_session),
+        )
 
     # ── audit ─────────────────────────────────────────────────────────
 

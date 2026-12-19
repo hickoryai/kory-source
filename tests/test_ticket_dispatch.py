@@ -1,0 +1,507 @@
+"""Exercise the dispatcher with registered workstations and read-only evidence fixtures."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
+from dataclasses import replace
+from threading import Barrier
+from uuid import UUID
+
+import pytest
+
+from mira.registry import set_registry, ticket_api
+from mira.registry.agent_network import AgentNetwork
+from mira.registry.db import RegistryDB
+from mira.registry.model import Actor, Forbidden, NotFound
+from mira.registry.service import Registry
+from mira.registry.ticket_dispatch import (
+    REPORT_FRESH_SECONDS,
+    STALL_SECONDS,
+    WAKE_GRACE_SECONDS,
+    DispatchConfig,
+    TicketDispatch,
+)
+from mira.registry.ticket_evidence import EvidenceUnavailable
+from mira.registry.workstations import StartRefused
+from tests.server_db import BACKENDS, fresh_database
+from tests.test_agent_network import ADMIN_PASSWORD, SECRET_A, build_source
+from tests.test_decision_registry import Clock
+
+REPO = "example/service"
+OTHER_REPO = "example/other"
+OWNER = "developer"
+OTHER = "other"
+ORGANIZATION = "test-organization"
+TEAM = "test-team"
+PR = f"https://github.com/{REPO}/pull/12"
+SHA = "a" * 40
+
+
+class Evidence:
+    eligible = True
+    existing = ""
+    pull_state = {"state": "open", "merged": False}
+    unavailable = False
+
+    def issue(self, issue_id, organization, team_id):
+        assert (organization, team_id) == (ORGANIZATION, TEAM)
+        index = UUID(issue_id).int
+        return {
+            "id": issue_id,
+            "identifier": f"EX-{index}",
+            "eligible": self.eligible,
+            "url": f"https://linear.app/example/issue/EX-{index}",
+        }
+
+    def existing_pr(self, repository, ticket):
+        if self.unavailable:
+            raise EvidenceUnavailable("fixture evidence unavailable")
+        return self.existing
+
+    def pull(self, repository, number):
+        assert repository == REPO and number == 12
+        return self.pull_state
+
+    def close(self):
+        pass
+
+
+def connect(net, *, free=2, repo=REPO, owner=OWNER, box=None):
+    actor = Actor("agent", f"relay-{owner}", owner=owner)
+    if box is None:
+        box = net.workstations.register(actor, {"name": "same display name"})
+    connection = net.workstations.connect(actor, box["workstation_id"], box["secret"])
+    ready = net.workstations.checkin(
+        box["workstation_id"],
+        connection["connection_id"],
+        {"repositories": [{"key": repo}], "capacity": {"free": free, "total": 3}},
+    )
+    return {
+        **box,
+        "connection_id": connection["connection_id"],
+        "association": ready["association"]["token"],
+    }
+
+
+def checkin(net, box, *, free=2, repo=REPO):
+    return net.workstations.checkin(
+        box["workstation_id"],
+        box["connection_id"],
+        {"repositories": [{"key": repo}], "capacity": {"free": free, "total": 3}},
+    )
+
+
+def dispatch(net, evidence, *boxes):
+    return TicketDispatch(
+        net,
+        DispatchConfig(
+            True,
+            ORGANIZATION,
+            {REPO: TEAM, OTHER_REPO: TEAM},
+            tuple(box["workstation_id"] for box in boxes),
+        ),
+        evidence,
+    )
+
+
+def queue(service, number=1, *, legacy=False):
+    return service.intake(REPO, str(UUID(int=number)), legacy_started=legacy)
+
+
+def authorize(service, box, *, user=OWNER, enabled=True, admin=False, repo=REPO):
+    return service.authorize(
+        box["workstation_id"],
+        repo,
+        user,
+        is_admin=admin,
+        enabled=enabled,
+    )
+
+
+def start(service, claim, box, session_id="session-1", **kwargs):
+    service.net.register(
+        Actor("agent", f"runner-{session_id}", owner=OWNER),
+        {
+            "session_id": session_id,
+            "repo": REPO,
+            "ticket": claim["ticket"],
+            "workstation_association": box["association"],
+            **kwargs,
+        },
+    )
+    return service.receipt(
+        claim["id"],
+        box["workstation_id"],
+        claim["claim_id"],
+        outcome="started",
+        session_id=session_id,
+        reason="",
+    )
+
+
+@pytest.fixture(params=BACKENDS)
+def network(request, tmp_path):
+    manager = nullcontext("") if request.param == "sqlite" else fresh_database(request.param)
+    with manager as url, closing(RegistryDB(url=url, path=str(tmp_path / "registry.db"))) as db:
+        Registry(db)
+        net = AgentNetwork(db, clock=Clock(), members=lambda: {OWNER, OTHER, "admin"})
+        yield net, url
+
+
+def test_fleet_routes_by_capacity_repository_and_owner_policy(network):
+    net, _ = network
+    a, b = connect(net, free=1), connect(net, owner=OTHER)
+    service = dispatch(net, Evidence(), a, b)
+    authorize(service, a)
+    with pytest.raises(Forbidden):
+        authorize(service, b, user="admin", admin=True)
+    row = queue(service)
+    assert services_offers(service, a, b) == [[], []]
+    authorize(service, b, user=OTHER)
+    checkin(net, b, repo=OTHER_REPO)
+    assert services_offers(service, a, b) == [[], []]
+    checkin(net, b)
+    assert services_offers(service, a, b) == [[], [row["id"]]]
+    claim = service.claim(row["id"], b["workstation_id"])
+    assert claim["workstation_id"] == b["workstation_id"]
+    assert claim["authorized_owner"] == OTHER
+    assert services_offers(service, a, b) == [[], []]
+
+
+def services_offers(service, *boxes):
+    return [
+        [offer["id"] for offer in service.poll(box["workstation_id"])["offers"]] for box in boxes
+    ]
+
+
+def test_pilot_offline_full_and_only_the_configured_registration(network):
+    net, _ = network
+    pilot, outsider = connect(net, free=1), connect(net)
+    fleet = dispatch(net, Evidence(), pilot, outsider)
+    authorize(fleet, pilot)
+    authorize(fleet, outsider)
+    service = dispatch(net, fleet.evidence, pilot)
+    row = queue(service)
+    assert services_offers(service, pilot, outsider) == [[], []]
+    checkin(net, pilot)
+    net.clock.now += 61
+    assert services_offers(service, pilot, outsider) == [[], []]
+    checkin(net, pilot)
+    assert services_offers(service, pilot, outsider) == [[row["id"]], []]
+    with pytest.raises(StartRefused, match="unavailable"):
+        service.claim(row["id"], outsider["workstation_id"])
+
+
+@pytest.mark.parametrize("same_ticket", [False, True])
+def test_concurrent_claims_across_connections(network, tmp_path, same_ticket):
+    net, url = network
+    box = connect(net, free=3)
+    box_id = box["workstation_id"]
+    barrier = Barrier(2)
+
+    class ConcurrentEvidence(Evidence):
+        armed = False
+
+        def existing_pr(self, repository, ticket):
+            if self.armed:
+                barrier.wait(timeout=5)
+            return ""
+
+    evidence = ConcurrentEvidence()
+    service = dispatch(net, evidence, box)
+    authorize(service, box)
+    first = queue(service)
+    second = first if same_ticket else queue(service, 2)
+    with closing(RegistryDB(url=url, path=str(tmp_path / "registry.db"))) as other:
+        second_network = AgentNetwork(other, clock=net.clock, members=net.members)
+        replica = dispatch(second_network, evidence, box)
+        evidence.armed = True
+
+        def claim(dispatcher, row):
+            try:
+                return dispatcher.claim(row["id"], box_id)
+            except StartRefused:
+                return {"launch_allowed": False}
+
+        with ThreadPoolExecutor(2) as pool:
+            results = [
+                pool.submit(claim, service, first),
+                pool.submit(claim, replica, second),
+            ]
+            left, right = [result.result(timeout=10) for result in results]
+    assert sum([left["launch_allowed"], right["launch_allowed"]]) == 1
+    if same_ticket:
+        assert left["claim_id"] == right["claim_id"]
+    assert len(service.poll(box_id)["unconfirmed"]) == 1
+
+
+def test_intake_dedup_and_existing_work(network):
+    net, _ = network
+    box = connect(net)
+    evidence = Evidence()
+    service = dispatch(net, evidence, box)
+    authorize(service, box)
+    first = queue(service)
+    evidence.eligible = False
+    assert queue(service) == first
+    with pytest.raises(Forbidden):
+        queue(service, 2)
+    assert service.claim(first["id"], box["workstation_id"])["status"] == "held"
+
+    evidence.eligible = True
+    assert queue(service, 2, legacy=True)["status"] == "held"
+    net.register(
+        Actor("agent", "external-runner", owner=OWNER),
+        {
+            "session_id": "already-running",
+            "repo": REPO,
+            "ticket": "EX-3",
+        },
+    )
+    assert queue(service, 3)["session_id"] == "already-running"
+    evidence.existing = PR
+    assert queue(service, 4)["pr"] == PR
+    evidence.existing = ""
+    evidence.unavailable = True
+    with pytest.raises(EvidenceUnavailable):
+        queue(service, 5)
+    evidence.unavailable = False
+    assert queue(service, 5)["status"] == "queued"
+
+
+def test_unknown_start_reconnect_fenced_release_and_delayed_registration(network):
+    net, _ = network
+    pilot, second = connect(net), connect(net)
+    service = dispatch(net, Evidence(), pilot, second)
+    authorize(service, pilot)
+    authorize(service, second)
+    original_id = pilot["workstation_id"]
+    row = queue(service)
+    claim = service.claim(row["id"], original_id)
+    old_claim_id = claim["claim_id"]
+    assert service.launch_policy(row["id"], original_id, old_claim_id, privileged=False)["allowed"]
+    assert not service.claim(row["id"], original_id)["launch_allowed"]
+    service.receipt(
+        row["id"],
+        original_id,
+        old_claim_id,
+        outcome="unknown",
+        session_id="",
+        reason="",
+    )
+    net.workstations.disconnect(original_id, pilot["connection_id"])
+    net.clock.now += 600
+    checkin(net, second)
+    assert services_offers(service, second) == [[]]
+    assert service.poll(original_id)["unconfirmed"][0]["claim_id"] == old_claim_id
+    pilot = connect(net, free=1, box=pilot)
+    assert not service.launch_policy(row["id"], original_id, old_claim_id, privileged=False)[
+        "allowed"
+    ]
+    service.receipt(
+        row["id"],
+        original_id,
+        old_claim_id,
+        outcome="not_started",
+        session_id="",
+        reason="launch_failed",
+    )
+    recovered = service.claim(row["id"], second["workstation_id"])
+    assert recovered["claim_id"] != old_claim_id
+    with pytest.raises(NotFound):
+        service.receipt(
+            row["id"],
+            original_id,
+            old_claim_id,
+            outcome="started",
+            session_id="late",
+            reason="",
+        )
+    with pytest.raises(StartRefused, match="registered"):
+        service.receipt(
+            row["id"],
+            second["workstation_id"],
+            recovered["claim_id"],
+            outcome="started",
+            session_id="session-1",
+            reason="",
+        )
+    started = start(service, recovered, second)
+    assert started["status"] == "started"
+    assert (
+        service.receipt(
+            row["id"],
+            second["workstation_id"],
+            recovered["claim_id"],
+            outcome="started",
+            session_id="session-1",
+            reason="",
+        )
+        == started
+    )
+    with pytest.raises(StartRefused, match="settled"):
+        service.receipt(
+            row["id"],
+            second["workstation_id"],
+            recovered["claim_id"],
+            outcome="not_started",
+            session_id="",
+            reason="launch_failed",
+        )
+
+
+def report(service, claim, box, seq, state, *, progress=1, number=0, merge_sha=""):
+    return service.progress(
+        claim["id"],
+        box["workstation_id"],
+        claim["claim_id"],
+        sequence=seq,
+        progress=progress,
+        state=state,
+        number=number,
+        merge_sha=merge_sha,
+    )
+
+
+def messages(net):
+    return net.db.execute(
+        "SELECT body, sender_owner FROM registry_agent_messages ORDER BY created_at"
+    )
+
+
+def test_missing_pr_wake_requires_registered_session_and_no_existing_pr(network):
+    net, _ = network
+    box, second = connect(net), connect(net)
+    evidence = Evidence()
+    service = dispatch(net, evidence, box, second)
+    authorize(service, box)
+    claim = service.claim(queue(service)["id"], box["workstation_id"])
+    with pytest.raises(Forbidden, match="does not match"):
+        start(service, claim, box, workstation_association=second["association"])
+    start(service, claim, box)
+    report(service, claim, box, 1, "pr_missing")
+    net.clock.now += STALL_SECONDS
+    start(service, claim, box)
+    checkin(net, box)
+    report(service, claim, box, 2, "pr_missing")
+    evidence.existing = PR
+    service.reconcile()
+    assert messages(net) == []
+    evidence.existing = ""
+    service.reconcile()
+    assert messages(net) == [
+        ("Ticket EX-1. Open the pull request for the completed ticket work.", OWNER)
+    ]
+
+
+def test_recovery_dedup_freshness_revocation_and_canonical_ship(network):
+    net, _ = network
+    box = connect(net)
+    evidence = Evidence()
+    service = dispatch(net, evidence, box)
+    authorize(service, box)
+    claim = service.claim(queue(service)["id"], box["workstation_id"])
+    start(service, claim, box)
+    assert report(service, claim, box, 1, "working", number=12)["status"] == "started"
+
+    net.clock.now += STALL_SECONDS + REPORT_FRESH_SECONDS
+    checkin(net, box)
+    start(service, claim, box)
+    service.reconcile()
+    assert messages(net) == []
+    for sequence, state in enumerate(
+        ("waiting_ci", "waiting_review", "stopped", "policy_hold", "grant_revoked"),
+        2,
+    ):
+        report(service, claim, box, sequence, state, number=12)
+        service.reconcile()
+        assert messages(net) == []
+    report(service, claim, box, 7, "checks_failed")
+    service.reconcile()
+    service.reconcile()
+    assert messages(net) == [("Ticket EX-1. Investigate the failing pull request checks.", OWNER)]
+
+    net.clock.now += WAKE_GRACE_SECONDS
+    checkin(net, box)
+    start(service, claim, box)
+    report(service, claim, box, 8, "checks_failed")
+    service.reconcile()
+    assert service.detail("session-1")["status"] == "stalled"
+    assert len(messages(net)) == 1
+
+    report(service, claim, box, 9, "review_feedback", progress=2)
+    net.clock.now += STALL_SECONDS
+    checkin(net, box)
+    start(service, claim, box)
+    report(service, claim, box, 10, "review_feedback", progress=2)
+    service.reconcile()
+    assert len(messages(net)) == 2
+    assert service.detail("session-1")["status"] == "started"
+
+    authorize(service, box, user="admin", admin=True, enabled=False)
+    authorize(service, box)  # A new authorization cannot revive this claim.
+    assert not service.launch_policy(
+        claim["id"], box["workstation_id"], claim["claim_id"], privileged=True
+    )["allowed"]
+    report(service, claim, box, 11, "checks_failed", progress=3)
+    net.clock.now += STALL_SECONDS
+    checkin(net, box)
+    report(service, claim, box, 12, "checks_failed", progress=3)
+    service.reconcile()
+    assert len(messages(net)) == 2
+
+    report(service, claim, box, 13, "shipped", progress=4, number=12, merge_sha=SHA)
+    evidence.pull_state = {"state": "closed", "merged": True, "merge_commit_sha": "b" * 40}
+    service.reconcile()
+    assert service.detail("session-1")["status"] == "started"
+    evidence.pull_state["merge_commit_sha"] = SHA
+    service.reconcile()
+    assert service.detail("session-1") == {"status": "shipped", "pr": PR, "stall_reason": ""}
+
+
+def test_http_authentication_pause_and_workstation_association(tmp_path, monkeypatch):
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", SECRET_A)
+    source = build_source(tmp_path, monkeypatch, "ticket-source", SECRET_A)
+    set_registry(source.reg)
+    try:
+        owner = source.add_member(OWNER)
+        box = connect(source.net)
+        fixture = dispatch(source.net, Evidence(), box)
+        authorize(fixture, box)
+        monkeypatch.setattr(ticket_api, "dispatcher", lambda: fixture)
+        monkeypatch.setenv("KORY_SOURCE_TICKET_INTAKE_TOKEN", "intake-fixture")
+        monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "review-fixture")
+        payload = {"repository": REPO, "issue_id": str(UUID(int=1)), "legacy_started": False}
+        intake = {"Authorization": "Bearer intake-fixture"}
+        review = {"Authorization": "Bearer review-fixture"}
+        bare = source.client
+        assert bare.post(ticket_api.INTAKE_PATH, json=payload).status_code == 401
+        assert bare.post(ticket_api.INTAKE_PATH, json=payload, headers=review).status_code == 401
+        assert bare.get(ticket_api.WORKER_PATH, headers=review).status_code == 403
+        assert bare.get(ticket_api.WORKER_PATH, headers=intake).status_code == 401
+        review["X-Kory-Source-Workstation-Association"] = box["association"]
+        assert bare.get("/api/registry/agents", headers=review).status_code == 401
+        assert owner.post(ticket_api.ADMIN_PATH, json={"paused": True}).status_code == 403
+        admin = source.login("admin", ADMIN_PASSWORD)
+        assert admin.post(ticket_api.ADMIN_PATH, json={"paused": True}).json()["paused"]
+        assert bare.post(ticket_api.INTAKE_PATH, json=payload, headers=intake).json() == {
+            "status": "disabled",
+        }
+        assert admin.post(ticket_api.ADMIN_PATH, json={"paused": False}).json()["enabled"]
+        result = bare.post(ticket_api.INTAKE_PATH, json=payload, headers=intake)
+        assert result.status_code == 200, result.text
+        row_id = result.json()["id"]
+        assert bare.get(ticket_api.WORKER_PATH, headers=review).json()["offers"] == [
+            {"id": row_id, "repository": REPO},
+        ]
+        claim = bare.post(f"{ticket_api.WORKER_PATH}/{row_id}/claim", headers=review)
+        assert claim.status_code == 200, claim.text
+        assert claim.json()["launch_allowed"]
+        assert bare.post(
+            f"{ticket_api.WORKER_PATH}/{row_id}/launch-policy",
+            headers=review,
+            json={"claim_id": claim.json()["claim_id"]},
+        ).json() == {"allowed": True}
+        fixture.config = replace(fixture.config, enabled=False)
+        assert not bare.get(ticket_api.WORKER_PATH, headers=review).json()["offers"]
+    finally:
+        set_registry(None)

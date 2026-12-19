@@ -51,6 +51,11 @@ class OrganizationBody(BaseModel):
     allow_all: bool
 
 
+class TicketExecutionBody(BaseModel):
+    repository: str = Field(max_length=201)
+    enabled: bool
+
+
 def _user(request: Request) -> Any:
     user = getattr(request.state, "user", None)
     if user is None:
@@ -84,6 +89,19 @@ def list_agents(request: Request) -> dict:
     net = get_network()
     found = _call(net.find, actor, {})
     is_admin = bool(user.is_admin)
+    workstations = net.workstations.directory(actor.sub, is_admin=is_admin)
+    from mira.registry.ticket_api import dispatcher
+
+    tickets = _call(dispatcher)
+    ticket_workstations = tickets.authorization_workstations()
+    for workstation in workstations:
+        if workstation["id"] not in ticket_workstations or (
+            workstation["owner"] != actor.sub and not is_admin
+        ):
+            continue
+        box = net.workstations._get(workstation["id"])
+        if box and (authorization := tickets.authorization(box, actor.sub, is_admin)):
+            workstation["ticket_execution"] = authorization
     return {
         **found,
         "me": actor.sub,
@@ -92,9 +110,25 @@ def list_agents(request: Request) -> dict:
         # Every registered workstation, including one with no session. The
         # server's clock travels with it, so the page never judges presence
         # by the browser's.
-        "workstations": net.workstations.directory(actor.sub, is_admin=is_admin),
+        "workstations": workstations,
         "now": net.clock(),
     }
+
+
+@router.put("/workstations/{workstation_id}/ticket-execution")
+def ticket_execution(workstation_id: str, body: TicketExecutionBody, request: Request) -> dict:
+    from mira.registry.ticket_api import dispatcher
+
+    user = _user(request)
+    service = _call(dispatcher)
+    return _call(
+        service.authorize,
+        workstation_id,
+        body.repository,
+        user.username,
+        is_admin=bool(user.is_admin),
+        enabled=body.enabled,
+    )
 
 
 @router.post("/workstations/{workstation_id}/starts")
@@ -143,7 +177,13 @@ def agent_detail(session_id: str, request: Request) -> dict:
     actor = _actor(request)
     net = get_network()
     session = _call(net.session, actor, session_id)
-    return {**session, "messages": _call(net.sent_to, actor, session_id)}
+    from mira.registry.ticket_api import dispatcher
+
+    return {
+        **session,
+        "messages": _call(net.sent_to, actor, session_id),
+        "ticket_assignment": _call(dispatcher).detail(session_id),
+    }
 
 
 @router.post("/agents/{session_id}/messages")

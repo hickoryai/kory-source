@@ -376,6 +376,25 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ],
         ("GET", "/api/registry/import/{source_system}"): [("/api/registry/import/manual", None)],
         ("GET", "/api/registry/agent-rules/report"): [("/api/registry/agent-rules/report", None)],
+        ("POST", "/api/registry/ticket-dispatch/intake"): [
+            (
+                "/api/registry/ticket-dispatch/intake",
+                {
+                    "repository": REPO,
+                    "issue_id": "00000000-0000-0000-0000-000000000001",
+                    "legacy_started": False,
+                },
+            )
+        ],
+        ("POST", "/api/registry/ticket-dispatch/pause"): [
+            ("/api/registry/ticket-dispatch/pause", {"paused": True})
+        ],
+        ("PUT", "/api/registry/workstations/{workstation_id}/ticket-execution"): [
+            (
+                "/api/registry/workstations/w-unknown/ticket-execution",
+                {"repository": REPO, "enabled": True},
+            )
+        ],
     }
 
 
