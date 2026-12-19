@@ -445,7 +445,12 @@ def _mark_posted(
     review carries a Blocker is never stored as a final 5/5.
     """
     if not store.mark_posted(
-        existing.id, review_id, routing, confidence, lease_owner=existing.lease_owner
+        existing.id,
+        review_id,
+        routing,
+        confidence,
+        lease_owner=existing.lease_owner,
+        required_check_incomplete=result.required_check_incomplete,
     ):
         return False
     record_posted_review(existing, pr_info, result, lines_changed=lines_changed)
@@ -522,6 +527,22 @@ def commit_status_enabled() -> bool:
     return os.environ.get(COMMIT_STATUS_ENV, "").strip() == "1"
 
 
+def gate_status(
+    blockers: int,
+    warnings: int,
+    *,
+    required_check_incomplete: bool,
+    adopted_confidence: int | None = None,
+) -> tuple[str, str]:
+    if blockers:
+        return "failure", f"{blockers} blocker(s), {warnings} warning(s)"
+    if adopted_confidence and adopted_confidence <= BLOCKER_CEILING:
+        return "failure", f"Posted review scored {adopted_confidence}/5"
+    if required_check_incomplete:
+        return "error", "Required decision check incomplete: no verdict after retries"
+    return "success", f"0 blocker(s), {warnings} warning(s)" if warnings else "No blockers"
+
+
 async def publish_gate_status(
     provider: object,
     pr_info: PRInfo,
@@ -532,7 +553,8 @@ async def publish_gate_status(
 ) -> bool:
     """Opt-in GitHub commit status for a gate review. Never raises.
 
-    ``failure`` when the review has a Blocker, ``success`` otherwise. The review
+    ``failure`` when the review has a Blocker, ``error`` when a required check
+    is incomplete, and ``success`` when the gate passes. The review
     itself stays a ``COMMENT``; whether the status is required is the
     repository's branch protection, which Kory Source never changes.
 
@@ -548,13 +570,12 @@ async def publish_gate_status(
         return False
     blockers = sum(1 for c in result.comments if c.severity == Severity.BLOCKER)
     warnings = sum(1 for c in result.comments if c.severity == Severity.WARNING)
-    state = "failure" if blockers else "success"
-    description = (
-        f"{blockers} blocker(s), {warnings} warning(s)" if blockers or warnings else "No blockers"
+    state, description = gate_status(
+        blockers,
+        warnings,
+        required_check_incomplete=result.required_check_incomplete,
+        adopted_confidence=adopted_confidence,
     )
-    if not blockers and adopted_confidence and adopted_confidence <= BLOCKER_CEILING:
-        state = "failure"
-        description = f"Posted review scored {adopted_confidence}/5"
     try:
         await post(pr_info, head_sha, state, description, GATE_STATUS_CONTEXT, pr_info.url)
     except Exception as exc:

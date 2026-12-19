@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS auto_review_requests (
     posted_confidence INTEGER NOT NULL DEFAULT 0,
     seat_retry_count INTEGER NOT NULL DEFAULT 0,
     verify_pending_post INTEGER NOT NULL DEFAULT 0,
+    required_check_incomplete INTEGER NOT NULL DEFAULT 0,
     UNIQUE (platform, owner, repo, pr_number, head_sha, role)
 );
 CREATE INDEX IF NOT EXISTS auto_review_requests_state_idx
@@ -198,7 +199,7 @@ _REQUEST_COLUMNS = (
     "state, posted_review_id, error_code, error_message, lease_owner, lease_expires_at, "
     "created_at, updated_at, started_at, finished_at, interrupt_count, role, skill, reviewer_routing_json, "
     "post_attempts, post_retry_since, retry_at, retry_result_json, posted_confidence, "
-    "seat_retry_count, verify_pending_post"
+    "seat_retry_count, verify_pending_post, required_check_incomplete"
 )
 _REQUEST_COLUMN_NAMES = tuple(part.strip() for part in _REQUEST_COLUMNS.split(","))
 
@@ -247,6 +248,7 @@ class AutoReviewRequest:
     posted_confidence: int = 0
     seat_retry_count: int = 0
     verify_pending_post: int = 0
+    required_check_incomplete: int = 0
 
 
 _DISPOSITION_COLUMNS = (
@@ -829,6 +831,7 @@ class AutoReviewStore:
             ("posted_confidence", "posted_confidence INTEGER NOT NULL DEFAULT 0"),
             ("seat_retry_count", "seat_retry_count INTEGER NOT NULL DEFAULT 0"),
             ("verify_pending_post", "verify_pending_post INTEGER NOT NULL DEFAULT 0"),
+            ("required_check_incomplete", "required_check_incomplete INTEGER NOT NULL DEFAULT 0"),
         )
         if self._db._backend == "sqlite":
             cur.execute("PRAGMA table_info(auto_review_requests)")
@@ -919,6 +922,7 @@ class AutoReviewStore:
             "posted_confidence INTEGER NOT NULL DEFAULT 0, "
             "seat_retry_count INTEGER NOT NULL DEFAULT 0, "
             "verify_pending_post INTEGER NOT NULL DEFAULT 0, "
+            "required_check_incomplete INTEGER NOT NULL DEFAULT 0, "
             "UNIQUE (platform, owner, repo, pr_number, head_sha, role))"
         )
         cur.execute("PRAGMA table_info(auto_review_requests_old)")
@@ -1244,6 +1248,7 @@ class AutoReviewStore:
         confidence: int = 0,
         *,
         lease_owner: str | None = None,
+        required_check_incomplete: bool = False,
     ) -> bool:
         now = time.time()
         with self._cursor() as cur:
@@ -1251,7 +1256,8 @@ class AutoReviewStore:
                 "UPDATE auto_review_requests SET state = 'posted', posted_review_id = ?, "
                 "error_code = '', error_message = '', lease_owner = '', lease_expires_at = 0, "
                 "finished_at = ?, updated_at = ?, reviewer_routing_json = ?, "
-                "retry_at = 0, retry_result_json = '', verify_pending_post = 0, posted_confidence = ? "
+                "retry_at = 0, retry_result_json = '', verify_pending_post = 0, posted_confidence = ?, "
+                "required_check_incomplete = ? "
                 "WHERE id = ? AND state = 'running' AND posted_review_id = 'pending' "
                 "AND lease_owner = COALESCE(?, lease_owner)",
                 (
@@ -1260,6 +1266,7 @@ class AutoReviewStore:
                     now,
                     json.dumps(routing) if routing else "",
                     int(confidence),
+                    int(required_check_incomplete),
                     request_id,
                     lease_owner,
                 ),

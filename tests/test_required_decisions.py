@@ -9,15 +9,21 @@ import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+import yaml
 
-from mira.auto_review.poster import post_if_current, publish_gate_status
+from mira.auto_review.poster import post_if_current, publish_gate_status, render_secondary_review
+from mira.auto_review.runner import build_trial_engine, execute_request
 from mira.auto_review.store import AutoReviewStore
 from mira.core.attention import attention_as_notes
+from mira.core.repository_checks import RULE_PACK_PATH
 from mira.core.review_finish import finish_review
 from mira.dashboard.db import AppDatabase
+from mira.llm.kory import RouterTransportError
 from mira.llm.response_parser import LLMComment, LLMReviewResponse, convert_to_review_comments
 from mira.models import (
     KeyIssue,
@@ -32,8 +38,10 @@ from mira.providers.formatting import format_comment_body
 from mira.registry import required_decisions as rd
 from mira.registry.review_decisions import UNCHECKED, required_comments, without_decision_pass
 from mira.review_api import gate_client
+from mira.review_api.snapshot import FrozenSnapshot, PullMeta
 from mira.review_publish import PublishOptions, render_review
 from tests.server_db import BACKENDS, app_database
+from tests.test_repository_checks import PACK
 
 OWNER, REPO, NUMBER = "example-org", "example-repo", 12
 HEAD = "a" * 40
@@ -507,6 +515,154 @@ def _two_required_and_a_blocker() -> ReviewResult:
     )
 
 
+@pytest.mark.parametrize(
+    ("required", "failed_attempts", "violation", "status"),
+    [
+        (True, 6, False, ("error", "Required decision check incomplete: no verdict after retries")),
+        (True, 0, True, ("failure", "1 blocker(s), 0 warning(s)")),
+        (False, 6, False, ("success", "No blockers")),
+        (True, 0, False, ("success", "No blockers")),
+        (True, 3, False, ("success", "No blockers")),
+    ],
+)
+async def test_repository_check_outcome_reaches_the_github_gate(
+    db, monkeypatch, required, failed_attempts, violation, status
+):
+    from tests.test_review_api import FakeSeat
+
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    pr = _pr()
+    snapshot = FrozenSnapshot(
+        meta=PullMeta(
+            owner=OWNER,
+            repo=REPO,
+            number=NUMBER,
+            title=pr.title,
+            description=pr.description,
+            state="open",
+            head_sha=HEAD,
+            head_ref=pr.head_branch,
+            head_repo=f"{OWNER}/{REPO}",
+            base_sha=BASE,
+            base_ref=pr.base_branch,
+            url=pr.url,
+            author="contributor",
+            changed_files=2,
+        ),
+        merge_base_sha=BASE,
+        diff_text=DIFF,
+        changed_paths=["app/export.py", "app/other.py"],
+    )
+    pack = yaml.safe_dump({**PACK, "human_decision_checks": ["reuse"] if required else []})
+
+    async def default_branch_file(path, *, ref=None):
+        return pack if path == RULE_PACK_PATH else None
+
+    reader = SimpleNamespace(
+        get_pull=AsyncMock(return_value=snapshot.meta),
+        freeze=AsyncMock(return_value=snapshot),
+        issue_comments=AsyncMock(return_value=[]),
+        file_content=AsyncMock(return_value=""),
+        default_branch_file=default_branch_file,
+        tree=AsyncMock(return_value=snapshot.changed_paths),
+        history=AsyncMock(return_value=[]),
+    )
+    seat = FakeSeat()
+    seat.findings = []
+    attempts = 0
+
+    async def transport(request):
+        nonlocal attempts
+        body = request["body"]
+        if body.get("close"):
+            return {}
+        prompt = body["prompt"]
+        if "Never flag trivial boilerplate." not in prompt:
+            return seat.respond(prompt)
+        attempts += 1
+        if attempts <= failed_attempts:
+            raise RouterTransportError("seat busy", kind="seat_exhausted")
+        comments = (
+            [
+                {
+                    "path": "app/export.py",
+                    "line": 12,
+                    "category": "reuse",
+                    "severity": "warning",
+                    "title": "Reuse the helper",
+                    "body": "Reuse the helper.",
+                    "confidence": 0.9,
+                    "existing_code": "new_column_order = True",
+                }
+            ]
+            if violation
+            else []
+        )
+        verdict = {"comments": comments, "summary": ""}
+        if conversation_id := body.get("conversation_id"):
+            return {
+                "text": json.dumps({"tool": "submit_review", "arguments": verdict}),
+                "actual_model": seat.actual_model,
+                "conversation": {"id": conversation_id, "opened": True},
+            }
+        return {"text": json.dumps(verdict), "actual_model": seat.actual_model}
+
+    def engine_factory(provider, _transport):
+        engine = build_trial_engine(provider, transport)
+        engine.llm._sleep = AsyncMock()
+        return engine
+
+    store = AutoReviewStore(db)
+    store.enqueue(
+        platform="github",
+        owner=OWNER,
+        repo=REPO,
+        pr_number=NUMBER,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=1,
+        role="gate",
+        skill="review-gate",
+    )
+    job = store.claim_next("worker", lease_seconds=30, deadline_seconds=30)
+    assert job is not None
+    github = _GitHub()
+
+    async def post(store, request_id, pr_info, result, head_sha):
+        return await post_if_current(
+            store, request_id, github, pr_info, result, head_sha, diff_text=DIFF
+        )
+
+    await execute_request(
+        store, job, AsyncMock(return_value=reader), engine_factory=engine_factory, poster=post
+    )
+
+    assert attempts == min(failed_attempts + 1, 6)
+    assert seat.prompts
+    assert store.get(job.id).state == "posted"
+    assert github.statuses == [(HEAD, *status)]
+
+
+@pytest.mark.parametrize("adopted_score", [2, 5])
+async def test_adopted_gate_with_an_incomplete_required_check(db, monkeypatch, adopted_score):
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    github = _GitHub()
+    github.reviews[900] = render_secondary_review(_result(score=adopted_score), HEAD, "gate").body
+    github.find_review_with_marker = AsyncMock(return_value=900)
+    result = _result()
+    result.required_check_incomplete = True
+
+    assert await _post(AutoReviewStore(db), github, result) == 900
+    assert github.last_review_id == 0
+    expected = (
+        ("failure", "Posted review scored 2/5")
+        if adopted_score == 2
+        else ("error", "Required decision check incomplete: no verdict after retries")
+    )
+    assert github.statuses == [(HEAD, *expected)]
+
+
 async def test_t11_one_publish_route_records_each_required_finding(
     db: AppDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -525,13 +681,17 @@ async def test_t11_one_publish_route_records_each_required_finding(
     assert github.statuses == [(HEAD, "failure", "3 blocker(s), 0 warning(s)")]
 
 
+@pytest.mark.parametrize("incomplete", [False, True])
 async def test_t6_a_live_owner_decision_resolves_that_finding_for_that_head(
-    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, incomplete: bool
 ) -> None:
     monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
     store = AutoReviewStore(db)
     github = _GitHub()
-    await _post(store, github, _result(_finding()))
+    result = _result(_finding())
+    result.required_check_incomplete = incomplete
+    await _post(store, github, result)
+    assert github.statuses == [(HEAD, "failure", "1 blocker(s), 0 warning(s)")]
     seat = _Seat([_approved()])
     handled = await rd.handle_thread_reply(
         store,
@@ -551,7 +711,12 @@ async def test_t6_a_live_owner_decision_resolves_that_finding_for_that_head(
     assert f"{rd.RESOLVED_BADGE} `{DECISION}`" in edited
     assert not _gate_counts_it(edited)
     assert github.replies[-1][0] == 100 and github.replies[-1][1].startswith("Accepted")
-    assert github.statuses[-1] == (HEAD, "success", "No blockers")
+    expected = (
+        ("error", "Required decision check incomplete: no verdict after retries")
+        if incomplete
+        else ("success", "No blockers")
+    )
+    assert github.statuses[-1] == (HEAD, *expected)
     # The judgment read the rules from the base, never the head.
     assert set(github.file_refs) == {BASE}
     assert "Decision rules." in seat.prompts[0]
