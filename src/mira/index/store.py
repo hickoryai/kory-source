@@ -133,6 +133,8 @@ CREATE TABLE IF NOT EXISTS review_events (
     created_at REAL NOT NULL DEFAULT 0
 );
 
+CREATE INDEX IF NOT EXISTS idx_review_events_pr ON review_events (pr_number);
+
 -- Individual review comments Mira posted (one row per comment, per pass).
 CREATE TABLE IF NOT EXISTS review_comments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -496,13 +498,14 @@ class IndexStore(_StoreSharedMixin):
         self._conn.commit()
 
     @classmethod
-    def open(cls, owner: str, repo: str, platform: str = "github"):  # type: ignore[no-untyped-def]
+    def open(cls, owner: str, repo: str, platform: str = "github", *, create: bool = True):  # type: ignore[no-untyped-def]
         """Open (or create) the index store for a repo.
 
         Returns a PgIndexStore if DATABASE_URL is set, otherwise an IndexStore
         backed by a per-repo SQLite file. Non-GitHub platforms are namespaced
         (``_{platform}/{owner}``) so a same-named repo on another platform gets
         its own store; GitHub paths are unchanged for back-compat.
+        With create=False, a missing SQLite index returns None.
         """
         key_owner = owner if platform == "github" else f"_{platform}/{owner}"
         db_url = os.environ.get("DATABASE_URL", "")
@@ -516,8 +519,10 @@ class IndexStore(_StoreSharedMixin):
 
         index_dir = os.environ.get("MIRA_INDEX_DIR", _INDEX_DIR)
         repo_dir = os.path.join(index_dir, key_owner)
-        os.makedirs(repo_dir, exist_ok=True)
         db_path = os.path.join(repo_dir, f"{repo}.db")
+        if not create and not os.path.isfile(db_path):
+            return None
+        os.makedirs(repo_dir, exist_ok=True)
         return cls(db_path)
 
     def get_summary(self, path: str) -> FileSummary | None:
@@ -944,6 +949,17 @@ class IndexStore(_StoreSharedMixin):
             )
             for r in rows
         ]
+
+    def review_round_stats(self, pr_numbers: list[int]) -> list[tuple[int, int, float, float]]:
+        """Return PR number, round count, mean duration in ms, and latest review time."""
+        if not pr_numbers:
+            return []
+        placeholders = ", ".join("?" for _ in pr_numbers)
+        return self._conn.execute(
+            "SELECT pr_number, COUNT(*), AVG(duration_ms), MAX(created_at) "  # noqa: S608
+            f"FROM review_events WHERE pr_number IN ({placeholders}) GROUP BY pr_number",
+            pr_numbers,
+        ).fetchall()
 
     def list_review_events_for_pr(self, pr_number: int) -> list[ReviewEvent]:
         rows = self._conn.execute(

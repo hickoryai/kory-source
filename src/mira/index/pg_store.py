@@ -161,6 +161,7 @@ CREATE TABLE IF NOT EXISTS review_events (
     reviewed_paths TEXT NOT NULL DEFAULT '',
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_review_events_pr ON review_events (owner, repo, pr_number);
 
 CREATE TABLE IF NOT EXISTS review_comments (
     id SERIAL PRIMARY KEY,
@@ -1066,6 +1067,19 @@ class PgIndexStore(_StoreSharedMixin):
             )
             for r in rows
         ]
+
+    def review_round_stats(self, pr_numbers: list[int]) -> list[tuple[int, int, float, float]]:
+        """Return PR number, round count, mean duration in ms, and latest review time."""
+        if not pr_numbers:
+            return []
+        placeholders = ", ".join("%s" for _ in pr_numbers)
+        rows = self._fetchall(
+            "SELECT pr_number, COUNT(*), AVG(duration_ms), MAX(created_at) "  # noqa: S608
+            f"FROM review_events WHERE owner=%s AND repo=%s AND pr_number IN ({placeholders}) "
+            "GROUP BY pr_number",
+            (self._owner, self._repo, *pr_numbers),
+        )
+        return [(number, count, float(avg), latest) for number, count, avg, latest in rows]
 
     def list_review_events_for_pr(self, pr_number: int) -> list[ReviewEvent]:
         rows = self._fetchall(

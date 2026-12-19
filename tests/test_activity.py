@@ -3,6 +3,8 @@ supports repo + search filtering."""
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -195,6 +197,98 @@ def test_active_pr_can_match_review_categories_beyond_the_completed_limit(patche
     out = core.list_activity(limit=1, q="security")
     assert [event.pr_number for event in out.events] == [7]
     assert [(pr.pr_number, pr.status) for pr in out.queue_prs] == [(1, "Waiting")]
+
+
+def test_round_summaries_include_history_outside_completed_feed_limit(patched_db: AppDatabase):
+    patched_db.register_repo("acme", "web")
+    store = IndexStore.open("acme", "web")
+    for number, created_at, duration_ms in [(1, 100, 1000), (1, 200, 7000), (2, 300, 5000)]:
+        store.record_review(
+            pr_number=number,
+            pr_title=f"PR {number}",
+            pr_url=f"https://github.com/acme/web/pull/{number}",
+            comments_posted=0,
+            blockers=0,
+            warnings=0,
+            duration_ms=duration_ms,
+            created_at=created_at,
+        )
+    store.close()
+    _round(AutoReviewStore(patched_db), 1, "queued", 400)
+
+    for limit, event_numbers in ((1, [2]), (2, [2, 1])):
+        out = core.list_activity(limit=limit)
+        assert [event.pr_number for event in out.events] == event_numbers
+        assert [(pr.pr_number, pr.status) for pr in out.queue_prs] == [(1, "Waiting")]
+        assert [
+            (pr.pr_number, pr.review_count, pr.avg_review_ms, pr.last_reviewed_at)
+            for pr in out.review_summaries
+        ] == [(1, 2, 4000, 200), (2, 1, 5000, 300)]
+    detail = api.get_activity_detail("acme", "web", 1, "github")
+    assert [review.duration_ms for review in detail.reviews] == [7000, 1000]
+
+
+def test_unregistered_active_pr_can_open_its_completed_history(patched_db: AppDatabase):
+    store = IndexStore.open("acme", "external")
+    for n in (7, 8):
+        store.record_review(
+            pr_number=n,
+            pr_title="Example",
+            pr_url=f"https://github.com/acme/external/pull/{n}",
+            comments_posted=0,
+            blockers=0,
+            warnings=0,
+            duration_ms=1000,
+        )
+    store.close()
+    _round(AutoReviewStore(patched_db), 7, "queued", 400, repo="external")
+
+    out = core.list_activity(limit=1)
+    assert not out.events
+    assert [(pr.pr_number, pr.review_count) for pr in out.review_summaries] == [(7, 1)]
+    assert len(api.get_activity_detail("acme", "external", 7, "github").reviews) == 1
+    with pytest.raises(api.HTTPException, match="Repository not found"):
+        api.get_activity_detail("acme", "external", 8, "github")
+
+
+@pytest.mark.parametrize("pr_count", [1, 500])
+def test_completed_round_lookups_are_batched_and_indexed(
+    patched_db: AppDatabase, monkeypatch, pr_count
+):
+    patched_db.register_repo("acme", "web")
+    store = IndexStore.open("acme", "web")
+    path = store._db_path
+    store._conn.executemany(
+        "INSERT INTO review_events (pr_number, duration_ms, created_at) VALUES (?, ?, ?)",
+        [
+            (number, duration_ms, created_at)
+            for number in range(pr_count)
+            for duration_ms, created_at in ((2000, number + 1000), (4000, number + 1))
+        ],
+    )
+    store._conn.commit()
+    store.close()
+
+    statements: list[str] = []
+    original = IndexStore.open
+
+    def traced_open(*args, **kwargs):
+        store = original(*args, **kwargs)
+        store._conn.set_trace_callback(statements.append)
+        return store
+
+    monkeypatch.setattr(IndexStore, "open", traced_open)
+    out = core.list_activity(limit=pr_count)
+    assert len(out.events) == len(out.review_summaries) == pr_count
+    assert all(pr.review_count == 2 and pr.avg_review_ms == 3000 for pr in out.review_summaries)
+
+    lookups = [sql for sql in statements if "AVG(duration_ms)" in sql]
+    assert len(lookups) == (pr_count + 199) // 200
+    with closing(sqlite3.connect(path)) as conn:
+        for sql in lookups:
+            plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]  # noqa: S608
+            assert any("SEARCH" in line and "idx_review_events_pr" in line for line in plan), plan
+            assert all("SCAN review_events" not in line for line in plan), plan
 
 
 def test_requeued_round_stops_contributing_wait_until_its_next_start(patched_db: AppDatabase):

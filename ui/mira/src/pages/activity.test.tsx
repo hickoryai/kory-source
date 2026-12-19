@@ -1,7 +1,12 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 
-import { api, type ActivityEventModel, type ActivityQueuePRModel } from "@/lib/api"
+import {
+  api,
+  type ActivityEventModel,
+  type ActivityQueuePRModel,
+  type ActivityReviewSummaryModel,
+} from "@/lib/api"
 
 import { ActivityPage } from "./activity"
 
@@ -48,14 +53,20 @@ function queuePR(number: number, status: ActivityQueuePRModel["status"]): Activi
   }
 }
 
-function renderActivity(events: ActivityEventModel[], queue_prs: ActivityQueuePRModel[]) {
+function renderActivity(
+  events: ActivityEventModel[],
+  queue_prs: ActivityQueuePRModel[],
+  review_summaries: ActivityReviewSummaryModel[] = [],
+) {
   vi.stubGlobal("ResizeObserver", class {
     observe() {}
     unobserve() {}
     disconnect() {}
   })
   vi.spyOn(api, "getTimeseries").mockResolvedValue([])
-  vi.spyOn(api, "listActivity").mockResolvedValue({ events, queue_prs, repos: ["example/service"] })
+  vi.spyOn(api, "listActivity").mockResolvedValue({
+    events, queue_prs, review_summaries, repos: ["example/service"],
+  })
   render(<ActivityPage />)
 }
 
@@ -77,6 +88,35 @@ it("shows active PRs, keeps one row per PR, and opens an empty detail panel befo
   expect(within(waiting).getAllByText("—").length).toBeGreaterThan(0)
   fireEvent.click(waiting)
   expect(screen.getByText("No completed reviews yet.")).toBeTruthy()
+})
+
+it.each([false, true])("uses all review rounds and opens the active PR when the feed includes a round: %s", async (hasFeedRound) => {
+  const newest = review(1, 5000)
+  const recent = { ...review(2, 7000), files_reviewed: 2 }
+  const older = { ...review(2, 1000), id: 3, created_at: now - 400, files_reviewed: 3 }
+  const details = vi.spyOn(api, "getActivityDetail").mockResolvedValue({
+    ...recent,
+    reviews: [recent, older].map((event) => ({ ...event, comments: [], reviewed_paths: [] })),
+    replies: [],
+  })
+  renderActivity(hasFeedRound ? [newest, recent] : [newest], [queuePR(2, "Waiting")], [
+    { ...repository, pr_number: 1, review_count: 1, avg_review_ms: 5000, last_reviewed_at: newest.created_at },
+    { ...repository, pr_number: 2, review_count: 2, avg_review_ms: 4000, last_reviewed_at: recent.created_at },
+  ])
+
+  const waiting = (await screen.findByText("Waiting")).closest("tr")!
+  expect(within(waiting).getByText("2")).toBeTruthy()
+  expect(within(waiting).getByText("4.0s")).toBeTruthy()
+  const sort = screen.getByRole("button", { name: "Sort by Avg Review Time" })
+  fireEvent.click(sort)
+  expect(within(tableRows()[0]).getByText("#1")).toBeTruthy()
+  fireEvent.click(sort)
+  expect(within(tableRows()[0]).getByText("#2")).toBeTruthy()
+
+  fireEvent.click(waiting)
+  expect(await screen.findByText("Kory reviewed 2 files")).toBeTruthy()
+  expect(screen.getByText("Kory reviewed 3 files")).toBeTruthy()
+  expect(details).toHaveBeenCalledWith("example", "service", 2, "github")
 })
 
 it("sorts all three timing columns before paging and keeps missing values last in either direction", async () => {

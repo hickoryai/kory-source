@@ -16,6 +16,7 @@ from mira.dashboard.api import (
     ActivityEventModel,
     ActivityQueuePRModel,
     ActivityResponse,
+    ActivityReviewSummaryModel,
     CostEstimate,
     IndexStatusModel,
     OrgStatsModel,
@@ -237,7 +238,43 @@ def list_activity(
         for (p, o, r, n), summary in summaries.items()
         if summary.status != "Completed" or (p, o, r, n) in completed_keys
     ]
-    return ActivityResponse(events=events, repos=repo_slugs, queue_prs=queue_prs)
+    visible_keys = completed_keys | {
+        (pr.platform, pr.owner, pr.repo, pr.pr_number) for pr in queue_prs
+    }
+    keys_by_repo: dict[tuple[str, str, str], list[int]] = {}
+    for p, o, r, n in sorted(visible_keys):
+        keys_by_repo.setdefault((p, o, r), []).append(n)
+
+    review_summaries: list[ActivityReviewSummaryModel] = []
+    for (p, o, r), numbers in keys_by_repo.items():
+        try:
+            store = IndexStore.open(o, r, platform=p, create=False)
+            if store is None:
+                continue
+            try:
+                for offset in range(0, len(numbers), 200):
+                    for number, count, avg, latest in store.review_round_stats(
+                        numbers[offset : offset + 200]
+                    ):
+                        review_summaries.append(
+                            ActivityReviewSummaryModel(
+                                platform=p,
+                                owner=o,
+                                repo=r,
+                                pr_number=number,
+                                review_count=count,
+                                avg_review_ms=avg,
+                                last_reviewed_at=latest,
+                            )
+                        )
+            finally:
+                store.close()
+        except Exception:
+            logger.warning("Failed to aggregate review rounds for %s/%s", o, r, exc_info=True)
+
+    return ActivityResponse(
+        events=events, repos=repo_slugs, queue_prs=queue_prs, review_summaries=review_summaries
+    )
 
 
 @router.get("/api/stats/review-queue", response_model=ReviewQueueStatsModel)

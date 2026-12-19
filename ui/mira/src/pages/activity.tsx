@@ -48,7 +48,9 @@ import {
   type ActivityEventModel,
   type ActivityQueuePRModel,
   type ActivityReviewModel,
+  type ActivityReviewSummaryModel,
   type PRReplyModel,
+  type ReviewEventModel,
 } from "@/lib/api"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
@@ -109,22 +111,54 @@ type PRGroup = {
   status: ActivityQueuePRModel["status"]
   lastQueuedAt: number | null
   avgWaitMs: number | null
+  avgReviewMs: number | null
   categories: string // union across passes
   totalComments: number // summed across passes
   totalBlockers: number
   totalWarnings: number
   totalSuggestions: number
-  totalTokens: number
-  totalDurationMs: number
 }
 
 function prKey({ platform, owner, repo, pr_number }: Pick<PRGroup, "platform" | "owner" | "repo" | "pr_number">) {
   return `${platform}:${owner}/${repo}#${pr_number}`
 }
 
-function groupByPR(events: ActivityEventModel[], queue: ActivityQueuePRModel[]): PRGroup[] {
+function summarizeReviews(reviews: ReviewEventModel[]) {
+  const categories = new Set<string>()
+  let totalComments = 0
+  let totalBlockers = 0
+  let totalWarnings = 0
+  let totalSuggestions = 0
+  let totalTokens = 0
+  let totalDurationMs = 0
+  for (const review of reviews) {
+    splitCategories(review.categories).forEach((category) => categories.add(category))
+    totalComments += review.comments_posted
+    totalBlockers += review.blockers
+    totalWarnings += review.warnings
+    totalSuggestions += review.suggestions
+    totalTokens += review.tokens_used
+    totalDurationMs += review.duration_ms
+  }
+  return {
+    categories: Array.from(categories).sort().join(", "),
+    totalComments,
+    totalBlockers,
+    totalWarnings,
+    totalSuggestions,
+    totalTokens,
+    totalDurationMs,
+  }
+}
+
+function groupByPR(
+  events: ActivityEventModel[],
+  queue: ActivityQueuePRModel[],
+  summaries: ActivityReviewSummaryModel[],
+): PRGroup[] {
   const map = new Map<string, ActivityEventModel[]>()
   const queueByPR = new Map(queue.map((pr) => [prKey(pr), pr]))
+  const summaryByPR = new Map(summaries.map((summary) => [prKey(summary), summary]))
   for (const e of events) {
     const key = prKey(e)
     const arr = map.get(key)
@@ -138,22 +172,8 @@ function groupByPR(events: ActivityEventModel[], queue: ActivityQueuePRModel[]):
     const queuedPR = queueByPR.get(key)
     const identity = latest ?? queuedPR
     if (!identity) continue
-    const cats = new Set<string>()
-    let totalComments = 0
-    let totalBlockers = 0
-    let totalWarnings = 0
-    let totalSuggestions = 0
-    let totalTokens = 0
-    let totalDurationMs = 0
-    for (const r of reviews) {
-      splitCategories(r.categories).forEach((c) => cats.add(c))
-      totalComments += r.comments_posted
-      totalBlockers += r.blockers
-      totalWarnings += r.warnings
-      totalSuggestions += r.suggestions
-      totalTokens += r.tokens_used
-      totalDurationMs += r.duration_ms
-    }
+    const summary = summaryByPR.get(key)
+    const totals = summarizeReviews(reviews)
     groups.push({
       key,
       platform: identity.platform,
@@ -165,18 +185,17 @@ function groupByPR(events: ActivityEventModel[], queue: ActivityQueuePRModel[]):
       author_username: latest?.author_username ?? "",
       author_avatar_url: latest?.author_avatar_url ?? "",
       latest,
-      reviewCount: reviews.length,
-      lastReviewedAt: latest?.created_at ?? null,
+      reviewCount: summary?.review_count ?? reviews.length,
+      lastReviewedAt: summary?.last_reviewed_at ?? latest?.created_at ?? null,
       status: queuedPR?.status ?? "Completed",
       lastQueuedAt: queuedPR?.last_queued_at ?? null,
       avgWaitMs: queuedPR?.avg_wait_ms ?? null,
-      categories: Array.from(cats).sort().join(", "),
-      totalComments,
-      totalBlockers,
-      totalWarnings,
-      totalSuggestions,
-      totalTokens,
-      totalDurationMs,
+      avgReviewMs: summary?.avg_review_ms ?? (reviews.length ? totals.totalDurationMs / reviews.length : null),
+      categories: totals.categories,
+      totalComments: totals.totalComments,
+      totalBlockers: totals.totalBlockers,
+      totalWarnings: totals.totalWarnings,
+      totalSuggestions: totals.totalSuggestions,
     })
   }
   return groups
@@ -214,22 +233,18 @@ function prSortValue(g: PRGroup, key: SortKey): string | number | null {
     case "avg_wait":
       return g.avgWaitMs
     case "avg_review":
-      return avgReviewMs(g)
+      return g.avgReviewMs
     case "last_queued":
       return g.lastQueuedAt
     case "comments":
-      return g.reviewCount ? g.totalComments : null
+      return g.latest ? g.totalComments : null
     case "severity":
-      return g.reviewCount ? severityWeight({
+      return g.latest ? severityWeight({
         blockers: g.totalBlockers,
         warnings: g.totalWarnings,
         suggestions: g.totalSuggestions,
       }) : null
   }
-}
-
-function avgReviewMs(pr: PRGroup) {
-  return pr.reviewCount ? pr.totalDurationMs / pr.reviewCount : null
 }
 
 function formatDuration(ms: number | null) {
@@ -423,17 +438,22 @@ export function ActivityPage() {
   // Full per-PR detail (reviews + comments + files + replies) for the panel.
   const { data: detail, loading: detailLoading } = useAsync(
     () =>
-      selected?.latest
+      selected?.reviewCount
         ? api.getActivityDetail(selected.owner, selected.repo, selected.pr_number, selected.platform)
         : Promise.resolve(null),
-    [selected?.owner, selected?.repo, selected?.pr_number, selected?.platform, selected?.latest],
+    [selected?.owner, selected?.repo, selected?.pr_number, selected?.platform, selected?.reviewCount],
   )
+  const selectedDetail = detail && selected?.key === prKey(detail) ? detail : null
+  const detailIdentity = selectedDetail ?? selected
 
   const events = useMemo(() => activity?.events ?? [], [activity?.events])
   // Keep the repo list stable across searches: prefer the unfiltered list.
   const repos = useMemo(() => activity?.repos ?? [], [activity?.repos])
 
-  const prs = useMemo(() => groupByPR(events, activity?.queue_prs ?? []), [events, activity?.queue_prs])
+  const prs = useMemo(
+    () => groupByPR(events, activity?.queue_prs ?? [], activity?.review_summaries ?? []),
+    [events, activity?.queue_prs, activity?.review_summaries],
+  )
 
   // Recency filter on "last reviewed".
   const windowFilteredPRs = useMemo(() => {
@@ -737,7 +757,7 @@ export function ActivityPage() {
                         {g.lastReviewedAt === null ? "—" : relativeTime(g.lastReviewedAt)}
                       </TableCell>
                       <TableCell className="tabular-nums">{formatDuration(g.avgWaitMs)}</TableCell>
-                      <TableCell className="tabular-nums">{formatDuration(avgReviewMs(g))}</TableCell>
+                      <TableCell className="tabular-nums">{formatDuration(g.avgReviewMs)}</TableCell>
                       <TableCell
                         className="whitespace-nowrap text-muted-foreground"
                         title={g.lastQueuedAt === null ? undefined : formatTimestamp(g.lastQueuedAt)}
@@ -745,10 +765,10 @@ export function ActivityPage() {
                         {g.lastQueuedAt === null ? "—" : relativeTime(g.lastQueuedAt)}
                       </TableCell>
                       <TableCell className="tabular-nums">
-                        {g.reviewCount ? g.totalComments : "—"}
+                        {g.latest ? g.totalComments : "—"}
                       </TableCell>
                       <TableCell>
-                        {g.reviewCount ? <SeverityBadges
+                        {g.latest ? <SeverityBadges
                           counts={{
                             blockers: g.totalBlockers,
                             warnings: g.totalWarnings,
@@ -758,7 +778,7 @@ export function ActivityPage() {
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap gap-1">
-                          {!g.reviewCount && "—"}
+                          {!g.latest && "—"}
                           {splitCategories(g.categories).map((c) => (
                             <Badge key={c} variant="secondary" className={PILL_RING}>
                               {c}
@@ -838,17 +858,17 @@ export function ActivityPage() {
           panelOpen ? "translate-x-0" : "pointer-events-none translate-x-full",
         )}
       >
-        {selected && (
+        {selected && detailIdentity && (
           <>
             <div className="flex items-start justify-between gap-3 border-b p-6">
               <div className="min-w-0 space-y-1">
                 <div className="flex items-center gap-2">
                   <GitHubIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
                   <h2 className="min-w-0 flex-1 truncate text-sm font-medium">
-                    #{selected.pr_number} {selected.pr_title}
+                    #{selected.pr_number} {detailIdentity.pr_title}
                   </h2>
-                  {selected.pr_url && <a
-                    href={selected.pr_url}
+                  {detailIdentity.pr_url && <a
+                    href={detailIdentity.pr_url}
                     target="_blank"
                     rel="noreferrer"
                     aria-label="Open PR on GitHub"
@@ -860,13 +880,13 @@ export function ActivityPage() {
                 </div>
                 <div className="flex items-center gap-2 text-xs text-muted-foreground">
                   <AuthorAvatar
-                    username={selected.author_username}
-                    avatarUrl={selected.author_avatar_url}
+                    username={detailIdentity.author_username}
+                    avatarUrl={detailIdentity.author_avatar_url}
                     className="h-5 w-5"
                   />
-                  {selected.author_username && (
+                  {detailIdentity.author_username && (
                     <span className="font-medium text-foreground">
-                      {selected.author_username}
+                      {detailIdentity.author_username}
                     </span>
                   )}
                   <span>
@@ -886,76 +906,64 @@ export function ActivityPage() {
               </Button>
             </div>
 
-            {selected.latest ? (
-              <div className="themed-scrollbar flex-1 space-y-6 overflow-y-auto p-6">
-                {/* Summary — findings + totals across all review passes */}
-                <div>
-                  <h3 className="mb-2 text-xs font-medium uppercase text-muted-foreground">
-                    Findings
-                  </h3>
-                  <SeverityBadges
-                    counts={{
-                      blockers: selected.totalBlockers,
-                      warnings: selected.totalWarnings,
-                      suggestions: selected.totalSuggestions,
-                    }}
-                  />
-                </div>
-
-                <dl className="grid grid-cols-2 gap-x-4 gap-y-3">
-                  <Stat label="Reviews" value={selected.reviewCount} />
-                  <Stat label="Comments posted" value={selected.totalComments} />
-                  <Stat label="Files reviewed" value={selected.latest.files_reviewed} />
-                  <Stat label="Lines changed" value={selected.latest.lines_changed.toLocaleString()} />
-                  <Stat label="Tokens used" value={selected.totalTokens.toLocaleString()} />
-                  <Stat label="Total time" value={`${(selected.totalDurationMs / 1000).toFixed(1)}s`} />
-                </dl>
-
-                {splitCategories(selected.categories).length > 0 && (
-                  <div>
-                    <h3 className="mb-2 text-xs font-medium uppercase text-muted-foreground">
-                      Categories
-                    </h3>
-                    <div className="flex flex-wrap gap-1">
-                      {splitCategories(selected.categories).map((c) => (
-                        <Badge key={c} variant="secondary" className={PILL_RING}>
-                          {c}
-                        </Badge>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Conversation timeline — review passes + human replies */}
-                <div>
-                  <h3 className="mb-4 text-xs font-medium uppercase text-muted-foreground">
-                    Timeline
-                  </h3>
-                  {(() => {
-                    const matched =
-                      detail &&
-                      detail.platform === selected.platform &&
-                      detail.owner === selected.owner &&
-                      detail.pr_number === selected.pr_number &&
-                      detail.repo === selected.repo
-                        ? detail
-                        : null
-                    if (!matched) {
-                      return (
-                        <div className="text-xs text-muted-foreground">
-                          {detailLoading ? "Loading timeline…" : "No timeline recorded."}
-                        </div>
-                      )
-                    }
-                    return <ConversationTimeline detail={matched} />
-                  })()}
-                </div>
-              </div>
+            {selectedDetail ? (
+              <ActivityReviewDetail detail={selectedDetail} />
             ) : (
-              <p className="p-6 text-sm text-muted-foreground">No completed reviews yet.</p>
+              <p className="p-6 text-sm text-muted-foreground">
+                {selected.reviewCount === 0
+                  ? "No completed reviews yet."
+                  : detailLoading ? "Loading timeline…" : "No timeline recorded."}
+              </p>
             )}
           </>
         )}
+      </div>
+    </div>
+  )
+}
+
+function ActivityReviewDetail({ detail }: { detail: ActivityDetailModel }) {
+  const totals = summarizeReviews(detail.reviews)
+  const latest = detail.reviews[0]
+  const categories = splitCategories(totals.categories)
+  return (
+    <div className="themed-scrollbar flex-1 space-y-6 overflow-y-auto p-6">
+      <div>
+        <h3 className="mb-2 text-xs font-medium uppercase text-muted-foreground">Findings</h3>
+        <SeverityBadges
+          counts={{
+            blockers: totals.totalBlockers,
+            warnings: totals.totalWarnings,
+            suggestions: totals.totalSuggestions,
+          }}
+        />
+      </div>
+
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-3">
+        <Stat label="Reviews" value={detail.reviews.length} />
+        <Stat label="Comments posted" value={totals.totalComments} />
+        <Stat label="Files reviewed" value={latest.files_reviewed} />
+        <Stat label="Lines changed" value={latest.lines_changed.toLocaleString()} />
+        <Stat label="Tokens used" value={totals.totalTokens.toLocaleString()} />
+        <Stat label="Total time" value={formatDuration(totals.totalDurationMs)} />
+      </dl>
+
+      {categories.length > 0 && (
+        <div>
+          <h3 className="mb-2 text-xs font-medium uppercase text-muted-foreground">Categories</h3>
+          <div className="flex flex-wrap gap-1">
+            {categories.map((category) => (
+              <Badge key={category} variant="secondary" className={PILL_RING}>
+                {category}
+              </Badge>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div>
+        <h3 className="mb-4 text-xs font-medium uppercase text-muted-foreground">Timeline</h3>
+        <ConversationTimeline detail={detail} />
       </div>
     </div>
   )

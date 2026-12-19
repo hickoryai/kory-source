@@ -183,6 +183,17 @@ export interface ActivityResponse {
   events: ActivityEventModel[]
   repos: string[]
   queue_prs: ActivityQueuePRModel[]
+  review_summaries: ActivityReviewSummaryModel[]
+}
+
+export interface ActivityReviewSummaryModel {
+  platform: string
+  owner: string
+  repo: string
+  pr_number: number
+  review_count: number
+  avg_review_ms: number
+  last_reviewed_at: number
 }
 
 export interface ActivityQueuePRModel {

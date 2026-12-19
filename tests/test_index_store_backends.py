@@ -143,6 +143,7 @@ def _workload(store: Any) -> dict[str, Any]:
     )
     out["events"] = store.list_review_events(limit=10)
     out["events_for_pr"] = store.list_review_events_for_pr(7)
+    out["review_round_stats"] = store.review_round_stats([7, 8, 9])
     store.add_review_comments(
         event.id,
         7,
