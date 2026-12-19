@@ -12,7 +12,12 @@ from dataclasses import dataclass, field
 
 from mira.core.repository_control import RepositoryKey
 from mira.db.url import is_server
-from mira.index._store_shared import _StoreSharedMixin
+from mira.index._store_shared import (
+    REVIEW_ROUND_STATS_SELECT,
+    ReviewRoundStats,
+    _StoreSharedMixin,
+    combine_review_round_stats,
+)
 from mira.index.anchor_model import IndexedSymbol, IndexRun, SymbolAnchor
 from mira.index.anchor_rows import (
     anchor_from_row,
@@ -950,16 +955,17 @@ class IndexStore(_StoreSharedMixin):
             for r in rows
         ]
 
-    def review_round_stats(self, pr_numbers: list[int]) -> list[tuple[int, int, float, float]]:
-        """Return PR number, round count, mean duration in ms, and latest review time."""
+    def review_round_stats(self, pr_numbers: list[int]) -> list[ReviewRoundStats]:
+        """Summarize all review rounds for a batch of PRs in this repository."""
         if not pr_numbers:
             return []
         placeholders = ", ".join("?" for _ in pr_numbers)
-        return self._conn.execute(
-            "SELECT pr_number, COUNT(*), AVG(duration_ms), MAX(created_at) "  # noqa: S608
-            f"FROM review_events WHERE pr_number IN ({placeholders}) GROUP BY pr_number",
+        rows = self._conn.execute(
+            REVIEW_ROUND_STATS_SELECT  # noqa: S608
+            + f"WHERE pr_number IN ({placeholders}) GROUP BY pr_number, categories",
             pr_numbers,
-        ).fetchall()
+        )
+        return combine_review_round_stats(rows)
 
     def list_review_events_for_pr(self, pr_number: int) -> list[ReviewEvent]:
         rows = self._conn.execute(

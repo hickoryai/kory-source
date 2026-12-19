@@ -14,7 +14,12 @@ from contextlib import contextmanager, suppress
 from typing import Any
 
 from mira.core.repository_control import RepositoryKey
-from mira.index._store_shared import _StoreSharedMixin
+from mira.index._store_shared import (
+    REVIEW_ROUND_STATS_SELECT,
+    ReviewRoundStats,
+    _StoreSharedMixin,
+    combine_review_round_stats,
+)
 from mira.index.anchor_model import IndexedSymbol, IndexRun, SymbolAnchor
 from mira.index.anchor_rows import (
     anchor_from_row,
@@ -1068,18 +1073,18 @@ class PgIndexStore(_StoreSharedMixin):
             for r in rows
         ]
 
-    def review_round_stats(self, pr_numbers: list[int]) -> list[tuple[int, int, float, float]]:
-        """Return PR number, round count, mean duration in ms, and latest review time."""
+    def review_round_stats(self, pr_numbers: list[int]) -> list[ReviewRoundStats]:
+        """Summarize all review rounds for a batch of PRs in this repository."""
         if not pr_numbers:
             return []
         placeholders = ", ".join("%s" for _ in pr_numbers)
         rows = self._fetchall(
-            "SELECT pr_number, COUNT(*), AVG(duration_ms), MAX(created_at) "  # noqa: S608
-            f"FROM review_events WHERE owner=%s AND repo=%s AND pr_number IN ({placeholders}) "
-            "GROUP BY pr_number",
+            REVIEW_ROUND_STATS_SELECT  # noqa: S608
+            + f"WHERE owner=%s AND repo=%s AND pr_number IN ({placeholders}) "
+            "GROUP BY pr_number, categories",
             (self._owner, self._repo, *pr_numbers),
         )
-        return [(number, count, float(avg), latest) for number, count, avg, latest in rows]
+        return combine_review_round_stats(rows)
 
     def list_review_events_for_pr(self, pr_number: int) -> list[ReviewEvent]:
         rows = self._fetchall(

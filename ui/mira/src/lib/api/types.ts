@@ -194,6 +194,11 @@ export interface ActivityReviewSummaryModel {
   review_count: number
   avg_review_ms: number
   last_reviewed_at: number
+  comments: number
+  blockers: number
+  warnings: number
+  suggestions: number
+  categories: string[]
 }
 
 export interface ActivityQueuePRModel {
@@ -206,6 +211,7 @@ export interface ActivityQueuePRModel {
   last_queued_at: number
   wait_rounds: number
   avg_wait_ms: number | null
+  latest_review: ActivityEventModel | null
 }
 
 export interface ReviewQueueStatsModel {

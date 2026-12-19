@@ -292,6 +292,7 @@ class ActivityQueuePRModel(BaseModel):
     last_queued_at: float
     wait_rounds: int
     avg_wait_ms: float | None
+    latest_review: ActivityEventModel | None = None
 
 
 class ActivityReviewSummaryModel(BaseModel):
@@ -302,6 +303,11 @@ class ActivityReviewSummaryModel(BaseModel):
     review_count: int
     avg_review_ms: float
     last_reviewed_at: float
+    comments: int
+    blockers: int
+    warnings: int
+    suggestions: int
+    categories: list[str]
 
 
 class ActivityResponse(BaseModel):

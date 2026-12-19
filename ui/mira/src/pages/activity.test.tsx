@@ -18,6 +18,7 @@ afterEach(() => {
 
 const now = Date.now() / 1000
 const repository = { platform: "github", owner: "example", repo: "service" }
+const noFindings = { comments: 0, blockers: 0, warnings: 0, suggestions: 0, categories: [] }
 
 function review(number: number, duration: number): ActivityEventModel {
   return {
@@ -50,6 +51,7 @@ function queuePR(number: number, status: ActivityQueuePRModel["status"]): Activi
     last_queued_at: now - number * 60,
     wait_rounds: 0,
     avg_wait_ms: null,
+    latest_review: null,
   }
 }
 
@@ -93,30 +95,77 @@ it("shows active PRs, keeps one row per PR, and opens an empty detail panel befo
 it.each([false, true])("uses all review rounds and opens the active PR when the feed includes a round: %s", async (hasFeedRound) => {
   const newest = review(1, 5000)
   const recent = { ...review(2, 7000), files_reviewed: 2 }
-  const older = { ...review(2, 1000), id: 3, created_at: now - 400, files_reviewed: 3 }
+  const older = {
+    ...review(2, 1000),
+    id: 3,
+    created_at: now - 400,
+    files_reviewed: 3,
+    comments_posted: 6,
+    blockers: 4,
+    categories: "older finding",
+  }
   const details = vi.spyOn(api, "getActivityDetail").mockResolvedValue({
     ...recent,
     reviews: [recent, older].map((event) => ({ ...event, comments: [], reviewed_paths: [] })),
     replies: [],
   })
-  renderActivity(hasFeedRound ? [newest, recent] : [newest], [queuePR(2, "Waiting")], [
-    { ...repository, pr_number: 1, review_count: 1, avg_review_ms: 5000, last_reviewed_at: newest.created_at },
-    { ...repository, pr_number: 2, review_count: 2, avg_review_ms: 4000, last_reviewed_at: recent.created_at },
+  renderActivity(hasFeedRound ? [newest, recent] : [newest], [{
+    ...queuePR(2, "Waiting"),
+    latest_review: hasFeedRound ? null : recent,
+  }], [
+    { ...repository, ...noFindings, pr_number: 1, review_count: 1, avg_review_ms: 5000, last_reviewed_at: newest.created_at },
+    {
+      ...repository,
+      ...noFindings,
+      pr_number: 2,
+      review_count: 2,
+      avg_review_ms: 4000,
+      last_reviewed_at: recent.created_at,
+      comments: older.comments_posted,
+      blockers: older.blockers,
+      categories: [older.categories],
+    },
   ])
 
   const waiting = (await screen.findByText("Waiting")).closest("tr")!
   expect(within(waiting).getByText("2")).toBeTruthy()
   expect(within(waiting).getByText("4.0s")).toBeTruthy()
+  expect(within(waiting).getByText("6", { exact: true })).toBeTruthy()
+  expect(within(waiting).getByText("4 blockers")).toBeTruthy()
+  expect(within(waiting).getByText("older finding")).toBeTruthy()
+  expect(within(waiting).getByText("Reviewed change 2")).toBeTruthy()
   const sort = screen.getByRole("button", { name: "Sort by Avg Review Time" })
   fireEvent.click(sort)
   expect(within(tableRows()[0]).getByText("#1")).toBeTruthy()
   fireEvent.click(sort)
   expect(within(tableRows()[0]).getByText("#2")).toBeTruthy()
+  for (const column of ["Comments", "Severity"]) {
+    fireEvent.click(screen.getByRole("button", { name: `Sort by ${column}` }))
+    expect(within(tableRows()[0]).getByText("#2")).toBeTruthy()
+  }
 
   fireEvent.click(waiting)
   expect(await screen.findByText("Kory reviewed 2 files")).toBeTruthy()
   expect(screen.getByText("Kory reviewed 3 files")).toBeTruthy()
   expect(details).toHaveBeenCalledWith("example", "service", 2, "github")
+})
+
+it("keeps a recently requeued PR in the time window and handles an empty detail response", async () => {
+  const prior = { ...review(1, 3000), created_at: now - 7200 }
+  vi.spyOn(api, "getActivityDetail").mockResolvedValue({ ...prior, reviews: [], replies: [] })
+  renderActivity([prior, { ...review(2, 5000), created_at: now - 7200 }], [queuePR(1, "Waiting")])
+  await screen.findByText("Waiting")
+  const scrollIntoView = Element.prototype.scrollIntoView
+  Element.prototype.scrollIntoView = vi.fn()
+  try {
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Activity time window" }), { key: "ArrowDown" })
+    fireEvent.click(await screen.findByRole("option", { name: "Last hour" }))
+  } finally {
+    Element.prototype.scrollIntoView = scrollIntoView
+  }
+  expect(tableRows()).toHaveLength(1)
+  fireEvent.click(tableRows()[0])
+  expect(await screen.findByText("No timeline recorded.")).toBeTruthy()
 })
 
 it("sorts all three timing columns before paging and keeps missing values last in either direction", async () => {

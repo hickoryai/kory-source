@@ -196,20 +196,26 @@ def test_active_pr_can_match_review_categories_beyond_the_completed_limit(patche
 
     out = core.list_activity(limit=1, q="security")
     assert [event.pr_number for event in out.events] == [7]
-    assert [(pr.pr_number, pr.status) for pr in out.queue_prs] == [(1, "Waiting")]
+    (queued,) = out.queue_prs
+    assert (queued.pr_number, queued.status) == (1, "Waiting")
+    assert queued.latest_review is not None
+    assert queued.latest_review.categories == "bug,security"
 
 
 def test_round_summaries_include_history_outside_completed_feed_limit(patched_db: AppDatabase):
     patched_db.register_repo("acme", "web")
     store = IndexStore.open("acme", "web")
     for number, created_at, duration_ms in [(1, 100, 1000), (1, 200, 7000), (2, 300, 5000)]:
+        older_round = created_at == 100
         store.record_review(
             pr_number=number,
             pr_title=f"PR {number}",
             pr_url=f"https://github.com/acme/web/pull/{number}",
-            comments_posted=0,
-            blockers=0,
-            warnings=0,
+            comments_posted=6 if older_round else 2,
+            blockers=3 if older_round else 1,
+            warnings=2 if older_round else 0,
+            suggestions=1 if older_round else 0,
+            categories=" earlier, shared " if older_round else "shared",
             duration_ms=duration_ms,
             created_at=created_at,
         )
@@ -224,6 +230,15 @@ def test_round_summaries_include_history_outside_completed_feed_limit(patched_db
             (pr.pr_number, pr.review_count, pr.avg_review_ms, pr.last_reviewed_at)
             for pr in out.review_summaries
         ] == [(1, 2, 4000, 200), (2, 1, 5000, 300)]
+        older_and_newer = out.review_summaries[0]
+        assert (older_and_newer.comments, older_and_newer.blockers) == (8, 4)
+        assert (older_and_newer.warnings, older_and_newer.suggestions) == (2, 1)
+        assert older_and_newer.categories == ["earlier", "shared"]
+        if limit == 1:
+            latest = out.queue_prs[0].latest_review
+            assert latest is not None and latest.created_at == 200
+        else:
+            assert out.queue_prs[0].latest_review is None
     detail = api.get_activity_detail("acme", "web", 1, "github")
     assert [review.duration_ms for review in detail.reviews] == [7000, 1000]
 
@@ -282,7 +297,7 @@ def test_completed_round_lookups_are_batched_and_indexed(
     assert len(out.events) == len(out.review_summaries) == pr_count
     assert all(pr.review_count == 2 and pr.avg_review_ms == 3000 for pr in out.review_summaries)
 
-    lookups = [sql for sql in statements if "AVG(duration_ms)" in sql]
+    lookups = [sql for sql in statements if "SUM(duration_ms)" in sql]
     assert len(lookups) == (pr_count + 199) // 200
     with closing(sqlite3.connect(path)) as conn:
         for sql in lookups:

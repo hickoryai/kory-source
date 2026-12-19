@@ -211,14 +211,18 @@ def list_activity(
             logger.warning("Failed to read activity for %s", slug, exc_info=True)
 
     events.sort(key=lambda ev: ev.created_at, reverse=True)
-    matching_event_keys = {(e.platform, e.owner, e.repo, e.pr_number) for e in events}
+    latest_matching: dict[ReviewPRKey, ActivityEventModel] = {}
+    for event in events:
+        latest_matching.setdefault(
+            (event.platform, event.owner, event.repo, event.pr_number), event
+        )
     events = events[:limit]
     completed_keys = {(e.platform, e.owner, e.repo, e.pr_number) for e in events}
     active_titles: dict[ReviewPRKey, str] = {}
     for key, title in active:
         p, o, r, n = key
         if matches_repo(p, o, r) and (
-            key in matching_event_keys or matches_search(title, n, f"{o}/{r}")
+            key in latest_matching or matches_search(title, n, f"{o}/{r}")
         ):
             active_titles.setdefault(key, title)
 
@@ -234,6 +238,10 @@ def list_activity(
             last_queued_at=summary.last_queued_at,
             wait_rounds=summary.wait_rounds,
             avg_wait_ms=summary.avg_wait_ms,
+            # Keep identity for a live PR outside the capped event feed.
+            latest_review=latest_matching.get((p, o, r, n))
+            if (p, o, r, n) not in completed_keys
+            else None,
         )
         for (p, o, r, n), summary in summaries.items()
         if summary.status != "Completed" or (p, o, r, n) in completed_keys
@@ -253,18 +261,21 @@ def list_activity(
                 continue
             try:
                 for offset in range(0, len(numbers), 200):
-                    for number, count, avg, latest in store.review_round_stats(
-                        numbers[offset : offset + 200]
-                    ):
+                    for stats in store.review_round_stats(numbers[offset : offset + 200]):
                         review_summaries.append(
                             ActivityReviewSummaryModel(
                                 platform=p,
                                 owner=o,
                                 repo=r,
-                                pr_number=number,
-                                review_count=count,
-                                avg_review_ms=avg,
-                                last_reviewed_at=latest,
+                                pr_number=stats.pr_number,
+                                review_count=stats.count,
+                                avg_review_ms=stats.duration_ms / stats.count,
+                                last_reviewed_at=stats.last_reviewed_at,
+                                comments=stats.comments,
+                                blockers=stats.blockers,
+                                warnings=stats.warnings,
+                                suggestions=stats.suggestions,
+                                categories=sorted(stats.categories),
                             )
                         )
             finally:

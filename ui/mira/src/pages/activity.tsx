@@ -105,14 +105,13 @@ type PRGroup = {
   pr_url: string
   author_username: string
   author_avatar_url: string
-  latest: ActivityEventModel | undefined
   reviewCount: number
   lastReviewedAt: number | null
   status: ActivityQueuePRModel["status"]
   lastQueuedAt: number | null
   avgWaitMs: number | null
   avgReviewMs: number | null
-  categories: string // union across passes
+  categories: string[]
   totalComments: number // summed across passes
   totalBlockers: number
   totalWarnings: number
@@ -141,7 +140,7 @@ function summarizeReviews(reviews: ReviewEventModel[]) {
     totalDurationMs += review.duration_ms
   }
   return {
-    categories: Array.from(categories).sort().join(", "),
+    categories: Array.from(categories).sort(),
     totalComments,
     totalBlockers,
     totalWarnings,
@@ -168,8 +167,8 @@ function groupByPR(
   const groups: PRGroup[] = []
   for (const key of new Set([...map.keys(), ...queueByPR.keys()])) {
     const reviews = (map.get(key) ?? []).sort((a, b) => b.created_at - a.created_at)
-    const latest = reviews[0]
     const queuedPR = queueByPR.get(key)
+    const latest = reviews[0] ?? queuedPR?.latest_review
     const identity = latest ?? queuedPR
     if (!identity) continue
     const summary = summaryByPR.get(key)
@@ -184,18 +183,17 @@ function groupByPR(
       pr_url: latest?.pr_url ?? "",
       author_username: latest?.author_username ?? "",
       author_avatar_url: latest?.author_avatar_url ?? "",
-      latest,
       reviewCount: summary?.review_count ?? reviews.length,
       lastReviewedAt: summary?.last_reviewed_at ?? latest?.created_at ?? null,
       status: queuedPR?.status ?? "Completed",
       lastQueuedAt: queuedPR?.last_queued_at ?? null,
       avgWaitMs: queuedPR?.avg_wait_ms ?? null,
       avgReviewMs: summary?.avg_review_ms ?? (reviews.length ? totals.totalDurationMs / reviews.length : null),
-      categories: totals.categories,
-      totalComments: totals.totalComments,
-      totalBlockers: totals.totalBlockers,
-      totalWarnings: totals.totalWarnings,
-      totalSuggestions: totals.totalSuggestions,
+      categories: summary?.categories ?? totals.categories,
+      totalComments: summary?.comments ?? totals.totalComments,
+      totalBlockers: summary?.blockers ?? totals.totalBlockers,
+      totalWarnings: summary?.warnings ?? totals.totalWarnings,
+      totalSuggestions: summary?.suggestions ?? totals.totalSuggestions,
     })
   }
   return groups
@@ -237,9 +235,9 @@ function prSortValue(g: PRGroup, key: SortKey): string | number | null {
     case "last_queued":
       return g.lastQueuedAt
     case "comments":
-      return g.latest ? g.totalComments : null
+      return g.reviewCount ? g.totalComments : null
     case "severity":
-      return g.latest ? severityWeight({
+      return g.reviewCount ? severityWeight({
         blockers: g.totalBlockers,
         warnings: g.totalWarnings,
         suggestions: g.totalSuggestions,
@@ -443,7 +441,7 @@ export function ActivityPage() {
         : Promise.resolve(null),
     [selected?.owner, selected?.repo, selected?.pr_number, selected?.platform, selected?.reviewCount],
   )
-  const selectedDetail = detail && selected?.key === prKey(detail) ? detail : null
+  const selectedDetail = detail?.reviews.length && selected?.key === prKey(detail) ? detail : null
   const detailIdentity = selectedDetail ?? selected
 
   const events = useMemo(() => activity?.events ?? [], [activity?.events])
@@ -460,7 +458,10 @@ export function ActivityPage() {
     const win = TIME_WINDOWS.find((w) => w.value === windowSel)
     if (!win || win.seconds === 0) return prs
     const cutoff = filterTime - win.seconds
-    return prs.filter((g) => (g.lastReviewedAt ?? g.lastQueuedAt ?? 0) >= cutoff)
+    return prs.filter((g) =>
+      (g.lastReviewedAt ?? 0) >= cutoff ||
+      (g.status !== "Completed" && (g.lastQueuedAt ?? 0) >= cutoff),
+    )
   }, [prs, windowSel, filterTime])
 
   // Client-side sort over the grouped PRs. Default: most recently reviewed.
@@ -605,7 +606,10 @@ export function ActivityPage() {
           setFilterTime(Date.now() / 1000)
           setPage(0)
         }}>
-          <SelectTrigger className={cn("lg:w-44", windowSel !== "any" && ACTIVE_FILTER)}>
+          <SelectTrigger
+            aria-label="Activity time window"
+            className={cn("lg:w-44", windowSel !== "any" && ACTIVE_FILTER)}
+          >
             <SelectValue placeholder="Any time" />
           </SelectTrigger>
           <SelectContent>
@@ -765,10 +769,10 @@ export function ActivityPage() {
                         {g.lastQueuedAt === null ? "—" : relativeTime(g.lastQueuedAt)}
                       </TableCell>
                       <TableCell className="tabular-nums">
-                        {g.latest ? g.totalComments : "—"}
+                        {g.reviewCount ? g.totalComments : "—"}
                       </TableCell>
                       <TableCell>
-                        {g.latest ? <SeverityBadges
+                        {g.reviewCount ? <SeverityBadges
                           counts={{
                             blockers: g.totalBlockers,
                             warnings: g.totalWarnings,
@@ -778,8 +782,8 @@ export function ActivityPage() {
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap gap-1">
-                          {!g.latest && "—"}
-                          {splitCategories(g.categories).map((c) => (
+                          {!g.reviewCount && "—"}
+                          {g.categories.map((c) => (
                             <Badge key={c} variant="secondary" className={PILL_RING}>
                               {c}
                             </Badge>
@@ -925,7 +929,6 @@ export function ActivityPage() {
 function ActivityReviewDetail({ detail }: { detail: ActivityDetailModel }) {
   const totals = summarizeReviews(detail.reviews)
   const latest = detail.reviews[0]
-  const categories = splitCategories(totals.categories)
   return (
     <div className="themed-scrollbar flex-1 space-y-6 overflow-y-auto p-6">
       <div>
@@ -948,11 +951,11 @@ function ActivityReviewDetail({ detail }: { detail: ActivityDetailModel }) {
         <Stat label="Total time" value={formatDuration(totals.totalDurationMs)} />
       </dl>
 
-      {categories.length > 0 && (
+      {totals.categories.length > 0 && (
         <div>
           <h3 className="mb-2 text-xs font-medium uppercase text-muted-foreground">Categories</h3>
           <div className="flex flex-wrap gap-1">
-            {categories.map((category) => (
+            {totals.categories.map((category) => (
               <Badge key={category} variant="secondary" className={PILL_RING}>
                 {category}
               </Badge>
