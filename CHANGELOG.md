@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **One default look.** The dashboard uses the round 24 look: sage chrome and
+  paper content in light mode, green as the action color, flat full-width
+  menu rows with a 2px edge, 6px cards, 5px controls, one outlined group for
+  tabs, and solid overlays. Filled buttons are green in both themes. The
+  sidebar shows the Kory leaf and the product name. Set `MIRA_PRODUCT_MENU_URL`
+  at run time to an `http(s)` address to turn it into a menu that links to the
+  other product; unset, it is a plain mark. `scripts/check_ui_contrast.py`
+  checks text (4.5:1) and input border (3:1) contrast in both themes.
 - **Opt-in Datadog tracing.** `MIRA_DATADOG_TRACING=1` at run time sends traces
   to Datadog APM for HTTP requests, PostgreSQL statements (psycopg 3), outbound
   HTTP calls, MCP tools, review queue wait and execution, seat work, the hourly

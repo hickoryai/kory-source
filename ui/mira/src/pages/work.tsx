@@ -194,8 +194,8 @@ export function WorkPage() {
   const facets = counts.data
 
   return (
-    <div className="p-0 md:p-4">
-      <section className="min-w-0 overflow-hidden border-y bg-background md:rounded-lg md:border">
+    <div className="p-0">
+      <section className="min-w-0 overflow-hidden border-y bg-background">
         <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2.5">
           <h1 className="mr-2 text-[15px] font-semibold">Work</h1>
           {VIEWS.map((v) => (
@@ -365,8 +365,8 @@ function WorkTicketPage({ routeKey }: { routeKey: string }) {
   }, [work, routeKey, navigate])
 
   return (
-    <div className="p-0 md:p-4">
-      <div className="overflow-hidden border-y bg-background md:rounded-lg md:border">
+    <div className="p-0">
+      <div className="overflow-hidden border-y bg-background">
         <div className="flex items-center gap-2 border-b px-4 py-2.5 text-[13px]">
           <Link to="/work" className="text-muted-foreground hover:text-foreground">
             ← Work

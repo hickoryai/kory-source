@@ -3,7 +3,7 @@ import { fetchJson, postJson } from "./http"
 // Version, setup, and GitHub install/uninstall lifecycle.
 export const systemApi = {
   getVersion: () =>
-    fetchJson<{ version: string; bot_name: string }>("/api/version"),
+    fetchJson<{ version: string; bot_name: string; product_menu_url?: string }>("/api/version"),
 
   getSetupStatus: () =>
     fetchJson<{ setup_complete: boolean; repo_count: number }>(
