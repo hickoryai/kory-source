@@ -109,9 +109,12 @@ def _recover(
         now = time.time()
         proof.require_fresh(now)
         row = service._get(workstation_id)
-        members = service.net.members()
-        owner = resolve_person(proof.owner, members)
-        if row is None or owner not in members or owner != service._owner(row, members):
+        if row is None:
+            raise refused
+        load_members = service.net.members
+        current_members = load_members()
+        owner = service._owner(row, current_members)
+        if owner not in current_members or resolve_person(proof.owner, current_members) != owner:
             raise refused
         binding = db.execute(
             "SELECT workstation_id, machine_sha256, credential_version "

@@ -278,7 +278,10 @@ def test_challenge_and_replay_state_survive_restart(source, people, gateway, tmp
     reply = call(source, box, "challenge", assertion)
     assert reply.status_code == 200
     nonce = reply.json()["challenge"]
-    restarted_db = RegistryDB(path=str(tmp_path / "a" / "registry.db"))
+    # build_source populated this file before the challenge was issued.
+    registry_path = tmp_path / "a" / "registry.db"
+    assert registry_path.is_file()
+    restarted_db = RegistryDB(path=str(registry_path))
     original = source.reg._agent_network
     try:
         source.reg._agent_network = AgentNetwork(restarted_db, members=source.net.members)
