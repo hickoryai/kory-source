@@ -481,9 +481,11 @@ function RaciGrid({
                 const agent = byId.get(j.id)?.said_by === "agent" && !j.confirmed_by
                 return (
                   <tr key={j.id} data-job={j.ext_id} onClick={() => onJob(j)} className="cursor-pointer hover:[&>td]:bg-accent">
-                    <td className="sticky left-0 z-10 max-w-[170px] min-w-[150px] truncate border-b bg-card px-2 py-1 sm:max-w-[290px] sm:min-w-[220px]">
-                      {agent && <span className="mr-1.5 inline-block size-2.5 rounded-[3px] outline-dashed outline-[1.5px] -outline-offset-[1.5px] outline-muted-foreground" title="Said by an agent" />}
-                      <button type="button" className="text-left" onClick={(e) => { e.stopPropagation(); onJob(j) }}>{j.title}</button>
+                    <td className="sticky left-0 z-10 max-w-[170px] min-w-[150px] border-b bg-card px-2 py-1 sm:max-w-[290px] sm:min-w-[220px]">
+                      <div className="flex items-start gap-1.5">
+                        {agent && <span className="mt-[3px] inline-block size-2.5 shrink-0 rounded-[3px] outline-dashed outline-[1.5px] -outline-offset-[1.5px] outline-muted-foreground" title="Said by an agent" />}
+                        <button type="button" className="min-w-0 break-words text-left" onClick={(e) => { e.stopPropagation(); onJob(j) }}>{j.title}</button>
+                      </div>
                     </td>
                     <td className="border-b px-2 py-1 text-right font-mono text-muted-foreground">{j.open_work || ""}</td>
                     <td className="border-b px-2 py-1 text-right font-mono text-muted-foreground">{j.decisions || ""}</td>

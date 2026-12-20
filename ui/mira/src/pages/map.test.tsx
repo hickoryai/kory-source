@@ -142,6 +142,15 @@ describe("MapPage", () => {
     expect(container.querySelector('tr[data-job="j1"] td[data-role="Owner"] [data-letters="R"]')).toBeTruthy()
   })
 
+  it("shows an agent-said job's title in its grid row, beside the marker", async () => {
+    const { container } = mount("/map?view=grid")
+    const row = (await screen.findByText("Proof the dough")).closest("tr")!
+    expect(row.getAttribute("data-job")).toBe("j2")
+    expect(row.querySelector('[title="Said by an agent"]')).toBeTruthy()
+    expect(row.querySelector("td")!.textContent).toBe("Proof the dough")
+    expect(container.querySelector("tr[data-job=j2] td button")!.className).not.toMatch(/truncate/)
+  })
+
   it("lists roles by group and colors the map by a chosen role", async () => {
     const { container } = mount("/map?by=role")
     fireEvent.click(await screen.findByRole("button", { name: /Baker/ }))
