@@ -9,7 +9,7 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-button-fill text-button-fill-foreground hover:bg-button-fill/80",
+        default: "bg-button-fill text-button-fill-foreground hover:bg-[color-mix(in_srgb,var(--button-fill)_85%,black)] dark:hover:bg-[color-mix(in_srgb,var(--button-fill)_85%,white)]",
         outline:
           "border-input bg-fill hover:bg-accent hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground",
         secondary:

@@ -15,12 +15,15 @@ describe("ProductMenu", () => {
 
   it("lists both products with the current one checked when an address is set", async () => {
     render(<ProductMenu otherUrl="https://code.example.test/" />)
-    const trigger = screen.getByRole("button", { name: "Switch product" })
+    const trigger = screen.getByRole("button", { name: /kory_source/i })
+    expect(trigger.textContent).toContain("Switch product")
     fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false })
     fireEvent.click(trigger)
     const other = await screen.findByRole("menuitem", { name: "kory_code" })
     expect(other.getAttribute("href")).toBe("https://code.example.test/")
     const current = screen.getByRole("menuitem", { name: "kory_source" })
     expect(current.querySelector("svg")).toBeTruthy()
+    expect(current.getAttribute("aria-current")).toBe("page")
+    expect(other.getAttribute("aria-current")).toBeNull()
   })
 })

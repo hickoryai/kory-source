@@ -74,16 +74,16 @@ export function ProductMenu({
       <DropdownMenuTrigger asChild>
         <button
           type="button"
-          aria-label="Switch product"
           className="flex h-12 w-full items-center gap-2 px-4 text-left outline-hidden hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
         >
           {label}
           <ChevronDown className="ml-auto size-3.5 opacity-60 group-data-[collapsible=icon]:hidden" />
+          <span className="sr-only">Switch product</span>
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="min-w-48 bg-popover">
         <DropdownMenuItem asChild>
-          <a href="/" className={`justify-between ${mono}`}>
+          <a href="/" aria-current="page" className={`justify-between ${mono}`}>
             kory_source
             <Check className="size-3.5 text-primary" />
           </a>

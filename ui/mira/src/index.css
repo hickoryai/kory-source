@@ -126,6 +126,9 @@
     --blur: blur(14px) saturate(115%);
     --glass-shadow: 0 1px 2px rgba(17, 30, 22, 0.05);
     --sheet-shadow: 0 0 0 1px rgba(17, 30, 22, 0.16), 18px 0 40px -18px rgba(17, 30, 22, 0.4);
+    --sheet-shadow-right: 0 0 0 1px rgba(17, 30, 22, 0.16), -18px 0 40px -18px rgba(17, 30, 22, 0.4);
+    --sheet-shadow-top: 0 0 0 1px rgba(17, 30, 22, 0.16), 0 18px 40px -18px rgba(17, 30, 22, 0.4);
+    --sheet-shadow-bottom: 0 0 0 1px rgba(17, 30, 22, 0.16), 0 -18px 40px -18px rgba(17, 30, 22, 0.4);
     /* Current menu row: near-white, joined to the paper by a green edge. */
     --nav-current: rgba(255, 255, 255, 0.72);
     /* The one color of filled buttons, so a later change is one line. */
@@ -178,6 +181,9 @@
     --leaf: #ffc670;
     --pane: transparent;
     --sheet-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 18px 0 40px -18px rgba(0, 0, 0, 0.6);
+    --sheet-shadow-right: 0 0 0 1px rgba(255, 255, 255, 0.12), -18px 0 40px -18px rgba(0, 0, 0, 0.6);
+    --sheet-shadow-top: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 18px 40px -18px rgba(0, 0, 0, 0.6);
+    --sheet-shadow-bottom: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 -18px 40px -18px rgba(0, 0, 0, 0.6);
 
     --raci-r: #6ea8f0;
     --raci-a: #ffc670;
