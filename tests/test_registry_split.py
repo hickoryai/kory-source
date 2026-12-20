@@ -256,7 +256,7 @@ SPLIT_AT = 2000.0
 def migrated(tmp_path):
     reg = _old_registry(tmp_path)
     # Startup creates the tables only; the jobs then copy in batches.
-    assert migrations.migrate(reg.db) == list(range(16, 27))
+    assert migrations.migrate(reg.db) == list(range(16, 29))
     assert not _ids(reg.db, "registry_decisions")
     split.run(reg.db, now=SPLIT_AT, batch=3)
     set_registry(reg)
@@ -660,7 +660,7 @@ def test_rows_written_after_an_empty_split_are_still_caught_up(tmp_path):
     reg = Registry(RegistryDB(path=str(tmp_path / "r.db")), judge=None, clock=lambda: 2000.0)
     db = reg.db
     _undo_016(db)
-    assert migrations.migrate(db) == list(range(16, 27))
+    assert migrations.migrate(db) == list(range(16, 29))
     assert split.split_started(db) == 0.0
     split.run_locked(db, now=4000.0)
     assert split.split_started(db) == pytest.approx(4000.0, abs=60)
@@ -694,7 +694,7 @@ def test_a_failed_first_catch_up_does_not_start_the_window(tmp_path, monkeypatch
 def waiting(tmp_path):
     """A registry right after startup: the tables exist, nothing is copied yet."""
     reg = _old_registry(tmp_path)
-    assert migrations.migrate(reg.db) == list(range(16, 27))
+    assert migrations.migrate(reg.db) == list(range(16, 29))
     set_registry(reg)
     yield reg
     set_registry(None)
