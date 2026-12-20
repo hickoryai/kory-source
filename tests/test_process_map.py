@@ -493,3 +493,74 @@ def test_migrations_apply_on_a_database_already_at_026(tmp_path):
     assert db.execute("SELECT COUNT(*) FROM map_maps") == [(0,)]
     assert db.execute("SELECT MAX(version) FROM registry_schema_migrations")[0][0] >= 28
     db.close()
+
+
+def test_a_slash_in_a_name_does_not_merge_two_activities(reg):
+    payload = make_file()
+    payload["jobs"] = [
+        {"id": "a", "process": "a/b", "activity": "c", "title": "One"},
+        {"id": "b", "process": "a", "activity": "b/c", "title": "Two"},
+    ]
+    payload["groups"] = []
+    load(reg, payload)
+    data = pr.read_map(reg.db, "acme", DENIED)
+    nodes = {n["id"]: n for n in data["nodes"]}
+    activities = [n for n in nodes.values() if n["kind"] == "activity"]
+    assert len(activities) == 2
+    jobs = {n["ext_id"]: n for n in nodes.values() if n["kind"] == "job"}
+    for job_id, process in (("a", "a/b"), ("b", "a")):
+        assert nodes[nodes[jobs[job_id]["parent"]]["parent"]]["title"] == process
+
+
+def test_the_brief_counts_the_whole_job_not_the_capped_lists(reg):
+    load(reg)
+    job = reg.db.execute("SELECT id FROM map_nodes WHERE ext_id = 'j1'")[0][0]
+    cap = pm.MAX_JOB_WORK
+    for i in range(cap + 1):
+        key = f"cap-{i}"
+        ticket(reg, key.upper())
+        status = "Todo" if i == 0 else "Done"
+        reg.db.execute(
+            "UPDATE registry_work SET status_name = ?, updated_at = ? WHERE id = ?",
+            (status, i, key),
+        )
+        reg.db.execute(
+            "INSERT INTO map_work_links (id, map_id, node_id, work_id, state, created_at, updated_at) "
+            "SELECT ?, map_id, id, ?, 'placed', 0, 0 FROM map_nodes WHERE id = ?",
+            (f"l{i}", key, job),
+        )
+    one = pr.read_job(reg.db, "acme", "j1", DENIED)
+    assert one["work_truncated"] is True
+    assert one["agent_brief"]["open_work"] == 1
+    data = pr.read_map(reg.db, "acme", DENIED)
+    assert next(n for n in data["nodes"] if n["ext_id"] == "j1")["open_work"] == 1
+
+
+def test_a_dry_run_counts_the_lines_of_a_job_the_file_drops(reg):
+    ticket(reg, "ACM-12")
+    load(reg)
+    base = make_file()
+    base["jobs"][2]["raci"] = [{"role": "Manager", "letter": "A"}]
+    base["jobs"][2]["refs"] = [{"kind": "term", "title": "Callback", "url": ""}]
+    load(reg, base)
+    drop = make_file()
+    drop["jobs"] = drop["jobs"][:2]
+    before = snapshot(reg.db)
+    dry = pm.import_map(reg.db, drop, actor="a", dry_run=True)
+    assert dry["counts"]["raci"]["removed"] > 0 and dry["counts"]["refs"]["removed"] > 0
+    assert snapshot(reg.db) == before
+    done = pm.import_map(reg.db, drop, actor="a", dry_run=False)
+    assert done["counts"]["raci"] == dry["counts"]["raci"]
+    assert reg.db.execute(
+        "SELECT COUNT(*) FROM map_raci WHERE node_id NOT IN (SELECT id FROM map_nodes)"
+    ) == [(0,)]
+    # A kept job keeps its lines.
+    keep = make_file()
+    keep["jobs"] = keep["jobs"][1:]
+    pm.import_map(reg.db, keep, actor="a", dry_run=False)
+    assert (
+        reg.db.execute(
+            "SELECT COUNT(*) FROM map_raci r JOIN map_nodes n ON n.id = r.node_id WHERE n.ext_id = 'j1'"
+        )[0][0]
+        > 0
+    )

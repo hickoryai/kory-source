@@ -281,7 +281,6 @@ def read_job(db: RegistryDB, key: str, job_id: str, access: AccessContext | None
     )
     work = [{"id": r[0], "ticket": r[1], "title": r[2], "status": r[3]} for r in work_rows]
     decisions = [{"id": r[0], "title": r[1], "ticket": r[2], "status": r[3]} for r in decision_rows]
-    open_work = [w for w in work[:MAX_JOB_WORK] if w["status"] not in ("done", "canceled")]
     gaps = job_gaps(standard, entry["variants"], variants)
     return {
         "map": {"key": m["key"], "name": m["name"]},
@@ -297,8 +296,27 @@ def read_job(db: RegistryDB, key: str, job_id: str, access: AccessContext | None
         "decisions": decisions[:MAX_JOB_DECISIONS],
         "decisions_truncated": len(decisions) > MAX_JOB_DECISIONS,
         "refs": refs,
-        "agent_brief": _brief(job, standard, len(open_work), len(decisions)),
+        "agent_brief": _brief(job, standard, *_job_counts(db, job["id"], access)),
     }
+
+
+def _job_counts(db: RegistryDB, node_id: str, access: AccessContext | None) -> tuple[int, int]:
+    """Every open ticket and live decision on a job, whatever the list caps cut off."""
+    work_pred, work_params = _work_scope(access)
+    (open_work,) = db.execute(
+        "SELECT COUNT(*) FROM map_work_links l JOIN registry_work w ON w.id = l.work_id "
+        f"WHERE l.node_id = ? AND l.state = 'placed' AND {work_pred}",
+        [node_id, *work_params],
+    )[0]
+    w_pred, w_params = _access.visible_sql(access, "w")
+    d_pred, d_params = _access.visible_sql(access, "d")
+    (decisions,) = db.execute(
+        "SELECT COUNT(DISTINCT d.id) FROM map_work_links l "
+        "JOIN registry_work w ON w.id = l.work_id JOIN registry_decisions d ON d.ticket = UPPER(w.id) "
+        f"WHERE l.node_id = ? AND l.state = 'placed' AND d.status IN ({_LIVE}) AND {w_pred} AND {d_pred}",
+        [node_id, *w_params, *d_params],
+    )[0]
+    return int(open_work), int(decisions)
 
 
 def _ancestors(db: RegistryDB, node_id: str) -> list[dict]:

@@ -513,8 +513,9 @@ def _import(db: RegistryDB, data: dict, actor: str, apply: bool, now: float, dig
         )
 
     job_node = {j["id"]: node_ids[("job", j["id"])] for j in data["jobs"]}
-    counts["raci"] = _sync_raci(db, data, map_id, job_node, role_ids, variant_ids, apply)
-    counts["refs"] = _sync_refs(db, data, map_id, job_node, apply, scope)
+    held = {have_nodes[("job", k["id"])]["id"] for k in kept}
+    counts["raci"] = _sync_raci(db, data, map_id, job_node, role_ids, variant_ids, apply, held)
+    counts["refs"] = _sync_refs(db, data, map_id, job_node, apply, scope, held)
     if apply:
         _drop_orphans(db, map_id)
 
@@ -581,7 +582,11 @@ def _plan_nodes(data: dict) -> dict[str, dict[tuple, dict]]:
             }
         parent = pkey
         if job["activity"]:
-            akey = ("activity", f"{process}/{job['activity']}")
+            # JSON, not a joined string: a slash in a name must not merge two activities.
+            akey = (
+                "activity",
+                json.dumps([process, job["activity"]], ensure_ascii=False, separators=(",", ":")),
+            )
             if akey not in plan["activity"]:
                 plan["activity"][akey] = {
                     **blank,
@@ -623,11 +628,11 @@ def _sync_raci(
     role_ids: dict[tuple, str],
     variant_ids: dict[tuple, str],
     apply: bool,
+    kept: set[str],
 ) -> dict:
     table = _Table(db, "map_raci", ("node_id", "role_id", "variant_id"), ("letter",))
-    have_all = table.existing("map_id = ?", [map_id])
-    mine = set(job_node.values())
-    have = {k: v for k, v in have_all.items() if k[0] in mine}
+    # Every row of the map but a kept job's: rows of a dropped job count as removed.
+    have = {k: v for k, v in table.existing("map_id = ?", [map_id]).items() if k[0] not in kept}
     want: dict[tuple, dict] = {}
     for job in data["jobs"]:
         standard, overrides = split_raci(job["raci"], data["variants"])
@@ -642,11 +647,16 @@ def _sync_raci(
 
 
 def _sync_refs(
-    db: RegistryDB, data: dict, map_id: str, job_node: dict[str, str], apply: bool, scope: tuple
+    db: RegistryDB,
+    data: dict,
+    map_id: str,
+    job_node: dict[str, str],
+    apply: bool,
+    scope: tuple,
+    kept: set[str],
 ) -> dict:
     table = _Table(db, "map_refs", ("node_id", "ref_kind", "title"), ("url", "sort_order"))
-    mine = set(job_node.values())
-    have = {k: v for k, v in table.existing(*scope).items() if k[0] in mine}
+    have = {k: v for k, v in table.existing(*scope).items() if k[0] not in kept}
     want = {
         (job_node[j["id"]], r["kind"], r["title"]): {"url": r["url"], "sort_order": i}
         for j in data["jobs"]
