@@ -70,7 +70,7 @@ def test_api_and_dashboard_label_report_the_build_version() -> None:
 
     layout = (ROOT / "ui/mira/src/components/dashboard/layout.tsx").read_text()
     assert "/api/version" in layout
-    assert "v{version}" in layout
+    assert "v{version}" in (ROOT / "ui/mira/src/components/dashboard/product-menu.tsx").read_text()
     label = "v" + reported["endpoint"]
     assert label == "v0.12.48"
 

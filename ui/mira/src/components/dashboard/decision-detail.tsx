@@ -33,7 +33,7 @@ export function DecisionTitle({ obj, className }: { obj: RegistryObject; classNa
   )
 }
 
-const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium"
+const PILL = "inline-flex items-center whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium"
 const PILL_STYLES: Record<string, string> = {
   neutral: "bg-muted text-foreground",
   ok: "bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-400",

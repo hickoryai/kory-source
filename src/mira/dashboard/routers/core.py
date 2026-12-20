@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from datetime import UTC, datetime
 
@@ -31,6 +32,14 @@ from mira.dashboard.api import (
 from mira.index.store import IndexStore
 
 
+def _product_menu_url() -> str:
+    """Address of the other product in the sidebar product menu, from the
+    deployment's ``MIRA_PRODUCT_MENU_URL``. Empty (menu hidden) when unset or
+    not an absolute http(s) address, so the public build has no dead control."""
+    value = os.environ.get("MIRA_PRODUCT_MENU_URL", "").strip()
+    return value if value.lower().startswith(("http://", "https://")) else ""
+
+
 @router.get("/api/version")
 def get_version() -> dict[str, str]:
     """Return the running Mira version and the bot's @mention handle. The
@@ -43,6 +52,7 @@ def get_version() -> dict[str, str]:
     return {
         "version": __version__,
         "bot_name": _api._app_db.get_setting("bot_name") or "miracodeai",
+        "product_menu_url": _product_menu_url(),
     }
 
 

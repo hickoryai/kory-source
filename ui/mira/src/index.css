@@ -56,68 +56,84 @@
     --color-card: var(--card);
     --color-foreground: var(--foreground);
     --color-background: var(--background);
-    --radius-sm: calc(var(--radius) * 0.6);
-    --radius-md: calc(var(--radius) * 0.8);
-    --radius-lg: var(--radius);
-    --radius-xl: calc(var(--radius) * 1.4);
-    --radius-2xl: calc(var(--radius) * 1.8);
-    --radius-3xl: calc(var(--radius) * 2.2);
-    --radius-4xl: calc(var(--radius) * 2.6);
+    --radius-sm: 3px;
+    --radius-md: 5px;
+    --radius-lg: 6px;
+    --radius-xl: 6px;
+    --radius-2xl: 6px;
+    --radius-3xl: 6px;
+    --radius-4xl: 6px;
+    --color-attention: var(--attention);
+    --color-nav-current: var(--nav-current);
+    --color-button-fill: var(--button-fill);
+    --color-button-fill-foreground: var(--button-fill-foreground);
+    --color-leaf: var(--leaf);
 }
 
 :root {
-    /* Light: calm, never brighter than --popover, no pure white. */
-    --background: #c6cfc6;
-    --foreground: #141c17;
-    --card: #e1e6de;
-    --card-foreground: #141c17;
-    --popover: #e6eae3;
-    --popover-foreground: #141c17;
-    --primary: #1a5236;
-    --primary-foreground: #e6eae3;
-    --secondary: #d0d7ce;
-    --secondary-foreground: #141c17;
-    --muted: #d0d7ce;
-    --muted-foreground: #414d45;
-    --accent: rgba(20, 30, 24, 0.09);
-    --accent-foreground: #141c17;
-    --destructive: #8c2a22;
-    --border: rgba(20, 30, 24, 0.15);
-    --input: rgba(20, 30, 24, 0.22);
-    --ring: #1a5236;
+    /* Light: chrome and paper. Sage chrome (menu), paper content, white cards.
+       Green is the action color; amber is only for attention. */
+    --background: #f6f7f5;
+    --foreground: #111613;
+    --card: #ffffff;
+    --card-foreground: #111613;
+    --popover: #ffffff;
+    --popover-foreground: #111613;
+    --primary: #1f6a44;
+    --primary-foreground: #f4f8f4;
+    --secondary: #ebefec;
+    --secondary-foreground: #111613;
+    --muted: #ebefec;
+    --muted-foreground: #46514a;
+    --accent: rgba(17, 30, 22, 0.08);
+    --accent-foreground: #111613;
+    --destructive: #a3302a;
+    --attention: #8a5000;
+    --border: rgba(17, 30, 22, 0.16);
+    --input: rgba(17, 30, 22, 0.56);
+    --ring: #1f6a44;
     --chart-1: oklch(0.87 0 0);
     --chart-2: oklch(0.556 0 0);
     --chart-3: oklch(0.439 0 0);
     --chart-4: oklch(0.371 0 0);
     --chart-5: oklch(0.269 0 0);
-    --radius: 0.6rem;
-    --sidebar: #bbc5bb;
-    --sidebar-foreground: #141c17;
-    --sidebar-primary: #1a5236;
-    --sidebar-primary-foreground: #e6eae3;
-    --sidebar-accent: rgba(20, 30, 24, 0.09);
-    --sidebar-accent-foreground: #141c17;
-    --sidebar-border: rgba(20, 30, 24, 0.15);
-    --sidebar-ring: #1a5236;
+    --radius: 6px;
+    --sidebar: #dae2dc;
+    --sidebar-foreground: #111613;
+    --sidebar-primary: #1f6a44;
+    --sidebar-primary-foreground: #f4f8f4;
+    --sidebar-accent: rgba(17, 30, 22, 0.08);
+    --sidebar-accent-foreground: #111613;
+    --sidebar-border: rgba(17, 30, 22, 0.16);
+    --sidebar-ring: #1f6a44;
 
     /* Roles in a RACI grid. */
     --raci-r: #2a62b5;
-    --raci-a: #8f5206;
-    --raci-c: #356a3f;
-    --raci-i: #5d675f;
+    --raci-a: #8a5000;
+    --raci-c: #2f6a3a;
+    --raci-i: #515d56;
 
     /* Glass: ground, panel, dense panel, edge, fill, blur. */
-    --ground: #c6cfc6;
+    --ground: #dae2dc;
     --ground-image:
-        radial-gradient(120% 80% at 18% -12%, rgb(96 150 118 / 0.22), transparent 60%),
-        radial-gradient(90% 70% at 92% 4%, rgb(84 150 150 / 0.14), transparent 64%),
-        radial-gradient(80% 60% at 60% 108%, rgb(120 160 136 / 0.16), transparent 70%);
-    --glass: color-mix(in srgb, #e1e6de 78%, transparent);
-    --glass-dense: color-mix(in srgb, #e1e6de 92%, transparent);
-    --edge: rgba(20, 30, 24, 0.17);
-    --fill: rgba(20, 30, 24, 0.05);
+        radial-gradient(60% 55% at 6% 0%, rgb(22 122 84 / 0.2), transparent 70%),
+        radial-gradient(48% 50% at 100% 0%, rgb(14 120 134 / 0.12), transparent 70%),
+        radial-gradient(55% 50% at 24% 110%, rgb(190 130 30 / 0.08), transparent 70%);
+    --glass: #ffffff;
+    --glass-dense: #ffffff;
+    --edge: rgba(17, 30, 22, 0.16);
+    --fill: rgba(17, 30, 22, 0.04);
     --blur: blur(14px) saturate(115%);
-    --glass-shadow: 0 1px 2px rgba(30, 45, 35, 0.06), 0 10px 28px rgba(30, 45, 35, 0.1);
+    --glass-shadow: 0 1px 2px rgba(17, 30, 22, 0.05);
+    --sheet-shadow: 0 0 0 1px rgba(17, 30, 22, 0.16), 18px 0 40px -18px rgba(17, 30, 22, 0.4);
+    /* Current menu row: near-white, joined to the paper by a green edge. */
+    --nav-current: rgba(255, 255, 255, 0.72);
+    /* The one color of filled buttons, so a later change is one line. */
+    --button-fill: #1f6a44;
+    --button-fill-foreground: #f4f8f4;
+    --leaf: #1f6a44;
+    /* The content pane. Paper in light; dark lets the lit ground show. */
+    --pane: #f6f7f5;
 }
 
 .dark {
@@ -139,7 +155,7 @@
     --accent-foreground: #eceae2;
     --destructive: #e0685f;
     --border: rgba(255, 255, 255, 0.09);
-    --input: rgba(236, 234, 226, 0.18);
+    --input: rgba(236, 234, 226, 0.5);
     --ring: #ffc670;
     --chart-1: oklch(0.87 0 0);
     --chart-2: oklch(0.556 0 0);
@@ -154,6 +170,14 @@
     --sidebar-accent-foreground: #eceae2;
     --sidebar-border: rgba(255, 255, 255, 0.09);
     --sidebar-ring: #ffc670;
+
+    --attention: #ffc670;
+    --nav-current: rgba(236, 234, 226, 0.08);
+    --button-fill: #5f9e62;
+    --button-fill-foreground: #07130a;
+    --leaf: #ffc670;
+    --pane: transparent;
+    --sheet-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 18px 0 40px -18px rgba(0, 0, 0, 0.6);
 
     --raci-r: #6ea8f0;
     --raci-a: #ffc670;

@@ -66,6 +66,8 @@ import {
 } from "@/components/ui/sidebar"
 import { UserAvatar } from "@/components/ui/user-avatar"
 
+import { ProductMenu } from "./product-menu"
+
 // Settings is rendered as a collapsible group with these children rather than
 // a flat nav item. Members see only their own Agent Settings.
 const settingsSubItems = [
@@ -214,17 +216,19 @@ export function DashboardLayout() {
   // Active styling keys off aria-current, which NavLink sets on the active
   // link — single source of truth, no parallel route-matching here.
   const navActive =
-    "aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-accent-foreground"
+    "aria-[current=page]:bg-nav-current aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:shadow-[inset_2px_0_0_var(--primary)] dark:aria-[current=page]:shadow-[inset_2px_0_0_var(--attention)]"
 
   // Fetch the running Mira version once on mount and render it next to the
   // logo. Falls back silently if the call fails (e.g. older backend without
   // the endpoint) — the chrome stays clean instead of showing "unknown".
   const [version, setVersion] = useState<string | null>(null)
+  const [productUrl, setProductUrl] = useState<string | null>(null)
   useEffect(() => {
     fetch(`${API_BASE}/api/version`, { credentials: "include" })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.version) setVersion(data.version)
+        if (data?.product_menu_url) setProductUrl(data.product_menu_url)
       })
       .catch(() => {})
   }, [])
@@ -235,30 +239,7 @@ export function DashboardLayout() {
         <SidebarHeader>
           <SidebarMenu>
             <SidebarMenuItem>
-              <SidebarMenuButton size="lg" asChild>
-                <a href="/">
-                  <div className="flex aspect-square size-8 items-center justify-center">
-                    <img
-                      src="/kory-cream.svg"
-                      alt="Kory"
-                      className="hidden size-7 dark:block"
-                    />
-                    <img
-                      src="/kory-green.svg"
-                      alt="Kory"
-                      className="size-7 dark:hidden"
-                    />
-                  </div>
-                  <div className="flex flex-col leading-tight">
-                    <span className="text-sm font-semibold">Kory Source</span>
-                    {version && (
-                      <span className="text-[10px] text-muted-foreground tabular-nums">
-                        v{version}
-                      </span>
-                    )}
-                  </div>
-                </a>
-              </SidebarMenuButton>
+              <ProductMenu otherUrl={productUrl} version={version} />
             </SidebarMenuItem>
           </SidebarMenu>
           <SidebarTrigger className="hidden self-end md:inline-flex group-data-[collapsible=icon]:self-center" />
@@ -336,7 +317,9 @@ export function DashboardLayout() {
       <SidebarInset className="min-w-0">
         <header className="flex h-11 shrink-0 items-center px-2 md:hidden">
           <SidebarTrigger />
-          <span className="ml-2 text-sm font-semibold">Kory Source</span>
+          <span className="ml-2 font-mono text-sm font-semibold tracking-tight">
+            kory_source
+          </span>
         </header>
         <main className="flex-1 overflow-auto">
           {isDetailPath(location.pathname) && (
