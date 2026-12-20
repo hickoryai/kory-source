@@ -301,6 +301,9 @@ NO_DECISION_TEXT = {
     ("GET", "/api/registry/maps"),
     ("GET", "/api/registry/maps/{key}"),
     ("POST", "/api/registry/maps/import"),
+    # Return ids and states only, never a decision's words.
+    ("PUT", "/api/registry/work/{work_id}/job"),
+    ("POST", "/api/registry/maps/{key}/jobs/{job_id}/confirm"),
 }
 
 
@@ -356,6 +359,7 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("GET", "/api/registry/maps/{key}/jobs/{job_id}"): [
             ("/api/registry/maps/acme/jobs/j1", None)
         ],
+        ("GET", "/api/registry/maps/{key}/gaps"): [("/api/registry/maps/acme/gaps", None)],
         ("POST", "/api/registry/questions"): [
             (
                 "/api/registry/questions",
@@ -599,6 +603,11 @@ def _tool_cases(w) -> dict[str, list[dict]]:
             {"decision_ids": [h], "tested_revision": "abc", "method": "unit", "result": "pass"}
         ],
         **DISPATCH_CASES,
+        "get_map_job": [{"map": "acme", "job": "j1"}],
+        "search_map": [{"query": "quote"}],
+        "place_work": [
+            {"ticket": "ABC-2", "map": "acme", "job": "j1", "state": "suggested", "reason": "r"}
+        ],
     }
 
 

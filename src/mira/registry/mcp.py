@@ -947,7 +947,10 @@ async def _call_tool(
     # Re-derived per call from current policy, so a removed member's old token stops working.
     access = context_for_actor(actor)
     if name in process_map_tools.TOOL_NAMES:
-        return await asyncio.to_thread(process_map_tools.call_tool, reg, name, args, actor, access)
+        payload = await asyncio.to_thread(
+            process_map_tools.call_tool, reg, name, args, actor, access
+        )
+        return _Presented(_present_for(reg, payload, actor))
     if name == "ask_source_question":
         from mira.registry.questions import QuestionService
 
