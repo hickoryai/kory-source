@@ -9,9 +9,8 @@ import {
 } from "@/lib/api/process-map"
 
 // The page's own model of a map. A role holds a LIST of letters on a job: the
-// API returns one letter per role and variant today, and `lettersFor` is the
-// one place that wraps it. When storage allows several letters, only that
-// function changes.
+// API returns `letter` (strongest) and, once it
+// ships, `letters` (all of them). `lineLetters` reads either.
 
 export const LETTERS: RaciLetter[] = ["A", "R", "C", "I"]
 export const LETTER_NAME: Record<RaciLetter, string> = {
@@ -21,19 +20,22 @@ export const LETTER_NAME: Record<RaciLetter, string> = {
   I: "Informed",
 }
 
-const isLetter = (x: string): x is RaciLetter => x === "A" || x === "R" || x === "C" || x === "I"
-
 /** Sort letters Accountable first, drop repeats. */
 export function sortLetters(letters: string[]): RaciLetter[] {
   return LETTERS.filter((l) => letters.includes(l))
+}
+
+/** The letters one line carries: `letters` when the API sends it, else the single `letter`. */
+function lineLetters(line: RaciLine): RaciLetter[] {
+  return sortLetters(line.letters ?? [line.letter])
 }
 
 /** Group raw lines into role → letters. Today a role has one line per scope. */
 export function lettersFor(lines: RaciLine[]): Map<string, RaciLetter[]> {
   const out = new Map<string, string[]>()
   for (const line of lines) {
-    if (line.letter === NO_LINE) continue
-    out.set(line.role, [...(out.get(line.role) ?? []), line.letter])
+    const ls = lineLetters(line)
+    if (ls.length) out.set(line.role, [...(out.get(line.role) ?? []), ...ls])
   }
   return new Map([...out].map(([role, ls]) => [role, sortLetters(ls)]))
 }
@@ -46,8 +48,9 @@ export function jobRaci(
   const out = lettersFor(raci.standard)
   const diff = variant ? raci.variants[variant] : undefined
   for (const line of diff ?? []) {
-    if (line.letter === NO_LINE) out.delete(line.role)
-    else if (isLetter(line.letter)) out.set(line.role, [line.letter])
+    const ls = lineLetters(line)
+    if (line.letter === NO_LINE || ls.length === 0) out.delete(line.role)
+    else out.set(line.role, ls)
   }
   return out
 }

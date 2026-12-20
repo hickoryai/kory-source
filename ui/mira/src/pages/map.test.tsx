@@ -81,6 +81,15 @@ describe("map model", () => {
     expect(north.has("Baker")).toBe(false)
     expect(north.get("Owner")).toEqual(["R"])
   })
+  it("reads `letters` when the API sends them and falls back to `letter`", () => {
+    const both = { role: "Owner", letter: "A", letters: ["R", "A"] }
+    expect(lettersFor([both, { role: "Baker", letter: "-", letters: [] }]).get("Owner")).toEqual(["A", "R"])
+    expect(lettersFor([{ role: "Baker", letter: "-", letters: [] }]).has("Baker")).toBe(false)
+    const raci = { standard: [{ role: "Baker", letter: "R" }], variants: { North: [both, { role: "Baker", letter: "-", letters: [] }] } }
+    const north = jobRaci(raci, "North")
+    expect(north.get("Owner")).toEqual(["A", "R"])
+    expect(north.has("Baker")).toBe(false)
+  })
   it("renders several letters in one cell", () => {
     const { container } = render(<Letters letters={["A", "R"]} />)
     expect(container.querySelector('[data-letters="AR"]')!.children).toHaveLength(2)

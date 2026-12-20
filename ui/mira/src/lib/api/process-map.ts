@@ -30,6 +30,8 @@ export interface MapImport {
 export interface RaciLine {
   role: string
   letter: string
+  /** Every letter the role holds, A,R,C,I order; [] when letter is '-'. */
+  letters?: string[]
 }
 
 export interface MapNode {
