@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { useSearchParams } from "react-router"
 
 import { Button } from "@/components/ui/button"
@@ -27,6 +27,7 @@ import {
   legendFor,
   matches,
   swatchOf,
+  type FlowGroup,
   type Lens,
   type Swatch,
 } from "./map-model"
@@ -63,9 +64,9 @@ export function Letters({ letters, className }: { letters: RaciLetter[]; classNa
   )
 }
 
-const seg = "inline-flex shrink-0 overflow-hidden rounded-[5px] border bg-card"
+const seg = "inline-flex max-w-full flex-wrap overflow-hidden rounded-[5px] border bg-card"
 const segBtn =
-  "h-8 px-3 text-xs font-medium text-muted-foreground whitespace-nowrap border-l first:border-l-0 aria-pressed:bg-accent aria-pressed:text-foreground"
+  "h-8 px-3 text-xs font-medium text-muted-foreground whitespace-nowrap border-l border-t -mt-px first:border-l-0 aria-pressed:bg-accent aria-pressed:text-foreground"
 const field = "h-8 min-w-0 rounded-[5px] border bg-card px-2.5 text-[13px]"
 const card = "rounded-[6px] border bg-card"
 
@@ -96,7 +97,9 @@ function Square({ swatch, said, dim, size = 17 }: { swatch: Swatch; said: boolea
     <span
       className={cn("inline-block shrink-0 rounded-[4px]", said && "outline-dashed outline-[1.5px] -outline-offset-[1.5px] outline-muted-foreground", dim && "opacity-20")}
       style={{ background: swatch.color, width: size, height: size }}
-    />
+    >
+      <span className="sr-only">{swatch.label}{said ? ", said by an agent, not confirmed" : ""}</span>
+    </span>
   )
 }
 
@@ -120,7 +123,14 @@ export function MapPage() {
   )
 
   const list = useAsync(() => processMapApi.list(), [])
-  const key = params.get("map") || list.data?.[0]?.key || ""
+  const requested = params.get("map") ?? ""
+  const maps = list.data
+  // A link to a map that is not in the list opens the first map instead.
+  const key = maps?.some((m) => m.key === requested) ? requested : (maps?.[0]?.key ?? "")
+  const stale = Boolean(maps && requested && requested !== key)
+  useEffect(() => {
+    if (stale) set({ map: null, open: null, job: null, role: null, brand: null, panel: null })
+  }, [stale, set])
   const [reload, setReload] = useState(0)
   const detail = useAsync<MapDetail | null>(() => (key ? processMapApi.get(key) : Promise.resolve(null)), [key, reload])
 
@@ -134,7 +144,8 @@ export function MapPage() {
   const gapsOpen = params.get("panel") === "gaps"
   const openProc = params.get("open") ?? ""
 
-  if (list.loading || (key && detail.loading && !detail.data)) {
+  const ready = detail.data && detail.data.map.key === key
+  if (list.loading || (key && !ready && !detail.error)) {
     return (
       <div className="space-y-4 p-4 md:p-6" aria-busy="true">
         <Skeleton className="h-8 w-40" />
@@ -150,7 +161,7 @@ export function MapPage() {
       </div>
     )
   }
-  const map = detail.data
+  const map = ready ? detail.data : null
   if (!list.data?.length || !map) {
     return (
       <div className="space-y-2 p-4 md:p-6">
@@ -165,6 +176,7 @@ export function MapPage() {
 
   return (
     <MapView
+      key={map.map.key}
       map={map}
       maps={list.data}
       state={{ view, by, lens, brand, q, role, jobId, gapsOpen, openProc }}
@@ -202,6 +214,8 @@ function MapView({
   const { view, by, lens, brand, q, role, jobId, gapsOpen, openProc } = state
   const jobs = useMemo(() => map.nodes.filter(isJob), [map])
   const flow = useMemo(() => flowOf(map), [map])
+  const lensOn = view === "cards" && by === "flow"
+  const found = useMemo(() => jobs.filter((j) => matches(j, q)), [jobs, q])
   const system = map.map.system
   const gapJobs = jobs.filter((j) => j.gaps > 0).length
   const effectiveLens: Lens = lens
@@ -260,7 +274,7 @@ function MapView({
           options={[["flow", "By flow"], ["role", "By role"]]}
           onChange={(v) => set({ by: v === "role" ? "role" : null })}
         />
-        <select
+        {lensOn && <select
           className={field}
           aria-label="Color the map by"
           value={lens}
@@ -272,7 +286,7 @@ function MapView({
               {role ? `Color: ${role}` : l.label}
             </option>
           ))}
-        </select>
+        </select>}
         {map.variants.length > 0 && (
           <select className={field} aria-label="Brand" value={brand} onChange={(e) => set({ brand: e.target.value || null })}>
             <option value="">Standard RACI</option>
@@ -294,16 +308,16 @@ function MapView({
       </div>
 
       <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-xs text-muted-foreground" aria-label="Legend">
-        {legend.map((s) => (
+        {lensOn && legend.map((s) => (
           <span key={s.label} className="inline-flex items-center gap-1.5">
             <i className="inline-block size-3 rounded-[3px]" style={{ background: s.color }} />
             {s.label}
           </span>
         ))}
-        <span className="inline-flex items-center gap-1.5">
+        {lensOn && <span className="inline-flex items-center gap-1.5">
           <i className="inline-block size-3 rounded-[3px] outline-dashed outline-[1.5px] -outline-offset-[1.5px] outline-muted-foreground" />
           Said by an agent
-        </span>
+        </span>}
         {role && (
           <button type="button" className="rounded-[5px] bg-muted px-2 py-0.5 text-foreground" onClick={() => set({ role: null })}>
             {role} ✕
@@ -320,9 +334,9 @@ function MapView({
       {jobs.length === 0 ? (
         <div className={cn(card, "p-7 text-center text-muted-foreground")}>This map has no jobs yet.</div>
       ) : view === "grid" ? (
-        <RaciGrid map={map} brand={brand} q={q} role={role} onJob={openJob} />
+        <RaciGrid map={map} flow={flow} brand={brand} q={q} onJob={openJob} />
       ) : by === "role" ? (
-        <RoleCards map={map} jobs={jobs} brand={brand} onRole={(r) => set({ role: r, by: null, job: null, panel: null })} />
+        <RoleCards map={map} jobs={found} searching={q !== ""} brand={brand} onRole={(r) => set({ role: r, by: null, job: null, panel: null })} />
       ) : (
         <div>
           {flow.map((g) => (
@@ -365,7 +379,7 @@ function MapView({
                       {open && (
                         <div className={cn(card, "mt-3 grid grid-cols-1 gap-2.5 p-3 sm:grid-cols-[repeat(auto-fill,minmax(280px,1fr))]")}>
                           {p.activities.map((a) => (
-                            <div key={a.name} className="rounded-[6px] border bg-muted/40 px-2 pb-2">
+                            <div key={a.id} className="rounded-[6px] border bg-muted/40 px-2 pb-2">
                               <h3 className="mx-1 mt-2.5 mb-1 flex gap-2 text-xs font-semibold">
                                 {a.name || "Jobs"}
                                 <span className="font-normal text-muted-foreground">{a.jobs.length}</span>
@@ -416,13 +430,13 @@ function MapView({
       </p>
 
       <Sheet modal={false} open={Boolean(jobId || gapsOpen)} onOpenChange={(o) => !o && set({ job: null, panel: null })}>
-        <SheetContent side="right" aria-describedby={undefined} className="gap-0 bg-popover p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[460px]">
+        <SheetContent side="right" aria-describedby={undefined} className={cn("gap-0 bg-popover p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[460px]", PALETTE)}>
           <SheetHeader className="shrink-0 border-b px-4 py-3.5">
             <SheetTitle>{gapsOpen ? "Gaps on the Map" : "Job"}</SheetTitle>
           </SheetHeader>
           <div className="min-h-0 flex-1 overflow-y-auto p-4">
             {gapsOpen ? (
-              <GapsPanel mapKey={map.map.key} onShowGaps={() => set({ panel: null, lens: "gap" })} />
+              <GapsPanel mapKey={map.map.key} onShowGaps={() => set({ panel: null, view: null, by: null, role: null, lens: "gap" })} />
             ) : jobId ? (
               <JobPanel key={jobId} mapKey={map.map.key} map={map} jobId={jobId} brand={brand} onBrand={(b) => set({ brand: b || null })} onConfirmed={onConfirmed} />
             ) : null}
@@ -435,20 +449,20 @@ function MapView({
 
 function RaciGrid({
   map,
+  flow,
   brand,
   q,
-  role,
   onJob,
 }: {
   map: MapDetail
+  flow: FlowGroup[]
   brand: string
   q: string
-  role: string
   onJob: (j: MapJobNode) => void
 }) {
   const byId = new Map(map.nodes.map((n) => [n.id, n]))
   const span = 4 + map.roles.length
-  const rows = flowOf(map).flatMap((g) => g.processes)
+  const rows = flow.flatMap((g) => g.processes)
   return (
     <div className="max-h-none min-h-[200px] overflow-auto rounded-[6px] border bg-card md:max-h-[calc(100vh-300px)]" data-raci-grid>
       <table className="w-max min-w-full border-separate border-spacing-0 text-xs">
@@ -459,7 +473,7 @@ function RaciGrid({
               <th key={h} className="sticky top-0 z-20 border-b bg-card px-2 py-1 text-left font-medium text-muted-foreground">{h}</th>
             ))}
             {map.roles.map((r) => (
-              <th key={r.id} title={r.name} className={cn("sticky top-0 z-20 h-[118px] w-7 min-w-7 border-b bg-card px-[3px] py-1.5 align-bottom font-medium text-muted-foreground", role === r.name && "font-semibold text-primary")}>
+              <th key={r.id} title={r.name} className="sticky top-0 z-20 h-[118px] w-7 min-w-7 border-b bg-card px-[3px] py-1.5 align-bottom font-medium text-muted-foreground">
                 <div className="max-h-[106px] overflow-hidden text-ellipsis text-[11px] [transform:rotate(180deg)] [writing-mode:vertical-rl]">{r.name}</div>
               </th>
             ))}
@@ -509,17 +523,22 @@ function RaciGrid({
 function RoleCards({
   map,
   jobs,
+  searching,
   brand,
   onRole,
 }: {
   map: MapDetail
   jobs: MapJobNode[]
+  searching: boolean
   brand: string
   onRole: (name: string) => void
 }) {
   const groups = new Map<string, typeof map.roles>()
   for (const r of map.roles) groups.set(r.group, [...(groups.get(r.group) ?? []), r])
   const racis = jobs.map((j) => ({ j, raci: jobRaci(j.raci, brand) }))
+  if (searching && jobs.length === 0) {
+    return <div className={cn(card, "mt-4 p-7 text-center text-muted-foreground")}>No job matches this search.</div>
+  }
   return (
     <div>
       {[...groups].map(([g, roles]) => (
@@ -586,6 +605,8 @@ function JobPanel({
   const [bump, setBump] = useState(0)
   const { data, loading, error } = useAsync<JobDetail>(() => processMapApi.job(mapKey, jobId), [mapKey, jobId, bump])
   const [confirming, setConfirming] = useState(false)
+  // Set after a successful confirm; the button stays off until the job reloads.
+  const [confirmed, setConfirmed] = useState(false)
   const [confirmError, setConfirmError] = useState("")
 
   if (loading && !data) return <Skeleton className="h-40 w-full" />
@@ -601,6 +622,7 @@ function JobPanel({
     setConfirmError("")
     try {
       await processMapApi.confirmJob(mapKey, jobId)
+      setConfirmed(true)
       setBump((n) => n + 1)
       onConfirmed()
     } catch (e) {
@@ -621,7 +643,7 @@ function JobPanel({
       {agent && (
         <div className="mt-3 flex items-center gap-2.5 rounded-[6px] border border-dashed p-2.5">
           <span className="flex-1">An agent wrote this job. No person has confirmed it.</span>
-          <Button size="sm" onClick={confirm} disabled={confirming}>Confirm as mine</Button>
+          <Button size="sm" onClick={confirm} disabled={confirming || confirmed}>Confirm as mine</Button>
         </div>
       )}
       {confirmError && <p className="text-xs text-destructive" role="alert">{confirmError}</p>}

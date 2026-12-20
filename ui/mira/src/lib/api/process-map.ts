@@ -109,17 +109,23 @@ export interface MapGaps {
   decisions_on_no_job: { total: number; items: unknown[]; truncated: boolean }
 }
 
-const base = (key: string) => `/api/registry/maps/${encodeURIComponent(key)}`
+// encodeURIComponent leaves "." and ".." alone, and a browser resolves them
+// out of the path, so such an id would call another route.
+const seg = (id: string) => {
+  if (id === "" || /^\.+$/.test(id)) throw new Error("Invalid map or job identifier")
+  return encodeURIComponent(id)
+}
+const base = (key: string) => `/api/registry/maps/${seg(key)}`
 
 export const processMapApi = {
   list: () => fetchJson<MapSummary[]>("/api/registry/maps"),
   get: (key: string) => fetchJson<MapDetail>(base(key)),
   job: (key: string, jobId: string) =>
-    fetchJson<JobDetail>(`${base(key)}/jobs/${encodeURIComponent(jobId)}`),
+    fetchJson<JobDetail>(`${base(key)}/jobs/${seg(jobId)}`),
   gaps: (key: string) => fetchJson<MapGaps>(`${base(key)}/gaps`),
   confirmJob: (key: string, jobId: string) =>
     postJson<{ confirmed: boolean; changed: boolean }>(
-      `${base(key)}/jobs/${encodeURIComponent(jobId)}/confirm`,
+      `${base(key)}/jobs/${seg(jobId)}/confirm`,
       {},
     ),
 }

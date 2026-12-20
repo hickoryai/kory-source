@@ -40,13 +40,18 @@ export function lettersFor(lines: RaciLine[]): Map<string, RaciLetter[]> {
   return new Map([...out].map(([role, ls]) => [role, sortLetters(ls)]))
 }
 
+/** A brand's differences. The brand comes from the URL, so only own keys count. */
+function variantLines(raci: { variants: Record<string, RaciLine[]> }, variant: string): RaciLine[] | undefined {
+  return variant && Object.hasOwn(raci.variants, variant) ? raci.variants[variant] : undefined
+}
+
 /** The roles and letters of a job for one brand ("" is the standard). */
 export function jobRaci(
   raci: { standard: RaciLine[]; variants: Record<string, RaciLine[]> },
   variant: string,
 ): Map<string, RaciLetter[]> {
   const out = lettersFor(raci.standard)
-  const diff = variant ? raci.variants[variant] : undefined
+  const diff = variantLines(raci, variant)
   for (const line of diff ?? []) {
     const ls = lineLetters(line)
     if (line.letter === NO_LINE || ls.length === 0) out.delete(line.role)
@@ -57,10 +62,11 @@ export function jobRaci(
 
 /** Roles that differ from the standard for this brand. */
 export function differingRoles(raci: { variants: Record<string, RaciLine[]> }, variant: string): Set<string> {
-  return new Set((variant ? raci.variants[variant] : undefined)?.map((l) => l.role) ?? [])
+  return new Set(variantLines(raci, variant)?.map((l) => l.role) ?? [])
 }
 
 export interface FlowActivity {
+  id: string
   name: string
   jobs: MapJobNode[]
 }
@@ -80,24 +86,28 @@ export const isJob = (n: MapNode): n is MapJobNode => n.kind === "job"
 /** Groups → processes → activities → jobs, in the order the API sent them. */
 export function flowOf(map: MapDetail): FlowGroup[] {
   const byId = new Map(map.nodes.map((n) => [n.id, n]))
-  const jobs = map.nodes.filter(isJob)
+  const procs = new Map<string, { jobs: MapJobNode[]; acts: Map<string, FlowActivity> }>()
+  for (const j of map.nodes) {
+    if (!isJob(j)) continue
+    const parent = byId.get(j.parent)
+    const isAct = parent?.kind === "activity"
+    const pid = isAct ? parent.parent : j.parent
+    let p = procs.get(pid)
+    if (!p) procs.set(pid, (p = { jobs: [], acts: new Map() }))
+    p.jobs.push(j)
+    const aid = isAct ? parent.id : ""
+    let a = p.acts.get(aid)
+    if (!a) p.acts.set(aid, (a = { id: aid, name: isAct ? parent.title : "", jobs: [] }))
+    a.jobs.push(j)
+  }
   return map.groups.map((g) => ({
     name: g.name,
     note: g.note,
     processes: g.processes.flatMap((pid) => {
       const node = byId.get(pid)
       if (!node) return []
-      const mine = jobs.filter((j) => {
-        const parent = byId.get(j.parent)
-        return j.parent === pid || parent?.parent === pid
-      })
-      const acts = new Map<string, MapJobNode[]>()
-      for (const j of mine) {
-        const parent = byId.get(j.parent)
-        const name = parent && parent.kind === "activity" ? parent.title : ""
-        acts.set(name, [...(acts.get(name) ?? []), j])
-      }
-      return [{ node, jobs: mine, activities: [...acts].map(([name, js]) => ({ name, jobs: js })) }]
+      const p = procs.get(pid)
+      return [{ node, jobs: p?.jobs ?? [], activities: [...(p?.acts.values() ?? [])] }]
     }),
   }))
 }

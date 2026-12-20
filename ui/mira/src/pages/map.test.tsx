@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { processMapApi, type JobDetail, type MapDetail, type MapJobNode } from "@/lib/api/process-map"
 
 import { MapPage, Letters } from "./map"
-import { jobRaci, lettersFor } from "./map-model"
+import { differingRoles, flowOf, jobRaci, lettersFor } from "./map-model"
 
 afterEach(() => {
   cleanup()
@@ -90,6 +90,28 @@ describe("map model", () => {
     expect(north.get("Owner")).toEqual(["A", "R"])
     expect(north.has("Baker")).toBe(false)
   })
+  it("treats a brand named like an inherited property as the standard", () => {
+    const raci = MAP.nodes[2] as MapJobNode
+    expect(jobRaci(raci.raci, "constructor").get("Baker")).toEqual(["R"])
+    expect(differingRoles(raci.raci, "toString").size).toBe(0)
+  })
+  it("keeps same-title activities apart and keeps job order", () => {
+    const m: MapDetail = {
+      ...MAP,
+      nodes: [
+        MAP.nodes[0],
+        { ...(MAP.nodes[1] as object), id: "a1", title: "Prep" } as MapDetail["nodes"][number],
+        { ...(MAP.nodes[1] as object), id: "a2", title: "Prep" } as MapDetail["nodes"][number],
+        job("x1", "a1", "One"), job("x2", "a2", "Two"), job("x3", "a1", "Three"),
+      ],
+    }
+    const acts = flowOf(m)[0].processes[0].activities
+    expect(acts.map((a) => a.jobs.map((j) => j.ext_id))).toEqual([["x1", "x3"], ["x2"]])
+  })
+  it("refuses dot-only ids before building a URL", () => {
+    expect(() => processMapApi.get("..")).toThrow()
+    expect(() => processMapApi.job("bakery", ".")).toThrow()
+  })
   it("renders several letters in one cell", () => {
     const { container } = render(<Letters letters={["A", "R"]} />)
     expect(container.querySelector('[data-letters="AR"]')!.children).toHaveLength(2)
@@ -149,6 +171,45 @@ describe("MapPage", () => {
     expect(row.querySelector('[title="Said by an agent"]')).toBeTruthy()
     expect(row.querySelector("td")!.textContent).toBe("Proof the dough")
     expect(container.querySelector("tr[data-job=j2] td button")!.className).not.toMatch(/truncate/)
+  })
+
+  it("shows the color selector only over flow cards", async () => {
+    mount("/map?view=grid")
+    await screen.findByText("Mix the dough")
+    expect(screen.queryByLabelText("Color the map by")).toBeNull()
+    cleanup()
+    mount()
+    expect(await screen.findByLabelText("Color the map by")).toBeTruthy()
+  })
+
+  it("shows gap coloring on flow cards from the gaps panel, even from the grid", async () => {
+    mount("/map?view=grid&panel=gaps")
+    fireEvent.click(await screen.findByText("A job with no RACI line"))
+    const sel = (await screen.findByLabelText("Color the map by")) as HTMLSelectElement
+    expect(sel.value).toBe("gap")
+  })
+
+  it("applies the job search to role cards", async () => {
+    const { container } = mount("/map?by=role&q=zzz")
+    expect(await screen.findByText("No job matches this search.")).toBeTruthy()
+    expect(container.querySelector("[data-role-card]")).toBeNull()
+  })
+
+  it("opens the first map for a link to a map that is not listed", async () => {
+    mount("/map?map=gone")
+    await screen.findByText("Example Bakery", { exact: false })
+    expect(processMapApi.get).toHaveBeenCalledWith("bakery")
+    expect(processMapApi.get).not.toHaveBeenCalledWith("gone")
+  })
+
+  it("does not confirm twice while the job reloads", async () => {
+    const confirm = vi.spyOn(processMapApi, "confirmJob").mockResolvedValue({ confirmed: true, changed: true })
+    mount("/map?job=j2")
+    const btn = await screen.findByText("Confirm as mine")
+    fireEvent.click(btn)
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    fireEvent.click(btn)
+    expect(confirm).toHaveBeenCalledTimes(1)
   })
 
   it("lists roles by group and colors the map by a chosen role", async () => {
