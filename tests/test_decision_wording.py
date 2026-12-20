@@ -298,7 +298,38 @@ NO_DECISION_TEXT = {
     ("POST", "/api/registry/learned-rules/sync"),
     ("POST", "/api/registry/agent-rules/sync"),
     ("POST", "/api/registry/slack/events"),
+    ("GET", "/api/registry/maps"),
+    ("GET", "/api/registry/maps/{key}"),
+    ("POST", "/api/registry/maps/import"),
 }
+
+
+def _place_a_decision_on_a_job(w) -> None:
+    """A map with one job holding a ticket that a person's and an agent's decision belong to."""
+    from mira.registry import process_map
+
+    reg = w["reg"]
+    asyncio.run(reg.put_work({"title": "Fix the cycle", "scope": "org", "ticket": "ACM-1"}, PERSON))
+    for key in ("hand", "bot"):
+        reg.db.execute("UPDATE registry_decisions SET ticket = 'ACM-1' WHERE id = ?", (w[key],))
+    process_map.import_map(
+        reg.db,
+        {
+            "map": {"key": "acme"},
+            "roles": [{"name": "Manager"}],
+            "jobs": [
+                {
+                    "id": "j1",
+                    "process": "Sales",
+                    "title": "Send the Quote",
+                    "raci": [{"role": "Manager", "letter": "A"}],
+                    "work": ["ACM-1"],
+                }
+            ],
+        },
+        actor="admin@example.com",
+        dry_run=False,
+    )
 
 
 def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
@@ -322,6 +353,9 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
             (f"/api/registry/evidence/{w['owner_words']}", None)
         ],
         ("GET", "/api/registry/coverage"): [("/api/registry/coverage", None)],
+        ("GET", "/api/registry/maps/{key}/jobs/{job_id}"): [
+            ("/api/registry/maps/acme/jobs/j1", None)
+        ],
         ("POST", "/api/registry/questions"): [
             (
                 "/api/registry/questions",
@@ -420,6 +454,7 @@ def _leaf_routes(routes):
 
 def test_no_rest_route_shows_a_persons_words_to_anyone_else(world):
     app, client = _client(world["reg"])
+    _place_a_decision_on_a_job(world)
     cases = _rest_cases(world)
     routes = {
         (method, route.path)
