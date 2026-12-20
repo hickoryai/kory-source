@@ -226,7 +226,9 @@ async def _serve(
                 await send({"type": "claim_result", **result})
                 return False
             if kind == "outcome":
-                result = await asyncio.to_thread(service.outcome, workstation_id, raw)
+                result = await asyncio.to_thread(
+                    service.outcome, workstation_id, connection_id, raw
+                )
                 await send({"type": "outcome_result", **result})
                 return False
         except ConnectionReplaced:

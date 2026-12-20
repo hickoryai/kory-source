@@ -856,7 +856,7 @@ class AgentNetwork:
             workstation_id = row["workstation_id"]
             if "workstation_association" in args:
                 workstation_id = self.workstations.verified_workstation(
-                    args["workstation_association"]
+                    args["workstation_association"], current_id=workstation_id
                 )
                 changes["workstation_id"] = workstation_id
             launch = row["launch_request"]

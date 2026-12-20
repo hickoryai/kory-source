@@ -457,6 +457,7 @@ def install(app: Any) -> None:
     from mira.registry.slack_events import router as slack_events_router
     from mira.registry.ticket_api import router as ticket_router
     from mira.registry.token_api import router as token_router
+    from mira.registry.workstation_recovery import router as workstation_recovery_router
     from mira.registry.workstation_stream import router as workstation_stream_router
 
     app.include_router(token_router)
@@ -467,4 +468,5 @@ def install(app: Any) -> None:
     app.include_router(mcp_router)
     app.include_router(agent_stream_router)
     app.include_router(workstation_stream_router)
+    app.include_router(workstation_recovery_router)
     app.include_router(slack_events_router)
