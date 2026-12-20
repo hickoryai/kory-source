@@ -221,3 +221,27 @@ def test_the_routes(reg):
     assert admin.post(url).json()["changed"] is True
     assert admin.post(url).json()["changed"] is False
     assert admin.post("/api/registry/maps/acme/jobs/nope/confirm").status_code == 404
+
+
+def test_a_human_kind_token_on_the_tool_path_must_name_a_person(reg):
+    ticket(reg, "ACM-30")
+    load(reg)
+    call = lambda a: tools.call_tool(reg, "place_work", a, PERSON, None)  # noqa: E731
+    base = {"ticket": "ACM-30", "map": "acme", "job": "j2"}
+    for state in ("placed", "none"):
+        with pytest.raises(Forbidden):
+            call({**base, "state": state})
+    assert link(reg) == []
+    call({**base, "state": "suggested", "reason": "Follow up"})
+    assert link(reg)[0][0] == "suggested"
+    call({**base, "state": "placed", "on_behalf_of": "Sam Rivera"})
+    assert link(reg) == [("placed", "pat@example.com", "Sam Rivera", "")]
+    call({**base, "state": "none", "on_behalf_of": "Sam Rivera"})
+    assert link(reg)[0][:3] == ("none", "pat@example.com", "Sam Rivera")
+
+
+def test_a_human_places_without_a_name_off_the_tool_path(reg):
+    ticket(reg, "ACM-30")
+    load(reg)
+    place(reg, "ACM-30", "j2")
+    assert link(reg) == [("placed", "pat@example.com", "", "")]

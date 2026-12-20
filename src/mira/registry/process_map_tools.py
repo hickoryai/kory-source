@@ -114,5 +114,6 @@ def call_tool(reg: Any, name: str, args: dict, actor: Actor, access: AccessConte
             actor=actor,
             access=access,
             on_behalf_of=str(args.get("on_behalf_of") or ""),
+            via_tool=True,
         )
     raise RegistryError(f"unknown tool {name}")

@@ -37,10 +37,10 @@ from mira.registry.service import _work_status_sql
 MAX_PAGE = 200
 
 
-def _who(actor: Actor, on_behalf_of: str) -> tuple[str, str]:
+def _who(actor: Actor, on_behalf_of: str, via_tool: bool = False) -> tuple[str, str]:
     """The stored actor and the person behind it, or a refusal for a bare agent."""
     person = (on_behalf_of or "").strip()
-    if actor.kind == "human":
+    if actor.kind == "human" and not via_tool:
         return actor.sub, ""
     if not person:
         raise Forbidden(
@@ -61,6 +61,7 @@ def place_work(
     actor: Actor,
     access: AccessContext | None,
     on_behalf_of: str = "",
+    via_tool: bool = False,
 ) -> dict:
     if state not in LINK_STATES:
         raise RegistryError(f"state must be one of {', '.join(LINK_STATES)}")
@@ -72,7 +73,7 @@ def place_work(
     if state == "suggested":
         who, person = actor.sub, (on_behalf_of or "").strip()[:MAX_TEXT]
     else:
-        who, person = _who(actor, on_behalf_of)
+        who, person = _who(actor, on_behalf_of, via_tool)
     m = _map_row(db, map_key)
     node = _job_node(db, m["id"], job_id)["id"] if state != "none" else ""
     work_id = reg.work_id_for(work_key, access)
