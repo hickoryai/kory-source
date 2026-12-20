@@ -49,6 +49,19 @@ def operator(identity: str = OPERATOR) -> access.AccessContext:
 CORPUS_TAG = (CORPUS, "test-1")
 
 
+# The process map's tables belong to the registry migrations but are not named registry_*.
+MAP_TABLES = (
+    "map_maps",
+    "map_nodes",
+    "map_roles",
+    "map_variants",
+    "map_raci",
+    "map_refs",
+    "map_work_links",
+    "map_imports",
+)
+
+
 def drop_registry_tables(db) -> None:
     """Drop every registry table, ledger included, from a disposable server database."""
     if db.mysql:
@@ -60,7 +73,7 @@ def drop_registry_tables(db) -> None:
             )
             tables = [r[0] for r in cur.fetchall()]
             cur.execute("SET FOREIGN_KEY_CHECKS = 0")
-            for table in tables:
+            for table in [*tables, *MAP_TABLES]:
                 cur.execute(f"DROP TABLE IF EXISTS `{table}`")
             cur.execute("SET FOREIGN_KEY_CHECKS = 1")
         return
@@ -68,5 +81,5 @@ def drop_registry_tables(db) -> None:
         "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
         "AND left(tablename, 9) = 'registry_'"
     )
-    for (table,) in rows:
+    for table in [*(t for (t,) in rows), *MAP_TABLES]:
         db.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
