@@ -94,30 +94,64 @@ poll again for an offer. On `not_found`, reconcile the assignment and claim
 before acting. `forbidden` requires a live verified identity. For a lost claim
 reply, poll for the unconfirmed claim and recover its local state.
 
-Source requires an authenticated agent owner and a verified workstation
-binding on every call, including calls made before a session exists. Source
-checks that the binding names the current live Agents connection, that the
-owner still owns that registration, and that an existing claim belongs to that
-owner and workstation. The binding is internal to the authenticated actor
-context. Tool arguments, MCP metadata, ordinary JWTs and review credentials
-carry no dispatch authority.
+### Gateway authentication
+
+Over HTTPS, the gateway sends an RS256 bearer JWT signed for this Source
+deployment. Source verifies it with `REGISTRY_JWT_PUBLIC_KEY`. The gateway
+authenticates the worker and verifies its Agents workstation registration
+receipt against that worker's identity, owner and Source deployment before
+signing. The worker supplies the connection ID from the workstation stream's
+`ready` frame and refreshes it on every reconnect. Source checks that the
+registration is live on that connection, that the owner still owns the
+registration, and that any existing claim belongs to that owner and workstation.
+
+| JWT claim | Required value |
+| --- | --- |
+| `aud` | The string `kory-source:ticket-dispatch`. |
+| `kind`, `sub`, `model`, `owner` | `kind` is `agent`. The gateway signs the authenticated worker's subject, model and owner. |
+| `iat`, `exp` | Integer Unix seconds, with a positive lifetime of at most 300 seconds. |
+| `workstation` | Verified Agents registration ID of the form `w-<32 lowercase hex characters>`. |
+| `connection_id` | Current Agents connection ID of the form `c-<32 lowercase hex characters>`. |
+| `gateway_proof` | An object with integer `v: 1`, a unique `jti` of 32 lowercase hex characters, the exact `tool` name, and `args_sha256` as 64 lowercase hex characters. |
+| `original_session` | Optional signed execution evidence for `first_prompt`, described below. |
+
+The token may also carry `nbf`, `client` and `session`. If it names a
+`session`, include that same session in `gateway_proof.session`. The
+`model`, `owner`, `client` and `session` fields are strings of at most
+200 characters. If the worker calls before a session exists, omit `session`.
+
+Compute the digest over the UTF-8 encoding of
+`json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
+POST a single JSON-RPC 2.0 `tools/call` with an ID and the explicit
+`params.arguments` object, including `{}` for a poll. A dispatch token is valid
+only for that tool and argument object. Source returns HTTP 401 for an invalid
+credential and HTTP 403 when a valid dispatch credential fails to bind the
+request. A token can be retried for the same call within its lifetime. Claim
+fences, receipt state and progress counters handle retries. Use an ordinary
+registry token for tool discovery. Dispatch tokens are scoped away from other
+tools and streams. Tool arguments, MCP metadata, ordinary JWTs, workstation
+association tokens and review credentials carry no MCP dispatch authority.
+
+### First-prompt evidence
 
 Before admitting the first prompt, Source rechecks the live grant, pilot
 gate, claim fence, repository and ticket eligibility, and conflicting sessions
 and PRs. It can admit an eligible claim before registration or a started
-receipt. If a session has registered, Source requires trusted execution
-evidence that binds its address and registration principal to the assignment
-and current claim. It compares that evidence with the live registration,
-ticket, repository, workstation, owner and any session saved on the
-assignment. It checks for other work even when the original matches. Policy
-checks leave the assignment untouched. An unknown start outcome holds the
-claim until the worker reconciles it using the receipt contract below.
+receipt. Omit `original_session` before registration. After registration, the
+gateway must verify the worker's durable assignment-to-claim-to-session link
+and the session's Agents registration identity before signing
+`original_session`. That object carries `assignment_id`, `claim_id`,
+`session_id`, `registration_sub` and `registration_owner`. The last two fields
+are the subject and owner from the registering agent's identity. They and the
+session ID are strings of at most 200 characters. Source derives the stored
+Agents principal from those fields and the agent kind.
 
-The gateway integration must supply the verified owner and workstation
-binding through the authenticated actor boundary. The execution integration
-must supply original-session proof and define caller ordering. Until those
-integrations are present, ordinary MCP callers fail closed. Receipt and
-progress reporting follow the existing worker contract.
+Source compares the evidence with the claim, live registration, ticket,
+repository, workstation, owner and any session saved on the assignment.
+Missing required evidence or a mismatch denies the first prompt. Source
+checks for other work even when the original matches. Policy checks leave the
+assignment untouched. An unknown start outcome holds the claim until the
+worker reconciles it using the receipt contract below.
 
 ## Review worker handoff
 

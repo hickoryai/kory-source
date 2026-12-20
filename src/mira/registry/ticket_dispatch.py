@@ -651,15 +651,13 @@ class TicketDispatch:
             if not row["session_id"] and self._session_assigned(original):
                 return False
             session = self.net._get_session(original)
-            if session:
-                if (
-                    session["principal"] != proof.registration_principal
-                    or not self._matches_session(row, session, issue)
-                    or session["status"] != "live"
-                    or session["expires_at"] <= self.net.clock()
-                ):
-                    return False
-            elif row["session_id"]:
+            if (
+                not session
+                or session["principal"] != proof.registration_principal
+                or not self._matches_session(row, session, issue)
+                or session["status"] != "live"
+                or session["expires_at"] <= self.net.clock()
+            ):
                 return False
         elif row["session_id"]:
             return False

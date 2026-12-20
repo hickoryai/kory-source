@@ -1,16 +1,27 @@
 """Verify the ticket dispatcher through authenticated MCP requests."""
 
+import hashlib
 import json
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from starlette.websockets import WebSocketDisconnect
 
-from mira.registry import mcp, set_registry, ticket_api
-from mira.registry.agent_network import session_principal
-from mira.registry.model import Actor, OriginalTicketSession, TicketDispatchBinding
+from mira.registry import set_registry, ticket_api
+from mira.registry.auth import (
+    STREAM_AUDIENCE,
+    TICKET_DISPATCH_AUDIENCE,
+    WORKSTATION_STREAM_AUDIENCE,
+)
+from mira.registry.model import Actor
 from mira.registry.ticket_dispatch import STALL_SECONDS
-from tests.test_agent_network import SECRET_A, build_source
+from tests.test_agent_network import SECRET_A, Source, build_source
 from tests.test_ticket_dispatch import (
     ORGANIZATION,
     OTHER,
@@ -36,10 +47,77 @@ RECEIPT = "report_ticket_dispatch_receipt"
 PROGRESS = "report_ticket_dispatch_progress"
 
 
+def call(name, args):
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": args},
+    }
+
+
+@dataclass(frozen=True)
+class Worker:
+    source: Source
+    key: rsa.RSAPrivateKey
+    box: dict
+    sub: str
+    owner: str
+    original: dict | None = None
+
+    def claims(self, name, args):
+        # Match the gateway's v1 canonical encoding independently of the verifier.
+        canonical = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        now = int(time.time())
+        claims = {
+            "aud": TICKET_DISPATCH_AUDIENCE,
+            "kind": "agent",
+            "sub": self.sub,
+            "model": "example-model-1",
+            "owner": self.owner,
+            "workstation": self.box["workstation_id"],
+            "connection_id": self.box["connection_id"],
+            "iat": now,
+            "exp": now + 300,
+            "gateway_proof": {
+                "v": 1,
+                "jti": uuid.uuid4().hex,
+                "tool": name,
+                "args_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+            },
+        }
+        if self.original is not None:
+            claims["original_session"] = self.original
+        return claims
+
+    def sign(self, claims):
+        return jwt.encode(claims, self.key, algorithm="RS256")
+
+    def post(self, token, body):
+        return self.source.client.post(
+            "/mcp", json=body, headers={"Authorization": f"Bearer {token}"}
+        )
+
+    def ok(self, name, **args):
+        return self.source.ok(self.sign(self.claims(name, args)), name, **args)
+
+    def error(self, name, **args):
+        return dispatch_error(self.source, self.sign(self.claims(name, args)), name, **args)
+
+
+@pytest.fixture(scope="module")
+def gateway_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
 @pytest.fixture
-def dispatch_mcp(tmp_path, monkeypatch):
+def dispatch_mcp(tmp_path, monkeypatch, gateway_key):
     monkeypatch.setenv("REGISTRY_JWT_SECRET", SECRET_A)
     source = build_source(tmp_path, monkeypatch, "ticket-mcp", SECRET_A)
+    public_key = gateway_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    monkeypatch.setenv("REGISTRY_JWT_PUBLIC_KEY", public_key.decode())
     source.members.update((OWNER, OTHER))
     set_registry(source.reg)
     a, b = connect(source.net), connect(source.net, owner=OTHER)
@@ -48,28 +126,10 @@ def dispatch_mcp(tmp_path, monkeypatch):
     authorize(service, b, user=OTHER)
     monkeypatch.setattr(ticket_api, "dispatcher", lambda *, evidence=None: service)
 
-    bindings = {}
-    verify = mcp.verify_header
-
-    def verified_actor(authorization):
-        actor, claims = verify(authorization)
-        # Stand-in for the dependent gateway adapter. Never read the binding
-        # from the MCP request, arguments, metadata or ordinary JWT claims.
-        return replace(actor, ticket_dispatch=bindings.get(authorization)), claims
-
-    monkeypatch.setattr(mcp, "verify_header", verified_actor)
-
-    def bind(token, box, original=None):
-        bindings[f"Bearer {token}"] = TicketDispatchBinding(
-            box["workstation_id"], box["connection_id"], original
-        )
-
-    worker_a = source.token("agent", "worker-a", owner=OWNER)
-    worker_b = source.token("agent", "worker-b", owner=OTHER)
-    bind(worker_a, a)
-    bind(worker_b, b)
+    worker_a = Worker(source, gateway_key, a, "worker-a", OWNER)
+    worker_b = Worker(source, gateway_key, b, "worker-b", OTHER)
     try:
-        yield source, service, a, b, worker_a, worker_b, bind
+        yield source, service, a, b, worker_a, worker_b
     finally:
         set_registry(None)
         source.reg.db.close()
@@ -80,11 +140,13 @@ def dispatch_error(source, token, tool, **args):
 
 
 def test_mcp_tools_require_verified_workstation_and_owner(dispatch_mcp, monkeypatch):
-    source, service, a, b, worker_a, _, bind = dispatch_mcp
+    source, service, a, b, worker_a, _ = dispatch_mcp
     row = queue(service)
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     response = source.client.post(
-        "/mcp", json=request, headers={"Authorization": f"Bearer {worker_a}"}
+        "/mcp",
+        json=request,
+        headers={"Authorization": f"Bearer {source.token('agent', 'unbound')}"},
     ).json()
     tools = {tool["name"]: tool["inputSchema"] for tool in response["result"]["tools"]}
     assert all(
@@ -92,7 +154,7 @@ def test_mcp_tools_require_verified_workstation_and_owner(dispatch_mcp, monkeypa
         for name in (POLL, CLAIM, POLICY, RECEIPT, PROGRESS)
     )
     assert tools[CLAIM]["required"] == ["assignment_id"]
-    assert source.ok(worker_a, POLL)["offers"][0]["id"] == row["id"]
+    assert worker_a.ok(POLL)["offers"][0]["id"] == row["id"]
 
     ordinary = source.token(
         "agent",
@@ -105,6 +167,9 @@ def test_mcp_tools_require_verified_workstation_and_owner(dispatch_mcp, monkeypa
             "connection_id": a["connection_id"],
         },
     )
+    ordinary_gateway = worker_a.claims(POLL, {})
+    del ordinary_gateway["aud"]
+    assert dispatch_error(source, worker_a.sign(ordinary_gateway), POLL) == "forbidden"
     for tool in (POLL, CLAIM, POLICY, RECEIPT, PROGRESS):
         assert dispatch_error(source, ordinary, tool) == "forbidden"
     response = source.client.post(
@@ -121,20 +186,8 @@ def test_mcp_tools_require_verified_workstation_and_owner(dispatch_mcp, monkeypa
         headers={"Authorization": f"Bearer {ordinary}"},
     ).json()
     assert json.loads(response["result"]["content"][0]["text"])["code"] == "forbidden"
-    assert (
-        dispatch_error(source, worker_a, POLL, workstation_id=a["workstation_id"])
-        == "invalid_arguments"
-    )
-    assert dispatch_error(source, worker_a, CLAIM, assignment_id=True) == "invalid_arguments"
-
-    for token in (
-        source.token("agent", "wrong-owner", owner=OTHER),
-        source.token("agent", "no-owner"),
-        source.token("human", OWNER, owner=OWNER),
-        source.token("agent", "repository-token", owner=OWNER, repos=[REPO]),
-    ):
-        bind(token, a)
-        assert dispatch_error(source, token, POLL) == "forbidden"
+    assert worker_a.error(POLL, workstation_id=a["workstation_id"]) == "invalid_arguments"
+    assert worker_a.error(CLAIM, assignment_id=True) == "invalid_arguments"
 
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "review-fixture")
     for headers in (
@@ -146,144 +199,239 @@ def test_mcp_tools_require_verified_workstation_and_owner(dispatch_mcp, monkeypa
     ):
         assert source.client.post("/mcp", json=request, headers=headers).status_code == 401
 
-    bind(worker_a, b)
-    assert dispatch_error(source, worker_a, POLL) == "forbidden"
-    bind(worker_a, {**a, "workstation_id": "w-" + "0" * 32})
-    assert dispatch_error(source, worker_a, POLL) == "forbidden"
-    bind(worker_a, a)
+    assert replace(worker_a, box=b).error(POLL) == "forbidden"
+    unknown = replace(worker_a, box={**a, "workstation_id": "w-" + "0" * 32})
+    assert unknown.error(POLL) == "forbidden"
     source.clock.now += 61
-    assert dispatch_error(source, worker_a, POLL) == "forbidden"
+    assert worker_a.error(POLL) == "forbidden"
     replacement = connect(source.net, box=a)
-    assert dispatch_error(source, worker_a, POLL) == "forbidden"
-    bind(worker_a, replacement)
-    assert source.ok(worker_a, POLL)["offers"][0]["id"] == row["id"]
+    assert worker_a.error(POLL) == "forbidden"
+    assert replace(worker_a, box=replacement).ok(POLL)["offers"][0]["id"] == row["id"]
+
+
+def test_dispatch_token_requires_gateway_key_and_exact_audience(dispatch_mcp):
+    _, _, _, _, worker, _ = dispatch_mcp
+    args = {}
+    request = call(POLL, args)
+    claims = worker.claims(POLL, args)
+    shared_secret = jwt.encode(claims, SECRET_A, algorithm="HS256")
+    assert worker.post(shared_secret, request).status_code == 401
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    assert worker.post(replace(worker, key=other_key).sign(claims), request).status_code == 401
+    for overrides in (
+        {"aud": [TICKET_DISPATCH_AUDIENCE]},
+        {"aud": WORKSTATION_STREAM_AUDIENCE},
+        {"kind": "human"},
+        {"owner": ""},
+        {"repos": [REPO]},
+        {"workstation": ""},
+        {"connection_id": None},
+        {"iat": None},
+        {"exp": claims["iat"] - 1},
+        {"exp": claims["iat"] + 301},
+        {"original_session": {"session_id": "unverified"}},
+    ):
+        assert worker.post(worker.sign({**claims, **overrides}), request).status_code == 401
+    receive = worker.sign({**claims, "aud": STREAM_AUDIENCE})
+    assert worker.post(receive, request).status_code == 403
+
+
+def test_dispatch_token_cannot_open_agent_or_workstation_stream(dispatch_mcp):
+    source, _, a, _, worker, _ = dispatch_mcp
+    token = worker.sign(worker.claims(POLL, {}))
+    session = source.ok(
+        source.token("agent", worker.sub, owner=worker.owner),
+        "register_agent_session",
+        session_id="existing-session",
+    )
+    for path, headers in (
+        (
+            "/mcp/agent-stream",
+            {"X-Kory-Agent-Session": session["session_id"], "X-Kory-Agent-Lease": session["lease"]},
+        ),
+        (
+            "/mcp/workstation-stream",
+            {"X-Kory-Workstation": a["workstation_id"], "X-Kory-Workstation-Secret": a["secret"]},
+        ),
+    ):
+        with (
+            pytest.raises(WebSocketDisconnect),
+            source.client.websocket_connect(
+                path, headers={**headers, "Authorization": f"Bearer {token}"}
+            ),
+        ):
+            pytest.fail("ticket dispatch token opened a stream")
+
+
+def test_dispatch_token_binds_one_tool_call_and_its_arguments(dispatch_mcp):
+    _, service, _, _, worker, _ = dispatch_mcp
+    row = queue(service)
+    args = {"assignment_id": row["id"]}
+    request = call(CLAIM, args)
+    claims = worker.claims(CLAIM, args)
+    token = worker.sign(claims)
+    for other_request in (
+        [request],
+        [request, call(POLL, {})],
+        call(CLAIM, {"assignment_id": "0" * 32}),
+        call(RECEIPT, args),
+        call("register_workstation", args),
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        {key: value for key, value in request.items() if key != "id"},
+    ):
+        assert worker.post(token, other_request).status_code == 403
+    for proof in (
+        None,
+        {**claims["gateway_proof"], "v": True},
+        {**claims["gateway_proof"], "v": 2},
+        {**claims["gateway_proof"], "jti": ""},
+        {**claims["gateway_proof"], "session": "other-session"},
+    ):
+        invalid = worker.sign({**claims, "gateway_proof": proof})
+        assert worker.post(invalid, request).status_code == 403
+    non_dispatch = worker.sign(worker.claims("register_workstation", args))
+    assert worker.post(non_dispatch, call("register_workstation", args)).status_code == 403
+    assert worker.ok(POLL)["offers"][0]["id"] == row["id"]
+    with_session = worker.sign(
+        {
+            **claims,
+            "session": "worker-session",
+            "gateway_proof": {**claims["gateway_proof"], "session": "worker-session"},
+        }
+    )
+    first = worker.post(with_session, request).json()["result"]["structuredContent"]
+    retry = worker.post(token, request).json()["result"]["structuredContent"]
+    assert first["launch_allowed"] and not retry["launch_allowed"]
+    assert first["claim_id"] == retry["claim_id"]
 
 
 def test_mcp_poll_and_claim_require_the_same_candidate_owner(dispatch_mcp, monkeypatch):
-    source, service, a, _, worker_a, _, _ = dispatch_mcp
+    source, service, a, _, worker_a, _ = dispatch_mcp
     row = queue(service)
-    assert source.ok(worker_a, POLL)["offers"] == [{"id": row["id"], "repository": REPO}]
+    assert worker_a.ok(POLL)["offers"] == [{"id": row["id"], "repository": REPO}]
     mismatched_candidate = (a["workstation_id"], OTHER, "2" * 32)
     monkeypatch.setattr(service, "candidate", lambda row: mismatched_candidate)
-    assert source.ok(worker_a, POLL)["offers"] == []
-    assert dispatch_error(source, worker_a, CLAIM, assignment_id=row["id"]) == "unavailable"
+    assert worker_a.ok(POLL)["offers"] == []
+    assert worker_a.error(CLAIM, assignment_id=row["id"]) == "unavailable"
 
 
 def test_mcp_claim_retry_fenced_release_and_paused_reconciliation(dispatch_mcp):
-    source, service, a, b, worker_a, worker_b, _ = dispatch_mcp
+    source, service, a, b, worker_a, worker_b = dispatch_mcp
     service.config = replace(service.config, enabled=False)
-    assert source.ok(worker_a, POLL) == {"offers": [], "unconfirmed": []}
+    assert worker_a.ok(POLL) == {"offers": [], "unconfirmed": []}
     assert queue(service) == {"status": "disabled"}
     service.config = replace(service.config, enabled=True)
     row = queue(service)
     target = {"assignment_id": row["id"]}
-    assert dispatch_error(source, worker_b, CLAIM, **target) == "unavailable"
+    assert worker_b.error(CLAIM, **target) == "unavailable"
     with ThreadPoolExecutor(2) as pool:
-        replies = [pool.submit(source.ok, worker_a, CLAIM, **target) for _ in range(2)]
+        replies = [pool.submit(worker_a.ok, CLAIM, **target) for _ in range(2)]
         claims = [reply.result() for reply in replies]
     assert sorted(claim["launch_allowed"] for claim in claims) == [False, True]
     assert claims[0]["claim_id"] == claims[1]["claim_id"]
     fence = {**target, "claim_id": claims[0]["claim_id"]}
-    assert dispatch_error(source, worker_b, POLICY, **fence) == "not_found"
-    assert source.ok(worker_a, POLL)["unconfirmed"][0]["claim_id"] == fence["claim_id"]
+    assert worker_b.error(POLICY, **fence) == "not_found"
+    assert worker_a.ok(POLL)["unconfirmed"][0]["claim_id"] == fence["claim_id"]
     service.switch(True)
-    assert source.ok(worker_a, POLICY, **fence) == {"allowed": False}
-    assert source.ok(worker_a, POLICY, operation="first_prompt", **fence) == {"allowed": False}
-    assert source.ok(worker_a, POLL)["unconfirmed"]
-    assert (
-        dispatch_error(source, worker_a, RECEIPT, outcome="not_started", **fence)
-        == "invalid_arguments"
-    )
-    assert source.ok(worker_a, RECEIPT, outcome="unknown", **fence)["status"] == "claimed"
+    assert worker_a.ok(POLICY, **fence) == {"allowed": False}
+    assert worker_a.ok(POLICY, operation="first_prompt", **fence) == {"allowed": False}
+    assert worker_a.ok(POLL)["unconfirmed"]
+    assert worker_a.error(RECEIPT, outcome="not_started", **fence) == "invalid_arguments"
+    assert worker_a.ok(RECEIPT, outcome="unknown", **fence)["status"] == "claimed"
     service.switch(False)
-    assert source.ok(worker_a, POLICY, operation="first_prompt", **fence) == {"allowed": False}
+    assert worker_a.ok(POLICY, operation="first_prompt", **fence) == {"allowed": False}
     assert (
-        source.ok(worker_a, RECEIPT, outcome="not_started", reason="launch_failed", **fence)[
-            "status"
-        ]
+        worker_a.ok(RECEIPT, outcome="not_started", reason="launch_failed", **fence)["status"]
         == "released"
     )
     checkin(source.net, a, free=1)
-    assert source.ok(worker_b, POLL)["offers"] == [{"id": row["id"], "repository": REPO}]
-    reclaimed = source.ok(worker_b, CLAIM, **target)
+    assert worker_b.ok(POLL)["offers"] == [{"id": row["id"], "repository": REPO}]
+    reclaimed = worker_b.ok(CLAIM, **target)
     assert reclaimed["claim_id"] != fence["claim_id"]
-    assert dispatch_error(source, worker_a, RECEIPT, outcome="unknown", **fence) == "not_found"
+    assert worker_a.error(RECEIPT, outcome="unknown", **fence) == "not_found"
     assert reclaimed["workstation_id"] == b["workstation_id"]
 
 
+def original_session(claim, session, runner):
+    return {
+        "assignment_id": claim["id"],
+        "claim_id": claim["claim_id"],
+        "session_id": session,
+        "registration_sub": runner.sub,
+        "registration_owner": runner.owner,
+    }
+
+
 def test_mcp_first_prompt_original_registration_and_receipt(dispatch_mcp):
-    source, service, a, _, worker, _, bind = dispatch_mcp
-    claim = source.ok(worker, CLAIM, assignment_id=queue(service)["id"])
+    source, service, a, _, worker, _ = dispatch_mcp
+    claim = worker.ok(CLAIM, assignment_id=queue(service)["id"])
     fence = {"assignment_id": claim["id"], "claim_id": claim["claim_id"]}
     first_prompt = {**fence, "operation": "first_prompt"}
     session = "original-session"
     runner = Actor("agent", "original-runner", owner=OWNER)
-    proof = OriginalTicketSession(
-        claim["id"], claim["claim_id"], session, session_principal(runner)
-    )
+    proof = original_session(claim, session, runner)
 
-    assert source.ok(worker, POLICY, **first_prompt) == {"allowed": True}
+    assert worker.ok(POLICY, **first_prompt) == {"allowed": True}
+    assert replace(worker, original=proof).ok(POLICY, **first_prompt) == {"allowed": False}
     assert (
-        dispatch_error(source, worker, RECEIPT, outcome="started", session_id=session, **fence)
+        worker.error(RECEIPT, outcome="started", session_id=session, **fence)
         == "registration_pending"
     )
-    source.net.register(
-        runner,
-        {
-            "session_id": session,
-            "repo": REPO,
-            "ticket": claim["ticket"],
-            "workstation_association": a["association"],
-        },
+    source.ok(
+        source.token("agent", runner.sub, owner=runner.owner),
+        "register_agent_session",
+        session_id=session,
+        repo=REPO,
+        ticket=claim["ticket"],
+        workstation_association=a["association"],
     )
-    assert source.ok(worker, POLICY, **fence) == {"allowed": False}
-    assert source.ok(worker, POLICY, **first_prompt) == {"allowed": False}
-    assert (
-        dispatch_error(source, worker, POLICY, session_id=session, **first_prompt)
-        == "invalid_arguments"
-    )
+    assert worker.ok(POLICY, **fence) == {"allowed": False}
+    assert worker.ok(POLICY, **first_prompt) == {"allowed": False}
+    assert worker.error(POLICY, session_id=session, **first_prompt) == "invalid_arguments"
     for invalid in (
-        replace(proof, assignment_id="0" * 32),
-        replace(proof, claim_id="0" * 32),
-        replace(
-            proof, registration_principal=session_principal(Actor("agent", "impostor", owner=OWNER))
-        ),
+        {**proof, "assignment_id": "0" * 32},
+        {**proof, "claim_id": "0" * 32},
+        {**proof, "registration_sub": "impostor"},
+        {**proof, "registration_owner": OTHER},
+        {**proof, "session_id": "another-session"},
     ):
-        bind(worker, a, invalid)
-        assert source.ok(worker, POLICY, **first_prompt) == {"allowed": False}
-    bind(worker, a, proof)
-    assert source.ok(worker, POLICY, **first_prompt) == {"allowed": True}
-    assert source.ok(worker, POLL)["unconfirmed"][0]["session_id"] == ""
+        assert replace(worker, original=invalid).ok(POLICY, **first_prompt) == {"allowed": False}
+    verified = replace(worker, original=proof)
+    assert (
+        verified.post(verified.sign(verified.claims(POLL, {})), call(POLL, {})).status_code == 403
+    )
+    assert verified.ok(POLICY, **first_prompt) == {"allowed": True}
+    assert worker.ok(POLL)["unconfirmed"][0]["session_id"] == ""
     receipt = {**fence, "outcome": "started", "session_id": session}
-    assert source.ok(worker, RECEIPT, **receipt)["status"] == "started"
-    assert source.ok(worker, RECEIPT, **receipt)["session_id"] == session
-    assert source.ok(worker, POLICY, **first_prompt) == {"allowed": True}
-    bind(worker, a, replace(proof, session_id="another-session"))
-    assert source.ok(worker, POLICY, **first_prompt) == {"allowed": False}
-    bind(worker, a, proof)
+    assert worker.ok(RECEIPT, **receipt)["status"] == "started"
+    assert worker.ok(RECEIPT, **receipt)["session_id"] == session
+    assert verified.ok(POLICY, **first_prompt) == {"allowed": True}
+    assert worker.ok(POLICY, **first_prompt) == {"allowed": False}
+    wrong_session = replace(worker, original={**proof, "session_id": "another-session"})
+    assert wrong_session.ok(POLICY, **first_prompt) == {"allowed": False}
 
     service.evidence.eligible = False
-    assert source.ok(worker, POLICY, **first_prompt) == {"allowed": False}
+    assert verified.ok(POLICY, **first_prompt) == {"allowed": False}
     service.evidence.eligible = True
     service.evidence.existing = PR
-    assert source.ok(worker, POLICY, **first_prompt) == {"allowed": False}
+    assert verified.ok(POLICY, **first_prompt) == {"allowed": False}
     service.evidence.existing = ""
     service.evidence.unavailable = True
-    assert dispatch_error(source, worker, POLICY, **first_prompt) == "evidence_unavailable"
+    assert verified.error(POLICY, **first_prompt) == "evidence_unavailable"
     service.evidence.unavailable = False
 
     authorize(service, a, enabled=False)
     authorize(service, a)
-    assert source.ok(worker, POLICY, **first_prompt) == {"allowed": False}
-    assert source.ok(worker, POLICY, operation="privileged_step", **fence) == {"allowed": False}
+    assert verified.ok(POLICY, **first_prompt) == {"allowed": False}
+    assert worker.ok(POLICY, operation="privileged_step", **fence) == {"allowed": False}
 
 
 @pytest.mark.parametrize("conflict", ["other_session", "original_pr", "renamed_pr"])
 def test_mcp_first_prompt_rechecks_conflicts_after_loading_evidence(
     dispatch_mcp, monkeypatch, conflict
 ):
-    source, service, a, _, worker, _, bind = dispatch_mcp
-    claim = source.ok(worker, CLAIM, assignment_id=queue(service)["id"])
+    source, service, a, _, worker, _ = dispatch_mcp
+    claim = worker.ok(CLAIM, assignment_id=queue(service)["id"])
     runner = Actor("agent", "original-runner", owner=OWNER)
     original_id = "original-session"
     registration = {
@@ -293,13 +441,7 @@ def test_mcp_first_prompt_rechecks_conflicts_after_loading_evidence(
         "workstation_association": a["association"],
     }
     source.net.register(runner, registration)
-    bind(
-        worker,
-        a,
-        OriginalTicketSession(
-            claim["id"], claim["claim_id"], original_id, session_principal(runner)
-        ),
-    )
+    worker = replace(worker, original=original_session(claim, original_id, runner))
     args = {
         "assignment_id": claim["id"],
         "claim_id": claim["claim_id"],
@@ -308,7 +450,7 @@ def test_mcp_first_prompt_rechecks_conflicts_after_loading_evidence(
     current = service.evidence.issue(claim["issue_id"], ORGANIZATION, TEAM)
     current.update(identifier="EX-99", url="https://linear.app/example/issue/EX-99")
     monkeypatch.setattr(service.evidence, "issue", lambda *args: current)
-    assert source.ok(worker, POLICY, **args) == {"allowed": True}
+    assert worker.ok(POLICY, **args) == {"allowed": True}
 
     def existing_pr(repo, issue):
         assert repo == REPO
@@ -328,35 +470,33 @@ def test_mcp_first_prompt_rechecks_conflicts_after_loading_evidence(
         return ""
 
     monkeypatch.setattr(service.evidence, "existing_pr", existing_pr)
-    assert source.ok(worker, POLICY, **args) == {"allowed": False}
+    assert worker.ok(POLICY, **args) == {"allowed": False}
 
 
 def test_mcp_progress_retries_wake_once_and_verify_ship(dispatch_mcp):
-    source, service, a, _, worker, _, _ = dispatch_mcp
-    claim = source.ok(worker, CLAIM, assignment_id=queue(service)["id"])
+    source, service, a, _, worker, _ = dispatch_mcp
+    claim = worker.ok(CLAIM, assignment_id=queue(service)["id"])
     fence = {"assignment_id": claim["id"], "claim_id": claim["claim_id"]}
     report = {**fence, "sequence": 1, "progress": 1, "pr_number": 12}
-    assert dispatch_error(source, worker, PROGRESS, state="working", **report) == "not_started"
+    assert worker.error(PROGRESS, state="working", **report) == "not_started"
     start(service, claim, a)
-    assert source.ok(worker, PROGRESS, state="working", **report)["pr"] == PR
+    assert worker.ok(PROGRESS, state="working", **report)["pr"] == PR
     source.clock.now += STALL_SECONDS
     checkin(source.net, a)
     start(service, claim, a)
     report["sequence"] = 2
-    source.ok(worker, PROGRESS, state="waiting_ci", **report)
-    source.ok(worker, PROGRESS, state="checks_failed", **report)  # Same sequence is a retry.
+    worker.ok(PROGRESS, state="waiting_ci", **report)
+    worker.ok(PROGRESS, state="checks_failed", **report)  # Same sequence is a retry.
     service.reconcile()
     assert messages(source.net) == []
     report["sequence"] = 3
-    source.ok(worker, PROGRESS, state="checks_failed", **report)
+    worker.ok(PROGRESS, state="checks_failed", **report)
     service.reconcile()
     service.reconcile()
     assert len(messages(source.net)) == 1
 
     report["sequence"] = 4
-    assert (
-        source.ok(worker, PROGRESS, state="shipped", merge_sha=SHA, **report)["status"] == "started"
-    )
+    assert worker.ok(PROGRESS, state="shipped", merge_sha=SHA, **report)["status"] == "started"
     service.evidence.pull_state = {"state": "closed", "merged": True, "merge_commit_sha": "b" * 40}
     service.reconcile()
     assert service.detail("session-1")["status"] == "started"

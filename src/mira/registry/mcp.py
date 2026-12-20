@@ -43,7 +43,12 @@ from mira.registry import (
     workstations,
 )
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
-from mira.registry.auth import AuthError, ReceiveOnlyToken, verify_header
+from mira.registry.auth import (
+    TICKET_DISPATCH_AUDIENCE,
+    AuthError,
+    ReceiveOnlyToken,
+    verify_mcp_header,
+)
 from mira.registry.db import SEARCH_SECONDS, DecisionSearchTimeout
 from mira.registry.decision_evidence import (
     CLAIM,
@@ -1391,7 +1396,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
 @router.post("/mcp")
 async def mcp_post(request: Request) -> Response:
     try:
-        actor, claims = verify_header(request.headers.get("authorization", ""))
+        actor, claims = verify_mcp_header(request.headers.get("authorization", ""))
     except ReceiveOnlyToken as exc:
         return JSONResponse({"error": str(exc)}, status_code=403)
     except AuthError as exc:
@@ -1404,6 +1409,12 @@ async def mcp_post(request: Request) -> Response:
         body = await request.json()
     except ValueError:
         return JSONResponse(_error(None, -32700, "parse error"), status_code=400)
+    if claims.get("aud") == TICKET_DISPATCH_AUDIENCE and not ticket_tools.matches_gateway_call(
+        body, actor, claims.get("gateway_proof")
+    ):
+        return JSONResponse(
+            {"error": "ticket dispatch token does not bind this call"}, status_code=403
+        )
     if isinstance(body, list):
         replies = [
             r for r in [await handle_message(m, actor, claims) for m in body] if r is not None

@@ -1,10 +1,13 @@
 """MCP transport for the workstation ticket dispatcher."""
 
+import hmac
+import re
 from typing import Literal
 
 from pydantic import Field, ValidationError
 
 from mira.registry import ticket_api
+from mira.registry.decision_evidence import canonical_sha256
 from mira.registry.model import Actor
 from mira.registry.ticket_api import Claim, Progress, Receipt, StrictBody
 from mira.registry.ticket_dispatch import TicketDispatch
@@ -49,6 +52,51 @@ TOOLS = [
     {"name": name, "description": description, "inputSchema": model.model_json_schema()}
     for name, (model, description) in _OPERATIONS.items()
 ]
+_PROOF_ID = re.compile(r"[0-9a-f]{32}")
+_ARGUMENT_DIGEST = re.compile(r"[0-9a-f]{64}")
+_PROOF_FIELDS = {"v", "jti", "tool", "args_sha256", "session"}
+
+
+def matches_gateway_call(message: object, actor: Actor, proof: object) -> bool:
+    """Check the signed call before /mcp can dispatch any JSON-RPC message."""
+    if (
+        not isinstance(message, dict)
+        or message.get("jsonrpc") != "2.0"
+        or message.get("method") != "tools/call"
+        or "id" not in message
+        or not isinstance(proof, dict)
+        or proof.keys() - _PROOF_FIELDS
+        or type(proof.get("v")) is not int
+        or proof["v"] != 1
+        or proof.get("session", "") != actor.session
+    ):
+        return False
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return False
+    name, args = params.get("name"), params.get("arguments")
+    proof_id, digest = proof.get("jti"), proof.get("args_sha256")
+    if (
+        not isinstance(name, str)
+        or name not in TOOL_NAMES
+        or name != proof.get("tool")
+        or not isinstance(args, dict)
+        or not isinstance(proof_id, str)
+        or not _PROOF_ID.fullmatch(proof_id)
+        or not isinstance(digest, str)
+        or not _ARGUMENT_DIGEST.fullmatch(digest)
+    ):
+        return False
+    binding = actor.ticket_dispatch
+    if not binding or (
+        binding.original_session
+        and (name != "check_ticket_dispatch_policy" or args.get("operation") != "first_prompt")
+    ):
+        return False
+    try:
+        return hmac.compare_digest(canonical_sha256(args), digest)
+    except UnicodeEncodeError:
+        return False
 
 
 def call_tool(name: str, args: object, actor: Actor) -> dict:
