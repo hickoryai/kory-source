@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
-from mira.registry import process_map, process_map_read
+from mira.registry import process_map, process_map_place, process_map_read
 from mira.registry.api import PresentedRoute, _access, _actor, _call, _reg
 
 # Presented like every registry route: a decision's wording reaches only those who may read it.
@@ -47,3 +47,46 @@ def job_detail(key: str, job_id: str, request: Request) -> dict:
     _actor(request)
     with _reg().work_reader() as reader:
         return _call(process_map_read.read_job, reader.db, key, job_id, _access(request))
+
+
+@router.get("/{key}/gaps")
+def gaps(key: str, request: Request) -> dict:
+    _actor(request)
+    with _reg().work_reader() as reader:
+        return _call(process_map_place.read_gaps, reader.db, key, _access(request))
+
+
+@router.post("/{key}/jobs/{job_id}/confirm")
+def confirm_job(key: str, job_id: str, request: Request) -> dict:
+    actor = _actor(request, admin=True)
+    return _call(process_map_place.confirm_job, _reg().db, key, job_id, actor.sub)
+
+
+class PlaceBody(BaseModel):
+    map: str
+    job: str | None = None
+    state: str
+    reason: str = ""
+
+
+work_router = APIRouter(
+    prefix="/api/registry/work", tags=["process map"], route_class=PresentedRoute
+)
+
+
+@work_router.put("/{work_id}/job")
+def place_work(work_id: str, body: PlaceBody, request: Request) -> dict:
+    actor = _actor(request)
+    reg = _reg()
+    return _call(
+        process_map_place.place_work,
+        reg.db,
+        reg,
+        work_id,
+        map_key=body.map,
+        job_id=body.job,
+        state=body.state,
+        reason=body.reason,
+        actor=actor,
+        access=_access(request),
+    )

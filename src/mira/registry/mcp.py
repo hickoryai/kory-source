@@ -37,6 +37,8 @@ from mira.registry import (
     compact_results,
     jev,
     mcp_limits,
+    process_map_place,
+    process_map_tools,
     search_rank,
     ticket_tools,
     tool_memory,
@@ -532,6 +534,7 @@ TOOLS = [
     *agent_network.TOOLS,
     *workstations.TOOLS,
     *ticket_tools.TOOLS,
+    *process_map_tools.TOOLS,
 ]
 
 
@@ -890,6 +893,9 @@ def _work_context(
     with reg.work_reader() as reader:
         work_id = args.get("work_id") or reader.work_by_ticket(str(args["ticket"]), access)["id"]
         payload = reader.work_context(work_id, access)
+        placed = process_map_place.ticket_jobs(reader.db, work_id, access)
+        if placed:
+            payload["map"] = placed
         if not present_work:
             return payload
         payload.update(freshness.for_context(reader, access))
@@ -940,6 +946,8 @@ async def _call_tool(
         )
     # Re-derived per call from current policy, so a removed member's old token stops working.
     access = context_for_actor(actor)
+    if name in process_map_tools.TOOL_NAMES:
+        return await asyncio.to_thread(process_map_tools.call_tool, reg, name, args, actor, access)
     if name == "ask_source_question":
         from mira.registry.questions import QuestionService
 
