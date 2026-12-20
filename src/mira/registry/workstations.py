@@ -475,6 +475,10 @@ class Workstations:
                     f"VALUES ({', '.join('?' * len(_W_COLUMNS))})",
                     tuple(record[c] for c in _W_COLUMNS),
                 )
+        return self.registration_response(workstation_id, name, person, secret)
+
+    @staticmethod
+    def registration_response(workstation_id: str, name: str, person: str, secret: str) -> dict:
         result = {
             "workstation_id": workstation_id,
             "name": name,
@@ -486,6 +490,19 @@ class Workstations:
         if secret:
             result["secret"] = secret
         return result
+
+    def rotate_credentials(self, row: dict) -> str:
+        """Rotate under the network write lock after recovery authorization."""
+        secret = secrets.token_urlsafe(32)
+        self._drop_connection(row)
+        self.db.execute(
+            "UPDATE registry_workstations SET secret_sha256 = ?, association_key = ?, "
+            "connection_id = '', "
+            "connected_at = 0, last_seen_at = 0, repositories_json = '[]', "
+            "capacity_free = -1, capacity_total = -1 WHERE id = ?",
+            (_sha(secret), secrets.token_urlsafe(32), row["id"]),
+        )
+        return secret
 
     def connect(self, actor: Actor, workstation_id: Any, secret: Any) -> dict:
         """Open the workstation's one live connection, replacing any older one."""
@@ -521,12 +538,14 @@ class Workstations:
             "awaiting_outcome": awaiting,
         }
 
-    def _drop_connection(self, row: dict, connection_id: str) -> None:
-        """Under the lock: expire what was bound to a connection that is gone."""
+    def _drop_connection(self, row: dict, connection_id: str | None = None) -> None:
+        """Under the lock: expire unclaimed requests for a revoked connection or box."""
+        clause = "" if connection_id is None else " AND connection_id = ?"
+        params = (row["id"],) if connection_id is None else (row["id"], connection_id)
         for raw in self.db.execute(
             f"SELECT {_R} FROM registry_workstation_starts WHERE workstation_id = ? "
-            "AND connection_id = ? AND status = 'pending'",
-            (row["id"], connection_id),
+            f"AND status = 'pending'{clause}",
+            params,
         ):
             self._finish(self._r(raw), "expired", code="disconnected", workstation=row)
 
@@ -546,7 +565,7 @@ class Workstations:
 
     def _current(self, workstation_id: str, connection_id: str) -> dict:
         row = self._get(workstation_id)
-        if row is None or row["connection_id"] != connection_id:
+        if row is None or not connection_id or row["connection_id"] != connection_id:
             raise ConnectionReplaced("this workstation connection was replaced by a newer one")
         return row
 
@@ -620,11 +639,13 @@ class Workstations:
             hashlib.sha256,
         ).hexdigest()
 
-    def verified_workstation(self, token: Any) -> str:
+    def verified_workstation(self, token: Any, *, current_id: str = "") -> str:
         """The workstation an association token was issued for, or ``""``.
 
         An expired, malformed or forged token names no workstation. A session
         that presents one still registers, as an unverified session.
+        During renewal a cached token for a recovered workstation can retain
+        an existing link to that same workstation while the agent refreshes it.
         """
         if not isinstance(token, str):
             return ""
@@ -632,12 +653,17 @@ class Workstations:
         if len(parts) != 4 or parts[0] != ASSOCIATION_PREFIX or not parts[2].isdigit():
             return ""
         expires = int(parts[2])
-        if expires <= self.clock():
-            return ""
         row = self._get(parts[1])
-        if row is None or not hmac.compare_digest(self._signature(row, expires), parts[3]):
+        if row is None:
             return ""
-        return row["id"]
+        if expires > self.clock() and hmac.compare_digest(self._signature(row, expires), parts[3]):
+            return row["id"]
+        if current_id == row["id"] and self.db.execute(
+            "SELECT 1 FROM registry_workstation_recovery_bindings WHERE workstation_id = ?",
+            (current_id,),
+        ):
+            return current_id
+        return ""
 
     def verified_launch(self, request_id: Any, workstation_id: str, session_id: str) -> str:
         """The start request a session says launched it, if that workstation claimed it."""
@@ -1039,7 +1065,7 @@ class Workstations:
             },
         }
 
-    def outcome(self, workstation_id: str, frame: dict) -> dict:
+    def outcome(self, workstation_id: str, connection_id: str, frame: dict) -> dict:
         """The workstation reports what happened to a request it claimed.
 
         The first outcome is kept; a repeat returns the stored one. It is
@@ -1061,6 +1087,7 @@ class Workstations:
         code = code or {"failed": "launch_failed", "partial": "message_failed"}.get(outcome, "")
         reason = _string(frame.get("reason"), "reason", MAX_REASON)
         with self.net._locked():
+            self._current(workstation_id, connection_id)
             request = self._get_request(request_id)
             if request is None or request["workstation_id"] != workstation_id:
                 raise RegistryError("no such start request for this workstation")

@@ -1,0 +1,52 @@
+# Workstation credential recovery
+
+A trusted gateway can recover a lost workstation secret using the original
+workstation ID. Before each request, the gateway authenticates the current
+owner, verifies organization membership, and verifies the machine's stable
+cloud identity. Source checks the signed identity against the current
+workstation owner and its own current account list.
+
+Set these values at runtime on each Source instance that accepts recovery.
+
+| Variable | Value |
+| --- | --- |
+| `REGISTRY_JWT_PUBLIC_KEY` | PEM public key for the gateway's RS256 signatures |
+| `REGISTRY_WORKSTATION_RECOVERY_ISSUER` | Expected `iss` string |
+| `REGISTRY_WORKSTATION_RECOVERY_ORG` | Expected `org` string |
+| `REGISTRY_WORKSTATION_RECOVERY_INSTANCE` | Expected `instance` string for this Source instance |
+
+Send an HTTPS POST with a fresh `Authorization: Bearer <JWT>` for each step.
+Include exactly these claims.
+
+| Claim | Type and value |
+| --- | --- |
+| `aud` | String `kory-source:workstation-recovery` |
+| `iss`, `org`, `instance` | Strings matching the Source configuration |
+| `sub`, `owner` | Stable gateway user subject and the person's Source sign-in identity, both strings |
+| `workstation_id` | Original full workstation ID, a string |
+| `machine` | Stable machine identifier string in the form `gce/project/zone/instanceId`, with a decimal numeric instance ID |
+| `purpose` | String `challenge` or `complete` matching the route |
+| `jti` | Unique string per assertion, across both steps |
+| `iat`, `exp` | Integer Unix seconds with a positive lifetime of at most 60 seconds |
+| `challenge` | Exact challenge string from Source, included on completion only |
+
+1. POST `/mcp/workstation-recovery/challenge` with JSON containing
+   `workstation_id`. Source returns a `challenge` string and an integer
+   `expires_at` in Unix seconds.
+2. POST `/mcp/workstation-recovery/complete` with JSON containing
+   `workstation_id` and `challenge`. Use the same signed identity and
+   machine. Source returns the registration fields `workstation_id`, `name`,
+   `owner`, `checkin_interval_seconds`, `inactive_after_seconds`,
+   `stream_path`, and the new `secret`.
+
+Successful completion binds the verified machine to this workstation if
+unbound, rotates the secret and association signing key, and revokes the old
+connection and its offers. The original workstation record and its persisted
+session links are retained. Reconnect with the new secret and check in again.
+The new connection can reconcile starts already claimed before recovery.
+
+Keep assertions, challenges, and secrets out of logs and URLs. Source sends
+responses with `Cache-Control: no-store`. If the completion response is lost,
+start again from the challenge step using fresh assertions. The successful
+operation consumes its challenge and invalidates any competing challenges for
+the same workstation.

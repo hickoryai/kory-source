@@ -1,0 +1,330 @@
+"""Gateway-only recovery of a registered workstation with synthetic identities."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives import serialization
+from starlette.websockets import WebSocketDisconnect
+
+from mira.registry import set_registry
+from mira.registry.agent_network import AgentNetwork
+from mira.registry.db import RegistryDB
+from mira.registry.model import Actor
+from mira.registry.workstations import ConnectionReplaced, Workstations
+from tests import test_workstations
+from tests.test_agent_network import register
+from tests.test_workstations import (
+    OTHER,
+    OWNER,
+    box_token,
+    checkin,
+    claim,
+    directory,
+    open_box,
+    ready,
+    register_box,
+    register_err,
+    start_status,
+    submit,
+)
+
+PATH = "/mcp/workstation-recovery"
+MACHINE = "gce/example-project/example-zone/12345"
+OTHER_MACHINE = "gce/example-project/example-zone/12346"
+AUDIENCE = "kory-source:workstation-recovery"
+
+source = test_workstations.source
+people = test_workstations.people
+fast_stream = test_workstations.fast_stream
+gateway_key = test_workstations.gateway_key
+
+
+@pytest.fixture
+def gateway(gateway_key, monkeypatch):
+    monkeypatch.setenv(
+        "REGISTRY_JWT_PUBLIC_KEY",
+        gateway_key.public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        .decode(),
+    )
+    monkeypatch.setenv("REGISTRY_WORKSTATION_RECOVERY_ISSUER", "https://gateway.example.com")
+    monkeypatch.setenv("REGISTRY_WORKSTATION_RECOVERY_ORG", "example-org")
+    monkeypatch.setenv("REGISTRY_WORKSTATION_RECOVERY_INSTANCE", "example-source")
+
+    def issue(box, purpose, /, *, challenge="", **overrides):
+        now = int(time.time())
+        claims = {
+            "aud": AUDIENCE,
+            "iss": "https://gateway.example.com",
+            "org": "example-org",
+            "instance": "example-source",
+            "sub": "gateway-user-1",
+            "owner": OWNER,
+            "workstation_id": box["workstation_id"],
+            "machine": MACHINE,
+            "purpose": purpose,
+            "jti": uuid.uuid4().hex,
+            "iat": now,
+            "exp": now + 60,
+        }
+        if challenge:
+            claims["challenge"] = challenge
+        return jwt.encode({**claims, **overrides}, gateway_key, algorithm="RS256")
+
+    return issue
+
+
+def call(src, box, purpose, bearer, **body):
+    return src.client.post(
+        f"{PATH}/{purpose}",
+        headers={"Authorization": f"Bearer {bearer}"},
+        json={"workstation_id": box["workstation_id"], **body},
+    )
+
+
+def challenge(src, box, gateway, **overrides):
+    reply = call(src, box, "challenge", gateway(box, "challenge", **overrides))
+    assert reply.status_code == 200
+    assert reply.headers["Cache-Control"] == "no-store"
+    assert set(reply.json()) == {"challenge", "expires_at"}
+    assert type(reply.json()["expires_at"]) is int
+    return reply.json()["challenge"]
+
+
+def complete(src, box, gateway, nonce, **overrides):
+    return call(
+        src,
+        box,
+        "complete",
+        gateway(box, "complete", challenge=nonce, **overrides),
+        challenge=nonce,
+    )
+
+
+def links(browser, workstation_id):
+    data = directory(browser)
+    rows = [box for box in data["workstations"] if box["id"] == workstation_id]
+    assert len(rows) == 1
+    return rows[0]["owner"], sorted(
+        item["id"] for item in data["items"] if item["workstation_id"] == workstation_id
+    )
+
+
+def test_recovery_preserves_identity_and_fences_the_old_stream(source, people, gateway, caplog):
+    token = box_token(source)
+    box = register_box(source, token)
+    twin = register_box(source, token)
+    wid = box["workstation_id"]
+    browser = people["owner"]
+    with open_box(source, token, box) as old:
+        connection = ready(old)
+        association = checkin(old, capacity={"free": 2, "total": 2})["association"]["token"]
+        agent = register(
+            source, token, session_id="example-session", workstation_association=association
+        )
+        assert agent["workstation_id"] == wid
+        before = links(browser, wid)
+        assert before == (OWNER, [agent["session_id"]])
+        claimed = submit(browser, box, request_id="claimed").json()["id"]
+        assert claim(old, claimed)["ok"]
+        pending = submit(browser, box, request_id="pending").json()["id"]
+
+        nonce = challenge(source, box, gateway)
+        response = complete(source, box, gateway, nonce)
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        recovered = response.json()
+        assert {**recovered, "secret": box["secret"]} == box
+        assert recovered["secret"] != box["secret"]
+        with pytest.raises(ConnectionReplaced):
+            source.net.workstations.outcome(
+                wid, connection["connection_id"], {"request_id": claimed, "outcome": "failed"}
+            )
+        with pytest.raises(WebSocketDisconnect) as closed:
+            while True:
+                old.receive_json()
+        assert closed.value.code == 4409
+
+    after = {entry["id"]: entry for entry in directory(browser)["workstations"]}
+    assert set(after) == {wid, twin["workstation_id"]}
+    assert not after[wid]["connected"] and not after[wid]["repositories"]
+    assert after[wid]["capacity"] is None
+    assert start_status(browser, pending).json()["status"] == "expired"
+    assert start_status(browser, claimed).json()["status"] == "claimed"
+    assert source.net.workstations.verified_workstation(association) == ""
+    renewed = source.ok(
+        token,
+        "renew_agent_session",
+        session_id=agent["session_id"],
+        lease=agent["lease"],
+        workstation_association=association,
+    )
+    assert renewed["workstation_id"] == wid
+    assert not register(
+        source, token, session_id="unlinked-session", workstation_association=association
+    )["workstation_id"]
+    assert (
+        register_err(source, token, name=box["name"], workstation_id=wid, secret=box["secret"])
+        == "unknown workstation or wrong secret"
+    )
+    with open_box(source, token, box) as old_secret:
+        assert old_secret.receive_json()["type"] == "error"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            old_secret.receive_json()
+        assert closed.value.code == 4403
+    with open_box(source, token, recovered) as reconnected:
+        assert ready(reconnected)["awaiting_outcome"] == [claimed]
+        checkin(reconnected)
+        assert links(browser, wid) == before
+        reconnected.send_json({"type": "outcome", "request_id": claimed, "outcome": "failed"})
+        assert reconnected.receive_json()["status"] == "failed"
+    assert register_box(source, token, workstation_id=wid, secret=recovered["secret"]) == {
+        key: value for key, value in recovered.items() if key != "secret"
+    }
+    assert all(
+        value not in caplog.text for value in (nonce, box["secret"], recovered["secret"], MACHINE)
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"aud": "kory-source:workstation-stream"},
+        {"aud": [AUDIENCE]},
+        {"iss": "https://other.example.com"},
+        {"org": "other-org"},
+        {"instance": "other-source"},
+        {"purpose": "complete"},
+        {"workstation_id": "w-" + "0" * 32},
+        {"machine": "devbox"},
+        {"jti": 123},
+        {"iat": 0},
+        {"exp": 0},
+        {"member": True},
+    ],
+)
+def test_recovery_rejects_wrong_claims(source, gateway, overrides):
+    box = register_box(source, box_token(source))
+    bearer = gateway(box, "challenge", **overrides)
+    reply = call(source, box, "challenge", bearer)
+    assert reply.status_code == 401
+    assert reply.json() == {"error": "invalid recovery assertion"}
+    assert bearer not in reply.text
+
+
+def test_recovery_rejects_other_grants_and_is_opt_in(source, people, gateway, monkeypatch):
+    box = register_box(source, box_token(source))
+    claims = jwt.decode(gateway(box, "challenge"), options={"verify_signature": False})
+    for bearer in (
+        box_token(source),
+        source.token("human", "admin"),
+        source.token("agent", "ci", owner=OWNER, repos=["example/service"]),
+        jwt.encode(claims, source.secret, algorithm="HS256"),
+    ):
+        assert call(source, box, "challenge", bearer).status_code == 401
+    assert (
+        people["admin"]
+        .post(f"{PATH}/challenge", json={"workstation_id": box["workstation_id"]})
+        .status_code
+        == 401
+    )
+    bad = call(source, box, "complete", gateway(box, "challenge"), challenge="redact-this")
+    assert bad.status_code == 400
+    assert "redact-this" not in bad.text
+    recovery = gateway(box, "challenge")
+    with pytest.raises(WebSocketDisconnect), open_box(source, recovery, box):
+        pass
+    assert (
+        source.client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {recovery}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        ).status_code
+        == 401
+    )
+    monkeypatch.delenv("REGISTRY_WORKSTATION_RECOVERY_INSTANCE")
+    assert call(source, box, "challenge", recovery).status_code == 401
+
+
+def test_owner_machine_target_and_membership_are_rechecked(source, people, gateway):
+    token = box_token(source)
+    box = register_box(source, token)
+    twin = register_box(source, token)
+    assert call(source, box, "challenge", gateway(box, "challenge", owner=OTHER)).status_code == 403
+    nonce = challenge(source, box, gateway)
+    assert complete(source, twin, gateway, nonce).status_code == 403
+    assert complete(source, box, gateway, nonce, sub="different-user").status_code == 403
+    assert complete(source, box, gateway, nonce, machine=OTHER_MACHINE).status_code == 403
+    source.members.remove(OWNER)
+    assert complete(source, box, gateway, nonce).status_code == 403
+    source.members.add(OWNER)
+    assert complete(source, box, gateway, nonce).status_code == 200
+    assert call(source, twin, "challenge", gateway(twin, "challenge")).status_code == 403
+    assert (
+        call(source, box, "challenge", gateway(box, "challenge", machine=OTHER_MACHINE)).status_code
+        == 403
+    )
+    assert complete(source, box, gateway, challenge(source, box, gateway)).status_code == 200
+
+
+def test_challenge_and_replay_state_survive_restart(source, people, gateway, tmp_path):
+    box = register_box(source, box_token(source))
+    assertion = gateway(box, "challenge")
+    reply = call(source, box, "challenge", assertion)
+    assert reply.status_code == 200
+    nonce = reply.json()["challenge"]
+    restarted_db = RegistryDB(path=str(tmp_path / "a" / "registry.db"))
+    original = source.reg._agent_network
+    try:
+        source.reg._agent_network = AgentNetwork(restarted_db, members=source.net.members)
+        set_registry(source.reg)
+        assert call(source, box, "challenge", assertion).status_code == 403
+        completion = gateway(box, "complete", challenge=nonce)
+        assert call(source, box, "complete", completion, challenge=nonce).status_code == 200
+        assert call(source, box, "complete", completion, challenge=nonce).status_code == 403
+        assert complete(source, box, gateway, nonce).status_code == 403
+    finally:
+        source.reg._agent_network = original
+        restarted_db.close()
+
+
+def test_concurrent_completions_only_rotate_once(source, people, gateway):
+    box = register_box(source, box_token(source))
+    nonces = [challenge(source, box, gateway) for _ in range(2)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda nonce: complete(source, box, gateway, nonce), nonces))
+    assert sorted(reply.status_code for reply in responses) == [200, 403]
+
+
+def test_expired_challenge_cannot_rotate_credentials(source, people, gateway):
+    box = register_box(source, box_token(source))
+    nonce = challenge(source, box, gateway)
+    source.net.db.execute("UPDATE registry_workstation_recovery_challenges SET expires_at = 0")
+    assert complete(source, box, gateway, nonce).status_code == 403
+    assert complete(source, box, gateway, challenge(source, box, gateway)).status_code == 200
+
+
+def test_failed_rotation_rolls_back_every_change(source, people, gateway, monkeypatch):
+    token = box_token(source)
+    box = register_box(source, token)
+    nonce = challenge(source, box, gateway)
+    assertion = gateway(box, "complete", challenge=nonce)
+    rotate = Workstations.rotate_credentials
+
+    def fail(service, row):
+        rotate(service, row)
+        raise RuntimeError("synthetic failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Workstations, "rotate_credentials", fail)
+        with pytest.raises(RuntimeError, match="synthetic failure"):
+            call(source, box, "complete", assertion, challenge=nonce)
+        actor = Actor(kind="human", sub=OWNER)
+        connection = source.net.workstations.connect(actor, box["workstation_id"], box["secret"])
+        assert connection["workstation_id"] == box["workstation_id"]
+    assert call(source, box, "complete", assertion, challenge=nonce).status_code == 200

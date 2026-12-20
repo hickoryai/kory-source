@@ -1196,12 +1196,13 @@ def test_short_prompt_inside_a_larger_word_does_not_block_a_failure(source, peop
     tok = box_token(source)
     box = register_box(source, tok)
     with open_box(source, tok, box) as ws:
-        ready(ws)
+        connection = ready(ws)
         checkin(ws)
         rid = submit(people["owner"], box, message="To").json()["id"]
         assert claim(ws, rid)["ok"]
         source.net.workstations.outcome(
             box["workstation_id"],
+            connection["connection_id"],
             {"request_id": rid, "outcome": "failed", "reason": "repository unavailable"},
         )
         stored = start_status(people["owner"], rid).json()
