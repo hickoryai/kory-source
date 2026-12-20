@@ -1,25 +1,11 @@
 import {
-  Activity,
-  Anchor,
-  Bot,
-  BookOpen,
   ChevronRight,
   ChevronsUpDown,
-  Database,
-  GitFork,
   KeyRound,
-  Gavel,
-  KanbanSquare,
-  Landmark,
-  LayoutDashboard,
   LogOut,
   Moon,
-  Package,
   Settings,
-  ShieldAlert,
   Sun,
-  Users,
-  Users2,
 } from "lucide-react"
 import { useEffect, useState } from "react"
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router"
@@ -29,6 +15,13 @@ import { api } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { workKeyLabel } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
+
+import {
+  dashboardItem,
+  isDetailPath,
+  navGroups,
+  type NavItem,
+} from "./nav"
 
 const API_BASE = import.meta.env.VITE_API_URL || ""
 
@@ -72,23 +65,6 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar"
 import { UserAvatar } from "@/components/ui/user-avatar"
-
-const navItems = [
-  { to: "/", icon: LayoutDashboard, label: "Dashboard" },
-  { to: "/activity", icon: Activity, label: "Activity" },
-  { to: "/work", icon: KanbanSquare, label: "Work" },
-  { to: "/decisions", icon: Gavel, label: "Decisions" },
-  { to: "/repos", icon: Database, label: "Repositories" },
-  { to: "/contributors", icon: Users2, label: "Reviewers", adminOnly: true },
-  { to: "/packages", icon: Package, label: "Packages" },
-  { to: "/vulnerabilities", icon: ShieldAlert, label: "Vulnerabilities" },
-  { to: "/relationships", icon: GitFork, label: "Relationships" },
-  { to: "/anchors", icon: Anchor, label: "Anchors" },
-  { to: "/registry", icon: Landmark, label: "Registry" },
-  { to: "/rules", icon: BookOpen, label: "Rules" },
-  { to: "/users", icon: Users, label: "Users", adminOnly: true },
-  { to: "/agents", icon: Bot, label: "Agents" },
-]
 
 // Settings is rendered as a collapsible group with these children rather than
 // a flat nav item. Members see only their own Agent Settings.
@@ -210,14 +186,30 @@ function AppBreadcrumb() {
   )
 }
 
+function NavEntry({ item, className }: { item: NavItem; className: string }) {
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton asChild tooltip={item.label} className={className}>
+        <NavLink to={item.to} end={item.to === "/"}>
+          <item.icon />
+          <span>{item.label}</span>
+        </NavLink>
+      </SidebarMenuButton>
+    </SidebarMenuItem>
+  )
+}
+
 export function DashboardLayout() {
   const { user } = useAuth()
   const location = useLocation()
   const onSettings = location.pathname.startsWith("/settings")
 
-  const visibleNav = navItems.filter(
-    (item) => !("adminOnly" in item && item.adminOnly) || user?.is_admin
-  )
+  const groups = navGroups
+    .map((g) => ({
+      ...g,
+      items: g.items.filter((item) => !item.adminOnly || user?.is_admin),
+    }))
+    .filter((g) => g.items.length > 0 || (g.label === "Admin" && user))
 
   // Active styling keys off aria-current, which NavLink sets on the active
   // link — single source of truth, no parallel route-matching here.
@@ -269,35 +261,30 @@ export function DashboardLayout() {
               </SidebarMenuButton>
             </SidebarMenuItem>
           </SidebarMenu>
+          <SidebarTrigger className="hidden self-end md:inline-flex group-data-[collapsible=icon]:self-center" />
         </SidebarHeader>
 
         <SidebarContent>
           <SidebarGroup>
-            <SidebarGroupLabel>Navigation</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu>
-                {visibleNav.map((item) => (
-                  // Active state is driven entirely by NavLink: it sets
-                  // aria-current="page" on the active link (with the same
-                  // prefix matching `end` controls), so styling off
-                  // aria-current keeps a single source of truth instead of
-                  // recomputing the match here.
-                  <SidebarMenuItem key={item.to}>
-                    <SidebarMenuButton
-                      asChild
-                      tooltip={item.label}
-                      className={navActive}
-                    >
-                      <NavLink to={item.to} end={item.to === "/"}>
-                        <item.icon />
-                        <span>{item.label}</span>
-                      </NavLink>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                ))}
-
-                {user && (
-                  <Collapsible
+                <NavEntry item={dashboardItem} className={navActive} />
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+          {groups.map((group) => (
+            <SidebarGroup key={group.label}>
+              <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  {group.items.map((item) => (
+                    // Active state is driven entirely by NavLink: it sets
+                    // aria-current="page" on the active link, so styling off
+                    // aria-current keeps a single source of truth.
+                    <NavEntry key={item.to} item={item} className={navActive} />
+                  ))}
+                  {group.label === "Admin" && user && (
+                                  <Collapsible
                     asChild
                     defaultOpen={onSettings}
                     className="group/collapsible"
@@ -330,10 +317,11 @@ export function DashboardLayout() {
                       </CollapsibleContent>
                     </SidebarMenuItem>
                   </Collapsible>
-                )}
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
+                  )}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          ))}
         </SidebarContent>
 
         <SidebarFooter>
@@ -346,11 +334,16 @@ export function DashboardLayout() {
       </Sidebar>
 
       <SidebarInset className="min-w-0">
-        <header className="flex h-12 shrink-0 items-center gap-2 border-b px-4">
-          <SidebarTrigger className="-ml-1" />
-          <AppBreadcrumb />
+        <header className="flex h-11 shrink-0 items-center px-2 md:hidden">
+          <SidebarTrigger />
+          <span className="ml-2 text-sm font-semibold">Kory Source</span>
         </header>
         <main className="flex-1 overflow-auto">
+          {isDetailPath(location.pathname) && (
+            <div className="px-4 pt-4 text-xs">
+              <AppBreadcrumb />
+            </div>
+          )}
           <Outlet />
         </main>
       </SidebarInset>

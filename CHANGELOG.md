@@ -208,6 +208,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Glass look and grouped menu.** New light and dark color tokens, a ground
+  behind the dashboard, and a frosted sidebar. The top bar is gone: pages keep
+  their own headings, detail pages show a breadcrumb row above the heading, the
+  sidebar collapse control moved into the sidebar header, and phones keep one
+  slim row with the menu button. The menu is grouped into Plan, Build, Code and
+  Admin, with Dashboard alone above them. Card, button, field, sheet and dialog
+  surfaces read the new tokens, and text pairs were checked for contrast in
+  both themes.
+
 - **Dashboard rules are read-only.** Creating, editing, toggling or deleting
   global rules, repository rules or repository review context returns `410
   Gone`. Active ones keep applying until the repository's Git rules contain a
