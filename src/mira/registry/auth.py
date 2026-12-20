@@ -12,7 +12,9 @@ the agent receive stream (``agent_stream.py``) and nothing else. Verification
 refuses it unless the caller passes ``allow_receive_only=True``, so an endpoint
 accepts it only by opting in. A workstation stream token has its own
 audience and a signed workstation ID. Only the workstation stream verifier
-accepts that audience. Ordinary tokens omit ``aud``.
+accepts that audience. A ticket dispatch token is RS256, names a live
+workstation connection, and is accepted only by the MCP verifier for a
+single bound call. Ordinary tokens omit ``aud``.
 
 ``mint_token`` signs a token that ``verify_token`` accepts, for deployments
 without a gateway that issues them (see ``docs/mcp-standalone.md``).
@@ -23,8 +25,10 @@ from __future__ import annotations
 import os
 import re
 import time
+from dataclasses import replace
 
-from mira.registry.model import Actor
+from mira.registry.agent_network import session_principal
+from mira.registry.model import Actor, OriginalTicketSession, TicketDispatchBinding
 
 
 class AuthError(Exception):
@@ -39,7 +43,10 @@ class ReceiveOnlyToken(AuthError):
 STREAM_AUDIENCE = "kory-source:agent-stream"
 RECEIVE_ONLY_REFUSED = "this token can only receive messages on the agent stream"
 WORKSTATION_STREAM_AUDIENCE = "kory-source:workstation-stream"
+TICKET_DISPATCH_AUDIENCE = "kory-source:ticket-dispatch"
 _WORKSTATION_ID = re.compile(r"w-[0-9a-f]{32}")
+_CONNECTION_ID = re.compile(r"c-[0-9a-f]{32}")
+_FENCE_ID = re.compile(r"[0-9a-f]{32}")
 _WORKSTATION_STREAM_CLAIMS = {
     "aud",
     "workstation",
@@ -51,6 +58,12 @@ _WORKSTATION_STREAM_CLAIMS = {
     "iat",
     "nbf",
     "exp",
+}
+_TICKET_DISPATCH_CLAIMS = _WORKSTATION_STREAM_CLAIMS | {
+    "connection_id",
+    "gateway_proof",
+    "original_session",
+    "session",
 }
 
 
@@ -68,7 +81,10 @@ def verify_token(token: str, *, allow_receive_only: bool = False) -> tuple[Actor
 
     A receive-only token raises ``ReceiveOnlyToken`` unless ``allow_receive_only``.
     """
-    claims = _verified_claims(token)
+    return _verify_ordinary_claims(_verified_claims(token), allow_receive_only=allow_receive_only)
+
+
+def _verify_ordinary_claims(claims: dict, *, allow_receive_only: bool) -> tuple[Actor, dict]:
     if "aud" in claims and not is_receive_only(claims):
         raise AuthError("invalid token: Invalid audience")
     actor = _actor_from_claims(claims)
@@ -96,7 +112,7 @@ def _verified_claims(token: str) -> dict:
         raise AuthError(f"token algorithm {alg!r} is not accepted")
     try:
         # Each verifier checks its own audience before accepting the claims.
-        return jwt.decode(
+        claims = jwt.decode(
             token,
             key,
             algorithms=[alg],
@@ -104,6 +120,9 @@ def _verified_claims(token: str) -> dict:
         )
     except (jwt.PyJWTError, TypeError, OverflowError) as exc:
         raise AuthError(f"invalid token: {exc}") from None
+    if claims.get("aud") == TICKET_DISPATCH_AUDIENCE and alg != "RS256":
+        raise AuthError("ticket dispatch requires an RS256 gateway token")
+    return claims
 
 
 def _actor_from_claims(claims: dict) -> Actor:
@@ -144,6 +163,58 @@ def actor_from_header(authorization: str) -> Actor:
 
 def verify_header(authorization: str, *, allow_receive_only: bool = False) -> tuple[Actor, dict]:
     return verify_token(_bearer_token(authorization), allow_receive_only=allow_receive_only)
+
+
+def verify_mcp_header(authorization: str) -> tuple[Actor, dict]:
+    """Verify a registry bearer for /mcp. Dispatch still requires a matching call."""
+    claims = _verified_claims(_bearer_token(authorization))
+    if claims.get("aud") != TICKET_DISPATCH_AUDIENCE:
+        return _verify_ordinary_claims(claims, allow_receive_only=False)
+    if claims.keys() - _TICKET_DISPATCH_CLAIMS:
+        raise AuthError("unexpected claims in ticket dispatch token")
+    issued, expires = claims.get("iat"), claims["exp"]
+    if type(issued) is not int or type(expires) is not int or not 0 < expires - issued <= 300:
+        raise AuthError("ticket dispatch token lifetime must be at most five minutes")
+    actor = _actor_from_claims(claims)
+    if actor.kind != "agent" or not actor.owner or not _optional_claim(claims, "model"):
+        raise AuthError("ticket dispatch token must name an agent, model and owner")
+    workstation_id = _bound_id(claims, "workstation", _WORKSTATION_ID)
+    connection_id = _bound_id(claims, "connection_id", _CONNECTION_ID)
+    original = (
+        _original_ticket_session(claims["original_session"])
+        if "original_session" in claims
+        else None
+    )
+    binding = TicketDispatchBinding(workstation_id, connection_id, original)
+    return replace(actor, ticket_dispatch=binding), claims
+
+
+def _bound_id(claims: dict, name: str, pattern: re.Pattern[str]) -> str:
+    value = claims.get(name)
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise AuthError(f"invalid {name} in ticket dispatch token")
+    return value
+
+
+def _original_ticket_session(value: object) -> OriginalTicketSession:
+    if not isinstance(value, dict) or value.keys() != {
+        "assignment_id",
+        "claim_id",
+        "session_id",
+        "registration_sub",
+        "registration_owner",
+    }:
+        raise AuthError("invalid original_session in ticket dispatch token")
+    assignment = _bound_id(value, "assignment_id", _FENCE_ID)
+    claim = _bound_id(value, "claim_id", _FENCE_ID)
+    session = _optional_claim(value, "session_id")
+    sub = _optional_claim(value, "registration_sub")
+    owner = _optional_claim(value, "registration_owner")
+    if not (session and sub and owner):
+        raise AuthError("original_session must name a session and its registering agent and owner")
+    return OriginalTicketSession(
+        assignment, claim, session, session_principal(Actor("agent", sub, owner=owner))
+    )
 
 
 def verify_workstation_header(authorization: str, workstation_id: str) -> tuple[Actor, dict]:
