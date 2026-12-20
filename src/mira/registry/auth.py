@@ -116,12 +116,16 @@ def _actor_from_claims(claims: dict) -> Actor:
     sub = str(claims["sub"]).strip()
     if not sub:
         raise AuthError("token sub is empty")
-    facts = {name: _optional_claim(claims, name) for name in AGENT_FACT_CLAIMS}
-    return Actor(kind=kind, sub=sub, model=model, **facts)
+    return Actor(
+        kind=kind,
+        sub=sub,
+        model=model,
+        owner=_optional_claim(claims, "owner"),
+        client=_optional_claim(claims, "client"),
+        session=_optional_claim(claims, "session"),
+    )
 
 
-# Optional claims naming whose agent made a call, where it ran, and its session.
-AGENT_FACT_CLAIMS = ("owner", "client", "session")
 _MAX_FACT = 200
 
 

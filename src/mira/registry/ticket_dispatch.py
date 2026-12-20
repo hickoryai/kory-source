@@ -298,7 +298,16 @@ class TicketDispatch:
             for entry in json.loads(box["repositories_json"])
         )
 
-    def _local_work(self, repo: str, issue_id: str, ticket: str, url: str) -> tuple[str, int]:
+    def _local_work(
+        self,
+        repo: str,
+        issue_id: str,
+        ticket: str,
+        url: str,
+        *,
+        original_session: str = "",
+        include_inactive: bool = False,
+    ) -> tuple[str, int]:
         """Read the registry again under the claim lock, including delayed sessions."""
         sessions = self.db.execute(
             "SELECT id, pr, status, expires_at FROM registry_agent_sessions "
@@ -309,7 +318,9 @@ class TicketDispatch:
         )
         now = self.net.clock()
         for session_id, link, status, deadline in sessions:
-            if status == "live" and deadline > now:
+            if session_id != original_session and (
+                include_inactive or (status == "live" and deadline > now)
+            ):
                 return session_id, pr_number(repo, link)
         for _, link, _, _ in sessions:
             if number := pr_number(repo, link):
@@ -322,15 +333,34 @@ class TicketDispatch:
         )
         return "", next((number for (pr,) in decisions if (number := pr_number(repo, pr))), 0)
 
-    def _assignment_local_work(self, row: dict, issue: dict | None) -> tuple[str, int]:
+    def _assignment_local_work(
+        self,
+        row: dict,
+        issue: dict | None,
+        *,
+        original_session: str = "",
+        include_inactive: bool = False,
+    ) -> tuple[str, int]:
         repo, issue_id = row["repository"], row["issue_id"]
         saved = row["ticket"], row["ticket_url"]
-        session, number = self._local_work(repo, issue_id, *saved)
+        session, number = self._local_work(
+            repo,
+            issue_id,
+            *saved,
+            original_session=original_session,
+            include_inactive=include_inactive,
+        )
         if session or not issue:
             return session, number
         current = issue["identifier"], issue["url"]
         if current != saved:
-            current_session, current_number = self._local_work(repo, issue_id, *current)
+            current_session, current_number = self._local_work(
+                repo,
+                issue_id,
+                *current,
+                original_session=original_session,
+                include_inactive=include_inactive,
+            )
             if current_session:
                 return current_session, current_number
             number = number or current_number
@@ -433,7 +463,33 @@ class TicketDispatch:
                 return workstation_id, *grant
         return None
 
-    def poll(self, workstation_id: str) -> dict:
+    def _worker_owner(self, workstation_id: str, identity: Actor | None) -> str:
+        if identity is None:
+            return ""  # The existing REST worker authenticates by association.
+        binding = identity.ticket_dispatch
+        members = self.net.members()
+        owner = resolve_person(identity.owner, members)
+        box = self.boxes._get(workstation_id)
+        if (
+            identity.kind != "agent"
+            or not binding
+            or binding.workstation_id != workstation_id
+            or not box
+            or not self.boxes._connected(box, self.net.clock())
+            or box["connection_id"] != binding.connection_id
+            or owner not in members
+            or owner != self.boxes._owner(box, members)
+        ):
+            raise Forbidden("A live, verified workstation and owner binding is required")
+        return owner
+
+    def poll(self, workstation_id: str, *, identity: Actor | None = None) -> dict:
+        if identity is None:
+            return self._poll(workstation_id, "")
+        with self.net._locked():
+            return self._poll(workstation_id, self._worker_owner(workstation_id, identity))
+
+    def _poll(self, workstation_id: str, owner: str) -> dict:
         pending = self._rows(
             "workstation_id = ? AND status = 'claimed' ORDER BY created_at, id",
             (workstation_id,),
@@ -442,10 +498,21 @@ class TicketDispatch:
         if self.enabled() and workstation_id in self.config.candidates:
             for row in self._rows("status IN ('queued', 'released') ORDER BY created_at, id"):
                 candidate = self.candidate(row)
-                if candidate and candidate[0] == workstation_id:
+                if (
+                    candidate
+                    and candidate[0] == workstation_id
+                    and (not owner or candidate[1] == owner)
+                ):
                     offers.append({"id": row["id"], "repository": row["repository"]})
                     break
-        return {"offers": offers, "unconfirmed": [self._worker_view(row) for row in pending]}
+        return {
+            "offers": offers,
+            "unconfirmed": [
+                self._worker_view(row)
+                for row in pending
+                if not owner or row["authorized_owner"] == owner
+            ],
+        }
 
     def _launch_allowed(self, workstation_id: str, row: dict) -> bool:
         return bool(
@@ -455,27 +522,28 @@ class TicketDispatch:
             == (row["authorized_owner"], row["authorization_id"])
         )
 
-    def _claim_retry(self, row: dict, workstation_id: str) -> dict:
-        if row["workstation_id"] != workstation_id:
+    def _claim_retry(self, row: dict, workstation_id: str, owner: str) -> dict:
+        if row["workstation_id"] != workstation_id or (owner and row["authorized_owner"] != owner):
             raise NotFound("Unknown ticket assignment")
         return {**self._worker_view(row), "launch_allowed": False}
 
-    def claim(self, assignment_id: str, workstation_id: str) -> dict:
-        row = self._get(assignment_id)
-        if row["status"] not in ("queued", "released"):
-            return self._claim_retry(row, workstation_id)
-        candidate = self.candidate(row) if self.enabled() else None
-        if not candidate or candidate[0] != workstation_id:
-            raise StartRefused("unavailable", "Ticket or workstation is unavailable", 409)
+    def claim(
+        self, assignment_id: str, workstation_id: str, *, identity: Actor | None = None
+    ) -> dict:
+        with self.net._locked():
+            owner = self._worker_owner(workstation_id, identity)
+            row = self._get(assignment_id)
+            if row["status"] not in ("queued", "released"):
+                return self._claim_retry(row, workstation_id, owner)
+            self._claim_candidate(row, workstation_id, owner)
         issue = self._issue(row["repository"], row["issue_id"])
         pr = self.evidence.existing_pr(row["repository"], issue) if issue else ""
         with self.net._locked():
+            owner = self._worker_owner(workstation_id, identity)
             row = self._get(assignment_id)
             if row["status"] not in ("queued", "released"):
-                return self._claim_retry(row, workstation_id)
-            candidate = self.candidate(row) if self.enabled() else None
-            if not candidate or candidate[0] != workstation_id:
-                raise StartRefused("unavailable", "Ticket or workstation is unavailable", 409)
+                return self._claim_retry(row, workstation_id, owner)
+            candidate = self._claim_candidate(row, workstation_id, owner)
             repo = row["repository"]
             session, number = self._assignment_local_work(row, issue)
             if not session:
@@ -504,9 +572,22 @@ class TicketDispatch:
             )
             return {**self._worker_view(row), "launch_allowed": True}
 
-    def _claim(self, assignment_id: str, workstation_id: str, claim_id: str) -> dict:
+    def _claim_candidate(self, row: dict, workstation_id: str, owner: str) -> tuple[str, str, str]:
+        candidate = self.candidate(row) if self.enabled() else None
+        if not candidate or candidate[0] != workstation_id or (owner and candidate[1] != owner):
+            raise StartRefused("unavailable", "Ticket or workstation is unavailable", 409)
+        return candidate
+
+    def _claim(
+        self, assignment_id: str, workstation_id: str, claim_id: str, identity: Actor | None
+    ) -> dict:
+        owner = self._worker_owner(workstation_id, identity)
         row = self._get(assignment_id)
-        if row["workstation_id"] != workstation_id or row["claim_id"] != claim_id:
+        if (
+            row["workstation_id"] != workstation_id
+            or row["claim_id"] != claim_id
+            or (owner and row["authorized_owner"] != owner)
+        ):
             raise NotFound("Unknown ticket claim")
         return row
 
@@ -517,33 +598,75 @@ class TicketDispatch:
         claim_id: str,
         *,
         privileged: bool,
+        first_prompt: bool = False,
+        identity: Actor | None = None,
     ) -> dict:
         """Check assignment authorization immediately before a start or privileged step."""
         with self.net._locked():
-            row = self._claim(assignment_id, workstation_id, claim_id)
+            row = self._claim(assignment_id, workstation_id, claim_id, identity)
             allowed = self._launch_allowed(workstation_id, row)
             if privileged:
                 return {"allowed": allowed and row["status"] in ("started", "stalled")}
-            if not allowed or row["status"] != "claimed" or row["stall_reason"]:
+            statuses = ("claimed", "started") if first_prompt else ("claimed",)
+            if not allowed or row["status"] not in statuses or row["stall_reason"]:
                 return {"allowed": False}
         issue = self._issue(row["repository"], row["issue_id"])
         if (
             not issue
             or not issue["eligible"]
             or self.evidence.existing_pr(row["repository"], issue)
+            or (
+                first_prompt
+                and issue["identifier"] != row["ticket"]
+                and self.evidence.existing_pr(
+                    row["repository"], {**issue, "identifier": row["ticket"]}
+                )
+            )
         ):
             return {"allowed": False}
         with self.net._locked():
-            current = self._claim(assignment_id, workstation_id, claim_id)
+            current = self._claim(assignment_id, workstation_id, claim_id, identity)
+            if current != row or not self._launch_allowed(workstation_id, current):
+                return {"allowed": False}
+            if first_prompt:
+                return {"allowed": self._first_prompt_clear(current, issue, identity)}
             session, number = self._assignment_local_work(current, issue)
-            return {
-                "allowed": bool(
-                    current == row
-                    and not session
-                    and not number
-                    and self._launch_allowed(workstation_id, current)
-                )
-            }
+            return {"allowed": not session and not number}
+
+    def _first_prompt_clear(self, row: dict, issue: dict, identity: Actor | None) -> bool:
+        if not identity or not identity.ticket_dispatch or row["pr_number"]:
+            return False
+        proof = identity.ticket_dispatch.original_session
+        original = ""
+        if proof:
+            if (proof.assignment_id, proof.claim_id) != (row["id"], row["claim_id"]):
+                return False
+            original = proof.session_id
+            if (
+                not original
+                or not proof.registration_principal
+                or (row["session_id"] and row["session_id"] != original)
+            ):
+                return False
+            if not row["session_id"] and self._session_assigned(original):
+                return False
+            session = self.net._get_session(original)
+            if session:
+                if (
+                    session["principal"] != proof.registration_principal
+                    or not self._matches_session(row, session, issue)
+                    or session["status"] != "live"
+                    or session["expires_at"] <= self.net.clock()
+                ):
+                    return False
+            elif row["session_id"]:
+                return False
+        elif row["session_id"]:
+            return False
+        conflicting_session, number = self._assignment_local_work(
+            row, issue, original_session=original, include_inactive=True
+        )
+        return not conflicting_session and not number
 
     def receipt(
         self,
@@ -554,9 +677,10 @@ class TicketDispatch:
         outcome: str,
         session_id: str,
         reason: str,
+        identity: Actor | None = None,
     ) -> dict:
         with self.net._locked():
-            row = self._claim(assignment_id, workstation_id, claim_id)
+            row = self._claim(assignment_id, workstation_id, claim_id, identity)
             if row["status"] != "claimed":
                 already_started = (
                     outcome == "started"
@@ -607,20 +731,18 @@ class TicketDispatch:
             )
             return self.view(row)
 
-    def _matches_session(self, row: dict, session: dict) -> bool:
+    def _matches_session(self, row: dict, session: dict, issue: dict | None = None) -> bool:
         owner = resolve_person(claimed_owner(session), self.net.members())
+        tickets = {row["ticket"].lower(), row["issue_id"], row["ticket_url"].lower()}
+        if issue:
+            tickets.update((issue["identifier"].lower(), issue["url"].lower()))
         return (
             session["workstation_id"] == row["workstation_id"]
             and owner == row["authorized_owner"]
             and session["repo"].lower() == row["repository"]
             and session["repo_platform"] in ("", "github")
             and not session["moved_to"]
-            and session["ticket"].lower()
-            in {
-                row["ticket"].lower(),
-                row["issue_id"],
-                row["ticket_url"].lower(),
-            }
+            and session["ticket"].lower() in tickets
         )
 
     def progress(
@@ -634,10 +756,12 @@ class TicketDispatch:
         state: ProgressState,
         number: int,
         merge_sha: str,
+        identity: Actor | None = None,
     ) -> dict:
         verified_pr = False
         if number:
-            row = self._claim(assignment_id, workstation_id, claim_id)
+            with self.net._locked():
+                row = self._claim(assignment_id, workstation_id, claim_id, identity)
             if (
                 row["status"] in ("started", "stalled")
                 and sequence > row["report_sequence"]
@@ -649,7 +773,7 @@ class TicketDispatch:
                 pull = self.evidence.pull(repo, number, ticket=row["ticket"])
                 verified_pr = self._belongs_to_ticket(row, number, pull)
         with self.net._locked():
-            row = self._claim(assignment_id, workstation_id, claim_id)
+            row = self._claim(assignment_id, workstation_id, claim_id, identity)
             if row["status"] == "shipped":
                 return self.view(row)
             if row["status"] not in ("started", "stalled"):

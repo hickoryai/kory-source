@@ -49,6 +49,11 @@ class Receipt(Claim):
     session_id: str = Field(default="", max_length=200)
     reason: Literal["", "capacity_lost", "policy_denied", "launch_failed"] = ""
 
+    def fields_match_outcome(self) -> bool:
+        return (self.outcome == "started") == bool(self.session_id) and (
+            self.outcome == "not_started"
+        ) == bool(self.reason)
+
 
 class Progress(Claim):
     sequence: int = Field(ge=1, le=MAX_COUNTER)
@@ -62,8 +67,8 @@ class Pause(StrictBody):
     paused: bool
 
 
-def dispatcher() -> TicketDispatch:
-    return TicketDispatch(get_network(), DispatchConfig.from_env())
+def dispatcher(*, evidence: TicketEvidence | None = None) -> TicketDispatch:
+    return TicketDispatch(get_network(), DispatchConfig.from_env(), evidence)
 
 
 def _dispatch_call(service: TicketDispatch, method, *args, **kwargs):
@@ -148,9 +153,7 @@ def launch_policy(assignment_id: str, body: Policy, workstation: Worker) -> dict
 
 @router.post(WORKER_PATH + "/{assignment_id}/receipt")
 def receipt(assignment_id: str, body: Receipt, workstation: Worker) -> dict:
-    if (body.outcome == "started") != bool(body.session_id) or (
-        body.outcome == "not_started"
-    ) != bool(body.reason):
+    if not body.fields_match_outcome():
         raise HTTPException(status_code=422, detail="Receipt fields do not match the outcome")
     service = _call(dispatcher)
     return _call(

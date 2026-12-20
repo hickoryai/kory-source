@@ -499,6 +499,18 @@ AGENT_NETWORK = {
     "register_workstation",
 }
 
+DISPATCH_ASSIGNMENT = {"assignment_id": "0" * 32}
+DISPATCH_CLAIM = {**DISPATCH_ASSIGNMENT, "claim_id": "1" * 32}
+DISPATCH_CASES = {
+    "poll_ticket_dispatch": [{}],
+    "claim_ticket_dispatch": [DISPATCH_ASSIGNMENT],
+    "check_ticket_dispatch_policy": [{**DISPATCH_CLAIM, "operation": "first_prompt"}],
+    "report_ticket_dispatch_receipt": [{**DISPATCH_CLAIM, "outcome": "unknown"}],
+    "report_ticket_dispatch_progress": [
+        {**DISPATCH_CLAIM, "sequence": 1, "progress": 0, "state": "working"}
+    ],
+}
+
 
 def _tool_cases(w) -> dict[str, list[dict]]:
     reg, h, b = w["reg"], w["hand"], w["bot"]
@@ -551,6 +563,7 @@ def _tool_cases(w) -> dict[str, list[dict]]:
         "put_evidence": [
             {"decision_ids": [h], "tested_revision": "abc", "method": "unit", "result": "pass"}
         ],
+        **DISPATCH_CASES,
     }
 
 
@@ -568,6 +581,9 @@ def test_no_mcp_tool_shows_a_persons_words_to_anyone_else(world):
                 result = _tool(client, tok, name, args)
                 if name == "check_text_decisions":
                     assert result["structuredContent"]["reason"] == "unverified_session"
+                if name in DISPATCH_CASES:
+                    assert result["isError"]
+                    assert json.loads(result["content"][0]["text"])["code"] == "forbidden"
                 assert not leaks(result), (
                     f"{name} showed a person's words: {json.dumps(result)[:400]}"
                 )
