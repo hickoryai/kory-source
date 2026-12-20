@@ -1,0 +1,123 @@
+import { fetchJson, postJson } from "./http"
+
+// Kory Source process map read routes (fork-owned; see FORK.md).
+
+export type RaciLetter = "R" | "A" | "C" | "I"
+
+/** The storage marker for "this variant removes the standard line". */
+export const NO_LINE = "-"
+
+export interface MapSummary {
+  key: string
+  name: string
+  kind: string
+  system: string
+  updated_at: number
+  jobs: number
+  roles: number
+  variants: number
+  open_work: number
+  last_import: MapImport | null
+}
+
+export interface MapImport {
+  actor: string
+  at: number
+  counts: Record<string, unknown>
+  file_sha256: string
+}
+
+export interface RaciLine {
+  role: string
+  letter: string
+}
+
+export interface MapNode {
+  id: string
+  kind: "process" | "activity" | "job"
+  ext_id: string
+  parent: string
+  title: string
+  order: number
+  group: string
+  note: string
+  group_order: number
+  said_by: "person" | "agent"
+  confirmed_by: string
+  confirmed_at: number | null
+  system_state: string
+  system: string
+}
+
+export interface MapJobNode extends MapNode {
+  kind: "job"
+  raci: { standard: RaciLine[]; variants: Record<string, RaciLine[]> }
+  open_work: number
+  decisions: number
+  gaps: number
+}
+
+export interface MapRole {
+  id: string
+  name: string
+  group: string
+  people: number
+}
+
+export interface MapGroup {
+  name: string
+  note: string
+  order: number
+  processes: string[]
+}
+
+export interface MapDetail {
+  map: { key: string; name: string; kind: string; system: string; updated_at: number }
+  last_import: MapImport | null
+  variants: string[]
+  roles: MapRole[]
+  groups: MapGroup[]
+  nodes: (MapNode | MapJobNode)[]
+  gap_rules: { rule: string; label: string }[]
+}
+
+export interface JobGap {
+  rule: string
+  variant: string
+}
+
+export interface JobDetail {
+  map: { key: string; name: string }
+  job: MapNode & { context: { kind: string; title: string }[] }
+  raci: { standard: RaciLine[]; variants: Record<string, RaciLine[]>; differs: string[] }
+  gaps: (JobGap | string)[]
+  work: { id: string; ticket: string; title: string; status: string }[]
+  work_truncated: boolean
+  decisions: { id: string; title: string; ticket: string; status: string }[]
+  decisions_truncated: boolean
+  refs: { kind: string; title: string; url: string }[]
+  agent_brief: unknown
+}
+
+export interface MapGaps {
+  map: { key: string; name: string }
+  rules: { rule: string; label: string; jobs: number }[]
+  jobs_with_gaps: number
+  work_on_no_job: { total: number; items: unknown[]; truncated: boolean }
+  decisions_on_no_job: { total: number; items: unknown[]; truncated: boolean }
+}
+
+const base = (key: string) => `/api/registry/maps/${encodeURIComponent(key)}`
+
+export const processMapApi = {
+  list: () => fetchJson<MapSummary[]>("/api/registry/maps"),
+  get: (key: string) => fetchJson<MapDetail>(base(key)),
+  job: (key: string, jobId: string) =>
+    fetchJson<JobDetail>(`${base(key)}/jobs/${encodeURIComponent(jobId)}`),
+  gaps: (key: string) => fetchJson<MapGaps>(`${base(key)}/gaps`),
+  confirmJob: (key: string, jobId: string) =>
+    postJson<{ confirmed: boolean; changed: boolean }>(
+      `${base(key)}/jobs/${encodeURIComponent(jobId)}/confirm`,
+      {},
+    ),
+}

@@ -9,6 +9,7 @@ import {
   KanbanSquare,
   Landmark,
   LayoutDashboard,
+  Map as MapIcon,
   Package,
   ShieldAlert,
   Users,
@@ -34,6 +35,7 @@ export const navGroups: { label: string; items: NavItem[] }[] = [
   {
     label: "Plan",
     items: [
+      { to: "/map", icon: MapIcon, label: "Map" },
       { to: "/work", icon: KanbanSquare, label: "Work" },
       { to: "/decisions", icon: Gavel, label: "Decisions" },
     ],
