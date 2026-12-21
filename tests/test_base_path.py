@@ -172,6 +172,11 @@ def test_redirects_gain_the_prefix_once() -> None:
             "/c": b"https://x.test/y",
             "/d": b"/source#section",
             "/e": b"/login#section",
+            "/f": b"http://app.test/work/",
+            "/g": b"http://APP.test/source/work",
+            "/h": b"https://other.test/work",
+            "/i": b"http://app.test",
+            "/j": b"http://app.test?next=1",
         }[scope["path"]]
         await send(
             {"type": "http.response.start", "status": 307, "headers": [(b"location", target)]}
@@ -185,7 +190,8 @@ def test_redirects_gain_the_prefix_once() -> None:
             sent.append(message)
 
         mw = BasePathMiddleware(app, "/source")
-        await mw({"type": "http", "path": f"/source{path}"}, None, send)
+        scope = {"type": "http", "path": f"/source{path}", "headers": [(b"host", b"app.test")]}
+        await mw(scope, None, send)
         return dict(sent[0]["headers"])[b"location"]
 
     assert asyncio.run(location("/a")) == b"/source/login"
@@ -193,6 +199,30 @@ def test_redirects_gain_the_prefix_once() -> None:
     assert asyncio.run(location("/c")) == b"https://x.test/y"
     assert asyncio.run(location("/d")) == b"/source#section"
     assert asyncio.run(location("/e")) == b"/source/login#section"
+    assert asyncio.run(location("/f")) == b"http://app.test/source/work/"
+    assert asyncio.run(location("/g")) == b"http://APP.test/source/work"
+    assert asyncio.run(location("/h")) == b"https://other.test/work"
+    assert asyncio.run(location("/i")) == b"http://app.test/source"
+    assert asyncio.run(location("/j")) == b"http://app.test/source/?next=1"
+
+
+def test_trailing_slash_redirect_stays_under_the_prefix() -> None:
+    from fastapi import FastAPI
+
+    from mira.base_path import BasePathMiddleware
+
+    app = FastAPI()
+
+    @app.get("/items")
+    async def items() -> dict:
+        return {}
+
+    app.add_middleware(BasePathMiddleware, base="/source")
+    c = TestClient(app, follow_redirects=False)
+    r = c.get("/source/items/")
+    assert r.status_code == 307
+    assert r.headers["location"] == "http://testserver/source/items"
+    assert c.get(r.headers["location"]).status_code == 200
 
 
 def test_prefix_applies_without_a_ui_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

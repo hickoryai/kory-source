@@ -36,6 +36,30 @@ def base_path_from_env() -> str:
     return normalize_base_path(os.environ.get("BASE_PATH"))
 
 
+def _has_prefix(path: bytes, base: bytes) -> bool:
+    return path.startswith(base) and path[len(base) : len(base) + 1] in (b"", b"/", b"?", b"#")
+
+
+def prefix_location(value: bytes, base: bytes, host: bytes | None) -> bytes:
+    """Add ``base`` to a redirect target on this site; leave other sites alone.
+
+    A root-relative ``/x`` becomes ``base/x``. An absolute ``http(s)://host/x`` gets
+    the prefix only when ``host`` is the request's own ``Host``, which covers
+    FastAPI's trailing-slash redirects. Targets that already carry the prefix stay.
+    """
+    if value.startswith(b"/") and not value.startswith(b"//"):
+        return value if _has_prefix(value, base) else base + value
+    match = re.match(rb"^(https?://)([^/?#]+)(.*)$", value, re.IGNORECASE)
+    if not match or host is None or match.group(2).lower() != host.lower():
+        return value
+    rest = match.group(3)
+    if rest[:1] not in (b"/", b""):
+        rest = b"/" + rest
+    if _has_prefix(rest, base):
+        return value
+    return match.group(1) + match.group(2) + base + (rest or b"")
+
+
 class BasePathMiddleware:
     """Strip ``base`` from request paths and add it to redirect ``Location`` headers."""
 
@@ -77,22 +101,19 @@ class BasePathMiddleware:
             scope["raw_path"] = raw[size:] or b"/"
 
         base = self.base.encode()
+        host = next((v for k, v in scope.get("headers", []) if k.lower() == b"host"), None)
 
         async def send_prefixed(message: Any) -> None:
             if message["type"] == "http.response.start":
-                headers = []
-                for name, value in message.get("headers", []):
-                    if (
-                        name.lower() == b"location"
-                        and value.startswith(b"/")
-                        and not value.startswith(b"//")
-                        and value != base
-                        and not value.startswith(base + b"/")
-                        and not value.startswith(base + b"?")
-                        and not value.startswith(base + b"#")
-                    ):
-                        value = base + value
-                    headers.append((name, value))
+                headers = [
+                    (
+                        name,
+                        prefix_location(value, base, host)
+                        if name.lower() == b"location"
+                        else value,
+                    )
+                    for name, value in message.get("headers", [])
+                ]
                 message = {**message, "headers": headers}
             await send(message)
 
