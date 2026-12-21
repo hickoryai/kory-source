@@ -289,6 +289,10 @@ def audit_context(root: Path) -> list[tuple[str, str]]:
         "ui/mira/public/kory-green.png",
         "ui/mira/public/kory-green.svg",
     }
+    decision_review_assets = {
+        "src/mira/registry/decision_review/v1/review.md",
+        "src/mira/registry/decision_review/v1/decisions-summary.mjs",
+    }
     for name in required:
         if not (root / name).is_file():
             findings.append((name, "missing-context-input"))
@@ -308,6 +312,7 @@ def audit_context(root: Path) -> list[tuple[str, str]]:
                     and path.suffix in {".ts", ".tsx", ".css", ".svg"}
                 )
                 or name in ui_images
+                or name in decision_review_assets
                 or name in {"ui/mira/" + item for item in ui_files}
             )
             if not allowed:
