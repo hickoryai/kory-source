@@ -774,13 +774,23 @@ class AutoReviewStore:
                         head_sha,
                         role,
                     )
-            if inserted and not legacy_gate_request_id:
+            if inserted:
                 cur.execute(
                     "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "  # noqa: S608
                     "lease_expires_at = 0, updated_at = ? WHERE platform = ? AND owner = ? "
                     "AND repo = ? AND pr_number = ? AND role = ? AND head_sha != ? "
-                    "AND state = 'queued'",
-                    (now, platform, owner, repo, pr_number, role, head_sha),
+                    "AND state = 'queued' AND (? = '' OR created_at <= ?)",
+                    (
+                        now,
+                        platform,
+                        owner,
+                        repo,
+                        pr_number,
+                        role,
+                        head_sha,
+                        legacy_gate_request_id,
+                        now,
+                    ),
                 )
         row = self.get_by_head(owner, repo, pr_number, head_sha, platform, role=role)
         if row is None:

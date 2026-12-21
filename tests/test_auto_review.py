@@ -1804,8 +1804,13 @@ async def test_admin_can_replay_one_confirmed_legacy_gate(
 ) -> None:
     _enable(monkeypatch, db)
     store = _store(db)
+    older = _running(store, sha=HEAD_NEXT, role="gate")
+    assert store.requeue_unposted(older.id)
     gate = _running(store, role="gate")
     assert store.mark_skipped(gate.id, "review_failed", "review_failed")
+    # Simulate an older request left on the queue by pre-fix recovery.
+    with store._cursor() as cur:
+        cur.execute("UPDATE auto_review_requests SET state = 'queued' WHERE id = ?", (older.id,))
     reader = AsyncMock()
     reader.get_pull.return_value = _frozen(HEAD_NEXT).meta
     executor = SimpleNamespace(
@@ -1828,6 +1833,12 @@ async def test_admin_can_replay_one_confirmed_legacy_gate(
         assert store.get(gate.id).state == "skipped"
 
         reader.get_pull.return_value = _frozen(HEAD).meta
+        set_paused(db, True)
+        unavailable = await client.post(path, json=body)
+        assert unavailable.status_code == 503
+        assert unavailable.json()["error"]["code"] == "auto_review_paused"
+        assert store.get(gate.id).state == "skipped"
+        set_paused(db, False)
         response = await client.post(path, json=body)
         assert response.status_code == 202
         replacement = store.get(response.json()["request_id"])
@@ -1837,6 +1848,7 @@ async def test_admin_can_replay_one_confirmed_legacy_gate(
             "queued",
         )
         assert (await client.post(path, json=body)).status_code == 409
+        assert store.get(older.id).state == "superseded"
         executor.wake.assert_called_once()
 
 

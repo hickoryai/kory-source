@@ -113,7 +113,7 @@ async def post_switch(request: Request) -> JSONResponse:
 @router.post("/replay-legacy-gate")
 async def post_replay_legacy_gate(request: Request) -> JSONResponse:
     """Retry an unposted legacy gate after confirming invalid output in logs."""
-    from mira.auto_review.runner import replay_legacy_gate
+    from mira.auto_review.runner import AutoReviewUnavailable, replay_legacy_gate
     from mira.review_api.snapshot import SnapshotError
 
     if not _admin(request):
@@ -126,6 +126,8 @@ async def post_replay_legacy_gate(request: Request) -> JSONResponse:
         )
     try:
         replacement = await replay_legacy_gate(body.request_id, body.head_sha)
+    except AutoReviewUnavailable:
+        return _error(503, "auto_review_paused", "Automatic review is paused or disabled.")
     except SnapshotError:
         return _error(502, "github_unavailable", "Could not verify the current pull request head.")
     if replacement is None:
