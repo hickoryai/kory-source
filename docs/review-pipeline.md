@@ -12,6 +12,24 @@ route. A rule added there applies to every review.
 | Review API (`review_api/runner.py`) | `ReviewEngine.review_snapshot` | Returns JSON; nothing is posted. It runs `finish_review` |
 | `mira review --stdin` | `ReviewEngine.review_diff` | Prints. It runs `finish_review` |
 
+## Diagnosing a skipped automatic review
+
+Find the automatic-review request for the pull request's head SHA. Use its
+request ID to look up the failed attempts in `auto_review_work`. Each work ID
+identifies one seat call and appears in the runner's seat failure log. The
+optional `failure_reason` records an HTTP status with a recognized relay state,
+such as `http_502:router_failed`, or a transport category, such as
+`transport_connect`. An empty reason can occur with an older worker or a
+failure without a recognized diagnostic. Use attempt timestamps and available
+relay logs to investigate further.
+
+Obtain separate authorization for any recovery. The legacy gate replay
+requires an administrator, independent confirmation of invalid model output,
+and a skipped request that is eligible for the current open head. After an
+authorized recovery, read the pull request's current head from GitHub and
+verify that the submitted review's commit and the `kory-source/gate` status
+both match that SHA. A status on an earlier SHA cannot satisfy the current gate.
+
 ## Finishing: `mira/core/review_finish.py`
 
 `finish_review(result, diff_text)` runs after the last change to the findings,

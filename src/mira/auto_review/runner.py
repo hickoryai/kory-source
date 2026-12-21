@@ -210,6 +210,13 @@ def seat_transport(
                         await db_call(store.delete_standalone_work, work_id)
                     return _answered_payload(work)
                 if work.state == "failed":
+                    logger.info(
+                        "auto review seat failure request=%s work=%s error=%s reason=%s",
+                        request_id,
+                        work_id,
+                        work.error_code,
+                        work.failure_reason or "unavailable",
+                    )
                     raise RouterTransportError(
                         f"seat worker reported {work.error_code}",
                         kind=work.error_code or "router_failed",
