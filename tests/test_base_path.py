@@ -139,3 +139,61 @@ def test_mcp_and_webhook_routes_follow_the_prefix(
     for route in ("/github/webhook", "/webhook"):
         assert c.post(f"/source{route}", content=b"{}").status_code == 401
         assert c.post(route, content=b"{}").status_code == 404
+
+
+def test_docs_point_at_the_prefixed_openapi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c = _client(tmp_path, monkeypatch, "/source")
+    assert "'/source/openapi.json'" in c.get("/source/docs").text
+    assert c.get("/source/openapi.json").json()["info"]["title"] == "Kory Source"
+    assert c.get("/openapi.json").status_code == 404
+
+
+def test_missing_asset_is_not_found_not_the_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c = _client(tmp_path, monkeypatch, "/source")
+    assert c.get("/source/assets/missing-123.js").status_code == 404
+    assert c.get("/source/assets/missing.css").status_code == 404
+
+
+def test_redirects_gain_the_prefix_once() -> None:
+    import asyncio
+
+    from mira.base_path import BasePathMiddleware
+
+    async def app(scope, receive, send):  # noqa: ANN001
+        target = {"/a": b"/login", "/b": b"/source/login", "/c": b"https://x.test/y"}[scope["path"]]
+        await send(
+            {"type": "http.response.start", "status": 307, "headers": [(b"location", target)]}
+        )
+        await send({"type": "http.response.body", "body": b""})
+
+    async def location(path: str) -> bytes:
+        sent: list = []
+
+        async def send(message):  # noqa: ANN001
+            sent.append(message)
+
+        mw = BasePathMiddleware(app, "/source")
+        await mw({"type": "http", "path": f"/source{path}"}, None, send)
+        return dict(sent[0]["headers"])[b"location"]
+
+    assert asyncio.run(location("/a")) == b"/source/login"
+    assert asyncio.run(location("/b")) == b"/source/login"
+    assert asyncio.run(location("/c")) == b"https://x.test/y"
+
+
+def test_prefix_applies_without_a_ui_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MIRA_UI_DIST", str(tmp_path / "absent"))
+    monkeypatch.setattr("mira.platforms.server.Path.is_dir", lambda self: False)
+    monkeypatch.setenv("BASE_PATH", "/source")
+    app = create_app(app_auth=GitHubAppAuth(app_id="1", private_key="k"), webhook_secret="s")
+    from mira.base_path import BasePathMiddleware
+
+    assert sum(m.cls is BasePathMiddleware for m in app.user_middleware) == 1
+    c = TestClient(app, follow_redirects=False)
+    assert c.get("/source/api/auth/config").json()["provider"] == "password"
+    assert c.get("/api/auth/config").status_code == 404
+    assert c.get("/health").status_code != 404

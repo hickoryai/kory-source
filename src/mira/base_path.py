@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse
 _SEGMENT = re.compile(r"^[A-Za-z0-9._~-]+$")
 # Served at the root even when a prefix is set, so container health checks need no prefix.
 UNPREFIXED_PATHS = frozenset({"/health"})
+DOCS_PATHS = frozenset({"/docs", "/redoc", "/docs/oauth2-redirect"})
 
 
 def normalize_base_path(raw: str | None) -> str:
@@ -66,9 +67,16 @@ class BasePathMiddleware:
         size = len(self.base)
         scope = dict(scope)
         scope["path"] = path[size:] or "/"
+        if scope["path"] in DOCS_PATHS:
+            # FastAPI's docs pages build the OpenAPI URL from root_path. Set it
+            # only here: Starlette mounts expect root_path inside the path, and
+            # routing and auth see the stripped path.
+            scope["root_path"] = scope.get("root_path", "") + self.base
         raw = scope.get("raw_path")
         if raw and raw.startswith(self.base.encode()):
             scope["raw_path"] = raw[size:] or b"/"
+
+        base = self.base.encode()
 
         async def send_prefixed(message: Any) -> None:
             if message["type"] == "http.response.start":
@@ -78,8 +86,11 @@ class BasePathMiddleware:
                         name.lower() == b"location"
                         and value.startswith(b"/")
                         and not value.startswith(b"//")
+                        and value != base
+                        and not value.startswith(base + b"/")
+                        and not value.startswith(base + b"?")
                     ):
-                        value = self.base.encode() + value
+                        value = base + value
                     headers.append((name, value))
                 message = {**message, "headers": headers}
             await send(message)
@@ -87,12 +98,17 @@ class BasePathMiddleware:
         await self.app(scope, receive, send_prefixed)
 
 
-def install_base_path(app: FastAPI, ui_dist: Path, base: str) -> None:
-    """Serve the dashboard shell and stylesheets for ``base`` and strip it from requests.
+def install_base_path(app: FastAPI, ui_dist: Path | None, base: str) -> None:
+    """Strip ``base`` from requests and, with a UI build, serve its shell and stylesheets.
 
     Call before the dashboard's own static mount and SPA catch-all, so these
-    routes answer first.
+    routes answer first. Without a UI build the API, MCP and webhooks still move
+    under the prefix.
     """
+    if not any(m.cls is BasePathMiddleware for m in app.user_middleware):
+        app.add_middleware(BasePathMiddleware, base=base)
+    if ui_dist is None:
+        return
     ui_root = ui_dist.resolve()
     index_html = ui_root / "index.html"
     assets_root = ui_root / "assets"
@@ -119,6 +135,7 @@ def install_base_path(app: FastAPI, ui_dist: Path, base: str) -> None:
         file_path = (ui_root / full_path).resolve()
         if file_path.is_relative_to(ui_root) and file_path.is_file() and file_path != index_html:
             return FileResponse(file_path)
+        if full_path.startswith("assets/"):
+            # A missing chunk must fail as a 404, not load the HTML shell as script.
+            raise HTTPException(status_code=404)
         return shell()
-
-    app.add_middleware(BasePathMiddleware, base=base)
