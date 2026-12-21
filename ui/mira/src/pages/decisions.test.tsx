@@ -1,0 +1,93 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { MemoryRouter } from "react-router"
+import { afterEach, describe, expect, it, vi } from "vitest"
+
+import { processMapApi, type MapSummary } from "@/lib/api/process-map"
+import { registryApi, type DecisionJob, type RegistryObject } from "@/lib/api/registry"
+
+import { DecisionsPage } from "./decisions"
+
+vi.mock("@/lib/auth", () => ({
+  useAuth: () => ({ user: { id: 1, username: "example-user", is_admin: true } }),
+}))
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+// A made-up bakery.
+const DECISIONS = [
+  { id: "dec_1", kind: "decision", title: "Proof the dough twice", status: "recorded", ticket: "BAK-1", repo: "example/bakery", created_at: 1, confidence: 0.9, summary: "x", body: "x", anchors: [], concepts: [] },
+  { id: "dec_2", kind: "decision", title: "Close at nine", status: "recorded", ticket: "", repo: "example/bakery", created_at: 2, confidence: 0.9, summary: "x", body: "x", anchors: [], concepts: [] },
+] as unknown as RegistryObject[]
+
+const JOB: DecisionJob = {
+  map: { key: "bakery", name: "Example Bakery" },
+  job: { id: "n-j1", ext_id: "j1", title: "Mix the dough" },
+  context: [{ kind: "activity", title: "Prepare dough" }, { kind: "process", title: "Baking" }],
+  accountable: ["Owner"],
+  ticket: "BAK-1",
+}
+
+function setup(maps: boolean) {
+  const decisions = vi
+    .spyOn(registryApi, "decisions")
+    .mockResolvedValue({ items: DECISIONS, total: 2 } as never)
+  vi.spyOn(registryApi, "decisionCounts").mockResolvedValue({
+    by_status: {}, recorded: 2, by_person: 2, by_agent: 0, superseded: 0, open_conflicts: 0, repos: [],
+    ...(maps ? { on_job: 1, off_job: 1 } : {}),
+  })
+  const jobs = vi
+    .spyOn(registryApi, "decisionJobs")
+    .mockResolvedValue({ dec_1: [JOB], dec_2: [] })
+  vi.spyOn(registryApi, "detail").mockResolvedValue({ ...DECISIONS[0], anchors: [] } as never)
+  vi.spyOn(registryApi, "chain").mockResolvedValue([])
+  vi.spyOn(processMapApi, "list").mockResolvedValue(
+    maps ? ([{ key: "bakery", name: "Example Bakery" }] as MapSummary[]) : [],
+  )
+  render(
+    <MemoryRouter initialEntries={["/decisions/dec_1"]}>
+      <DecisionsPage />
+    </MemoryRouter>,
+  )
+  return { decisions, jobs }
+}
+
+describe("Decisions by job", () => {
+  it("hides every map control when no map is imported", async () => {
+    const { jobs, decisions } = setup(false)
+    await screen.findAllByText("Proof the dough twice")
+    await waitFor(() => expect(decisions).toHaveBeenCalled())
+    expect(screen.queryByText("On a job")).toBeNull()
+    expect(screen.queryByText("Not on a job yet")).toBeNull()
+    expect(screen.queryByLabelText("Job")).toBeNull()
+    expect(screen.queryByText("Where it sits on the map")).toBeNull()
+    expect(screen.queryByRole("columnheader", { name: "Job" })).toBeNull()
+    expect(jobs).not.toHaveBeenCalled()
+    expect(decisions.mock.calls[0][0].job).toBeUndefined()
+  })
+
+  it("shows the tiles, the Job column and the panel block when a map exists", async () => {
+    setup(true)
+    expect(await screen.findByRole("columnheader", { name: "Job" })).toBeTruthy()
+    expect(screen.getAllByText("On a job").length).toBeGreaterThan(0)
+    expect(screen.getAllByText("Not on a job yet").length).toBeGreaterThan(0)
+    expect(screen.getByLabelText("Job")).toBeTruthy()
+    expect(await screen.findByText("Where it sits on the map")).toBeTruthy()
+    expect(screen.getAllByText("Mix the dough").length).toBeGreaterThan(1)
+    expect(screen.getByText("keeps this decision true")).toBeTruthy()
+    expect(screen.getByText("Reached through BAK-1.")).toBeTruthy()
+    const link = screen.getAllByRole("link", { name: "Mix the dough" })[0]
+    expect(link.getAttribute("href")).toBe("/map?map=bakery&job=j1")
+  })
+
+  it("filters by job when a tile is chosen", async () => {
+    const { decisions } = setup(true)
+    await screen.findAllByText("Proof the dough twice")
+    fireEvent.click(screen.getByRole("button", { name: /^1On a job$/ }))
+    await waitFor(() => expect(decisions.mock.calls.at(-1)![0].job).toBe("on"))
+    fireEvent.click(screen.getByRole("button", { name: /^1Not on a job yet$/ }))
+    await waitFor(() => expect(decisions.mock.calls.at(-1)![0].job).toBe("off"))
+  })
+})
