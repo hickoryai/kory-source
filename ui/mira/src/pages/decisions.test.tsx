@@ -133,4 +133,18 @@ describe("Decisions by job", () => {
     await waitFor(() => expect(screen.queryAllByText("Mix the dough").length).toBe(0))
     expect(jobs.mock.calls.length).toBeGreaterThan(1)
   })
+
+  it("clears the chosen job when the signed-in account changes", async () => {
+    const { decisions, view, ui } = setup(true)
+    await screen.findAllByText("Proof the dough twice")
+    fireEvent.click(screen.getByRole("button", { name: /^1On a job$/ }))
+    await waitFor(() => expect(decisions.mock.calls.at(-1)![0].job).toBe("on"))
+    const before = decisions.mock.calls.length
+    account.id = 2
+    view.rerender(ui())
+    await waitFor(() => expect(decisions.mock.calls.length).toBeGreaterThan(before))
+    // No request for the new account carries the old account's job.
+    expect(decisions.mock.calls.slice(before).every(([q]) => q.job === undefined)).toBe(true)
+    expect(screen.getByLabelText("Job").textContent).toBe("Any job")
+  })
 })
