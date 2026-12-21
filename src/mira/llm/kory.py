@@ -77,8 +77,9 @@ Public interface for later callers (indexing relink, reviews, the benchmark):
   (the seat had not finished), or whose object is not a submission is
   ``bad_response``. Such a reply
   gets ``repair_turns`` (one) more completion that quotes the rejected reply
-  and asks for the final JSON. Its call-log entries carry ``"turn": "repair"``.
-  A repair that is still unusable raises, so the caller sees the failure.
+  and asks for the final JSON. Automatic gate reviews instead use the next
+  configured route with the original review prompt. Retry entries carry
+  ``"turn": "repair"``. Exhaustion raises so the caller sees the failure.
 
 Every logical call goes through the runtime-configured tracing adapter.
 An unset ``LLM_OTLP_ENDPOINT``, a missing tracer, or a failed exporter raises
@@ -104,7 +105,7 @@ from urllib.parse import urlparse
 import httpx
 
 from mira.config import LLMConfig, _is_local_host
-from mira.exceptions import LLMError, NonRetriableLLMError
+from mira.exceptions import LLMError, NonRetriableLLMError, ResponseParseError
 from mira.legacy_names import env as kory_env
 from mira.legacy_names import is_kory_provider
 
@@ -141,6 +142,9 @@ job_llm: ContextVar[Any] = ContextVar("mira_kory_job_llm", default=None)
 # A review job sets this to one stripped skill line. Completions prepend it.
 # Close requests do not. The router removes the line before the model reads it.
 review_skill_line: ContextVar[str | None] = ContextVar("mira_review_skill_line", default=None)
+review_recovery_route: ContextVar[Callable[[tuple[str, ...]], str | None] | None] = ContextVar(
+    "mira_review_recovery_route", default=None
+)
 _turn: ContextVar[str] = ContextVar("mira_kory_turn", default="")
 _REJECTED_QUOTE_CHARS = 1_500
 _tracing_ready = False
@@ -182,6 +186,12 @@ class RouterTransportError(Exception):
         super().__init__(message)
         self.kind = kind
         self.body = body or {}
+
+
+class _RouterCompletionError(NonRetriableLLMError):
+    def __init__(self, code: str, *, actual: str, **kwargs: object) -> None:
+        super().__init__(code, actual=actual, **kwargs)
+        self.actual = actual
 
 
 def _import_tracing() -> tuple[Callable[..., None], Callable[..., Awaitable[Any]]]:
@@ -382,11 +392,11 @@ class KoryProvider:
         if observer is not None:
             observer(dict(entry))
 
-    def _record_bad_response(self) -> None:
+    def _record_bad_response(self, actual: str = "unknown") -> None:
         self._record(
             state="bad_response",
             requested=self._requested_model(),
-            actual="unknown",
+            actual=actual,
             attempts=1,
         )
 
@@ -418,29 +428,57 @@ class KoryProvider:
             + "\n".join("> " + line for line in quoted.splitlines())
         )
 
-    async def _final_json(self, prompt: str, schema: dict | None = None) -> str:
-        """One final structured answer, with at most ``repair_turns`` repairs.
-
-        Every unusable reply is logged as ``bad_response``. The last one raises.
-        """
+    async def _final_json(
+        self, prompt: str, schema: dict | None = None, *, gate_review: bool = False
+    ) -> str:
+        """Validate the reply before returning it, and retry on the configured route."""
+        route = review_recovery_route.get() if gate_review else None
         current = prompt
-        for turn in range(self.repair_turns + 1):
+        rejected: list[str] = []
+        line = review_skill_line.get()
+        turn = 0
+        while True:
             token = _turn.set("repair") if turn else None
+            skill_token = review_skill_line.set(line)
             try:
-                raw, usage = await self._generate(current)
-                self._account(current, raw, usage)
+                raw, actual = "", "unknown"
                 try:
-                    return self._final_answer(raw, schema)
+                    raw, usage, actual = await self._generate_reply(current)
+                    self._account(current, raw, usage)
+                    answer = self._final_answer(raw, schema)
+                    if route is not None:
+                        _validate_gate_review(json.loads(answer), schema or {})
+                    return answer
                 except LLMError as exc:
-                    self._record_bad_response()
-                    if turn >= self.repair_turns:
+                    if isinstance(exc, _RouterCompletionError):
+                        if route is None or exc.code not in {
+                            "kory_empty_response",
+                            "kory_bad_response",
+                        }:
+                            raise
+                        actual = exc.actual
+                    elif exc.code == "kory_bad_response":
+                        self._record_bad_response(actual)
+                    else:
                         raise
-                    logger.info("router final answer unusable, asking once more: %s", exc)
-                    current = self._repair_prompt(prompt, raw, exc)
+                    if route is not None:
+                        rejected.append(actual)
+                        next_line = route(tuple(rejected))
+                        if next_line is None or next_line == line:
+                            raise
+                        line = next_line
+                        # The fallback receives the original task and its evidence.
+                        # It must reach an independent review of the same diff.
+                        logger.info("router gate answer unusable; retrying after model=%s", actual)
+                    else:
+                        if turn >= self.repair_turns:
+                            raise
+                        current = self._repair_prompt(prompt, raw, exc)
+                    turn += 1
             finally:
+                review_skill_line.reset(skill_token)
                 if token is not None:
                     _turn.reset(token)
-        raise AssertionError("unreachable")
 
     def _fail(
         self,
@@ -462,7 +500,7 @@ class KoryProvider:
             session=session,
         )
         code = _STATE_CODE.get(state, "kory_failed")
-        return NonRetriableLLMError(
+        return _RouterCompletionError(
             code,
             detail=detail[:500],
             requested=requested,
@@ -617,13 +655,17 @@ class KoryProvider:
         return _shared_tracer()
 
     async def _generate(self, prompt: str) -> tuple[str, dict[str, Any] | None]:
+        text, usage, _actual = await self._generate_reply(prompt)
+        return text, usage
+
+    async def _generate_reply(self, prompt: str) -> tuple[str, dict[str, Any] | None, str]:
         requested = self._requested_model()
         tracer = self._resolve_tracer()
 
         async def call() -> dict[str, Any]:
             _note_span(requested)
             payload = await self._complete_raw(prompt, requested)
-            actual = str(payload.get("model") or payload.get("actual_model") or "unknown")
+            actual = str(payload.get("actual_model") or payload.get("model") or "unknown")
             _note_span(requested, actual)
             return {
                 "model": actual,
@@ -645,7 +687,8 @@ class KoryProvider:
             )
         usage = traced.get("usage") if isinstance(traced, dict) else None
         text = str(traced.get("text") or "") if isinstance(traced, dict) else str(traced)
-        return text, usage if isinstance(usage, dict) else None
+        actual = str(traced.get("model") or "unknown") if isinstance(traced, dict) else "unknown"
+        return text, usage if isinstance(usage, dict) else None, actual
 
     def _account(self, prompt: str, result: str, usage: dict[str, Any] | None) -> None:
         prompt_tokens = usage.get("input_tokens") if usage else None
@@ -752,8 +795,12 @@ class KoryProvider:
         tools: list[dict],
         temperature: float | None = None,
     ) -> str:
-        schema = (tools[0].get("function") or {}).get("parameters") if tools else None
-        return await self._final_json(self._tool_prompt(messages, tools), schema)
+        tool = (tools[0].get("function") or {}) if tools else {}
+        return await self._final_json(
+            self._tool_prompt(messages, tools),
+            tool.get("parameters"),
+            gate_review=tool.get("name") == "submit_review",
+        )
 
     async def complete_agentic(
         self,
@@ -824,6 +871,8 @@ class KoryProvider:
             if name.startswith("submit_"):
                 # A submission is the final answer: it must close the reply.
                 name, arguments = _parse_tool_call(self._final_answer(raw), specs)
+                if name == "submit_review" and review_recovery_route.get() is not None:
+                    _validate_gate_review(arguments, specs[name]["parameters"])
             return [(name, arguments)], []
         entries = obj["calls"]
         if not isinstance(entries, list) or not entries:
@@ -1134,6 +1183,24 @@ def _check_arguments(name: str, arguments: dict, schema: dict) -> None:
             raise LLMError("kory_bad_response", detail=f"{name}: {key} is not {expected}")
 
 
+def _validate_gate_review(arguments: dict, schema: dict) -> None:
+    from mira.llm.response_parser import parse_llm_response
+
+    for key in ("comments", "key_issues", "metadata"):
+        if key not in arguments:
+            continue
+        field = schema["properties"][key]
+        entries = arguments[key] if field["type"] == "array" else [arguments[key]]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise LLMError("kory_bad_response", detail=f"{key}: expected an object")
+            _check_arguments(key, entry, field.get("items", field))
+    try:
+        parse_llm_response(json.dumps(arguments))
+    except ResponseParseError as exc:
+        raise LLMError("kory_bad_response", detail="invalid review fields") from exc
+
+
 def _tool_specs(tools: list[dict]) -> dict[str, dict]:
     specs: dict[str, dict] = {}
     for tool in tools or []:
@@ -1226,7 +1293,7 @@ class UnconfiguredSeatProvider(KoryProvider):
     async def _refuse(self, request: dict[str, Any]) -> dict[str, Any]:
         raise LLMError("seat_provider_unconfigured", detail="no requester for this call")
 
-    async def _generate(self, prompt: str) -> tuple[str, dict[str, Any] | None]:
+    async def _generate_reply(self, prompt: str) -> tuple[str, dict[str, Any] | None, str]:
         raise LLMError("seat_provider_unconfigured", detail="no requester for this call")
 
 

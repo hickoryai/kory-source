@@ -6,7 +6,7 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from mira.auto_review.config import GROK_OPINION_PASS
+from mira.auto_review.config import GROK_OPINION_PASS, skill_line
 
 _COMPANIES = {
     "claude": ("claude", "opus", "sonnet", "haiku", "fable", "anthropic.com"),
@@ -85,6 +85,16 @@ class ReviewerRouting:
     preference: tuple[str, ...]
     exclude: tuple[str, ...] = ()
     history_unavailable: bool = False
+
+    def gate_recovery_line(self, rejected_models: tuple[str, ...]) -> str | None:
+        rejected = tuple(dict.fromkeys(map(served_company, rejected_models)))
+        preference = tuple(
+            model for model in self.preference if _PREFERRED_COMPANY[model] not in rejected
+        )
+        if "" in rejected or not preference:
+            return None
+        exclude = self.exclude + tuple(f"{company}*" for company in rejected)
+        return skill_line("gate", prefer=preference, exclude=exclude)
 
     def audit(self, actual_models: list[str]) -> dict[str, Any]:
         model = actual_models[0] if actual_models else ""
