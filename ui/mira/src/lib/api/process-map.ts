@@ -117,15 +117,29 @@ const seg = (id: string) => {
 }
 const base = (key: string) => `/api/registry/maps/${seg(key)}`
 
+// A bad id must reject the returned promise, so useAsync records the error
+// instead of the call throwing synchronously outside it.
+const guarded =
+  <A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
+  (...a: A): Promise<R> => {
+    try {
+      return fn(...a)
+    } catch (e) {
+      return Promise.reject(e)
+    }
+  }
+
 export const processMapApi = {
   list: () => fetchJson<MapSummary[]>("/api/registry/maps"),
-  get: (key: string) => fetchJson<MapDetail>(base(key)),
-  job: (key: string, jobId: string) =>
+  get: guarded((key: string) => fetchJson<MapDetail>(base(key))),
+  job: guarded((key: string, jobId: string) =>
     fetchJson<JobDetail>(`${base(key)}/jobs/${seg(jobId)}`),
-  gaps: (key: string) => fetchJson<MapGaps>(`${base(key)}/gaps`),
-  confirmJob: (key: string, jobId: string) =>
+  ),
+  gaps: guarded((key: string) => fetchJson<MapGaps>(`${base(key)}/gaps`)),
+  confirmJob: guarded((key: string, jobId: string) =>
     postJson<{ confirmed: boolean; changed: boolean }>(
       `${base(key)}/jobs/${seg(jobId)}/confirm`,
       {},
     ),
+  ),
 }

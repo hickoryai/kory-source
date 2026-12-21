@@ -108,9 +108,11 @@ describe("map model", () => {
     const acts = flowOf(m)[0].processes[0].activities
     expect(acts.map((a) => a.jobs.map((j) => j.ext_id))).toEqual([["x1", "x3"], ["x2"]])
   })
-  it("refuses dot-only ids before building a URL", () => {
-    expect(() => processMapApi.get("..")).toThrow()
-    expect(() => processMapApi.job("bakery", ".")).toThrow()
+  it("rejects dot-only ids before building a URL", async () => {
+    await expect(processMapApi.get("..")).rejects.toThrow()
+    await expect(processMapApi.job("bakery", ".")).rejects.toThrow()
+    await expect(processMapApi.gaps("..")).rejects.toThrow()
+    await expect(processMapApi.confirmJob("bakery", "..")).rejects.toThrow()
   })
   it("renders several letters in one cell", () => {
     const { container } = render(<Letters letters={["A", "R"]} />)
