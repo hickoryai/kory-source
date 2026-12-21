@@ -85,6 +85,7 @@ const PAGE_LABELS: Record<string, string> = {
   vulnerabilities: "Vulnerabilities",
   relationships: "Relationships",
   anchors: "Anchors",
+  map: "Map",
   work: "Work",
   decisions: "Decisions",
   registry: "Registry",

@@ -11,6 +11,7 @@ import { ActivityPage } from "@/pages/activity"
 import { AgentSettingsPage } from "@/pages/agent-settings"
 import { AgentsPage, PendingStartsProvider } from "@/pages/agents"
 import { AnchorsPage } from "@/pages/anchors"
+import { MapPage } from "@/pages/map"
 import { ContributorDetailPage } from "@/pages/contributor-detail"
 import { ContributorsPage } from "@/pages/contributors"
 import { DashboardPage } from "@/pages/dashboard"
@@ -220,6 +221,7 @@ export function App() {
           <Route path="packages" element={<PackagesPage />} />
           <Route path="relationships" element={<RelationshipsPage />} />
           <Route path="anchors" element={<AnchorsPage />} />
+          <Route path="map" element={<MapPage />} />
           <Route path="work/:workId?" element={<WorkPage />} />
           <Route path="decisions/:objectId?" element={<DecisionsPage />} />
           <Route path="registry" element={<RegistryPage />} />
