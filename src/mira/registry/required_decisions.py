@@ -542,7 +542,10 @@ def verdict_refusal(payload: Any, decision_id: str, statement: str) -> str:
 
 
 _CITATION_INSTRUCTIONS = (
-    "A finding on this frozen head needs a person's decision. Judge only the cited decision "
+    "A finding on this frozen head needs a person's decision. Before submitting, call "
+    "explain_pr_decisions for this repository and pull request with expected_head_sha set "
+    "to the frozen head. If access is denied, continue with the supplied decision. "
+    "Judge only the cited decision "
     "and submit one row for its decision_id. Use changed-with-approval with approval human "
     "only when the live human decision itself approves the change the finding describes. "
     "Quote that decision's own words in human_clause. Otherwise use insufficient-evidence. "
@@ -612,7 +615,7 @@ async def judge_citation(
             payload = await _ask(llm, messages, citation_tools(), reads)
         except _Unchecked:
             return "The decision rules gave no judgment for this head."
-        if reads.failure or payload.get("head") != reads.head:
+        if not reads.explanation_checked or reads.failure or payload.get("head") != reads.head:
             return "The decision rules gave no judgment for this head."
         return verdict_refusal(payload, decision_id, statement_of(shown))
     except Exception:

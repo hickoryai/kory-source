@@ -43,6 +43,7 @@ from mira.models import (
 )
 from mira.providers.formatting import format_comment_body
 from mira.registry import required_decisions as rd
+from mira.registry.access import AccessDenied
 from mira.registry.review_decisions import UNCHECKED, required_comments, without_decision_pass
 from mira.review_api import gate_client
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta
@@ -421,14 +422,36 @@ class _GitHub:
 
 
 class _Seat:
-    """A mocked review seat that answers with one review-mode payload."""
+    """A mocked citation judge that normally reads the frozen explanation."""
 
-    def __init__(self, rows: list[dict[str, Any]], head: str = HEAD) -> None:
+    def __init__(
+        self, rows: list[dict[str, Any]], head: str = HEAD, *, read_explanation: bool = True
+    ) -> None:
         self.payload = {"mode": "review", "registry": "ok", "head": head, "rows": rows}
+        self.read_explanation = read_explanation
         self.prompts: list[str] = []
 
     async def complete_agentic(self, messages, tools):
         self.prompts.append("\n".join(message["content"] for message in messages))
+        if self.read_explanation and messages[-1]["role"] == "user":
+            facts = json.loads(messages[-1]["content"])
+            return {
+                "tool_calls": [
+                    {
+                        "id": "explain",
+                        "function": {
+                            "name": "explain_pr_decisions",
+                            "arguments": json.dumps(
+                                {
+                                    "repo": facts["repo"],
+                                    "pr_number": facts["pr_number"],
+                                    "expected_head_sha": facts["head"],
+                                }
+                            ),
+                        },
+                    }
+                ]
+            }
         return {
             "tool_calls": [
                 {
@@ -920,30 +943,39 @@ async def test_t8_a_bad_or_unjudged_citation_leaves_the_blocker(
 @pytest.mark.parametrize(
     ("evidence", "submitted_head", "accepted"),
     [
+        (None, HEAD, False),
+        (AccessDenied(), HEAD, True),
         ({"revision_bound": True, "pr": {"base_sha": BASE, "head_sha": HEAD}}, HEAD, True),
         ({"revision_bound": True, "pr": {"base_sha": HEAD_NEXT, "head_sha": HEAD}}, HEAD, False),
         ({"revision_bound": False, "pr": {"base_sha": BASE, "head_sha": HEAD_NEXT}}, HEAD, False),
         ({"pr": {}}, HEAD, False),
         ({"revision_bound": True, "pr": {"base_sha": BASE, "head_sha": HEAD}}, HEAD_NEXT, False),
     ],
-    ids=["frozen", "wrong-base", "wrong-evidence-head", "missing-head", "wrong-submitted-head"],
+    ids=[
+        "skipped-explanation",
+        "access-denied",
+        "frozen",
+        "wrong-base",
+        "wrong-evidence-head",
+        "missing-head",
+        "wrong-submitted-head",
+    ],
 )
-async def test_citation_refuses_invalid_explain_evidence(
-    monkeypatch: pytest.MonkeyPatch, evidence: dict, submitted_head: str, accepted: bool
+async def test_citation_requires_checked_explanation(
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: dict | AccessDenied | None,
+    submitted_head: str,
+    accepted: bool,
 ) -> None:
-    explain = AsyncMock(return_value=evidence)
+    explain = (
+        AsyncMock(side_effect=evidence)
+        if isinstance(evidence, AccessDenied)
+        else AsyncMock(return_value=evidence)
+    )
     monkeypatch.setattr("mira.registry.questions.QuestionService.explain_pr_decisions", explain)
 
-    class EvidenceSeat(_Seat):
-        async def complete_agentic(self, messages, tools):
-            if messages[-1]["role"] == "user":
-                return {
-                    "tool_calls": [{"id": "explain", "function": {"name": "explain_pr_decisions"}}]
-                }
-            return await super().complete_agentic(messages, tools)
-
     refusal = await rd.judge_citation(
-        EvidenceSeat([_approved()], head=submitted_head),
+        _Seat([_approved()], submitted_head, read_explanation=evidence is not None),
         _Registry(_record()),
         _GitHub(),
         repo=f"{OWNER}/{REPO}",
@@ -954,9 +986,12 @@ async def test_citation_refuses_invalid_explain_evidence(
         decision_id=DECISION,
         reason="The owner ruled on this order.",
     )
-    explain.assert_awaited_once()
-    assert explain.call_args.kwargs["expected_head_sha"] == HEAD
-    assert (not refusal) is accepted
+    if evidence is None:
+        explain.assert_not_awaited()
+    else:
+        explain.assert_awaited_once()
+        assert explain.call_args.kwargs["expected_head_sha"] == HEAD
+    assert refusal == ("" if accepted else "The decision rules gave no judgment for this head.")
 
 
 async def test_t8_no_seat_means_unjudged_and_still_blocked(
