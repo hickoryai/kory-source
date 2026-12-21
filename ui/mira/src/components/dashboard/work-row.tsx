@@ -17,41 +17,41 @@ export function StatusIcon({ status, className }: { status: WorkStatus; classNam
     case "progress":
       return (
         <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="6" fill="none" stroke="#f2c94c" strokeWidth="1.6" />
-          <path d="M7 3a4 4 0 0 1 0 8z" fill="#f2c94c" />
+          <circle cx="7" cy="7" r="6" fill="none" className="stroke-state-progress" strokeWidth="1.6" />
+          <path d="M7 3a4 4 0 0 1 0 8z" className="fill-state-progress" />
         </svg>
       )
     case "review":
       return (
         <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="6" fill="none" stroke="#0f9d58" strokeWidth="1.6" />
-          <path d="M7 3a4 4 0 1 1-4 4h4z" fill="#0f9d58" />
+          <circle cx="7" cy="7" r="6" fill="none" className="stroke-state-review" strokeWidth="1.6" />
+          <path d="M7 3a4 4 0 1 1-4 4h4z" className="fill-state-review" />
         </svg>
       )
     case "todo":
       return (
         <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="6" fill="none" stroke="#8a8f98" strokeWidth="1.6" />
+          <circle cx="7" cy="7" r="6" fill="none" className="stroke-state-idle" strokeWidth="1.6" />
         </svg>
       )
     case "backlog":
       return (
         <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="6" fill="none" stroke="#8a8f98" strokeWidth="1.6" strokeDasharray="2 2" />
+          <circle cx="7" cy="7" r="6" fill="none" className="stroke-state-idle" strokeWidth="1.6" strokeDasharray="2 2" />
         </svg>
       )
     case "done":
       return (
         <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="7" fill="#5e6ad2" />
-          <path d="M4 7.2l2 2 4-4.2" stroke="#fff" strokeWidth="1.6" fill="none" />
+          <circle cx="7" cy="7" r="7" className="fill-state-done" />
+          <path d="M4 7.2l2 2 4-4.2" className="stroke-on-state" strokeWidth="1.6" fill="none" />
         </svg>
       )
     case "canceled":
       return (
         <svg {...common} aria-hidden="true">
-          <circle cx="7" cy="7" r="7" fill="#8a8f98" />
-          <path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" stroke="#fff" strokeWidth="1.6" />
+          <circle cx="7" cy="7" r="7" className="fill-state-idle" />
+          <path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" className="stroke-on-state" strokeWidth="1.6" />
         </svg>
       )
   }
@@ -67,9 +67,9 @@ export function PriorityIcon({ priority, className }: { priority: number; classN
   if (priority === 1) {
     return (
       <svg {...common} aria-hidden="true">
-        <rect x="1" y="1" width="12" height="12" rx="3" fill="#f2994a" />
-        <rect x="6.2" y="3.5" width="1.6" height="4.5" fill="#fff" />
-        <rect x="6.2" y="9" width="1.6" height="1.6" fill="#fff" />
+        <rect x="1" y="1" width="12" height="12" rx="3" className="fill-state-urgent" />
+        <rect x="6.2" y="3.5" width="1.6" height="4.5" className="fill-on-state" />
+        <rect x="6.2" y="9" width="1.6" height="1.6" className="fill-on-state" />
       </svg>
     )
   }
@@ -112,7 +112,7 @@ export function Avatar({ name, className }: { name: string; className?: string }
     <span
       title={name}
       className={cn(
-        "grid size-5 shrink-0 place-items-center rounded-full bg-[#5e6ad2] text-[10px] font-medium text-white",
+        "grid size-5 shrink-0 place-items-center rounded-full bg-state-done text-[10px] font-medium text-on-state",
         className,
       )}
     >
@@ -170,7 +170,7 @@ export function DecisionPills({ item }: { item: WorkItem }) {
 
 /** Grid columns of a Work row: one shared by the list and a ticket's relations. */
 export const WORK_ROW_GRID =
-  "grid w-full grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-2.5 border-b px-4 py-1.5 text-left text-[13px] hover:bg-indigo-50 md:grid-cols-[18px_74px_16px_minmax(0,1fr)_auto_auto_64px] dark:hover:bg-indigo-950/40"
+  "grid w-full grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-2.5 border-b px-4 py-1.5 text-left text-[13px] hover:bg-row-hover md:grid-cols-[18px_74px_16px_minmax(0,1fr)_auto_auto_64px]"
 
 /** One ticket as the Work list shows it: priority, key, status icon, title, decisions, owner, due. */
 export function WorkRow({ item, className }: { item: WorkItem; className?: string }) {

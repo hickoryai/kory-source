@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams } from "react-router"
 import { DecisionDetail, DecisionTitle } from "@/components/dashboard/decision-detail"
 import { Avatar, Pill, PriorityIcon, StatusIcon, WhoMark, WorkRow } from "@/components/dashboard/work-row"
 import { Button } from "@/components/ui/button"
+import { PlaceControls, JobField } from "@/components/dashboard/work-job"
 import { Input } from "@/components/ui/input"
 import {
   Select,
@@ -23,11 +24,13 @@ import {
   type WorkStatus,
   type WorkView,
 } from "@/lib/api/registry"
+import { processMapApi } from "@/lib/api/process-map"
 import { useAuth } from "@/lib/auth"
 import { plainTitle, previewOf, titlePending } from "@/lib/decision-format"
 import { isTicketKey, workKey, workKeyLabel, workPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
+import { jobOptions, groupByJob } from "@/lib/work-job"
 import { PRIORITY_NAMES, STATUS_NAMES, TONES, dueDate, eventDate, priorityName } from "@/lib/work-format"
 import { agentName, whoOf, type Who } from "@/lib/who"
 
@@ -56,6 +59,10 @@ const VIEWS: { value: WorkQuery["view"]; label: string }[] = [
   { value: "backlog", label: "Backlog" },
   { value: "mine", label: "My work" },
 ]
+
+/** The "To place" button is a list of its own, not one of the server's views. */
+const TO_PLACE = "toplace"
+type ViewKey = WorkQuery["view"] | typeof TO_PLACE
 
 const STATUS_ORDER: WorkStatus[] = ["progress", "review", "todo", "backlog", "done", "canceled"]
 
@@ -92,11 +99,14 @@ function FilterChip({
   value,
   onChange,
   options,
+  anyLabel,
 }: {
   label: string
   value: string
   onChange: (value: string) => void
   options: { value: string; label: string }[]
+  /** When set, the unfiltered choice is named, and shows as the value. */
+  anyLabel?: string
 }) {
   const chosen = options.find((o) => o.value === value && value !== ANY)
   return (
@@ -113,7 +123,7 @@ function FilterChip({
         {chosen && <b className="font-medium text-foreground">{chosen.label}</b>}
       </SelectTrigger>
       <SelectContent>
-        <SelectItem value={ANY}>Any {label.toLowerCase()}</SelectItem>
+        {!anyLabel && <SelectItem value={ANY}>Any {label.toLowerCase()}</SelectItem>}
         {options.map((o) => (
           <SelectItem key={o.value} value={o.value}>
             {o.label}
@@ -135,7 +145,7 @@ export function WorkPage() {
   // A ticket's page is titled by its ticket; an old id link keeps "Work" until it redirects.
   useDocumentTitle(routeKey && isTicketKey(routeKey) ? workKeyLabel(routeKey) : "Work")
 
-  const [view, setView] = useState<WorkQuery["view"]>("mine")
+  const [view, setView] = useState<ViewKey>("mine")
   const [text, setText] = useState("")
   const [q, setQ] = useState("")
   const [team, setTeam] = useState(ANY)
@@ -144,7 +154,25 @@ export function WorkPage() {
   const [owner, setOwner] = useState(ANY)
   const [hasDecisions, setHasDecisions] = useState(ANY)
   const [repo, setRepo] = useState(ANY)
+  const [job, setJob] = useState(ANY)
+  const [groupBy, setGroupBy] = useState<"status" | "job">("status")
+  const [mapKey, setMapKey] = useState("")
   const [offset, setOffset] = useState(0)
+  // Bumped after a placement, so the list and its counts read again.
+  const [placedTick, setPlacedTick] = useState(0)
+
+  // With no map imported the job controls stay hidden and the page is as before.
+  const maps = useAsync(() => (routeKey ? Promise.resolve(null) : processMapApi.list()), [!!routeKey])
+  const mapList = maps.data ?? []
+  const activeMap = mapList.find((m) => m.key === mapKey)?.key ?? mapList[0]?.key ?? ""
+  const [detailAttempt, setDetailAttempt] = useState(0)
+  const mapDetail = useAsync(
+    () => (activeMap && !routeKey ? processMapApi.get(activeMap) : Promise.resolve(null)),
+    [activeMap, !!routeKey, detailAttempt],
+  )
+  const options = jobOptions(mapDetail.data)
+  const mapped = mapList.length > 0
+  const byJob = mapped && groupBy === "job"
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -156,19 +184,24 @@ export function WorkPage() {
 
   const query: WorkQuery = {
     q,
-    view,
+    view: view === TO_PLACE ? "all" : view,
     team: team === ANY ? undefined : team,
     status: status === ANY ? undefined : (status as WorkStatus),
     priority: priority === ANY ? undefined : Number(priority),
     owner: owner === ANY ? undefined : owner,
     has_decisions: hasDecisions === ANY ? undefined : hasDecisions === "yes",
     repo: repo === ANY ? undefined : repo,
+    ...(mapped && activeMap ? { map: activeMap } : {}),
+    // A job filter asks for placed work; the To place list is work with none.
+    job: mapped && view !== TO_PLACE && job !== ANY ? job : undefined,
+    placed: mapped && view === TO_PLACE ? "no" : undefined,
+    group: byJob ? "job" : undefined,
     limit: PAGE_SIZE,
     offset,
   }
   // A ticket's own page reads only that ticket; the list loads when it is shown.
   const onList = !routeKey
-  const deps = [onList, q, view, team, status, priority, owner, hasDecisions, repo]
+  const deps = [onList, q, view, team, status, priority, owner, hasDecisions, repo, job, groupBy, activeMap, mapped, placedTick]
   const counts = useAsync(() => (onList ? registryApi.workCounts(query) : Promise.resolve(null)), deps)
   const page = useAsync(() => (onList ? registryApi.workPage(query) : Promise.resolve(null)), [...deps, offset])
 
@@ -184,10 +217,15 @@ export function WorkPage() {
 
   // Rows arrive ordered by status group, so each group is one run of rows.
   const groups: { status: WorkStatus; rows: WorkItem[] }[] = []
-  for (const item of items) {
+  for (const item of byJob ? [] : items) {
     const last = groups[groups.length - 1]
     if (last && last.status === item.status_group) last.rows.push(item)
     else groups.push({ status: item.status_group, rows: [item] })
+  }
+  // After a placement the list reads again; if that emptied the last page, step back one.
+  const placedDone = () => {
+    if (offset > 0 && items.length <= 1) setOffset(Math.max(0, offset - PAGE_SIZE))
+    setPlacedTick((n) => n + 1)
   }
   const first = items.length === 0 ? 0 : offset + 1
   const last = offset + items.length
@@ -198,7 +236,7 @@ export function WorkPage() {
       <section className="min-w-0 overflow-hidden border-y bg-background">
         <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2.5">
           <h1 className="mr-2 text-[15px] font-semibold">Work</h1>
-          {VIEWS.map((v) => (
+          {[...VIEWS, ...(mapped ? [{ value: TO_PLACE as ViewKey, label: "To place" }] : [])].map((v) => (
             <button
               key={v.value}
               type="button"
@@ -213,6 +251,7 @@ export function WorkPage() {
               aria-pressed={view === v.value}
             >
               {v.label}
+              {v.value === TO_PLACE && facets && <span className="ml-1 tabular-nums">{facets.to_place}</span>}
             </button>
           ))}
           <Input
@@ -264,11 +303,56 @@ export function WorkPage() {
             onChange={filter(setRepo)}
             options={(facets?.repos ?? []).map((r) => ({ value: r, label: r }))}
           />
-          <span className="inline-flex h-7 items-center gap-1 rounded-md border border-dashed px-2.5 text-xs text-muted-foreground">
-            Group by <b className="font-medium text-foreground">Status</b>
-          </span>
+          {mapped && mapList.length > 1 && (
+            <FilterChip
+              label="Map"
+              anyLabel={activeMap}
+              value={activeMap}
+              onChange={(v) => {
+                setMapKey(v === ANY ? "" : v)
+                setJob(ANY)
+                setOffset(0)
+              }}
+              options={mapList.map((m) => ({ value: m.key, label: m.name || m.key }))}
+            />
+          )}
+          {mapped && view !== TO_PLACE && (
+            <FilterChip label="Job" value={job} onChange={filter(setJob)} options={options} />
+          )}
+          {mapped ? (
+            <FilterChip
+              label="Group by"
+              value={groupBy}
+              onChange={(v) => {
+                setGroupBy(v === "job" ? "job" : "status")
+                setOffset(0)
+              }}
+              options={[
+                { value: "status", label: "Status" },
+                { value: "job", label: "Job" },
+              ]}
+              anyLabel="Status"
+            />
+          ) : (
+            <span className="inline-flex h-7 items-center gap-1 rounded-md border border-dashed px-2.5 text-xs text-muted-foreground">
+              Group by <b className="font-medium text-foreground">Status</b>
+            </span>
+          )}
         </div>
 
+        {maps.error && (
+          <p role="alert" className="px-4 py-3 text-sm text-destructive">
+            Could not load the process maps, so job controls are hidden: {maps.error}
+          </p>
+        )}
+        {mapDetail.error && (
+          <p role="alert" className="px-4 py-3 text-sm text-destructive">
+            Could not load the jobs of this map: {mapDetail.error}{" "}
+            <button type="button" className="underline" onClick={() => setDetailAttempt((n) => n + 1)}>
+              Retry
+            </button>
+          </p>
+        )}
         {page.error && <p className="px-4 py-3 text-sm text-destructive">{page.error}</p>}
         {!page.loading && !page.error && items.length === 0 && (
           <p className="px-4 py-3 text-sm text-muted-foreground">
@@ -288,6 +372,38 @@ export function WorkPage() {
           </p>
         )}
 
+        {byJob &&
+          groupByJob(items).map((process) => (
+            <div key={process.id} data-process={process.title}>
+              <div className="flex items-center gap-2 border-b bg-muted px-4 py-1.5 text-[13px] font-semibold">
+                {process.title}
+              </div>
+              {process.jobs.map((j) => (
+                <div key={j.key} data-job={j.key}>
+                  {j.key !== "-" && j.key !== "none" && (
+                    <div className="flex items-baseline gap-2 border-b bg-fill px-4 py-1 pl-7 text-xs font-medium">
+                      {j.title}
+                      {j.activity && <span className="font-normal text-muted-foreground">{j.activity}</span>}
+                    </div>
+                  )}
+                  {j.rows.map((item) => (
+                    <div key={item.id}>
+                      <WorkRow item={item} />
+                      {view === TO_PLACE && mapped && (
+                        <PlaceControls
+                          item={item}
+                          mapKey={activeMap}
+                          options={options}
+                          onDone={placedDone}
+                        />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          ))}
+
         {groups.map((group) => (
           <div key={group.status}>
             <div className="flex items-center gap-2 border-b bg-muted px-4 py-1.5 text-[13px] font-semibold">
@@ -298,7 +414,12 @@ export function WorkPage() {
               </span>
             </div>
             {group.rows.map((item) => (
-              <WorkRow key={item.id} item={item} />
+              <div key={item.id}>
+                <WorkRow item={item} />
+                {view === TO_PLACE && mapped && (
+                  <PlaceControls item={item} mapKey={activeMap} options={options} onDone={placedDone} />
+                )}
+              </div>
             ))}
           </div>
         ))}
@@ -432,7 +553,7 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 }
 
 const LINK_ROW =
-  "flex items-center gap-2 rounded-md px-1.5 py-1 text-[13px] text-foreground hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
+  "flex items-center gap-2 rounded-md px-1.5 py-1 text-[13px] text-foreground hover:bg-row-hover"
 
 function RecordLink({
   obj,
@@ -652,7 +773,6 @@ function WorkDetail({
   const isLinear = work.source_system === "linear"
   const editable = work.source_system === "" || isLinear
   const [editing, setEditing] = useState(false)
-
   return (
     <div className="grid lg:grid-cols-[minmax(0,1fr)_300px]">
       <div className="min-w-0 border-b px-[18px] py-3.5 lg:col-start-1 lg:row-start-1">
@@ -725,6 +845,7 @@ function WorkDetail({
         </dd>
         <dt className="text-muted-foreground">Repo</dt>
         <dd className="truncate">{work.repo || <span className="text-muted-foreground">None</span>}</dd>
+        <JobField item={work} onChanged={onSaved} />
         {work.source_url && (
           <>
             <dt className="text-muted-foreground">{isLinear ? "Linear" : "Source"}</dt>
@@ -882,7 +1003,7 @@ export function WorkEditor({
         className="min-h-[320px] font-mono text-[13px] leading-relaxed"
       />
       {conflict && (
-        <div role="alert" className="space-y-2 rounded-md border border-amber-400 bg-amber-50 p-3 text-[13px] dark:bg-amber-950/40">
+        <div role="alert" className="space-y-2 rounded-md border border-warn-edge bg-warn-fill p-3 text-[13px]">
           <p className="font-medium">
             This ticket changed in {where} since you opened the editor. Nothing was saved.
           </p>

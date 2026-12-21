@@ -41,6 +41,7 @@ from mira.registry import search_words as _search_words
 from mira.registry import split as _split
 from mira.registry import tables as _tables
 from mira.registry import wording as _wording
+from mira.registry import work_jobs as _work_jobs
 from mira.registry.access import AccessContext
 from mira.registry.authority import (
     CycleError,
@@ -5658,6 +5659,7 @@ class Registry:
             ctx["evidence"] += self._evidence_for(named, access)
         self._work_rows([ctx["work"]], access)
         ctx["work"]["description_field"] = work_text_field(ctx["work"])
+        ctx["work"]["placements"] = _work_jobs.placements(self.db, ctx["work"]["id"])
         ctx["edits"] = self.work_edits(ctx["work"]["id"])
         deps = ctx["dependencies"]
         related = [*ctx["children"], *deps["blocks"], *deps["blocked_by"], *deps["relates"]]
@@ -5781,6 +5783,9 @@ class Registry:
         owner: str | None = None,
         has_decisions: bool | None = None,
         repo: str | None = None,
+        map_key: str | None = None,
+        job: str | None = None,
+        placed: str | None = None,
         access: AccessContext | None = None,
     ) -> tuple[str, list]:
         """WHERE and params for live work the caller can see, under the page's filters.
@@ -5836,6 +5841,11 @@ class Registry:
                 *_WORK_DECISION_STATUSES,
                 *t_params,
             ]
+        job_where, job_params = _work_jobs.job_filters(
+            self.db, map_key=map_key, job=job, placed=placed, status_sql=_WORK_STATUS_SQL
+        )
+        where += job_where
+        params += job_params
         for word in dict.fromkeys(q.lower().split()):
             where.append(
                 "LOWER(title || ' ' || ticket || ' ' || id || ' ' || summary || ' ' || body "
@@ -5845,7 +5855,7 @@ class Registry:
         return " AND ".join(where), params
 
     def work_page(
-        self, *, limit: int = 50, offset: int = 0, **filters: Any
+        self, *, limit: int = 50, offset: int = 0, group: str | None = None, **filters: Any
     ) -> tuple[list[dict], int]:
         """One page of work and the full match count.
 
@@ -5855,15 +5865,26 @@ class Registry:
         ``team``, ``status_group``, ``status_label``, ``decision_counts`` and
         ``blocked``.
         """
+        if group not in (None, "", "status", "job"):
+            raise RegistryError("group must be status or job")
         where, params = self._work_where(**filters)
         limit, offset = max(1, int(limit)), max(0, int(offset))
+        # The job on each row is read for the job grouping and for the To place list.
+        wants_job = group == "job" or filters.get("placed") == "no"
+        job_map = _work_jobs.resolve_map(self.db, filters.get("map_key")) if wants_job else None
+        order, order_params = ("", [])
+        if job_map and group == "job":
+            order, order_params = _work_jobs.job_order(job_map["id"])
+            order += ", "
         rows = self._select(
-            f"{where} ORDER BY {_WORK_STATUS_RANK_SQL}, "
+            f"{where} ORDER BY {order}{_WORK_STATUS_RANK_SQL}, "
             "CASE WHEN priority BETWEEN 1 AND 4 THEN priority ELSE 5 END, "
             "updated_at DESC, id LIMIT ? OFFSET ?",
-            [*params, limit, offset],
+            [*params, *order_params, limit, offset],
             kind="work",
         )
+        if job_map:
+            _work_jobs.annotate(self.db, rows, job_map["id"], job_map["key"])
         if 0 < len(rows) < limit or (not rows and offset == 0):
             # The last page: its rows end the count, so the filters need no second scan.
             total = offset + len(rows)
@@ -5878,6 +5899,7 @@ class Registry:
         ``by_status`` counts every group across all pages. ``teams``,
         ``owners`` and ``repos`` list what the caller's visible work holds.
         """
+        place_status = filters.get("status")
         filters = {k: v for k, v in filters.items() if k != "status"}
         access = filters.get("access")
         where, params = self._work_where(**filters)
@@ -5902,8 +5924,20 @@ class Registry:
                 owners.add(owner)
             if repo:
                 repos.add(repo)
+        to_place = 0
+        if _work_jobs.resolve_map(self.db, filters.get("map_key")):
+            # The To place list reads all work, so its badge does too: no view, no job.
+            # It honors the Status chip like the list; by_status above does not.
+            place_where, place_params = self._work_where(
+                **{**filters, "placed": "no", "job": None, "view": "all", "status": place_status}
+            )
+            found = self.db.execute(
+                f"SELECT COUNT(*) FROM registry_work WHERE {place_where}", place_params
+            )
+            to_place = int(found[0][0]) if found else 0
         return {
             "by_status": by_status,
+            "to_place": to_place,
             "total": sum(by_status.values()),
             "teams": sorted(teams),
             "owners": sorted(owners, key=str.lower),

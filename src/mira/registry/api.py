@@ -482,6 +482,9 @@ def _work_filters(
     owner: str | None,
     has_decisions: bool | None,
     repo: str | None,
+    map_key: str | None = None,
+    job: str | None = None,
+    placed: str | None = None,
 ) -> dict[str, Any]:
     user = getattr(request.state, "user", None)
     return {
@@ -493,6 +496,9 @@ def _work_filters(
         "owner": owner,
         "has_decisions": has_decisions,
         "repo": repo or None,
+        "map_key": map_key or None,
+        "job": job or None,
+        "placed": placed or None,
         "access": _access(request),
     }
 
@@ -508,6 +514,10 @@ def works(
     owner: str | None = None,
     has_decisions: bool | None = None,
     repo: str | None = None,
+    map: str | None = None,
+    job: str | None = None,
+    placed: str | None = None,
+    group: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[dict]:
@@ -517,10 +527,19 @@ def works(
     signed-in account). ``status`` is a status group (see ``WORK_STATUSES``).
     Items come grouped by status, with ``decision_counts``, ``blocked`` and
     ``agent_attribution``. The body stays a plain list.
+
+    ``map`` names a process map (the first when empty). ``job`` keeps work placed
+    on that job id. ``placed`` is ``yes``, ``none`` (marked as serving no job) or
+    ``no`` (open work still to place). ``group=job`` orders by flow, process and
+    job, unplaced last, and adds ``job`` to each item.
     """
-    filters = _work_filters(request, q, view, team, priority, owner, has_decisions, repo)
+    filters = _work_filters(
+        request, q, view, team, priority, owner, has_decisions, repo, map, job, placed
+    )
     with _reg().work_reader() as reader:
-        items, total = _call(reader.work_page, status=status, limit=limit, offset=offset, **filters)
+        items, total = _call(
+            reader.work_page, status=status, limit=limit, offset=offset, group=group, **filters
+        )
         response.headers["X-Total-Count"] = str(total)
         return _with_agents(reader, items, filters["access"])
 
@@ -534,11 +553,21 @@ def work_counts(
     owner: str | None = None,
     has_decisions: bool | None = None,
     repo: str | None = None,
+    map: str | None = None,
+    job: str | None = None,
+    placed: str | None = None,
+    status: str | None = None,
 ) -> dict:
-    """Status-group counts under the Work page's filters, and its filter choices."""
-    filters = _work_filters(request, q, view, team, priority, owner, has_decisions, repo)
+    """Status-group counts under the Work page's filters, and its filter choices.
+
+    ``status`` narrows only the ``to_place`` badge, so it matches the To place
+    list. ``by_status`` always counts every group.
+    """
+    filters = _work_filters(
+        request, q, view, team, priority, owner, has_decisions, repo, map, job, placed
+    )
     with _reg().work_reader() as reader:
-        return _call(reader.work_counts, **filters)
+        return _call(reader.work_counts, status=status or None, **filters)
 
 
 @router.post("/work")

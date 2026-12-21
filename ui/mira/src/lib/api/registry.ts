@@ -108,8 +108,27 @@ export interface RegistryObject {
 
 export type WorkStatus = "progress" | "review" | "todo" | "backlog" | "done" | "canceled"
 
+/** Where a ticket sits in one process map. `unplaced` has no other field. */
+export interface WorkJob {
+  map: string
+  state: "placed" | "suggested" | "none" | "unplaced"
+  reason?: string
+  job?: string
+  title?: string
+  activity?: string
+  process?: string
+  /** The process node's stable id, apart from its title. */
+  process_id?: string
+  said_by?: "person" | "agent"
+  confirmed?: boolean
+}
+
 /** A work item as the Work page lists it. */
 export interface WorkItem extends RegistryObject {
+  /** With `group=job`: the ticket's place in that map. */
+  job?: WorkJob
+  /** On a ticket's page: its place in every map. */
+  placements?: WorkJob[]
   team: string
   status_group: WorkStatus
   status_label: string
@@ -177,14 +196,19 @@ export interface WorkQuery {
   owner?: string
   has_decisions?: boolean
   repo?: string
-  /** A map node id, or "on" or "off" for decisions on any job or on none. */
+  /** Map key; the first map when empty. Used with `job`, `placed` and `group`. */
+  map?: string
   job?: string
+  /** `no` is the To place list; `none` is work marked as serving no job. */
+  placed?: "yes" | "no" | "none"
+  group?: "job"
   limit: number
   offset: number
 }
 
 export interface WorkCounts {
   by_status: Record<WorkStatus, number>
+  to_place: number
   total: number
   teams: string[]
   owners: string[]
@@ -426,8 +450,13 @@ function workParams(query: WorkQuery, page: boolean): URLSearchParams {
   if (query.owner) params.set("owner", query.owner)
   if (query.has_decisions !== undefined) params.set("has_decisions", String(query.has_decisions))
   if (query.repo) params.set("repo", query.repo)
+  if (query.map) params.set("map", query.map)
+  if (query.job) params.set("job", query.job)
+  if (query.placed) params.set("placed", query.placed)
+  // Counts send status only for the To place badge; by_status ignores it.
+  if (query.status) params.set("status", query.status)
   if (page) {
-    if (query.status) params.set("status", query.status)
+    if (query.group) params.set("group", query.group)
     params.set("limit", String(query.limit))
     params.set("offset", String(query.offset))
   }

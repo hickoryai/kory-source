@@ -1,4 +1,4 @@
-import { fetchJson, postJson } from "./http"
+import { fetchJson, postJson, putJson } from "./http"
 
 // Kory Source process map read routes (fork-owned; see FORK.md).
 
@@ -129,7 +129,21 @@ const guarded =
     }
   }
 
+/** What a person can say about where a ticket sits. `suggested` is for agents. */
+export interface PlaceWorkBody {
+  map: string
+  job?: string
+  state: "placed" | "none"
+}
+
 export const processMapApi = {
+  /** The one path that places a ticket: a job, or "serves no job". */
+  placeWork: guarded((workKey: string, body: PlaceWorkBody) =>
+    putJson<{ state: string; changed?: boolean }>(
+      `/api/registry/work/${seg(workKey)}/job`,
+      { ...body, reason: "" },
+    ),
+  ),
   list: () => fetchJson<MapSummary[]>("/api/registry/maps"),
   get: guarded((key: string) => fetchJson<MapDetail>(base(key))),
   job: guarded((key: string, jobId: string) =>

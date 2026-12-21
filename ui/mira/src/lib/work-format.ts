@@ -46,7 +46,7 @@ export function eventDate(epoch: number | undefined): string {
 export const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-px text-[11px]"
 export const TONES = {
   neutral: "border text-muted-foreground",
-  ok: "bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-400",
-  agent: "bg-yellow-100 text-yellow-700 dark:bg-yellow-950 dark:text-yellow-400",
-  bad: "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-400",
+  ok: "bg-tone-ok-fill text-tone-ok",
+  agent: "bg-tone-agent-fill text-tone-agent",
+  bad: "bg-tone-bad-fill text-tone-bad",
 }
