@@ -166,6 +166,15 @@ describe("MapPage", () => {
     expect(container.querySelector('tr[data-job="j1"] td[data-role="Owner"] [data-letters="R"]')).toBeTruthy()
   })
 
+  it("leaves the grid when the arrangement changes, not on a re-click", async () => {
+    const { container } = mount("/map?view=grid")
+    await screen.findByText("Mix the dough")
+    fireEvent.click(screen.getByRole("button", { name: "By flow" }))
+    expect(container.querySelector("[data-raci-grid]")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "By role" }))
+    await waitFor(() => expect(container.querySelector("[data-raci-grid]")).toBeNull())
+  })
+
   it("shows an agent-said job's title in its grid row, beside the marker", async () => {
     const { container } = mount("/map?view=grid")
     const row = (await screen.findByText("Proof the dough")).closest("tr")!

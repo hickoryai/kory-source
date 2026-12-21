@@ -272,7 +272,10 @@ function MapView({
           label="Arrange"
           value={by}
           options={[["flow", "By flow"], ["role", "By role"]]}
-          onChange={(v) => set({ by: v === "role" ? "role" : null, view: null })}
+          onChange={(v) => {
+            if (v === by) return
+            set({ by: v === "role" ? "role" : null, view: null })
+          }}
         />
         {lensOn && <select
           className={field}
