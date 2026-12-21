@@ -170,6 +170,107 @@ def test_overrides_rebuild_each_variant():
     assert pm.apply_overrides(standard, overrides.get("North")) == standard
 
 
+# ── a role with more than one letter ───────────────────────────────────
+
+
+def two_letter_file() -> dict:
+    f = make_file()
+    f["jobs"][1]["raci"] = [{"role": "Clerk", "letters": ["R", "A"]}]
+    return f
+
+
+def test_a_line_may_hold_several_letters_strongest_first():
+    data = pm.parse_file(two_letter_file())
+    line = data["jobs"][1]["raci"][0]
+    assert (line["letter"], line["letters"]) == ("A", "AR")
+    old = pm.parse_file(make_file())["jobs"][0]["raci"][1]
+    assert (old["letter"], old["letters"]) == ("R", "R")
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ({"letters": []}, "letters"),
+        ({"letters": "AR"}, "letters"),
+        ({"letters": ["A", "X"]}, "letters"),
+        ({"letters": ["A", "A"]}, "twice"),
+        ({"letters": ["R", "A"], "letter": "R"}, "disagree"),
+    ],
+)
+def test_bad_letters_are_refused(line, message):
+    f = make_file()
+    f["jobs"][1]["raci"] = [{"role": "Clerk", **line}]
+    with pytest.raises(RegistryError, match=message):
+        pm.parse_file(f)
+
+
+def test_letter_and_letters_that_agree_are_accepted():
+    f = make_file()
+    f["jobs"][1]["raci"] = [{"role": "Clerk", "letter": "A", "letters": ["R", "A"]}]
+    assert pm.parse_file(f)["jobs"][1]["raci"][0]["letters"] == "AR"
+
+
+def test_one_role_with_a_and_r_satisfies_both_rules_but_two_a_roles_still_flag():
+    assert pm.gap_rules({"Clerk": "AR"}) == []
+    assert pm.gap_rules({"Clerk": "AR", "Manager": "A"}) == ["many_accountable"]
+    assert pm.gap_rules({"Clerk": "CI"}) == ["no_accountable", "no_responsible"]
+
+
+def test_a_role_with_other_letters_in_the_same_variant_is_refused():
+    lines = [
+        {"role": "Clerk", "letters": "AR", "variants": ["North"]},
+        {"role": "Clerk", "letter": "A", "variants": ["North"]},
+    ]
+    with pytest.raises(RegistryError, match="letters"):
+        pm.effective(lines, ["North"])
+
+
+def test_two_letters_are_stored_read_and_reimported_without_change(reg):
+    load(reg, two_letter_file())
+    row = reg.db.execute(
+        "SELECT x.letter, x.letters FROM map_raci x JOIN map_nodes n ON n.id = x.node_id "
+        "WHERE n.ext_id = 'j2'"
+    )
+    assert row == [("A", "AR")]
+    job = pr.read_job(reg.db, "acme", "j2", DENIED)
+    assert job["raci"]["standard"] == [{"role": "Clerk", "letter": "A", "letters": ["A", "R"]}]
+    assert job["gaps"] == []
+    brief = job["agent_brief"]
+    assert brief["accountable"] == ["Clerk"] and brief["responsible"] == ["Clerk"]
+    again = load(reg, two_letter_file())
+    assert again["counts"]["raci"] == {"added": 0, "changed": 0, "removed": 0}
+
+
+def test_a_row_from_before_the_letters_column_reads_as_its_one_letter(reg):
+    load(reg)
+    reg.db.execute("UPDATE map_raci SET letters = ''")
+    job = pr.read_job(reg.db, "acme", "j1", DENIED)
+    assert job["raci"]["standard"][1] == {"role": "Clerk", "letter": "R", "letters": ["R"]}
+    again = load(reg)
+    assert again["counts"]["raci"] == {"added": 0, "changed": 0, "removed": 0}
+
+
+def test_an_older_release_changing_only_letter_wins_over_stale_letters(reg):
+    load(reg, two_letter_file())
+    reg.db.execute("UPDATE map_raci SET letter = 'C' WHERE letters = 'AR'")
+    job = pr.read_job(reg.db, "acme", "j2", DENIED)
+    assert job["raci"]["standard"] == [{"role": "Clerk", "letter": "C", "letters": ["C"]}]
+    assert {g["rule"] for g in job["gaps"]} >= {"no_accountable", "no_responsible"}
+
+
+def test_letters_are_put_in_strength_order_whatever_the_input_order():
+    assert pm.line_letters({"letters": ["R", "A"], "letter": "R"}) == "AR"
+    assert pm.line_letters({"letters": "RA", "letter": "R"}) == "AR"
+    assert pm.line_letters({"letter": "-"}) == "-"
+    pm.effective(
+        [
+            {"role": "Clerk", "letter": "R", "letters": ["R", "A"], "variants": []},
+            {"role": "Clerk", "letter": "A", "letters": "AR", "variants": []},
+        ],
+        ["North"],
+    )
+
+
 # ── gap rules ───────────────────────────────────────────────────────────
 
 
@@ -344,7 +445,10 @@ def test_the_map_read_lists_structure_roles_raci_and_counts(reg):
     assert jobs["j1"]["open_work"] == 1 and jobs["j1"]["gaps"] == 1 and jobs["j2"]["gaps"] == 1
     assert jobs["j3"]["gaps"] == 1
     assert jobs["j1"]["raci"]["variants"] == {
-        "East": [{"role": "Clerk", "letter": "-"}, {"role": "Auditor", "letter": "C"}]
+        "East": [
+            {"role": "Clerk", "letter": "-", "letters": ["-"]},
+            {"role": "Auditor", "letter": "C", "letters": ["C"]},
+        ]
     }
     assert data["last_import"]["actor"] == "admin@example.com"
     with pytest.raises(RegistryError):
@@ -367,12 +471,12 @@ def test_the_job_read_has_who_gaps_work_decisions_refs_and_a_brief(reg):
     assert [w["ticket"] for w in job["work"]] == ["ACM-12"]
     assert [d["title"] for d in job["decisions"]] == ["Quotes expire after 30 days"]
     assert job["raci"]["standard"] == [
-        {"role": "Manager", "letter": "A"},
-        {"role": "Clerk", "letter": "R"},
+        {"role": "Manager", "letter": "A", "letters": ["A"]},
+        {"role": "Clerk", "letter": "R", "letters": ["R"]},
     ]
     assert job["raci"]["variants"]["East"] == [
-        {"role": "Manager", "letter": "A"},
-        {"role": "Auditor", "letter": "C"},
+        {"role": "Manager", "letter": "A", "letters": ["A"]},
+        {"role": "Auditor", "letter": "C", "letters": ["C"]},
     ]
     assert job["raci"]["differs"] == ["East"]
     assert job["gaps"] == [{"rule": "no_responsible", "variant": "East"}]

@@ -8,6 +8,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A role can hold more than one RACI letter on a job.** A map file line may
+  give `"letters": ["A", "R"]`; the single `"letter"` form still works, and a
+  line with both must agree (`letter` is the strongest, in the order A, R, C,
+  I). Migration 030 adds `map_raci.letters`; `letter` keeps the strongest
+  letter, and existing rows read as their one letter with no backfill. Every
+  read line keeps `letter` and gains `letters`. Gap rules count roles, so one
+  role that is Accountable and Responsible satisfies both rules, while two
+  roles holding A still flag `many_accountable`. The agent brief lists a role
+  under each group it belongs to.
 - **One default look.** The dashboard uses the round 24 look: sage chrome and
   paper content in light mode, green as the action color, flat full-width
   menu rows with a 2px edge, 6px cards, 5px controls, one outlined group for
