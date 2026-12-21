@@ -8,7 +8,12 @@ import { jobLink } from "./decision-jobs-model"
 // "Where it sits on the map" for one decision, and the Job pill for a list row.
 // A decision has no placement of its own: it follows its ticket (see FORK.md).
 
-export function JobPill({ jobs }: { jobs: DecisionJob[] | undefined }) {
+function failure(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export function JobPill({ jobs, error }: { jobs: DecisionJob[] | undefined; error?: unknown }) {
+  if (error) return <span className="text-xs text-destructive">{failure(error)}</span>
   if (!jobs) return <span className="text-xs text-muted-foreground">…</span>
   const first = jobs[0]
   if (!first) return <span className="text-xs text-muted-foreground">Not on a job yet</span>
@@ -23,17 +28,32 @@ export function JobPill({ jobs }: { jobs: DecisionJob[] | undefined }) {
   )
 }
 
-export function MapSection({ jobs, hasTicket }: { jobs: DecisionJob[] | undefined; hasTicket: boolean }) {
+export function MapSection({
+  jobs,
+  hasTicket,
+  error,
+}: {
+  jobs: DecisionJob[] | undefined
+  hasTicket?: boolean
+  error?: unknown
+}) {
   return (
     <>
       <SectionTitle>Where it sits on the map</SectionTitle>
-      {!jobs ? (
+      {error ? (
+        <p className="text-sm text-destructive">{failure(error)}</p>
+      ) : !jobs ? (
         <p className="text-sm text-muted-foreground">Loading…</p>
       ) : jobs.length === 0 ? (
         <div className="rounded-md border px-2.5 py-2 text-sm">
           <b>Not on a job yet.</b>
           <p className="mt-1 text-xs text-muted-foreground">
-            {hasTicket ? "Its ticket sits on no job." : "It has no ticket."} Nobody on the map is
+            {hasTicket === undefined
+              ? "It has no ticket, or its ticket sits on no job."
+              : hasTicket
+                ? "Its ticket sits on no job."
+                : "It has no ticket."}{" "}
+            Nobody on the map is
             Accountable for it.
           </p>
         </div>
@@ -50,8 +70,14 @@ export function MapSection({ jobs, hasTicket }: { jobs: DecisionJob[] | undefine
               </Link>
               <div className="mt-1 flex items-center gap-2 text-xs">
                 <span className="rounded bg-muted px-1.5 font-semibold">A</span>
-                <span>{j.accountable.join(", ") || "Nobody Accountable"}</span>
-                <span className="ml-auto text-muted-foreground">keeps this decision true</span>
+                {j.accountable.length > 0 ? (
+                  <>
+                    <span>{j.accountable.join(", ")}</span>
+                    <span className="ml-auto text-muted-foreground">keeps this decision true</span>
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">Nobody Accountable</span>
+                )}
               </div>
             </div>
           ))}

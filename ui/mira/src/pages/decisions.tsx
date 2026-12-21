@@ -269,15 +269,19 @@ export function DecisionsPage() {
   const jobsRun = useAsync(
     async () => ({
       key: lookupKey,
+      userId,
       jobs: lookup.length ? await registryApi.decisionJobs(lookup) : {},
     }),
-    [lookupKey, refreshKey],
+    [lookupKey, refreshKey, userId],
   )
-  const jobsOf = (id: string) => (jobsRun.data?.key === lookupKey ? jobsRun.data.jobs[id] : undefined)
+  // Only a lookup made for this page and this account counts; an id the map omits is on no job.
+  const jobsCurrent =
+    jobsRun.data?.key === lookupKey && jobsRun.data.userId === userId ? jobsRun.data : undefined
+  const jobsOf = (id: string) => (jobsCurrent ? (jobsCurrent.jobs[id] ?? []) : undefined)
   // The jobs on this page, plus the chosen one so it stays listed when the page changes.
   const choices = new Map<string, string>()
   if (picked) choices.set(picked.id, picked.title)
-  for (const list of Object.values(jobsRun.data?.jobs ?? {}))
+  for (const list of Object.values(jobsCurrent?.jobs ?? {}))
     for (const j of list) choices.set(j.job.id, j.job.title)
   const jobChoices = [...choices].map(([value, label]) => ({ value, label }))
   const chooseJob = (value: string) => {
@@ -414,7 +418,7 @@ export function DecisionsPage() {
                         </td>
                         {hasMap && (
                           <td className="px-3 py-2.5">
-                            <JobPill jobs={jobsOf(obj.id)} />
+                            <JobPill jobs={jobsOf(obj.id)} error={jobsRun.error} />
                           </td>
                         )}
                         <td className="whitespace-nowrap px-3 py-2.5">{easternDate(decidedAt(obj))}</td>
@@ -453,7 +457,7 @@ export function DecisionsPage() {
                     {hasMap && (
                       <div className="mt-0.5 text-xs">
                         <span className="text-muted-foreground">Job: </span>
-                        <JobPill jobs={jobsOf(obj.id)} />
+                        <JobPill jobs={jobsOf(obj.id)} error={jobsRun.error} />
                       </div>
                     )}
                     <div className="mt-0.5 text-xs text-muted-foreground">
@@ -506,7 +510,11 @@ export function DecisionsPage() {
               onChanged={refresh}
               afterWho={
                 hasMap ? (
-                  <MapSection jobs={jobsOf(activeId)} hasTicket={Boolean(activeRow?.ticket)} />
+                  <MapSection
+                    jobs={jobsOf(activeId)}
+                    error={jobsRun.error}
+                    hasTicket={activeRow ? Boolean(activeRow.ticket) : undefined}
+                  />
                 ) : undefined
               }
             />

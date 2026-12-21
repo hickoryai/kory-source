@@ -7,11 +7,13 @@ import { registryApi, type DecisionJob, type RegistryObject } from "@/lib/api/re
 
 import { DecisionsPage } from "./decisions"
 
+const account = vi.hoisted(() => ({ id: 1 }))
 vi.mock("@/lib/auth", () => ({
-  useAuth: () => ({ user: { id: 1, username: "example-user", is_admin: true } }),
+  useAuth: () => ({ user: { id: account.id, username: "example-user", is_admin: true } }),
 }))
 
 afterEach(() => {
+  account.id = 1
   cleanup()
   vi.restoreAllMocks()
 })
@@ -46,12 +48,13 @@ function setup(maps: boolean) {
   vi.spyOn(processMapApi, "list").mockResolvedValue(
     maps ? ([{ key: "bakery", name: "Example Bakery" }] as MapSummary[]) : [],
   )
-  render(
+  const ui = () => (
     <MemoryRouter initialEntries={["/decisions/dec_1"]}>
       <DecisionsPage />
-    </MemoryRouter>,
+    </MemoryRouter>
   )
-  return { decisions, jobs }
+  const view = render(ui())
+  return { decisions, jobs, view, ui }
 }
 
 describe("Decisions by job", () => {
@@ -89,5 +92,45 @@ describe("Decisions by job", () => {
     await waitFor(() => expect(decisions.mock.calls.at(-1)![0].job).toBe("on"))
     fireEvent.click(screen.getByRole("button", { name: /^1Not on a job yet$/ }))
     await waitFor(() => expect(decisions.mock.calls.at(-1)![0].job).toBe("off"))
+  })
+
+  it("shows a failed job lookup instead of a loading mark", async () => {
+    const { jobs } = setup(true)
+    jobs.mockReset()
+    cleanup()
+    jobs.mockRejectedValue(new Error("jobs failed"))
+    render(
+      <MemoryRouter initialEntries={["/decisions/dec_1"]}>
+        <DecisionsPage />
+      </MemoryRouter>,
+    )
+    expect((await screen.findAllByText("jobs failed")).length).toBeGreaterThan(0)
+    expect(screen.queryByText("Loading…")).toBeNull()
+  })
+
+  it("reads an id the map omits as not on a job yet", async () => {
+    const { jobs } = setup(true)
+    jobs.mockReset()
+    cleanup()
+    jobs.mockResolvedValue({ dec_1: [JOB] })
+    render(
+      <MemoryRouter initialEntries={["/decisions/dec_1"]}>
+        <DecisionsPage />
+      </MemoryRouter>,
+    )
+    await screen.findAllByText("Mix the dough")
+    await waitFor(() => expect(screen.getAllByText("Not on a job yet").length).toBeGreaterThan(2))
+    expect(screen.queryByText("…")).toBeNull()
+  })
+
+  it("drops another account's placements when the signed-in account changes", async () => {
+    const { jobs, view, ui } = setup(true)
+    await screen.findAllByText("Mix the dough")
+    jobs.mockResolvedValue({ dec_1: [], dec_2: [] })
+    account.id = 2
+    view.rerender(ui())
+    await waitFor(() => expect(jobs.mock.calls.length).toBeGreaterThan(1))
+    await waitFor(() => expect(screen.queryAllByText("Mix the dough").length).toBe(0))
+    expect(jobs.mock.calls.length).toBeGreaterThan(1)
   })
 })
