@@ -101,17 +101,18 @@ def _raci_by_node(db: RegistryDB, map_id: str, node_id: str | None = None) -> di
     if node_id:
         where, params = where + " AND r.node_id = ?", [*params, node_id]
     out: dict[str, dict] = {}
-    for node, role, letter, variant in db.execute(
-        "SELECT r.node_id, ro.name, r.letter, COALESCE(v.name, '') FROM map_raci r "
+    for node, role, letter, letters, variant in db.execute(
+        "SELECT r.node_id, ro.name, r.letter, r.letters, COALESCE(v.name, '') FROM map_raci r "
         "JOIN map_roles ro ON ro.id = r.role_id LEFT JOIN map_variants v ON v.id = r.variant_id "
         f"WHERE {where} ORDER BY ro.sort_order, ro.name",
         params,
     ):
         entry = out.setdefault(node, {"standard": {}, "variants": {}})
+        held = letters or letter  # a row from before `letters` reads as its one letter
         if variant:
-            entry["variants"].setdefault(variant, {})[role] = letter
+            entry["variants"].setdefault(variant, {})[role] = held
         else:
-            entry["standard"][role] = letter
+            entry["standard"][role] = held
     return out
 
 
@@ -191,11 +192,9 @@ def read_map(db: RegistryDB, key: str, access: AccessContext | None) -> dict:
             {
                 **node,
                 "raci": {
-                    "standard": [
-                        {"role": r, "letter": ltr} for r, ltr in entry["standard"].items()
-                    ],
+                    "standard": [_line(r, ltr) for r, ltr in entry["standard"].items()],
                     "variants": {
-                        v: [{"role": r, "letter": ltr} for r, ltr in diff.items()]
+                        v: [_line(r, ltr) for r, ltr in diff.items()]
                         for v, diff in entry["variants"].items()
                     },
                 },
@@ -333,13 +332,18 @@ def _ancestors(db: RegistryDB, node_id: str) -> list[dict]:
     return out
 
 
+def _line(role: str, letters: str) -> dict:
+    """One read line. `letter` is the strongest letter, kept for older readers."""
+    return {"role": role, "letter": letters[0], "letters": list(letters)}
+
+
 def _lines(raci: dict[str, str]) -> list[dict]:
-    return [{"role": r, "letter": ltr} for r, ltr in raci.items() if ltr != NO_LINE]
+    return [_line(r, ltr) for r, ltr in raci.items() if ltr != NO_LINE]
 
 
 def _brief(job: dict, standard: dict[str, str], open_work: int, decisions: int) -> dict:
     """What an agent is told about a job: who answers for it, and what is in flight."""
-    names = {ltr: [r for r, x in standard.items() if x == ltr] for ltr in "RACI"}
+    names = {ltr: [r for r, x in standard.items() if ltr in x] for ltr in "RACI"}
     parts = [f"Job: {job['title']}."]
     for ltr, label in (("A", "Accountable"), ("R", "Responsible"), ("C", "Consulted")):
         parts.append(f"{label}: {', '.join(names[ltr]) or 'no role'}.")
