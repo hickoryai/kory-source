@@ -108,7 +108,9 @@ def _raci_by_node(db: RegistryDB, map_id: str, node_id: str | None = None) -> di
         params,
     ):
         entry = out.setdefault(node, {"standard": {}, "variants": {}})
-        held = letters or letter  # a row from before `letters` reads as its one letter
+        # A row from before `letters` reads as its one letter. An older release that
+        # changed only `letter` leaves `letters` stale, so `letter` wins on a mismatch.
+        held = letters if letters and (not letter or letter == letters[0]) else letter
         if variant:
             entry["variants"].setdefault(variant, {})[role] = held
         else:

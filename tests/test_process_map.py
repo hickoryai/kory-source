@@ -250,6 +250,27 @@ def test_a_row_from_before_the_letters_column_reads_as_its_one_letter(reg):
     assert again["counts"]["raci"] == {"added": 0, "changed": 0, "removed": 0}
 
 
+def test_an_older_release_changing_only_letter_wins_over_stale_letters(reg):
+    load(reg, two_letter_file())
+    reg.db.execute("UPDATE map_raci SET letter = 'C' WHERE letters = 'AR'")
+    job = pr.read_job(reg.db, "acme", "j2", DENIED)
+    assert job["raci"]["standard"] == [{"role": "Clerk", "letter": "C", "letters": ["C"]}]
+    assert {g["rule"] for g in job["gaps"]} >= {"no_accountable", "no_responsible"}
+
+
+def test_letters_are_put_in_strength_order_whatever_the_input_order():
+    assert pm.line_letters({"letters": ["R", "A"], "letter": "R"}) == "AR"
+    assert pm.line_letters({"letters": "RA", "letter": "R"}) == "AR"
+    assert pm.line_letters({"letter": "-"}) == "-"
+    pm.effective(
+        [
+            {"role": "Clerk", "letter": "R", "letters": ["R", "A"], "variants": []},
+            {"role": "Clerk", "letter": "A", "letters": "AR", "variants": []},
+        ],
+        ["North"],
+    )
+
+
 # ── gap rules ───────────────────────────────────────────────────────────
 
 

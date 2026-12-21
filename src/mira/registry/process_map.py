@@ -207,8 +207,11 @@ def line_letters(line: dict) -> str:
     """The letters of one line, strongest first. Accepts ``letters`` or a lone ``letter``."""
     have = line.get("letters")
     if isinstance(have, (list, tuple)):
-        have = "".join(have)
-    return have or line["letter"]
+        have = "".join(c for c in have if isinstance(c, str))
+    text = have if isinstance(have, str) and have else line["letter"]
+    if all(c in STRENGTH for c in text):
+        return "".join(sorted(set(text), key=STRENGTH.index))
+    return text  # NO_LINE ("-") passes through
 
 
 def _letters(raw: dict, where: str) -> str:
