@@ -83,7 +83,7 @@ export function ProductMenu({
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="min-w-48 bg-popover">
         <DropdownMenuItem asChild>
-          <a href="/" aria-current="page" className={`justify-between ${mono}`}>
+          <a href="/" aria-current="true" className={`justify-between ${mono}`}>
             kory_source
             <Check className="size-3.5 text-primary" />
           </a>

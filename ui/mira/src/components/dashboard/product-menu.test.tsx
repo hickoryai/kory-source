@@ -23,7 +23,7 @@ describe("ProductMenu", () => {
     expect(other.getAttribute("href")).toBe("https://code.example.test/")
     const current = screen.getByRole("menuitem", { name: "kory_source" })
     expect(current.querySelector("svg")).toBeTruthy()
-    expect(current.getAttribute("aria-current")).toBe("page")
+    expect(current.getAttribute("aria-current")).toBe("true")
     expect(other.getAttribute("aria-current")).toBeNull()
   })
 })
