@@ -8,6 +8,8 @@ import importlib
 import os
 import time
 from contextlib import contextmanager
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -68,6 +70,46 @@ class TestGitHubProvider:
     def test_requires_token(self):
         with pytest.raises(ProviderError, match="token is required"):
             GitHubProvider(token="")
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "repeated", "wrong head"])
+async def test_required_comment_without_a_unique_marker_stays_unmapped(problem):
+    head = "a" * 40
+    finding = ReviewComment(
+        path="a.py",
+        line=12,
+        end_line=None,
+        severity=Severity.BLOCKER,
+        category="bug",
+        title="Confirm the output format",
+        body="The output format changed.",
+        confidence=0.9,
+        decision_required=True,
+    )
+    ordinary = replace(finding, line=14, decision_required=False)
+    review = rendered(
+        ReviewResult(comments=[ordinary, finding], summary="Findings"), commit_sha=head
+    )
+    client = MagicMock()
+    pull = client.get_repo.return_value.get_pull.return_value
+    posted = [
+        SimpleNamespace(
+            id=100, body=review.inline[0].body, path="a.py", line=None, original_line=14
+        ),
+        SimpleNamespace(id=101, body=review.inline[1].body, path="a.py", line=12),
+    ]
+    if problem == "missing":
+        posted[1].body = "No finding marker."
+    elif problem == "duplicate":
+        posted.append(SimpleNamespace(id=102, body=posted[1].body, path="b.py", line=15))
+    elif problem == "repeated":
+        posted[1].body += "\n" + posted[1].body
+    else:
+        posted[1].body = posted[1].body.replace(head, "b" * 40)
+    pull.create_review.return_value.get_comments.return_value = posted
+    provider = GitHubProvider(token="test-token")
+    with patch.object(provider, "_make_client", return_value=client):
+        assert await provider.post_review(_make_pr_info(), review) == [100, 0]
 
 
 class TestGetRepoPermission:

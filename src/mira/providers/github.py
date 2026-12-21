@@ -8,6 +8,7 @@ import itertools
 import logging
 import os
 import re
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
@@ -531,12 +532,20 @@ class GitHubProvider(BaseProvider):
         again first, and a second failure raises ``UnanchoredReviewError``;
         otherwise it raises ``ProviderError``.
         """
+        from mira.registry.required_decisions import finding_key, is_required, posted_finding_refs
+
         self.last_review_id: int | None = None
         if rendered.is_empty:
             return []
         commit_sha = rendered.commit_sha or None
         require_current_head = rendered.require_current_head
         review_body = rendered.body
+        required_refs = {
+            item.index: (finding_key(item.comment), commit_sha)
+            for item in rendered.inline
+            if commit_sha and is_required(item.comment)
+        }
+        required_counts = Counter(required_refs.values())
 
         # The line GitHub anchors a comment to (the end line for multi-line).
         def _anchor(c: ReviewComment) -> int:
@@ -634,17 +643,29 @@ class GitHubProvider(BaseProvider):
                     comments=review_comments,  # type: ignore[arg-type]
                 )
                 self.last_review_id = int(getattr(review, "id", 0) or 0)
-                # Map the posted comments back to ours by (path, anchored line)
-                # so human replies can later link to the exact comment.
+                # GitHub can omit both line fields or return several findings on one line.
+                # Required findings carry their own identity within this review.
                 try:
                     by_loc: dict[tuple[str, int], int] = {}
+                    by_finding: dict[tuple[str, str], list[int]] = defaultdict(list)
                     for posted_c in review.get_comments():
+                        refs = posted_finding_refs(posted_c.body or "") if required_refs else []
+                        if refs:
+                            for ref in refs:
+                                by_finding[ref].append(posted_c.id if len(refs) == 1 else 0)
+                            continue
                         ln = posted_c.line
                         if ln is None:
                             ln = getattr(posted_c, "original_line", 0) or 0
                         by_loc[(posted_c.path, ln)] = posted_c.id
                     for item in rendered.inline:
-                        ids[item.index] = by_loc.get((item.comment.path, _anchor(item.comment)), 0)
+                        ref = required_refs.get(item.index)
+                        if ref is None:
+                            ids[item.index] = by_loc.get(
+                                (item.comment.path, _anchor(item.comment)), 0
+                            )
+                        elif required_counts[ref] == 1 and len(by_finding[ref]) == 1:
+                            ids[item.index] = by_finding[ref][0]
                 except Exception:
                     logger.debug("Could not map review comment IDs", exc_info=True)
                 return ids
@@ -874,6 +895,32 @@ class GitHubProvider(BaseProvider):
             return await asyncio.to_thread(_fetch)
         except Exception:
             return ""
+
+    async def get_own_review_comment_body(
+        self, pr_info: PRInfo, comment_id: int, app_slug: str
+    ) -> str:
+        """Read the full comment only if this App posted it on this pull request."""
+        token = await self._resolve_token()
+        gh = self._make_client(token)
+
+        def _fetch() -> str:
+            gh_repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
+            pr = gh_repo.get_pull(pr_info.number)
+            comment = pr.get_review_comment(comment_id)
+            # GitHub's comment-by-id endpoint is scoped to the repository.
+            if comment.pull_request_url != pr.url:
+                return ""
+            author = comment.user.login if comment.user else ""
+            if author.casefold() != f"{app_slug}[bot]".casefold():
+                return ""
+            return comment.body or ""
+
+        try:
+            return await asyncio.to_thread(_fetch)
+        except GithubException as exc:
+            if exc.status == 404:
+                return ""
+            raise ProviderError(f"Failed to verify review comment: {exc}") from exc
 
     @retry(
         stop=stop_after_attempt(3),

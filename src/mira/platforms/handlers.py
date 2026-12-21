@@ -372,6 +372,7 @@ async def run_thread_reply(
     bot_name: str = "miracodeai",
     platform: str = "github",
     user_id: int | None = None,
+    failure_reply_to_id: int | None = None,
 ) -> None:
     """Platform-neutral free-form thread reply with intent classification.
 
@@ -391,7 +392,6 @@ async def run_thread_reply(
         user_id=user_id,
     ):
         return
-    llm = create_llm(llm_config_for("indexing", config.llm))
     prompt = _THREAD_REPLY_TEMPLATE.render(
         user_reply=human_reply or "(empty)",
         original_suggestion=original_suggestion,
@@ -399,29 +399,38 @@ async def run_thread_reply(
     # Tool calling forces a schema-valid result — more reliable than parsing
     # free-form JSON. The provider's tenacity decorator retries transient fails.
     try:
+        llm = create_llm(llm_config_for("indexing", config.llm))
         raw = await llm.complete_with_tools(
             messages=[{"role": "user", "content": prompt}],
             tools=[SUBMIT_THREAD_REPLY_TOOL],
             temperature=0.0,
         )
         data = json.loads(strip_think_blocks(strip_code_fences(raw))) if raw else {}
+        intent = str(data.get("intent", "other")).lower()
+        reply_text = strip_check_status(
+            str(data.get("reply") or "").strip(),
+            keep_file_defects=is_ci_config_path(comment_path),
+        )
+        if not reply_text:
+            logger.warning("Free-form thread reply: empty reply (intent=%s)", intent)
     except Exception as exc:
         logger.warning("Free-form thread reply LLM call failed: %s", exc)
-        return
-
-    intent = str(data.get("intent", "other")).lower()
-    reply_text = strip_check_status(
-        str(data.get("reply", "")).strip(),
-        keep_file_defects=is_ci_config_path(comment_path),
-    )
-    if not reply_text:
-        logger.warning("Free-form thread reply: empty reply (intent=%s). Skipping.", intent)
-        return
+        intent, reply_text = "other", ""
 
     try:
-        await provider.reply_to_review_comment(pr_info, comment_id, reply_text)
+        if reply_text:
+            await provider.reply_to_review_comment(pr_info, comment_id, reply_text)
+        elif failure_reply_to_id is not None:
+            check_webhook_work()
+            await provider.reply_to_review_comment(
+                pr_info,
+                failure_reply_to_id,
+                "Could not generate a reply. This reply did not change the review.",
+            )
     except Exception as exc:
         logger.warning("Failed to post thread reply: %s", exc)
+        return
+    if not reply_text:
         return
 
     # A free-form disagreement is an implicit ``reject``: resolving the thread
