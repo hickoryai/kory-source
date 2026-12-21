@@ -556,13 +556,18 @@ def work_counts(
     map: str | None = None,
     job: str | None = None,
     placed: str | None = None,
+    status: str | None = None,
 ) -> dict:
-    """Status-group counts under the Work page's filters, and its filter choices."""
+    """Status-group counts under the Work page's filters, and its filter choices.
+
+    ``status`` narrows only the ``to_place`` badge, so it matches the To place
+    list. ``by_status`` always counts every group.
+    """
     filters = _work_filters(
         request, q, view, team, priority, owner, has_decisions, repo, map, job, placed
     )
     with _reg().work_reader() as reader:
-        return _call(reader.work_counts, **filters)
+        return _call(reader.work_counts, status=status or None, **filters)
 
 
 @router.post("/work")

@@ -17,7 +17,13 @@ export function jobOptions(map: MapDetail | null | undefined): JobOption[] {
   if (!map) return []
   return flowOf(map).flatMap((g) =>
     g.processes.flatMap((p) =>
-      p.jobs.map((j) => ({ value: j.ext_id, label: `${p.node.title} › ${j.title}`, process: p.node.title })),
+      p.activities.flatMap((a) =>
+        a.jobs.map((j) => ({
+          value: j.ext_id,
+          label: [p.node.title, a.name, j.title].filter(Boolean).join(" › "),
+          process: p.node.title,
+        })),
+      ),
     ),
   )
 }
@@ -30,6 +36,8 @@ export interface JobBucket {
   rows: WorkItem[]
 }
 export interface ProcessBucket {
+  /** Stable identity: the process id, or a fixed id for the two unplaced sections. */
+  id: string
   title: string
   jobs: JobBucket[]
 }
@@ -42,11 +50,14 @@ export interface ProcessBucket {
 export function groupByJob(items: WorkItem[]): ProcessBucket[] {
   const out: ProcessBucket[] = []
   for (const item of items) {
-    const placed = item.job?.state === "placed" && item.job.job
-    const process = placed ? item.job?.process || "No process" : NOT_PLACED
-    const key = placed ? (item.job?.job as string) : "-"
+    const state = item.job?.state
+    const placed = state === "placed" && !!item.job?.job
+    const none = state === "none"
+    const id = placed ? `process:${item.job?.process_id || item.job?.process || ""}` : none ? "none" : "unplaced"
+    const process = placed ? item.job?.process || "No process" : none ? "Serves no job" : NOT_PLACED
+    const key = placed ? (item.job?.job as string) : none ? "none" : "-"
     let p = out[out.length - 1]
-    if (!p || p.title !== process) out.push((p = { title: process, jobs: [] }))
+    if (!p || p.id !== id) out.push((p = { id, title: process, jobs: [] }))
     let j = p.jobs[p.jobs.length - 1]
     if (!j || j.key !== key) {
       p.jobs.push(

@@ -30,7 +30,7 @@ import { plainTitle, previewOf, titlePending } from "@/lib/decision-format"
 import { isTicketKey, workKey, workKeyLabel, workPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
-import { jobOptions, groupByJob, type JobOption } from "@/lib/work-job"
+import { jobOptions, groupByJob } from "@/lib/work-job"
 import { PRIORITY_NAMES, STATUS_NAMES, TONES, dueDate, eventDate, priorityName } from "@/lib/work-format"
 import { agentName, whoOf, type Who } from "@/lib/who"
 
@@ -165,9 +165,10 @@ export function WorkPage() {
   const maps = useAsync(() => (routeKey ? Promise.resolve(null) : processMapApi.list()), [!!routeKey])
   const mapList = maps.data ?? []
   const activeMap = mapList.find((m) => m.key === mapKey)?.key ?? mapList[0]?.key ?? ""
+  const [detailAttempt, setDetailAttempt] = useState(0)
   const mapDetail = useAsync(
     () => (activeMap && !routeKey ? processMapApi.get(activeMap) : Promise.resolve(null)),
-    [activeMap, !!routeKey],
+    [activeMap, !!routeKey, detailAttempt],
   )
   const options = jobOptions(mapDetail.data)
   const mapped = mapList.length > 0
@@ -220,6 +221,11 @@ export function WorkPage() {
     const last = groups[groups.length - 1]
     if (last && last.status === item.status_group) last.rows.push(item)
     else groups.push({ status: item.status_group, rows: [item] })
+  }
+  // After a placement the list reads again; if that emptied the last page, step back one.
+  const placedDone = () => {
+    if (offset > 0 && items.length <= 1) setOffset(Math.max(0, offset - PAGE_SIZE))
+    setPlacedTick((n) => n + 1)
   }
   const first = items.length === 0 ? 0 : offset + 1
   const last = offset + items.length
@@ -339,6 +345,14 @@ export function WorkPage() {
             Could not load the process maps, so job controls are hidden: {maps.error}
           </p>
         )}
+        {mapDetail.error && (
+          <p role="alert" className="px-4 py-3 text-sm text-destructive">
+            Could not load the jobs of this map: {mapDetail.error}{" "}
+            <button type="button" className="underline" onClick={() => setDetailAttempt((n) => n + 1)}>
+              Retry
+            </button>
+          </p>
+        )}
         {page.error && <p className="px-4 py-3 text-sm text-destructive">{page.error}</p>}
         {!page.loading && !page.error && items.length === 0 && (
           <p className="px-4 py-3 text-sm text-muted-foreground">
@@ -360,13 +374,13 @@ export function WorkPage() {
 
         {byJob &&
           groupByJob(items).map((process) => (
-            <div key={process.title} data-process={process.title}>
+            <div key={process.id} data-process={process.title}>
               <div className="flex items-center gap-2 border-b bg-muted px-4 py-1.5 text-[13px] font-semibold">
                 {process.title}
               </div>
               {process.jobs.map((j) => (
                 <div key={j.key} data-job={j.key}>
-                  {j.key !== "-" && (
+                  {j.key !== "-" && j.key !== "none" && (
                     <div className="flex items-baseline gap-2 border-b bg-fill px-4 py-1 pl-7 text-xs font-medium">
                       {j.title}
                       {j.activity && <span className="font-normal text-muted-foreground">{j.activity}</span>}
@@ -380,7 +394,7 @@ export function WorkPage() {
                           item={item}
                           mapKey={activeMap}
                           options={options}
-                          onDone={() => setPlacedTick((n) => n + 1)}
+                          onDone={placedDone}
                         />
                       )}
                     </div>
@@ -390,15 +404,7 @@ export function WorkPage() {
             </div>
           ))}
 
-        {!byJob && view === TO_PLACE && mapped &&
-          items.map((item) => (
-            <div key={item.id}>
-              <WorkRow item={item} />
-              <PlaceControls item={item} mapKey={activeMap} options={options} onDone={() => setPlacedTick((n) => n + 1)} />
-            </div>
-          ))}
-
-        {!(view === TO_PLACE && mapped) && groups.map((group) => (
+        {groups.map((group) => (
           <div key={group.status}>
             <div className="flex items-center gap-2 border-b bg-muted px-4 py-1.5 text-[13px] font-semibold">
               <StatusIcon status={group.status} />
@@ -408,7 +414,12 @@ export function WorkPage() {
               </span>
             </div>
             {group.rows.map((item) => (
-              <WorkRow key={item.id} item={item} />
+              <div key={item.id}>
+                <WorkRow item={item} />
+                {view === TO_PLACE && mapped && (
+                  <PlaceControls item={item} mapKey={activeMap} options={options} onDone={placedDone} />
+                )}
+              </div>
             ))}
           </div>
         ))}
@@ -762,16 +773,6 @@ function WorkDetail({
   const isLinear = work.source_system === "linear"
   const editable = work.source_system === "" || isLinear
   const [editing, setEditing] = useState(false)
-  // The jobs each map offers, for moving this ticket; read only when it has a place in a map.
-  const placementMaps = (work.placements ?? []).map((p) => p.map).join("\n")
-  const mapOptions = useAsync(async () => {
-    const out: Record<string, JobOption[]> = {}
-    for (const key of placementMaps ? placementMaps.split("\n") : []) {
-      out[key] = jobOptions(await processMapApi.get(key).catch(() => null))
-    }
-    return out
-  }, [placementMaps])
-
   return (
     <div className="grid lg:grid-cols-[minmax(0,1fr)_300px]">
       <div className="min-w-0 border-b px-[18px] py-3.5 lg:col-start-1 lg:row-start-1">
@@ -844,7 +845,7 @@ function WorkDetail({
         </dd>
         <dt className="text-muted-foreground">Repo</dt>
         <dd className="truncate">{work.repo || <span className="text-muted-foreground">None</span>}</dd>
-        <JobField item={work} optionsByMap={mapOptions.data ?? {}} onChanged={onSaved} />
+        <JobField item={work} onChanged={onSaved} />
         {work.source_url && (
           <>
             <dt className="text-muted-foreground">{isLinear ? "Linear" : "Source"}</dt>

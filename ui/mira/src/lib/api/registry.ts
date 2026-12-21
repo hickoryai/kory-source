@@ -117,6 +117,8 @@ export interface WorkJob {
   title?: string
   activity?: string
   process?: string
+  /** The process node's stable id, apart from its title. */
+  process_id?: string
   said_by?: "person" | "agent"
   confirmed?: boolean
 }
@@ -451,9 +453,10 @@ function workParams(query: WorkQuery, page: boolean): URLSearchParams {
   if (query.map) params.set("map", query.map)
   if (query.job) params.set("job", query.job)
   if (query.placed) params.set("placed", query.placed)
+  // Counts send status only for the To place badge; by_status ignores it.
+  if (query.status) params.set("status", query.status)
   if (page) {
     if (query.group) params.set("group", query.group)
-    if (query.status) params.set("status", query.status)
     params.set("limit", String(query.limit))
     params.set("offset", String(query.offset))
   }

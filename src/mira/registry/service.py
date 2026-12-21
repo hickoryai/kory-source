@@ -5899,6 +5899,7 @@ class Registry:
         ``by_status`` counts every group across all pages. ``teams``,
         ``owners`` and ``repos`` list what the caller's visible work holds.
         """
+        place_status = filters.get("status")
         filters = {k: v for k, v in filters.items() if k != "status"}
         access = filters.get("access")
         where, params = self._work_where(**filters)
@@ -5926,8 +5927,9 @@ class Registry:
         to_place = 0
         if _work_jobs.resolve_map(self.db, filters.get("map_key")):
             # The To place list reads all work, so its badge does too: no view, no job.
+            # It honors the Status chip like the list; by_status above does not.
             place_where, place_params = self._work_where(
-                **{**filters, "placed": "no", "job": None, "view": "all"}
+                **{**filters, "placed": "no", "job": None, "view": "all", "status": place_status}
             )
             found = self.db.execute(
                 f"SELECT COUNT(*) FROM registry_work WHERE {place_where}", place_params

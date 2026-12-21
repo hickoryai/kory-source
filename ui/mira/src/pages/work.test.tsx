@@ -184,12 +184,24 @@ describe("Job field", () => {
       gaps: [], work: [], work_truncated: false, decisions: [], decisions_truncated: false, refs: [], agent_brief: null,
     })
     const placed = ticket({ placements: [{ map: "bakery", state: "placed", job: "j1", title: "Prepare dough", process: "Baking", activity: "Dough" }] })
-    const { container } = render(<dl><JobField item={placed} optionsByMap={{}} onChanged={() => {}} /></dl>)
+    const { container } = render(<dl><JobField item={placed} onChanged={() => {}} /></dl>)
     expect(await screen.findByText(/Accountable: Owner/)).toBeTruthy()
     expect(container.textContent).toContain("Baking › Dough › Prepare dough")
     expect(container.textContent).toContain("Responsible: Baker")
     cleanup()
-    const none = render(<dl><JobField item={ticket({})} optionsByMap={{}} onChanged={() => {}} /></dl>)
+    const none = render(<dl><JobField item={ticket({})} onChanged={() => {}} /></dl>)
     expect(none.container.textContent).toBe("")
   })
+
+  it("shows a map read failure beside the job and retries it", async () => {
+    const get = vi.spyOn(processMapApi, "get").mockRejectedValueOnce(new Error("map down"))
+    vi.spyOn(processMapApi, "job").mockResolvedValue(null as never)
+    const unplaced = ticket({ placements: [{ map: "bakery", state: "unplaced" }] })
+    render(<dl><JobField item={unplaced} onChanged={() => {}} /></dl>)
+    expect((await screen.findByRole("alert")).textContent).toContain("map down")
+    get.mockResolvedValue({ nodes: [], groups: [] } as unknown as MapDetail)
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
+  })
 })
+

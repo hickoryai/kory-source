@@ -6,13 +6,11 @@ import { processMapApi } from "@/lib/api/process-map"
 import type { WorkItem, WorkJob } from "@/lib/api/registry"
 import { useAsync } from "@/lib/hooks"
 import { workKey } from "@/lib/decision-links"
-import { jobPath, rolesWith, stateName, type JobOption } from "@/lib/work-job"
+import { jobOptions, jobPath, rolesWith, stateName, type JobOption } from "@/lib/work-job"
 import { cn } from "@/lib/utils"
 
 // What the Work page shows about a ticket's map job (fork-owned; see FORK.md).
 // Every change goes through processMapApi.placeWork, the one placement path.
-
-const PICK = "pick"
 
 /** A pick list of jobs; choosing one places the ticket there. */
 function JobPicker({
@@ -27,14 +25,11 @@ function JobPicker({
   label?: string
 }) {
   return (
-    <Select value={PICK} onValueChange={(v) => v !== PICK && onPick(v)} disabled={disabled}>
+    <Select value="" onValueChange={onPick} disabled={disabled}>
       <SelectTrigger aria-label={label} size="sm" className="h-7 w-auto max-w-56 gap-1 px-2.5 text-xs shadow-none">
         <span className="truncate">{label}</span>
       </SelectTrigger>
       <SelectContent>
-        <SelectItem value={PICK} className="hidden">
-          {label}
-        </SelectItem>
         {options.map((o) => (
           <SelectItem key={o.value} value={o.value}>
             {o.label}
@@ -114,15 +109,17 @@ function PlacementLine({
   item,
   placement,
   showMap,
-  options,
   onChanged,
 }: {
   item: WorkItem
   placement: WorkJob
   showMap: boolean
-  options: JobOption[]
   onChanged: () => void
 }) {
+  // Each map's jobs load on their own, so one slow or failed map holds back no other.
+  const [attempt, setAttempt] = useState(0)
+  const mapRead = useAsync(() => processMapApi.get(placement.map), [placement.map, attempt])
+  const options = jobOptions(mapRead.data)
   const jobId = placement.state === "placed" || placement.state === "suggested" ? placement.job : undefined
   const detail = useAsync(
     () => (jobId ? processMapApi.job(placement.map, jobId) : Promise.resolve(null)),
@@ -181,6 +178,14 @@ function PlacementLine({
           {error}
         </p>
       )}
+      {mapRead.error && (
+        <p role="alert" className="text-xs text-destructive">
+          Could not load this map's jobs: {mapRead.error}{" "}
+          <button type="button" className="underline" onClick={() => setAttempt((n) => n + 1)}>
+            Retry
+          </button>
+        </p>
+      )}
     </div>
   )
 }
@@ -188,11 +193,9 @@ function PlacementLine({
 /** The Job field of a ticket's page; nothing while no map is imported. */
 export function JobField({
   item,
-  optionsByMap,
   onChanged,
 }: {
   item: WorkItem
-  optionsByMap: Record<string, JobOption[]>
   onChanged: () => void
 }) {
   const placements = item.placements ?? []
@@ -207,7 +210,6 @@ export function JobField({
             item={item}
             placement={p}
             showMap={placements.length > 1}
-            options={optionsByMap[p.map] ?? []}
             onChanged={onChanged}
           />
         ))}

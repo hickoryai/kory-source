@@ -33,6 +33,21 @@ describe("groupByJob", () => {
   })
 })
 
+describe("groupByJob identity and the no-job run", () => {
+  it("keeps a process titled Not placed apart from the unplaced section, and no-job work in its own", () => {
+    const out = groupByJob([
+      item("a-1", { ...placed("j1", "Not placed", "Send the quote"), process_id: "p9" }),
+      item("a-2", { map: "acme", state: "none" }),
+      item("a-3", { map: "acme", state: "unplaced" }),
+    ])
+    expect(out.map((p) => [p.id, p.title])).toEqual([
+      ["process:p9", "Not placed"],
+      ["none", "Serves no job"],
+      ["unplaced", "Not placed"],
+    ])
+  })
+})
+
 describe("job labels", () => {
   it("joins the path and finds roles by letter", () => {
     expect(jobPath(placed("j1", "Sales", "Send the quote"))).toBe("Sales › Quote › Send the quote")

@@ -122,3 +122,36 @@ def test_the_to_place_list_carries_each_ticket_s_suggestion_without_group(mapped
 
 def test_the_to_place_badge_ignores_the_view_the_list_ignores(mapped):
     assert mapped.work_counts(view="mine", user="nobody")["to_place"] == 5
+
+
+def test_the_to_place_badge_follows_the_status_filter_but_by_status_does_not(mapped):
+    # Every made-up ticket is open and in one status group; asking for another leaves none.
+    every = mapped.work_counts(placed="no")
+    group = next(g for g, n in every["by_status"].items() if n)
+    other = next(g for g in every["by_status"] if g != group)
+    assert mapped.work_counts(status=group)["to_place"] == every["to_place"] == 5
+    narrowed = mapped.work_counts(status=other)
+    assert narrowed["to_place"] == 0
+    assert narrowed["by_status"] == every["by_status"]
+
+
+def test_no_job_work_is_one_run_between_placed_and_not_placed(mapped):
+    place(mapped, "ACM-1", "j1")
+    place(mapped, "ACM-2", "j1", "none")
+    place(mapped, "ACM-3", "j1", "none")
+    place(mapped, "ACM-4", "j2", "suggested", actor=Actor("agent", "bot"), reason="r")
+    items = page(mapped, group="job")
+    states = [w["job"]["state"] for w in items]
+    assert states == ["placed", "none", "none", *sorted(states[3:])]
+    assert set(states[3:]) == {"suggested", "unplaced"}
+    assert items[0]["job"]["process_id"]
+
+
+def test_jobs_with_equal_sort_order_stay_in_separate_runs(mapped):
+    mapped.db.execute("UPDATE map_nodes SET sort_order = 0 WHERE node_kind = 'job'")
+    place(mapped, "ACM-1", "j1")
+    place(mapped, "ACM-2", "j2")
+    place(mapped, "ACM-3", "j1")
+    place(mapped, "ACM-4", "j2")
+    jobs = [w["job"]["job"] for w in page(mapped, group="job")[:4]]
+    assert jobs in (["j1", "j1", "j2", "j2"], ["j2", "j2", "j1", "j1"])
