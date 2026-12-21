@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass, field
+from typing import Literal
 
 REPOSITORY_CHECK_PASS = "repository-check"
 
@@ -415,6 +416,16 @@ class ThreadDecision:
 
 
 @dataclass
+class DecisionReviewReceipt:
+    """Outcome of the packaged decision pass for one frozen head."""
+
+    package_revision: str
+    head_sha: str
+    outcome: Literal["checked", "unchecked"]
+    reason: str = ""
+
+
+@dataclass
 class ReviewResult:
     """The complete result of a review."""
 
@@ -444,6 +455,7 @@ class ReviewResult:
     # rule files this change edits, and coverage gaps. Empty when all is well.
     rules_section: str = ""
     required_check_incomplete: bool = False
+    decision_review: DecisionReviewReceipt | None = None
 
 
 @dataclass

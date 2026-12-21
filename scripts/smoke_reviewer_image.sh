@@ -28,6 +28,22 @@ docker run --rm --entrypoint kory "$image" --version
 docker run --rm --entrypoint kory "$image" router --help > /dev/null
 docker run --rm --entrypoint test "$image" -x /usr/local/bin/router-resource-run
 
+echo "== decision review assets and formatter run from the installed package"
+docker run --rm -i --entrypoint python "$image" - <<'PY'
+from shutil import which
+
+from mira.registry.review_decisions import _load_package, _print
+
+instructions, submit, formatter = _load_package()
+assert instructions
+assert submit["function"]["name"] == "submit_decisions"
+node = which("node")
+assert node
+payload = {"mode": "review", "registry": "ok", "rows": []}
+assert _print(payload, formatter, node) == _print(payload, formatter, None)
+assert _print(payload, formatter, node) == "## Decisions\n\nNo decision changes."
+PY
+
 mkdir -p "$work/smoke" "$work/empty/accounts" "$work/full/accounts/grok@00000000000000000000000000000000"
 cp "$root/tests/smoke/local_reviewer_smoke.py" "$root/tests/smoke/router_handshake.py" \
   "$root/tests/fixtures/local_reviewer/stub_router.py" "$work/smoke/"

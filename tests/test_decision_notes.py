@@ -5,15 +5,19 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-from mira.registry.review_decisions import _add_sources, format_decisions, render_stdout, split_cli
+from mira.registry.review_decisions import (
+    _add_sources,
+    _load_package,
+    _run_node,
+    format_decisions,
+    render_stdout,
+    split_cli,
+)
 
-ORACLE = Path(__file__).parent / "fixtures" / "decisions-summary" / "decisions-summary.mjs"
 BREAK = "  \n"
 LINK = "https://tracker.example.test/ENG-12#comment-3"
 PR_LINK = "https://git.example.test/acme/app/pull/7"
@@ -349,16 +353,7 @@ def _node_stdout(payload: dict[str, Any]) -> str:
     node = shutil.which("node")
     if node is None:
         pytest.fail("node is required for the decisions summary parity test")
-    proc = subprocess.run(
-        [node, str(ORACLE)],
-        input=json.dumps(payload),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    return proc.stdout
+    return _run_node(node, _load_package()[2], payload)
 
 
 def parity_payloads() -> list[dict[str, Any]]:
@@ -381,6 +376,19 @@ def parity_payloads() -> list[dict[str, Any]]:
         review([conflict(chosen_by={}, author_kind="human"), addition(chosen_by="agent")]),
         review([addition(chosen_by={"kind": "robot"})]),
         review([conflict(behavior="Ünïcode\r\nbehavior  with\ttabs reg_1 implicitly-superseded")]),
+        review(
+            [
+                conflict(
+                    chosen_by={"kind": "agent"},
+                    earlier={
+                        "person": "Ada Example dec_test",
+                        "date": "2026-02-30",
+                        "url": "javascript:invalid",
+                    },
+                ),
+                conflict(chosen_by={"kind": "agent", "model": "Example Model"}),
+            ]
+        ),
         review([conflict(behavior=""), conflict(behavior="", earlier={"quote": "other"})]),
         review([addition(requested=True), addition(approval="human")]),
         review([None, 3, "row", [], addition(closest_request={})]),
@@ -399,7 +407,7 @@ def parity_payloads() -> list[dict[str, Any]]:
 
 
 @pytest.mark.parametrize("payload", parity_payloads())
-def test_printer_matches_the_repo_script(payload: dict[str, Any]) -> None:
+def test_printer_matches_packaged_node(payload: dict[str, Any]) -> None:
     stdout = _node_stdout(payload)
     assert stdout == render_stdout(payload)
     assert split_cli(stdout) == format_decisions(payload)

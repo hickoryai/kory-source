@@ -1,0 +1,214 @@
+{
+  "type": "function",
+  "function": {
+    "name": "submit_decisions",
+    "description": "Submit the one review-mode JSON object. No other prose.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "review"
+          ]
+        },
+        "repo": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "registry": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "unreachable"
+          ]
+        },
+        "decision_changes": {
+          "type": "boolean"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "rows": {
+          "type": "array",
+          "description": "One row per behavior change, not per line or per pasted clause. A person reads each row as a plain-language note.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "verdict": {
+                "type": "string",
+                "enum": [
+                  "contradicted-without-approval",
+                  "extrapolates",
+                  "extrapolated-without-approval",
+                  "changed-with-approval",
+                  "implicitly-superseded",
+                  "compatible",
+                  "insufficient-evidence"
+                ]
+              },
+              "decision_id": {
+                "type": "string"
+              },
+              "behavior": {
+                "type": "string",
+                "description": "What the pull request changes, in plain words a person understands without knowing the review machinery. One or two sentences about behavior. Never paste rule, skill or code text. No registry ids and no verdict names."
+              },
+              "requested": {
+                "type": "boolean",
+                "description": "True when a person asked for this change: in a ticket, a session, the pull request, or a question pick."
+              },
+              "earlier": {
+                "type": "object",
+                "description": "The earlier decision this change departs from: the person's name, the date, where it was said (for example Linear, GitHub or a coding session), a short quote, and its link.",
+                "properties": {
+                  "person": {
+                    "type": "string"
+                  },
+                  "date": {
+                    "type": "string",
+                    "description": "Calendar date, YYYY-MM-DD."
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "quote": {
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                }
+              },
+              "chosen_by": {
+                "type": "object",
+                "description": "Who chose this pull request's version. kind is person or agent. For a person: name, date and link. For an agent: the model name when the pull request shows it.",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "person",
+                      "agent"
+                    ]
+                  },
+                  "person": {
+                    "type": "string"
+                  },
+                  "date": {
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  }
+                }
+              },
+              "closest_request": {
+                "type": "object",
+                "description": "For new behavior: the closest thing a person asked for, if any.",
+                "properties": {
+                  "person": {
+                    "type": "string"
+                  },
+                  "date": {
+                    "type": "string",
+                    "description": "Calendar date, YYYY-MM-DD."
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "quote": {
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                }
+              },
+              "human_clause": {
+                "type": "string"
+              },
+              "source_url": {
+                "type": "string"
+              },
+              "file_anchor": {
+                "type": "string",
+                "description": "path:line of the change in this diff, if one."
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 1.0,
+                "description": "Confidence in the row's verdict, from 0 to 1. Leave absent when unknown."
+              },
+              "status": {
+                "type": "string"
+              },
+              "chain": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "author_kind": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "agent",
+                  "unknown"
+                ]
+              },
+              "authority_tier": {
+                "type": "string"
+              },
+              "relation": {
+                "type": "string",
+                "enum": [
+                  "narrows",
+                  "widens",
+                  "reverses",
+                  "extrapolates",
+                  "none"
+                ]
+              },
+              "pr_clause": {
+                "type": "string",
+                "description": "A short verbatim clause from the frozen diff."
+              },
+              "approval": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "none"
+                ]
+              },
+              "approver": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "verdict"
+            ]
+          }
+        }
+      },
+      "required": [
+        "mode",
+        "repo",
+        "base",
+        "head",
+        "registry",
+        "decision_changes",
+        "summary",
+        "rows"
+      ]
+    }
+  }
+}
