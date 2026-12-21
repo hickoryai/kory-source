@@ -8,6 +8,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A command loads map files from a shell.** `python -m mira.registry.process_map_import FILE... [--dry-run]`
+  validates every file first, then loads each through the same import as the
+  admin route. `--dry-run` writes nothing. See `docs/process-map-import.md`.
 - **A role can hold more than one RACI letter on a job.** A map file line may
   give `"letters": ["A", "R"]`; the single `"letter"` form still works, and a
   line with both must agree (`letter` is the strongest, in the order A, R, C,
