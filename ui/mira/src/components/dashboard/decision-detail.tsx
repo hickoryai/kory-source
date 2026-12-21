@@ -71,7 +71,7 @@ export function WordingSection({ obj }: { obj: RegistryObject }) {
   )
 }
 
-function SectionTitle({ children }: { children: React.ReactNode }) {
+export function SectionTitle({ children }: { children: React.ReactNode }) {
   return (
     <h3 className="mt-4 mb-1.5 text-xs font-medium tracking-wide text-muted-foreground uppercase">
       {children}
@@ -142,6 +142,7 @@ export function DecisionDetail({
   isAdmin,
   onChanged,
   className,
+  afterWho,
 }: {
   objectId: string
   /** The clicked row's plain words (``previewOf``), shown until the record loads. */
@@ -150,6 +151,8 @@ export function DecisionDetail({
   /** Called after a confirm or retire succeeds. */
   onChanged: () => void
   className?: string
+  /** Extra sections shown after "Who and when" (the Decisions page adds the map). */
+  afterWho?: React.ReactNode
 }) {
   const { user } = useAuth()
   const userId = user?.id ?? null
@@ -297,6 +300,8 @@ export function DecisionDetail({
           })}
         </ul>
       )}
+
+      {afterWho}
 
       <SectionTitle>Where it lives in code</SectionTitle>
       {!loaded ? (

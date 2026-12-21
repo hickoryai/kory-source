@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
+from mira.registry import process_map_decisions
 from mira.registry.access import (
     DENIED,
     AccessContext,
@@ -235,6 +236,8 @@ def search(
     path: str | None = None,
     symbol: str | None = None,
     who: str | None = None,
+    job: str | None = None,
+    on_job: Annotated[bool | None, Query()] = None,
     limit: int = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[dict]:
@@ -255,6 +258,8 @@ def search(
         "symbol": symbol,
         "statuses": [status] if status else None,
         "who": who,
+        "job": job,
+        "on_job": on_job,
         "access": ctx,
         "viewer": viewer_for_user(request.state.user),
     }
@@ -270,7 +275,24 @@ def search(
 @router.get("/decision-counts")
 def decision_counts(request: Request) -> dict:
     """Tile counts and repository choices for the Decisions page."""
-    return _reg().decision_counts(_access(request))
+    reg, ctx = _reg(), _access(request)
+    counts = reg.decision_counts(ctx)
+    with reg.work_reader() as reader:
+        extra = process_map_decisions.job_counts(reader.db, ctx)
+    # Only a deployment with a map gains the two keys: with none the payload is as before.
+    return {**counts, **extra} if extra else counts
+
+
+@router.get("/decision-jobs")
+def decision_jobs(request: Request, ids: str = "") -> dict:
+    """The map jobs each listed decision serves, read through its ticket."""
+    _actor(request)
+    ctx = _access(request)
+    wanted = [i.strip() for i in ids.split(",") if i.strip()]
+    if len(wanted) > process_map_decisions.MAX_IDS:
+        raise HTTPException(400, f"at most {process_map_decisions.MAX_IDS} ids")
+    with _reg().work_reader() as reader:
+        return process_map_decisions.decision_jobs(reader.db, wanted, ctx)
 
 
 @router.get("/objects/{object_id}")

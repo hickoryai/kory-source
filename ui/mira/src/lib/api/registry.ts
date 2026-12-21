@@ -177,6 +177,8 @@ export interface WorkQuery {
   owner?: string
   has_decisions?: boolean
   repo?: string
+  /** A map node id, or "on" or "off" for decisions on any job or on none. */
+  job?: string
   limit: number
   offset: number
 }
@@ -386,6 +388,18 @@ export interface DecisionCounts {
   superseded: number
   open_conflicts: number
   repos: string[]
+  /** Present only when a map is imported: live decisions on and off every job. */
+  on_job?: number
+  off_job?: number
+}
+
+/** One job a decision serves, reached through its ticket. */
+export interface DecisionJob {
+  map: { key: string; name: string }
+  job: { id: string; ext_id: string; title: string }
+  context: { kind: string; title: string }[]
+  accountable: string[]
+  ticket: string
 }
 
 export interface DecisionQuery {
@@ -393,6 +407,8 @@ export interface DecisionQuery {
   status?: string
   who?: "person" | "agent" | "unknown"
   repo?: string
+  /** A map node id, or "on" or "off" for decisions on any job or on none. */
+  job?: string
   limit: number
   offset: number
 }
@@ -432,10 +448,18 @@ export const registryApi = {
     if (query.status) params.set("status", query.status)
     if (query.who) params.set("who", query.who)
     if (query.repo) params.set("repo", query.repo)
+    if (query.job === "on" || query.job === "off") params.set("on_job", String(query.job === "on"))
+    else if (query.job) params.set("job", query.job)
     params.set("limit", String(query.limit))
     params.set("offset", String(query.offset))
     return fetchPage<RegistryObject>(`${base}/objects?${params.toString()}`)
   },
+  decisionJobs: (ids: string[]) =>
+    ids.length === 0
+      ? Promise.resolve({} as Record<string, DecisionJob[]>)
+      : fetchJson<Record<string, DecisionJob[]>>(
+          `${base}/decision-jobs?ids=${ids.map(id).join(",")}`,
+        ),
   decisionCounts: () => fetchJson<DecisionCounts>(`${base}/decision-counts`),
   retire: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/retire`, {}),
   confirm: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/confirm`, {}),

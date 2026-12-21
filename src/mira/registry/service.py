@@ -4750,6 +4750,8 @@ class Registry:
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
         who: str | None = None,
+        job: str | None = None,
+        on_job: bool | None = None,
         limit: int | None = None,
         offset: int = 0,
         access: AccessContext | None = None,
@@ -4782,6 +4784,8 @@ class Registry:
             symbol=symbol,
             statuses=statuses,
             who=who,
+            job=job,
+            on_job=on_job,
             access=access,
             match=match,
             viewer=viewer,
@@ -5136,6 +5140,8 @@ class Registry:
         symbol: str | None = None,
         statuses: Iterable[str] | None = None,
         who: str | None = None,
+        job: str | None = None,
+        on_job: bool | None = None,
         access: AccessContext | None = None,
         match: str = "all",
         viewer: _wording.Viewer | None = None,
@@ -5151,6 +5157,8 @@ class Registry:
             symbol=symbol,
             statuses=statuses,
             who=who,
+            job=job,
+            on_job=on_job,
             access=access,
             match=match,
             viewer=viewer,
@@ -5181,6 +5189,8 @@ class Registry:
         who: str | None,
         access: AccessContext | None,
         match: str,
+        job: str | None = None,
+        on_job: bool | None = None,
         viewer: _wording.Viewer | None = None,
         tickets: Iterable[str] | None = None,
         session: str | None = None,
@@ -5236,6 +5246,21 @@ class Registry:
         if session:
             where.append("session = ?")
             params.append(str(session))
+        if job or on_job is not None:
+            if table_kind != "decision":
+                raise RegistryError("job and on_job filter decision searches only")
+            w_pred, w_params = _access.visible_sql(access, "w")
+            placed = (
+                "SELECT 1 FROM map_work_links l JOIN registry_work w ON w.id = l.work_id "
+                "WHERE UPPER(w.id) = registry_decisions.ticket AND l.state = 'placed' "
+                f"AND {w_pred}"
+            )
+            if job:
+                where.append(f"EXISTS ({placed} AND l.node_id = ?)")
+                params += [*w_params, job]
+            if on_job is not None:
+                where.append(f"{'' if on_job else 'NOT '}EXISTS ({placed})")
+                params += w_params
         if repo and not (path or symbol) and table_kind != "concept":
             where.append("(LOWER(repo) = ? OR scope = 'org')")
             params.append(repo.lower())

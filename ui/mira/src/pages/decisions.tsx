@@ -17,6 +17,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { processMapApi } from "@/lib/api/process-map"
 import { registryApi, type DecisionQuery, type RegistryObject } from "@/lib/api/registry"
 import { useAuth } from "@/lib/auth"
 import {
@@ -30,6 +31,8 @@ import { decisionPath, workPath } from "@/lib/decision-links"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
 import { whoOf, type Who } from "@/lib/who"
+
+import { JobPill, MapSection } from "./decision-jobs"
 
 // Kory Source Decisions page (fork-owned; see FORK.md). One searchable list of
 // every decision, with who decided each.
@@ -103,12 +106,30 @@ type DecisionPage = Awaited<ReturnType<typeof registryApi.decisions>> & {
 
 const count = (n: number | undefined) => (n ?? 0).toLocaleString("en-US")
 
-function Tile({ value, label, failed }: { value: number | undefined; label: string; failed: boolean }) {
-  return (
-    <div className="rounded-lg border bg-card px-3 py-2.5">
+function Tile({
+  value,
+  label,
+  failed,
+  onClick,
+}: {
+  value: number | undefined
+  label: string
+  failed: boolean
+  onClick?: () => void
+}) {
+  const body = (
+    <>
       <b className="block text-xl font-semibold">{value !== undefined ? count(value) : failed ? "—" : "…"}</b>
       <span className="text-xs text-muted-foreground">{label}</span>
-    </div>
+    </>
+  )
+  const box = "rounded-lg border bg-card px-3 py-2.5 text-left"
+  return onClick ? (
+    <button type="button" onClick={onClick} className={cn(box, "hover:bg-muted")}>
+      {body}
+    </button>
+  ) : (
+    <div className={box}>{body}</div>
   )
 }
 
@@ -154,6 +175,8 @@ export function DecisionsPage() {
   const [status, setStatus] = useState("recorded")
   const [who, setWho] = useState(ALL)
   const [repo, setRepo] = useState(ALL)
+  const [job, setJob] = useState(ALL)
+  const [picked, setPicked] = useState<{ id: string; title: string } | null>(null)
   const [offset, setOffset] = useState(0)
   const [refreshKey, setRefreshKey] = useState(0)
   // /decisions/<id> opens the page with that record in the detail panel.
@@ -187,11 +210,15 @@ export function DecisionsPage() {
     return () => window.clearTimeout(timer)
   }, [text])
 
+  // The map controls exist only where a map is imported; with none the page is as it was.
+  const maps = useAsync(() => processMapApi.list().catch(() => []), [])
+  const hasMap = (maps.data?.length ?? 0) > 0
   const query: DecisionQuery = {
     q,
     status: status === ALL ? undefined : status,
     who: who === ALL ? undefined : (who as DecisionQuery["who"]),
     repo: repo === ALL ? undefined : repo,
+    job: hasMap && job !== ALL ? job : undefined,
     limit: PAGE_SIZE,
     offset,
   }
@@ -202,7 +229,7 @@ export function DecisionsPage() {
   const steppedBack = useRef<{ key: string; page: DecisionPage } | null>(null)
   const page = useAsync(async () => {
     const run = ++pageRun.current
-    const key = JSON.stringify([q, status, who, repo, offset, refreshKey, userId])
+    const key = JSON.stringify([q, status, who, repo, job, hasMap, offset, refreshKey, userId])
     const stepped = steppedBack.current
     steppedBack.current = null
     if (stepped && stepped.key === key) return stepped.page
@@ -217,7 +244,7 @@ export function DecisionsPage() {
       // fetch this page directly instead of the emptied one first.
       if (run === pageRun.current && lastStart !== offset) {
         steppedBack.current = {
-          key: JSON.stringify([q, status, who, repo, lastStart, refreshKey, userId]),
+          key: JSON.stringify([q, status, who, repo, job, hasMap, lastStart, refreshKey, userId]),
           page: shownPage,
         }
         setOffset(lastStart)
@@ -225,7 +252,7 @@ export function DecisionsPage() {
       return shownPage
     }
     return { ...result, offset: result.items.length === 0 ? 0 : offset, userId }
-  }, [q, status, who, repo, offset, refreshKey, userId])
+  }, [q, status, who, repo, job, hasMap, offset, refreshKey, userId])
 
   // Rows read for an account other than the one signed in now are not shown.
   const rowsCurrent = page.data?.userId === (user?.id ?? null)
@@ -235,6 +262,39 @@ export function DecisionsPage() {
   const shown = page.data?.offset ?? offset
   const activeId = selectedId ?? items[0]?.id ?? null
   const activeRow = items.find((obj) => obj.id === activeId)
+
+  // The jobs of the decisions on screen, read once per page (plus the open one).
+  const lookup = hasMap ? [...new Set([...items.map((o) => o.id), ...(activeId ? [activeId] : [])])] : []
+  const lookupKey = lookup.join(",")
+  const jobsRun = useAsync(
+    async () => ({
+      key: lookupKey,
+      userId,
+      jobs: lookup.length ? await registryApi.decisionJobs(lookup) : {},
+    }),
+    [lookupKey, refreshKey, userId],
+  )
+  // Only a lookup made for this page and this account counts; an id the map omits is on no job.
+  const jobsCurrent =
+    jobsRun.data?.key === lookupKey && jobsRun.data.userId === userId ? jobsRun.data : undefined
+  const jobsOf = (id: string) => (jobsCurrent ? (jobsCurrent.jobs[id] ?? []) : undefined)
+  // The jobs on this page, plus the chosen one so it stays listed when the page changes.
+  const choices = new Map<string, string>()
+  if (picked) choices.set(picked.id, picked.title)
+  for (const list of Object.values(jobsCurrent?.jobs ?? {}))
+    for (const j of list) choices.set(j.job.id, j.job.title)
+  const jobChoices = [...choices].map(([value, label]) => ({ value, label }))
+  const chooseJob = (value: string) => {
+    const hit = jobChoices.find((o) => o.value === value)
+    setPicked(hit ? { id: hit.value, title: hit.label } : null)
+    filter(setJob)(value)
+  }
+  const jobOptions = [
+    { value: ALL, label: "Any job" },
+    { value: "on", label: "On a job" },
+    { value: "off", label: "Not on a job yet" },
+    ...jobChoices,
+  ]
 
   const filter = (setter: (value: string) => void) => (value: string) => {
     setter(value)
@@ -263,11 +323,27 @@ export function DecisionsPage() {
         </p>
       </div>
 
-      <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
+      <div className={cn("grid grid-cols-2 gap-2.5", hasMap ? "md:grid-cols-3 xl:grid-cols-6" : "md:grid-cols-4")}>
         <Tile failed={Boolean(counts.error)} value={counts.data?.recorded} label="Live" />
         <Tile failed={Boolean(counts.error)} value={counts.data?.by_agent} label="Said by an agent" />
         <Tile failed={Boolean(counts.error)} value={counts.data?.superseded} label="Superseded" />
         <Tile failed={Boolean(counts.error)} value={counts.data?.open_conflicts} label="Open conflicts" />
+        {hasMap && (
+          <>
+            <Tile
+              failed={Boolean(counts.error)}
+              value={counts.data?.on_job}
+              label="On a job"
+              onClick={() => filter(setJob)("on")}
+            />
+            <Tile
+              failed={Boolean(counts.error)}
+              value={counts.data?.off_job}
+              label="Not on a job yet"
+              onClick={() => filter(setJob)("off")}
+            />
+          </>
+        )}
       </div>
 
       <div className="flex flex-wrap gap-2">
@@ -287,6 +363,7 @@ export function DecisionsPage() {
           options={[{ value: ALL, label: "All repos" }, ...repos.map((r) => ({ value: r, label: r }))]}
           className="md:max-w-64"
         />
+        {hasMap && <FilterSelect label="Job" value={job} onChange={chooseJob} options={jobOptions} className="md:max-w-64" />}
       </div>
 
       <div className="grid items-start gap-3.5 xl:grid-cols-[minmax(0,1fr)_420px]">
@@ -305,6 +382,7 @@ export function DecisionsPage() {
                       <th className="px-3 py-2 font-medium">Decision</th>
                       <th className="px-3 py-2 font-medium">Bot</th>
                       <th className="px-3 py-2 font-medium">Author</th>
+                      {hasMap && <th className="px-3 py-2 font-medium">Job</th>}
                       <th className="px-3 py-2 font-medium">Decided</th>
                       <th className="px-3 py-2 font-medium">Status</th>
                     </tr>
@@ -338,6 +416,11 @@ export function DecisionsPage() {
                         <td className="px-3 py-2.5 [overflow-wrap:anywhere]">
                           <AuthorCell who={whoOf(obj)} />
                         </td>
+                        {hasMap && (
+                          <td className="px-3 py-2.5">
+                            <JobPill jobs={jobsOf(obj.id)} error={jobsRun.error} />
+                          </td>
+                        )}
                         <td className="whitespace-nowrap px-3 py-2.5">{easternDate(decidedAt(obj))}</td>
                         <td className="px-3 py-2.5">
                           <StatusPill status={obj.status} />
@@ -371,6 +454,12 @@ export function DecisionsPage() {
                         <AuthorCell who={whoOf(obj)} />
                       </span>
                     </div>
+                    {hasMap && (
+                      <div className="mt-0.5 text-xs">
+                        <span className="text-muted-foreground">Job: </span>
+                        <JobPill jobs={jobsOf(obj.id)} error={jobsRun.error} />
+                      </div>
+                    )}
                     <div className="mt-0.5 text-xs text-muted-foreground">
                       {easternDate(decidedAt(obj))}
                     </div>
@@ -419,6 +508,15 @@ export function DecisionsPage() {
               preview={activeRow ? previewOf(activeRow, userId) : undefined}
               isAdmin={isAdmin}
               onChanged={refresh}
+              afterWho={
+                hasMap ? (
+                  <MapSection
+                    jobs={jobsOf(activeId)}
+                    error={jobsRun.error}
+                    hasTicket={activeRow ? Boolean(activeRow.ticket) : undefined}
+                  />
+                ) : undefined
+              }
             />
           ) : (
             <Card className="p-4 text-sm text-muted-foreground">Pick a record to see what it says.</Card>

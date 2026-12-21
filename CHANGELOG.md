@@ -8,6 +8,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The Decisions page shows which job each decision serves.** Where a map is
+  imported, the page gains a Job column, "On a job" and "Not on a job yet"
+  tiles, a Job filter, and a "Where it sits on the map" block on the panel
+  with the job and its Accountable role. A decision follows the job its
+  ticket is placed on; there is no second placement. `GET /api/registry/objects`
+  takes `job` (a map node id) and `on_job` (true or false); without them the
+  response is unchanged. New `GET /api/registry/decision-jobs?ids=` reads the
+  jobs for a page of decisions, and `decision-counts` adds `on_job` and
+  `off_job` only when a map exists. With no map imported the page is as before.
 - **A command loads map files from a shell.** `python -m mira.registry.process_map_import FILE... [--dry-run]`
   validates every file first, then loads each through the same import as the
   admin route. `--dry-run` writes nothing. See `docs/process-map-import.md`.

@@ -342,6 +342,7 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("GET", "/api/registry/queue"): [("/api/registry/queue", None)],
         ("GET", obj): [(f"{obj}?q={CANARY}", None), (f"{obj}?q=release", None), (obj, None)],
         ("GET", "/api/registry/decision-counts"): [("/api/registry/decision-counts", None)],
+        ("GET", "/api/registry/decision-jobs"): [("/api/registry/decision-jobs?ids=x", None)],
         ("GET", obj + "/{object_id}"): [(f"{obj}/{h}", None), (f"{obj}/{b}", None)],
         ("GET", obj + "/{object_id}/chain"): [
             (f"{obj}/{h}/chain", None),
