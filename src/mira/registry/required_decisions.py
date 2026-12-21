@@ -607,16 +607,12 @@ async def judge_citation(
         ]
         owner, _, name = repo.partition("/")
         snapshot = _Snapshot(owner, name, pr_number, head)
+        reads = _DecisionReads(registry, snapshot, frozen_base=base)
         try:
-            payload = await _ask(
-                llm,
-                messages,
-                citation_tools(),
-                _DecisionReads(registry, snapshot),
-            )
+            payload = await _ask(llm, messages, citation_tools(), reads)
         except _Unchecked:
             return "The decision rules gave no judgment for this head."
-        if not isinstance(payload, dict) or payload.get("head") != head:
+        if reads.failure or payload.get("head") != reads.head:
             return "The decision rules gave no judgment for this head."
         return verdict_refusal(payload, decision_id, statement_of(shown))
     except Exception:

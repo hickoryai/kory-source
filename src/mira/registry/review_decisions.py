@@ -315,13 +315,15 @@ def _validate_submission(
     if payload["decision_changes"] != any(
         row["verdict"] in _CHANGE_VERDICTS for row in rows
     ) or any(
-        (row["verdict"] == "contradicted-without-approval" and row.get("approval") == "human")
+        (row["verdict"] in _UNAPPROVED_VERDICTS and row.get("approval") == "human")
         or (row["verdict"] == "changed-with-approval" and row.get("approval") != "human")
         for row in rows
     ):
         raise _Unchecked("invalid_submission")
     if not reads.context_read:
         raise _Unchecked("missing_registry_evidence")
+    if not reads.explanation_checked:
+        raise _Unchecked("missing_frozen_evidence")
 
 
 _SOURCE_NAMES = {
@@ -448,6 +450,7 @@ class _DecisionReads:
         self.base = frozen_base
         self.changed_paths = changed_paths
         self.context_read = False
+        self.explanation_checked = False
         self.failure = ""
 
     async def execute(self, name: str, args: dict[str, Any]) -> str:
@@ -461,10 +464,7 @@ class _DecisionReads:
         except NotFound:
             return json.dumps({"error": "NotFound"})
         except AccessDenied:
-            # The PR explanation requires corpus access. The automatic reviewer
-            # can still use its repository-scoped context, searches and chains.
-            if name != "explain_pr_decisions":
-                self.failure = "registry_read_failed"
+            self.failure = "registry_read_failed"
             return json.dumps({"error": "AccessDenied"})
         except Exception as exc:
             self.failure = "registry_read_failed"
@@ -493,26 +493,31 @@ class _DecisionReads:
             repo != self.repo or number != self.pr_number or expected_head != self.head
         ):
             return {"error": "ExpectedFrozenPullRequest"}
-        answer = await QuestionService(
+        service = QuestionService(
             self.registry, present_answer=lambda reader, payload: present(reader.db, payload)
-        ).explain_pr_decisions(
-            repo,
-            number,
-            self.access,
-            expected_head_sha=expected_head,
         )
+        try:
+            answer = await service.explain_pr_decisions(
+                repo, number, self.access, expected_head_sha=expected_head
+            )
+        except AccessDenied:
+            # Corpus access is optional when the reviewer has scoped context.
+            self.explanation_checked = True
+            return {"error": "AccessDenied"}
         if self.base is None:
             return answer
         pr = answer.get("pr") or {}
         if not pr.get("head_sha"):
             self.failure = "missing_frozen_evidence"
-        elif (
+            return {"error": "MissingFrozenEvidence"}
+        if (
             answer.get("revision_bound") is not True
             or pr.get("head_sha") != self.head
             or pr.get("base_sha") != self.base
         ):
             self.failure = "wrong_evidence_revision"
             return {"error": "WrongEvidenceRevision"}
+        self.explanation_checked = True
         return answer
 
     def _search(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -703,14 +708,8 @@ def format_decisions(payload: Any) -> tuple[str, str]:
 
 _CONFLICT_VERDICTS = frozenset({"contradicted-without-approval"})
 _NEW_BEHAVIOR_VERDICTS = frozenset({"extrapolates", "extrapolated-without-approval"})
-_CHANGE_VERDICTS = (
-    _CONFLICT_VERDICTS
-    | _NEW_BEHAVIOR_VERDICTS
-    | {
-        "changed-with-approval",
-        "implicitly-superseded",
-    }
-)
+_UNAPPROVED_VERDICTS = _CONFLICT_VERDICTS | _NEW_BEHAVIOR_VERDICTS
+_CHANGE_VERDICTS = _UNAPPROVED_VERDICTS | {"changed-with-approval", "implicitly-superseded"}
 _VERDICT_WORDS = re.compile(
     r"\b(?:contradicted-without-approval|extrapolated-without-approval|"
     r"changed-with-approval|implicitly-superseded)\b"
@@ -885,7 +884,9 @@ def _better_chooser(current: str, incoming: str) -> str:
     def rank(label: str) -> int:
         if not label:
             return 0
-        if label in {"the coding agent", _AGENT_AUTHOR} or label.startswith(_UNNAMED_PERSON):
+        if label in {"the coding agent", _AGENT_AUTHOR} or label.startswith(
+            ("the coding agent (", _UNNAMED_PERSON)
+        ):
             return 1
         return 2
 

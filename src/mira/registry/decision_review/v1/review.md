@@ -17,7 +17,7 @@ who made the decision and what they approved.
 1. Ask `explain_pr_decisions` for this repository, pull request number and
    frozen head. Use its findings and limits when accessible to the automatic
    reviewer. If access is denied, continue with the scoped reads below.
-   Discard any evidence from a different revision.
+   Otherwise require revision-bound evidence for the frozen head and base.
 2. Call `get_context` with the repository, changed paths, affected symbols
    and their domain concepts. A concept match counts alongside a code
    anchor. Search decisions for those concepts and terms. Consider all
@@ -55,7 +55,8 @@ who made the decision and what they approved.
   source of record a person did not ask for or approve. Carry the closest
   human request when known. Use this verdict even if a preliminary lookup
   says compatible. An implementation detail that carries out an approved
-  decision does not count as new behavior. This is an informational note.
+  decision does not count as new behavior. Use `approval: none`. This is an
+  informational note.
 - `changed-with-approval`: the diff carries out a later human decision
   that authorizes the change, including an extrapolation. Cite the
   approving decision and set `approval: human`. Keep the author of the

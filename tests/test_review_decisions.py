@@ -518,6 +518,19 @@ def test_printer_matches_packaged_node(name: str, payloads: list[dict[str, Any]]
         assert split_cli(stdout) == format_decisions(payload)
 
 
+@pytest.mark.parametrize("verdict", ["contradicted-without-approval", "extrapolates"])
+@pytest.mark.parametrize("person_first", [False, True])
+@pytest.mark.parametrize("render", [render_stdout, _node_stdout], ids=["python", "node"])
+def test_named_chooser_ranks_above_modeled_agent(verdict: str, person_first: bool, render) -> None:
+    row = contradiction(verdict=verdict, behavior="Editors see a different order.")
+    agent = {**row, "chosen_by": {"kind": "agent", "model": "Example Model"}}
+    person = {**row, "chosen_by": {"kind": "person", "person": "Ada Example"}}
+    payload = review([person, agent] if person_first else [agent, person])
+    rendered = render(payload)
+    assert "Ada Example" in rendered
+    assert "the coding agent (Example Model)" not in rendered
+
+
 def test_review_mode_section_stops_at_the_next_heading() -> None:
     text = (
         "# Investigate\n\n## Other\n\nnope\n\n## Review mode\n\nbody\n\n"
@@ -1241,6 +1254,37 @@ async def test_clean_submission_without_registry_reads_is_unchecked(
     _assert_unchecked(result, seat, "missing_registry_evidence", called=True)
 
 
+@pytest.mark.parametrize("explain_args", [None, {"expected_head_sha": "other-head"}])
+async def test_scoped_context_alone_is_unchecked(
+    monkeypatch: pytest.MonkeyPatch, frozen_registry_evidence: AsyncMock, explain_args: dict | None
+) -> None:
+    _patch_registry(monkeypatch, _registry())
+    lookups = _lookups()
+    if explain_args is None:
+        lookups["tool_calls"].pop(0)
+    else:
+        lookups["tool_calls"][0]["function"]["arguments"] = json.dumps(explain_args)
+    seat = _Seat([lookups, _submit(review([]))])
+    result, _reader = await _run({}, seat)
+    frozen_registry_evidence.assert_not_awaited()
+    _assert_unchecked(result, seat, "missing_frozen_evidence", called=True)
+    assert result.required_check_incomplete
+
+
+async def test_explain_without_a_head_returns_only_an_error(
+    frozen_registry_evidence: AsyncMock,
+) -> None:
+    frozen_registry_evidence.return_value = {
+        "verdict": "insufficient_evidence",
+        "pr": {"base_sha": BASE},
+        "findings": [{"id": "dec_example"}],
+    }
+    reads = _DecisionReads(_registry(), _snapshot(), frozen_base=BASE)
+    answer = json.loads(await reads.execute("explain_pr_decisions", {}))
+    assert answer == {"error": "MissingFrozenEvidence"}
+    assert reads.failure == "missing_frozen_evidence"
+
+
 async def test_registry_response_for_moved_head_is_unchecked(
     monkeypatch: pytest.MonkeyPatch, frozen_registry_evidence: AsyncMock
 ) -> None:
@@ -1296,6 +1340,18 @@ async def test_invalid_rows_do_not_print_no_decision_changes(
         (
             "contradiction-claims-approval",
             review([contradiction(approval="human")]),
+            "error",
+            "Required decision check incomplete: no verdict after retries",
+        ),
+        (
+            "extrapolates-claims-approval",
+            review([{"verdict": "extrapolates", "approval": "human"}]),
+            "error",
+            "Required decision check incomplete: no verdict after retries",
+        ),
+        (
+            "extrapolated-without-approval-claims-approval",
+            review([{"verdict": "extrapolated-without-approval", "approval": "human"}]),
             "error",
             "Required decision check incomplete: no verdict after retries",
         ),

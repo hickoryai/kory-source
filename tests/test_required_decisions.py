@@ -455,6 +455,7 @@ def _approved(
 
 class _Registry:
     db = None
+    clock = staticmethod(lambda: 0)
 
     def __init__(self, record: dict[str, Any] | None) -> None:
         self.record = record
@@ -914,6 +915,48 @@ async def test_t8_a_bad_or_unjudged_citation_leaves_the_blocker(
     assert github.statuses == before
     assert why in github.replies[-1][1]
     assert "stays a Blocker" in github.replies[-1][1]
+
+
+@pytest.mark.parametrize(
+    ("evidence", "submitted_head", "accepted"),
+    [
+        ({"revision_bound": True, "pr": {"base_sha": BASE, "head_sha": HEAD}}, HEAD, True),
+        ({"revision_bound": True, "pr": {"base_sha": HEAD_NEXT, "head_sha": HEAD}}, HEAD, False),
+        ({"revision_bound": False, "pr": {"base_sha": BASE, "head_sha": HEAD_NEXT}}, HEAD, False),
+        ({"pr": {}}, HEAD, False),
+        ({"revision_bound": True, "pr": {"base_sha": BASE, "head_sha": HEAD}}, HEAD_NEXT, False),
+    ],
+    ids=["frozen", "wrong-base", "wrong-evidence-head", "missing-head", "wrong-submitted-head"],
+)
+async def test_citation_refuses_invalid_explain_evidence(
+    monkeypatch: pytest.MonkeyPatch, evidence: dict, submitted_head: str, accepted: bool
+) -> None:
+    explain = AsyncMock(return_value=evidence)
+    monkeypatch.setattr("mira.registry.questions.QuestionService.explain_pr_decisions", explain)
+
+    class EvidenceSeat(_Seat):
+        async def complete_agentic(self, messages, tools):
+            if messages[-1]["role"] == "user":
+                return {
+                    "tool_calls": [{"id": "explain", "function": {"name": "explain_pr_decisions"}}]
+                }
+            return await super().complete_agentic(messages, tools)
+
+    refusal = await rd.judge_citation(
+        EvidenceSeat([_approved()], head=submitted_head),
+        _Registry(_record()),
+        _GitHub(),
+        repo=f"{OWNER}/{REPO}",
+        pr_number=NUMBER,
+        base=BASE,
+        head=HEAD,
+        finding={},
+        decision_id=DECISION,
+        reason="The owner ruled on this order.",
+    )
+    explain.assert_awaited_once()
+    assert explain.call_args.kwargs["expected_head_sha"] == HEAD
+    assert (not refusal) is accepted
 
 
 async def test_t8_no_seat_means_unjudged_and_still_blocked(
