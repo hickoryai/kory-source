@@ -33,6 +33,8 @@ def read_files(paths: list[str]) -> list[tuple[str, dict]]:
             payload = json.loads(Path(raw).read_text(encoding="utf-8"))
         except OSError:
             raise Refused(f"{name}: cannot read the file") from None
+        except UnicodeDecodeError:
+            raise Refused(f"{name}: cannot read the file") from None
         except ValueError:
             raise Refused(f"{name}: not valid JSON") from None
         try:
@@ -49,12 +51,14 @@ def read_files(paths: list[str]) -> list[tuple[str, dict]]:
 def run(paths: list[str], *, dry_run: bool, db, actor: str) -> list[dict]:
     files = read_files(paths)
     reports = []
-    for name, payload in files:
-        try:
-            report = process_map.import_map(db, payload, actor=actor, dry_run=dry_run)
-        except RegistryError as exc:
-            raise Refused(f"{name}: {exc}") from None
-        reports.append({"file": name, "mode": "dry run" if dry_run else "applied", **report})
+    # One transaction: a refused later file rolls back the maps loaded before it.
+    with db.transaction():
+        for name, payload in files:
+            try:
+                report = process_map.import_map(db, payload, actor=actor, dry_run=dry_run)
+            except RegistryError as exc:
+                raise Refused(f"{name}: {exc}") from None
+            reports.append({"file": name, "mode": "dry run" if dry_run else "applied", **report})
     return reports
 
 

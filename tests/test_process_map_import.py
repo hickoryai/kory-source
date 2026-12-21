@@ -89,3 +89,40 @@ def test_main_without_an_approved_operator_refuses(reg, tmp_path, capsys, monkey
     assert cmd.main([write(tmp_path, "a.json", make_file()), "--dry-run"]) == 1
     assert "refused" in json.loads(capsys.readouterr().out)
     assert count(reg, "map_maps") == 0
+
+
+def test_a_non_utf8_file_is_unreadable_not_invalid_json(tmp_path):
+    path = tmp_path / "a.json"
+    path.write_bytes(b"\xff\xfe\x00bad")
+    with pytest.raises(cmd.Refused, match="cannot read"):
+        cmd.read_files([str(path)])
+
+
+def test_a_refused_later_file_rolls_back_the_earlier_ones(reg, tmp_path, monkeypatch):
+    from mira.registry import process_map
+    from mira.registry.model import RegistryError
+
+    real = process_map.import_map
+
+    def flaky(db, payload, **kw):
+        if payload["map"]["key"] == "beta":
+            raise RegistryError("conflict")
+        return real(db, payload, **kw)
+
+    monkeypatch.setattr(process_map, "import_map", flaky)
+    paths = [
+        write(tmp_path, "a.json", make_file("acme")),
+        write(tmp_path, "b.json", make_file("beta")),
+    ]
+    with pytest.raises(cmd.Refused, match="b.json: conflict"):
+        cmd.run(paths, dry_run=False, db=reg.db, actor="operator:ops")
+    assert count(reg, "map_maps") == 0 and count(reg, "map_imports") == 0
+
+
+def test_two_good_files_both_persist(reg, tmp_path):
+    paths = [
+        write(tmp_path, "a.json", make_file("acme")),
+        write(tmp_path, "b.json", make_file("beta")),
+    ]
+    cmd.run(paths, dry_run=False, db=reg.db, actor="operator:ops")
+    assert count(reg, "map_maps") == 2
