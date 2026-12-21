@@ -179,6 +179,15 @@ export function DecisionsPage() {
   const [picked, setPicked] = useState<{ id: string; title: string } | null>(null)
   const [offset, setOffset] = useState(0)
   const [refreshKey, setRefreshKey] = useState(0)
+  // The job chosen belongs to the account that chose it. When the signed-in account
+  // changes, clear it during render so a stale job is never shown or sent.
+  const [jobUser, setJobUser] = useState(userId)
+  if (jobUser !== userId) {
+    setJobUser(userId)
+    setJob(ALL)
+    setPicked(null)
+    setOffset(0)
+  }
   // /decisions/<id> opens the page with that record in the detail panel.
   const selectedId = routeId ?? null
 
