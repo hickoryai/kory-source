@@ -136,7 +136,7 @@ class _Unchecked(Exception):
 def _load_package() -> tuple[str, dict[str, Any], str]:
     root = files("mira.registry").joinpath("decision_review", PACKAGE_REVISION)
     instructions = root.joinpath("review.md").read_text(encoding="utf-8")
-    submit = json.loads(root.joinpath("submit-decisions.json").read_text(encoding="utf-8"))
+    submit = _load_submit_tool()
     script = root.joinpath("decisions-summary.mjs").read_text(encoding="utf-8")
     schema = submit["function"]["parameters"]
     if (
@@ -147,6 +147,20 @@ def _load_package() -> tuple[str, dict[str, Any], str]:
     ):
         raise ValueError("Incomplete decision review package")
     return instructions, submit, script
+
+
+def _load_submit_tool() -> dict[str, Any]:
+    root = files("mira.registry").joinpath("decision_review", PACKAGE_REVISION)
+    return json.loads(root.joinpath("submit-decisions.json").read_text(encoding="utf-8"))
+
+
+def citation_tools() -> list[dict[str, Any]]:
+    """The citation judge submits a judgment for one finding, without a review envelope."""
+    submit = _load_submit_tool()
+    envelope = submit["function"]["parameters"]
+    envelope["required"] = []
+    envelope["properties"]["rows"]["type"] = ["array", "null"]
+    return [*_READ_TOOLS, submit]
 
 
 def review_mode_section(text: str) -> str | None:
@@ -237,7 +251,9 @@ async def _attach(
         {"role": "system", "content": instructions},
         {"role": "user", "content": _prompt(context, snapshot, diff_text or "")},
     ]
-    reads = _DecisionReads(registry, snapshot)
+    reads = _DecisionReads(
+        registry, snapshot, frozen_base=meta.base_sha, changed_paths=tuple(snapshot.changed_paths)
+    )
     try:
         payload = await _ask(llm, messages, [*_READ_TOOLS, submit], reads)
     except _Unchecked:
@@ -402,15 +418,22 @@ def _prompt(context: dict[str, str], snapshot: Any, diff_text: str) -> str:
 class _DecisionReads:
     """The four review-mode reads. Write tools are not implemented."""
 
-    def __init__(self, registry: Any, snapshot: Any) -> None:
+    def __init__(
+        self,
+        registry: Any,
+        snapshot: Any,
+        *,
+        frozen_base: str | None = None,
+        changed_paths: tuple[str, ...] = (),
+    ) -> None:
         meta = snapshot.meta
         self.registry = registry
         self.access = reviewer_context()
         self.repo = f"{meta.owner}/{meta.repo}"
         self.pr_number = meta.number
         self.head = meta.head_sha
-        self.base = meta.base_sha
-        self.changed_paths = tuple(snapshot.changed_paths)
+        self.base = frozen_base
+        self.changed_paths = changed_paths
         self.context_read = False
         self.failure = ""
 
@@ -450,20 +473,23 @@ class _DecisionReads:
     async def _explain(self, args: dict[str, Any]) -> Any:
         from mira.registry.questions import QuestionService
 
-        if (
-            (args.get("repo") or self.repo) != self.repo
-            or str(args.get("pr_number") or self.pr_number) != str(self.pr_number)
-            or (args.get("expected_head_sha") or self.head) != self.head
+        repo = self._context_repo(args)
+        number = int(args.get("pr_number") or self.pr_number)
+        expected_head = str(args.get("expected_head_sha") or self.head)
+        if self.base is not None and (
+            repo != self.repo or number != self.pr_number or expected_head != self.head
         ):
             return {"error": "ExpectedFrozenPullRequest"}
         answer = await QuestionService(
             self.registry, present_answer=lambda reader, payload: present(reader.db, payload)
         ).explain_pr_decisions(
-            self.repo,
-            self.pr_number,
+            repo,
+            number,
             self.access,
-            expected_head_sha=self.head,
+            expected_head_sha=expected_head,
         )
+        if self.base is None:
+            return answer
         pr = answer.get("pr") or {}
         if not pr.get("head_sha"):
             self.failure = "missing_frozen_evidence"

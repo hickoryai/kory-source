@@ -428,7 +428,7 @@ class _Seat:
         self.prompts: list[str] = []
 
     async def complete_agentic(self, messages, tools):
-        self.prompts.append(messages[0]["content"])
+        self.prompts.append("\n".join(message["content"] for message in messages))
         return {
             "tool_calls": [
                 {
@@ -791,12 +791,15 @@ async def test_t11_one_publish_route_records_each_required_finding(
 
 
 @pytest.mark.parametrize("incomplete", [False, True])
+@pytest.mark.parametrize("has_repository_skills", [False, True])
 async def test_t6_a_live_owner_decision_resolves_that_finding_for_that_head(
-    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, incomplete: bool
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, incomplete: bool, has_repository_skills: bool
 ) -> None:
     monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
     store = AutoReviewStore(db)
     github = _GitHub()
+    if not has_repository_skills:
+        github.files.clear()
     result = _result(_finding())
     result.required_check_incomplete = incomplete
     if incomplete:
@@ -836,9 +839,9 @@ async def test_t6_a_live_owner_decision_resolves_that_finding_for_that_head(
         else ("success", "No blockers")
     )
     assert github.statuses[-1] == (HEAD, *expected)
-    # The judgment read the rules from the base, never the head.
+    # The judgment looked for supplemental context at the frozen base.
     assert set(github.file_refs) == {BASE}
-    assert "Decision rules." in seat.prompts[0]
+    assert ("Decision rules." in seat.prompts[0]) is has_repository_skills
 
 
 async def test_t7_clearing_one_leaves_the_others_in_force(
@@ -1279,9 +1282,9 @@ def test_decision_row_confidence_is_the_reviewers_own() -> None:
     assert missing.confidence == 0.0
     assert "reviewer confidence 62%" in format_comment_body(given, "kory-source")
     assert "reviewer confidence not given" in format_comment_body(missing, "kory-source")
-    from mira.registry.review_decisions import DECISION_TOOLS
+    from mira.registry.review_decisions import citation_tools
 
-    submit = DECISION_TOOLS[-1]["function"]["parameters"]["properties"]["rows"]["items"]
+    submit = citation_tools()[-1]["function"]["parameters"]["properties"]["rows"]["items"]
     assert submit["properties"]["confidence"]["maximum"] == 1.0
 
 

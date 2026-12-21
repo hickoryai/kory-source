@@ -42,7 +42,9 @@ Those files and local review commands remain available for use in the checkout.
 The automatic pass renders with the packaged Node formatter when Node is
 available and with the equivalent Python renderer otherwise. Repository
 formatters are never loaded by the automatic reviewer. Required-decision
-Blockers still use the same review and gate path. An incomplete pass shows
+Blockers still use the same review and gate path, and a person can cite a
+live decision to resolve one even when the repository has no review skills.
+An incomplete pass shows
 `Decisions were not checked.` The outcome record includes the package revision,
 frozen head and failure reason in the review log and when results are saved
 for posting retries.
