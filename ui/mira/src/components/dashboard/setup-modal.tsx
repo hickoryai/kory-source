@@ -18,6 +18,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { api, type RepoListItem } from "@/lib/api"
+import { withBase } from "@/lib/base-path"
 
 function formatCost(usd: number): string {
   if (usd === 0) return "$0"
@@ -129,8 +130,8 @@ export function SetupModal({
       <DialogContent className="sm:max-w-md [&>button]:hidden">
         <DialogHeader>
           <div className="flex items-center gap-3">
-            <img src="/kory-cream.svg" alt="Kory" className="hidden h-8 w-8 dark:block" />
-            <img src="/kory-green.svg" alt="Kory" className="h-8 w-8 dark:hidden" />
+            <img src={withBase("/kory-cream.svg")} alt="Kory" className="hidden h-8 w-8 dark:block" />
+            <img src={withBase("/kory-green.svg")} alt="Kory" className="h-8 w-8 dark:hidden" />
             <div>
               <DialogTitle>Set up {orgName}</DialogTitle>
               <DialogDescription>

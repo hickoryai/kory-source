@@ -17,6 +17,7 @@ import {
   sharedGoogleLoginUrl,
 } from "@/lib/google-login"
 import { useDocumentTitle } from "@/lib/hooks"
+import { withBase } from "@/lib/base-path"
 
 const API_BASE = import.meta.env.VITE_API_URL || ""
 
@@ -122,8 +123,8 @@ export function LoginPage() {
     <div className="flex min-h-screen items-center justify-center bg-background px-4">
       <Card className="w-full max-w-sm">
         <CardHeader className="text-center">
-          <img src="/kory-cream.svg" alt="" className="mx-auto mb-2 hidden h-10 w-10 dark:block" />
-          <img src="/kory-green.svg" alt="" className="mx-auto mb-2 h-10 w-10 dark:hidden" />
+          <img src={withBase("/kory-cream.svg")} alt="" className="mx-auto mb-2 hidden h-10 w-10 dark:block" />
+          <img src={withBase("/kory-green.svg")} alt="" className="mx-auto mb-2 h-10 w-10 dark:hidden" />
           <CardTitle className="text-xl">Sign in to Kory Source</CardTitle>
         </CardHeader>
         <CardContent>

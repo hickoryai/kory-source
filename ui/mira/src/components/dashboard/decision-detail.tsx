@@ -18,6 +18,7 @@ import { decisionPath } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
 import { ROBOT, whoOf } from "@/lib/who"
+import { withBase } from "@/lib/base-path"
 
 // The one decision detail panel (fork-owned; see FORK.md). The Decisions page
 // shows it beside its list and the Work page slides it in over a ticket, so
@@ -206,7 +207,7 @@ export function DecisionDetail({
     })
 
   const shareLink = async () => {
-    const url = `${window.location.origin}${decisionPath(objectId)}`
+    const url = `${window.location.origin}${withBase(decisionPath(objectId))}`
     try {
       await navigator.clipboard.writeText(url)
       setMessage("Link copied.")

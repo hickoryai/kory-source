@@ -28,6 +28,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { api } from "@/lib/api"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
+import { withBase } from "@/lib/base-path"
 
 export function DashboardPage() {
   useDocumentTitle("Dashboard")
@@ -561,7 +562,7 @@ function SecurityAlertsCard({
             </CardTitle>
           </div>
           <a
-            href="/vulnerabilities"
+            href={withBase("/vulnerabilities")}
             className="text-xs font-medium text-muted-foreground underline-offset-2 hover:underline"
           >
             View all →

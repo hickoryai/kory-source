@@ -51,6 +51,7 @@ import { api, type OrgLearnedRuleModel } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
+import { withBase } from "@/lib/base-path"
 
 const ALL_REPOS = "__all__"
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
@@ -91,8 +92,8 @@ function AddedBy({
   return (
     <span className="flex items-center gap-1.5" title="Synthesized by Kory">
       <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded-full bg-primary/10 ring-1 ring-primary/20">
-        <img src="/kory-cream.svg" alt="Kory" className="hidden h-3 w-3 dark:block" />
-        <img src="/kory-green.svg" alt="Kory" className="h-3 w-3 dark:hidden" />
+        <img src={withBase("/kory-cream.svg")} alt="Kory" className="hidden h-3 w-3 dark:block" />
+        <img src={withBase("/kory-green.svg")} alt="Kory" className="h-3 w-3 dark:hidden" />
       </span>
       {withName && <span className="truncate text-xs text-muted-foreground">Kory</span>}
     </span>

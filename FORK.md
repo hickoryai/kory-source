@@ -1131,3 +1131,17 @@ the review's scoped lookup. Vulnerability polling moves database work off the
 request loop and serializes poller write stages. The registry question stages
 and review preparation emit fixed-name spans, and the loop watchdog records a
 bounded stack sample without local values when a stall crosses the threshold.
+
+## Base path (HAI-16149)
+
+An optional `BASE_PATH` lets one image run under a URL prefix such as
+`/source`. Unset, nothing changes.
+
+- `src/mira/base_path.py` (new): prefix normalization, the middleware that
+  strips the prefix from requests and adds it to redirects, and the prefixed
+  page shell and stylesheet routes.
+- `src/mira/platforms/server.py` (4 lines): reads the setting and calls
+  `install_base_path` before the static mount. The registry test's `server.py`
+  cap moves by exactly those 4 lines, to 35.
+- `src/mira/dashboard/auth.py`: the session cookie takes the prefix as its path.
+- `ui/mira`: the page reads `window.__BASE_PATH__`; the server fills it in.

@@ -21,6 +21,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from mira.base_path import base_path_from_env, install_base_path
 from mira.platforms.github.auth import GitHubAppAuth
 from mira.platforms.github.webhook import (
     _verify_signature,
@@ -242,7 +243,10 @@ def create_app(
     )
     ui_dist = next((p for p in candidates if p.is_dir()), None)
 
+    base_path = base_path_from_env()
     if ui_dist is not None:
+        if base_path:
+            install_base_path(app, ui_dist, base_path)
         assets_dir = ui_dist / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")

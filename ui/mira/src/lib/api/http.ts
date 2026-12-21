@@ -1,14 +1,16 @@
+import { BASE_PATH, withBase } from "@/lib/base-path"
+
 // Shared fetch helpers for the API client. Domain modules under `lib/api/`
 // import these; `lib/api.ts` composes the modules into the single `api` object.
 
 // Empty default → same-origin requests (production single-container).
 // In dev, set VITE_API_URL=http://localhost:8100 in ui/mira/.env.local.
-export const API_BASE = import.meta.env.VITE_API_URL || ""
+export const API_BASE = import.meta.env.VITE_API_URL || BASE_PATH
 
 export async function fetchJson<T>(path: string): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, { credentials: "include" })
   if (!res.ok) {
-    if (res.status === 401) window.location.href = "/login"
+    if (res.status === 401) window.location.href = withBase("/login")
     throw new Error(`API error ${res.status}: ${await res.text()}`)
   }
   return res.json() as Promise<T>
@@ -18,7 +20,7 @@ export async function fetchJson<T>(path: string): Promise<T> {
 export async function fetchPage<T>(path: string): Promise<{ items: T[]; total: number }> {
   const res = await fetch(`${API_BASE}${path}`, { credentials: "include" })
   if (!res.ok) {
-    if (res.status === 401) window.location.href = "/login"
+    if (res.status === 401) window.location.href = withBase("/login")
     throw new Error(`API error ${res.status}: ${await res.text()}`)
   }
   const items = (await res.json()) as T[]
