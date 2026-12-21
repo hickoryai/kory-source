@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from mira.auto_review.diagnostics import validated_failure_reason
 from mira.dashboard.db import AppDatabase
 from mira.tracing import datadog
 
@@ -224,7 +225,8 @@ _REQUEST_COLUMN_NAMES = tuple(part.strip() for part in _REQUEST_COLUMNS.split(",
 
 _WORK_COLUMNS = (
     "id, request_id, state, prompt, model, timeout_seconds, conversation_id, close, "
-    "priority, created_at, deadline_at, text, actual_model, error_code, conversation_json"
+    "priority, created_at, deadline_at, text, actual_model, error_code, conversation_json, "
+    "failure_reason"
 )
 
 ACTIVE_POST_STATES = ("queued", "running")
@@ -337,6 +339,7 @@ class AutoReviewWork:
     actual_model: str
     error_code: str
     conversation_json: str
+    failure_reason: str
 
     @property
     def is_close(self) -> bool:
@@ -404,7 +407,7 @@ class AutoReviewStore:
                 "CREATE INDEX IF NOT EXISTS auto_review_requests_started_at_idx "
                 "ON auto_review_requests (started_at)"
             )
-            self._ensure_work_claim(cur)
+            self._ensure_work_columns(cur)
 
     def repository_allows(self, request: AutoReviewRequest) -> bool:
         from mira.core.repository_control import RepositoryKey, repository_work_allowed
@@ -847,11 +850,12 @@ class AutoReviewStore:
             )
             return cur.rowcount == 1
 
-    def _ensure_work_claim(self, cur: Any) -> None:
-        """Add the seat worker's claim on a database created before it existed."""
+    def _ensure_work_columns(self, cur: Any) -> None:
+        """Add seat claim and failure metadata to existing databases."""
         columns = (
             ("claim_owner", "claim_owner TEXT NOT NULL DEFAULT ''"),
             ("claim_expires_at", "claim_expires_at DOUBLE PRECISION NOT NULL DEFAULT 0"),
+            ("failure_reason", "failure_reason TEXT NOT NULL DEFAULT ''"),
         )
         if self._db._backend == "sqlite":
             cur.execute("PRAGMA table_info(auto_review_work)")
@@ -1467,7 +1471,7 @@ class AutoReviewStore:
                 )
             cur.execute(
                 f"INSERT INTO auto_review_work ({_WORK_COLUMNS}) VALUES "
-                "(?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '')",
+                "(?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', '')",
                 (
                     work_id,
                     request_id,
@@ -1682,6 +1686,7 @@ class AutoReviewStore:
         text: str = "",
         actual_model: str = "",
         error_code: str = "",
+        failure_reason: object = None,
         conversation: dict[str, Any] | None = None,
         state: str = "",
         worker: str = "",
@@ -1696,6 +1701,7 @@ class AutoReviewStore:
         """
         worker = worker or LEGACY_WORKER
         new_state = "failed" if error_code else "answered"
+        reason = validated_failure_reason(failure_reason) if error_code else ""
         payload = ""
         if conversation is not None:
             payload = json.dumps(conversation)
@@ -1705,10 +1711,21 @@ class AutoReviewStore:
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE auto_review_work SET state = ?, text = ?, actual_model = ?, "
-                "error_code = ?, conversation_json = ? WHERE id = ? AND state = 'pending' "
+                "error_code = ?, conversation_json = ?, failure_reason = ? "
+                "WHERE id = ? AND state = 'pending' "
                 "AND deadline_at >= ? AND (claim_owner = '' OR claim_owner = ?) "
                 f"AND {_WORK_ACTIVE}",
-                (new_state, text, actual_model, error_code, payload, work_id, now_ok, worker),
+                (
+                    new_state,
+                    text,
+                    actual_model,
+                    error_code,
+                    payload,
+                    reason,
+                    work_id,
+                    now_ok,
+                    worker,
+                ),
             )
             accepted = cur.rowcount == 1
             if accepted and error_code:

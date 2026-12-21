@@ -36,6 +36,7 @@ from mira.auto_review.config import (
     flag_on,
     worker_host,
 )
+from mira.auto_review.diagnostics import RELAY_FAILURE_STATES
 from mira.legacy_names import env as kory_env
 from mira.tracing import datadog
 
@@ -295,50 +296,52 @@ async def _complete_item(
     """Run one call and answer it. Returns the error code sent, or ""."""
     body = item.get("body") or {}
     timeout = float(item.get("timeout_seconds") or 30) + 30
+    is_import = item.get("kind") == "corpus_import" or item["work_id"].startswith("iw_")
     try:
         status_code, payload = await complete(body, timeout)
     except httpx.TimeoutException:
-        await _answer(
-            http, source, item["work_id"], {"error": "timeout", "actual_model": "unknown"}, worker
-        )
+        failure = {"error": "timeout", "actual_model": "unknown"}
+        if not is_import:
+            failure["failure_reason"] = "transport_timeout"
+        await _answer(http, source, item["work_id"], failure, worker)
         return "timeout"
     except httpx.TransportError as exc:
-        await _answer(
-            http,
-            source,
-            item["work_id"],
-            {
-                "error": "workstation_outage",
-                "actual_model": "unknown",
-                "detail": _failure_detail(type(exc).__name__, str(exc)),
-            },
-            worker,
-        )
+        failure = {"error": "workstation_outage", "actual_model": "unknown"}
+        if is_import:
+            failure["detail"] = _failure_detail(type(exc).__name__, str(exc))
+        elif isinstance(exc, httpx.ConnectError):
+            failure["failure_reason"] = "transport_connect"
+        elif isinstance(exc, httpx.ProtocolError):
+            failure["failure_reason"] = "transport_protocol"
+        else:
+            failure["failure_reason"] = "transport_error"
+        await _answer(http, source, item["work_id"], failure, worker)
         return "workstation_outage"
     if status_code >= 400:
-        kind = str(payload.get("state") or "workstation_outage")
+        state = payload.get("state")
+        kind = state if isinstance(state, str) else ""
         error = (
             kind
             if kind in {"seat_exhausted", "workstation_outage", "model_mismatch", "timeout"}
             else "workstation_outage"
         )
-        specific = ""
-        for key in ("detail", "error", "message"):
-            candidate = _detail_text(payload.get(key))
-            if candidate and candidate not in {error, "workstation outage", "workstation_outage"}:
-                specific = candidate
-                break
-        await _answer(
-            http,
-            source,
-            item["work_id"],
-            {
-                "error": error,
-                "actual_model": str(payload.get("actual_model") or "unknown"),
-                "detail": _failure_detail(f"http {status_code}", specific),
-            },
-            worker,
-        )
+        failure = {"error": error, "actual_model": str(payload.get("actual_model") or "unknown")}
+        if is_import:
+            specific = ""
+            for key in ("detail", "error", "message"):
+                candidate = _detail_text(payload.get(key))
+                if candidate and candidate not in {
+                    error,
+                    "workstation outage",
+                    "workstation_outage",
+                }:
+                    specific = candidate
+                    break
+            failure["detail"] = _failure_detail(f"http {status_code}", specific)
+        elif 400 <= status_code <= 599:
+            suffix = f":{kind}" if kind in RELAY_FAILURE_STATES else ""
+            failure["failure_reason"] = f"http_{status_code}{suffix}"
+        await _answer(http, source, item["work_id"], failure, worker)
         return error
     if body.get("close"):
         await _answer(

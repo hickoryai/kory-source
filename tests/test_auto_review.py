@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import BackgroundTasks, FastAPI
 from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
@@ -43,12 +44,13 @@ from mira.auto_review.runner import (
     seat_transport,
 )
 from mira.auto_review.store import INTERRUPT_CAP_CODE, RETRYABLE_SKIP_CODES, AutoReviewStore
-from mira.auto_review.worker import run_worker
+from mira.auto_review.worker import _complete_item, run_worker
 from mira.config import load_config
 from mira.core.engine import ReviewEngine
 from mira.core.noise_filter import filter_noise
 from mira.dashboard.auth import SESSION_COOKIE, AuthMiddleware
 from mira.dashboard.db import AppDatabase
+from mira.llm.kory import RouterTransportError
 from mira.models import PRInfo, ReviewComment, ReviewResult, Severity
 from mira.platforms.github.auth import GitHubAppAuth
 from mira.platforms.github.webhook import dispatch_github_event, handle_pull_request
@@ -1594,6 +1596,124 @@ async def test_seat_transport_round_trip(db: AppDatabase) -> None:
     assert payload["text"] == '{"comments": []}'
     assert payload["actual_model"] == ROUTEABLE_MODEL
     assert payload["conversation"] == {"id": "conv-1", "opened": True}
+
+
+@pytest.mark.parametrize(
+    ("relay_state", "exception", "error", "reason"),
+    [
+        ("router_failed", None, "workstation_outage", "http_502:router_failed"),
+        ({"message": "synthetic private detail"}, None, "workstation_outage", "http_502"),
+        ("", httpx.ConnectError, "workstation_outage", "transport_connect"),
+        ("", httpx.RemoteProtocolError, "workstation_outage", "transport_protocol"),
+        ("", httpx.ReadError, "workstation_outage", "transport_error"),
+        ("", httpx.ReadTimeout, "timeout", "transport_timeout"),
+    ],
+)
+async def test_work_failure_reason_reaches_store_and_runner(
+    db, monkeypatch, caplog, relay_state, exception, error, reason
+):
+    store = _store(db)
+    job = _running(store, role="gate")
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "seat-secret")
+    monkeypatch.setattr("mira.auto_review.runner.WORK_POLL_SECONDS", 0.01)
+    caplog.set_level("INFO", logger="mira.auto_review.runner")
+    private = "synthetic private detail"
+    headers = {"Authorization": "Bearer seat-secret", "X-Kory-Source-Worker": "seat-a"}
+
+    async def complete(body, timeout):
+        if exception:
+            raise exception(private)
+        return 502, {"state": relay_state, "detail": private, "error": private, "message": private}
+
+    async def receive_failure():
+        with pytest.raises(RouterTransportError) as caught:
+            await seat_transport(store, job.id)({"body": {"prompt": "review this"}})
+        assert caught.value.kind == error
+
+    async def check_answer(request):
+        if request.method == "POST":
+            assert json.loads(request.content) == {
+                "error": error,
+                "actual_model": "unknown",
+                "failure_reason": reason,
+            }
+
+    async with AsyncClient(
+        transport=ASGITransport(app=_api(db)),
+        base_url="http://test",
+        event_hooks={"request": [check_answer]},
+    ) as client:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(receive_failure())
+            for _ in range(100):
+                response = await client.get("/api/auto-review/work", headers=headers)
+                if response.status_code != 204:
+                    break
+                await asyncio.sleep(0.01)
+            assert response.status_code == 200
+            item = response.json()
+            assert await _complete_item(client, "http://test", complete, item, "seat-a") == error
+
+        work = store.get_work(item["work_id"])
+        assert (work.state, work.error_code, work.failure_reason) == ("failed", error, reason)
+        assert f"request={job.id} work={work.id} error={error} reason={reason}" in caplog.text
+        assert private not in repr(work)
+        assert private not in caplog.text
+
+
+async def test_work_failure_reason_ignores_hostile_legacy_and_stale_answers(db, monkeypatch):
+    store = _store(db)
+    job = _running(store, role="gate")
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "seat-secret")
+    owner = {"Authorization": "Bearer seat-secret", "X-Kory-Source-Worker": "seat-a"}
+    wrong = {**owner, "X-Kory-Source-Worker": "seat-b"}
+    failure = {"error": "workstation_outage", "detail": "synthetic private detail"}
+
+    async with AsyncClient(transport=ASGITransport(app=_api(db)), base_url="http://test") as client:
+        for extra in (
+            {},
+            {"failure_reason": {"state": "timeout"}},
+            {"failure_reason": "http_502:router_failed\nsynthetic private detail"},
+            {"failure_reason": "http_502:unknown"},
+        ):
+            work_id = store.create_work(job.id, prompt="review this", model="", timeout_seconds=30)
+            assert store.claim_work("seat-a").id == work_id
+            path = f"/api/auto-review/work/{work_id}"
+            valid = {**failure, "failure_reason": "http_503:workstation_outage"}
+            assert (await client.post(path, headers=wrong, json=valid)).status_code == 409
+            assert store.get_work(work_id).failure_reason == ""
+            assert (
+                await client.post(path, headers=owner, json={**failure, **extra})
+            ).status_code == 200
+            assert (await client.post(path, headers=owner, json=valid)).status_code == 409
+            assert store.get_work(work_id).failure_reason == ""
+
+        retry = store.create_work(job.id, prompt="review this", model="", timeout_seconds=30)
+        assert store.claim_work("seat-b").id == retry
+        response = await client.post(
+            f"/api/auto-review/work/{retry}",
+            headers=wrong,
+            json={"text": "review result", "actual_model": "model", "failure_reason": "http_502"},
+        )
+        assert response.status_code == 200
+        assert store.get_work(retry).failure_reason == ""
+
+
+def test_work_failure_reason_adds_column_to_existing_database(db):
+    if db._backend != "sqlite":
+        pytest.skip("recreates the previous SQLite work schema")
+    store = _store(db)
+    work_id = store.create_work("", prompt="review this", model="", timeout_seconds=30)
+    assert store.answer_work(work_id, error_code="workstation_outage")
+    with store._cursor() as cur:
+        cur.execute("ALTER TABLE auto_review_work DROP COLUMN failure_reason")
+
+    work = _store(db).get_work(work_id)
+    assert (work.state, work.error_code, work.failure_reason) == (
+        "failed",
+        "workstation_outage",
+        "",
+    )
 
 
 async def _abandoned_standalone_call(store: AutoReviewStore, prompt: str, timeout: int) -> str:

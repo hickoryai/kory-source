@@ -230,20 +230,20 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
         code = str(raw.get("error") or "")
         if code not in WORK_ERRORS:
             return _error(422, "invalid_request", "Unknown work error.")
-        failure = {"error": code, "actual_model": str(raw.get("actual_model") or "unknown")}
-        # The worker's detail carries the relay's reason. The importer puts it in the run error.
-        if isinstance(raw.get("detail"), str):
-            failure["detail"] = raw["detail"]
-        accepted = (
-            imports.answer(work_id, failure)
-            if is_import
-            else store.answer_work(
+        actual_model = str(raw.get("actual_model") or "unknown")
+        if is_import:
+            failure = {"error": code, "actual_model": actual_model}
+            if isinstance(raw.get("detail"), str):
+                failure["detail"] = raw["detail"]
+            accepted = imports.answer(work_id, failure)
+        else:
+            accepted = store.answer_work(
                 work_id,
-                actual_model=str(raw.get("actual_model") or "unknown"),
+                actual_model=actual_model,
                 error_code=code,
+                failure_reason=raw.get("failure_reason"),
                 worker=worker,
             )
-        )
         content: dict[str, Any] = {"work_id": work_id, "state": "failed", "error": code}
     elif not is_import and (work.is_close or raw.get("state") == "closed"):
         accepted = store.answer_work(
