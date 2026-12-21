@@ -16,7 +16,7 @@ from collections.abc import Callable
 
 from mira.config import load_config
 from mira.dashboard.models_config import llm_config_for
-from mira.exceptions import ResponseParseError
+from mira.exceptions import ResponseParseError, ReviewOutputExhausted
 from mira.llm import create_llm
 from mira.llm.base import LLMProviderProtocol
 from mira.llm.prompts.review import (
@@ -122,6 +122,8 @@ async def _agentic_steps(
     for step in range(max_steps):
         try:
             msg = await llm.complete_agentic(convo, tools=tools)
+        except ReviewOutputExhausted:
+            raise
         except Exception as exc:
             logger.warning("Agentic step %d failed: %s", step + 1, exc)
             return ""

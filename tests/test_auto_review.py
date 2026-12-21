@@ -54,7 +54,12 @@ from mira.platforms.github.auth import GitHubAppAuth
 from mira.platforms.github.webhook import dispatch_github_event, handle_pull_request
 from mira.platforms.server import create_app
 from mira.providers.github import GitHubProvider
-from mira.review_api.snapshot import FrozenSnapshot, PullMeta, ReadOnlySnapshotProvider
+from mira.review_api.snapshot import (
+    FrozenSnapshot,
+    PullMeta,
+    ReadOnlySnapshotProvider,
+    SnapshotError,
+)
 from mira.review_publish import RenderedReview
 from tests.review_render import rendered
 from tests.server_db import BACKENDS, app_database
@@ -165,7 +170,7 @@ def _frozen(head: str) -> FrozenSnapshot:
     )
 
 
-def _running(store: AutoReviewStore, sha: str = HEAD, number: int = 7):
+def _running(store: AutoReviewStore, sha: str = HEAD, number: int = 7, *, role: str = "opinion"):
     row, inserted = store.enqueue(
         platform="github",
         owner="hickoryai",
@@ -175,6 +180,7 @@ def _running(store: AutoReviewStore, sha: str = HEAD, number: int = 7):
         base_sha=BASE,
         installation_id=42,
         title="trial",
+        role=role,
     )
     assert inserted
     job = store.claim_next("worker-a", lease_seconds=60, deadline_seconds=60)
@@ -1381,6 +1387,134 @@ async def test_execute_posts_frozen_sha_once(
     )
     assert again == 77
     assert poster.calls == [HEAD]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["posted", "empty", "exhausted", "new_head", "agentic", "agentic_exhausted", "unknown"],
+)
+async def test_invalid_gate_review_recovers_on_the_same_head(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from mira.core.passes import agentic_review_loop
+    from mira.llm.kory import KoryProvider
+
+    store = _store(db)
+    job = _running(store, role="gate")
+    snapshot = _frozen(HEAD)
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.setattr(
+        "mira.auto_review.runner.capture",
+        AsyncMock(side_effect=lambda _reader, request: _frozen(request.head_sha)),
+    )
+    reader = SimpleNamespace(
+        get_pull=AsyncMock(return_value=snapshot.meta),
+        freeze=AsyncMock(return_value=_frozen(HEAD_NEXT)),
+        incremental=AsyncMock(side_effect=SnapshotError("diff_unavailable", "no delta")),
+        pull_commits=AsyncMock(return_value=[]),
+    )
+    agentic = outcome.startswith("agentic")
+    exhausted = outcome.endswith("exhausted")
+    initial = "I will review the diff."
+    if outcome == "empty":
+        initial = ""
+    elif agentic:
+        initial = json.dumps(
+            {"tool": "submit_review", "arguments": {"comments": None, "summary": "Incomplete."}}
+        )
+    replies = iter(
+        [
+            ("unknown" if outcome == "unknown" else "claude/opus", initial),
+            (
+                "codex/sol",
+                '{"comments": [], "summary": "Reviewed."}'
+                if not exhausted
+                else '{"comments": [{"path": "a.py"}], "summary": "Incomplete."}',
+            ),
+            (
+                "grok/grok",
+                "I will read the files."
+                if exhausted
+                else '{"comments": [], "summary": "Reviewed the new head."}',
+            ),
+        ]
+    )
+    prompts: list[str] = []
+
+    async def complete(request: dict) -> dict:
+        body = request["body"]
+        if body.get("close"):
+            return {"state": "closed"}
+        prompts.append(body["prompt"])
+        if len(prompts) == 2:
+            enqueued, inserted = store.enqueue(
+                platform=job.platform,
+                owner=job.owner,
+                repo=job.repo,
+                pr_number=job.pr_number,
+                head_sha=job.head_sha,
+                base_sha=job.base_sha,
+                installation_id=job.installation_id,
+                role=job.role,
+                revive_unposted=True,
+            )
+            assert enqueued.id == job.id
+            assert not inserted
+            if outcome == "new_head":
+                reader.get_pull.return_value = _frozen(HEAD_NEXT).meta
+        model, reply = next(replies)
+        answer = {"actual_model": model, "text": reply}
+        if conversation := body.get("conversation_id"):
+            answer["conversation"] = {"id": conversation, "opened": True}
+        return answer
+
+    class Engine(_Engine):
+        async def review_snapshot(self, pr_info, diff_text, **kwargs):
+            messages = [{"role": "user", "content": pr_info.head_sha}]
+            if agentic:
+                assert await agentic_review_loop(self.llm, messages, object())
+            else:
+                await self.llm.review(messages)
+            return await super().review_snapshot(pr_info, diff_text, **kwargs)
+
+    def factory(provider, transport):
+        engine = Engine(provider)
+        engine.llm = KoryProvider(trial_mira_config().llm, transport=complete, relay=False)
+        return engine
+
+    github = _Poster()
+
+    async def poster(store_arg, request_id, pr_info, result, head_sha):
+        return await post_if_current(store_arg, request_id, github, pr_info, result, head_sha)
+
+    await execute_request(
+        store, job, AsyncMock(return_value=reader), engine_factory=factory, poster=poster
+    )
+
+    assert "prefer=opus|sol|grok" in prompts[0]
+    assert "prefer=sol|grok" in prompts[1]
+    if outcome != "unknown":
+        assert "exclude=claude*" in prompts[1]
+    else:
+        assert "exclude=" not in prompts[1]
+    assert all(HEAD in prompt for prompt in prompts[:2])
+    row = store.get(job.id)
+    assert row is not None
+    if outcome in {"posted", "empty", "agentic", "unknown"}:
+        assert len(prompts) == 2
+        assert github.calls == [HEAD]
+        assert row.state == "posted"
+    elif exhausted:
+        assert len(prompts) == 3
+        assert "prefer=grok" in prompts[2]
+        assert github.calls == []
+        assert (row.state, row.error_code) == ("skipped", "review_output_invalid")
+    else:
+        assert len(prompts) == 3
+        assert HEAD_NEXT in prompts[2]
+        assert "exclude=" not in prompts[2]
+        assert github.calls == [HEAD_NEXT]
+        assert row.state == "superseded"
 
 
 async def test_execute_advances_running_head_and_skips_paused_or_writes(

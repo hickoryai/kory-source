@@ -48,6 +48,7 @@ from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
     PROVIDER_ERROR_CODE,
     RETRYABLE_SKIP_CODES,
+    REVIEW_OUTPUT_INVALID_CODE,
     AutoReviewRequest,
     AutoReviewStore,
     AutoReviewWork,
@@ -154,6 +155,7 @@ def seat_transport(
                     raise RouterTransportError(
                         f"seat worker reported {work.error_code}",
                         kind=work.error_code or "router_failed",
+                        body={"actual_model": work.actual_model},
                     )
                 if time.time() > work.deadline_at and await db_call(store.time_out_work, work_id):
                     raise RouterTransportError("no answer before the work deadline", kind="timeout")
@@ -279,10 +281,11 @@ async def execute_request(
         req.id,
         max(0, time.time() - req.created_at),
     )
-    from mira.llm.kory import review_skill_line
+    from mira.llm.kory import review_recovery_route, review_skill_line
 
     role = req.role if req.role in ROLE_SKILL else DEFAULT_ROLE
     skill_token = review_skill_line.set(None)
+    recovery_token = review_recovery_route.set(None)
     routing_token = review_routing_context.set(None)
     try:
         reader = await reader_factory(req.owner, req.repo, req.installation_id)
@@ -373,6 +376,8 @@ async def execute_request(
             review_skill_line.set(
                 skill_line(role, prefer=routing.preference, exclude=routing.exclude)
             )
+            if role == "gate":
+                review_recovery_route.set(routing.gate_recovery_line)
             provider = ReadOnlySnapshotProvider(
                 reader,
                 snapshot,
@@ -532,7 +537,19 @@ async def execute_request(
         store.mark_skipped(req.id, exc.code, str(exc), lease_owner=req.lease_owner)
     except Exception as exc:
         logger.exception("auto review %s failed", req.id)
-        if seat_failure := _provider_outage_code(exc, seat_only=True):
+        if (
+            role == "gate"
+            and isinstance(exc, LLMError)
+            and exc.code in {"kory_bad_response", "kory_empty_response"}
+        ):
+            store.mark_skipped(
+                req.id,
+                REVIEW_OUTPUT_INVALID_CODE,
+                exc.safe_message,
+                lease_owner=req.lease_owner,
+                unposted_only=True,
+            )
+        elif seat_failure := _provider_outage_code(exc, seat_only=True):
             message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
             store.retry_seat_failure(req, f"{seat_failure}: {message}")
         elif _provider_outage(exc):
@@ -544,6 +561,7 @@ async def execute_request(
             )
     finally:
         review_routing_context.reset(routing_token)
+        review_recovery_route.reset(recovery_token)
         review_skill_line.reset(skill_token)
         final = store.get(req.id)
         logger.info(
@@ -590,8 +608,8 @@ def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exce
 # Provider failures that can clear by themselves: no free seat, a workstation
 # outage or a timed-out completion. The catch-all ``router_failed`` and
 # ``kory_failed`` also cover a rejected token or a malformed request, so they
-# are not listed. Neither is a bad configuration, a pinned-model mismatch or an
-# unusable reply; those stay ``review_failed``.
+# are not listed. A bad configuration and a pinned-model mismatch stay
+# ``review_failed``. Invalid gate output has its own retryable code.
 _TRANSIENT_LLM_CODES = frozenset(
     {
         "kory_seat_exhausted",

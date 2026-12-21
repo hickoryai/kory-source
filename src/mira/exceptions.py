@@ -60,6 +60,10 @@ class NonRetriableLLMError(LLMError):
     """LLM client error (4xx) that should not be retried."""
 
 
+class ReviewOutputExhausted(LLMError):
+    """No configured recovery route returned a usable review."""
+
+
 class ResponseParseError(MiraError):
     """Error parsing or validating LLM response."""
 

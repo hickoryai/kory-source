@@ -70,6 +70,7 @@ POST_TRANSIENT_FAILED_CODE = "post_transient_failed"
 UNANCHORED_POST_FAILED_CODE = "post_unanchored_failed"
 # The review stopped on a model provider outage, exhaustion or timeout.
 PROVIDER_ERROR_CODE = "provider_error"
+REVIEW_OUTPUT_INVALID_CODE = "review_output_invalid"
 SEAT_RETRY_EXHAUSTED_CODE = "seat_retry_exhausted"
 SEAT_RETRY_DELAYS = (30.0, 60.0)
 
@@ -88,6 +89,7 @@ RETRYABLE_SKIP_CODES = frozenset(
         # A GitHub read failed with a 5xx, rate limit or connection error.
         "github_unavailable",
         PROVIDER_ERROR_CODE,
+        REVIEW_OUTPUT_INVALID_CODE,
         # The review ran past its deadline, usually a slow provider.
         "deadline_exceeded",
         # An operator paused automatic reviews; the head can run once resumed.
