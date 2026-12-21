@@ -146,7 +146,9 @@ def test_docs_point_at_the_prefixed_openapi(
 ) -> None:
     c = _client(tmp_path, monkeypatch, "/source")
     assert "'/source/openapi.json'" in c.get("/source/docs").text
-    assert c.get("/source/openapi.json").json()["info"]["title"] == "Kory Source"
+    schema = c.get("/source/openapi.json").json()
+    assert schema["info"]["title"] == "Kory Source"
+    assert schema["servers"][0]["url"] == "/source"
     assert c.get("/openapi.json").status_code == 404
 
 
@@ -164,7 +166,13 @@ def test_redirects_gain_the_prefix_once() -> None:
     from mira.base_path import BasePathMiddleware
 
     async def app(scope, receive, send):  # noqa: ANN001
-        target = {"/a": b"/login", "/b": b"/source/login", "/c": b"https://x.test/y"}[scope["path"]]
+        target = {
+            "/a": b"/login",
+            "/b": b"/source/login",
+            "/c": b"https://x.test/y",
+            "/d": b"/source#section",
+            "/e": b"/login#section",
+        }[scope["path"]]
         await send(
             {"type": "http.response.start", "status": 307, "headers": [(b"location", target)]}
         )
@@ -183,6 +191,8 @@ def test_redirects_gain_the_prefix_once() -> None:
     assert asyncio.run(location("/a")) == b"/source/login"
     assert asyncio.run(location("/b")) == b"/source/login"
     assert asyncio.run(location("/c")) == b"https://x.test/y"
+    assert asyncio.run(location("/d")) == b"/source#section"
+    assert asyncio.run(location("/e")) == b"/source/login#section"
 
 
 def test_prefix_applies_without_a_ui_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

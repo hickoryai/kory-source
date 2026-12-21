@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse
 _SEGMENT = re.compile(r"^[A-Za-z0-9._~-]+$")
 # Served at the root even when a prefix is set, so container health checks need no prefix.
 UNPREFIXED_PATHS = frozenset({"/health"})
-DOCS_PATHS = frozenset({"/docs", "/redoc", "/docs/oauth2-redirect"})
+DOCS_PATHS = frozenset({"/docs", "/redoc", "/docs/oauth2-redirect", "/openapi.json"})
 
 
 def normalize_base_path(raw: str | None) -> str:
@@ -68,7 +68,7 @@ class BasePathMiddleware:
         scope = dict(scope)
         scope["path"] = path[size:] or "/"
         if scope["path"] in DOCS_PATHS:
-            # FastAPI's docs pages build the OpenAPI URL from root_path. Set it
+            # FastAPI's docs pages and schema build their URLs from root_path. Set it
             # only here: Starlette mounts expect root_path inside the path, and
             # routing and auth see the stripped path.
             scope["root_path"] = scope.get("root_path", "") + self.base
@@ -89,6 +89,7 @@ class BasePathMiddleware:
                         and value != base
                         and not value.startswith(base + b"/")
                         and not value.startswith(base + b"?")
+                        and not value.startswith(base + b"#")
                     ):
                         value = base + value
                     headers.append((name, value))
