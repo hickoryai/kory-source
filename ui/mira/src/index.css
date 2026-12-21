@@ -68,6 +68,20 @@
     --color-button-fill: var(--button-fill);
     --color-button-fill-foreground: var(--button-fill-foreground);
     --color-leaf: var(--leaf);
+    --color-state-progress: var(--state-progress);
+    --color-state-review: var(--state-review);
+    --color-state-idle: var(--state-idle);
+    --color-state-done: var(--state-done);
+    --color-state-urgent: var(--state-urgent);
+    --color-row-hover: var(--row-hover);
+    --color-tone-ok: var(--tone-ok);
+    --color-tone-ok-fill: var(--tone-ok-fill);
+    --color-tone-agent: var(--tone-agent);
+    --color-tone-agent-fill: var(--tone-agent-fill);
+    --color-tone-bad: var(--tone-bad);
+    --color-tone-bad-fill: var(--tone-bad-fill);
+    --color-warn-edge: var(--warn-edge);
+    --color-warn-fill: var(--warn-fill);
 }
 
 :root {
@@ -137,6 +151,22 @@
     --leaf: #1f6a44;
     /* The content pane. Paper in light; dark lets the lit ground show. */
     --pane: #f6f7f5;
+
+    /* Work: ticket state marks, the row under the pointer, status pills, a warning box. */
+    --state-progress: #b8860b;
+    --state-review: #1f6a44;
+    --state-idle: #6b746e;
+    --state-done: #4a55b8;
+    --state-urgent: #c9640f;
+    --row-hover: rgba(17, 30, 22, 0.05);
+    --tone-ok: #1d6b3a;
+    --tone-ok-fill: #dff1e4;
+    --tone-agent: #8a5000;
+    --tone-agent-fill: #f8ecc8;
+    --tone-bad: #a3302a;
+    --tone-bad-fill: #f9e0dd;
+    --warn-edge: #c8962a;
+    --warn-fill: #fbf3dc;
 }
 
 .dark {
