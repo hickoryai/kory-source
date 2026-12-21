@@ -1,6 +1,6 @@
-import { BASE_PATH, withBase } from "@/lib/base-path"
+import { withBase } from "@/lib/base-path"
+import { API_BASE } from "@/lib/api/http"
 
-const API_BASE = import.meta.env.VITE_API_URL || BASE_PATH
 const STATE_KEY = "mira.google-state"
 const NONCE_KEY = "mira.google-nonce"
 

@@ -18,8 +18,7 @@ import {
 } from "@/lib/google-login"
 import { useDocumentTitle } from "@/lib/hooks"
 import { withBase } from "@/lib/base-path"
-
-const API_BASE = import.meta.env.VITE_API_URL || ""
+import { API_BASE } from "@/lib/api/http"
 
 type LoginConfig = {
   provider: "password" | "google" | "iap" | "unavailable"

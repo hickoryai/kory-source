@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mira.base_path import normalize_base_path
+from mira.dashboard.db import AppDatabase
 from mira.platforms.github.auth import GitHubAppAuth
 from mira.platforms.server import create_app
 
@@ -90,13 +91,51 @@ def test_unprefixed_is_not_found_but_health_is_served(
     assert c.get("/health").status_code != 404
 
 
-def test_session_cookie_is_scoped_to_prefix(
+def _login_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base: str | None):
+    db = AppDatabase(url=str(tmp_path / "app.db"), admin_password="throwaway-test-password")
+    monkeypatch.setattr("mira.dashboard.api._app_db", db)
+    return _client(tmp_path, monkeypatch, base)
+
+
+def _cookie_paths(response) -> list[str]:  # noqa: ANN001
+    return [
+        part.strip()[len("Path=") :]
+        for header in response.headers.get_list("set-cookie")
+        for part in header.split(";")
+        if part.strip().startswith("Path=")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("base", "prefix", "path"), [("/source", "/source", "/source"), (None, "", "/")]
+)
+def test_session_cookie_path_and_logout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base: str | None, prefix: str, path: str
+) -> None:
+    c = _login_client(tmp_path, monkeypatch, base)
+    creds = {"username": "admin", "password": "throwaway-test-password"}
+    login = c.post(f"{prefix}/api/auth/login", json=creds)
+    assert login.status_code == 200
+    assert _cookie_paths(login) == [path]
+    assert c.get(f"{prefix}/api/auth/me").status_code == 200
+
+    logout = c.post(f"{prefix}/api/auth/logout")
+    assert logout.status_code == 200
+    cleared = logout.headers.get_list("set-cookie")
+    assert cleared and all("mira_session=" in h for h in cleared)
+    assert _cookie_paths(logout) == [path]
+
+
+def test_mcp_and_webhook_routes_follow_the_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("ADMIN_PASSWORD", "throwaway-test-password")
     c = _client(tmp_path, monkeypatch, "/source")
-    res = c.post(
-        "/source/api/auth/login", json={"username": "admin", "password": "throwaway-test-password"}
-    )
-    if res.status_code == 200:
-        assert "Path=/source" in res.headers["set-cookie"]
+    # MCP: reachable (its own auth answers, not a 404) only under the prefix.
+    assert c.get("/source/mcp").status_code == 405
+    assert c.get("/mcp").status_code == 404
+    assert c.post("/source/mcp", json={}).status_code not in (404, 405)
+    assert c.post("/mcp", json={}).status_code == 404
+    # Webhooks: signature check answers under the prefix only.
+    for route in ("/github/webhook", "/webhook"):
+        assert c.post(f"/source{route}", content=b"{}").status_code == 401
+        assert c.post(route, content=b"{}").status_code == 404

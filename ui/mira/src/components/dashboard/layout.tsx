@@ -23,8 +23,6 @@ import {
   type NavItem,
 } from "./nav"
 
-const API_BASE = import.meta.env.VITE_API_URL || ""
-
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -67,6 +65,7 @@ import {
 import { UserAvatar } from "@/components/ui/user-avatar"
 
 import { ProductMenu } from "./product-menu"
+import { API_BASE } from "@/lib/api/http"
 
 // Settings is rendered as a collapsible group with these children rather than
 // a flat nav item. Members see only their own Agent Settings.
