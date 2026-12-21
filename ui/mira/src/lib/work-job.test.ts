@@ -48,6 +48,13 @@ describe("groupByJob identity and the no-job run", () => {
   })
 })
 
+describe("groupByJob titles", () => {
+  it("falls back to the job id when the title is empty", () => {
+    const out = groupByJob([item("a-1", { ...placed("j1", "Sales", ""), title: "" })])
+    expect(out[0].jobs[0].title).toBe("j1")
+  })
+})
+
 describe("job labels", () => {
   it("joins the path and finds roles by letter", () => {
     expect(jobPath(placed("j1", "Sales", "Send the quote"))).toBe("Sales › Quote › Send the quote")

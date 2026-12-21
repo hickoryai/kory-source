@@ -63,7 +63,7 @@ export function groupByJob(items: WorkItem[]): ProcessBucket[] {
       p.jobs.push(
         (j = {
           key,
-          title: placed ? (item.job?.title ?? key) : "",
+          title: placed ? item.job?.title || key : "",
           activity: placed ? (item.job?.activity ?? "") : "",
           state: item.job?.state ?? "unplaced",
           rows: [],

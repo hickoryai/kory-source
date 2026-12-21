@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select"
@@ -44,7 +44,11 @@ function JobPicker({
 function usePlace(item: WorkItem, mapKey: string, onDone: () => void) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  // Set for the whole call: `busy` only updates on the next render, so a fast second click would slip through.
+  const inFlight = useRef(false)
   const run = async (state: "placed" | "none", job?: string) => {
+    if (inFlight.current) return
+    inFlight.current = true
     setBusy(true)
     setError("")
     try {
@@ -53,6 +57,7 @@ function usePlace(item: WorkItem, mapKey: string, onDone: () => void) {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not place this ticket.")
     } finally {
+      inFlight.current = false
       setBusy(false)
     }
   }
@@ -121,9 +126,10 @@ function PlacementLine({
   const mapRead = useAsync(() => processMapApi.get(placement.map), [placement.map, attempt])
   const options = jobOptions(mapRead.data)
   const jobId = placement.state === "placed" || placement.state === "suggested" ? placement.job : undefined
+  const [detailAttempt, setDetailAttempt] = useState(0)
   const detail = useAsync(
     () => (jobId ? processMapApi.job(placement.map, jobId) : Promise.resolve(null)),
-    [placement.map, jobId],
+    [placement.map, jobId, detailAttempt],
   )
   const { busy, error, run } = usePlace(item, placement.map, onChanged)
   const accountable = rolesWith(detail.data?.raci, "A")
@@ -163,7 +169,7 @@ function PlacementLine({
             }}
           />
         ) : (
-          <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={() => setChanging(true)}>
+          <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" disabled={busy} onClick={() => setChanging(true)}>
             Change
           </Button>
         )}
@@ -176,6 +182,14 @@ function PlacementLine({
       {error && (
         <p role="alert" className="text-xs text-destructive">
           {error}
+        </p>
+      )}
+      {detail.error && (
+        <p role="alert" className="text-xs text-destructive">
+          Could not load who answers for this job: {detail.error}{" "}
+          <button type="button" className="underline" onClick={() => setDetailAttempt((n) => n + 1)}>
+            Retry
+          </button>
         </p>
       )}
       {mapRead.error && (

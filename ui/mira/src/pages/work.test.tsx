@@ -203,4 +203,30 @@ describe("Job field", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }))
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
   })
+
+  it("shows a failed role load and retries it", async () => {
+    const job = vi.spyOn(processMapApi, "job").mockRejectedValueOnce(new Error("roles down"))
+    vi.spyOn(processMapApi, "get").mockResolvedValue({ nodes: [], groups: [] } as unknown as MapDetail)
+    const placed = ticket({ placements: [{ map: "bakery", state: "placed", job: "j1", title: "Prepare dough", process: "Baking", activity: "Dough" }] })
+    render(<dl><JobField item={placed} onChanged={() => {}} /></dl>)
+    expect((await screen.findByRole("alert")).textContent).toContain("roles down")
+    job.mockResolvedValue(null as never)
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    await waitFor(() => expect(job).toHaveBeenCalledTimes(2))
+  })
+
+  it("sends one placement while one is in flight and keeps Change disabled", async () => {
+    vi.spyOn(processMapApi, "job").mockResolvedValue(null as never)
+    vi.spyOn(processMapApi, "get").mockResolvedValue({ nodes: [], groups: [] } as unknown as MapDetail)
+    let finish: () => void = () => {}
+    const place = vi.spyOn(processMapApi, "placeWork").mockReturnValue(new Promise((r) => (finish = () => r({} as never))))
+    const placed = ticket({ placements: [{ map: "bakery", state: "placed", job: "j1", title: "Prepare dough", process: "Baking", activity: "Dough" }] })
+    render(<dl><JobField item={placed} onChanged={() => {}} /></dl>)
+    const none = await screen.findByRole("button", { name: "Serves no job" })
+    fireEvent.click(none)
+    fireEvent.click(none)
+    expect(place).toHaveBeenCalledTimes(1)
+    expect((screen.getByRole("button", { name: "Change" }) as HTMLButtonElement).disabled).toBe(true)
+    finish()
+  })
 })
