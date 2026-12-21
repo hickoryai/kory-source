@@ -44,14 +44,14 @@ export function StatusIcon({ status, className }: { status: WorkStatus; classNam
       return (
         <svg {...common} aria-hidden="true">
           <circle cx="7" cy="7" r="7" className="fill-state-done" />
-          <path d="M4 7.2l2 2 4-4.2" className="stroke-background" strokeWidth="1.6" fill="none" />
+          <path d="M4 7.2l2 2 4-4.2" className="stroke-on-state" strokeWidth="1.6" fill="none" />
         </svg>
       )
     case "canceled":
       return (
         <svg {...common} aria-hidden="true">
           <circle cx="7" cy="7" r="7" className="fill-state-idle" />
-          <path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" className="stroke-background" strokeWidth="1.6" />
+          <path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" className="stroke-on-state" strokeWidth="1.6" />
         </svg>
       )
   }
@@ -68,8 +68,8 @@ export function PriorityIcon({ priority, className }: { priority: number; classN
     return (
       <svg {...common} aria-hidden="true">
         <rect x="1" y="1" width="12" height="12" rx="3" className="fill-state-urgent" />
-        <rect x="6.2" y="3.5" width="1.6" height="4.5" className="fill-background" />
-        <rect x="6.2" y="9" width="1.6" height="1.6" className="fill-background" />
+        <rect x="6.2" y="3.5" width="1.6" height="4.5" className="fill-on-state" />
+        <rect x="6.2" y="9" width="1.6" height="1.6" className="fill-on-state" />
       </svg>
     )
   }
@@ -112,7 +112,7 @@ export function Avatar({ name, className }: { name: string; className?: string }
     <span
       title={name}
       className={cn(
-        "grid size-5 shrink-0 place-items-center rounded-full bg-state-done text-[10px] font-medium text-background",
+        "grid size-5 shrink-0 place-items-center rounded-full bg-state-done text-[10px] font-medium text-on-state",
         className,
       )}
     >

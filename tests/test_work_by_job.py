@@ -111,3 +111,14 @@ def test_a_reader_without_access_sees_no_ticket_in_the_list_or_the_count(mapped)
     mapped.db.execute("UPDATE registry_work SET corpus_id = 'private-corpus'")
     assert page(mapped, placed="no", access=DENIED) == []
     assert mapped.work_counts(placed="no", access=DENIED)["to_place"] == 0
+
+
+def test_the_to_place_list_carries_each_ticket_s_suggestion_without_group(mapped):
+    place(mapped, "ACM-1", "j2", "suggested", actor=Actor("agent", "bot"), reason="Same step")
+    rows = page(mapped, placed="no")
+    row = next(w for w in rows if w["ticket"] == "ACM-1")
+    assert row["job"]["state"] == "suggested" and row["job"]["job"] == "j2"
+
+
+def test_the_to_place_badge_ignores_the_view_the_list_ignores(mapped):
+    assert mapped.work_counts(view="mine", user="nobody")["to_place"] == 5

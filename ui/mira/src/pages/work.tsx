@@ -162,7 +162,7 @@ export function WorkPage() {
   const [placedTick, setPlacedTick] = useState(0)
 
   // With no map imported the job controls stay hidden and the page is as before.
-  const maps = useAsync(() => (routeKey ? Promise.resolve(null) : processMapApi.list().catch(() => [])), [!!routeKey])
+  const maps = useAsync(() => (routeKey ? Promise.resolve(null) : processMapApi.list()), [!!routeKey])
   const mapList = maps.data ?? []
   const activeMap = mapList.find((m) => m.key === mapKey)?.key ?? mapList[0]?.key ?? ""
   const mapDetail = useAsync(
@@ -191,7 +191,8 @@ export function WorkPage() {
     has_decisions: hasDecisions === ANY ? undefined : hasDecisions === "yes",
     repo: repo === ANY ? undefined : repo,
     ...(mapped && activeMap ? { map: activeMap } : {}),
-    job: mapped && job !== ANY ? job : undefined,
+    // A job filter asks for placed work; the To place list is work with none.
+    job: mapped && view !== TO_PLACE && job !== ANY ? job : undefined,
     placed: mapped && view === TO_PLACE ? "no" : undefined,
     group: byJob ? "job" : undefined,
     limit: PAGE_SIZE,
@@ -309,7 +310,7 @@ export function WorkPage() {
               options={mapList.map((m) => ({ value: m.key, label: m.name || m.key }))}
             />
           )}
-          {mapped && (
+          {mapped && view !== TO_PLACE && (
             <FilterChip label="Job" value={job} onChange={filter(setJob)} options={options} />
           )}
           {mapped ? (
@@ -333,6 +334,11 @@ export function WorkPage() {
           )}
         </div>
 
+        {maps.error && (
+          <p role="alert" className="px-4 py-3 text-sm text-destructive">
+            Could not load the process maps, so job controls are hidden: {maps.error}
+          </p>
+        )}
         {page.error && <p className="px-4 py-3 text-sm text-destructive">{page.error}</p>}
         {!page.loading && !page.error && items.length === 0 && (
           <p className="px-4 py-3 text-sm text-muted-foreground">

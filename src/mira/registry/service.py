@@ -5869,11 +5869,11 @@ class Registry:
             raise RegistryError("group must be status or job")
         where, params = self._work_where(**filters)
         limit, offset = max(1, int(limit)), max(0, int(offset))
-        job_map = (
-            _work_jobs.resolve_map(self.db, filters.get("map_key")) if group == "job" else None
-        )
+        # The job on each row is read for the job grouping and for the To place list.
+        wants_job = group == "job" or filters.get("placed") == "no"
+        job_map = _work_jobs.resolve_map(self.db, filters.get("map_key")) if wants_job else None
         order, order_params = ("", [])
-        if job_map:
+        if job_map and group == "job":
             order, order_params = _work_jobs.job_order(job_map["id"])
             order += ", "
         rows = self._select(
@@ -5925,7 +5925,10 @@ class Registry:
                 repos.add(repo)
         to_place = 0
         if _work_jobs.resolve_map(self.db, filters.get("map_key")):
-            place_where, place_params = self._work_where(**{**filters, "placed": "no", "job": None})
+            # The To place list reads all work, so its badge does too: no view, no job.
+            place_where, place_params = self._work_where(
+                **{**filters, "placed": "no", "job": None, "view": "all"}
+            )
             found = self.db.execute(
                 f"SELECT COUNT(*) FROM registry_work WHERE {place_where}", place_params
             )
