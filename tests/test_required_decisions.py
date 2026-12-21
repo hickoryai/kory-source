@@ -540,6 +540,7 @@ def _two_required_and_a_blocker() -> ReviewResult:
         (True, 0, False, False, None),
     ],
 )
+@pytest.mark.usefixtures("clean_decision_review")
 async def test_repository_check_outcome_reaches_the_github_gate(
     db, monkeypatch, required, failed_attempts, violation, statuses_enabled, status
 ):

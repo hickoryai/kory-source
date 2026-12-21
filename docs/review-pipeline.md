@@ -48,6 +48,9 @@ An incomplete pass shows
 `Decisions were not checked.` The outcome record includes the package revision,
 frozen head and failure reason in the review log and when results are saved
 for posting retries.
+An unchecked gate uses the existing required-check retry and status handling.
+Existing Blockers still report failure. An unchecked opinion review continues
+to post its other findings.
 
 ## Finishing: `mira/core/review_finish.py`
 

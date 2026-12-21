@@ -763,7 +763,9 @@ async def _review(
             body = (pr_info.description or "").rstrip()
             pr_info = replace(pr_info, description=f"{body}\n\n{section}" if body else section)
         result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
-        await attach_review_decisions(engine, reader, snapshot, snapshot.diff_text, result)
+        await attach_review_decisions(
+            engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
+        )
         if provider.write_attempts:
             store.mark_skipped(
                 req.id,

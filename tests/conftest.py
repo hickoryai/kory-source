@@ -43,6 +43,16 @@ def _fresh_deprecation_warnings() -> None:
 
 
 @pytest.fixture
+def clean_decision_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply a completed decision pass to tests of the other review stages."""
+
+    async def attach(engine, reader, snapshot, diff_text, result):
+        result.decisions_section = "## Decisions\n\nNo decision changes."
+
+    monkeypatch.setattr("mira.registry.review_decisions._attach", attach)
+
+
+@pytest.fixture
 def sample_diff_text() -> str:
     return (FIXTURES_DIR / "sample.diff").read_text()
 

@@ -70,8 +70,9 @@ Use one row per relevant decision or new behavior. Write `behavior` in
 plain language about what changes for a person. Use the same sentence
 across rows for the same behavior. Give `requested` and `chosen_by` based
 on the evidence. Keep registry IDs, verdict labels and verbatim code out
-of the behavior sentence. Mark `decision_changes` for changes in this
-diff only. When no change is found, use `No decision changes` as the summary.
+of the behavior sentence. Set `decision_changes` to true exactly when a row
+records a contradiction, extrapolation, approved change or supersession in
+this diff. When no change is found, use `No decision changes` as the summary.
 
 If the check cannot run because the registry or frozen-revision evidence
 is unavailable, submit `registry: unreachable`, empty rows, and summary

@@ -200,6 +200,8 @@ async def attach_review_decisions(
     snapshot: Any,
     diff_text: str,
     result: ReviewResult,
+    *,
+    required: bool = True,
 ) -> None:
     """Attach the pass, recording failure without interrupting the other reviewers."""
     result.decisions_section = UNCHECKED
@@ -215,6 +217,8 @@ async def attach_review_decisions(
         reason = "internal_error"
     outcome = "unchecked" if reason else "checked"
     result.decision_review = DecisionReviewReceipt(PACKAGE_REVISION, head, outcome, reason)
+    if reason and required:
+        result.required_check_incomplete = True
     logger.info(
         "decision pass package=%s head=%s outcome=%s reason=%s",
         PACKAGE_REVISION,
@@ -305,6 +309,15 @@ def _validate_submission(
             or row.get("approval", "none") not in ("human", "none")
             for row in payload["rows"]
         )
+    ):
+        raise _Unchecked("invalid_submission")
+    rows = payload["rows"]
+    if payload["decision_changes"] != any(
+        row["verdict"] in _CHANGE_VERDICTS for row in rows
+    ) or any(
+        (row["verdict"] == "contradicted-without-approval" and row.get("approval") == "human")
+        or (row["verdict"] == "changed-with-approval" and row.get("approval") != "human")
+        for row in rows
     ):
         raise _Unchecked("invalid_submission")
     if not reads.context_read:
@@ -690,6 +703,14 @@ def format_decisions(payload: Any) -> tuple[str, str]:
 
 _CONFLICT_VERDICTS = frozenset({"contradicted-without-approval"})
 _NEW_BEHAVIOR_VERDICTS = frozenset({"extrapolates", "extrapolated-without-approval"})
+_CHANGE_VERDICTS = (
+    _CONFLICT_VERDICTS
+    | _NEW_BEHAVIOR_VERDICTS
+    | {
+        "changed-with-approval",
+        "implicitly-superseded",
+    }
+)
 _VERDICT_WORDS = re.compile(
     r"\b(?:contradicted-without-approval|extrapolated-without-approval|"
     r"changed-with-approval|implicitly-superseded)\b"

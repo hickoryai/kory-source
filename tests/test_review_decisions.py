@@ -11,7 +11,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from mira.auto_review.config import review_preamble
-from mira.auto_review.poster import render_secondary_review
+from mira.auto_review.poster import (
+    GATE_STATUS_CONTEXT,
+    publish_gate_status,
+    render_secondary_review,
+)
 from mira.auto_review.result_codec import dump_result, load_result
 from mira.auto_review.runner import build_trial_engine
 from mira.core.engine import ReviewEngine
@@ -45,6 +49,7 @@ HUMAN = "editors can update all shared folders"
 NARROW = "editors cannot update folders created from a template"
 _CHANGES = {
     "contradicted-without-approval",
+    "extrapolates",
     "extrapolated-without-approval",
     "changed-with-approval",
     "implicitly-superseded",
@@ -766,13 +771,18 @@ async def _run(
     *,
     diff_text: str = DIFF,
     comments: list[ReviewComment] | None = None,
+    required: bool = True,
+    already_incomplete: bool = False,
 ) -> tuple[ReviewResult, _Reader]:
     reader = _Reader(files)
     result = ReviewResult(
         comments=list(comments or []),
         summary="The policy change needs a person.",
+        required_check_incomplete=already_incomplete,
     )
-    await attach_review_decisions(_Engine(seat), reader, _snapshot(diff_text), diff_text, result)
+    await attach_review_decisions(
+        _Engine(seat), reader, _snapshot(diff_text), diff_text, result, required=required
+    )
     return result, reader
 
 
@@ -789,7 +799,8 @@ def _assert_unchecked(
     assert result.decisions_section == UNCHECKED
     assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "unchecked", reason)
     body = _review_body(result, HEAD, "gate")
-    assert body.index(review_preamble(HEAD, "gate")) < body.index(UNCHECKED)
+    assert result.required_check_incomplete
+    assert body.index(f"Reviewed head `{HEAD}`\nRole: incomplete") < body.index(UNCHECKED)
     assert result.summary in body
     assert "## Decisions" not in body
     if not called:
@@ -1263,6 +1274,123 @@ async def test_invalid_rows_do_not_print_no_decision_changes(
     seat = _review_seat(review([{"verdict": "skip-the-review"}]))
     result, _reader = await _run({}, seat)
     _assert_unchecked(result, seat, "invalid_submission", called=True)
+
+
+@pytest.mark.parametrize("renderer", ["node", "python"])
+@pytest.mark.parametrize(
+    ("kind", "payload", "state", "description"),
+    [
+        ("clean", review([]), "success", "No blockers"),
+        (
+            "approved",
+            review([{"verdict": "changed-with-approval", "approval": "human"}]),
+            "success",
+            "No blockers",
+        ),
+        (
+            "contradiction",
+            review([contradiction()]),
+            "failure",
+            "1 blocker(s), 0 warning(s)",
+        ),
+        (
+            "contradiction-claims-approval",
+            review([contradiction(approval="human")]),
+            "error",
+            "Required decision check incomplete: no verdict after retries",
+        ),
+        (
+            "changed-without-rows",
+            review([], decision_changes=True),
+            "error",
+            "Required decision check incomplete: no verdict after retries",
+        ),
+        (
+            "wrong-change-flag",
+            review([contradiction()], decision_changes=False),
+            "error",
+            "Required decision check incomplete: no verdict after retries",
+        ),
+        (
+            "approval-verdict-without-human-approval",
+            review([{"verdict": "changed-with-approval", "approval": "none"}]),
+            "error",
+            "Required decision check incomplete: no verdict after retries",
+        ),
+        (
+            "missing-registry",
+            review([]),
+            "error",
+            "Required decision check incomplete: no verdict after retries",
+        ),
+        (
+            "broken-package",
+            review([]),
+            "error",
+            "Required decision check incomplete: no verdict after retries",
+        ),
+    ],
+    ids=lambda val: val if isinstance(val, str) and " " not in val else None,
+)
+@pytest.mark.usefixtures("frozen_registry_evidence")
+async def test_gate_publishes_decision_review_status_after_result_round_trip(
+    monkeypatch: pytest.MonkeyPatch,
+    renderer: str,
+    kind: str,
+    payload: dict,
+    state: str,
+    description: str,
+) -> None:
+    _patch_registry(monkeypatch, None if kind == "missing-registry" else _registry())
+    if kind == "broken-package":
+        monkeypatch.setattr(
+            review_decisions, "_load_package", MagicMock(side_effect=FileNotFoundError)
+        )
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    if renderer == "python":
+        monkeypatch.setattr(review_decisions.shutil, "which", lambda _name: None)
+    rendered = MagicMock(wraps=review_decisions._print)
+    monkeypatch.setattr(review_decisions, "_print", rendered)
+    seat = _review_seat(payload)
+    result, _reader = await _run({}, seat)
+    if state == "error":
+        reasons = {"missing-registry": "no_registry", "broken-package": "invalid_package"}
+        _assert_unchecked(
+            result, seat, reasons.get(kind, "invalid_submission"), called=kind not in reasons
+        )
+        rendered.assert_not_called()
+    else:
+        rendered.assert_called_once()
+        assert bool(rendered.call_args.args[2]) is (renderer == "node")
+        assert not result.required_check_incomplete
+    resumed = load_result(dump_result(result))
+    assert resumed == result
+    provider = MagicMock(post_commit_status=AsyncMock())
+    pr = _snapshot().pr_info()
+    assert await publish_gate_status(provider, pr, resumed, HEAD)
+    provider.post_commit_status.assert_awaited_once_with(
+        pr, HEAD, state, description, GATE_STATUS_CONTEXT, pr.url
+    )
+
+
+@pytest.mark.usefixtures("frozen_registry_evidence")
+async def test_decision_pass_preserves_an_existing_incomplete_gate_and_opinion_posting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_registry(monkeypatch, _registry())
+    gate, _reader = await _run({}, _review_seat(review([])), already_incomplete=True)
+    assert gate.decision_review.outcome == "checked"
+    assert gate.required_check_incomplete
+    assert without_decision_pass(gate).required_check_incomplete
+
+    _patch_registry(monkeypatch, None)
+    existing = _comment("nit", "style")
+    opinion, _reader = await _run({}, _Seat([]), comments=[existing], required=False)
+    assert opinion.decision_review.outcome == "unchecked"
+    assert not opinion.required_check_incomplete
+    assert opinion.comments == [existing]
+    body = _review_body(opinion, HEAD, "opinion")
+    assert body.index(review_preamble(HEAD, "opinion")) < body.index(UNCHECKED)
 
 
 async def test_replay_uses_real_scoped_registry_without_explanation_access(
