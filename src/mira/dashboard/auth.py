@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from mira.base_path import base_path_from_env
 from mira.dashboard.db import SESSION_DURATION, AppDatabase
 from mira.dashboard.google_auth import GoogleSettings, start_key_refresh
 
@@ -111,6 +112,7 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
             samesite="lax",
             secure=secure,
             max_age=SESSION_DURATION,
+            path=base_path_from_env() or "/",
         )
 
     @router.get("/config")
@@ -195,7 +197,7 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
         token = request.cookies.get(SESSION_COOKIE)
         if token:
             db.delete_session(token)
-        response.delete_cookie(SESSION_COOKIE)
+        response.delete_cookie(SESSION_COOKIE, path=base_path_from_env() or "/")
         return {"ok": True}
 
     @router.get("/me", response_model=UserResponse)

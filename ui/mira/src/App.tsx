@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { BASE_PATH } from "@/lib/base-path"
 import { BrowserRouter, Navigate, Route, Routes } from "react-router"
 
 import { DashboardLayout } from "@/components/dashboard/layout"
@@ -35,8 +36,7 @@ import { VulnerabilitiesPage } from "@/pages/vulnerabilities"
 import { WorkPage } from "@/pages/work"
 import { WebhookFormPage } from "@/pages/webhook-form"
 import { WebhooksPage } from "@/pages/webhooks"
-
-const API_BASE = import.meta.env.VITE_API_URL || ""
+import { API_BASE } from "@/lib/api/http"
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth()
@@ -188,7 +188,7 @@ function AppShell() {
 
 export function App() {
   return (
-    <BrowserRouter>
+    <BrowserRouter basename={BASE_PATH || undefined}>
       <Toaster />
       <Routes>
         <Route path="/login" element={<LoginPage />} />

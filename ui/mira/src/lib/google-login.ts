@@ -1,4 +1,6 @@
-const API_BASE = import.meta.env.VITE_API_URL || ""
+import { withBase } from "@/lib/base-path"
+import { API_BASE } from "@/lib/api/http"
+
 const STATE_KEY = "mira.google-state"
 const NONCE_KEY = "mira.google-nonce"
 
@@ -20,7 +22,7 @@ export async function sharedGoogleLoginUrl(loginUrl: string): Promise<string> {
   // sessionStorage keeps the nonce with the tab that started sign-in.
   window.sessionStorage.setItem(STATE_KEY, state)
   window.sessionStorage.setItem(NONCE_KEY, nonce)
-  const returnTo = new URL("/login", window.location.origin)
+  const returnTo = new URL(withBase("/login"), window.location.origin)
   returnTo.searchParams.set("google_state", state)
   const proxy = new URL(loginUrl)
   proxy.searchParams.set("return_to", returnTo.href)

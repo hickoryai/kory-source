@@ -20,14 +20,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A command loads map files from a shell.** `python -m mira.registry.process_map_import FILE... [--dry-run]`
   validates every file first, then loads each through the same import as the
   admin route. `--dry-run` writes nothing. See `docs/process-map-import.md`.
-
 - **Work by map job.** With a map imported, the Work page gains a To place list
   (open tickets with no job, with any suggested job and a Confirm button),
   a Job filter, Group by Job (process, then job, then tickets) and a Job field
   on the ticket page. `GET /api/registry/work` accepts `map`, `job`, `placed`
   (`yes`, `no`, `none`) and `group=job`; `/work-counts` adds `to_place`. Without
   a map the page is unchanged. Fixed colors on the page now read from tokens.
-
+- **Optional base path.** Set `BASE_PATH` (for example `/source`) to serve the
+  dashboard, API, MCP and webhooks under a URL prefix behind a path-based
+  proxy. The prefix is removed before routing, the page shell and stylesheets
+  point at it, and the session cookie is limited to it. `/health` stays
+  unprefixed and requests outside the prefix get 404. One image serves any
+  prefix. With it unset, nothing changes. See `docs/sign-in.md`.
 - **A role can hold more than one RACI letter on a job.** A map file line may
   give `"letters": ["A", "R"]`; the single `"letter"` form still works, and a
   line with both must agree (`letter` is the strongest, in the order A, R, C,

@@ -7,6 +7,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { withBase } from "@/lib/base-path"
 
 // The Kory leaf, painted with the leaf token: green in light, amber in dark.
 function Leaf({ className = "size-6" }: { className?: string }) {
@@ -15,8 +16,8 @@ function Leaf({ className = "size-6" }: { className?: string }) {
       aria-hidden
       className={`inline-block shrink-0 bg-leaf ${className}`}
       style={{
-        maskImage: "url(/kory-green.svg)",
-        WebkitMaskImage: "url(/kory-green.svg)",
+        maskImage: `url(${withBase("/kory-green.svg")})`,
+        WebkitMaskImage: `url(${withBase("/kory-green.svg")})`,
         maskRepeat: "no-repeat",
         WebkitMaskRepeat: "no-repeat",
         maskPosition: "center",
@@ -83,7 +84,7 @@ export function ProductMenu({
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="min-w-48 bg-popover">
         <DropdownMenuItem asChild>
-          <a href="/" aria-current="true" className={`justify-between ${mono}`}>
+          <a href={withBase("/")} aria-current="true" className={`justify-between ${mono}`}>
             kory_source
             <Check className="size-3.5 text-primary" />
           </a>

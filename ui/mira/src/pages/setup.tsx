@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/card"
 import { api } from "@/lib/api"
 import { useDocumentTitle } from "@/lib/hooks"
+import { withBase } from "@/lib/base-path"
 
 export function SetupPage() {
   useDocumentTitle("Setup")
@@ -57,8 +58,8 @@ export function SetupPage() {
   return (
     <div className="mx-auto max-w-lg space-y-6 px-4 py-16">
       <div className="text-center">
-        <img src="/kory-cream.svg" alt="Kory" className="mx-auto mb-4 hidden h-12 w-12 dark:block" />
-        <img src="/kory-green.svg" alt="Kory" className="mx-auto mb-4 h-12 w-12 dark:hidden" />
+        <img src={withBase("/kory-cream.svg")} alt="Kory" className="mx-auto mb-4 hidden h-12 w-12 dark:block" />
+        <img src={withBase("/kory-green.svg")} alt="Kory" className="mx-auto mb-4 h-12 w-12 dark:hidden" />
         <h1 className="text-2xl font-semibold tracking-tight">
           Welcome to Kory Source
         </h1>

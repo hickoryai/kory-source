@@ -1394,8 +1394,12 @@ def _diff_lines(path: str) -> int | None:
 # HAI-16065 moves review context and rule loading into registry.review_context.
 # Replacing the inline blocks with one call leaves 734 changed lines
 # (211 insertions, 523 deletions). The cap moves to 735.
+# HAI-16149 adds 4 lines to server.py (one import, a base-path lookup and a
+# two-line call) so the dashboard can run under a URL prefix; the logic lives in
+# mira.base_path. server.py measures 34, and the cap moves by exactly those 4,
+# to 35.
 @pytest.mark.parametrize(
-    ("path", "cap"), [("src/mira/core/engine.py", 735), ("src/mira/platforms/server.py", 31)]
+    ("path", "cap"), [("src/mira/core/engine.py", 735), ("src/mira/platforms/server.py", 35)]
 )
 def test_upstream_edit_stays_under_cap(path, cap):
     changed = _diff_lines(path)

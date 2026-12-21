@@ -54,6 +54,7 @@ import {
 } from "@/lib/api"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
+import { withBase } from "@/lib/base-path"
 
 const ALL_REPOS = "__all__"
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
@@ -325,8 +326,8 @@ function MiraMark({ className }: { className?: string }) {
         className,
       )}
     >
-      <img src="/kory-cream.svg" alt="Kory" className="hidden h-3.5 w-3.5 dark:block" />
-      <img src="/kory-green.svg" alt="Kory" className="h-3.5 w-3.5 dark:hidden" />
+      <img src={withBase("/kory-cream.svg")} alt="Kory" className="hidden h-3.5 w-3.5 dark:block" />
+      <img src={withBase("/kory-green.svg")} alt="Kory" className="h-3.5 w-3.5 dark:hidden" />
     </span>
   )
 }

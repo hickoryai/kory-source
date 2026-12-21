@@ -1,6 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react"
-
-const API_BASE = import.meta.env.VITE_API_URL || ""
+import { API_BASE } from "@/lib/api/http"
 
 export interface AuthUser {
   id: number

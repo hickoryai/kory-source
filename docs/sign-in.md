@@ -66,6 +66,15 @@ members.
 Changing sign-in providers requires dashboard users to sign in again. If you
 switch back to password, the existing password admin account is available.
 
+## Behind a path prefix
+
+Set `BASE_PATH=/source` to serve Kory Source under that prefix, for example
+behind a reverse proxy that forwards `/source/` to it without rewriting the
+path. Leave it unset to serve at the root. The session cookie is then limited
+to the prefix, and the Google `return_to` URL includes it. Add the prefixed
+origin to the sign-in page's trusted return destinations, and keep the
+dashboard and API on the same origin. `/health` stays at the root.
+
 ## Identity-Aware Proxy
 
 `AUTH_PROVIDER=iap` is reserved and fails closed. Kory Source does not
