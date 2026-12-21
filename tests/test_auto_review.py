@@ -1799,6 +1799,99 @@ async def test_post_review_pins_commit_and_comment_event() -> None:
     assert pull.create_review.call_args.kwargs["event"] == "COMMENT"
 
 
+async def test_admin_can_replay_one_confirmed_legacy_gate(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable(monkeypatch, db)
+    store = _store(db)
+    older = _running(store, sha=HEAD_NEXT, role="gate")
+    assert store.requeue_unposted(older.id)
+    gate = _running(store, role="gate")
+    assert store.mark_skipped(gate.id, "review_failed", "review_failed")
+    # Simulate an older request left on the queue by pre-fix recovery.
+    with store._cursor() as cur:
+        cur.execute("UPDATE auto_review_requests SET state = 'queued' WHERE id = ?", (older.id,))
+    reader = AsyncMock()
+    reader.get_pull.return_value = _frozen(HEAD_NEXT).meta
+    executor = SimpleNamespace(
+        store=store, reader_factory=AsyncMock(return_value=reader), wake=MagicMock()
+    )
+    monkeypatch.setattr("mira.auto_review.runner._executor", executor)
+
+    body = {"request_id": gate.id, "head_sha": HEAD, "confirmed_failure": "invalid_model_output"}
+    path = "/api/auto-review/replay-legacy-gate"
+    admin = _session(db, admin=True)
+    member = _session(db, admin=False)
+    async with AsyncClient(transport=ASGITransport(app=_api(db)), base_url="http://test") as client:
+        client.cookies.set(SESSION_COOKIE, member)
+        assert (await client.post(path, json=body)).status_code == 403
+        client.cookies.set(SESSION_COOKIE, admin)
+        assert (
+            await client.post(path, json={**body, "confirmed_failure": "unknown"})
+        ).status_code == 422
+        assert (await client.post(path, json=body)).status_code == 409
+        assert store.get(gate.id).state == "skipped"
+
+        reader.get_pull.return_value = _frozen(HEAD).meta
+        set_paused(db, True)
+        unavailable = await client.post(path, json=body)
+        assert unavailable.status_code == 503
+        assert unavailable.json()["error"]["code"] == "auto_review_paused"
+        assert store.get(gate.id).state == "skipped"
+        set_paused(db, False)
+        response = await client.post(path, json=body)
+        assert response.status_code == 202
+        replacement = store.get(response.json()["request_id"])
+        assert (replacement.head_sha, replacement.role, replacement.state) == (
+            HEAD,
+            "gate",
+            "queued",
+        )
+        assert (await client.post(path, json=body)).status_code == 409
+        assert store.get(older.id).state == "superseded"
+        executor.wake.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("role", "code", "posted_id", "newer"),
+    [
+        ("gate", "internal_error", None, False),
+        ("opinion", "review_failed", None, False),
+        ("gate", "review_failed", 123, False),
+        ("gate", "review_failed", None, True),
+    ],
+)
+def test_targeted_gate_replay_leaves_other_requests_untouched(
+    db: AppDatabase, role: str, code: str, posted_id: int | None, newer: bool
+) -> None:
+    store = _store(db)
+    request = _running(store, role=role)
+    if posted_id:
+        assert store.begin_post(request.id)
+        assert store.mark_posted(request.id, posted_id)
+    else:
+        assert store.mark_skipped(request.id, code, code)
+    fields = {
+        "platform": request.platform,
+        "owner": request.owner,
+        "repo": request.repo,
+        "pr_number": request.pr_number,
+        "base_sha": request.base_sha,
+        "installation_id": request.installation_id,
+        "role": role,
+    }
+    if newer:
+        next_request, inserted = store.enqueue(**fields, head_sha=HEAD_NEXT)
+        assert inserted
+    row, revived = store.enqueue(
+        **fields, head_sha=HEAD, revive_unposted=True, legacy_gate_request_id=request.id
+    )
+    assert not revived
+    assert (row.id, row.state) == (request.id, "posted" if posted_id else "skipped")
+    if newer:
+        assert store.get(next_request.id).state == "queued"
+
+
 async def test_admin_switch_and_worker_routes(
     db: AppDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:

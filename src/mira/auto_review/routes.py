@@ -13,7 +13,7 @@ import logging
 import os
 import re
 import time
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
@@ -42,6 +42,14 @@ class PauseBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     paused: bool
+
+
+class LegacyGateReplayBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(pattern=r"^ar_[0-9a-f]{32}$")
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    confirmed_failure: Literal["invalid_model_output"]
 
 
 def _db() -> Any:
@@ -100,6 +108,31 @@ async def post_switch(request: Request) -> JSONResponse:
     set_paused(_db(), body.paused)
     logger.info("auto review paused=%s", body.paused)
     return JSONResponse(switch_view(_db()))
+
+
+@router.post("/replay-legacy-gate")
+async def post_replay_legacy_gate(request: Request) -> JSONResponse:
+    """Retry an unposted legacy gate after confirming invalid output in logs."""
+    from mira.auto_review.runner import AutoReviewUnavailable, replay_legacy_gate
+    from mira.review_api.snapshot import SnapshotError
+
+    if not _admin(request):
+        return _error(403, "admin_required", "An admin session is required.")
+    try:
+        body = LegacyGateReplayBody.model_validate(await request.json())
+    except (ValidationError, ValueError):
+        return _error(
+            422, "invalid_request", "Supply the request ID, head SHA, and confirmed failure."
+        )
+    try:
+        replacement = await replay_legacy_gate(body.request_id, body.head_sha)
+    except AutoReviewUnavailable:
+        return _error(503, "auto_review_paused", "Automatic review is paused or disabled.")
+    except SnapshotError:
+        return _error(502, "github_unavailable", "Could not verify the current pull request head.")
+    if replacement is None:
+        return _error(409, "replay_unavailable", "The request cannot be replayed for this head.")
+    return JSONResponse({"request_id": replacement}, status_code=202)
 
 
 class PollBody(BaseModel):

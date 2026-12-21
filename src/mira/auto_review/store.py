@@ -627,6 +627,7 @@ class AutoReviewStore:
         previous_head_sha: str = "",
         event_at: float = 0.0,
         unless_final: bool = False,
+        legacy_gate_request_id: str = "",
     ) -> tuple[AutoReviewRequest, bool]:
         """Insert one row per head and role. A duplicate delivery returns that row.
 
@@ -656,6 +657,10 @@ class AutoReviewStore:
         head that already has a posted review showing ``Confidence: 5/5``,
         in any role, is final: nothing is queued or revived for it. This
         role's row is returned, or the final review's row when there is none.
+
+        An operator who verified invalid output in the logs can revive one
+        legacy gate request recorded as `review_failed`. Match its original
+        ID so a repeated operator request cannot revive a subsequent run.
         """
         final = (
             self.final_review(platform, owner, repo, pr_number, head_sha) if unless_final else None
@@ -675,28 +680,30 @@ class AutoReviewStore:
         datadog.remember_origin(f"auto_review:{request_id}")
         now = time.time()
         with self._cursor() as cur:
-            cur.execute(
-                "INSERT INTO auto_review_requests (id, platform, owner, repo, pr_number, "  # noqa: S608
-                "head_sha, base_sha, title, installation_id, state, created_at, updated_at, "
-                "role, skill) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?) "
-                "ON CONFLICT (platform, owner, repo, pr_number, head_sha, role) DO NOTHING",
-                (
-                    request_id,
-                    platform,
-                    owner,
-                    repo,
-                    pr_number,
-                    head_sha,
-                    base_sha,
-                    title,
-                    installation_id,
-                    now,
-                    now,
-                    role,
-                    skill,
-                ),
-            )
-            inserted = cur.rowcount == 1
+            inserted = False
+            if not legacy_gate_request_id:
+                cur.execute(
+                    "INSERT INTO auto_review_requests (id, platform, owner, repo, pr_number, "  # noqa: S608
+                    "head_sha, base_sha, title, installation_id, state, created_at, updated_at, "
+                    "role, skill) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?) "
+                    "ON CONFLICT (platform, owner, repo, pr_number, head_sha, role) DO NOTHING",
+                    (
+                        request_id,
+                        platform,
+                        owner,
+                        repo,
+                        pr_number,
+                        head_sha,
+                        base_sha,
+                        title,
+                        installation_id,
+                        now,
+                        now,
+                        role,
+                        skill,
+                    ),
+                )
+                inserted = cur.rowcount == 1
             superseded_by_newer = False
             if not inserted and revive_unposted:
                 # A late delivery for an older head must not take over from a
@@ -723,7 +730,9 @@ class AutoReviewStore:
                     and event_at > float(newest[1])
                 )
             if not inserted and revive_unposted and not superseded_by_newer:
-                retryable = sorted(RETRYABLE_SKIP_CODES)
+                retryable = (
+                    ("review_failed",) if legacy_gate_request_id else sorted(RETRYABLE_SKIP_CODES)
+                )
                 cur.execute(
                     "UPDATE auto_review_requests SET id = ?, state = 'queued', "  # noqa: S608
                     "base_sha = ?, title = ?, installation_id = ?, skill = ?, "
@@ -734,7 +743,7 @@ class AutoReviewStore:
                     "retry_at = 0, retry_result_json = '' "
                     "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
                     "AND head_sha = ? AND role = ? AND state = 'skipped' "
-                    "AND posted_review_id = '' "
+                    "AND posted_review_id = '' AND (? = '' OR (role = 'gate' AND id = ?)) "
                     f"AND error_code IN ({', '.join('?' for _ in retryable)})",
                     (
                         request_id,
@@ -750,6 +759,8 @@ class AutoReviewStore:
                         pr_number,
                         head_sha,
                         role,
+                        legacy_gate_request_id,
+                        legacy_gate_request_id,
                         *retryable,
                     ),
                 )
@@ -768,8 +779,18 @@ class AutoReviewStore:
                     "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "  # noqa: S608
                     "lease_expires_at = 0, updated_at = ? WHERE platform = ? AND owner = ? "
                     "AND repo = ? AND pr_number = ? AND role = ? AND head_sha != ? "
-                    "AND state = 'queued'",
-                    (now, platform, owner, repo, pr_number, role, head_sha),
+                    "AND state = 'queued' AND (? = '' OR created_at <= ?)",
+                    (
+                        now,
+                        platform,
+                        owner,
+                        repo,
+                        pr_number,
+                        role,
+                        head_sha,
+                        legacy_gate_request_id,
+                        now,
+                    ),
                 )
         row = self.get_by_head(owner, repo, pr_number, head_sha, platform, role=role)
         if row is None:

@@ -92,6 +92,64 @@ def active_store() -> AutoReviewStore | None:
     return _executor.store if _executor is not None else None
 
 
+class AutoReviewUnavailable(Exception):
+    """The automatic review executor is disabled or paused."""
+
+
+async def replay_legacy_gate(request_id: str, head_sha: str) -> str | None:
+    """Revive one pre-fix gate failure whose invalid output an admin verified."""
+    from mira.core.repository_control import RepositoryKey, repository_work_allowed
+
+    executor = _executor
+    if executor is None or not flag_on() or paused(executor.store._db):
+        raise AutoReviewUnavailable
+    req = await asyncio.to_thread(executor.store.get, request_id)
+    if (
+        req is None
+        or req.platform != "github"
+        or req.role != "gate"
+        or req.head_sha != head_sha
+        or req.state != "skipped"
+        or req.error_code != "review_failed"
+        or req.posted_review_id
+    ):
+        return None
+    repo = RepositoryKey(req.platform, req.owner, req.repo)
+    started_at = time.time()
+    if not repository_work_allowed(repo, started_at=started_at, controls=executor.store._db):
+        return None
+    reader = await executor.reader_factory(req.owner, req.repo, req.installation_id)
+    pull = await reader.get_pull(req.pr_number)
+    if paused(executor.store._db):
+        raise AutoReviewUnavailable
+    if (
+        pull.state != "open"
+        or pull.head_sha != head_sha
+        or not repository_work_allowed(repo, started_at=started_at, controls=executor.store._db)
+    ):
+        return None
+    row, inserted = await asyncio.to_thread(
+        executor.store.enqueue,
+        platform=req.platform,
+        owner=req.owner,
+        repo=req.repo,
+        pr_number=req.pr_number,
+        head_sha=head_sha,
+        base_sha=pull.base_sha,
+        installation_id=req.installation_id,
+        title=pull.title,
+        role=req.role,
+        skill=req.skill,
+        revive_unposted=True,
+        legacy_gate_request_id=req.id,
+    )
+    if not inserted:
+        return None
+    executor.wake()
+    logger.info("auto review replayed legacy gate request=%s replacement=%s", req.id, row.id)
+    return row.id
+
+
 def seat_transport(
     store: AutoReviewStore, request_id: str = ""
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
