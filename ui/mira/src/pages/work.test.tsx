@@ -204,4 +204,3 @@ describe("Job field", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
   })
 })
-
