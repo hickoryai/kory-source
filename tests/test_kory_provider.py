@@ -983,3 +983,50 @@ async def test_a_failed_call_records_the_wall_time_through_its_retries(monkeypat
         await provider.complete([{"role": "user", "content": "d"}])
     (entry,) = provider.call_log
     assert entry["state"] == "seat_exhausted" and entry["attempts"] == 2 and entry["wall_s"] == 3.0
+
+
+async def test_gate_recovers_a_kept_turn_with_the_full_lookup_transcript():
+    from mira.auto_review.config import skill_line
+    from mira.auto_review.reviewer_routing import review_routing
+    from mira.core.passes import agentic_review_loop
+    from mira.llm.kory import review_recovery_route, review_skill_line
+
+    requests: list[dict] = []
+
+    async def transport(request):
+        body = request["body"]
+        requests.append(body)
+        if body.get("close"):
+            return {"state": "closed"}
+        if conversation := body.get("conversation_id"):
+            opened = len(requests) == 1
+            return {
+                "actual_model": "claude/opus",
+                "conversation": {"id": conversation, "opened": opened},
+                "text": _call("read_file", path="consumer.py")
+                if opened
+                else _call("submit_review", comments=[{"path": "consumer.py"}], summary="Draft."),
+            }
+        return {"actual_model": "codex/sol", "text": json.dumps(_REVIEW)}
+
+    routing = review_routing("gate", "review-gate", set(), "")
+    recovery_token = review_recovery_route.set(routing.gate_recovery_line)
+    line_token = review_skill_line.set(skill_line("gate", prefer=routing.preference))
+    try:
+        provider = _provider(transport, kory_conversations=True)
+        assert (
+            json.loads(await agentic_review_loop(provider, _SYSTEM, _RecordingExecutor()))
+            == _REVIEW
+        )
+    finally:
+        review_skill_line.reset(line_token)
+        review_recovery_route.reset(recovery_token)
+
+    assert len(requests) == 4
+    assert requests[2]["close"]
+    fallback = requests[3]
+    assert "conversation_id" not in fallback
+    assert "prefer=sol|grok, exclude=claude*" in fallback["prompt"]
+    assert "the diff" in fallback["prompt"]
+    assert '"path": "consumer.py"' in fallback["prompt"]
+    assert "RESULT-1 for read_file" in fallback["prompt"]

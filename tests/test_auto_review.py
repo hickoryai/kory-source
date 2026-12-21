@@ -1389,10 +1389,14 @@ async def test_execute_posts_frozen_sha_once(
     assert poster.calls == [HEAD]
 
 
-@pytest.mark.parametrize("outcome", ["posted", "empty", "exhausted", "new_head"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["posted", "empty", "exhausted", "new_head", "agentic", "agentic_exhausted", "unknown"],
+)
 async def test_invalid_gate_review_recovers_on_the_same_head(
     db: AppDatabase, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
+    from mira.core.passes import agentic_review_loop
     from mira.llm.kory import KoryProvider
 
     store = _store(db)
@@ -1409,19 +1413,28 @@ async def test_invalid_gate_review_recovers_on_the_same_head(
         incremental=AsyncMock(side_effect=SnapshotError("diff_unavailable", "no delta")),
         pull_commits=AsyncMock(return_value=[]),
     )
+    agentic = outcome.startswith("agentic")
+    exhausted = outcome.endswith("exhausted")
+    initial = "I will review the diff."
+    if outcome == "empty":
+        initial = ""
+    elif agentic:
+        initial = json.dumps(
+            {"tool": "submit_review", "arguments": {"comments": None, "summary": "Incomplete."}}
+        )
     replies = iter(
         [
-            ("claude/opus", "" if outcome == "empty" else "I will review the diff."),
+            ("unknown" if outcome == "unknown" else "claude/opus", initial),
             (
                 "codex/sol",
                 '{"comments": [], "summary": "Reviewed."}'
-                if outcome != "exhausted"
+                if not exhausted
                 else '{"comments": [{"path": "a.py"}], "summary": "Incomplete."}',
             ),
             (
                 "grok/grok",
                 "I will read the files."
-                if outcome == "exhausted"
+                if exhausted
                 else '{"comments": [], "summary": "Reviewed the new head."}',
             ),
         ]
@@ -1429,7 +1442,10 @@ async def test_invalid_gate_review_recovers_on_the_same_head(
     prompts: list[str] = []
 
     async def complete(request: dict) -> dict:
-        prompts.append(request["body"]["prompt"])
+        body = request["body"]
+        if body.get("close"):
+            return {"state": "closed"}
+        prompts.append(body["prompt"])
         if len(prompts) == 2:
             enqueued, inserted = store.enqueue(
                 platform=job.platform,
@@ -1447,11 +1463,18 @@ async def test_invalid_gate_review_recovers_on_the_same_head(
             if outcome == "new_head":
                 reader.get_pull.return_value = _frozen(HEAD_NEXT).meta
         model, reply = next(replies)
-        return {"actual_model": model, "text": reply}
+        answer = {"actual_model": model, "text": reply}
+        if conversation := body.get("conversation_id"):
+            answer["conversation"] = {"id": conversation, "opened": True}
+        return answer
 
     class Engine(_Engine):
         async def review_snapshot(self, pr_info, diff_text, **kwargs):
-            await self.llm.review([{"role": "user", "content": pr_info.head_sha}])
+            messages = [{"role": "user", "content": pr_info.head_sha}]
+            if agentic:
+                assert await agentic_review_loop(self.llm, messages, object())
+            else:
+                await self.llm.review(messages)
             return await super().review_snapshot(pr_info, diff_text, **kwargs)
 
     def factory(provider, transport):
@@ -1470,15 +1493,19 @@ async def test_invalid_gate_review_recovers_on_the_same_head(
 
     assert "prefer=opus|sol|grok" in prompts[0]
     assert "prefer=sol|grok" in prompts[1]
-    assert "exclude=claude*" in prompts[1]
+    if outcome != "unknown":
+        assert "exclude=claude*" in prompts[1]
+    else:
+        assert "exclude=" not in prompts[1]
     assert all(HEAD in prompt for prompt in prompts[:2])
     row = store.get(job.id)
     assert row is not None
-    if outcome in {"posted", "empty"}:
+    if outcome in {"posted", "empty", "agentic", "unknown"}:
         assert len(prompts) == 2
         assert github.calls == [HEAD]
         assert row.state == "posted"
-    elif outcome == "exhausted":
+    elif exhausted:
+        assert len(prompts) == 3
         assert "prefer=grok" in prompts[2]
         assert github.calls == []
         assert (row.state, row.error_code) == ("skipped", "review_output_invalid")

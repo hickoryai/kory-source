@@ -105,7 +105,12 @@ from urllib.parse import urlparse
 import httpx
 
 from mira.config import LLMConfig, _is_local_host
-from mira.exceptions import LLMError, NonRetriableLLMError, ResponseParseError
+from mira.exceptions import (
+    LLMError,
+    NonRetriableLLMError,
+    ResponseParseError,
+    ReviewOutputExhausted,
+)
 from mira.legacy_names import env as kory_env
 from mira.legacy_names import is_kory_provider
 
@@ -146,6 +151,7 @@ review_recovery_route: ContextVar[Callable[[tuple[str, ...]], str | None] | None
     "mira_review_recovery_route", default=None
 )
 _turn: ContextVar[str] = ContextVar("mira_kory_turn", default="")
+_INVALID_OUTPUT_CODES = frozenset({"kory_empty_response", "kory_bad_response"})
 _REJECTED_QUOTE_CHARS = 1_500
 _tracing_ready = False
 _monotonic = time.monotonic  # tests replace it
@@ -429,7 +435,12 @@ class KoryProvider:
         )
 
     async def _final_json(
-        self, prompt: str, schema: dict | None = None, *, gate_review: bool = False
+        self,
+        prompt: str,
+        schema: dict | None = None,
+        *,
+        gate_review: bool = False,
+        rejected_model: str | None = None,
     ) -> str:
         """Validate the reply before returning it, and retry on the configured route."""
         route = review_recovery_route.get() if gate_review else None
@@ -437,11 +448,19 @@ class KoryProvider:
         rejected: list[str] = []
         line = review_skill_line.get()
         turn = 0
+        if route is not None and rejected_model is not None:
+            rejected.append(rejected_model)
+            next_line = route(tuple(rejected))
+            if next_line is None or next_line == line:
+                raise ReviewOutputExhausted("kory_bad_response", detail="no remaining gate route")
+            line = next_line
+            turn = 1
         while True:
             token = _turn.set("repair") if turn else None
             skill_token = review_skill_line.set(line)
             try:
-                raw, actual = "", "unknown"
+                raw: str | None = None
+                actual = "unknown"
                 try:
                     raw, usage, actual = await self._generate_reply(current)
                     self._account(current, raw, usage)
@@ -451,13 +470,10 @@ class KoryProvider:
                     return answer
                 except LLMError as exc:
                     if isinstance(exc, _RouterCompletionError):
-                        if route is None or exc.code not in {
-                            "kory_empty_response",
-                            "kory_bad_response",
-                        }:
+                        if route is None or exc.code not in _INVALID_OUTPUT_CODES:
                             raise
                         actual = exc.actual
-                    elif exc.code == "kory_bad_response":
+                    elif raw is not None and exc.code in _INVALID_OUTPUT_CODES:
                         self._record_bad_response(actual)
                     else:
                         raise
@@ -465,7 +481,9 @@ class KoryProvider:
                         rejected.append(actual)
                         next_line = route(tuple(rejected))
                         if next_line is None or next_line == line:
-                            raise
+                            raise ReviewOutputExhausted(
+                                exc.code, detail="no remaining gate route"
+                            ) from exc
                         line = next_line
                         # The fallback receives the original task and its evidence.
                         # It must reach an independent review of the same diff.
@@ -473,7 +491,7 @@ class KoryProvider:
                     else:
                         if turn >= self.repair_turns:
                             raise
-                        current = self._repair_prompt(prompt, raw, exc)
+                        current = self._repair_prompt(prompt, raw or "", exc)
                     turn += 1
             finally:
                 review_skill_line.reset(skill_token)
@@ -710,11 +728,8 @@ class KoryProvider:
             "Return only the requested final answer, not a plan or a description of what you will do.",
             "",
             "## Kory Source messages",
+            *_render_messages(messages, 0),
         ]
-        for index, message in enumerate(messages, 1):
-            role = message.get("role", "user")
-            content = message.get("content", "")
-            parts.append(f"\n### Message {index}: {role}\n{content}")
         return "\n".join(parts)
 
     def _tool_prompt(self, messages: list[dict], tools: list[dict]) -> str:
@@ -820,19 +835,41 @@ class KoryProvider:
         specs = _tool_specs(tools)
         if not specs:
             return {"role": "assistant", "content": "", "tool_calls": []}
-        if self.config.kory_conversations:
-            raw, usage, prompt = await self._conversation_turn(messages, specs)
-        else:
-            prompt = self._agentic_prompt(messages, specs)
-            raw, usage = await self._generate(prompt)
-        self._account(prompt, raw, usage)
+        recover = review_recovery_route.get() is not None and "submit_review" in specs
+        raw: str | None = None
+        actual = "unknown"
         try:
+            if self.config.kory_conversations:
+                raw, usage, actual, prompt = await self._conversation_turn(messages, specs)
+            else:
+                prompt = self._agentic_prompt(messages, specs)
+                raw, usage, actual = await self._generate_reply(prompt)
+            self._account(prompt, raw, usage)
             calls, skipped = self._agentic_step(raw, specs)
         except LLMError as exc:
-            self._record_bad_response()
+            if isinstance(exc, _RouterCompletionError):
+                if not recover or exc.code not in _INVALID_OUTPUT_CODES:
+                    raise
+                actual = exc.actual
+            elif raw is not None and exc.code in _INVALID_OUTPUT_CODES:
+                self._record_bad_response(actual)
+            else:
+                raise
             logger.info("router agentic reply unusable: %s", exc)
-            await self.end_agentic(messages)  # the loop stops here
-            return {"role": "assistant", "content": "", "tool_calls": []}
+            await self.end_agentic(messages)
+            if not recover:
+                return {"role": "assistant", "content": "", "tool_calls": []}
+            # A kept conversation belongs to its original model. Supply the
+            # entire transcript to the alternate route, including lookup results.
+            submit = specs["submit_review"]
+            tool = {"function": {"name": "submit_review", **submit}}
+            answer = await self._final_json(
+                self._tool_prompt(messages, [tool]),
+                submit["parameters"],
+                gate_review=True,
+                rejected_model=actual,
+            )
+            calls, skipped = [("submit_review", json.loads(answer))], []
         if any(name.startswith("submit_") for name, _ in calls):
             await self.end_agentic(messages)
         if skipped:
@@ -945,13 +982,13 @@ class KoryProvider:
 
     async def _conversation_turn(
         self, messages: list, specs: dict[str, dict]
-    ) -> tuple[str, dict[str, Any] | None, str]:
+    ) -> tuple[str, dict[str, Any] | None, str, str]:
         conv = self._kept(messages, specs)
         reopen = False
         if conv is not None:
             prompt = self._agentic_delta_prompt(messages, len(conv.sent), specs)
             try:
-                raw, usage = await self._in_conversation(conv, "kept", prompt)
+                raw, usage, actual = await self._in_conversation(conv, "kept", prompt)
             except LLMError as exc:
                 await self._close(conv)
                 if exc.code not in _REOPEN_CODES or conv.reopened:
@@ -960,7 +997,7 @@ class KoryProvider:
                 logger.info("kept router turn failed (%s); reopening with the transcript", exc.code)
             else:
                 conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
-                return raw, usage, prompt
+                return raw, usage, actual, prompt
         await self.end_agentic(messages)
         conv = _Conversation(
             id=f"mira-{uuid.uuid4().hex}",
@@ -974,19 +1011,19 @@ class KoryProvider:
         self._conversations.append(conv)
         prompt = self._agentic_prompt(messages, specs)
         try:
-            raw, usage = await self._in_conversation(conv, "new", prompt)
+            raw, usage, actual = await self._in_conversation(conv, "new", prompt)
         except BaseException:
             await self._close(conv)
             raise
         conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
-        return raw, usage, prompt
+        return raw, usage, actual, prompt
 
     async def _in_conversation(
         self, conv: _Conversation, mode: str, prompt: str
-    ) -> tuple[str, dict[str, Any] | None]:
+    ) -> tuple[str, dict[str, Any] | None, str]:
         token = _conversation.set((conv.id, mode))
         try:
-            return await self._generate(prompt)
+            return await self._generate_reply(prompt)
         finally:
             _conversation.reset(token)
 
@@ -1020,8 +1057,8 @@ class KoryProvider:
         )
         self._conversations.append(conv)
         try:
-            first, _ = await self._in_conversation(conv, "new", prompt)
-            second, _ = await self._in_conversation(conv, "kept", prompt)
+            first, _, _ = await self._in_conversation(conv, "new", prompt)
+            second, _, _ = await self._in_conversation(conv, "kept", prompt)
         finally:
             await self._close(conv)
         return [first, second]
@@ -1190,7 +1227,13 @@ def _validate_gate_review(arguments: dict, schema: dict) -> None:
         if key not in arguments:
             continue
         field = schema["properties"][key]
-        entries = arguments[key] if field["type"] == "array" else [arguments[key]]
+        value = arguments[key]
+        if field["type"] == "array":
+            if not isinstance(value, list):
+                raise LLMError("kory_bad_response", detail=f"{key}: expected an array")
+            entries = value
+        else:
+            entries = [value]
         for entry in entries:
             if not isinstance(entry, dict):
                 raise LLMError("kory_bad_response", detail=f"{key}: expected an object")

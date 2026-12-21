@@ -87,11 +87,12 @@ class ReviewerRouting:
     history_unavailable: bool = False
 
     def gate_recovery_line(self, rejected_models: tuple[str, ...]) -> str | None:
-        rejected = tuple(dict.fromkeys(map(served_company, rejected_models)))
+        companies = tuple(map(served_company, rejected_models))
+        rejected = tuple(dict.fromkeys(company for company in companies if company))
         preference = tuple(
             model for model in self.preference if _PREFERRED_COMPANY[model] not in rejected
-        )
-        if "" in rejected or not preference:
+        )[companies.count("") :]
+        if not preference:
             return None
         exclude = self.exclude + tuple(f"{company}*" for company in rejected)
         return skill_line("gate", prefer=preference, exclude=exclude)
