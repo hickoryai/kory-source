@@ -20,7 +20,7 @@ from mira.registry.auth import (
     WORKSTATION_STREAM_AUDIENCE,
 )
 from mira.registry.model import Actor
-from mira.registry.ticket_dispatch import STALL_SECONDS
+from mira.registry.ticket_dispatch import STALL_SECONDS, DispatchConfig, TicketDispatch
 from tests.test_agent_network import SECRET_A, Source, build_source
 from tests.test_ticket_dispatch import (
     ORGANIZATION,
@@ -33,6 +33,7 @@ from tests.test_ticket_dispatch import (
     Evidence,
     authorize,
     checkin,
+    configure,
     connect,
     dispatch,
     messages,
@@ -350,6 +351,53 @@ def test_mcp_claim_retry_fenced_release_and_paused_reconciliation(dispatch_mcp):
     assert reclaimed["claim_id"] != fence["claim_id"]
     assert worker_a.error(RECEIPT, outcome="unknown", **fence) == "not_found"
     assert reclaimed["workstation_id"] == b["workstation_id"]
+
+
+def test_mcp_kill_switch_stops_new_work_and_keeps_reconciliation(dispatch_mcp, monkeypatch):
+    source, fixture, a, _, worker, _ = dispatch_mcp
+    configure(monkeypatch, a, SEATS="2")
+    checkin(source.net, a, free=3)
+
+    def service():
+        return TicketDispatch(source.net, DispatchConfig.from_env(), fixture.evidence)
+
+    monkeypatch.setattr(ticket_api, "dispatcher", lambda *, evidence=None: service())
+    claim = worker.ok(CLAIM, assignment_id=queue(service())["id"])
+    fence = {"assignment_id": claim["id"], "claim_id": claim["claim_id"]}
+    waiting = queue(service(), 2)
+    assert worker.ok(POLICY, **fence) == {"allowed": True}
+    assert worker.ok(POLL)["offers"] == [{"id": waiting["id"], "repository": REPO}]
+
+    monkeypatch.setenv("KORY_SOURCE_TICKET_DISABLED", "1")
+    polled = worker.ok(POLL)
+    assert polled["offers"] == []
+    assert [row["id"] for row in polled["unconfirmed"]] == [claim["id"]]
+    assert worker.error(CLAIM, assignment_id=waiting["id"]) == "unavailable"
+    for operation in ("launch", "first_prompt", "privileged_step"):
+        assert worker.ok(POLICY, operation=operation, **fence) == {"allowed": False}
+    assert worker.ok(RECEIPT, outcome="unknown", **fence)["status"] == "claimed"
+    assert start(service(), claim, a)["status"] == "started"
+    assert worker.ok(POLICY, operation="privileged_step", **fence) == {"allowed": False}
+
+    # The same stalled report wakes the session only once the stop clears.
+    report = {**fence, "progress": 1, "pr_number": 12, "state": "checks_failed"}
+    worker.ok(PROGRESS, sequence=1, **report)
+    source.clock.now += STALL_SECONDS
+    checkin(source.net, a, free=3)
+    start(service(), claim, a)
+    worker.ok(PROGRESS, sequence=2, **report)
+    service().reconcile()
+    assert messages(source.net) == []
+    monkeypatch.setenv("KORY_SOURCE_TICKET_DISABLED", "0")
+    service().reconcile()
+    assert len(messages(source.net)) == 1
+
+    monkeypatch.setenv("KORY_SOURCE_TICKET_DISABLED", "1")
+    report.update(state="shipped", merge_sha=SHA)
+    worker.ok(PROGRESS, sequence=3, **report)
+    fixture.evidence.pull_state = {"state": "closed", "merged": True, "merge_commit_sha": SHA}
+    service().reconcile()
+    assert service().detail("session-1")["status"] == "shipped"
 
 
 def original_session(claim, session, runner):

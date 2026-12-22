@@ -2,8 +2,11 @@
 
 Source owns one durable assignment per Linear organization, GitHub repository,
 and stable Linear issue UUID. A workstation relay owns the local session and
-Auto-ship grant. Ticket dispatch is disabled by default. The existing review
-worker keeps polling its review queue independently.
+Auto-ship grant. Ticket dispatch is on by default and starts work only once the
+organization, repositories and workstations below are configured and an owner
+has authorized the repository. See [Stopping dispatch](#stopping-dispatch) for
+the kill switch. The existing review worker keeps polling its review queue
+independently.
 
 ## Configuration
 
@@ -11,7 +14,8 @@ Supply these settings at runtime.
 
 | Setting | Purpose |
 | --- | --- |
-| `KORY_SOURCE_TICKET_ENABLED` | Set to `1` after rollout approval. |
+| `KORY_SOURCE_TICKET_DISABLED` | Kill switch. Set to `1` to stop dispatch. Unset or `0` lets it run. Any other value, including an empty one, stops it. |
+| `KORY_SOURCE_TICKET_ENABLED` | Older opt-in switch, no longer needed. If it is set to anything other than `1`, including an empty value, dispatch stays stopped. `1` does not override the kill switch or an administrator pause. |
 | `KORY_SOURCE_TICKET_LINEAR_ORGANIZATION` | Stable Linear organization ID verified by the read-only Linear request. |
 | `KORY_SOURCE_TICKET_REPOSITORIES` | JSON object mapping each GitHub `owner/name` to its allowed Linear team ID. Defaults to an empty object. |
 | `KORY_SOURCE_TICKET_WORKSTATIONS` | Comma-separated verified workstation registration IDs, in preference order. Supply exactly one for the pilot. Defaults to an empty list. |
@@ -29,6 +33,44 @@ authorization. A workstation must keep its registration stream connected and
 check in with repository availability and checkout capacity. Pending starts and
 active assignments count against the dispatch capacity, even while the worker
 is recovering a session.
+
+## Stopping dispatch
+
+Any one of these stops dispatch, and it runs again only when all are clear:
+
+- `KORY_SOURCE_TICKET_DISABLED` is set to anything other than `0`;
+- `KORY_SOURCE_TICKET_ENABLED` is set to anything other than `1`;
+- an administrator has paused it.
+
+An administrator pauses it with `POST /api/registry/ticket-dispatch/pause` and
+`{"paused":true}` using a dashboard session. The pause is stored in the
+registry database, so it takes effect on every instance sharing that database
+and lasts across restarts and upgrades. An environment setting applies only to
+processes started with it.
+
+While stopped, Source accepts no new tickets, offers no work, refuses new claims
+and launch, first-prompt and privileged-step checks, and sends no recovery
+messages. Workers can still list unconfirmed claims and send receipts and
+progress, and Source still confirms shipped work.
+
+### Upgrading from the opt-in version
+
+Earlier versions ran dispatch only when `KORY_SOURCE_TICKET_ENABLED` was `1`,
+and they ignore `KORY_SOURCE_TICKET_DISABLED`. A deployment that has the
+organization, repositories and workstations configured but leaves
+`KORY_SOURCE_TICKET_ENABLED` unset **starts dispatching on upgrade**. To keep it
+stopped:
+
+1. Before upgrading, pause dispatch as an administrator and confirm that the
+   reply shows `"paused": true`.
+2. Set both `KORY_SOURCE_TICKET_DISABLED=1` and `KORY_SOURCE_TICKET_ENABLED=0`.
+   The first stops new versions and the second stops earlier ones, so dispatch
+   stays stopped while both versions run and after a rollback.
+3. Keep both settings until a rollback to an earlier version is no longer
+   possible.
+4. To start dispatch, reconcile any existing claims, remove both settings,
+   then clear the pause with `{"paused":false}` and confirm that the reply shows
+   `"enabled": true`.
 
 ## Intake
 
@@ -240,10 +282,7 @@ against GitHub before closing the assignment. A PR opening, worker disconnect,
 or session becoming idle does not release capacity. Applications reading the
 Agents detail can display the assignment state and PR link.
 
-An administrator can pause ticket execution with
-`POST /api/registry/ticket-dispatch/pause` and `{"paused":true}` using a
-dashboard session. Unconfirmed claims and receipts remain available for
-reconciliation. Before restoring legacy intake, reconcile the existing claims,
+To stop ticket execution, see [Stopping dispatch](#stopping-dispatch). Before restoring legacy intake, reconcile the existing claims,
 sessions and PRs and hand back only work that has never been claimed or has a
 confirmed, fenced release. Verify routing first with synthetic tickets and
 simulated workstations. Use a disposable merge/deploy fixture when validating

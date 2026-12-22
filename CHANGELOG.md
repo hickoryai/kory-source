@@ -267,6 +267,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Ticket dispatch is on by default, with a kill switch.** Once the
+  organization, repositories and workstations are configured, dispatch runs
+  unless `KORY_SOURCE_TICKET_DISABLED=1` is set. A deployment that set
+  `KORY_SOURCE_TICKET_ENABLED` to anything other than `1` stays stopped, and an
+  administrator pause still stops dispatch. **A configured deployment that left
+  `KORY_SOURCE_TICKET_ENABLED` unset starts dispatching on upgrade**; pause it
+  first to keep it stopped. See `docs/ticket-dispatch.md`.
+
 - **Glass look and grouped menu.** New light and dark color tokens, a ground
   behind the dashboard, and a frosted sidebar. The top bar is gone: pages keep
   their own headings, detail pages show a breadcrumb row above the heading, the
