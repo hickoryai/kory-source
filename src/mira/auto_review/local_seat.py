@@ -409,6 +409,7 @@ class AcpConnection:
         self.exited = False
         self.turn: _Turn | None = None
         self.session_id = ""
+        self._early_updates: list[dict[str, Any]] = []
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._reader = asyncio.create_task(self._read())
@@ -443,9 +444,11 @@ class AcpConnection:
                     method == "session/update"
                     and self.turn is not None
                     and isinstance(params, dict)
-                    and params.get("sessionId") in {None, self.session_id}
                 ):
-                    self.turn.note(params)
+                    if not self.session_id:
+                        self._early_updates.append(params)
+                    elif params.get("sessionId") in (None, self.session_id):
+                        self.turn.note(params)
                 return
             # The router may ask for a permission or an answer. Nothing here grants one.
             if method == "session/request_permission":
@@ -475,6 +478,14 @@ class AcpConnection:
             future.set_exception(RouterError(f"{text or 'agent error'}{suffix}"))
         else:
             future.set_result(message.get("result"))
+
+    def identify_session(self, session_id: str) -> None:
+        self.session_id = session_id
+        if self.turn is not None:
+            for params in self._early_updates:
+                if params.get("sessionId") in (None, session_id):
+                    self.turn.note(params)
+        self._early_updates.clear()
 
     def _send(self, message: dict[str, Any]) -> None:
         stdin = self.process.stdin
@@ -612,8 +623,8 @@ class LocalSeat:
                 return 400, {"error": "conversation_id is required", "state": "bad_request"}
             await self.close_conversation(key)
             return 200, {"state": "closed", "conversation_id": key}
-        prompt = body.get("prompt") if isinstance(body.get("prompt"), str) else ""
-        if not prompt.strip():
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
             return 400, {"error": "prompt is required", "state": "bad_request"}
         model = completion_model(body.get("model"))
         prompt_timeout = float(self._timeout_cap)
@@ -734,7 +745,7 @@ class LocalSeat:
         session_id = created.get("sessionId") if isinstance(created, dict) else ""
         if not session_id:
             return "", None
-        conn.session_id = str(session_id)
+        conn.identify_session(str(session_id))
         resolution = None
         if pinned:
             selected = await conn.request(
@@ -825,11 +836,11 @@ class LocalSeat:
         try:
             try:
                 conn, workdir = await self._spawn()
+                turn = _Turn()
+                conn.turn = turn
                 session_id, resolution = await self._start_session(conn, workdir, requested, pinned)
                 if not session_id:
                     return self._no_session(requested)
-                turn = _Turn()
-                conn.turn = turn
                 await self._prompt(conn, session_id, prompt, timeout)
                 return self._finish(requested, pinned, turn, resolution)
             except RouterError as exc:
@@ -896,6 +907,7 @@ class LocalSeat:
                 if mismatch:
                     return stamp(mismatch)
                 try:
+                    turn = _Turn()
                     if session is None:
                         opened = True
                         conn, workdir = await self._spawn()
@@ -904,6 +916,7 @@ class LocalSeat:
                         if self._stopped or self._generation.get(key, 0) != generation:
                             await self._close(session)
                             return stamp(_closed(requested))
+                        conn.turn = turn
                         session.session_id, session.resolution = await self._start_session(
                             conn, workdir, requested, pinned
                         )
@@ -914,9 +927,6 @@ class LocalSeat:
                             return stamp(_closed(requested))
                     session.busy = True
                     self._disarm(session)
-                    # Only this prompt. The handshake leaves the turn unset, so
-                    # its notices cannot leak into a later reply.
-                    turn = _Turn()
                     session.conn.turn = turn
                     await self._prompt(session.conn, session.session_id, prompt, timeout)
                     if session.closed:

@@ -1009,3 +1009,34 @@ async def test_stable_pin_uses_catalog_and_router_candidate(stub_router, variant
             assert payload["state"] == "model_mismatch"
     finally:
         await seat.close_all()
+
+
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("kept", [False, True])
+async def test_handshake_notice_identifies_the_pinned_model(stub_router, stable, kept):
+    import shlex
+
+    actual = "claude@fixture/claude-sonnet-8-2"
+    selector = "claude@fixture/sonnet" if stable else actual
+    catalog = [{"value": actual, "_meta": {"router_acp": {"family": "sonnet"}}}] if stable else []
+    launcher = Path(os.environ["KORY_BIN"])
+    launcher.write_text(
+        launcher.read_text().replace(
+            "exec ",
+            f"STUB_ROUTER_MODEL={shlex.quote(actual)} STUB_ROUTER_EARLY=1 "
+            f"STUB_ROUTER_SELECTED={shlex.quote(actual)} "
+            f"STUB_ROUTER_CATALOG={shlex.quote(json.dumps(catalog))} exec ",
+            1,
+        )
+    )
+    body = {"model": selector, "prompt": "hello"}
+    if kept:
+        body["conversation_id"] = "example"
+    seat = LocalSeat()
+    try:
+        status, payload = await seat.complete(body, 30)
+        assert status == 200
+        assert payload["actual_model"] == actual
+        assert payload["text"] == "turn 1: hello"
+    finally:
+        await seat.close_all()

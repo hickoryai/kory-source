@@ -19,6 +19,7 @@ MODEL = os.environ.get("STUB_ROUTER_MODEL", "grok@" + "ab" * 16 + "/grok-4.7")
 NOTICE = os.environ.get("STUB_ROUTER_NOTICE", "kory")
 CATALOG = json.loads(os.environ.get("STUB_ROUTER_CATALOG", "[]"))
 SELECTED = os.environ.get("STUB_ROUTER_SELECTED")
+EARLY = os.environ.get("STUB_ROUTER_EARLY")
 
 
 def send(message):
@@ -41,6 +42,12 @@ def update(session_id, text, candidate=""):
             },
         }
     )
+
+
+def routing_notice():
+    update("s-1", f"{NOTICE} · auto → {MODEL}\n> why: first match\n")
+    if CATALOG:
+        update("s-1", "", MODEL)
 
 
 def main():
@@ -73,6 +80,8 @@ def main():
         if method == "initialize":
             send({"jsonrpc": "2.0", "id": request_id, "result": {"protocolVersion": 1}})
         elif method == "session/new":
+            if EARLY:
+                routing_notice()
             send(
                 {
                     "jsonrpc": "2.0",
@@ -110,10 +119,12 @@ def main():
                     }
                 )
                 continue
-            if turns == 1:
-                update("s-1", f"{NOTICE} · auto → {MODEL}\n> why: first match\n")
-                if CATALOG:
-                    update("s-1", "", MODEL)
+            if turns == 1 and not EARLY:
+                routing_notice()
+            if EARLY:
+                update(
+                    "different-session", "different session text", "claude@fixture/claude-opus-8-2"
+                )
             if "EMPTY" not in prompt:
                 update("s-1", f"turn {turns}: {prompt}")
             send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})

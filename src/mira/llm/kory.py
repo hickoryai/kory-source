@@ -114,6 +114,7 @@ from mira.exceptions import (
 from mira.legacy_names import env as kory_env
 from mira.legacy_names import is_kory_provider
 from mira.llm.kory_model import ModelResolution, stable_selector, verified_resolution
+from mira.llm.stable_model import unsupported_default
 
 logger = logging.getLogger(__name__)
 
@@ -595,6 +596,7 @@ class KoryProvider:
         return await self._transport(request)
 
     async def _complete_raw(self, prompt: str, requested: str) -> dict[str, Any]:
+        unsupported_default(self.config, requested)
         started = _monotonic()
 
         def wall() -> float:

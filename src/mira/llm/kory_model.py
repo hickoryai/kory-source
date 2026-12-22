@@ -13,6 +13,20 @@ _STABLE_NAME = re.compile(
 )
 _SOURCE = "router_candidate_config"
 
+_CLAUDE_FAMILY = re.compile(r"(?:sonnet|opus|haiku|fable)")
+_CLAUDE_MODEL = re.compile(r"claude-(?:\d+[.-])*([a-z]+)(?=[.:@-]|$)")
+
+
+def _contradicts_claude_family(scope: str, family: str, name: str) -> bool:
+    # A requester cannot use the seat response to claim a different Claude
+    # tier. The official Claude ID supplies this extra consistency check.
+    # The router's declared family is still required for positive evidence.
+    stem = family.split("[")[0]
+    if scope.split("@")[0] != "claude" or not _CLAUDE_FAMILY.fullmatch(stem):
+        return False
+    match = _CLAUDE_MODEL.match(name)
+    return match is None or match[1] != stem
+
 
 def stable_selector(requested: str) -> bool:
     return bool(_SELECTOR.fullmatch(requested) and _STABLE_NAME.fullmatch(requested.split("/")[1]))
@@ -51,12 +65,15 @@ class ModelResolution:
             return None
         requested_scope, name = selector.split("/")
         actual_scope, actual_name = candidate.split("/")
+        actual_stem, _, actual_variant = actual_name.partition("[")
         if (
             name != family
             or family == actual_name
             or re.search(r"\d", family.split("[")[0])
-            or not re.search(r"\d", actual_name.split("[")[0])
+            or not re.search(r"\d", actual_stem)
+            or (actual_variant and actual_variant != family.partition("[")[2])
             or requested_scope not in {actual_scope, actual_scope.split("@")[0]}
+            or _contradicts_claude_family(actual_scope, family, actual_name)
         ):
             return None
         return cls(source, selector, candidate, family)

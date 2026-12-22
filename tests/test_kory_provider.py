@@ -1055,6 +1055,18 @@ def _sonnet_evidence(candidate=_SONNET_VERSION, **changes):
         {"actual_model": "unknown"},
         {"actual_model": "claude@fixture/sonnet"},
         {"model_resolution": _sonnet_evidence(family="sonnet[1m]")},
+        {
+            "actual_model": "claude@fixture/claude-sonnet-8-2[1m]",
+            "model_resolution": _sonnet_evidence("claude@fixture/claude-sonnet-8-2[1m]"),
+        },
+        {
+            "actual_model": "claude@fixture/gpt-8.2",
+            "model_resolution": _sonnet_evidence("claude@fixture/gpt-8.2"),
+        },
+        {
+            "actual_model": "claude@fixture/claude-haiku-8-2",
+            "model_resolution": _sonnet_evidence("claude@fixture/claude-haiku-8-2"),
+        },
         {"model_resolution": _sonnet_evidence(source="model_output")},
         {
             "actual_model": "claude@other/claude-sonnet-8-2",
@@ -1113,3 +1125,15 @@ async def test_kept_stable_selector_refuses_an_in_conversation_upgrade():
         await provider.check_conversation("hello")
     assert raised.value.code == "kory_model_mismatch"
     assert len(close) == 1
+
+
+async def test_kory_rejects_openrouter_default_before_requesting_a_seat():
+    from mira.config import DEFAULT_LLM_MODEL
+
+    async def transport(request):
+        pytest.fail(f"Unexpected request for {request['body']['model']}")
+
+    provider = _provider(transport, model=DEFAULT_LLM_MODEL)
+    with pytest.raises(NonRetriableLLMError) as raised:
+        await provider.complete([{"role": "user", "content": "hi"}])
+    assert raised.value.code == "model_resolution_failed"
