@@ -1,8 +1,8 @@
 """Durable secondary-review rows, kept apart from the public review-API tables.
 
 ``auto_review_requests`` is unique on ``(platform, owner, repo, pr_number,
-head_sha, role, archive_id)``. Only the current run has a blank archive ID. A second
-delivery of the same head and role updates nothing.
+head_sha, role)``. A second delivery of the same head and role updates nothing.
+Explicit reruns move finished rows into ``auto_review_history`` by request ID.
 ``auto_review_work`` holds the seat body, including ``conversation_id`` and
 ``close``, so the public ``review_api_work`` schema stays unchanged.
 
@@ -99,13 +99,7 @@ RETRYABLE_SKIP_CODES = frozenset(
     }
 )
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS review_deliveries (
-    delivery_key TEXT PRIMARY KEY,
-    request_id TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS review_deliveries_request_idx ON review_deliveries (request_id);
-CREATE TABLE IF NOT EXISTS auto_review_requests (
+_REQUEST_SCHEMA = """
     id TEXT PRIMARY KEY,
     platform TEXT NOT NULL,
     owner TEXT NOT NULL,
@@ -136,10 +130,26 @@ CREATE TABLE IF NOT EXISTS auto_review_requests (
     posted_confidence INTEGER NOT NULL DEFAULT 0,
     seat_retry_count INTEGER NOT NULL DEFAULT 0,
     verify_pending_post INTEGER NOT NULL DEFAULT 0,
-    required_check_incomplete INTEGER NOT NULL DEFAULT 0,
-    archive_id TEXT NOT NULL DEFAULT '',
-    UNIQUE (platform, owner, repo, pr_number, head_sha, role, archive_id)
+    required_check_incomplete INTEGER NOT NULL DEFAULT 0
+"""
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS review_deliveries (
+    delivery_key TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS review_deliveries_request_idx ON review_deliveries (request_id);
+CREATE TABLE IF NOT EXISTS auto_review_requests (
+{_REQUEST_SCHEMA},
+    UNIQUE (platform, owner, repo, pr_number, head_sha, role)
+);
+CREATE TABLE IF NOT EXISTS auto_review_history (
+{_REQUEST_SCHEMA}
+);
+CREATE INDEX IF NOT EXISTS auto_review_history_head_idx
+    ON auto_review_history (platform, owner, repo, pr_number, head_sha, role);
+CREATE INDEX IF NOT EXISTS auto_review_history_started_idx
+    ON auto_review_history (started_at);
 CREATE INDEX IF NOT EXISTS auto_review_requests_state_idx
     ON auto_review_requests (state, created_at);
 CREATE TABLE IF NOT EXISTS auto_review_work (
@@ -226,6 +236,11 @@ _REQUEST_COLUMNS = (
     "created_at, updated_at, started_at, finished_at, interrupt_count, role, skill, reviewer_routing_json, "
     "post_attempts, post_retry_since, retry_at, retry_result_json, posted_confidence, "
     "seat_retry_count, verify_pending_post, required_check_incomplete"
+)
+# Queue mutations address the current table. Reads that include earlier rounds use both.
+_REQUEST_HISTORY = (
+    f"(SELECT {_REQUEST_COLUMNS} FROM auto_review_requests "
+    f"UNION ALL SELECT {_REQUEST_COLUMNS} FROM auto_review_history)"
 )
 _REQUEST_COLUMN_NAMES = tuple(part.strip() for part in _REQUEST_COLUMNS.split(","))
 
@@ -464,7 +479,7 @@ class AutoReviewStore:
 
     def get(self, request_id: str) -> AutoReviewRequest | None:
         return self._one(
-            f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE id = ?",
+            f"SELECT {_REQUEST_COLUMNS} FROM {_REQUEST_HISTORY} AS history WHERE id = ?",
             (request_id,),
         )
 
@@ -485,14 +500,14 @@ class AutoReviewStore:
         if role is not None:
             sql += " AND role = ?"
             params = (*params, role)
-        return self._one(sql + " AND archive_id = '' ORDER BY role, id LIMIT 1", params)
+        return self._one(sql + " ORDER BY role, id LIMIT 1", params)
 
     def list_for_head(
         self, owner: str, repo: str, pr_number: int, head_sha: str, platform: str = "github"
     ) -> list[AutoReviewRequest]:
         with self._cursor() as cur:
             cur.execute(
-                f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE platform = ? "  # noqa: S608
+                f"SELECT {_REQUEST_COLUMNS} FROM {_REQUEST_HISTORY} AS history WHERE platform = ? "  # noqa: S608
                 "AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ? "
                 "ORDER BY role, id",
                 (platform, owner, repo, pr_number, head_sha),
@@ -503,7 +518,7 @@ class AutoReviewStore:
     def posted_reviews(self, req: AutoReviewRequest) -> list[tuple[str, str]]:
         with self._cursor() as cur:
             cur.execute(
-                "SELECT posted_review_id, reviewer_routing_json FROM auto_review_requests "
+                f"SELECT posted_review_id, reviewer_routing_json FROM {_REQUEST_HISTORY} AS history "
                 "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
                 "AND state = 'posted' AND posted_review_id NOT IN ('', 'pending', '0') "
                 "ORDER BY finished_at DESC, id DESC",
@@ -516,7 +531,7 @@ class AutoReviewStore:
     ) -> AutoReviewRequest | None:
         """A posted review of this head, any role, whose body shows Confidence: 5/5."""
         return self._one(
-            f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE platform = ? "  # noqa: S608
+            f"SELECT {_REQUEST_COLUMNS} FROM {_REQUEST_HISTORY} AS history WHERE platform = ? "  # noqa: S608
             "AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ? "
             "AND state = 'posted' AND posted_confidence = ? ORDER BY finished_at, id LIMIT 1",
             (platform, owner, repo, pr_number, head_sha, FINAL_CONFIDENCE),
@@ -536,7 +551,7 @@ class AutoReviewStore:
         A posted role of the head under review is not an earlier head.
         """
         sql = (
-            "SELECT head_sha FROM auto_review_requests "  # noqa: S608
+            f"SELECT head_sha FROM {_REQUEST_HISTORY} AS history "  # noqa: S608
             "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
             "AND state = 'posted'"
         )
@@ -554,7 +569,7 @@ class AutoReviewStore:
         """``(platform, owner, repo)`` of every repository with a posted review."""
         with self._cursor() as cur:
             cur.execute(
-                "SELECT DISTINCT platform, owner, repo FROM auto_review_requests "
+                f"SELECT DISTINCT platform, owner, repo FROM {_REQUEST_HISTORY} AS history "
                 "WHERE state = 'posted' ORDER BY platform, owner, repo"
             )
             return [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
@@ -592,7 +607,7 @@ class AutoReviewStore:
                     "MAX(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), "
                     "MAX(created_at), COUNT(" + _WAIT_SECONDS + "), "
                     "AVG(" + _WAIT_SECONDS + ") "
-                    f"FROM auto_review_requests WHERE {where} "
+                    f"FROM {_REQUEST_HISTORY} AS history WHERE {where} "
                     "GROUP BY platform, owner, repo, pr_number",
                     tuple(params),
                 )
@@ -616,7 +631,7 @@ class AutoReviewStore:
             cur.execute(
                 "SELECT platform, owner, repo, COUNT(" + _WAIT_SECONDS + "), "
                 "SUM(" + _WAIT_SECONDS + ") "
-                "FROM auto_review_requests WHERE started_at >= ? AND started_at <= ? "
+                f"FROM {_REQUEST_HISTORY} AS history WHERE started_at >= ? AND started_at <= ? "
                 "GROUP BY platform, owner, repo",
                 (since, until),
             )
@@ -688,26 +703,28 @@ class AutoReviewStore:
             bound = cur.fetchone()[0]
             if bound != request_id:
                 cur.execute(
-                    f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE id = ?", (bound,)
+                    f"SELECT {_REQUEST_COLUMNS} FROM {_REQUEST_HISTORY} AS history WHERE id = ?",
+                    (bound,),
                 )
                 return AutoReviewRequest(*cur.fetchone()), False
             cur.execute(
-                "UPDATE auto_review_requests SET archive_id = id WHERE platform = ? AND owner = ? "
-                "AND repo = ? AND pr_number = ? AND head_sha = ? AND role = ? AND archive_id = '' "
-                "AND state IN ('posted', 'skipped', 'superseded')",
+                "SELECT id FROM auto_review_requests WHERE platform = ? AND owner = ? "
+                "AND repo = ? AND pr_number = ? AND head_sha = ? AND role = ? "
+                "AND state IN ('posted', 'skipped', 'superseded')" + lock,
                 key,
             )
+            if terminal := cur.fetchone():
+                self._archive_request(cur, terminal[0])
             cur.execute(
                 "INSERT INTO auto_review_requests (id, platform, owner, repo, pr_number, head_sha, "
                 "role, base_sha, installation_id, title, skill, state, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?) "
-                "ON CONFLICT (platform, owner, repo, pr_number, head_sha, role, archive_id) DO NOTHING",
+                "ON CONFLICT (platform, owner, repo, pr_number, head_sha, role) DO NOTHING",
                 (request_id, *key, base_sha, installation_id, title, skill, now, now),
             )
             cur.execute(
                 f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE platform = ? AND owner = ? "
-                "AND repo = ? AND pr_number = ? AND head_sha = ? AND role = ? AND archive_id = ''"
-                + lock,
+                "AND repo = ? AND pr_number = ? AND head_sha = ? AND role = ?" + lock,
                 key,
             )
             row = AutoReviewRequest(*cur.fetchone())
@@ -719,6 +736,15 @@ class AutoReviewStore:
             else:
                 datadog.remember_origin(f"auto_review:{request_id}")
             return row, row.id == request_id
+
+    @staticmethod
+    def _archive_request(cur: Any, request_id: str) -> None:
+        cur.execute(
+            f"INSERT INTO auto_review_history ({_REQUEST_COLUMNS}) "  # noqa: S608
+            f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE id = ?",
+            (request_id,),
+        )
+        cur.execute("DELETE FROM auto_review_requests WHERE id = ?", (request_id,))
 
     def enqueue(
         self,
@@ -798,7 +824,7 @@ class AutoReviewStore:
                     "head_sha, base_sha, title, installation_id, state, created_at, updated_at, "
                     "role, skill, verify_pending_post, seat_retry_count) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT (platform, owner, repo, pr_number, head_sha, role, archive_id) DO NOTHING",
+                    "ON CONFLICT (platform, owner, repo, pr_number, head_sha, role) DO NOTHING",
                     (
                         request_id,
                         platform,
@@ -834,7 +860,7 @@ class AutoReviewStore:
                     "AND newer.role = old.role AND newer.head_sha != old.head_sha "
                     "AND newer.created_at > old.created_at "
                     "WHERE old.platform = ? AND old.owner = ? AND old.repo = ? "
-                    "AND old.pr_number = ? AND old.head_sha = ? AND old.role = ? AND old.archive_id = '' "
+                    "AND old.pr_number = ? AND old.head_sha = ? AND old.role = ? "
                     "ORDER BY newer.created_at DESC, newer.id DESC LIMIT 1",
                     (platform, owner, repo, pr_number, head_sha, role),
                 )
@@ -857,10 +883,10 @@ class AutoReviewStore:
                 cur.execute(
                     "SELECT id, verify_pending_post, seat_retry_count FROM auto_review_requests "  # noqa: S608
                     "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
-                    "AND head_sha = ? AND role = ? AND archive_id = '' AND state = 'skipped' "
+                    "AND head_sha = ? AND role = ? AND state = 'skipped' "
                     "AND posted_review_id = '' AND (? = '' OR (role = 'gate' AND id = ?)) "
                     f"AND error_code IN ({', '.join('?' for _ in retryable)}) "
-                    "AND NOT EXISTS (SELECT 1 FROM auto_review_requests AS prior "
+                    f"AND NOT EXISTS (SELECT 1 FROM {_REQUEST_HISTORY} AS prior "
                     "WHERE prior.platform = ? AND prior.owner = ? AND prior.repo = ? "
                     "AND prior.pr_number = ? AND prior.head_sha = ? AND prior.role = ? "
                     "AND prior.state = 'posted')" + lock,
@@ -873,10 +899,7 @@ class AutoReviewStore:
                         "SELECT 1 FROM review_deliveries WHERE request_id = ? LIMIT 1", (prior_id,)
                     )
                     if cur.fetchone():
-                        cur.execute(
-                            "UPDATE auto_review_requests SET archive_id = id WHERE id = ?",
-                            (prior_id,),
-                        )
+                        self._archive_request(cur, prior_id)
                     else:
                         cur.execute("DELETE FROM auto_review_requests WHERE id = ?", (prior_id,))
                     inserted = insert_current(verify_pending, seat_retries)
@@ -1074,7 +1097,12 @@ class AutoReviewStore:
             )
 
     def _ensure_head_role_unique(self, cur: Any) -> None:
-        """Keep one current run per head and role, retaining completed runs by ID."""
+        """Let one head store both roles.
+
+        A database created before the role was part of the key still has a
+        unique constraint on the head alone. New installs already have the
+        five-column key from ``SCHEMA``.
+        """
         if self._db._backend == "sqlite":
             cur.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' "  # noqa: S608
@@ -1082,25 +1110,12 @@ class AutoReviewStore:
             )
             row = cur.fetchone()
             sql = " ".join((row[0] or "").split()) if row else ""
-            if "head_sha, role, archive_id)" in sql:
+            if "head_sha, role)" in sql:
                 return
             self._rebuild_sqlite_requests(cur)
             return
         if self._db._backend == "mysql":
-            # The MySQL adapter implements unique text keys with a generated digest.
-            # Replace that key atomically on installations with the old schema.
-            connection = cur._cur.connection
-            with connection.lock, connection.raw.cursor() as native:
-                native.execute(
-                    "SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() "
-                    "AND table_name='auto_review_requests' AND column_name='archive_id'"
-                )
-                if not native.fetchone():
-                    native.execute(
-                        "ALTER TABLE auto_review_requests ADD archive_id LONGTEXT NOT NULL DEFAULT (''), "
-                        "MODIFY mira_uk_1 BINARY(32) AS (UNHEX(SHA2(JSON_ARRAY(platform, "
-                        "owner, repo, pr_number, head_sha, role, archive_id), 256))) STORED NOT NULL INVISIBLE"
-                    )
+            # MySQL support started after the role joined the key.
             return
         cur.execute(
             "SELECT con.conname, pg_get_constraintdef(con.oid) "  # noqa: S608
@@ -1112,22 +1127,22 @@ class AutoReviewStore:
         drop_names: list[str] = []
         for name, definition in cur.fetchall():
             text = str(definition).lower()
-            if "head_sha" in text and "archive_id" in text:
+            if "head_sha" in text and "role" in text:
                 has_role_key = True
             elif "head_sha" in text:
                 drop_names.append(str(name))
-        # Keep the old uniqueness constraint until its replacement is installed.
-        changes = [
-            f'DROP CONSTRAINT "{name}"' for name in drop_names if name.replace("_", "").isalnum()
-        ]
+        for name in drop_names:
+            if not name.replace("_", "").isalnum():
+                continue
+            cur.execute(
+                'ALTER TABLE auto_review_requests DROP CONSTRAINT "' + name + '"'  # noqa: S608
+            )
         if not has_role_key:
-            changes += [
-                "ADD COLUMN IF NOT EXISTS archive_id TEXT NOT NULL DEFAULT ''",
+            cur.execute(
+                "ALTER TABLE auto_review_requests "  # noqa: S608
                 "ADD CONSTRAINT auto_review_head_role_key "
-                "UNIQUE (platform, owner, repo, pr_number, head_sha, role, archive_id)",
-            ]
-        if changes:
-            cur.execute("ALTER TABLE auto_review_requests " + ", ".join(changes))  # noqa: S608
+                "UNIQUE (platform, owner, repo, pr_number, head_sha, role)"
+            )
 
     def _rebuild_sqlite_requests(self, cur: Any) -> None:
         """Copy request rows onto a table whose unique key includes role."""
@@ -1157,8 +1172,7 @@ class AutoReviewStore:
             "seat_retry_count INTEGER NOT NULL DEFAULT 0, "
             "verify_pending_post INTEGER NOT NULL DEFAULT 0, "
             "required_check_incomplete INTEGER NOT NULL DEFAULT 0, "
-            "archive_id TEXT NOT NULL DEFAULT '', "
-            "UNIQUE (platform, owner, repo, pr_number, head_sha, role, archive_id))"
+            "UNIQUE (platform, owner, repo, pr_number, head_sha, role))"
         )
         cur.execute("PRAGMA table_info(auto_review_requests_old)")
         old_names = {row[1] for row in cur.fetchall()}
@@ -1278,7 +1292,7 @@ class AutoReviewStore:
                     "target.lease_expires_at = ?, target.started_at = ?, target.updated_at = ? "
                     "WHERE target.platform = ? AND target.owner = ? AND target.repo = ? "
                     "AND target.pr_number = ? AND target.head_sha = ? AND target.role = ? "
-                    "AND target.archive_id = '' AND target.state IN ('queued', 'superseded') AND waiting.id IS NULL",
+                    "AND target.state IN ('queued', 'superseded') AND waiting.id IS NULL",
                     (
                         old.lease_owner,
                         old.lease_expires_at,
@@ -1297,7 +1311,7 @@ class AutoReviewStore:
                     "UPDATE auto_review_requests SET state = 'running', lease_owner = ?, "  # noqa: S608
                     "lease_expires_at = ?, started_at = ?, updated_at = ? "
                     "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
-                    "AND head_sha = ? AND role = ? AND archive_id = '' AND state IN ('queued', 'superseded') "
+                    "AND head_sha = ? AND role = ? AND state IN ('queued', 'superseded') "
                     "AND NOT EXISTS (SELECT 1 FROM auto_review_requests AS waiting "
                     "WHERE waiting.platform = auto_review_requests.platform "
                     "AND waiting.owner = auto_review_requests.owner "
