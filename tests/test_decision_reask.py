@@ -1,0 +1,171 @@
+"""A decision pass whose seat replies with no usable JSON is asked again."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from mira.config import LLMConfig
+from mira.llm.kory import KoryProvider
+from mira.models import DecisionReviewReceipt, ReviewResult
+from mira.registry.review_decisions import MAX_REASKS, attach_review_decisions
+from mira.review_api.snapshot import FrozenSnapshot, PullMeta
+
+HEAD, BASE = "b" * 40, "a" * 40
+DIFF = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new line\n"
+NARRATION = "The request was cut off. I will read the tool schemas first."
+LOOKUPS = json.dumps(
+    {
+        "calls": [
+            {"tool": "explain_pr_decisions", "arguments": {}},
+            {"tool": "get_context", "arguments": {"paths": ["app.py"]}},
+        ]
+    }
+)
+WRONG_ARGUMENT = json.dumps(
+    {"calls": [{"tool": "get_decision_chain", "arguments": {"decision_id": "dec_example"}}]}
+)
+SUBMISSION = json.dumps(
+    {
+        "tool": "submit_decisions",
+        "arguments": {
+            "mode": "review",
+            "repo": "acme/demo",
+            "base": BASE,
+            "head": HEAD,
+            "registry": "ok",
+            "decision_changes": False,
+            "summary": "No decision changes",
+            "rows": [],
+        },
+    }
+)
+
+
+class _Relay:
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = list(replies)
+        self.prompts: list[dict[str, Any]] = []
+        self.closes: list[str] = []
+
+    async def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+        body = request["body"]
+        if body.get("close"):
+            self.closes.append(body["conversation_id"])
+            return {"state": "closed"}
+        opened = body.get("conversation_id") not in {p.get("conversation_id") for p in self.prompts}
+        self.prompts.append(body)
+        payload: dict[str, Any] = {"text": self.replies.pop(0), "actual_model": "example/model"}
+        if "conversation_id" in body:
+            payload["conversation"] = {"id": body["conversation_id"], "opened": opened}
+        return payload
+
+
+@pytest.fixture(autouse=True)
+def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    registry = MagicMock()
+    registry.context_for_paths.return_value = {"items": [{"id": "dec_example", "title": "Rule"}]}
+    monkeypatch.setattr(
+        "mira.registry.review_decisions.get_registry", lambda create=False: registry
+    )
+    monkeypatch.setattr("mira.registry.review_decisions.present", lambda _db, payload: payload)
+    monkeypatch.setattr(
+        "mira.registry.questions.QuestionService.explain_pr_decisions",
+        AsyncMock(
+            return_value={
+                "revision_bound": True,
+                "pr": {"head_sha": HEAD, "base_sha": BASE},
+                "verdict": "compatible",
+            }
+        ),
+    )
+
+
+async def _review(relay: _Relay, *, conversations: bool = True) -> ReviewResult:
+    meta = PullMeta(
+        owner="acme",
+        repo="demo",
+        number=12,
+        title="Change a line",
+        description="The body.",
+        state="open",
+        head_sha=HEAD,
+        head_ref="feature",
+        head_repo="acme/demo",
+        base_sha=BASE,
+        base_ref="main",
+        url="https://example.test/pull/12",
+        author="dev",
+        changed_files=1,
+    )
+    snapshot = FrozenSnapshot(
+        meta=meta, merge_base_sha=BASE, diff_text=DIFF, changed_paths=["app.py"]
+    )
+    config = LLMConfig(provider="kory", model="auto", kory_conversations=conversations)
+    engine = MagicMock()
+    engine.llm = KoryProvider(config, transport=relay, relay=False)
+    result = ReviewResult(summary="s")
+    await attach_review_decisions(engine, None, snapshot, DIFF, result)
+    return result
+
+
+@pytest.mark.parametrize("conversations", [True, False])
+@pytest.mark.parametrize(
+    "replies",
+    [
+        [NARRATION, LOOKUPS, SUBMISSION],
+        [LOOKUPS, NARRATION, SUBMISSION],
+        [NARRATION, LOOKUPS, NARRATION, SUBMISSION],
+        [LOOKUPS, WRONG_ARGUMENT, SUBMISSION],
+    ],
+    ids=["first step", "after lookups", "both", "invalid lookup"],
+)
+async def test_an_unusable_reply_is_asked_again(replies: list[str], conversations: bool) -> None:
+    relay = _Relay(replies)
+    result = await _review(relay, conversations=conversations)
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "checked")
+    assert not result.required_check_incomplete
+    assert len(relay.prompts) == len(replies)
+
+
+async def test_the_second_ask_is_a_short_turn_on_the_same_session() -> None:
+    relay = _Relay([LOOKUPS, NARRATION, SUBMISSION])
+    await _review(relay)
+    assert len({p["conversation_id"] for p in relay.prompts}) == 1
+    assert relay.closes == [relay.prompts[0]["conversation_id"]]
+    again = relay.prompts[2]["prompt"]
+    assert "## Your previous reply was rejected" in again and "> " + NARRATION in again
+    assert "the lookups you still need, or the final answer" in again
+    assert "### `submit_decisions`" in again and "## Required output" in again
+    assert "+new line" not in again and "dec_example" not in again
+
+
+async def test_repeated_unusable_replies_leave_the_required_check_incomplete() -> None:
+    relay = _Relay([NARRATION] * (MAX_REASKS + 5))
+    result = await _review(relay)
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "unchecked", "no_submission")
+    assert result.required_check_incomplete
+    assert len(relay.prompts) == 1 + MAX_REASKS
+    assert relay.closes == [relay.prompts[0]["conversation_id"]]
+
+
+async def test_a_second_ask_does_not_replace_the_registry_evidence() -> None:
+    result = await _review(_Relay([NARRATION, SUBMISSION]))
+    assert result.decision_review is not None
+    assert result.decision_review.reason == "missing_registry_evidence"
+    assert result.required_check_incomplete
+
+
+async def test_tools_and_format_come_before_evidence_that_reads_line_by_line() -> None:
+    relay = _Relay([LOOKUPS, SUBMISSION])
+    await _review(relay)
+    first, second = (p["prompt"] for p in relay.prompts)
+    evidence = first.index("## Kory Source messages")
+    assert first.index("### `submit_decisions`") < evidence
+    assert first.index("## Required output") < evidence < first.rindex("## Required output")
+    assert '\n    "+new line",\n' in first
+    assert '\n      "id": "dec_example",\n' in second

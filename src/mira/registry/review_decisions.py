@@ -38,6 +38,8 @@ logger = logging.getLogger(__name__)
 
 UNCHECKED = "Decisions were not checked."
 MAX_STEPS = 40
+# Unusable replies asked again in one pass. Each one also uses a step.
+MAX_REASKS = 2
 
 INVESTIGATE_PATH = ".claude/skills/investigate/SKILL.md"
 DECISIONS_PATH = ".claude/skills/review-pr/references/decisions.md"
@@ -412,6 +414,15 @@ async def _file_at_base(reader: Any, path: str, base: str) -> str | None:
         return None
 
 
+def _lines(text: str | None) -> list[str]:
+    """Long text as JSON lines. A seat cannot read part of one very long line."""
+    return (text or "").split("\n")
+
+
+def _json_lines(value: Any) -> str:
+    return json.dumps(value, default=str, indent=2)
+
+
 def _prompt(context: dict[str, str], snapshot: Any, diff_text: str) -> str:
     meta = snapshot.meta
     facts = {
@@ -422,9 +433,9 @@ def _prompt(context: dict[str, str], snapshot: Any, diff_text: str) -> str:
         "head": meta.head_sha,
         "changed_paths": list(snapshot.changed_paths),
         "title": meta.title,
-        "body": meta.description,
-        "diff": diff_text,
-        "repository_context": context,
+        "body": _lines(meta.description),
+        "diff": _lines(diff_text),
+        "repository_context": {path: _lines(text) for path, text in context.items()},
     }
     return json.dumps(facts, ensure_ascii=False, indent=2)
 
@@ -455,7 +466,7 @@ class _DecisionReads:
     async def execute(self, name: str, args: dict[str, Any]) -> str:
         try:
             if name == "explain_pr_decisions":
-                return json.dumps(await self._explain(args), default=str)
+                return _json_lines(await self._explain(args))
             answer = await asyncio.to_thread(self._execute_sync, name, args)
             if name == "get_context" and self._context_repo(args) == self.repo:
                 self.context_read = True
@@ -480,7 +491,7 @@ class _DecisionReads:
             payload = {"error": "UnknownTool"}
         # The seat's answer is posted on the PR: it reads only what anyone may.
         shown = present(self.registry.db, json.loads(json.dumps(payload, default=str)))
-        return json.dumps(shown, default=str)
+        return _json_lines(shown)
 
     async def _explain(self, args: dict[str, Any]) -> Any:
         from mira.registry.questions import QuestionService
@@ -571,12 +582,18 @@ async def _ask(
     tools: list[dict[str, Any]],
     reads: _DecisionReads,
 ) -> dict[str, Any]:
+    reasks = 0
     try:
         for _step in range(MAX_STEPS):
             message = await llm.complete_agentic(messages, tools=tools)
             calls = message.get("tool_calls") or []
             if not calls:
-                raise _Unchecked("no_submission")
+                rejected = message.get("rejected")
+                if not rejected or reasks >= MAX_REASKS:
+                    raise _Unchecked("no_submission")
+                reasks += 1
+                messages.append({"role": "user", "content": rejected})
+                continue
             submit = _submit_call(calls)
             if submit is not None:
                 payload = _parse_json(submit.get("arguments"))

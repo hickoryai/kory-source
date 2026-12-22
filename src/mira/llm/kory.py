@@ -15,15 +15,19 @@ Public interface for later callers (indexing relink, reviews, the benchmark):
   lookup (or the submission). Invalid batch entries are not run; the message
   content names them, so the seat sees why in the next step. A reply with
   nothing usable returns no tool calls, so the engine falls back to one forced
-  review. The seat never runs
-  the tools: Mira's own executor answers ``read_file`` and ``grep_repo``.
+  review. A decision pass (``submit_decisions`` is offered) has no such
+  fallback: its unusable reply also returns ``rejected``, the text to send as
+  the next message, and keeps the session open for it. Its prompts give the
+  tools and the answer format before the messages as well as after them,
+  because a seat may show the model only the ends of a long request.
+  The seat never runs the tools: Mira's own executor answers ``read_file`` and ``grep_repo``.
 * ``kory_conversations`` (off by default) keeps one relay session per
   agentic transcript: the first step sends the whole prompt with a fresh
   ``conversation_id``, and each later step of the same transcript sends only
   the messages added since. Other calls stay one-shot. A session is closed
   (``{conversation_id, close: true}``) when the transcript submits, gives an
-  unusable reply, or its loop ends, and by ``close_conversations`` at the end
-  of a review. A kept turn is never resent: the relay closes a session whose
+  unusable reply (except in a decision pass), or its loop ends, and by
+  ``close_conversations`` at the end of a review. A kept turn is never resent: the relay closes a session whose
   prompt failed and would reopen the id empty. A seat-busy or outage failure
   reopens once with the whole transcript; any other failure raises. A session
   idle longer than ``kory_conversation_idle_seconds`` is not reused.
@@ -155,6 +159,7 @@ review_recovery_route: ContextVar[Callable[[tuple[str, ...]], str | None] | None
 _turn: ContextVar[str] = ContextVar("mira_kory_turn", default="")
 _INVALID_OUTPUT_CODES = frozenset({"kory_empty_response", "kory_bad_response"})
 _REJECTED_QUOTE_CHARS = 1_500
+_DECISION_SUBMIT = "submit_decisions"
 _tracing_ready = False
 _monotonic = time.monotonic  # tests replace it
 # The kept relay session (id, "new" | "kept") the current completion runs on.
@@ -436,16 +441,15 @@ class KoryProvider:
         return answer
 
     def _repair_prompt(self, prompt: str, rejected: str, reason: LLMError) -> str:
-        quoted = rejected.strip()[:_REJECTED_QUOTE_CHARS]
         return (
             prompt
-            + "\n\n## Your previous reply was rejected\n"
-            + f"Reason: {str(reason)[:300]}\n"
-            + "It was not a completed answer. Kory Source cannot act on a plan, a narration, "
-            + "or text around the JSON. Do not describe what you will do. Finish the task "
-            + "from the information above and reply with the final JSON object only.\n"
-            + "Rejected reply (quoted, truncated):\n"
-            + "\n".join("> " + line for line in quoted.splitlines())
+            + "\n\n"
+            + _rejected_reply(
+                rejected,
+                reason,
+                "Finish the task from the information above and reply with the final "
+                "JSON object only.",
+            )
         )
 
     async def _final_json(
@@ -871,8 +875,9 @@ class KoryProvider:
         Returns ``{"role": "assistant", "content": note, "tool_calls": calls}``.
         ``calls`` holds every valid lookup of a batch, or the one submission.
         ``note`` names batch entries that were not run, so the seat sees why in
-        the next step. A reply with nothing usable returns no tool calls. The
-        caller's loop owns step and lookup caps, tool execution, and the
+        the next step. A reply with nothing usable returns no tool calls; in a
+        decision pass it also returns ``rejected``, the message that asks again.
+        The caller's loop owns step and lookup caps, tool execution, and the
         forced-review fallback.
         """
         specs = _tool_specs(tools)
@@ -899,6 +904,20 @@ class KoryProvider:
             else:
                 raise
             logger.info("router agentic reply unusable: %s", exc)
+            if _DECISION_SUBMIT in specs:
+                # The session stays open: the seat still holds the evidence, and
+                # the next turn is short enough for it to see whole.
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [],
+                    "rejected": _rejected_reply(
+                        raw or "",
+                        exc,
+                        "Reply now with one JSON object in a form listed under Required "
+                        "output: the lookups you still need, or the final answer.",
+                    ),
+                }
             await self.end_agentic(messages)
             if not recover:
                 return {"role": "assistant", "content": "", "tool_calls": []}
@@ -987,14 +1006,12 @@ class KoryProvider:
             "Kory Source runs the tools listed below for you and returns their results in the next request.",
             "Do not use any other tools, files, or commands of your own.",
             "",
-            "## Kory Source messages",
-            *_render_messages(messages, 0),
-            "",
-            "## Tools",
         ]
-        for name, spec in specs.items():
-            parts.append(f"\n### `{name}`\n{spec.get('description') or ''}".rstrip())
-            parts.append("Arguments schema:\n" + json.dumps(spec["parameters"], sort_keys=True))
+        rendered = ["## Kory Source messages", *_render_messages(messages, 0)]
+        if _DECISION_SUBMIT in specs:
+            parts += [*_tools_section(specs), *_required_output(specs), "", *rendered]
+        else:
+            parts += [*rendered, "", *_tools_section(specs)]
         return "\n".join(parts + _required_output(specs))
 
     def _agentic_delta_prompt(self, messages: list, start: int, specs: dict[str, dict]) -> str:
@@ -1003,6 +1020,7 @@ class KoryProvider:
             "Kory Source's next messages in this review follow, continuing the numbering above.",
             "The tools and rules from the first request still apply.",
             "",
+            *([*_tools_section(specs), ""] if _DECISION_SUBMIT in specs else []),
             "## Kory Source messages",
             *_render_messages(messages, start),
         ]
@@ -1187,6 +1205,26 @@ def _render_messages(messages: list, start: int) -> list[str]:
                 f"Tool call `{call.get('id') or ''}`: "
                 + json.dumps({"tool": fn.get("name"), "arguments": _loads_args(fn)})
             )
+    return parts
+
+
+def _rejected_reply(rejected: str, reason: LLMError, ask: str) -> str:
+    quoted = rejected.strip()[:_REJECTED_QUOTE_CHARS]
+    return (
+        "## Your previous reply was rejected\n"
+        + f"Reason: {str(reason)[:300]}\n"
+        + "It was not a completed answer. Kory Source cannot act on a plan, a narration, "
+        + f"or text around the JSON. Do not describe what you will do. {ask}\n"
+        + "Rejected reply (quoted, truncated):\n"
+        + "\n".join("> " + line for line in quoted.splitlines())
+    )
+
+
+def _tools_section(specs: dict[str, dict]) -> list[str]:
+    parts = ["## Tools"]
+    for name, spec in specs.items():
+        parts.append(f"\n### `{name}`\n{spec.get('description') or ''}".rstrip())
+        parts.append("Arguments schema:\n" + json.dumps(spec["parameters"], sort_keys=True))
     return parts
 
 
