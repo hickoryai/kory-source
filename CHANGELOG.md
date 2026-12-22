@@ -8,6 +8,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A paired benchmark measures what Jev adds to decision search and conflict
+  checks.** `scripts/measure_decision_search.py --jev replay` runs the same
+  labelled synthetic inputs with Jev off and with Jev on, from saved answers and
+  with no network call. `--jev live` records answers with a key from the
+  environment. Without `--jev` the script prints what it did before. See
+  `docs/decision-search.md`.
 - **The Decisions page shows which job each decision serves.** Where a map is
   imported, the page gains a Job column, "On a job" and "Not on a job yet"
   tiles, a Job filter, and a "Where it sits on the map" block on the panel

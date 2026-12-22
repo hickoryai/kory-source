@@ -123,6 +123,46 @@ corpus and prints the reply bytes, an estimate of the tokens (bytes / 4) and
 the owner decision's rank. `--src` points it at another checkout to measure
 code before a change.
 
+### Jev off and Jev on
+
+`--jev replay` runs a second, labelled corpus twice through the same code: once
+with Jev off and once with Jev on. It prints JSON.
+
+| Input | What it holds |
+|---|---|
+| Keyword searches | Words an agent types when it knows the topic's vocabulary |
+| Paraphrase searches | The same needs, sharing fewer than two stems with the governing decision |
+| Negation searches | The answer turns on a word such as "not" or "never" |
+| Proposals | Agent decisions that contradict a person's decision, and ones that do not |
+
+The labels are written by hand from the decision text, never from a Jev answer.
+
+| Measure | Meaning |
+|---|---|
+| `recall_at_5`, `recall_at_10` | Share of searches with the governing decision in the first 5 or 10 rows |
+| `displacement` | Word matches that Jev's picks push out of the first 10 rows |
+| `gold_in_pool` | How often the labelled decision is among the 24 records Jev reads |
+| `missed_by_words_in_pool` | The same, for decisions the word match missed: the most Jev could add |
+| `blank_share` | Share of those records Jev sees only as a neutral placeholder |
+| `turns_ending_compatible` | Judged candidates that are not the labelled contradiction |
+| `jev` | Calls, timeouts and answer times |
+
+The label stands in for the judge, so no model turn is spent. The corpus holds
+38 decisions by people. Pool coverage falls as that number grows, because the
+pool stays at 24. Its blank share follows from the 6 unworded decisions in the
+corpus and does not estimate a real registry's share.
+
+Answers are saved in `tests/fixtures/jev_answers.json`, so replay and CI make no
+network call. To record the missing ones, put a key in the environment:
+
+    JEV_API_KEY=... uv run python scripts/measure_decision_search.py --jev live
+
+Live mode sends only the synthetic corpus and never writes the key. Until the
+answers are saved, the Jev-on numbers are left out. An answer slower than
+production allows counts as a timeout; `--ignore-limits` shows the result
+without that limit. A change to the corpus, the questions or the excerpt changes
+the requests, so record again after one.
+
 `tests/test_decision_read_budget.py` holds the budgets on a 20,000-decision
 synthetic corpus: a 12-word search under one second, a ticket-filtered read
 under half a second, and a read of ten ids under 0.2 seconds, including while
