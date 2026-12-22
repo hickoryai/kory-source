@@ -51,6 +51,9 @@ function queuePR(number: number, status: ActivityQueuePRModel["status"]): Activi
     last_queued_at: now - number * 60,
     wait_rounds: 0,
     avg_wait_ms: null,
+    pr_url: "",
+    author_username: "",
+    author_avatar_url: "",
     latest_review: null,
   }
 }
@@ -90,7 +93,7 @@ it("shows active PRs, keeps one row per PR, and opens an empty detail panel befo
   expect(within(waiting).getByText("0")).toBeTruthy()
   expect(within(waiting).getAllByText("—").length).toBeGreaterThan(0)
   fireEvent.click(waiting)
-  expect(screen.getByText("No completed reviews yet.")).toBeTruthy()
+  expect(screen.getByText("Waiting for its first review.")).toBeTruthy()
 })
 
 it.each([false, true])("uses all review rounds and opens the active PR when the feed includes a round: %s", async (hasFeedRound) => {
@@ -169,6 +172,40 @@ it("keeps a recently requeued PR in the time window and handles an empty detail 
   expect(tableRows()).toHaveLength(1)
   fireEvent.click(tableRows()[0])
   expect(await screen.findByText("No timeline recorded.")).toBeTruthy()
+})
+
+it("shows the author and link of a PR on its first review", async () => {
+  renderActivity([], [{
+    ...queuePR(4, "In-Flight"),
+    pr_url: "https://git.example/pr/4",
+    author_username: "dev-one",
+  }])
+
+  const row = (await screen.findByText("In-Flight")).closest("tr")!
+  expect(within(row).getByText("dev-one")).toBeTruthy()
+  fireEvent.click(row)
+  expect(screen.getByText(/First review in progress/)).toBeTruthy()
+  expect(document.querySelector('a[href="https://git.example/pr/4"]')).toBeTruthy()
+})
+
+it.each([
+  ["In-Flight", ["#1"]],
+  ["Waiting", ["#2"]],
+  ["Completed", ["#3"]],
+])("filters by status %s", async (label, expected) => {
+  renderActivity([review(3, 60_000)], [
+    queuePR(1, "In-Flight"), queuePR(2, "Waiting"), queuePR(3, "Completed"),
+  ])
+  await screen.findByRole("table")
+  const scrollIntoView = Element.prototype.scrollIntoView
+  Element.prototype.scrollIntoView = vi.fn()
+  try {
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Review status" }), { key: "ArrowDown" })
+    fireEvent.click(await screen.findByRole("option", { name: label }))
+  } finally {
+    Element.prototype.scrollIntoView = scrollIntoView
+  }
+  expect(tableRows().map((row) => within(row).getByText(/^#\d+$/).textContent)).toEqual(expected)
 })
 
 it("opens with the most recently queued PR first", async () => {

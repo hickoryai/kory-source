@@ -58,6 +58,8 @@ import { cn } from "@/lib/utils"
 import { withBase } from "@/lib/base-path"
 
 const ALL_REPOS = "__all__"
+const ALL_STATUSES = "__all__"
+const STATUSES: ActivityQueuePRModel["status"][] = ["In-Flight", "Waiting", "Completed"]
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
 const LIVE_INTERVAL_SECS = 10
 
@@ -182,9 +184,9 @@ function groupByPR(
       repo: identity.repo,
       pr_number: identity.pr_number,
       pr_title: identity.pr_title,
-      pr_url: latest?.pr_url ?? "",
-      author_username: latest?.author_username ?? "",
-      author_avatar_url: latest?.author_avatar_url ?? "",
+      pr_url: latest?.pr_url || queuedPR?.pr_url || "",
+      author_username: latest?.author_username || queuedPR?.author_username || "",
+      author_avatar_url: latest?.author_avatar_url || queuedPR?.author_avatar_url || "",
       reviewCount: summary?.review_count ?? reviews.length,
       lastReviewedAt: summary?.last_reviewed_at ?? latest?.created_at ?? null,
       status: queuedPR?.status ?? "Completed",
@@ -357,6 +359,7 @@ export function ActivityPage() {
   const [search, setSearch] = useState("")
   const [debouncedSearch, setDebouncedSearch] = useState("")
   const [repo, setRepo] = useState<string>(ALL_REPOS)
+  const [status, setStatus] = useState<string>(ALL_STATUSES)
   const [windowSel, setWindowSel] = useState<string>("any")
   const [filterTime, setFilterTime] = useState(() => Date.now() / 1000)
   const [refreshKey, setRefreshKey] = useState(0)
@@ -451,16 +454,17 @@ export function ActivityPage() {
     [events, activity?.queue_prs, activity?.review_summaries],
   )
 
-  // Recency filter on "last reviewed".
-  const windowFilteredPRs = useMemo(() => {
+  // Status filter, then recency filter on "last reviewed".
+  const filteredPRs = useMemo(() => {
+    const matching = status === ALL_STATUSES ? prs : prs.filter((g) => g.status === status)
     const win = TIME_WINDOWS.find((w) => w.value === windowSel)
-    if (!win || win.seconds === 0) return prs
+    if (!win || win.seconds === 0) return matching
     const cutoff = filterTime - win.seconds
-    return prs.filter((g) =>
+    return matching.filter((g) =>
       (g.lastReviewedAt ?? 0) >= cutoff ||
       (g.status !== "Completed" && (g.lastQueuedAt ?? 0) >= cutoff),
     )
-  }, [prs, windowSel, filterTime])
+  }, [prs, status, windowSel, filterTime])
 
   // Client-side sort over the grouped PRs. Default: most recently queued.
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir }>({
@@ -470,7 +474,7 @@ export function ActivityPage() {
 
   const sortedPRs = useMemo(() => {
     const dir = sort.dir === "asc" ? 1 : -1
-    return [...windowFilteredPRs].sort((a, b) => {
+    return [...filteredPRs].sort((a, b) => {
       const av = prSortValue(a, sort.key)
       const bv = prSortValue(b, sort.key)
       if (av === null) return bv === null ? 0 : 1
@@ -479,7 +483,7 @@ export function ActivityPage() {
       if (av > bv) return 1 * dir
       return 0
     })
-  }, [windowFilteredPRs, sort])
+  }, [filteredPRs, sort])
 
   const toggleSort = (key: SortKey) => {
     setPage(0)
@@ -587,7 +591,7 @@ export function ActivityPage() {
         </CardContent>
       </Card>
 
-      {/* Controls: search, recency filter, repo filter, refresh, live */}
+      {/* Controls: search, recency filter, status filter, repo filter, refresh, live */}
       <div className="flex shrink-0 flex-col gap-2 lg:flex-row lg:items-center">
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -614,6 +618,25 @@ export function ActivityPage() {
             {TIME_WINDOWS.map((w) => (
               <SelectItem key={w.value} value={w.value}>
                 {w.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Select value={status} onValueChange={(value) => {
+          setStatus(value)
+          setPage(0)
+        }}>
+          <SelectTrigger
+            aria-label="Review status"
+            className={cn("lg:w-40", status !== ALL_STATUSES && ACTIVE_FILTER)}
+          >
+            <SelectValue placeholder="All statuses" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={ALL_STATUSES}>All statuses</SelectItem>
+            {STATUSES.map((s) => (
+              <SelectItem key={s} value={s}>
+                {s}
               </SelectItem>
             ))}
           </SelectContent>
@@ -690,7 +713,7 @@ export function ActivityPage() {
           <div className="flex flex-1 flex-col items-center justify-center gap-2 p-12 text-center">
             <ActivityIcon className="h-8 w-8 text-muted-foreground" />
             <p className="text-sm text-muted-foreground">
-              {debouncedSearch || repo !== ALL_REPOS || windowSel !== "any"
+              {debouncedSearch || repo !== ALL_REPOS || status !== ALL_STATUSES || windowSel !== "any"
                 ? "No PRs match your filters."
                 : "Kory hasn't reviewed any PRs yet."}
             </p>
@@ -913,7 +936,9 @@ export function ActivityPage() {
             ) : (
               <p className="p-6 text-sm text-muted-foreground">
                 {selected.reviewCount === 0
-                  ? "No completed reviews yet."
+                  ? selected.status === "In-Flight"
+                    ? "First review in progress. Findings appear here when it finishes."
+                    : "Waiting for its first review."
                   : detailLoading ? "Loading timeline…" : "No timeline recorded."}
               </p>
             )}

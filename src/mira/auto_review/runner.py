@@ -395,6 +395,13 @@ async def execute_request(
         logger.info(
             "auto review snapshot request=%s seconds=%.3f", req.id, time.monotonic() - fetch_started
         )
+        # A request queued without these details gets them when it is picked up.
+        store.record_pull(
+            (req.platform, req.owner, req.repo, req.pr_number),
+            url=snapshot.meta.url,
+            author=snapshot.meta.author,
+            avatar_url=snapshot.meta.author_avatar_url,
+        )
         fresh = store.get(req.id)
         if fresh is None or fresh.state != "running" or fresh.lease_owner != req.lease_owner:
             return

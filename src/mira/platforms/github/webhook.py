@@ -526,6 +526,13 @@ def _auto_review_status(payload: dict[str, Any], loop: asyncio.AbstractEventLoop
         )
         inserted_any = inserted_any or inserted
     if inserted_any:
+        author = pr.get("user") or {}
+        store.record_pull(
+            ("github", owner, repo, number),
+            url=str(pr.get("html_url") or ""),
+            author=str(author.get("login") or ""),
+            avatar_url=str(author.get("avatar_url") or ""),
+        )
         loop.call_soon_threadsafe(wake_executor)
         logger.info("auto review queued %s/%s#%s %s", owner, repo, number, head_sha)
     return "processing"

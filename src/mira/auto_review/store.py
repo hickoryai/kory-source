@@ -50,6 +50,9 @@ class QueueActivity:
     last_queued_at: float
     wait_rounds: int
     avg_wait_ms: float | None
+    pr_url: str = ""
+    author: str = ""
+    author_avatar_url: str = ""
 
 
 # Standalone decision judgments have no pull request or kept conversation.
@@ -176,6 +179,16 @@ CREATE TABLE IF NOT EXISTS auto_review_work (
 );
 CREATE INDEX IF NOT EXISTS auto_review_work_request_idx
     ON auto_review_work (request_id, state);
+CREATE TABLE IF NOT EXISTS auto_review_pulls (
+    platform TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    author_avatar_url TEXT NOT NULL DEFAULT '',
+    UNIQUE (platform, owner, repo, pr_number)
+);
 CREATE TABLE IF NOT EXISTS auto_review_workers (
     id TEXT PRIMARY KEY,
     seen_at DOUBLE PRECISION NOT NULL
@@ -588,6 +601,22 @@ class AutoReviewStore:
             )
             return [((p, o, r, n), title, state) for p, o, r, n, title, state in cur.fetchall()]
 
+    def record_pull(self, key: ReviewPRKey, *, url: str, author: str, avatar_url: str) -> None:
+        """Keep who opened a pull request and its link, so Activity can show them
+        before the first review finishes."""
+        if not url and not author:
+            return
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO auto_review_pulls "
+                "(platform, owner, repo, pr_number, url, author, author_avatar_url) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (platform, owner, repo, pr_number) DO UPDATE SET "
+                "url = excluded.url, author = excluded.author, "
+                "author_avatar_url = excluded.author_avatar_url",
+                (*key, url, author, avatar_url),
+            )
+
     def queue_activity(self, keys: list[ReviewPRKey]) -> dict[ReviewPRKey, QueueActivity]:
         """Summarize all known rounds for the requested PRs using the unique key prefix."""
         activity = {}
@@ -615,7 +644,14 @@ class AutoReviewStore:
                     "GROUP BY platform, owner, repo, pr_number",
                     tuple(params),
                 )
-                for p, o, r, n, running, queued, last, count, avg in cur.fetchall():
+                rounds = cur.fetchall()
+                cur.execute(
+                    "SELECT platform, owner, repo, pr_number, url, author, author_avatar_url "  # noqa: S608
+                    f"FROM auto_review_pulls WHERE {where}",
+                    tuple(params),
+                )
+                pulls = {(p, o, r, n): pull for p, o, r, n, *pull in cur.fetchall()}
+                for p, o, r, n, running, queued, last, count, avg in rounds:
                     status: ReviewStatus = (
                         "In-Flight" if running else "Waiting" if queued else "Completed"
                     )
@@ -624,6 +660,7 @@ class AutoReviewStore:
                         float(last),
                         int(count),
                         float(avg) * 1000 if avg is not None else None,
+                        *pulls.get((p, o, r, n), ()),
                     )
         return activity
 
