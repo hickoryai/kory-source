@@ -8,6 +8,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **MCP clients get decision and work guidance from the server.** `initialize`
+  and the tool descriptions explain the workflow, so a client needs no
+  repository file or hook. A repository-scoped `get_context` answer adds
+  `guidance`: usable operations, ticket integration and review coverage, each
+  `unknown` when it cannot be checked. Existing fields are unchanged.
+  `get_context` by ticket now finds work held only in Kory Source. `put_work`
+  marks a repeated create with `existing: true`, returns the stored work when
+  two creates race, and refuses an `id` and `ticket` that name different work.
+  `link_work` no longer names a parent the caller may not see. See
+  `docs/mcp-standalone.md`.
 - **The Decisions page shows which job each decision serves.** Where a map is
   imported, the page gains a Job column, "On a job" and "Not on a job yet"
   tiles, a Job filter, and a "Where it sits on the map" block on the panel

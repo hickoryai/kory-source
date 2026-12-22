@@ -290,6 +290,8 @@ def audit_context(root: Path) -> list[tuple[str, str]]:
         "ui/mira/public/kory-green.svg",
     }
     decision_review_assets = {
+        "src/mira/registry/decision_review/v1/approval.md",
+        "src/mira/registry/decision_review/v1/mcp.md",
         "src/mira/registry/decision_review/v1/review.md",
         "src/mira/registry/decision_review/v1/decisions-summary.mjs",
     }

@@ -190,6 +190,35 @@ mcp_credential_command:
 The project's `.mcp.json` names the server `kory-source` with
 `"type": "http"` and the `/mcp` URL, and no headers.
 
+## Working from the tools alone
+
+A client needs no repository file or hook. The `initialize` answer carries the
+workflow, and each tool's description opens with when to use it. Both come from
+the versioned package the automatic reviewer uses
+(`src/mira/registry/decision_review/`).
+
+A `get_context` answer for a repository, or for a ticket whose work names one,
+also has `guidance`:
+
+| Field | Meaning |
+|-------|---------|
+| `package` | The package version, such as `v1`. |
+| `repo` | The repository the guidance is for. |
+| `operations` | The tools for this workflow that the caller can use here, each with when to use it. |
+| `ticket_integration` | `linear` once a Linear import has run, `none` when no team is set up, or `unknown`. |
+| `review_coverage` | `active` when the GitHub App is installed on the repository and reviews are not paused, `inactive` when it is being uninstalled or reviews are paused, or `unknown`. |
+
+`unknown` also covers a caller who may not read that setup. Coverage reads the
+stored installation; it does not prove that a review worker is running. Neither
+field limits what a caller may do: work needs no GitHub App and no Linear. An
+answer that would pass the size limit drops `guidance` first.
+
+`put_work` with a `ticket` creates work, and the ticket key becomes its id.
+Repeating it returns the stored work with `existing: true` and changes nothing.
+Update work by `id`. If a write's outcome is unclear, read the record back.
+A ticket key names one work item in the whole registry. If the caller may not
+see that item, the call answers as if it does not exist and writes nothing.
+
 ## Transport
 
 Agent keys and tokens travel over HTTPS. Plain HTTP is accepted only to

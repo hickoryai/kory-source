@@ -596,7 +596,7 @@ def work_counts(
 async def create_work(body: WorkBody, request: Request) -> dict:
     fields = body.model_dump(exclude_none=True)
     try:
-        return await _reg().put_work(fields, _actor(request))
+        return await _reg().put_work(fields, _actor(request), _access(request))
     except RegistryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
