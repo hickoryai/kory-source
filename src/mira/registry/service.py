@@ -35,7 +35,7 @@ from typing import Any, TypeVar
 
 from mira.exceptions import LLMError
 from mira.registry import access as _access
-from mira.registry import decision_evidence, jev, plain_text
+from mira.registry import decision_evidence, jev, jev_records, plain_text
 from mira.registry import search_rank as _search_rank
 from mira.registry import search_words as _search_words
 from mira.registry import split as _split
@@ -271,7 +271,7 @@ class _JevScreen:
         room = MAX_CANDIDATES - len(self.ranked)
         taken = {r["id"] for r in self.ranked}
         added = [self.pool[oid] for oid in flagged if oid in self.pool and oid not in taken]
-        added = added[:room]
+        added = [{**r, "found_by": "jev"} for r in added[:room]]
         if not added:
             return self.ranked, self.remainder
         ranked = [*self.ranked, *added]
@@ -2169,7 +2169,17 @@ class Registry:
         ranked, remainder, screen = self._lexical_conflict_candidates(obj, access)
         if screen is None:
             return ranked, remainder
-        return screen.merge(jev.rank(*screen.request))
+        call = jev.Call("conflict")
+        flagged = jev.rank(*screen.request, call=call)
+        return self._merge_screen(obj, screen, flagged, call)
+
+    def _merge_screen(
+        self, obj: dict, screen: _JevScreen, flagged: list[str], call: jev.Call
+    ) -> tuple[list[dict], int]:
+        merged, remainder = screen.merge(flagged)
+        added = [r["id"] for r in merged[len(screen.ranked) :]]
+        jev_records.conflict(self, call, obj["id"], added)
+        return merged, remainder
 
     async def _conflict_candidates_async(
         self, obj: dict, access: Any, db_call: Callable[..., Any]
@@ -2182,7 +2192,10 @@ class Registry:
         ranked, remainder, screen = await db_call(self._lexical_conflict_candidates, obj, access)
         if screen is None:
             return ranked, remainder
-        return screen.merge(await jev.rank_async(*screen.request))
+        call = jev.Call("conflict")
+        token, state, instruction, public, budget = screen.request
+        flagged = await jev.rank_async(token, state, instruction, public, budget, call)
+        return self._merge_screen(obj, screen, flagged, call)
 
     def _lexical_conflict_candidates(
         self, obj: dict, access: Any = _UNFILTERED, screen_jev: bool = True
@@ -2194,6 +2207,7 @@ class Registry:
         remaining slots next, ranked by word overlap, so an agent record that
         contradicts a person is judged even with no anchor or concept. Legacy
         org rules take any slots still free, also ranked by word overlap.
+        Each candidate's ``found_by`` names the step that found it.
         """
         legacy_live = f"{_LIVE} AND {_LEGACY_ONLY}"
         own = self.anchors(obj["id"])
@@ -2208,7 +2222,7 @@ class Registry:
 
         ranked: list[dict] = []
         seen = {obj["id"]}
-        for group in (anchor_ids, concept_ids):
+        for found_by, group in (("anchor", anchor_ids), ("concept", concept_ids)):
             batch = []
             for oid in group:
                 if oid in seen:
@@ -2220,7 +2234,7 @@ class Registry:
                     if access is _UNFILTERED
                     else self._select_visible(access, where, (oid,))
                 )
-                batch += cand
+                batch += [{**c, "found_by": found_by} for c in cand]
             ranked += sorted(batch, key=_candidate_rank)
         remainder = max(0, len(ranked) - MAX_CANDIDATES)
         ranked = ranked[:MAX_CANDIDATES]
@@ -2230,7 +2244,7 @@ class Registry:
         )
         remainder += dropped
         seen.update(c["id"] for c in humans)
-        ranked += humans
+        ranked += [{**c, "found_by": "word"} for c in humans]
         if len(ranked) < MAX_CANDIDATES:
             org = [
                 c for c in self._select(f"scope = 'org' AND {legacy_live}") if c["id"] not in seen
@@ -2242,7 +2256,8 @@ class Registry:
                 )
             )
             org = [c for c in org if mine & _words(f"{c['title']} {c['summary']} {c['body']}")]
-            ranked += org[: MAX_CANDIDATES - len(ranked)]
+            free = MAX_CANDIDATES - len(ranked)
+            ranked += [{**c, "found_by": "org_rule"} for c in org[:free]]
         if not screen_jev:
             return ranked, remainder, None
         screen = self._jev_screen(obj, access, ranked, remainder, seen, bool(_index_words(mine)))
@@ -2581,6 +2596,7 @@ class Registry:
                         },
                     }
                 )
+                jev_records.judged(self, object_id, cand, verdict["relation"])
                 outcome = "ok"
             except ServerJudgeDisabled:
                 reason = outcome = "disabled"
@@ -4949,7 +4965,7 @@ class Registry:
                     pool = dict(list(pool.items())[: jev.POOL_SIZE])
                     public = _wording.public_records(self.db, list(pool.values()))
                     if public:
-                        return jev.SearchPool(public)
+                        return jev.SearchPool(public, candidates)
 
         promoted = reused
         if promoted:

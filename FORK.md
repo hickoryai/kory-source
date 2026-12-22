@@ -251,6 +251,8 @@ until the background recheck screens for additional matches. Otherwise
 the write follows the usual path. Flagged human decisions only fill slots that
 nothing else uses, so no existing candidate is displaced, and the existing
 judge decides them. If scoring fails, the original candidate order applies.
+Each call is recorded as ids, counts, scores and timings; see
+`docs/decision-search.md`.
 
 Keep the runtime index directory private and persistent. The server stores
 the key in an owner-only file at `$MIRA_INDEX_DIR/.jev-key` (default

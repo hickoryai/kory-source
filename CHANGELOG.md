@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Every Jev call is recorded, with what it changed.** Kory Source keeps each
+  call's outcome, latency and counts, the word-match ids, the ids only Jev
+  added, and how each judged conflict candidate was found. A search that Jev
+  added to returns the ids in `jev_promoted`. Records hold ids, counts, scores
+  and timings only, and are written in the background.
+  `python -m mira.registry.jev_report` joins them to later reads and conflict
+  answers. Migration 031 adds three tables. With Jev off or unreachable, every
+  answer is unchanged. See `docs/decision-search.md`.
 - **The Decisions page shows which job each decision serves.** Where a map is
   imported, the page gains a Job column, "On a job" and "Not on a job yet"
   tiles, a Job filter, and a "Where it sits on the map" block on the panel

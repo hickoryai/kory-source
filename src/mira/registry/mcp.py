@@ -36,6 +36,7 @@ from mira.registry import (
     agent_network,
     compact_results,
     jev,
+    jev_records,
     mcp_limits,
     process_map_place,
     process_map_tools,
@@ -749,6 +750,8 @@ def _decision_search(
     if isinstance(ranked, jev.SearchPool):
         return ranked
     result, next_offset, view, offsets, promoted = ranked
+    if promoted:
+        result["jev_promoted"] = promoted
     result["next_cursor"] = (
         _encode_cursor(next_offset, filters_hash, view, promoted)
         if next_offset is not None
@@ -812,7 +815,8 @@ async def _bounded_read(
 async def _bounded_decision_search(
     reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
 ) -> _DecisionPage:
-    deadline = time.monotonic() + SEARCH_SECONDS
+    began = time.monotonic()
+    deadline = began + SEARCH_SECONDS
     token = ""
     picks: list[str] | None = None
 
@@ -859,10 +863,16 @@ async def _bounded_decision_search(
         # The worker has returned its connection and released its search slot.
         started = time.monotonic()
         budget = min(jev.SEARCH_SECONDS, deadline - started)
-        scores = await jev.rank_async(token, str(args["query"]), jev.SEARCH, page.public, budget)
+        call, word_ids = jev.Call("search"), page.word_ids
+        scores = await jev.rank_async(
+            token, str(args["query"]), jev.SEARCH, page.public, budget, call
+        )
         picks = scores[: jev.MAX_PROMOTED]
         deadline += time.monotonic() - started
-        page = await load()
+        try:
+            page = await load()
+        finally:
+            jev_records.search(reg, actor, call, word_ids, picks, began)
     assert isinstance(page, _DecisionPage)
     return page
 
@@ -895,6 +905,7 @@ async def _bounded_id_read(reg: Any, args: dict, actor: Actor, access: Any) -> _
         timeout=DecisionReadTimeout,
     )
     assert isinstance(presented, _Presented)
+    jev_records.read(reg, actor, args["ids"])
     return presented
 
 
@@ -1327,9 +1338,12 @@ def _decision_page_reply(msg_id: Any, page: _DecisionPage, limit: int) -> dict:
 
     # Start with the actual empty envelopes, including the request ID. A trimmed
     # page's URL-safe cursor adds its length once to each copy of the payload.
+    kept_keys = {k: payload[k] for k in ("jev_promoted",) if k in payload}
     full_base = len(JSONResponse(_tool_success(msg_id, {**payload, "items": []})).body)
     trimmed_base = len(
-        JSONResponse(_tool_success(msg_id, {"items": [], "has_more": True, "next_cursor": ""})).body
+        JSONResponse(
+            _tool_success(msg_id, {"items": [], "has_more": True, "next_cursor": "", **kept_keys})
+        ).body
     )
     item_bytes = 0
     kept = 1  # Let the common size check reject a single record that cannot fit.
@@ -1348,7 +1362,9 @@ def _decision_page_reply(msg_id: Any, page: _DecisionPage, limit: int) -> dict:
             next_cursor = page.cursor(page.offsets[count])
             if trimmed_base + 2 * len(next_cursor) + item_bytes <= limit:
                 kept, cursor = count, next_cursor
-    return _tool_success(msg_id, {"items": items[:kept], "has_more": True, "next_cursor": cursor})
+    return _tool_success(
+        msg_id, {"items": items[:kept], "has_more": True, "next_cursor": cursor, **kept_keys}
+    )
 
 
 def _text(value: Any) -> str:
