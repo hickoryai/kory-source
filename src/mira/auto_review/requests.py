@@ -115,3 +115,47 @@ async def from_mcp(args: dict, access: Any) -> dict:
         delivery=json.dumps(["mcp", access.principal, token]),
         expected_head_sha=expected,
     )
+
+
+MAX_STATUS_PULL_REQUESTS = 100
+
+
+async def status_from_mcp(args: dict, access: Any) -> dict:
+    """Where the review of each pull request stands. Reads stored records only."""
+    from mira.registry.access import AccessDenied, current_policy
+
+    repo = args.get("repo")
+    numbers = args.get("pr_numbers")
+    if not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        raise RequestError("Expected owner/name.")
+    if (
+        not isinstance(numbers, list)
+        or not 1 <= len(numbers) <= MAX_STATUS_PULL_REQUESTS
+        or any(type(number) is not int or not 1 <= number < 2**31 for number in numbers)
+    ):
+        raise RequestError(
+            f"Expected 1 to {MAX_STATUS_PULL_REQUESTS} positive pull request numbers."
+        )
+    policy = current_policy()
+    if not policy or not access.can_read(policy.corpus_id) or not policy.admits_repository(repo):
+        raise AccessDenied()
+    # The policy matches names without case. Reviews are stored under its spelling.
+    name = next((n for _, n in policy.repositories if n.lower() == repo.lower()), repo)
+
+    def read() -> list[dict[str, Any]]:
+        from mira.auto_review.status import review_statuses
+        from mira.registry.required_decisions import disposition_store
+
+        store = disposition_store()
+        if store is None:
+            raise RequestError("Review status is unavailable.")
+        owner, slug = name.split("/")
+        return [s.as_dict() for s in review_statuses(store, owner, slug, numbers).values()]
+
+    try:
+        return {"repo": name, "pull_requests": await asyncio.to_thread(read)}
+    except RequestError:
+        raise
+    except Exception as exc:
+        logger.exception("Could not read review status of %s", name)
+        raise RequestError("Review status is unavailable. Please try again.") from exc

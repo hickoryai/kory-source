@@ -595,6 +595,7 @@ def _tool_cases(w) -> dict[str, list[dict]]:
             {"question": "release cycle", "repo": REPO, "paths": ["src/app.py"]}
         ],
         "request_review": [{"repo": REPO, "pr_number": 7}],
+        "get_review_status": [{"repo": REPO, "pr_numbers": [7]}],
         "explain_pr_decisions": [{"repo": REPO, "pr_number": 7}],
         "resolve_conflict": [{"id": b, "choice": "defer"}],
         "session_conflicts": [{"session": "sess-1"}],

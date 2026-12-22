@@ -967,6 +967,20 @@ class IndexStore(_StoreSharedMixin):
         )
         return combine_review_round_stats(rows)
 
+    def review_counts(self, pr_numbers: list[int]) -> list[tuple[int, int, int, int, float]]:
+        """``(pr, blockers, warnings, duration_ms, created_at)`` of each review of these PRs."""
+        if not pr_numbers:
+            return []
+        placeholders = ", ".join("?" for _ in pr_numbers)
+        return [
+            tuple(row)
+            for row in self._conn.execute(
+                "SELECT pr_number, blockers, warnings, duration_ms, created_at "  # noqa: S608
+                f"FROM review_events WHERE pr_number IN ({placeholders})",
+                pr_numbers,
+            )
+        ]
+
     def list_review_events_for_pr(self, pr_number: int) -> list[ReviewEvent]:
         rows = self._conn.execute(
             "SELECT id, pr_number, pr_title, pr_url, author, comments_posted, blockers, warnings, "

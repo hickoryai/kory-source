@@ -6,6 +6,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Agents can see where a review stands.** The read-only MCP tool
+  `get_review_status` takes a repository and up to 100 pull requests. It
+  returns each one's state, reviewer roles, start time, attempt, reason, next
+  step, and Blocker and Warning counts.
+
 ### Changed
 
 - **Review and wait times read in whole minutes.** Activity, its detail panel
