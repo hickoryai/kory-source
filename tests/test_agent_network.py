@@ -25,7 +25,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from mira.dashboard.auth import SESSION_COOKIE, AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase
-from mira.registry import agent_network, agent_stream, mcp, set_registry
+from mira.registry import agent_network, agent_stream, auth, mcp, set_registry
 from mira.registry.agent_network import (
     SESSION_TTL_SECONDS,
     AgentNetwork,
@@ -2798,6 +2798,24 @@ def test_verified_workstation_token_that_expires_after_authentication_returns_rp
         }
         for request in batch
     ]
+
+
+def test_verified_workstation_clock_checks_report_the_invalid_time_window(
+    workstation_messaging, monkeypatch
+):
+    now = int(time.time())
+    monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: now))
+    # The signature verifier normally rejects future and expired JWTs first.
+    # Exercise the scoped verifier's own check at its clock boundary.
+    claims = jwt.decode(
+        workstation_messaging(iat=now, exp=now + 300),
+        options={"verify_signature": False},
+    )
+    assert auth._verified_workstation_actor(claims).verified_workstation
+    with pytest.raises(AuthError, match="verified workstation token is not yet valid"):
+        auth._verified_workstation_actor({**claims, "iat": now + 1, "exp": now + 301})
+    with pytest.raises(AuthError, match="verified workstation token has expired"):
+        auth._verified_workstation_actor({**claims, "iat": now - 300, "exp": now})
 
 
 def test_verified_workstation_stream_requires_fresh_credentials(source, workstation_messaging):

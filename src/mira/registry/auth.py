@@ -233,14 +233,13 @@ def _verified_workstation_actor(claims: dict) -> Actor:
     if claims["kind"] != "agent" or claims["verified_workstation"] is not True:
         raise AuthError("token must represent a verified workstation agent")
     issued, expires = claims["iat"], claims["exp"]
-    now = int(time.time())
-    if (
-        type(issued) is not int
-        or type(expires) is not int
-        or not issued <= now < expires
-        or not 0 < expires - issued <= 300
-    ):
+    if type(issued) is not int or type(expires) is not int or not 0 < expires - issued <= 300:
         raise AuthError("verified workstation token lifetime must be at most five minutes")
+    now = int(time.time())
+    if issued > now:
+        raise AuthError("verified workstation token is not yet valid")
+    if now >= expires:
+        raise AuthError("verified workstation token has expired")
     for name in ("sub", "model", "owner", "session", "client"):
         if name not in claims:
             continue
