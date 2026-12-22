@@ -3035,3 +3035,249 @@ def test_provider_outage_follows_catch_all_explicit_cause() -> None:
     # Nested catch-alls still reach the outage at the bottom.
     middle = raised(RouterTransportError("mid", kind="router_failed"), outage, "cause")
     assert _provider_outage(raised(LLMError("kory_failed", detail="outer"), middle, "cause"))
+
+
+@pytest.fixture
+def requested_reviews(db, monkeypatch):
+    from mira.auto_review import runner
+    from mira.registry import access, mcp
+
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
+    db.register_repo("example", "project", installation_id=42)
+    reader = SimpleNamespace(get_pull=AsyncMock(return_value=_frozen(HEAD).meta))
+    executor = runner.AutoReviewExecutor(_store(db), AsyncMock(return_value=reader))
+    monkeypatch.setattr(runner, "_executor", executor)
+    monkeypatch.setattr("mira.registry.get_registry", lambda: object())
+    monkeypatch.setattr(
+        mcp,
+        "context_for_actor",
+        lambda _: access.AccessContext("member", "read", frozenset({"team"})),
+    )
+    policy = SimpleNamespace(
+        corpus_id="team", admits_repository=lambda repo: repo == "example/project"
+    )
+    monkeypatch.setattr(access, "current_policy", lambda: policy)
+    return executor, reader
+
+
+async def _request_tool(**args):
+    from mira.registry import mcp
+    from mira.registry.model import Actor
+
+    message = {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+            "name": "request_review",
+            "arguments": {"repo": "example/project", "pr_number": 7, **args},
+        },
+    }
+    reply = await mcp.handle_message(message, Actor("agent", "member"))
+    return reply["result"]
+
+
+@pytest.mark.usefixtures("clean_decision_review")
+async def test_explicit_review_concurrency_after_final_and_redelivery(
+    requested_reviews, monkeypatch
+):
+    executor, _ = requested_reviews
+    store = executor.store
+    fields = {
+        "platform": "github",
+        "owner": "example",
+        "repo": "project",
+        "pr_number": 7,
+        "head_sha": HEAD,
+        "base_sha": BASE,
+        "installation_id": 42,
+        "role": "gate",
+    }
+    old, _ = store.enqueue(**fields)
+    store.claim_next("test", lease_seconds=60, deadline_seconds=60)
+    assert store.begin_post(old.id)
+    assert store.mark_posted(old.id, 987, confidence=5)
+    replies = await asyncio.gather(*(_request_tool(idempotency_key=str(i)) for i in range(4)))
+    results = [r["structuredContent"] for r in replies]
+    assert sum(r["created"] for r in results) == 1
+    job = store.claim_next("test", lease_seconds=60, deadline_seconds=60)
+    assert {r["request_id"] for r in results} == {job.id}
+    assert job.id != old.id
+    assert store.get(old.id).posted_review_id == "987"
+    assert not store.enqueue(**fields, unless_final=True)[1]
+    provider = _FlakyProvider([])
+    posted = []
+
+    async def publish(info, rendered):
+        posted.append(rendered)
+        provider.last_review_id = 988
+        return []
+
+    provider.post_review = publish
+    await _execute(store, job, monkeypatch, provider)
+    assert store.get(job.id).posted_review_id == "988", store.get(job.id).error_message
+    assert job.id in provider.find_calls[0]
+    assert provider.find_calls[0] in posted[0].body
+    assert provider.find_calls[0] in posted[0].body_with_all_findings
+    later = (await _request_tool())["structuredContent"]
+    assert later["created"] and later["request_id"] != job.id
+    duplicate = (await _request_tool(idempotency_key="0"))["structuredContent"]
+    assert not duplicate["created"] and duplicate["request_id"] == job.id
+    assert duplicate["status"] == "posted"
+
+
+@pytest.mark.parametrize("command", ["review", "re-review"])
+async def test_github_command_and_mcp_share_current_review(requested_reviews, monkeypatch, command):
+    from mira.platforms.github import webhook
+
+    executor, reader = requested_reviews
+    provider = AsyncMock()
+    monkeypatch.setattr(webhook, "create_provider", lambda *_: provider)
+    allowed = AsyncMock(return_value=False)
+    monkeypatch.setattr(webhook, "is_command_allowed", allowed)
+    auth = AsyncMock()
+    auth.get_bot_identity.return_value = "kory-source[bot]"
+    payload = {
+        "repository": {"owner": {"login": "example"}, "name": "project"},
+        "installation": {"id": 42},
+        "issue": {"number": 7, "pull_request": {}},
+        "comment": {
+            "id": 123,
+            "body": "@kory-source " + command,
+            "user": {"login": "member", "id": 3},
+        },
+    }
+    await webhook.handle_comment(payload, auth, "kory-source")
+    reader.get_pull.assert_not_called()
+    allowed.return_value = True
+    await webhook.handle_comment(payload, auth, "kory-source")
+    provider.acknowledge_review.assert_awaited_once_with("example", "project", 7, 123)
+    joined = (await _request_tool())["structuredContent"]
+    assert not joined["created"]
+    store = executor.store
+    job = store.claim_next("test", lease_seconds=60, deadline_seconds=60)
+    assert job.id == joined["request_id"]
+    store.mark_skipped(job.id, "review_failed", "invalid output")
+    await webhook.handle_comment(payload, auth, "kory-source")
+    assert store.claim_next("test", lease_seconds=60, deadline_seconds=60) is None
+    replacement = (await _request_tool())["structuredContent"]
+    assert replacement["created"] and replacement["request_id"] != job.id
+    assert store.get(job.id).state == "skipped"
+    reader.get_pull.return_value = replace(_frozen(HEAD).meta, state="closed")
+    payload["comment"]["id"] += 1
+    await webhook.handle_comment(payload, auth, "kory-source")
+    provider.post_comment.assert_awaited_once()
+
+
+async def test_explicit_review_refusals(requested_reviews, monkeypatch):
+    from mira.auto_review.config import set_paused
+    from mira.registry import access, mcp
+
+    executor, reader = requested_reviews
+    assert (await _request_tool(repo="other/project"))["isError"]
+    set_paused(executor.store._db, True)
+    assert (await _request_tool())["isError"]
+    reader.get_pull.assert_not_called()
+    set_paused(executor.store._db, False)
+    assert (await _request_tool(expected_head_sha=HEAD_NEXT))["isError"]
+    reader.get_pull.return_value = replace(_frozen(HEAD).meta, state="closed")
+    assert (await _request_tool())["isError"]
+    monkeypatch.setattr(mcp, "context_for_actor", lambda _: access.DENIED)
+    assert (await _request_tool())["isError"]
+    assert executor.store.claim_next("test", lease_seconds=60, deadline_seconds=60) is None
+
+
+async def test_request_rejects_moved_head_and_installation(requested_reviews):
+    from mira.auto_review.requests import RequestError, request_review
+    from mira.auto_review.runner import capture
+
+    executor, reader = requested_reviews
+    with pytest.raises(RequestError, match="installation"):
+        await request_review("example/project", 7, delivery="comment", installation_id=999)
+    reader.get_pull.assert_not_called()
+    await request_review("example/project", 7, delivery="comment", installation_id=42)
+    job = executor.store.claim_next("test", lease_seconds=60, deadline_seconds=60)
+    reader.get_pull.return_value = _frozen(HEAD_NEXT).meta
+    with pytest.raises(SnapshotError, match="head changed"):
+        await capture(reader, job)
+
+
+def test_previous_head_role_schema_retains_posted_review(db, monkeypatch):
+    from mira.auto_review.store import SCHEMA
+
+    if db._backend != "sqlite":
+        pytest.skip("SQLite table rebuild")
+    legacy = SCHEMA.replace("    archive_id TEXT NOT NULL DEFAULT '',\n", "").replace(
+        "role, archive_id)", "role)"
+    )
+    db._sqlite_conn.executescript(legacy)
+    db._sqlite_conn.execute(
+        "INSERT INTO auto_review_requests (id, platform, owner, repo, pr_number, head_sha, role,"
+        "state, posted_review_id, created_at, updated_at) VALUES "
+        "('old', 'github', 'example', 'project', 7, ?, 'gate', 'posted', '42', 1, 1)",
+        (HEAD,),
+    )
+    db._sqlite_conn.commit()
+
+    def interrupt_rebuild(self, cur):
+        cur.execute("ALTER TABLE auto_review_requests RENAME TO auto_review_requests_old")
+        raise RuntimeError("interrupted migration")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(AutoReviewStore, "_rebuild_sqlite_requests", interrupt_rebuild)
+        with pytest.raises(RuntimeError, match="interrupted migration"):
+            _store(db)
+    assert db._sqlite_conn.execute("SELECT id FROM auto_review_requests").fetchone()[0] == "old"
+    store = _store(db)
+    row, created = store.request_review(
+        owner="example",
+        repo="project",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        title="example",
+        delivery_key="first",
+        role="gate",
+        skill="review-gate",
+    )
+    assert created and row.id != "old"
+    assert _store(db).get("old").posted_review_id == "42"
+    assert len(store.list_for_head("example", "project", 7, HEAD)) == 2
+
+
+def test_failed_manual_review_keeps_automatic_post_suppression(db):
+    store = _store(db)
+    old = _running(store)
+    assert store.begin_post(old.id)
+    assert store.mark_posted(old.id, 741, confidence=3)
+    row, created = store.request_review(
+        owner=old.owner,
+        repo=old.repo,
+        pr_number=old.pr_number,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        title="example",
+        delivery_key="after-post",
+        role=old.role,
+        skill=old.skill,
+    )
+    assert created
+    job = store.claim_next("test", lease_seconds=60, deadline_seconds=60)
+    assert job.id == row.id
+    assert store.mark_skipped(job.id, "provider_error", "transient")
+    assert not _revive(store)[1]
+    assert store.get(old.id).posted_review_id == "741"
+
+
+def test_automatic_revival_still_verifies_uncertain_post(db):
+    store = _store(db)
+    old = _running(store)
+    assert store.begin_post(old.id)
+    assert store.interrupt_expired(now=time.time() + 3600) == 1
+    job = store.claim_next("test", lease_seconds=60, deadline_seconds=60)
+    assert job.verify_pending_post
+    assert store.mark_skipped(job.id, "post_transient_failed", "transient")
+    row, created = _revive(store)
+    assert created and row.verify_pending_post

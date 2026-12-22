@@ -1255,6 +1255,7 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "link_work",
         "put_evidence",
         "ask_source_question",
+        "request_review",
         "explain_pr_decisions",
         "register_agent_session",
         "renew_agent_session",

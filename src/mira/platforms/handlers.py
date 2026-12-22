@@ -30,7 +30,7 @@ from mira.review_text import any_ci_config, is_ci_config_path, strip_check_statu
 
 logger = logging.getLogger(__name__)
 
-_REVIEW_KEYWORDS = {"review", "review this", "review this pr"}
+_REVIEW_KEYWORDS = {"review", "re-review", "review this", "review this pr"}
 
 _REJECT_KEYWORDS = {"reject", "dismiss", "resolve", "ignore"}
 

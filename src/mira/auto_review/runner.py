@@ -285,6 +285,8 @@ def build_trial_engine(provider: ReadOnlySnapshotProvider, transport: Callable[.
 async def capture(reader: SnapshotReader, req: AutoReviewRequest) -> FrozenSnapshot:
     """Freeze the sha from the webhook, even if the PR has moved since."""
     meta = await reader.get_pull(req.pr_number)
+    if req.id.startswith("ar_manual_") and (meta.state != "open" or meta.head_sha != req.head_sha):
+        raise SnapshotError("stale_request", "Pull request closed or head changed.")
     if meta.head_sha != req.head_sha or (req.base_sha and meta.base_sha != req.base_sha):
         meta = replace(
             meta,
@@ -491,6 +493,11 @@ async def execute_request(
                     store.mark_skipped(req.id, "paused", "auto review was paused before posting")
                     return
                 meta = await reader.get_pull(req.pr_number)
+                if req.id.startswith("ar_manual_") and (
+                    meta.state != "open" or meta.head_sha != req.head_sha
+                ):
+                    store.supersede_running(req)
+                    return
                 if meta.head_sha != snapshot.meta.head_sha:
                     latest = await reader.freeze(meta)
                     store.enqueue(

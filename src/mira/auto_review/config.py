@@ -26,6 +26,7 @@ GENERIC_WORKER_HOST = "the workstation with the logged-in router account pool"
 # The request stays unpinned. The router selects the seat from the skill line.
 DEFAULT_ROLE = "opinion"
 ROLE_SKILL = {"opinion": "review-opinion", "gate": "review-gate"}
+PRIMARY_REVIEW = ("gate", ROLE_SKILL["gate"])
 # Stored pass ID for the later extra opinion.
 GROK_OPINION_PASS = "review-grok"
 CALL_TIMEOUT_SECONDS = 1800
@@ -150,10 +151,9 @@ def ownership(db: Any, owner: str, repo: str, installation_id: int) -> str | Non
 
 def jobs_for(has_posted: bool) -> list[tuple[str, str]]:
     """Role and stored pass ID for each review of one head."""
-    gate = ("gate", ROLE_SKILL["gate"])
     if has_posted:
-        return [gate, ("opinion", GROK_OPINION_PASS)]
-    return [("opinion", ROLE_SKILL["opinion"]), gate]
+        return [PRIMARY_REVIEW, ("opinion", GROK_OPINION_PASS)]
+    return [("opinion", ROLE_SKILL["opinion"]), PRIMARY_REVIEW]
 
 
 def skill_line(

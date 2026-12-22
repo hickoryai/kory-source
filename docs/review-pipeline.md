@@ -12,6 +12,24 @@ route. A rule added there applies to every review.
 | Review API (`review_api/runner.py`) | `ReviewEngine.review_snapshot` | Returns JSON; nothing is posted. It runs `finish_review` |
 | `mira review --stdin` | `ReviewEngine.review_diff` | Prints. It runs `finish_review` |
 
+## Request a fresh review
+
+On an open GitHub pull request, comment `@kory-source review` or
+`@kory-source re-review`. With the review executor enabled, an eyes reaction
+acknowledges a request. The bot replies if it cannot queue the review.
+The usual review command permissions apply. With the executor disabled,
+the commands use the existing interactive reviewer.
+
+MCP callers with access to the repository can use `request_review` with
+`repo` (for example, `example/project`) and `pr_number`. This requires an
+installed GitHub App and a running review executor. Pass `expected_head_sha`
+to reject a changed head and reuse an `idempotency_key` when retrying a call.
+The result includes `request_id`, `head_sha`, `status` and `created`.
+Concurrent requests for the same head share a run. A new request after
+completion starts a fresh run, even after a 5/5 review. Earlier reviews
+remain on GitHub. Check the submitted review and commit on GitHub to
+confirm publication.
+
 ## Diagnosing a skipped automatic review
 
 Find the automatic-review request for the pull request's head SHA. Use its

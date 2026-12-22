@@ -340,6 +340,14 @@ async def post_if_current(
     # Rendered once: the posted body and the stored confidence come from it.
     rendered = render_secondary_review(result, head_sha, role, routing, diff_text)
     marker = _review_marker(head_sha, role, result.required_check_incomplete)
+    if request_id.startswith("ar_manual_"):
+        # Recovery can adopt only a post from this run, even on an unchanged head.
+        marker = f"<!-- review-request:{request_id} -->"
+        rendered = replace(
+            rendered,
+            body=f"{rendered.body}\n\n{marker}",
+            body_with_all_findings=f"{rendered.body_with_all_findings}\n\n{marker}",
+        )
     if not store.begin_post(
         request_id,
         result_json=dump_result(result),
