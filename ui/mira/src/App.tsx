@@ -105,11 +105,6 @@ function AppShell() {
 
     const checkInitial = async () => {
       try {
-        // Sync DB with GitHub installations (catches missed webhooks)
-        await api.syncRepos().catch(() => {})
-
-        if (cancelled) return
-
         // Show install popup if there are pending repos that haven't been
         // explicitly skipped. `Skip for now` sets index_mode='none' but leaves
         // status='pending' — without the second clause the modal would re-fire

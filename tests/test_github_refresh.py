@@ -1,0 +1,267 @@
+"""Installation recovery and isolation of GitHub scans from interactive requests."""
+
+import asyncio
+import threading
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from mira.dashboard import api
+from mira.dashboard.routers.admin import get_setup_status
+from mira.platforms.github import refresh, webhook
+from mira.platforms.github.auth import GitHubAppAuth
+from mira.registry import Actor, install, mcp, set_registry
+from mira.registry.db import RegistryDB
+from mira.registry.service import Registry
+from tests.server_db import BACKENDS, app_database
+
+
+@pytest.fixture(params=BACKENDS)
+def db(request, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    with app_database(request.param, "") as database:
+        monkeypatch.setattr(api, "_app_db", database)
+        yield database
+
+
+@pytest.fixture
+def auth():
+    auth = AsyncMock()
+    auth.list_installations.return_value = [{"id": 1}]
+    auth.list_installation_repos.return_value = [
+        {"full_name": "example/code", "private": False, "default_branch": "trunk"}
+    ]
+    return auth
+
+
+@pytest.mark.asyncio
+async def test_periodic_recovery_and_restart(db, auth, monkeypatch):
+    clock = [1_800_000_000]
+    monkeypatch.setattr(refresh, "time", MagicMock(time=lambda: clock[0]))
+    fetcher = AsyncMock()
+    fetcher.repo_tree.return_value = ["example.py"]
+    monkeypatch.setattr(webhook, "make_fetcher", lambda *a: fetcher)
+    monkeypatch.setattr(webhook, "_queue_initial_index", MagicMock())
+    for _ in range(3):
+        assert get_setup_status()["repo_count"] == 0
+    auth.list_installations.assert_not_called()
+    await webhook.backfill_missing_indexes(auth, startup=False)
+    await asyncio.gather(*refresh._tasks)
+    assert get_setup_status()["repo_count"] == 1
+    assert db.get_repo("example", "code").file_count_estimate == 1
+    assert await refresh.discover(auth, True) is None
+    auth.list_installations.assert_awaited_once()
+    clock[0] += refresh.interval()
+    await refresh.discover(auth, True)
+    await refresh.drain(auth)
+    fetcher.repo_tree.assert_awaited_once_with("example", "code", "trunk")
+    auth.list_installation_repos.return_value[0]["default_branch"] = "next"
+    await refresh.discover(auth, False)
+    fetcher.repo_tree.side_effect = RuntimeError("failed tree")
+    await refresh.drain(auth)
+    assert db.get_repo("example", "code").file_count_estimate == 1
+    fetcher.repo_tree.side_effect = None
+    fetcher.repo_tree.return_value = []
+    clock[0] += refresh.interval()
+    await refresh.drain(auth)
+    await refresh.drain(auth)
+    assert db.get_repo("example", "code").file_count_estimate == 0
+    assert fetcher.repo_tree.await_count == 3
+    monkeypatch.setattr(refresh, "_rules", lambda: "updated")
+    await refresh.discover(auth, False)
+    await refresh.drain(auth)
+    assert fetcher.repo_tree.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_incomplete_snapshot_never_prunes_and_uninstall_survives(db, auth):
+    db.register_repo("example", "old", 1)
+    auth.list_installations.return_value.append({"id": 2})
+    auth.list_installation_repos.side_effect = [
+        auth.list_installation_repos.return_value,
+        OSError(),
+    ]
+    with pytest.raises(OSError):
+        await refresh.discover(auth, False)
+    assert db.get_repo("example", "old")
+    assert not db.get_repo("example", "code")
+    await refresh.remove_event(1, "example", [])
+    auth.list_installations.return_value.pop()
+    auth.list_installation_repos.side_effect = None
+    await refresh.discover(auth, False)
+    assert db.get_repo("example", "old").private
+    assert db.list_pending_uninstalls() == [(1, "example")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repos", [False, True])
+async def test_broken_second_page_is_an_error(monkeypatch, repos):
+    auth = GitHubAppAuth("1", "unused")
+    monkeypatch.setattr(auth, "_generate_jwt", lambda: "unused")
+    monkeypatch.setattr(auth, "get_installation_token", AsyncMock(return_value="unused"))
+    page = (
+        {"total_count": 2, "repositories": [{"full_name": "example/code"}]}
+        if repos
+        else [{"id": 1}]
+    )
+    req = httpx.Request("GET", "https://example.invalid")
+    get = AsyncMock(
+        side_effect=[
+            httpx.Response(
+                200,
+                request=req,
+                json=page,
+                headers={"link": '<https://example.invalid/next>; rel="next"'},
+            ),
+            httpx.Response(503, request=req),
+        ]
+    )
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    with pytest.raises(httpx.HTTPStatusError):
+        await (auth.list_installation_repos(1) if repos else auth.list_installations())
+    assert get.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_reads_finish_during_scan_and_newer_change_wins(db, auth, tmp_path, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    loop_thread = threading.get_ident()
+    branches = []
+
+    async def tree(owner, repo, branch):
+        assert threading.get_ident() != loop_thread
+        branches.append(branch)
+        if branch == "trunk":
+            started.set()
+            assert release.wait(8)
+            return ["first.py"]
+        return ["first.py", "second.py"]
+
+    fetcher = MagicMock(repo_tree=tree)
+    monkeypatch.setattr(webhook, "make_fetcher", lambda *a: fetcher)
+    reg = Registry(RegistryDB(path=str(tmp_path / "registry.db")), judge=None)
+    set_registry(reg)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def user(request, call_next):
+        request.state.user = type("User", (), {"username": "reader", "is_admin": True})()
+        return await call_next(request)
+
+    install(app)
+    actor = Actor("agent", "example-agent", "example-model")
+    work = await reg.put_work({"ticket": "EX-1", "title": "Example", "scope": "org"}, actor)
+    await refresh.run_worker(refresh.discover, auth, True)
+    scan = asyncio.create_task(refresh.run_worker(refresh.drain, auth, pool=refresh._counts))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        # Simulate another replica checking the same database.
+        await refresh.drain(auth)
+        assert branches == ["trunk"]
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            paths = ["work", "work-counts", "objects?kind=decision", "decision-counts", "anchors"]
+            async with asyncio.timeout(3):
+                *responses, context = await asyncio.gather(
+                    *(client.get("/api/registry/" + path) for path in paths),
+                    mcp.call_tool("get_context", {"work_id": work["id"]}, actor),
+                )
+            assert all(response.status_code == 200 for response in responses)
+            assert context and not scan.done()
+        auth.list_installation_repos.return_value[0]["default_branch"] = "next"
+        await refresh.run_worker(refresh.discover, auth, False)
+    finally:
+        release.set()
+        await scan
+        set_registry(None)
+        reg.db.close()
+    assert branches == ["trunk", "next"]
+    assert db.get_repo("example", "code").file_count_estimate == 2
+
+
+def test_simultaneous_control_reads_keep_disabled_repos_hidden(db):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mira.core.repository_control import RepositoryKey
+
+    key = RepositoryKey("github", "example", "private")
+    with db.repository_transaction() as execute:
+        db.write_repository_control(execute, key, False, 1)
+
+    def read():
+        for _ in range(100):
+            assert key in db.disabled_repository_keys()
+
+    with ThreadPoolExecutor(8) as pool:
+        tasks = [pool.submit(read) for _ in range(8)]
+        for task in tasks:
+            task.result(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_periodic_check_recovers_missed_uninstall_only_once(db, auth, monkeypatch):
+    from unittest.mock import patch
+
+    monkeypatch.setattr(webhook, "_queue_initial_index", MagicMock())
+    monkeypatch.setattr(refresh, "wake_counts", MagicMock())
+    clock = [1_800_000_000]
+    monkeypatch.setattr(refresh, "time", MagicMock(time=lambda: clock[0]))
+
+    async def advance(seconds):
+        assert seconds == 900
+        clock[0] += seconds
+        if auth.list_installations.await_count == 1:
+            auth.list_installations.return_value = []
+        elif auth.list_installations.await_count == 2:
+            assert db.list_pending_uninstalls() == [(1, "example")]
+            db.remove_pending_uninstall(1)
+        else:
+            raise asyncio.CancelledError
+
+    monkeypatch.delenv("MIRA_GITHUB_SYNC_SECONDS", raising=False)
+    with (
+        patch.object(
+            refresh,
+            "asyncio",
+            MagicMock(sleep=advance, get_running_loop=asyncio.get_running_loop, run=asyncio.run),
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await refresh.sync_installations(auth, webhook.backfill_missing_indexes)
+    assert not db.list_pending_uninstalls()
+    assert db.get_repo("example", "code").private
+
+
+@pytest.mark.asyncio
+async def test_batched_filter_matches_original_globs():
+    import os
+    from fnmatch import fnmatch
+
+    from mira.core.file_types import is_indexable_path
+    from mira.index.indexer import _SKIP_PATTERNS, indexable_paths
+
+    paths = [f"src/{i}/module.py" for i in range(512)]
+    paths += [
+        "a/b/ignore.py",
+        "a/sub/generated.py",
+        "src/a.ts",
+        "src/v1.js",
+        "logo.png",
+        "pkg/node_modules/main.js",
+        "vendor/config.json",
+        "foo.min.js",
+        "a/b/Dockerfile",
+    ]
+    exclusions = ["ignore.py", "*/sub/*", "src/[ab].ts", "v?.js", "src/1*/*"]
+    expected = [
+        p
+        for p in paths
+        if is_indexable_path(os.path.basename(p))
+        and not any(
+            fnmatch(p, pat) or fnmatch(os.path.basename(p), pat)
+            for pat in _SKIP_PATTERNS + exclusions
+        )
+    ]
+    assert await indexable_paths(paths, exclusions) == expected

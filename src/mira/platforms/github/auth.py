@@ -147,15 +147,11 @@ class GitHubAppAuth:
         async with httpx.AsyncClient() as client:
             while url:
                 resp = await client.get(url, headers=headers)
-                if resp.status_code != 200:
-                    logger.warning(
-                        "Failed to list installations (HTTP %d): %s",
-                        resp.status_code,
-                        resp.text,
-                    )
-                    break
-                installations.extend(resp.json())
-                # Follow pagination Link header
+                resp.raise_for_status()
+                page = resp.json()
+                if not isinstance(page, list):
+                    raise WebhookError("Invalid installation page")
+                installations.extend(page)
                 url = _parse_next_link(resp.headers.get("link", ""))
 
         return installations
@@ -168,22 +164,26 @@ class GitHubAppAuth:
             "Accept": "application/vnd.github+json",
         }
         repos: list[dict[str, object]] = []
+        total = None
         url: str | None = f"{_GITHUB_API_URL}/installation/repositories?per_page=100"
 
         async with httpx.AsyncClient() as client:
             while url:
                 resp = await client.get(url, headers=headers)
-                if resp.status_code != 200:
-                    logger.warning(
-                        "Failed to list repos for installation %d (HTTP %d)",
-                        installation_id,
-                        resp.status_code,
-                    )
-                    break
+                resp.raise_for_status()
                 data = resp.json()
-                repos.extend(data.get("repositories", []))
+                page = data["repositories"]
+                if not isinstance(page, list):
+                    raise WebhookError("Invalid repository page")
+                repos.extend(page)
+                if total is None:
+                    total = data["total_count"]
+                if total != data["total_count"]:
+                    raise WebhookError("Repository inventory changed while paging")
                 url = _parse_next_link(resp.headers.get("link", ""))
 
+        if total != len(repos) or len({r["full_name"] for r in repos}) != total:
+            raise WebhookError("Incomplete repository inventory")
         return repos
 
 

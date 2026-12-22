@@ -156,25 +156,18 @@ def seat_transport(
     """Park one relay body, including conversation id and close, until answered."""
     from mira.llm.kory import RouterTransportError
 
-    async def db_call(method, *args, **kwargs):
-        # Standalone calls run inline with a decision write. A busy queue DB
-        # must not prevent that write's deadline or stall the HTTP event loop.
-        if not request_id:
-            return await asyncio.to_thread(method, *args, **kwargs)
-        return method(*args, **kwargs)
-
     async def transport(request: dict[str, Any]) -> dict[str, Any]:
         body = request.get("body") or {}
         close = bool(body.get("close"))
         timeout = int(body.get("timeout_seconds") or request.get("timeout") or CALL_TIMEOUT_SECONDS)
         if not request_id and not close:
-            late = await db_call(
+            late = await asyncio.to_thread(
                 store.take_late_answer, str(body.get("prompt") or ""), str(body.get("model") or "")
             )
             if late is not None:
                 logger.info("auto review seat call work=%s reused a late answer", late.id)
                 return _answered_payload(late)
-        create = db_call(
+        create = asyncio.to_thread(
             store.create_work,
             request_id,
             prompt="" if close else str(body.get("prompt") or ""),
@@ -184,30 +177,33 @@ def seat_transport(
             close=close,
             priority=str(body.get("priority") or "review"),
         )
-        if request_id:
-            work_id = await create
-        else:
-            # A DB thread can finish inserting after the write deadline. That
-            # call stays open like any abandoned standalone call (see below).
-            inserting = asyncio.ensure_future(create)
-            inserting.add_done_callback(_log_insert_failure)
+        # A thread can finish inserting after cancellation. Standalone answers
+        # remain reusable, but a cancelled review must not leave a new seat open.
+        inserting = asyncio.create_task(create)
+        inserting.add_done_callback(_log_insert_failure)
+        try:
             work_id = await asyncio.shield(inserting)
+        except asyncio.CancelledError:
+            if request_id:
+                work_id = await inserting
+                await asyncio.to_thread(store.expire_work, work_id)
+            raise
         started = time.monotonic()
         try:
             while True:
                 if request_id:
-                    parent = store.get(request_id)
+                    parent = await asyncio.to_thread(store.get, request_id)
                     if parent is None or parent.state != "running":
-                        store.expire_work(work_id)
+                        await asyncio.to_thread(store.expire_work, work_id)
                         raise RouterTransportError(
                             "auto review is no longer running", kind="router_failed"
                         )
-                work = await db_call(store.get_work, work_id)
+                work = await asyncio.to_thread(store.get_work, work_id)
                 if work is None or work.state == "expired":
                     raise RouterTransportError("work item expired", kind="router_failed")
                 if work.state == "answered":
                     if not request_id:
-                        await db_call(store.delete_standalone_work, work_id)
+                        await asyncio.to_thread(store.delete_standalone_work, work_id)
                     return _answered_payload(work)
                 if work.state == "failed":
                     logger.info(
@@ -222,7 +218,9 @@ def seat_transport(
                         kind=work.error_code or "router_failed",
                         body={"actual_model": work.actual_model},
                     )
-                if time.time() > work.deadline_at and await db_call(store.time_out_work, work_id):
+                if time.time() > work.deadline_at and await asyncio.to_thread(
+                    store.time_out_work, work_id
+                ):
                     raise RouterTransportError("no answer before the work deadline", kind="timeout")
                 await asyncio.sleep(WORK_POLL_SECONDS)
         except asyncio.CancelledError:
@@ -230,7 +228,7 @@ def seat_transport(
             # call stays open until its own deadline so a slow worker's answer
             # is kept for ``take_late_answer`` instead of refused with 409.
             if request_id:
-                store.expire_work(work_id)
+                await asyncio.to_thread(store.expire_work, work_id)
             raise
         finally:
             logger.info(
@@ -817,7 +815,9 @@ class AutoReviewExecutor:
         self._next_sweep = 0.0
 
     async def start(self) -> None:
-        interrupted = self.store.interrupt_expired(grace_seconds=ROLLOUT_GRACE_SECONDS)
+        interrupted = await asyncio.to_thread(
+            self.store.interrupt_expired, grace_seconds=ROLLOUT_GRACE_SECONDS
+        )
         if interrupted:
             logger.warning("auto review: requeued %d head(s) with a lapsed lease", interrupted)
         self._loop_task = asyncio.create_task(self._loop())
@@ -839,7 +839,9 @@ class AutoReviewExecutor:
     async def _loop(self) -> None:
         while not self._stopping:
             try:
-                self.store.interrupt_expired(grace_seconds=ROLLOUT_GRACE_SECONDS)
+                await asyncio.to_thread(
+                    self.store.interrupt_expired, grace_seconds=ROLLOUT_GRACE_SECONDS
+                )
                 # Every claimable head starts now. Reviews have no concurrency cap.
                 while True:
                     job = self.store.claim_next(
@@ -896,7 +898,9 @@ class AutoReviewExecutor:
         async def heartbeat() -> None:
             while True:
                 await asyncio.sleep(max(1.0, LEASE_SECONDS / 3))
-                if not self.store.heartbeat(job.id, self.worker_id, LEASE_SECONDS):
+                if not await asyncio.to_thread(
+                    self.store.heartbeat, job.id, self.worker_id, LEASE_SECONDS
+                ):
                     return
 
         pulse = asyncio.create_task(heartbeat())
@@ -971,7 +975,7 @@ async def start_auto_review(app_auth: Any) -> None:
     from mira.dashboard.api import _app_db
 
     _app_auth = app_auth
-    store = AutoReviewStore(_app_db)
+    store = await asyncio.to_thread(AutoReviewStore, _app_db)
     if not flag_on():
         logger.info("%s is unset; secondary reviewer is off", "KORY_SOURCE_AUTO_REVIEW")
         return

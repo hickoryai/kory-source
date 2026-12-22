@@ -745,6 +745,16 @@ def _decision_search(
     return _DecisionPage(result, offsets, filters_hash, view, full, grouped, promoted=promoted)
 
 
+def _timed_read(submitted: float, fn, *args, **kwargs):
+    datadog.record_wait("mira.mcp.executor_wait", submitted)
+    return fn(*args, **kwargs)
+
+
+def _reader_call(reg, fn, *args, **kwargs):
+    with reg.work_reader() as reader:
+        return fn(reader, *args, **kwargs)
+
+
 async def _bounded_read(
     work: Callable[[], Any],
     *,
@@ -757,6 +767,7 @@ async def _bounded_read(
 ) -> Any:
     """Run ``work`` on ``executor`` under ``slots``, answering by ``deadline``."""
     started = time.monotonic()
+    admitted_at = time.time()
     admission_deadline = min(deadline, started + admission_seconds)
     while not slots.acquire(blocking=False):
         remaining = admission_deadline - time.monotonic()
@@ -768,7 +779,8 @@ async def _bounded_read(
         if time.monotonic() >= admission_deadline:
             raise RegistryError(busy)
     try:
-        future = executor.submit(copy_context().run, work)
+        datadog.record_wait("mira.mcp.admission_wait", admitted_at)
+        future = executor.submit(copy_context().run, _timed_read, time.time(), work)
     except BaseException:
         slots.release()
         raise
@@ -996,7 +1008,15 @@ async def _call_tool(
             # These paths return dicts. The standard MCP reply presents them
             # to the viewer; ranked pages are presented on their read connection.
             return await asyncio.to_thread(
-                _decision_search, reg, args, actor, access, grouped=grouped
+                _timed_read,
+                time.time(),
+                _reader_call,
+                reg,
+                _decision_search,
+                args,
+                actor,
+                access,
+                grouped=grouped,
             )
         return await _bounded_decision_search(reg, args, actor, access, grouped=grouped)
     if name == "get_pair_comparisons":
@@ -1010,7 +1030,9 @@ async def _call_tool(
             )
         )
     if name == "get_decision_chain":
-        return await asyncio.to_thread(reg.chain, args["id"], access)
+        return await asyncio.to_thread(
+            _reader_call, reg, lambda reader: reader.chain(args["id"], access)
+        )
     if name == "link_anchor":
         anchor = {k: v for k, v in args.items() if k != "id"}
         return await asyncio.to_thread(
@@ -1019,9 +1041,18 @@ async def _call_tool(
     if name == "get_context":
         if args.get("work_id") or args.get("ticket"):
             return await asyncio.to_thread(
-                _work_context, reg, args, access, actor, present_work=present_work
+                _timed_read,
+                time.time(),
+                _work_context,
+                reg,
+                args,
+                access,
+                actor,
+                present_work=present_work,
             )
-        return await asyncio.to_thread(_context, reg, args, access)
+        return await asyncio.to_thread(
+            _timed_read, time.time(), _reader_call, reg, _context, args, access
+        )
     if name == "resolve_conflict":
         return await asyncio.to_thread(
             functools.partial(
@@ -1068,12 +1099,13 @@ def _present(payload: dict, actor: Actor) -> dict:
     reg = get_registry()
     if reg is None:
         return payload
-    return _present_for(reg, payload, actor)
+    return _reader_call(reg, _present_for, payload, actor)
 
 
 def _present_for(reg: Any, payload: dict, actor: Actor) -> dict:
     shown = present(reg.db, json.loads(json.dumps(payload, default=str)), viewer_for_actor(actor))
-    return _with_agent_names(reg, shown, actor)
+    with datadog.span("mira.mcp.attribution"):
+        return _with_agent_names(reg, shown, actor)
 
 
 def _with_agent_names(reg: Any, payload: Any, actor: Actor) -> Any:
@@ -1183,7 +1215,9 @@ async def _call_tool_reply(
         from mira.registry import freshness, get_registry
 
         payload.update(
-            await asyncio.to_thread(freshness.for_context, get_registry(), context_for_actor(actor))
+            await asyncio.to_thread(
+                _reader_call, get_registry(), freshness.for_context, context_for_actor(actor)
+            )
         )
     if name != "list_missing_plain_summaries" and name not in _TEXT_CHECK_TOOLS:
         payload = await asyncio.to_thread(_present, payload, actor)
@@ -1322,7 +1356,8 @@ async def _bounded_tool_reply(
     with tool_memory.measured(name) as measured:
         limit = mcp_limits.max_response_bytes()
         reply = await _call_tool_reply(msg_id, name, params, actor, claims, limit)
-        size = len(JSONResponse(reply).body)
+        with datadog.span("mira.mcp.serialize"):
+            size = len(JSONResponse(reply).body)
         if size > limit:
             logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
             reply = _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))

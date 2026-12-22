@@ -31,6 +31,15 @@ _RULE_SOURCE_NUMBERS = frozenset(
 )
 
 _REPOSITORY_CONTROLS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS github_file_counts (
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    wanted TEXT NOT NULL,
+    completed TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL,
+    lease_until DOUBLE PRECISION NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner, repo)
+);
 CREATE TABLE IF NOT EXISTS repository_controls (
     platform TEXT NOT NULL,
     owner TEXT NOT NULL,
@@ -648,6 +657,28 @@ class AppDatabase:
 
         self._ensure_default_admin()
 
+    @contextmanager
+    def worker_connection(self) -> Iterator[AppDatabase]:
+        """Use an independent connection without rerunning migrations or seeding users."""
+        from copy import copy
+
+        if self._backend == "sqlite" and self._sqlite_path == ":memory:":
+            yield self
+            return
+        worker = copy(self)
+        worker._pg_lock = threading.Lock()
+        worker._sqlite_lock = threading.Lock()
+        worker._repository_lock = threading.RLock()
+        if self._backend == "sqlite":
+            worker._sqlite_conn = sqlite3.connect(self._sqlite_path)
+            worker._sqlite_conn.execute("PRAGMA foreign_keys=ON")
+        else:
+            worker._pg_conn = None  # _live_pg_conn connects lazily
+        try:
+            yield worker
+        finally:
+            worker.close()
+
     def _init_sqlite(self, url: str) -> None:
         self._backend = "sqlite"
         if url.startswith("sqlite:///"):
@@ -661,7 +692,9 @@ class AppDatabase:
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._sqlite_path = db_path
-        self._sqlite_conn = sqlite3.connect(db_path, check_same_thread=False)
+        # Python 3.12+ can reuse a cached statement across simultaneous cursors
+        # on this shared connection, returning empty tuples for control reads.
+        self._sqlite_conn = sqlite3.connect(db_path, check_same_thread=False, cached_statements=0)
         self._sqlite_conn.execute("PRAGMA journal_mode=WAL")
         self._sqlite_conn.execute("PRAGMA foreign_keys=ON")
         self._sqlite_conn.executescript(_SQLITE_SCHEMA + _REPOSITORY_CONTROLS_SCHEMA)
@@ -1471,6 +1504,8 @@ class AppDatabase:
     def _remove_repos(execute: Callable, where: str, values: tuple) -> int:
         rows = execute(f"SELECT platform, owner, repo FROM repos WHERE {where}", values).fetchall()
         for platform, owner, repo in rows:
+            if platform == "github":
+                execute("DELETE FROM github_file_counts WHERE owner=? AND repo=?", (owner, repo))
             key = RepositoryKey(platform, owner, repo)
             execute(
                 "INSERT INTO repository_controls (platform, owner, repo) VALUES (?, ?, ?) "

@@ -136,7 +136,9 @@ class GitHubRepoFetcher:
                 raise EmptyRepoError(owner, repo)
             resp.raise_for_status()
             data = resp.json()
-        return [item["path"] for item in data.get("tree", []) if item.get("type") == "blob"]
+        if data.get("truncated"):
+            raise ValueError("Incomplete GitHub tree")
+        return [item["path"] for item in data["tree"] if item.get("type") == "blob"]
 
     async def file_content(
         self, owner: str, repo: str, path: str, ref: str, semaphore=None

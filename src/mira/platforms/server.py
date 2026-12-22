@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 from mira.base_path import base_path_from_env, install_base_path
 from mira.platforms.github.auth import GitHubAppAuth
+from mira.platforms.github.refresh import sync_installations
 from mira.platforms.github.webhook import (
     _verify_signature,
     backfill_missing_indexes,
@@ -63,16 +64,10 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Backfill is a GitHub-installation concept; skip it on GitLab-only.
         backfill_task = (
-            asyncio.create_task(backfill_missing_indexes(app_auth))
+            asyncio.create_task(sync_installations(app_auth, backfill_missing_indexes))
             if app_auth is not None
             else None
         )
-        if backfill_task is not None:
-            backfill_task.add_done_callback(
-                lambda t: (
-                    logger.warning("Backfill failed: %s", t.exception()) if t.exception() else None
-                )
-            )
 
         # GitLab's equivalent: discover the projects the token can access and
         # register them so they're in the dashboard ready to index up front.
@@ -132,6 +127,8 @@ def create_app(
             registry_task.cancel()
         if backfill_task is not None and not backfill_task.done():
             backfill_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await backfill_task
         if forgejo_auth is not None and not fj_task.done():
             fj_task.cancel()
         if not vuln_task.done():

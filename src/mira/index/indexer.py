@@ -7,9 +7,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Callable
-from fnmatch import fnmatch
+from fnmatch import translate
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -126,22 +128,32 @@ def _build_batches(file_pairs: list[tuple[str, str]]) -> list[list[tuple[str, st
     return batches
 
 
-def _should_index(path: str, exclude_patterns: list[str] | None = None) -> bool:
-    """Check if a file path should be indexed.
+@lru_cache(maxsize=16)
+def _skip_matcher(exclusions: tuple[str, ...]) -> re.Pattern[str]:
+    """Compile once per configuration, with the same normalization as fnmatch."""
+    return re.compile(
+        "|".join(translate(os.path.normcase(p)) for p in (*_SKIP_PATTERNS, *exclusions))
+    )
 
-    ``exclude_patterns`` are the user's ``filter.exclude_patterns`` globs; they
-    layer on top of the built-in skip list so indexing honours the same
-    exclusions as review (e.g. committed vendor dirs that bloat indexing cost).
-    """
+
+def _should_index(path: str, exclude_patterns: list[str] | None = None) -> bool:
+    """Match both full paths and basenames against built-in and configured globs."""
     filename = os.path.basename(path)
-    for pattern in _SKIP_PATTERNS:
-        if fnmatch(path, pattern) or fnmatch(filename, pattern):
-            return False
-    if exclude_patterns:
-        for pattern in exclude_patterns:
-            if fnmatch(path, pattern) or fnmatch(filename, pattern):
-                return False
-    return is_indexable_path(filename)
+    if not is_indexable_path(filename):
+        return False
+    skip = _skip_matcher(tuple(exclude_patterns or ()))
+    return not (skip.match(os.path.normcase(path)) or skip.match(os.path.normcase(filename)))
+
+
+async def indexable_paths(paths: list[str], exclusions: list[str]) -> list[str]:
+    """Give interactive threads the GIL between small batches of filename checks."""
+    selected: list[str] = []
+    for start in range(0, len(paths), 128):
+        if start:
+            # A zero-delay asyncio yield only switches tasks on the scan loop.
+            await asyncio.sleep(0.001)
+        selected.extend(p for p in paths[start : start + 128] if _should_index(p, exclusions))
+    return selected
 
 
 def _content_hash(content: str) -> str:
@@ -494,7 +506,7 @@ async def index_repo(
 
     # Fetch repo tree
     tree_paths = await fetcher.repo_tree(owner, repo, branch)
-    indexable = [p for p in tree_paths if _should_index(p, config.filter.exclude_patterns)]
+    indexable = await indexable_paths(tree_paths, config.filter.exclude_patterns)
     logger.info(
         "Found %d indexable files in %s/%s (out of %d total)",
         len(indexable),
@@ -1062,7 +1074,7 @@ async def index_diff(
         return 0
 
     # Filter to indexable files
-    to_index = [p for p in changed_paths if _should_index(p, config.filter.exclude_patterns)]
+    to_index = await indexable_paths(changed_paths, config.filter.exclude_patterns)
     if not to_index:
         _finish_index(store, owner, repo, head, checkout, 0)
         return 0
