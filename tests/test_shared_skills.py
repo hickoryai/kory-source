@@ -468,7 +468,9 @@ class Ship:
             capture_output=True,
             text=True,
             cwd=self.repo,
-            env=_env(self.tmp, self.bin, GH_STATE=str(self.state_file), **env),
+            # macOS tools create ~/Library, so HOME is not the folder checked below.
+            env=_env(self.bin, self.bin, GH_STATE=str(self.state_file), **env)
+            | {"TMPDIR": str(self.tmp)},
             timeout=60,
         )
         assert not list(self.tmp.iterdir()), "scratch folders must not stay behind"
