@@ -1,5 +1,6 @@
 """Exercise the dispatcher with registered workstations and read-only evidence fixtures."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from dataclasses import replace
@@ -104,6 +105,23 @@ def dispatch(net, evidence, *boxes):
         ),
         evidence,
     )
+
+
+def configure(monkeypatch, *boxes, **settings):
+    """Set complete runtime configuration, then apply or remove individual settings."""
+    values = {
+        "LINEAR_ORGANIZATION": ORGANIZATION,
+        "REPOSITORIES": json.dumps({REPO: TEAM}),
+        "WORKSTATIONS": ",".join(box["workstation_id"] for box in boxes),
+        "DISABLED": None,
+        "ENABLED": None,
+        **settings,
+    }
+    for name, value in values.items():
+        if value is None:
+            monkeypatch.delenv(f"KORY_SOURCE_TICKET_{name}", raising=False)
+        else:
+            monkeypatch.setenv(f"KORY_SOURCE_TICKET_{name}", value)
 
 
 def queue(service, number=1, *, legacy=False):
@@ -630,6 +648,162 @@ def test_recovery_dedup_freshness_revocation_and_canonical_ship(network):
     evidence.pull_state["merge_commit_sha"] = SHA
     service.reconcile()
     assert service.detail("session-1") == {"status": "shipped", "pr": PR, "stall_reason": ""}
+
+
+@pytest.mark.parametrize(
+    ("disabled", "legacy", "runs"),
+    [
+        (None, None, True),
+        ("0", None, True),
+        (None, "1", True),
+        ("0", "1", True),
+        ("1", None, False),
+        ("1", "1", False),
+        ("1", "0", False),
+        (None, "0", False),
+        ("0", "0", False),
+        # Unexpected values stop dispatch, whichever setting carries them.
+        ("", None, False),
+        ("false", None, False),
+        ("true", None, False),
+        (" 0", None, False),
+        (None, "", False),
+        (None, "true", False),
+        ("0", "yes", False),
+    ],
+)
+def test_dispatch_runs_unless_a_setting_stops_it(monkeypatch, disabled, legacy, runs):
+    configure(monkeypatch, DISABLED=disabled, ENABLED=legacy)
+    assert DispatchConfig.from_env().enabled is runs
+
+
+@pytest.mark.parametrize("missing", ["LINEAR_ORGANIZATION", "REPOSITORIES", "WORKSTATIONS"])
+def test_default_on_still_needs_complete_configuration(network, monkeypatch, missing):
+    net, _ = network
+    box = connect(net)
+    configure(monkeypatch, box)
+    assert TicketDispatch(net, DispatchConfig.from_env(), Evidence()).enabled()
+    configure(monkeypatch, box, **{missing: None})
+    service = TicketDispatch(net, DispatchConfig.from_env(), Evidence())
+    assert not service.enabled()
+    assert queue(service) == {"status": "disabled"}
+
+
+def test_default_on_still_needs_owner_authorization(network, monkeypatch):
+    net, _ = network
+    box = connect(net)
+    configure(monkeypatch, box)
+    service = TicketDispatch(net, DispatchConfig.from_env(), Evidence())
+    row = queue(service)
+    assert services_offers(service, box) == [[]]
+    with pytest.raises(StartRefused):
+        service.claim(row["id"], box["workstation_id"])
+    authorize(service, box)
+    assert service.claim(row["id"], box["workstation_id"])["launch_allowed"]
+
+
+def test_dispatch_resumes_only_after_every_stop_clears(network, monkeypatch, tmp_path):
+    net, url = network
+    box = connect(net)
+    stops = {"DISABLED": "1", "ENABLED": "0"}
+    configure(monkeypatch, box, **stops)
+    assert TicketDispatch(net, DispatchConfig.from_env(), Evidence()).switch(True) == {
+        "paused": True,
+        "enabled": False,
+    }
+
+    # A new process on the same database keeps the pause, even with both settings clear.
+    with closing(RegistryDB(url=url, path=str(tmp_path / "registry.db"))) as db:
+        reopened = AgentNetwork(db, clock=net.clock, members=net.members)
+
+        def service():
+            return TicketDispatch(reopened, DispatchConfig.from_env(), Evidence())
+
+        for legacy in (None, "1"):
+            configure(monkeypatch, box, ENABLED=legacy)
+            assert queue(service()) == {"status": "disabled"}
+        # Clearing the pause leaves either setting able to stop dispatch.
+        for name, value in stops.items():
+            configure(monkeypatch, box, **{name: value})
+            assert service().switch(False) == {"paused": False, "enabled": False}
+            assert queue(service()) == {"status": "disabled"}
+        configure(monkeypatch, box)
+        assert queue(service())["status"] == "queued"
+
+
+def test_http_kill_switch_stops_new_work_and_keeps_reconciliation(tmp_path, monkeypatch):
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", SECRET_A)
+    source = build_source(tmp_path, monkeypatch, "ticket-kill-switch", SECRET_A)
+    set_registry(source.reg)
+    try:
+        source.add_member(OWNER)
+        box = connect(source.net, free=3)
+        evidence = Evidence()
+        configure(monkeypatch, box, SEATS="2")
+
+        def dispatcher():
+            return TicketDispatch(source.net, DispatchConfig.from_env(), evidence)
+
+        monkeypatch.setattr(ticket_api, "dispatcher", dispatcher)
+        monkeypatch.setenv("KORY_SOURCE_TICKET_INTAKE_TOKEN", "intake-fixture")
+        monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "review-fixture")
+        authorize(dispatcher(), box)
+
+        def intake(number):
+            response = source.client.post(
+                ticket_api.INTAKE_PATH,
+                headers={"Authorization": "Bearer intake-fixture"},
+                json={
+                    "repository": REPO,
+                    "issue_id": str(UUID(int=number)),
+                    "legacy_started": False,
+                },
+            )
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def work(path="", body=None):
+            headers = {
+                "Authorization": "Bearer review-fixture",
+                "X-Kory-Source-Workstation-Association": box["association"],
+            }
+            if not path:
+                return source.client.get(ticket_api.WORKER_PATH, headers=headers)
+            return source.client.post(
+                f"{ticket_api.WORKER_PATH}/{path}", headers=headers, json=body
+            )
+
+        first, second = intake(1), intake(2)
+        claim = work(f"{first['id']}/claim").json()
+        assert claim["launch_allowed"]
+        fence = {"claim_id": claim["claim_id"]}
+        policy = f"{claim['id']}/launch-policy"
+        assert work(policy, fence).json() == {"allowed": True}
+        assert work().json()["offers"] == [{"id": second["id"], "repository": REPO}]
+
+        monkeypatch.setenv("KORY_SOURCE_TICKET_DISABLED", "1")
+        assert intake(3) == {"status": "disabled"}
+        polled = work().json()
+        assert polled["offers"] == []
+        assert [row["id"] for row in polled["unconfirmed"]] == [claim["id"]]
+        assert work(f"{second['id']}/claim").status_code == 409
+        assert work(policy, fence).json() == {"allowed": False}
+
+        # Work that had already begun can still be reported and closed.
+        assert start(dispatcher(), claim, box)["status"] == "started"
+        assert work(policy, {**fence, "operation": "privileged_step"}).json() == {"allowed": False}
+        report = {**fence, "sequence": 1, "progress": 1, "state": "working", "pr_number": 12}
+        assert work(f"{claim['id']}/progress", report).json()["pr"] == PR
+        report.update(sequence=2, progress=2, state="shipped", merge_sha=SHA)
+        assert work(f"{claim['id']}/progress", report).status_code == 200
+        evidence.pull_state = {"state": "closed", "merged": True, "merge_commit_sha": SHA}
+        dispatcher().reconcile()
+        assert dispatcher().detail("session-1")["status"] == "shipped"
+
+        monkeypatch.delenv("KORY_SOURCE_TICKET_DISABLED")
+        assert work(f"{second['id']}/claim").json()["launch_allowed"]
+    finally:
+        set_registry(None)
 
 
 def test_http_authentication_pause_and_workstation_association(tmp_path, monkeypatch):

@@ -108,7 +108,11 @@ class DispatchConfig:
         except (ValueError, TypeError):
             raise RegistryError("Invalid ticket dispatch configuration") from None
         return cls(
-            os.environ.get(prefix + "ENABLED") == "1",
+            # On by default. Only these exact values run: anything else, including
+            # an empty or mistyped setting, stops dispatch. ENABLED is the older
+            # opt-in switch; a deployment that sets it to hold dispatch stays held.
+            os.environ.get(prefix + "DISABLED", "0") == "0"
+            and os.environ.get(prefix + "ENABLED", "1") == "1",
             organization,
             {repo.lower(): team.strip() for repo, team in mapping.items()},
             candidates,
