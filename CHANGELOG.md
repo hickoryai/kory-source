@@ -46,6 +46,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   now compares every live record of the owner that the caller may read, from any
   session, so it works in a new session. With no owner record it answers
   `not_run` instead of `ran`. No migration. See `docs/source-questions.md`.
+- **Ticket and plan checks say how many decisions they compared.**
+  `check_text_decisions` adds `total` and `complete` next to `checked`.
+  `complete` is true only when `status` is `ran`: every decision was compared and
+  the scope comparison ran. New `agent_requirements` lists agent-authored records
+  the text cites as requirements. See `docs/source-questions.md`.
 - **One script installs shared agent hooks and rules in a repository.**
   `python3 scripts/install_shared_tooling.py --target <repository>` adds hooks
   for Claude Code, Codex, Grok, Antigravity (`agy`) and the kory CLI, and one

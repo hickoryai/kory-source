@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mira.registry import Actor, text_checks
+from mira.registry import Actor, agent_requirements, text_checks
 from mira.registry.access import DENIED, AccessContext
 from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import Event, Evidence
@@ -145,7 +145,9 @@ async def test_checks_all_thirty_decisions_including_the_oldest(reg):
     assert seen == decisions
     assert len(answers) < len(decisions)
     result = complete(reg, job, answers)["decision_check"]
-    assert (result["reason"], result["checked"]) == ("no_ticket", 30)
+    assert (result["reason"], result["checked"], result["total"]) == ("no_ticket", 30, 30)
+    # Every decision was compared, but scope was not, so the check is not complete.
+    assert (result["status"], result["complete"]) == ("not_run", False)
     assert [hit["decision_id"] for hit in result["contradictions"]] == [oldest]
 
 
@@ -177,6 +179,7 @@ async def test_missing_batch_verdict_preserves_findings_but_is_incomplete(reg):
     [item] = job["pending_work"]
     result = complete(reg, job, [respond(item, {good: reverse()})])["decision_check"]
     assert (result["status"], result["reason"], result["checked"]) == ("not_run", "judge_error", 1)
+    assert (result["total"], result["complete"]) == (2, False)
     assert [hit["decision_id"] for hit in result["contradictions"]] == [good]
 
 
@@ -187,6 +190,7 @@ def test_reports_empty_scope(reg):
         "no_owner_decisions",
         0,
     )
+    assert (result["total"], result["complete"]) == (0, False)
     assert result["scope"] == not_run("no_owner_decisions")
 
 
@@ -368,6 +372,7 @@ async def test_replay_flags_each_unrequested_deliverable_from_a_fresh_session(tr
     additions = [addition(extra, source=asked) for extra in EXTRAS]
     check = finish_scope(tree, job, [*compared, flag(item, *additions)])["decision_check"]
     assert (check["status"], check["checked"]) == ("ran", 1)
+    assert (check["total"], check["complete"]) == (1, True)
     assert check["scope"] == {"status": "ran", "reason": "", "tickets": [CHILD, EPIC]}
     assert [
         (hit["decision_id"], hit["relation"], hit["text_clause"], hit["decision_clause"])
@@ -451,6 +456,7 @@ async def test_no_ticket_is_not_a_pass(tree, ticket):
     await record(tree, body=REQUEST, ticket=CHILD)
     check = unscoped(tree, ticket=ticket)
     assert (check["status"], check["reason"], check["checked"]) == ("not_run", "no_ticket", 1)
+    assert (check["total"], check["complete"]) == (1, False)
     assert check["scope"] == not_run("no_ticket")
 
 
@@ -516,6 +522,7 @@ async def test_an_unanswered_check_keeps_the_scope_reason(tree, clock):
     clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
     check = finish_scope(tree, job, [])["decision_check"]
     assert check["reason"] == "no_judge"
+    assert (check["checked"], check["total"], check["complete"]) == (0, 1, False)
     assert check["scope"] == not_run("no_owner_request", CHILD, EPIC)
 
 
@@ -572,6 +579,7 @@ async def test_a_missing_scope_answer_keeps_the_decision_findings(tree, clock):
     clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
     check = finish_scope(tree, job, [])["decision_check"]
     assert (check["status"], check["reason"], check["checked"]) == ("not_run", "judge_timeout", 1)
+    assert (check["total"], check["complete"]) == (1, False)
     assert check["scope"] == not_run("judge_timeout", CHILD, EPIC)
     assert [hit["relation"] for hit in check["contradictions"]] == ["reverses"]
 
@@ -603,6 +611,7 @@ async def test_a_caller_that_is_not_the_typist_never_gets_the_typed_words(tree):
     asked = await record(tree, ticket=CHILD, body=REQUEST)
     unworded = submit_scope(tree, EXTRAS[0], actor=nobody)["decision_check"]
     assert (unworded["status"], unworded["reason"]) == ("not_run", "wording_unavailable")
+    assert (unworded["checked"], unworded["total"]) == (0, 1)
 
     public = "The owner wants the ranking helper measured inside the service."
     tree.db.execute(
@@ -630,6 +639,7 @@ async def test_a_caller_that_is_not_the_typist_never_gets_the_typed_words(tree):
         "wording_unavailable",
         1,
     )
+    assert (check["total"], check["complete"]) == (2, False)
     assert check["scope"] == not_run("wording_unavailable", CHILD, EPIC)
 
     # The typist's own job is closed to that credential, while it runs and when it is done.
@@ -693,3 +703,117 @@ async def test_a_stored_request_without_a_typed_mark_is_the_typists_alone(tree):
     )
     public = submit_scope(tree, MATCHING, actor=nobody)
     assert finish_scope(tree, public, [], actor=nobody)["state"] == "running"
+
+
+# ── agent records cited as requirements ─────────────────────────────────
+
+
+async def test_flags_agent_records_cited_as_requirements(reg):
+    agents = await record(reg, author=AGENT, body="Use weekly snapshots.")
+    owners = await record(reg)
+    private = await record(reg, author=AGENT, body="Private agent choice.")
+    reg.db.execute("UPDATE registry_decisions SET corpus_id = 'example' WHERE id = ?", (private,))
+    text = (
+        f"The owner requires weekly snapshots\n({agents}).\n\n"
+        f"The owner requires backups ({owners}).\n\nThe owner requires this ({private})."
+    )
+    job = start(reg, text=text)
+    [item] = job["pending_work"]
+    result = complete(reg, job, [compatible(item)])["decision_check"]
+    assert (result["checked"], result["contradictions"]) == (1, [])
+    [flag] = result["agent_requirements"]
+    assert flag["decision_id"] == agents
+    assert flag["text_clause"] == f"The owner requires weekly snapshots ({agents})."
+    access = AccessContext(corpus_ids=frozenset({"example"}))
+    found = agent_requirements.find(reg, text, access)
+    assert [flag["decision_id"] for flag in found] == [agents, private]
+
+
+@pytest.mark.parametrize(
+    ("text", "flagged"),
+    [
+        ("Keep snapshots, per {id}.", True),
+        ("Snapshots must be weekly ({id}).", True),
+        ("The owner decided on weekly snapshots. (`{id}`)", True),
+        ("## Requirements\n\n- Weekly snapshots ({id})", True),
+        ("## Owner's decisions\n\n- {id}: weekly snapshots", True),
+        ("See {id} for background.", False),
+        ("This replaces {id}.", False),
+        ("We must supersede {id}.", False),
+        ("## Requirements\n\n- Snapshots. See {id}.\n\n## Notes\n\n- {id}", False),
+        ("{id} is an agent record, not an owner requirement.", False),
+        ("The owner never required {id}.", False),
+        ("```\nThe owner requires {id}\n```", False),
+        ("> The owner requires {id}", False),
+        ("The owner requires weekly snapshots. Compare {id}.", False),
+    ],
+)
+def test_only_an_asserted_requirement_is_a_citation(text, flagged):
+    object_id = "dec_0123456789ab"
+    assert (object_id in agent_requirements.cited(text.format(id=object_id))) is flagged
+
+
+async def test_agent_requirements_page_after_contradictions(reg):
+    """Every row fits only alone, so each page moves the shared offset by one."""
+    owned = await record(reg)
+    agents = [await record(reg, author=AGENT, body=f"Agent choice {n}.") for n in range(3)]
+    text = "\n\n".join(f"The owner requires choice {n} ({key})." for n, key in enumerate(agents))
+
+    def one_row(page):
+        check = page["decision_check"] or {}
+        rows = len(check.get("contradictions", [])) + len(check.get("agent_requirements", []))
+        return 10_000 * (1 - rows) + 5_000 - len(json.dumps(page))
+
+    evidence = Evidence(SESSION, OWNER.sub, ())
+
+    def read(job, **args):
+        return work(reg, {"job_id": job, **args}, AGENT, evidence, DENIED, bytes_left=one_row)
+
+    def drain(page):
+        seen = []
+        while True:
+            check = page["decision_check"]
+            seen += [row["decision_id"] for row in check["contradictions"]]
+            seen += [row["decision_id"] for row in check["agent_requirements"]]
+            left = page["contradictions_remaining"] + page["agent_requirements_remaining"]
+            if page["next_result_offset"] is None:
+                assert left == 0
+                return seen
+            assert page["contradictions_remaining"] == 0 and left == len(agents) + 1 - len(seen)
+            page = read(page["id"], result_offset=page["next_result_offset"])
+
+    job = start(reg, text=text)
+    [item] = job["pending_work"]
+    assert drain(read(job["id"], answers=[respond(item, {owned: reverse()})])) == [owned, *agents]
+
+    # The same pages with nothing to judge: the result is stored to be read on.
+    reg.retire(owned, OWNER)
+    page = submit(
+        reg, {"session": SESSION, "text": text}, AGENT, evidence, DENIED, bytes_left=one_row
+    )
+    assert page["decision_check"]["reason"] == "no_owner_decisions"
+    seen = [page["decision_check"]["agent_requirements"][0]["decision_id"]]
+    while page["next_result_offset"] is not None:
+        page = read(page["id"], result_offset=page["next_result_offset"])
+        seen += [row["decision_id"] for row in page["decision_check"]["agent_requirements"]]
+    assert seen == agents
+    assert not reg.db.execute("SELECT id FROM registry_text_checks")
+
+
+async def test_an_agent_requirement_does_not_change_a_complete_check(tree):
+    await record(tree, ticket=CHILD, body=REQUEST)
+    agents = await record(tree, author=AGENT, body="Use weekly snapshots.")
+    job = submit_scope(tree, f"{MATCHING}\n\nThe owner requires weekly snapshots ({agents}).")
+    compared, [item] = split(job)
+    check = finish_scope(tree, job, [*compared, flag(item)])["decision_check"]
+    assert (check["status"], check["complete"], check["total"]) == ("ran", True, 1)
+    assert [row["decision_id"] for row in check["agent_requirements"]] == [agents]
+
+
+async def test_a_result_stored_by_an_earlier_release_can_still_be_read(reg):
+    await record(reg)
+    job = start(reg)
+    stored = {"status": "ran", "reason": "", "checked": 1, "contradictions": []}
+    reg.db.execute("UPDATE registry_text_checks SET payload = ?", (json.dumps({"result": stored}),))
+    page = complete(reg, job, [])
+    assert page["decision_check"] == {**stored, "agent_requirements": []}

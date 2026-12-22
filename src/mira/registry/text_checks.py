@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from mira.registry import wording
+from mira.registry import agent_requirements, wording
 from mira.registry.access import AccessContext
 from mira.registry.conflicts import judge_statement, parse_judgment
 from mira.registry.decision_evidence import Evidence
@@ -132,14 +132,30 @@ def _scope_status(reason: str = "", tickets: Iterable[str] = ()) -> dict:
     return {"status": "not_run" if reason else "ran", "reason": reason, "tickets": list(tickets)}
 
 
-def _decision_check(*, reason: str = "", chain_trusted: bool = True) -> dict:
-    # Nothing to compare with is not a pass either.
+def _decision_check(
+    *,
+    reason: str = "",
+    chain_trusted: bool = True,
+    total: int = 0,
+    checked: int = 0,
+    agent_requirements: list[dict] | None = None,
+) -> dict:
+    """The check object. ``ran`` only when every selected decision and the scope were compared.
+
+    Nothing selected, or anything left uncompared, is ``not_run``. ``complete``
+    says the same, so ``checked == total`` never reads as a finished check when
+    the scope comparison did not run.
+    """
+    complete = not reason and 0 < total == checked
     return {
-        "status": "not_run" if reason else "ran",
+        "status": "ran" if complete else "not_run",
         "reason": reason,
-        "checked": 0,
+        "total": total,
+        "checked": checked,
+        "complete": complete,
         "chain_trusted": chain_trusted,
         "contradictions": [],
+        "agent_requirements": agent_requirements or [],
         "scope": _scope_status(reason),
     }
 
@@ -249,8 +265,7 @@ def submit(
     _prune_expired_jobs(reg)
     job_id = "txt_" + uuid.uuid4().hex
     candidates = reg.text_check_candidates(person, access)
-    if not candidates:
-        return _result_page(job_id, _decision_check(reason="no_owner_decisions"), 0, bytes_left)
+    flagged = agent_requirements.find(reg, text, access)
     # The owner's own caller judges the words they typed. Any other gets the public wording.
     viewer = wording.viewer_for_actor(actor)
     typed = viewer.typed(person)
@@ -258,21 +273,31 @@ def submit(
         reg.db, [dict(row) for row in candidates], viewer if typed else wording.NOBODY
     )
     comparable = [row for row in shown if _comparable(row)]
-    if not comparable:
-        return _result_page(job_id, _decision_check(reason="wording_unavailable"), 0, bytes_left)
-    request, tickets, scope = _owner_request(reg, ticket.strip(), shown, access)
-    payload = {
-        "kind": kind,
-        "parts": _parts(text, _TEXT_PART_BYTES, _PART_OVERLAP_BYTES),
-        "batches": _batches(comparable),
-        "decisions": {row["id"]: [row["author"], row["source_url"]] for row in candidates},
-        "request": request,
-        "scope": scope,
-        "tickets": tickets,
-        "typed": typed,
-    }
-    page = _work_page(job_id, payload, {}, WORK_TIMEOUT_SECONDS, bytes_left)
-    encoded = json.dumps(payload)
+    payload: dict[str, Any]
+    if comparable:
+        request, tickets, scope = _owner_request(reg, ticket.strip(), shown, access)
+        payload = {
+            "kind": kind,
+            "parts": _parts(text, _TEXT_PART_BYTES, _PART_OVERLAP_BYTES),
+            "batches": _batches(comparable),
+            "decisions": {row["id"]: [row["author"], row["source_url"]] for row in candidates},
+            "request": request,
+            "scope": scope,
+            "tickets": tickets,
+            "agent_requirements": flagged,
+            "typed": typed,
+        }
+        page = _work_page(job_id, payload, {}, WORK_TIMEOUT_SECONDS, bytes_left)
+    else:
+        result = _decision_check(
+            reason="wording_unavailable" if candidates else "no_owner_decisions",
+            total=len(candidates),
+            agent_requirements=flagged,
+        )
+        page = _result_page(job_id, result, 0, bytes_left)
+        if page["next_result_offset"] is None:
+            return page
+        payload = {"result": result, "typed": typed}
     reg.db.execute(
         "INSERT INTO registry_text_checks (id, principal, person, session, access_key, "
         "deadline_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -283,7 +308,7 @@ def submit(
             evidence.session,
             access.cache_key,
             time.time() + WORK_TIMEOUT_SECONDS,
-            encoded,
+            json.dumps(payload),
         ),
     )
     return page
@@ -621,18 +646,28 @@ def _work_page(
 def _result_page(
     job_id: str, result: dict, offset: int, bytes_left: _BytesLeft, fragment_offset: int = 0
 ) -> dict:
-    hits = result["contradictions"]
+    # One offset walks both lists: contradictions first, then agent requirements.
+    # Results stored by an earlier release have no agent requirements.
+    found, flagged = result["contradictions"], result.get("agent_requirements", [])
+    hits = [*found, *flagged]
     if offset and offset >= len(hits):
         raise RegistryError("invalid result_offset")
 
     def render(rows: list[dict], omitted: int) -> dict:
+        split = max(0, len(found) - offset)
+        flagged_left = min(omitted, len(flagged))
         return {
             "id": job_id,
             "state": "succeeded",
             "pending_work": [],
             "pending_work_remaining": 0,
-            "decision_check": {**result, "contradictions": rows},
-            "contradictions_remaining": omitted,
+            "decision_check": {
+                **result,
+                "contradictions": rows[:split],
+                "agent_requirements": rows[split:],
+            },
+            "contradictions_remaining": omitted - flagged_left,
+            "agent_requirements_remaining": flagged_left,
             "next_result_offset": len(hits) - omitted if omitted else None,
         }
 
@@ -670,8 +705,9 @@ def _unrequested(payload: dict, answers: dict) -> tuple[list[dict], str]:
 
 def _result(reg: Registry, actor: Actor, payload: dict, answers: dict) -> dict:
     metadata = payload["decisions"]
+    flagged = payload.get("agent_requirements", [])
     if not answers:
-        result = _decision_check(reason="no_judge")
+        result = _decision_check(reason="no_judge", total=len(metadata), agent_requirements=flagged)
         result["scope"] = _scope_status(
             payload.get("scope") or "no_judge", payload.get("tickets", ())
         )
@@ -722,9 +758,13 @@ def _result(reg: Registry, actor: Actor, payload: dict, answers: dict) -> dict:
     if scope:
         reasons.add(scope)
 
-    result = _decision_check(reason=min(reasons, default=""))
+    result = _decision_check(
+        reason=min(reasons, default=""),
+        total=len(metadata),
+        checked=len(metadata) - len(incomplete),
+        agent_requirements=flagged,
+    )
     result["scope"] = _scope_status(scope, payload.get("tickets", ()))
-    result["checked"] = len(metadata) - len(incomplete)
     result["contradictions"] = [
         {
             "decision_id": hit["existing_id"],

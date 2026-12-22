@@ -248,7 +248,9 @@ TOOLS = [
         "ENG-123) to also report work that the owner's records on that ticket and the tickets "
         "above it do not ask for, as relation unrequested. For text not filed yet, pass the ticket "
         "it would belong to. scope says whether that comparison ran. "
-        "Treat not_run as unchecked, never as a pass. "
+        "Only status=ran is a complete check: checked of total decisions were compared, and "
+        "not_run is unchecked, never a pass. "
+        "agent_requirements lists agent-authored records the text cites as requirements. "
         "Requires verified session evidence. Returns a requester job "
         "whose pending_work the submitting client completes on its seats. Submit answers "
         "to receive more work when pending_work_remaining is nonzero. If item_fragment is "
@@ -265,7 +267,8 @@ TOOLS = [
         "complete_text_decision_check",
         "Read a ticket or plan check and optionally submit one or more judge answers. "
         "Requires the submitting registry caller and verified session. Pass next_result_offset "
-        "as result_offset to read the next page of contradictions. If item_fragment has "
+        "as result_offset to read the next page of contradictions and agent_requirements. "
+        "If item_fragment has "
         "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
         "and concatenate the fragment text before decoding the item.",
         {
