@@ -32,6 +32,15 @@ confirm publication.
 
 ## Diagnosing a skipped automatic review
 
+A skip with code `final_review_posted` is not a failure. The commit earned a
+5/5 while this review waited in the queue, and no posted review of that commit
+scored lower or went without a verified score. The review never started, so
+there is no seat call to look up. Request a review to run one anyway. The gate
+review is not skipped this way while `MIRA_GITHUB_COMMIT_STATUS=1`, because
+only a gate review sets the commit status.
+
+For any other code:
+
 Find the automatic-review request for the pull request's head SHA. Use its
 request ID to look up the failed attempts in `auto_review_work`. Each work ID
 identifies one seat call and appears in the runner's seat failure log. The

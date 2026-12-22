@@ -15,6 +15,7 @@ A posted head is left on the commit it reviewed. A running head whose lease
 lapses goes back to ``queued``. A post interrupted during shutdown waits for
 lease expiry before checking GitHub for the outcome. After three interruptions
 the head is skipped, so a head that keeps stopping the service is not retried forever.
+A waiting automatic review is skipped when every posted review of its head is 5/5.
 """
 
 from __future__ import annotations
@@ -74,6 +75,9 @@ PROVIDER_ERROR_CODE = "provider_error"
 REVIEW_OUTPUT_INVALID_CODE = "review_output_invalid"
 SEAT_RETRY_EXHAUSTED_CODE = "seat_retry_exhausted"
 SEAT_RETRY_DELAYS = (30.0, 60.0)
+# The head earned a 5/5 while this review waited. Not retryable: the head is final.
+FINAL_REVIEW_POSTED_CODE = "final_review_posted"
+FINAL_REVIEW_POSTED_MESSAGE = "every posted review of this head is 5/5"
 
 # Skip codes a later pull request event may retry. Each one is an outage, a
 # timeout or a race that can clear by itself, so a fresh request can succeed.
@@ -901,6 +905,14 @@ class AutoReviewStore:
                     else:
                         cur.execute("DELETE FROM auto_review_requests WHERE id = ?", (prior_id,))
                     inserted = insert_current(verify_pending, seat_retries)
+                    if inserted and legacy_gate_request_id:
+                        # An administrator asked for this run, so a 5/5 on the
+                        # head does not skip it. See ``_skip_if_final``.
+                        cur.execute(
+                            "INSERT INTO review_deliveries (delivery_key, request_id) "
+                            "VALUES (?, ?) ON CONFLICT (delivery_key) DO NOTHING",
+                            (f"legacy-gate:{legacy_gate_request_id}", request_id),
+                        )
                     logger.info(
                         "auto review: queued %s/%s#%s %s %s again after an unposted skip",
                         owner,
@@ -932,8 +944,68 @@ class AutoReviewStore:
             raise RuntimeError(f"auto review row missing after enqueue {owner}/{repo}#{pr_number}")
         return row, inserted
 
+    def _skip_if_final(self, waiting: AutoReviewRequest) -> bool:
+        """Skip a queued automatic review whose head is already final.
+
+        Every posted review of the head, any role and any round, must be 5/5.
+        A merge check that accepts a 5/5 can still wait on a Blocker from
+        another review of that head, so one lower or unverified score keeps
+        this review. A review someone asked for runs, including one that was
+        already queued when they asked. So does one that finished and only
+        waits to post, because skipping it would drop its findings.
+        """
+        head = (
+            waiting.platform,
+            waiting.owner,
+            waiting.repo,
+            waiting.pr_number,
+            waiting.head_sha,
+        )
+        if self.final_review(*head) is None:
+            return False
+        now = time.time()
+        # ``request_review`` takes the same lock, so a request cannot join this
+        # row between the check and the skip.
+        with self._queue_transaction(waiting.owner, waiting.repo, waiting.pr_number) as cur:
+            cur.execute(
+                "SELECT 1 FROM review_deliveries WHERE request_id = ? LIMIT 1", (waiting.id,)
+            )
+            if cur.fetchone():
+                return False
+            cur.execute(
+                f"SELECT MIN(posted_confidence) FROM {_REQUEST_HISTORY} AS history "  # noqa: S608
+                "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
+                "AND head_sha = ? AND state = 'posted'",
+                head,
+            )
+            if cur.fetchone()[0] != FINAL_CONFIDENCE:
+                return False
+            cur.execute(
+                "UPDATE auto_review_requests SET state = 'skipped', error_code = ?, "
+                "error_message = ?, retry_at = 0, finished_at = ?, updated_at = ? "
+                "WHERE id = ? AND state = 'queued' AND retry_result_json = '' "
+                "AND verify_pending_post = 0",
+                (FINAL_REVIEW_POSTED_CODE, FINAL_REVIEW_POSTED_MESSAGE, now, now, waiting.id),
+            )
+            skipped = cur.rowcount == 1
+        if skipped:
+            logger.info(
+                "auto review: %s/%s#%s %s already has a posted 5/5 review; waiting %s skipped",
+                waiting.owner,
+                waiting.repo,
+                waiting.pr_number,
+                waiting.head_sha,
+                waiting.role,
+            )
+        return skipped
+
     def claim_next(
-        self, worker: str, *, lease_seconds: float, deadline_seconds: float
+        self,
+        worker: str,
+        *,
+        lease_seconds: float,
+        deadline_seconds: float,
+        keep_gate: bool = False,
     ) -> AutoReviewRequest | None:
         """Move the newest queued head to running. Reviews have no global cap.
 
@@ -943,22 +1015,31 @@ class AutoReviewStore:
         leaves ``running``. The other role can run at the same time.
         ``deadline_seconds`` is the caller's budget. A negative budget claims
         nothing. The executor enforces the real deadline with ``wait_for``.
+
+        A waiting automatic review of a final head is skipped on the way; see
+        ``_skip_if_final``. ``keep_gate`` runs a waiting gate review anyway,
+        for a service whose gate review also publishes the commit status.
         """
         if deadline_seconds < 0:
             return None
-        candidate = self._one(
-            f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests AS queued "  # noqa: S608
-            "WHERE queued.state = 'queued' AND queued.retry_at <= ? AND NOT EXISTS ("
-            "SELECT 1 FROM auto_review_requests AS running "  # noqa: S608
-            "WHERE running.state = 'running' "
-            "AND running.platform = queued.platform AND running.owner = queued.owner "
-            "AND running.repo = queued.repo AND running.pr_number = queued.pr_number "
-            "AND running.role = queued.role) "
-            "ORDER BY queued.created_at DESC, queued.id DESC LIMIT 1",
-            (time.time(),),
-        )
-        if candidate is None:
-            return None
+        while True:
+            candidate = self._one(
+                f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests AS queued "  # noqa: S608
+                "WHERE queued.state = 'queued' AND queued.retry_at <= ? AND NOT EXISTS ("
+                "SELECT 1 FROM auto_review_requests AS running "  # noqa: S608
+                "WHERE running.state = 'running' "
+                "AND running.platform = queued.platform AND running.owner = queued.owner "
+                "AND running.repo = queued.repo AND running.pr_number = queued.pr_number "
+                "AND running.role = queued.role) "
+                "ORDER BY queued.created_at DESC, queued.id DESC LIMIT 1",
+                (time.time(),),
+            )
+            if candidate is None:
+                return None
+            if keep_gate and candidate.role == "gate":
+                break
+            if not self._skip_if_final(candidate):
+                break
         now = time.time()
         with self._cursor() as cur:
             cur.execute(
