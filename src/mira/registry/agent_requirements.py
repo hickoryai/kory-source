@@ -35,6 +35,7 @@ _AGENTS = re.compile(r"\bagent(?:['’]s)?[\s-]+(?:authored|written|records?|dec
 # The clause says something is not the owner's requirement.
 _DISCLAIMED = re.compile(
     r"\b(?:not|never|no\s+longer|(?:is|was|are|were)n['’]t)\b[^.;,]{0,40}\b(?:requir|owner|mandat)|"
+    r"(?:n['’]t|\bcannot|\bnothing)\b[^.;,]{0,40}\b(?:requir|mandat)|"
     r"\bno\s+(?:owner|requir|mandat)|"
     r"\bowner\s+(?:(?:has|had|did|does)\s+(?:not|never)|never|cannot|\w+n['’]t)\s+(?:\w+\s+)?"
     r"(?:requir|mandat|ask|decid|want|sa(?:y|id)|cho[os]|pick|instruct|approv|rul|confirm)",
@@ -43,20 +44,19 @@ _DISCLAIMED = re.compile(
 # A denial of one id, up to that id. Other ids in the clause still count. In "decided
 # not to batch (dec_...)" the id is the source of a claimed decision, not what is denied.
 _DENIED = re.compile(
-    r"(?:(?:n['’]t|\bcannot)\s+(?:\w+\s+)?|\bnothing\b[^.;,]{0,40}\b)(?:requir|mandat)"
-    r"[^.;,]{0,80}?" + _ID + "|"
     r"\b(?:nothing\s+about|not\s+to\s+(?:follow|adopt|use|keep|apply))\s+" + _ID + "|"
     r"(?:\b(?:not|nothing|never|cannot)|n['’]t)\b"
     r"(?:(?!\b(?:per|under|according|as|because|since|until|unless)\b)[^.;,(\[]){0,80}?\s[`*_]*"
     r"(?:dec|reg)_[0-9a-f]{12}",
     re.I,
 )
-_REFERENCE = re.compile(
-    r"\b(?:see|related|background|context|supersed\w*|replac\w*|compare)\b", re.I
-)
+_VERBS = r"supersed(?:e[sd]?|ing)|replac(?:e[sd]?|ing)|compar(?:e[sd]?|ing)"
+_REFERENCE = re.compile(r"\b(?:see|related|background|context|" + _VERBS + r")\b", re.I)
 # Ids that a reference word introduces: "replaces dec_...", "see dec_... and dec_...".
+# In "the owner requires more context (dec_...)" the id is the source, not a reference.
 _REFERRED = re.compile(
-    r"\b(?:(?P<see>see)|related|background|context|supersed\w*|replac\w*|compar(?:e[sd]?|ing))\b[\s:]*"
+    r"\b(?:(?P<see>see)|(?:related|background|context|superseded|replaced|compared)\b(?![\s:]*[(\[])|"
+    r"supersed(?:es?|ing)|replac(?:es?|ing)|compar(?:es?|ing))\b[\s:]*"
     r"(?:(?:also|to|with|by|in|the|decisions?|records?)\s+)*"
     + _ID
     + r"(?:[`*_\])]*(?:\s*,\s*|\s+)(?:(?:and|or|with|by|to)\s+"
@@ -66,10 +66,14 @@ _REFERRED = re.compile(
 # Where a clause with its own claim starts, so a denial before it does not reach it:
 # "we don't require a freeze | and the owner requires snapshots (dec_...)".
 _CLAUSE = re.compile(
-    r"(?=(?:[;:,]|\b(?:and|but|because|as|since|until|unless|while|whereas|although|however)\b)"
-    r"(?:(?!\b(?:dec|reg)_)[^.;:,]){0,80}?\b(?:owner|requir|mandat|must|shall))",
+    r"(?=(?:[;:,]|\b(?:and|but|because|since|until|unless|while|whereas|although|however)\b|"
+    r"(?<!not\s)(?<!never\s)(?<!n['’]t\s)\bas\b)"
+    r"[^.;:,]{0,80}?\b(?:owner|requir|mandat|must|shall))",
     re.I,
 )
+# "(dec_...), which the owner requires": the id belongs to the clause after it.
+_LAST_ID = re.compile(_ID + r"[`*_\])]*\s*$", re.I)
+_RELATIVE = re.compile(r",?\s*(?:which|that)\b", re.I)
 _SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z`\"*_])")
 
 
@@ -104,6 +108,11 @@ def _without_references(sentence: str) -> str:
 def _claims(sentence: str) -> str:
     """The sentence without its plain references and without what it denies."""
     clauses = _CLAUSE.split(_without_references(sentence))
+    for i in range(len(clauses) - 1):
+        last = _LAST_ID.search(clauses[i])
+        if last and _RELATIVE.match(clauses[i + 1]):
+            clauses[i] = clauses[i][: last.start()]
+            clauses[i + 1] = last[0] + clauses[i + 1]
     return "".join(_DENIED.sub("", part) for part in clauses if not _DISCLAIMED.search(part))
 
 
