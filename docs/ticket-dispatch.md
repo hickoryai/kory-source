@@ -24,7 +24,7 @@ Supply these settings at runtime.
 | `KORY_SOURCE_TICKET_INTAKE_TOKEN` | Dedicated bearer secret for the trusted intake runner. |
 | `KORY_SOURCE_TICKET_GITHUB_TOKEN` | Read-only GitHub token with access to pull requests in the configured repositories. |
 | `LINEAR_SYNC_API_KEY` | Read-only Linear credential. |
-| `KORY_SOURCE_SHARED_TOOLING_SOURCE` | The one GitHub `owner/name` that holds the shared hooks and rules. See "Shared files update jobs". |
+| `KORY_SOURCE_SHARED_TOOLING_SOURCE` | The one GitHub `owner/name` that holds the shared files. See "Shared files update jobs". |
 | `KORY_SOURCE_TICKET_LINEAR_CREATE_KEY` | Linear credential that may read and create issues in the mapped teams. Only shared files update jobs use it. |
 | `KORY_SOURCE_AUTO_REVIEW_TOKEN` | Existing review worker bearer. |
 
@@ -106,7 +106,7 @@ available.
 
 ## Shared files update jobs
 
-When the [shared hooks and rules](shared-tooling.md) change, Source gives each
+When the [shared files](shared-tooling.md) change, Source gives each
 enabled repository that is behind one update job. A job is a Linear ticket that
 Source creates and a normal queued assignment. Offers, claims, launch policy,
 receipts, progress and ship checks are the same as for any ticket.

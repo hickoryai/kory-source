@@ -1,11 +1,11 @@
-"""Update jobs for the shared hooks and rules, from the push event to the closed seat."""
+"""Update jobs for the shared hooks, skills and rules, from the push event to the closed seat."""
 
 import gzip
 import json
 import os
 import subprocess
 import sys
-from pathlib import Path
+import tomllib
 
 import httpx
 import pytest
@@ -42,6 +42,14 @@ LOCK = ".agents/hooks/kory-source/installed.json"
 SCRIPT = "scripts/install_shared_tooling.py"
 
 
+class Link(str):
+    """The target of a shared path that is a link."""
+
+
+def read_original(path):
+    return Link(os.readlink(path)) if path.is_symlink() else path.read_bytes().decode()
+
+
 class Reader:
     """GitHub as ``{repository: {path: text}}``."""
 
@@ -57,7 +65,10 @@ class Reader:
         return "1" * 40
 
     def tree(self, repo, commit):
-        return {path: TreeEntry(path, "100644") for path in self.repos[repo]}
+        return {
+            path: TreeEntry(path, "120000" if isinstance(text, Link) else "100644")
+            for path, text in self.repos[repo].items()
+        }
 
     def blob(self, repo, sha):
         return self.repos[repo][sha]
@@ -105,7 +116,7 @@ class JobEvidence(Evidence):
 def originals():
     listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())
     paths = [SCRIPT, *listed["copy"], *listed["merge"]]
-    return {path: (ROOT / path).read_bytes().decode() for path in paths}
+    return {path: read_original(ROOT / path) for path in paths}
 
 
 class World:
@@ -196,7 +207,10 @@ class Checkouts:
         self.source, self.target = folder / "source", folder / "target"
         for path, text in originals().items():
             (self.source / path).parent.mkdir(parents=True, exist_ok=True)
-            (self.source / path).write_bytes(text.encode())
+            if isinstance(text, Link):
+                (self.source / path).symlink_to(text)
+            else:
+                (self.source / path).write_bytes(text.encode())
         self.target.mkdir()
         subprocess.run(["git", "init", "-q", str(self.target)], check=True)
 
@@ -214,9 +228,9 @@ class Checkouts:
     def merge(self):
         for name, root in ((SOURCE, self.source), (REPO, self.target)):
             self.world.reader.repos[name] = {
-                str(path.relative_to(root)): path.read_bytes().decode()
+                str(path.relative_to(root)): read_original(path)
                 for path in root.rglob("*")
-                if path.is_file()
+                if (path.is_file() or path.is_symlink())
                 and not {".git", "__pycache__"} & set(path.relative_to(root).parts)
             }
 
@@ -317,7 +331,7 @@ def test_a_default_branch_push_to_the_named_source_creates_one_job(world, hooked
     assert (job["repository"], job["state"]) == (REPO, "ticketed")
     [ticket] = world.linear.tickets.values()
     assert ticket["team_id"] == TEAM and ticket["organization"] == ORGANIZATION
-    assert ticket["title"] == f"Update the shared Kory Source hooks and rules in {REPO}"
+    assert ticket["title"] == f"Update the shared Kory Source files in {REPO}"
     assert SOURCE in ticket["description"] and "{" not in ticket["description"]
 
 
@@ -749,10 +763,24 @@ def test_the_documents_validate_against_linear_schema():
         assert not isinstance(coerced, list), coerced
 
 
-def test_the_wheel_packs_the_original_module():
-    text = Path(ROOT / "pyproject.toml").read_text()
-    assert (
-        '".agents/hooks/kory-source/install_state.py" = "mira/registry/shared_install_state.py"'
-        in text
+def test_the_service_loads_the_module_from_only_the_files_the_wheel_packs(tmp_path):
+    """In the image no checkout is there to supply a module that was not packed."""
+    build = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["hatch"]["build"]
+    packed = build["targets"]["wheel"]["force-include"]
+    for original, path in packed.items():
+        assert original in (ROOT / "Dockerfile").read_text()
+        assert not (ROOT / "src" / path).exists(), "the source tree holds a second copy"
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_bytes((ROOT / original).read_bytes())
+    code = (
+        "import sys; from mira.registry import shared_tooling_jobs as stj\n"
+        "stj.__file__ = sys.argv[1] + '/mira/registry/shared_tooling_jobs.py'\n"
+        "state = stj.install_state()\n"
+        "assert state.owned('mcp-toml', '') is None\n"
+        "print(state.__file__, sys.modules['toml_reader'].__file__, sep='\\n')"
     )
-    assert not (ROOT / "src/mira/registry/shared_install_state.py").exists()
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, cwd=ROOT
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == [str(tmp_path / path) for path in packed.values()]

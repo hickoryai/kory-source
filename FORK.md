@@ -134,8 +134,9 @@ skills, and `ci.yml` gains the `shared-tooling` and `shared-skills-macos` jobs.
 
 Update jobs (HAI-16295) add `src/mira/registry/shared_tooling_jobs.py`,
 migration 033 and `tests/test_shared_tooling_jobs.py`. `pyproject.toml`, the
-`Dockerfile` and `.dockerignore` pack the one file `install_state.py` into the
-wheel, and `scripts/audit_public_image.py` accepts that exact path.
+`Dockerfile` and `.dockerignore` pack `install_state.py` and the `toml_reader.py` it
+imports into the wheel, and `scripts/audit_public_image.py` accepts those two
+exact paths.
 
 ## Review-without-post API (HAI-12286)
 

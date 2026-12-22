@@ -1,4 +1,4 @@
-"""One update job per repository when the shared hooks and rules change.
+"""One update job per repository when the shared hooks, skills and rules change.
 
 A push to the default branch of the one repository named by
 ``KORY_SOURCE_SHARED_TOOLING_SOURCE`` starts it (``on_push``). The version is the
@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping
@@ -56,28 +57,36 @@ COLUMNS = (
     "updated_at",
 )
 SELECT = f"SELECT {', '.join(COLUMNS)} FROM registry_shared_tooling_jobs"
-TITLE = "Update the shared Kory Source hooks and rules in {repository}"
+TITLE = "Update the shared Kory Source files in {repository}"
 BODY = """\
-Kory Source created this ticket. The shared hooks and rules in `{source}` changed.
+Kory Source created this ticket. The shared files in `{source}` changed.
 
 1. Get an up-to-date checkout of `{source}`.
 2. From it, run `python3 scripts/install_shared_tooling.py --target <checkout of this repository>`.
 3. Commit exactly what the script changed. Do not edit those files by hand.
 4. Open one pull request that names this ticket.
 5. If the script prints "Nothing to change.", open no pull request and stop.
+6. If it prints "Nothing installed", open no pull request, report the reason and stop.
 """
 
 
 @cache
 def install_state() -> ModuleType:
     """The install script's own module: packed in the wheel, or in this checkout."""
-    path = Path(__file__).with_name("shared_install_state.py")
-    if not path.is_file():
-        path = Path(__file__).parents[3] / ".agents/hooks/kory-source/install_state.py"
-    spec = importlib.util.spec_from_file_location("mira.registry.shared_install_state", path)
+    folder = Path(__file__).with_name("shared_install")
+    if not folder.is_dir():
+        folder = Path(__file__).parents[3] / ".agents/hooks/kory-source"
+    spec = importlib.util.spec_from_file_location(
+        "mira.registry.shared_install_state", folder / "install_state.py"
+    )
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # It imports its neighbour by bare name, as a hook does.
+    sys.path.insert(0, str(folder))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(folder))
     return module
 
 

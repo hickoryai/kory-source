@@ -10,6 +10,7 @@ src/*
 !src/mira/
 !src/mira/**
 !.agents/hooks/kory-source/install_state.py
+!.agents/hooks/kory-source/toml_reader.py
 !ui/
 ui/*
 !ui/mira/

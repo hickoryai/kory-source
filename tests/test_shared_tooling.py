@@ -527,10 +527,11 @@ def test_the_connection_files_stay_out_of_the_image(tmp_path):
     rules = (ROOT / ".dockerignore").read_text().split("\n")
     rules = [rule for rule in rules if rule and not rule.startswith("#")]
     assert rules[0] == "**"
-    # The one shared file the wheel packs, named exactly. It holds no address.
-    packed = "!.agents/hooks/kory-source/install_state.py"
-    assert rules.count(packed) == 1
-    rules.remove(packed)
+    # The shared files the wheel packs, named exactly. They hold no address.
+    for name in ("install_state.py", "toml_reader.py"):
+        packed = f"!.agents/hooks/kory-source/{name}"
+        assert rules.count(packed) == 1
+        rules.remove(packed)
     admitted = [rule[1:].split("/")[0] for rule in rules if rule.startswith("!")]
     assert not {path.split("/")[0] for path in CONNECTIONS} & set(admitted)
     assert not any("*" in top for top in admitted)
