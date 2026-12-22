@@ -3,6 +3,9 @@
 It keeps every table, key and string. Any other value is only checked for its
 shape and comes back as a one-item tuple with its text. It also accepts a line
 break or a last comma in an inline table, as TOML 1.1 does.
+
+An error gives a line number and never text from the file, because an agent reads
+it in the session-start report.
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ def _unescape(found: re.Match) -> str:
         return ""
     if plain:
         if plain not in _PLAIN:
-            raise TomlError(f"unknown escape \\{plain}")
+            raise TomlError("an escape is unknown")
         return _PLAIN[plain]
     code = int(short or long, 16)
     if code > 0x10FFFF or 0xD800 <= code < 0xE000:
@@ -72,7 +75,7 @@ class _Reader:
         return TomlError(f"line {self.text.count(chr(10), 0, self.at) + 1}: {why}")
 
     def twice(self, path: list[str]) -> TwiceError:
-        error = TwiceError(str(self.fail(f"`{path[-1]}` is defined twice")))
+        error = TwiceError(str(self.fail("a key is defined twice")))
         error.path = path
         return error
 
@@ -119,7 +122,7 @@ class _Reader:
         if id(found) in self.lists:
             found = found[-1]
         if not isinstance(found, dict) or id(found) in self.closed:
-            raise self.fail(f"`{key}` is an inline table or a value, which cannot be extended")
+            raise self.fail("an inline table or a value cannot be extended")
         return found
 
     def header(self) -> dict:

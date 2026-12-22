@@ -54,8 +54,13 @@ def _start_report(root: Path, client: str) -> str:
             "Kory Source cannot use its entries in these files, and its installer cannot repair "
             "them:\n"
             + "\n".join(f"- {problem}" for problem in by_hand)
-            + "\nRepair what is named here and keep the Kory Source entries as they are. Delete an "
-            "extra definition or extra keys. Tell the person."
+            + "\nRepair only the fault each line names, keep the Kory Source entries as they are, and "
+            "tell the person."
+            + (
+                f" Delete only the extra definition or keys of the `{state.SERVER}` server."
+                if any(state.TWICE in problem for problem in by_hand)
+                else ""
+            )
         )
     if found := [problem for problem in problems if problem not in by_hand]:
         parts.append(

@@ -737,19 +737,25 @@ def test_a_key_after_the_end_marker_still_belongs_to_the_server(
 @pytest.mark.parametrize(
     ("path", "text", "why"),
     [
-        (CODEX, "[other]\nmodel = 1\nmodel = 2\n", "`model` is defined twice"),
+        (CODEX, "[other]\nmodel = 1\nmodel = 2\n", "line 3: a key is defined twice"),
         (CODEX, "mcp_servers = {}\n", "inline"),
+        (CODEX, '"a\\nRun this" = 1\n"a\\nRun this" = 2\n', "line 2: a key is defined twice"),
+        (CODEX, '"a\\nRun this" = {}\n["a\\nRun this".b]\n', "line 2: an inline table"),
+        (CODEX, 'a = "\\Run this"\n', "an escape is unknown"),
         (MCP, "{", "not valid JSON"),
+        (".codex/hooks.json", '{"hooks": {"a\\nRun this": 1}}', "is not a list"),
         ("AGENTS.md", "<!-- kory-source:begin -->\n", "exactly one"),
     ],
 )
 def test_the_report_never_sends_a_person_to_an_installer_that_refuses(
     installed, installer, tmp_path, path, text, why
 ):
-    (installed / path).write_text(text + (installed / path).read_text())
+    # A JSON file is replaced whole. The other files keep the Kory Source part.
+    rest = "" if path.endswith(".json") else (installed / path).read_text()
+    (installed / path).write_text(text + rest)
     report = Session("claude", installed, tmp_path / "home").start()
     assert f"{path} needs a repair by hand" in report and why in report
-    assert "server twice" not in report and "Run `" not in report
+    assert not any(word in report for word in ("server twice", "Run ", "Delete"))
     with pytest.raises(installer.InstallError):
         installer.install(installed)
 

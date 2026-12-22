@@ -42,7 +42,10 @@ KINDS = ("hooks", "named-hooks", "section", "mcp-json", "mcp-toml")
 
 
 class StateError(ValueError):
-    """A shared file or settings file that cannot be read safely."""
+    """A shared file or settings file that cannot be read safely.
+
+    About a settings file it holds no text from that file: an agent reads it at session start.
+    """
 
 
 def _unique(pairs: list) -> dict:
@@ -170,7 +173,7 @@ def owned(kind: str, text: str) -> object:
     found: dict = {}
     for event, groups in hooks.items():
         if not isinstance(groups, list):
-            raise StateError(f"its `hooks.{event}` value is not a list")
+            raise StateError("an event in its `hooks` value is not a list")
         for group in groups:
             handlers = group.get("hooks") if isinstance(group, dict) else None
             ours = [h for h in handlers if is_ours(h)] if isinstance(handlers, list) else []
