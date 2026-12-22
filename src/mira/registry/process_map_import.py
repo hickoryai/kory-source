@@ -4,8 +4,9 @@
 
 Each file is one map (see ``process_map``). Every file is read and validated
 before any is loaded, so a bad file in the list loads nothing. ``--dry-run``
-runs the same import and writes nothing. The report is JSON on stdout and
-never echoes file content.
+runs the same import and writes nothing. The report is one line of JSON on
+stdout and never echoes file content. It gives counts, not the tickets behind
+them, so that a log service takes the line whole.
 """
 
 from __future__ import annotations
@@ -17,6 +18,10 @@ from pathlib import Path
 
 from mira.registry import process_map
 from mira.registry.model import RegistryError
+
+# The bytes all kept-job lists may take in the printed line, across every map.
+KEPT_JOBS_BYTES = 20_000
+REPORT_KEYS = ("file", "mode", "map", "created", "dry_run", "file_sha256", "counts")
 
 
 class Refused(Exception):
@@ -62,6 +67,33 @@ def run(paths: list[str], *, dry_run: bool, db, actor: str) -> list[dict]:
     return reports
 
 
+def printable(reports: list[dict]) -> list[dict]:
+    """The reports as printed: no ticket lists, and a bounded list of kept jobs.
+
+    ``kept_jobs_omitted`` counts the kept jobs left out of a map's list.
+    """
+    room = KEPT_JOBS_BYTES
+    out = []
+    for report in reports:
+        kept = []
+        for job in report["kept_jobs"]:
+            entry = {"id": job["id"], "tickets": len(job["work"])}
+            size = len(json.dumps(entry)) + 2  # the separator
+            if size > room:
+                room = 0
+                break
+            room -= size
+            kept.append(entry)
+        out.append(
+            {
+                **{key: report[key] for key in REPORT_KEYS},
+                "kept_jobs": kept,
+                "kept_jobs_omitted": len(report["kept_jobs"]) - len(kept),
+            }
+        )
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.process_map_import")
     parser.add_argument("files", nargs="+", metavar="FILE")
@@ -78,9 +110,8 @@ def main(argv: list[str] | None = None) -> int:
             raise Refused(str(exc)) from None
         registry = get_registry()
         assert registry is not None
-        result: dict = {
-            "maps": run(args.files, dry_run=args.dry_run, db=registry.db, actor=access.principal)
-        }
+        reports = run(args.files, dry_run=args.dry_run, db=registry.db, actor=access.principal)
+        result: dict = {"maps": printable(reports)}
     except Refused as exc:
         sys.stdout.write(json.dumps({"refused": str(exc)}) + "\n")
         return 1

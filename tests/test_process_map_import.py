@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from mira.registry import Actor, set_registry
 from mira.registry import process_map_import as cmd
-from mira.registry import set_registry
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
 
@@ -126,3 +128,59 @@ def test_two_good_files_both_persist(reg, tmp_path):
     ]
     cmd.run(paths, dry_run=False, db=reg.db, actor="operator:ops")
     assert count(reg, "map_maps") == 2
+
+
+def make_large_file(key: str, job_ids: range) -> dict:
+    """Jobs that each hold three tickets."""
+    base = make_file(key)
+    jobs = [
+        {
+            **base["jobs"][0],
+            "id": f"j{i}",
+            "title": f"Send Quote {i}",
+            "work": [f"ACM-{i * 3 + n}" for n in (1, 2, 3)],
+        }
+        for i in job_ids
+    ]
+    return {**base, "jobs": jobs}
+
+
+def test_a_large_report_stays_one_short_line(reg, tmp_path, capsys, monkeypatch):
+    from mira.registry import access
+
+    monkeypatch.setattr(access, "operator_context", lambda: SimpleNamespace(principal="op:ops"))
+    keys = ("acme", "beta")
+    paths = [write(tmp_path, f"{k}.json", make_large_file(k, range(1000))) for k in keys]
+
+    async def add_tickets() -> None:
+        for number in range(1, 3001):
+            fields = {"ticket": f"ACM-{number}", "title": "Quote", "scope": "org"}
+            await reg.put_work(fields, Actor("human", "pat@example.com"))
+
+    asyncio.run(add_tickets())
+
+    def printed() -> dict:
+        assert cmd.main(paths) == 0
+        (line,) = capsys.readouterr().out.splitlines()
+        assert len(line.encode()) < 30_000
+        return json.loads(line)
+
+    first = printed()["maps"]
+    assert [m["file"] for m in first] == ["acme.json", "beta.json"]
+    for item in first:
+        assert item["counts"]["work"] == {"placed": 3000, "skipped": 0, "unchanged": 0}
+        assert item["counts"]["jobs"] == {"total": 1000, "kept": 0}
+        assert item["kept_jobs"] == []
+        assert item["kept_jobs_omitted"] == 0
+        assert "work_placed" not in item and "work_skipped" not in item
+
+    # A second file without those jobs keeps them all.
+    paths = [write(tmp_path, f"{k}.json", make_large_file(k, range(1000, 1001))) for k in keys]
+    second = printed()["maps"]
+    for item in second:
+        assert item["counts"]["jobs"] == {"total": 1001, "kept": 1000}
+        assert len(item["kept_jobs"]) + item["kept_jobs_omitted"] == item["counts"]["jobs"]["kept"]
+    assert any(item["kept_jobs_omitted"] > 0 for item in second)
+    listed = [job for item in second for job in item["kept_jobs"]]
+    assert 0 < len(listed) < 2000
+    assert all(job.keys() == {"id", "tickets"} and job["tickets"] == 3 for job in listed)
