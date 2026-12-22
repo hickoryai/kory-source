@@ -244,6 +244,9 @@ def _operations(words: list[str]) -> list[tuple[str, str]]:
         return [(mode, a) for a in _plain(args)]
     if name == "truncate":
         return [("write", a) for a in _plain(args)]
+    if name in ("perl", "ruby"):
+        # The rest of -Mstrict, -Ilib or -rjson is a name, not more flags.
+        args = [a for a in args if not re.match(r"-[MmIr]\w", a)]
     if name in ("sed", "gsed", "perl", "ruby") and _has(args, "i", "--in-place"):
         return [("write", a) for a in _plain(args)]
     if name == "sed" and any(a.startswith("--in-place") for a in args):
