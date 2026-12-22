@@ -12,6 +12,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import anyio
 import jwt
@@ -2764,14 +2765,39 @@ def test_verified_workstation_rejects_long_lived_and_untrusted_tokens(
             headers={"Authorization": f"Bearer {token}"},
         ).status_code
 
-    assert status(workstation_messaging(iat=int(time.time()) - 301)) == 401
-    token = workstation_messaging()
+    now = int(time.time())
+    assert status(workstation_messaging(iat=now - 301)) == 401
+    assert status(workstation_messaging(iat=now + 86400, exp=now + 86700)) == 401
+    token = workstation_messaging(iat=now, exp=now + 300)
+    assert status(token) == 200
     foreign = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public = foreign.public_key().public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
     )
     monkeypatch.setenv("REGISTRY_JWT_PUBLIC_KEY", public.decode())
     assert status(token) == 401
+
+
+def test_verified_workstation_token_that_expires_after_authentication_returns_rpc_errors(
+    source, workstation_messaging, monkeypatch
+):
+    expires = int(time.time()) + 30
+    token = workstation_messaging(exp=expires)
+    monkeypatch.setattr(mcp, "time", SimpleNamespace(time=lambda: expires))
+    batch = [
+        {"jsonrpc": "2.0", "id": index, "method": method}
+        for index, method in enumerate(("initialize", "ping", "tools/list", "tools/call"))
+    ]
+    reply = source.client.post("/mcp", json=batch, headers={"Authorization": f"Bearer {token}"})
+    assert reply.status_code == 200
+    assert reply.json() == [
+        {
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "error": {"code": -32001, "message": "verified workstation token has expired"},
+        }
+        for request in batch
+    ]
 
 
 def test_verified_workstation_stream_requires_fresh_credentials(source, workstation_messaging):

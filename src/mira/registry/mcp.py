@@ -1468,7 +1468,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
     params = msg.get("params") or {}
     if actor.verified_workstation:
         if claims is not None and time.time() >= claims["exp"]:
-            return _tool_error(msg_id, "verified workstation token has expired")
+            return _error(msg_id, -32001, "verified workstation token has expired")
         if not isinstance(params, dict):
             return _error(msg_id, -32602, "params must be an object")
     if method == "initialize":
