@@ -99,6 +99,8 @@ MESSAGING_UNAVAILABLE = (
 LOCK_KEY = 1530_9001
 METADATA_FIELDS = ("task", "repo", "workstation", "ticket", "pr", "client", "parent_session")
 _ADDRESS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+_WORKSTATION_PRINCIPAL = "verified-workstation"
+_WORKSTATION_LINK_FIELDS = {"workstation_association", "launch_request"}
 _ORG_ROW = 1
 
 _SESSION_COLUMNS = (
@@ -202,33 +204,48 @@ def person_of(actor: Actor, accounts: Iterable[str] = ()) -> str:
     as ``owner``. Otherwise a human's ``sub`` (a dashboard username, or a
     standalone human token). An agent token without ``owner`` has no person.
     """
+    if actor.verified_workstation:
+        return actor.owner  # The gateway already supplied the canonical owner.
     return resolve_person(actor.owner or (actor.sub if actor.is_human else ""), accounts)
+
+
+def _principal_kind(actor: Actor) -> str:
+    return _WORKSTATION_PRINCIPAL if actor.verified_workstation else actor.kind
+
+
+def _is_workstation_principal(principal: str) -> bool:
+    return bool(principal) and json.loads(principal)[0] == _WORKSTATION_PRINCIPAL
 
 
 def session_principal(actor: Actor) -> str:
     """Who holds a session address: the token's kind, ``sub`` and ``owner`` as signed.
 
-    Stable while dashboard accounts change, unlike the resolved owner.
+    Stable while dashboard accounts change. Verified workstations use a separate
+    kind in the principal key while remaining agents in the session and wire data.
     """
-    return json.dumps([actor.kind, actor.sub, actor.owner], separators=(",", ":"))
+    return json.dumps([_principal_kind(actor), actor.sub, actor.owner], separators=(",", ":"))
 
 
 def sender_principal(actor: Actor) -> str:
     """Whose sent messages these are: the session principal plus a pinned ``session``."""
-    return json.dumps([actor.kind, actor.sub, actor.owner, actor.session], separators=(",", ":"))
+    return json.dumps(
+        [_principal_kind(actor), actor.sub, actor.owner, actor.session], separators=(",", ":")
+    )
 
 
-def claimed_owner(row: dict) -> str:
-    """The person a session's registering token named, before resolution.
+def claimed_owner(row: dict, accounts: Iterable[str] = ()) -> str:
+    """The person a session's registering token named.
 
     Read from the stored principal, so the owner follows dashboard accounts
-    as they change instead of the account resolved at registration.
+    as they change. A verified workstation uses its canonical owner as signed.
     """
     principal = row.get("principal")
     if not principal:
-        return row.get("owner") or ""
+        return resolve_person(row.get("owner") or "", accounts)
     kind, sub, owner = json.loads(principal)
-    return owner or (sub if kind == "human" else "")
+    if kind == _WORKSTATION_PRINCIPAL:
+        return owner
+    return resolve_person(owner or (sub if kind == "human" else ""), accounts)
 
 
 def principal_key(principal: str) -> str:
@@ -416,6 +433,16 @@ class AgentNetwork:
 
     @staticmethod
     def public_message(row: dict) -> dict:
+        sender = {
+            "kind": row["sender_kind"],
+            "sub": row["sender_sub"],
+            "owner": row["sender_owner"],
+            "model": row["sender_model"],
+            "session": row["sender_session"],
+            "client": row["sender_client"],
+        }
+        if _is_workstation_principal(row["sender_principal"]):
+            sender["verified_workstation"] = True
         return {
             "id": row["id"],
             "client_message_id": row["client_message_id"],
@@ -424,14 +451,7 @@ class AgentNetwork:
             "body": row["body"],
             "status": row["status"],
             "status_reason": row["status_reason"],
-            "sender": {
-                "kind": row["sender_kind"],
-                "sub": row["sender_sub"],
-                "owner": row["sender_owner"],
-                "model": row["sender_model"],
-                "session": row["sender_session"],
-                "client": row["sender_client"],
-            },
+            "sender": sender,
             "attempts": int(row["attempts"]),
             "created_at": row["created_at"],
             "last_delivered_at": row["last_delivered_at"],
@@ -940,15 +960,22 @@ class AgentNetwork:
     def find(self, sender: Actor, args: dict | None = None) -> dict:
         """Live sessions in this organization, each with whether ``sender`` may message it."""
         args = args or {}
-        filters = {name: _text(args, name) for name in ("owner", "workstation", "repo", "ticket")}
+        filters = {name: _text(args, name) for name in ("workstation", "repo", "ticket")}
+        owner_filter = _text(args, "owner")
         query = _text(args, "query").lower()
         org = self.org_allows_all()
         members = self.members()
-        filters["owner"] = resolve_person(filters["owner"], members)
+        resolved_filter = resolve_person(owner_filter, members)
         policy = self._policy_snapshot()
         items = []
         for row in self.live_sessions():
-            row = {**row, "owner": resolve_person(claimed_owner(row), members)}
+            row = {**row, "owner": claimed_owner(row, members)}
+            if owner_filter:
+                selected_owner = (
+                    owner_filter if _is_workstation_principal(row["principal"]) else resolved_filter
+                )
+                if row["owner"] != selected_owner:
+                    continue
             if any(value and row[name] != value for name, value in filters.items()):
                 continue
             if query and not any(
@@ -974,7 +1001,7 @@ class AgentNetwork:
         row = self._get_session(_address(session_id))
         if row is None or row["status"] != "live" or not record_visible(row):
             raise NotFound(f"no live agent session {session_id}")
-        row = {**row, "owner": resolve_person(claimed_owner(row), self.members())}
+        row = {**row, "owner": claimed_owner(row, self.members())}
         decision = self.decide(viewer, row)
         return {
             **self.public_session(row),
@@ -1006,9 +1033,13 @@ class AgentNetwork:
         person = person_of(sender, team)
         # Resolved from the signed claim each time: accounts may have changed
         # since the session registered.
-        owner = resolve_person(claimed_owner(recipient), team)
+        owner = claimed_owner(recipient, team)
         if not owner:
-            if sender.sub == recipient["sub"] and sender.kind == recipient["actor_kind"]:
+            if (
+                not sender.verified_workstation
+                and sender.sub == recipient["sub"]
+                and sender.kind == recipient["actor_kind"]
+            ):
                 return Decision(True, "same_agent")
             return Decision(False, "denied")
         if person and person == owner:
@@ -1131,7 +1162,21 @@ class AgentNetwork:
 
     def _sender_session(self, sender: Actor, requested: Any) -> str:
         """The sending session: the token's claim, or one this principal registered."""
+        if sender.verified_workstation:
+            address = self._claimed_address(sender, requested)
+            row = self._get_session(address)
+            if (
+                row is None
+                or row["principal"] != session_principal(sender)
+                or row["status"] != "live"
+                or row["expires_at"] <= self.clock()
+            ):
+                raise Forbidden("register your pinned session before sending messages")
+            return address
         if sender.session:
+            row = self._get_session(sender.session)
+            if row and _is_workstation_principal(row["principal"]):
+                raise Forbidden("from_session must be a session this caller registered")
             return sender.session
         if requested in (None, ""):
             return ""
@@ -1233,7 +1278,7 @@ class AgentNetwork:
                 "id": message_id,
                 "client_message_id": client_id or message_id,
                 "recipient_session": to,
-                "recipient_owner": resolve_person(claimed_owner(recipient), team),
+                "recipient_owner": claimed_owner(recipient, team),
                 "sender_principal": sender_principal(sender),
                 "sender_key": principal_key(sender_principal(sender)),
                 "sender_kind": sender.kind,
@@ -1518,9 +1563,25 @@ TOOLS = [
     ),
 ]
 TOOL_NAMES = frozenset(t["name"] for t in TOOLS)
+VERIFIED_WORKSTATION_TOOLS = [
+    {
+        **tool,
+        "inputSchema": {
+            **tool["inputSchema"],
+            "properties": {
+                key: value
+                for key, value in tool["inputSchema"]["properties"].items()
+                if key not in _WORKSTATION_LINK_FIELDS
+            },
+        },
+    }
+    for tool in TOOLS
+]
 
 
 def call_tool(name: str, args: dict, actor: Actor) -> dict:
+    if actor.verified_workstation and _WORKSTATION_LINK_FIELDS.intersection(args):
+        raise Forbidden("verified workstation messaging cannot link workstations or launches")
     net = get_network()
     if name == "register_agent_session":
         return net.register(actor, args)

@@ -44,12 +44,54 @@ Identity comes only from the verified token, never from a request body:
   other token: its `kind`, `sub` and `owner` must match the session's
   registering token, a `session` claim pins it to that address, and it needs
   the current lease. It acknowledges only messages its own connection
-  delivered. The MCP tools for registering, renewing, sending, discovery and
-  polling require an ordinary token. An open receive-only stream still renews
-  its session through heartbeats. Ordinary tokens omit `aud`: a token with any
-  other `aud`, including an empty one, is refused everywhere.
+  delivered. An open receive-only stream still renews its session through
+  heartbeats. Ordinary tokens omit `aud`. A scoped audience is accepted only
+  by the endpoint that handles that scope.
   A Kory Source that predates this audience refuses receive-only tokens, so an
   issuer can switch to them without widening access anywhere.
+
+### Verified shared workstations
+
+This Source contract is for a gateway that verifies a shared workstation
+account and knows which canonical owner and agent session it is acting for.
+The gateway integration depends on the CLI support for separate MCP and
+stream credentials. A dashboard login is unnecessary for these credentials.
+
+The gateway issues two JWTs signed with RS256 using the key whose public
+half is configured in Source as `REGISTRY_JWT_PUBLIC_KEY`. Set `aud` to
+exactly one string per token.
+
+| Audience | Endpoint and permissions |
+|----------|--------------------------|
+| `kory-source:agent-messaging` | `POST /mcp` accepts initialization, ping, tool discovery and the eight session and messaging tools listed below. Workstation association and launch request fields are refused. |
+| `kory-source:agent-messaging-stream` | `/mcp/agent-stream` accepts the pinned session and its current lease. It can acknowledge only messages delivered on that connection. |
+
+Both tokens require `kind: "agent"`, `verified_workstation: true`, a stable
+machine `sub`, a `model`, the exact canonical `owner`, the pinned `session`,
+and integer `iat` and `exp` claims with a positive lifetime of at most 300
+seconds. The optional `client` claim describes the caller. Source rejects
+additional claims, including `repos`, and refuses multiple audiences. The
+identity strings are nonempty printable strings of at most 200 characters
+with no leading or trailing whitespace. Source uses the owner as signed.
+The gateway establishes that binding before issuing a token.
+
+Use the same `sub`, `owner` and `session` in both tokens and across refreshes.
+Choose a stable session address outside the server-reserved `s-` prefix.
+Register with the MCP credential before sending. Supply the returned session
+address and current lease when opening or reconnecting the stream with a
+fresh stream credential. Reuse the live lease on reconnect. Re-register when
+the session has ended, which issues a new lease and fences earlier
+connections. Signed workstation principals have separate session and sender
+identity from ordinary credentials. Messages they send include
+`sender.verified_workstation: true`.
+
+The existing recipient policy controls each direction. A shared account
+without dashboard membership can exchange messages with sessions of the same
+owner. Cross-owner messaging requires an applicable grant, saved team setting
+for a dashboard member sending to that owner, or organization override.
+These credentials grant only the messaging operations above. Dashboard
+access, conversation history, workstation registration and recovery, remote
+starts, and ticket dispatch require their own authorization.
 
 ## Session lifecycle (MCP tools)
 
@@ -74,7 +116,7 @@ fields, described under [Workstations](#workstations-and-remote-starts):
 did not). A client that sends neither works as before.
 
 Renew, close, receive and acknowledge need a token with the registering
-token's `kind`, `sub` and `owner` claim exactly as signed, plus the current
+token's principal namespace, `kind`, `sub` and `owner` exactly as signed, plus the current
 `lease`. The address belongs to that principal even if the owner later signs
 in to the dashboard under a differently cased account; the owner shown and
 used for permissions is resolved again against the current accounts.
