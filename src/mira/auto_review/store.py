@@ -24,7 +24,7 @@ import logging
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -99,6 +99,7 @@ RETRYABLE_SKIP_CODES = frozenset(
     }
 )
 
+_HEAD_ROLE_KEY = "platform, owner, repo, pr_number, head_sha, role"
 _REQUEST_SCHEMA = """
     id TEXT PRIMARY KEY,
     platform TEXT NOT NULL,
@@ -141,7 +142,7 @@ CREATE TABLE IF NOT EXISTS review_deliveries (
 CREATE INDEX IF NOT EXISTS review_deliveries_request_idx ON review_deliveries (request_id);
 CREATE TABLE IF NOT EXISTS auto_review_requests (
 {_REQUEST_SCHEMA},
-    UNIQUE (platform, owner, repo, pr_number, head_sha, role)
+    UNIQUE ({_HEAD_ROLE_KEY})
 );
 CREATE TABLE IF NOT EXISTS auto_review_history (
 {_REQUEST_SCHEMA}
@@ -242,7 +243,6 @@ _REQUEST_HISTORY = (
     f"(SELECT {_REQUEST_COLUMNS} FROM auto_review_requests "
     f"UNION ALL SELECT {_REQUEST_COLUMNS} FROM auto_review_history)"
 )
-_REQUEST_COLUMN_NAMES = tuple(part.strip() for part in _REQUEST_COLUMNS.split(","))
 
 _WORK_COLUMNS = (
     "id, request_id, state, prompt, model, timeout_seconds, conversation_id, close, "
@@ -648,8 +648,6 @@ class AutoReviewStore:
             with self._cursor() as cur:
                 yield cur
             return
-        from contextlib import closing
-
         # Serialize competing deliveries before a duplicate-key insert can
         # acquire a shared lock. Supersession can affect several heads.
         key = f"review:{owner}/{repo}#{pr_number}"
@@ -1097,94 +1095,117 @@ class AutoReviewStore:
             )
 
     def _ensure_head_role_unique(self, cur: Any) -> None:
-        """Let one head store both roles.
-
-        A database created before the role was part of the key still has a
-        unique constraint on the head alone. New installs already have the
-        five-column key from ``SCHEMA``.
-        """
+        """Keep the deployed queue key and migrate rows from the intermediate schema."""
         if self._db._backend == "sqlite":
             cur.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' "  # noqa: S608
+                "SELECT sql FROM sqlite_master WHERE type = 'table' "
                 "AND name = 'auto_review_requests'"
             )
             row = cur.fetchone()
             sql = " ".join((row[0] or "").split()) if row else ""
-            if "head_sha, role)" in sql:
-                return
-            self._rebuild_sqlite_requests(cur)
+            if f"UNIQUE ({_HEAD_ROLE_KEY})" not in sql:
+                self._rebuild_sqlite_requests(cur)
             return
         if self._db._backend == "mysql":
-            # MySQL support started after the role joined the key.
+            if self._mysql_archive_column_exists(cur):
+                self._restore_mysql_queue_key()
             return
+        keys = self._postgres_queue_keys(cur)
+        if any("archive_id" in definition for _, definition in keys) or not any(
+            definition == f"UNIQUE ({_HEAD_ROLE_KEY})" for _, definition in keys
+        ):
+            self._restore_postgres_queue_key()
+
+    @staticmethod
+    def _archive_intermediate_rows(cur: Any) -> None:
         cur.execute(
-            "SELECT con.conname, pg_get_constraintdef(con.oid) "  # noqa: S608
-            "FROM pg_constraint con "
-            "JOIN pg_class rel ON rel.oid = con.conrelid "
-            "WHERE rel.relname = 'auto_review_requests' AND con.contype = 'u'"
+            f"INSERT INTO auto_review_history ({_REQUEST_COLUMNS}) "  # noqa: S608
+            f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE archive_id <> ''"
         )
-        has_role_key = False
-        drop_names: list[str] = []
-        for name, definition in cur.fetchall():
-            text = str(definition).lower()
-            if "head_sha" in text and "role" in text:
-                has_role_key = True
-            elif "head_sha" in text:
-                drop_names.append(str(name))
-        for name in drop_names:
-            if not name.replace("_", "").isalnum():
-                continue
-            cur.execute(
-                'ALTER TABLE auto_review_requests DROP CONSTRAINT "' + name + '"'  # noqa: S608
-            )
-        if not has_role_key:
-            cur.execute(
-                "ALTER TABLE auto_review_requests "  # noqa: S608
-                "ADD CONSTRAINT auto_review_head_role_key "
-                "UNIQUE (platform, owner, repo, pr_number, head_sha, role)"
-            )
+        cur.execute("DELETE FROM auto_review_requests WHERE archive_id <> ''")
+
+    @staticmethod
+    def _postgres_queue_keys(cur: Any) -> list[tuple[str, str]]:
+        cur.execute(
+            "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conrelid = 'auto_review_requests'::regclass AND contype = 'u'"
+        )
+        return [
+            (name, definition) for name, definition in cur.fetchall() if "head_sha" in definition
+        ]
+
+    def _restore_postgres_queue_key(self) -> None:
+        from psycopg import sql
+
+        from mira.db.postgres import connect
+
+        with closing(connect(self._db._url)) as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute("LOCK TABLE auto_review_requests IN ACCESS EXCLUSIVE MODE")
+            keys = self._postgres_queue_keys(cur)
+            expected = f"UNIQUE ({_HEAD_ROLE_KEY})"
+            has_archive_key = any("archive_id" in definition for _, definition in keys)
+            if has_archive_key:
+                self._archive_intermediate_rows(cur)
+            changes = [
+                sql.SQL("DROP CONSTRAINT {}").format(sql.Identifier(name))
+                for name, definition in keys
+                if definition != expected
+            ]
+            if not any(definition == expected for _, definition in keys):
+                changes.append(sql.SQL("ADD " + expected))
+            if has_archive_key:
+                changes.append(sql.SQL("DROP COLUMN archive_id"))
+            if changes:
+                cur.execute(
+                    sql.SQL("ALTER TABLE auto_review_requests ") + sql.SQL(", ").join(changes)
+                )
+
+    @staticmethod
+    def _mysql_archive_column_exists(cur: Any) -> bool:
+        cur.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
+            "AND table_name = 'auto_review_requests' AND column_name = 'archive_id'"
+        )
+        return bool(cur.fetchone())
+
+    def _restore_mysql_queue_key(self) -> None:
+        from mira.db import mysql
+
+        with (
+            closing(mysql.connect(self._db._url)) as conn,
+            conn.transaction(),
+            conn.cursor() as cur,
+        ):
+            cur.lock_for_transaction("auto_review_requests:restore_key")
+            if not self._mysql_archive_column_exists(cur):
+                return
+            self._archive_intermediate_rows(cur)
+            # MySQL commits the row move before DDL. If either statement fails,
+            # a retry sees the old column and no rows left to move.
+            with conn.raw.cursor() as native:
+                native.execute(
+                    "ALTER TABLE auto_review_requests MODIFY mira_uk_1 BINARY(32) AS "
+                    "(UNHEX(SHA2(JSON_ARRAY(platform, owner, repo, pr_number, head_sha, role), 256))) "
+                    "STORED NOT NULL INVISIBLE"
+                )
+                native.execute("ALTER TABLE auto_review_requests DROP COLUMN archive_id")
 
     def _rebuild_sqlite_requests(self, cur: Any) -> None:
-        """Copy request rows onto a table whose unique key includes role."""
+        """Copy current runs onto the correct key and retain any intermediate history."""
+        cur.execute("PRAGMA table_info(auto_review_requests)")
+        if any(row[1] == "archive_id" for row in cur.fetchall()):
+            self._archive_intermediate_rows(cur)
+        cur.execute("ALTER TABLE auto_review_requests RENAME TO auto_review_requests_old")
         cur.execute(
-            "ALTER TABLE auto_review_requests RENAME TO auto_review_requests_old"  # noqa: S608
+            f"CREATE TABLE auto_review_requests ({_REQUEST_SCHEMA}, UNIQUE ({_HEAD_ROLE_KEY}))"  # noqa: S608
         )
         cur.execute(
-            "CREATE TABLE auto_review_requests ("  # noqa: S608
-            "id TEXT PRIMARY KEY, platform TEXT NOT NULL, owner TEXT NOT NULL, "
-            "repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, "
-            "base_sha TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', "
-            "installation_id INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, "
-            "posted_review_id TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '', "
-            "error_message TEXT NOT NULL DEFAULT '', lease_owner TEXT NOT NULL DEFAULT '', "
-            "lease_expires_at DOUBLE PRECISION NOT NULL DEFAULT 0, "
-            "created_at DOUBLE PRECISION NOT NULL, updated_at DOUBLE PRECISION NOT NULL, "
-            "started_at DOUBLE PRECISION NOT NULL DEFAULT 0, "
-            "finished_at DOUBLE PRECISION NOT NULL DEFAULT 0, "
-            "interrupt_count INTEGER NOT NULL DEFAULT 0, "
-            "role TEXT NOT NULL DEFAULT 'opinion', skill TEXT NOT NULL DEFAULT '', "
-            "reviewer_routing_json TEXT NOT NULL DEFAULT '', "
-            "post_attempts INTEGER NOT NULL DEFAULT 0, "
-            "post_retry_since DOUBLE PRECISION NOT NULL DEFAULT 0, "
-            "retry_at DOUBLE PRECISION NOT NULL DEFAULT 0, "
-            "retry_result_json TEXT NOT NULL DEFAULT '', "
-            "posted_confidence INTEGER NOT NULL DEFAULT 0, "
-            "seat_retry_count INTEGER NOT NULL DEFAULT 0, "
-            "verify_pending_post INTEGER NOT NULL DEFAULT 0, "
-            "required_check_incomplete INTEGER NOT NULL DEFAULT 0, "
-            "UNIQUE (platform, owner, repo, pr_number, head_sha, role))"
+            f"INSERT INTO auto_review_requests ({_REQUEST_COLUMNS}) "  # noqa: S608
+            f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests_old"
         )
-        cur.execute("PRAGMA table_info(auto_review_requests_old)")
-        old_names = {row[1] for row in cur.fetchall()}
-        shared = [name for name in _REQUEST_COLUMN_NAMES if name in old_names]
-        cols = ", ".join(shared)
+        cur.execute("DROP TABLE auto_review_requests_old")
         cur.execute(
-            f"INSERT INTO auto_review_requests ({cols}) "  # noqa: S608
-            f"SELECT {cols} FROM auto_review_requests_old"  # noqa: S608
-        )
-        cur.execute("DROP TABLE auto_review_requests_old")  # noqa: S608
-        cur.execute(
-            "CREATE INDEX IF NOT EXISTS auto_review_requests_state_idx "  # noqa: S608
+            "CREATE INDEX IF NOT EXISTS auto_review_requests_state_idx "
             "ON auto_review_requests (state, created_at)"
         )
 

@@ -3277,6 +3277,47 @@ def test_previous_head_role_schema_retains_posted_review(db, monkeypatch):
     assert len(store.list_for_head("example", "project", 7, HEAD)) == 2
 
 
+def test_intermediate_queue_schema_moves_archived_rows_to_history(db, monkeypatch):
+    from mira.auto_review import store as store_module
+
+    legacy = store_module.SCHEMA.replace(
+        "    UNIQUE (platform, owner, repo, pr_number, head_sha, role)",
+        "    archive_id TEXT NOT NULL DEFAULT '',\n"
+        "    UNIQUE (platform, owner, repo, pr_number, head_sha, role, archive_id)",
+        1,
+    )
+    with monkeypatch.context() as patcher:
+        patcher.setattr(store_module, "SCHEMA", legacy)
+        patcher.setattr(AutoReviewStore, "_ensure_head_role_unique", lambda *_: None)
+        store = _store(db)
+    with store._cursor() as cur:
+        for request_id, archive_id, review_id in (("current", "", "43"), ("old", "old", "42")):
+            cur.execute(
+                "INSERT INTO auto_review_requests "
+                "(id, platform, owner, repo, pr_number, head_sha, role, state, posted_review_id, "
+                "created_at, updated_at, archive_id) "
+                "VALUES (?, 'github', 'example', 'project', 7, ?, 'gate', 'posted', ?, 1, 1, ?)",
+                (request_id, HEAD, review_id, archive_id),
+            )
+    # Run startup twice to catch partially applied or repeated migrations.
+    _store(db)
+    store = _store(db)
+    assert store.get("old").posted_review_id == "42"
+    assert store.get_by_head("example", "project", 7, HEAD, role="gate").id == "current"
+    assert len(store.list_for_head("example", "project", 7, HEAD)) == 2
+    row, created = store.enqueue(
+        platform="github",
+        owner="example",
+        repo="project",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        role="gate",
+    )
+    assert not created and row.id == "current"
+
+
 def test_failed_manual_review_keeps_automatic_post_suppression(db):
     store = _store(db)
     old = _running(store)
