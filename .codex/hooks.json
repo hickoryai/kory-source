@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.agents/hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" SessionStart",
+            "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.agents/hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" SessionStart codex",
             "timeout": 10
           }
         ]

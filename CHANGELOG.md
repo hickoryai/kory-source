@@ -39,6 +39,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that runs it, and work on a stock macOS. `ship-pr` takes its gate helpers from
   the merge base, so a pull request cannot change the gate that judges it. A
   repository's own skill of the same name is never replaced.
+- **The same script connects agent clients to Kory Source.** It adds a `kory`
+  MCP server to the project settings of each client, and the guard protects it.
+  An existing `kory` server, or one at the same address, stays as it is.
 - **Every Jev call is recorded, with what it changed.** Kory Source keeps each
   call's outcome, latency and counts, the word-match ids, the ids only Jev
   added, and how each judged conflict candidate was found. A search that Jev

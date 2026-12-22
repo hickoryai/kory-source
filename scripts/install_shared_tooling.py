@@ -8,6 +8,8 @@ The originals live in this repository at the paths they are installed to, and
 settings files and ``AGENTS.md`` only the Kory Source entries change. A second
 run changes nothing, and a run on this repository only checks the originals.
 
+A repository's own Kory Source server entry stays as it is, and none is added beside it.
+
 Every file is read and checked before the first one is written, so a refused
 install leaves the target as it was.
 """
@@ -56,11 +58,11 @@ def merge(kind: str, text: str | None, ours: object) -> str:
     """``text`` with its Kory Source part replaced by ``ours`` and nothing else changed."""
     if text is not None and text.strip() and state.owned(kind, text) == ours:
         return text
-    if kind == "section":
+    if kind in ("section", "mcp-toml"):
         body = text or ""
         eol = "\r\n" if "\r\n" in body else "\n"
         section = str(ours).replace("\n", eol)
-        span = state.section_span(body)
+        span = state.section_span(body, kind)
         if span:
             return body[: span[0]] + section + body[span[1] :]
         body = body.rstrip("\r\n")
@@ -68,6 +70,9 @@ def merge(kind: str, text: str | None, ours: object) -> str:
     data = state.load_json(text) if text and text.strip() else {}
     if kind == "named-hooks":
         data[state.HOOK_NAME] = ours
+        return _dump(data, text)
+    if kind == "mcp-json":
+        data.setdefault("mcpServers", {})[state.SERVER] = ours
         return _dump(data, text)
     hooks = data.setdefault("hooks", {})
     for event in list(hooks):
@@ -113,6 +118,17 @@ def originals() -> tuple[list[str], dict[str, tuple[str, object]]]:
     return copy, entries
 
 
+def _check_toml(path: str, text: str) -> None:
+    try:
+        import tomllib
+    except ImportError:  # Before Python 3.11. The entry itself is still checked.
+        return
+    try:
+        tomllib.loads(text)
+    except ValueError as exc:
+        raise InstallError(f"{path}: it is not valid TOML ({exc})") from exc
+
+
 def _inside(target: Path, path: str) -> Path:
     """The file to write for ``path``. A folder link must not lead out of the target."""
     file = target / path
@@ -143,6 +159,20 @@ def install(target: Path) -> list[str]:
         raise InstallError(f"{target} is not the top folder of a git checkout")
     if state.is_source(target):
         raise InstallError(f"{target} holds the originals; run its own copy of this script")
+    old_lock = _read(_inside(target, state.LOCK))
+    old = state.lock_record(target)
+    address = entries[state.MCP_FILE][1]["url"]
+    for path, (kind, _) in list(entries.items()):
+        text = _read(_inside(target, path)) or ""
+        if not kind.startswith("mcp-") or not text.strip() or path in old["entries"]:
+            continue
+        try:
+            # A server that no earlier install wrote is the repository's own, and stays.
+            marked = kind == "mcp-toml" and state.owned(kind, text)
+            if not marked and state.has_server(kind, text, address):
+                del entries[path]
+        except ValueError as exc:
+            raise InstallError(f"{path}: {exc}") from exc
     if ignored := _ignored(target, [*copy, *entries, state.LOCK]):
         raise InstallError(
             "git ignores these paths, so nobody else would get them. Un-ignore them first: "
@@ -157,19 +187,21 @@ def install(target: Path) -> list[str]:
             merged = merge(kind, text, ours)
         except ValueError as exc:
             raise InstallError(f"{path}: {exc}") from exc
+        if kind == "mcp-toml":
+            _check_toml(path, merged)
         if merged != text:
             writes[path] = merged
 
     lock = {
         "entries": {p: [kind, state.owned_digest(ours)] for p, (kind, ours) in entries.items()},
         "files": {p: state.file_digest(SOURCE / p) for p in copy},
+        "mcp_url": address,
     }
     lock_text = json.dumps(lock, indent=2, sort_keys=True) + "\n"
-    old_lock = _read(_inside(target, state.LOCK))
     if lock_text != old_lock:
         writes[state.LOCK] = lock_text
     copies = [p for p in copy if state.file_digest(target / p) != lock["files"][p]]
-    if own := _own_skills(target, copies, _installed_files(old_lock)):
+    if own := _own_skills(target, copies, old["files"]):
         raise InstallError(
             "this repository has its own skills at these paths, and an install would replace "
             f"them: {', '.join(own)}. Rename or remove them first"
@@ -178,7 +210,7 @@ def install(target: Path) -> list[str]:
         if (target / path).is_dir() and not (target / path).is_symlink():
             raise InstallError(f"{path} is a folder in {target}")
         _inside(target, str(Path(path).parent / ".kory-source"))
-    retired = _retired(target, old_lock, set(copy))
+    retired = _retired(target, old["files"], set(copy))
 
     for path in copies:
         original, file = SOURCE / path, target / path
@@ -199,14 +231,6 @@ def install(target: Path) -> list[str]:
     return sorted([*copies, *retired, *writes])
 
 
-def _installed_files(old_lock: str | None) -> dict[str, str]:
-    """The files an earlier install wrote, with their hashes."""
-    try:
-        return dict(state.load_json(old_lock)["files"]) if old_lock else {}
-    except (KeyError, TypeError, ValueError):
-        return {}
-
-
 def _own_skills(target: Path, copies: list[str], installed: dict[str, str]) -> list[str]:
     """Skills of the repository itself that an install would overwrite."""
     found = set()
@@ -222,10 +246,10 @@ def _own_skills(target: Path, copies: list[str], installed: dict[str, str]) -> l
     return sorted(found)
 
 
-def _retired(target: Path, old_lock: str | None, current: set[str]) -> list[str]:
+def _retired(target: Path, files: dict[str, str], current: set[str]) -> list[str]:
     """Files an earlier install wrote, unchanged since, that are no longer shared."""
     found = []
-    for path, expected in _installed_files(old_lock).items():
+    for path, expected in files.items():
         if path in current or ".." in Path(path).parts or Path(path).is_absolute():
             continue
         if state.file_digest(target / path) == expected:

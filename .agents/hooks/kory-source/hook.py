@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""The one entry point of the shared Kory Source hooks: ``hook.py <event>``.
+"""The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
 Every agent CLI runs this file from its own settings, with the event's JSON on
 stdin. ``guard`` checks a tool call before it runs. ``saved_rules`` checks a turn
-before it ends. Any error lets the agent go on.
+before it ends. Any error lets the agent go on. Codex sends the same JSON as Claude Code, so
+its settings name it where the difference matters.
 """
 
 from __future__ import annotations
@@ -41,9 +42,29 @@ def _context(client: str, text: str) -> None:
     print(json.dumps(answer))
 
 
-def run(event: str, data: dict) -> int:
+def _start_report(root: Path, client: str) -> str:
+    """What a new session must know about this installation, or nothing."""
+    import install_state as state
+
+    parts = []
+    if found := state.problems(root):
+        parts.append(
+            "The shared Kory Source files in this repository are missing or old:\n"
+            + "\n".join(f"- {problem}" for problem in found)
+            + f"\nDo not repair them by hand. Run `{state.INSTALLER} --target <this repository>` "
+            "from an up-to-date Kory Source checkout, and tell the person that these checks may "
+            "not work until then."
+        )
+    if why := state.no_connection(root, client):
+        parts.append(
+            f"{why} Kory Source tools such as `put_decision` are available here only if the "
+            "person's own client settings add the server."
+        )
+    return "\n\n".join(parts)
+
+
+def run(event: str, data: dict, client: str = "") -> int:
     import guard
-    import install_state
     import saved_rules
     from payload import Payload
 
@@ -59,16 +80,8 @@ def run(event: str, data: dict) -> int:
         if reason := saved_rules.end_turn(payload, ROOT):
             decision = "continue" if payload.client == "agy" else "block"
             print(json.dumps({"decision": decision, "reason": reason}))
-    elif event == "SessionStart" and (found := install_state.problems(ROOT)):
-        _context(
-            payload.client,
-            "The shared Kory Source files in this repository are missing or old:\n"
-            + "\n".join(f"- {problem}" for problem in found)
-            + "\nDo not repair them by hand. Run `"
-            + install_state.INSTALLER
-            + " --target <this repository>` from an up-to-date Kory Source checkout, and tell the "
-            "person that these checks may not work until then.",
-        )
+    elif event == "SessionStart" and (report := _start_report(ROOT, client or payload.client)):
+        _context(payload.client, report)
     return 0
 
 
@@ -78,7 +91,7 @@ def main() -> int:
         signal.alarm(_SECONDS)
     try:
         data = json.load(sys.stdin)
-        return run(sys.argv[1], data) if isinstance(data, dict) else 0
+        return run(*sys.argv[1:2], data, *sys.argv[2:3]) if isinstance(data, dict) else 0
     except Exception as exc:  # A broken check must never stop the agent.
         print(f"kory-source hook skipped: {exc!r}", file=sys.stderr)
         return 0

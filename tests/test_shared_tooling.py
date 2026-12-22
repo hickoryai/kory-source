@@ -9,10 +9,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,11 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "scripts/install_shared_tooling.py"
 HOOK = ".agents/hooks/kory-source/hook.py"
 CLIENTS = ("claude", "codex", "grok", "agy", "kory")
+# The one organization address the owner allows in the shared files, and only in these three.
+ADDRESS = "https://kory.hickory.ai/mcp"
+MCP, CODEX = ".mcp.json", ".codex/config.toml"
+AGY = ".agents/plugins/kory-source/mcp_config.json"
+CONNECTIONS = (MCP, CODEX, AGY)
 SAVED_REPLY = "Scored all three. I also saved your rule for future scoring PRs."
 
 
@@ -78,7 +85,12 @@ class Session:
         self.client, self.root, self.home, self.id = client, root, home, session
         home.mkdir(exist_ok=True)
 
-    def fire(self, event: str, **fields) -> subprocess.CompletedProcess[str]:
+    def start(self) -> str:
+        """The session-start report, with the arguments this client's settings pass."""
+        done = self.fire("SessionStart", *(["codex"] if self.client == "codex" else []))
+        return done.stdout
+
+    def fire(self, event: str, *args: str, **fields) -> subprocess.CompletedProcess[str]:
         env = {"PATH": os.environ["PATH"], "HOME": str(self.home)}
         base: dict = {"cwd": str(self.root)}
         if self.client in ("claude", "codex"):
@@ -90,7 +102,7 @@ class Session:
         else:
             base = {"session_id": self.id, "event": event, "working_dir": str(self.root)}
         done = subprocess.run(
-            [sys.executable, str(self.root / HOOK), event],
+            [sys.executable, str(self.root / HOOK), event, *args],
             input=json.dumps(base | fields),
             capture_output=True,
             text=True,
@@ -228,7 +240,8 @@ def test_installs_only_the_listed_files_and_a_second_run_changes_nothing(repo, i
     listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())
     changed = installer.install(repo)
     lock = ".agents/hooks/kory-source/installed.json"
-    assert set(changed) == {*listed["copy"], *listed["merge"], lock} == set(_snapshot(repo))
+    expected = {*listed["copy"], *listed["merge"], lock}
+    assert set(changed) == expected == set(_snapshot(repo))
     for path in listed["copy"]:
         assert _content(repo / path) == _content(ROOT / path)
         assert os.access(repo / path, os.X_OK) == os.access(ROOT / path, os.X_OK)
@@ -284,6 +297,10 @@ def test_keeps_a_repository_s_own_settings_and_rules(repo, installer):
         (".codex/hooks.json", '{"hooks": []}', "not an object"),
         ("AGENTS.md", "<!-- kory-source:begin -->\n", "exactly one"),
         (".gitignore", ".claude/\n", "git ignores"),
+        (".gitignore", ".mcp.json\n", "git ignores"),
+        (".mcp.json", '{"mcpServers": []}', "not an object"),
+        (CODEX, "mcp_servers = {}\n", "inline"),
+        (CODEX, "# kory-source:begin\n", "exactly one"),
     ],
 )
 def test_a_refused_install_writes_nothing(repo, installer, capsys, path, text, why):
@@ -346,7 +363,8 @@ def test_an_unlisted_file_beside_the_originals_is_refused(installer, tmp_path, m
             symlinks=True,
             ignore=shutil.ignore_patterns("__pycache__"),
         )
-    shutil.copy(ROOT / "AGENTS.md", source)
+    for path in ("AGENTS.md", MCP):
+        shutil.copy(ROOT / path, source)
     monkeypatch.setattr(installer, "SOURCE", source)
     installer.originals()
     for path in (".agents/hooks/kory-source/helper.py", ".claude/skills/linear/helper.py"):
@@ -455,16 +473,69 @@ def test_guard_refuses_every_installed_skill_file(installed, tmp_path):
     assert allowed == []
 
 
-def test_shared_content_is_public_and_neutral():
+def _private(path: str, text: str) -> set[str]:
+    """What the public audit finds in a shared file, with the one address allowed."""
     audit = _module("audit_public_image", ROOT / "scripts/audit_public_image.py")
+    if path not in CONNECTIONS:
+        return audit.scan(text.encode())
+    found = audit.scan(text.encode(), (ADDRESS.encode(),))
+    # The scan allows the address inside a longer one, so each address must be exactly it.
+    other = set(re.findall(r"""https?://[^\s"']*""", text)) - {ADDRESS}
+    return found | ({"other-address"} if other else set())
+
+
+def test_shared_content_is_public_and_neutral():
     listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())
     rules = (ROOT / "AGENTS.md").read_text()
     section = rules[rules.index("<!-- kory-source:begin") :]
     texts = {p: _content(ROOT / p).decode() for p in [*listed["copy"], *listed["merge"]]}
     texts["AGENTS.md"] = section[: section.index("<!-- kory-source:end")]
+    assert set(CONNECTIONS) < set(texts)
     for path, text in texts.items():
-        assert not audit.scan(text.encode()), path
+        assert not _private(path, text), path
         assert "`remember`" not in text and "/opt/" not in text, path
+
+
+@pytest.mark.parametrize("path", CONNECTIONS)
+@pytest.mark.parametrize(
+    "private",
+    [
+        "Hickory",
+        "HAI-1",
+        "https://hickory.ai",
+        "https://other.hickory.ai/mcp",
+        "https://kory.hickory.ai/other",
+        "https://kory.hickory.ai/mcp-other",
+        "http://kory.hickory.ai/mcp",
+        "https://kory.hickory.ai/mcp?key=x",
+    ],
+)
+def test_only_the_one_address_is_allowed_in_a_connection_file(path, private):
+    text = (ROOT / path).read_text()
+    assert ADDRESS in text and not _private(path, text)
+    assert _private(path, text + f"\n# {private}\n")
+    assert _private(path, text.replace(ADDRESS, private))
+
+
+def test_the_address_is_allowed_in_no_other_shared_file():
+    assert _private("AGENTS.md", ADDRESS) == {"organization-reference"}
+
+
+def test_the_connection_files_stay_out_of_the_image(tmp_path):
+    """CI exports the real build context and runs the same audit on it."""
+    rules = (ROOT / ".dockerignore").read_text().split("\n")
+    rules = [rule for rule in rules if rule and not rule.startswith("#")]
+    assert rules[0] == "**"
+    admitted = [rule[1:].split("/")[0] for rule in rules if rule.startswith("!")]
+    assert not {path.split("/")[0] for path in CONNECTIONS} & set(admitted)
+    assert not any("*" in top for top in admitted)
+
+    audit = _module("audit_public_image", ROOT / "scripts/audit_public_image.py")
+    for path in CONNECTIONS:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / path, tmp_path / path)
+    found = audit.audit_context(tmp_path)
+    assert {(path, "unexpected-context-input") for path in CONNECTIONS} <= set(found)
 
 
 def test_every_settings_file_survives_a_missing_hook(installed):
@@ -491,6 +562,165 @@ def test_every_settings_file_survives_a_missing_hook(installed):
     for command in set(commands):
         done = subprocess.run(["sh", "-c", command], cwd=installed, env=env, input="{}", text=True)
         assert done.returncode == 0, command
+
+
+# --- MCP server entry ----------------------------------------------------------
+
+
+def _servers(root: Path) -> dict:
+    """The server as each client's own file states it."""
+    found = {}
+    for path in (MCP, AGY):
+        if (root / path).exists():
+            found[path] = json.loads((root / path).read_text())["mcpServers"].get("kory")
+    if (root / CODEX).exists():
+        found[CODEX] = tomllib.loads((root / CODEX).read_text()).get("mcp_servers", {}).get("kory")
+    return {path: server for path, server in found.items() if server}
+
+
+def test_writes_an_address_in_the_shape_each_client_reads(installed):
+    assert _servers(installed) == {
+        MCP: {"type": "http", "url": ADDRESS},  # Claude Code, Grok and the kory CLI
+        CODEX: {"url": ADDRESS},
+        AGY: {"url": ADDRESS},
+    }
+
+
+def test_the_mcp_entry_leaves_a_repository_s_other_servers(repo, installer):
+    own = {"mcpServers": {"own": {"command": "own"}}, "other": 1}
+    toml = 'model = "own"\n\n[mcp_servers.own]\ncommand = "own"  # kory\n'
+    (repo / MCP).write_text(json.dumps(own, indent=4) + "\n")
+    (repo / ".codex").mkdir()
+    (repo / CODEX).write_text(toml)
+    installer.install(repo)
+    data = json.loads((repo / MCP).read_text())
+    assert data["mcpServers"].pop("kory") and data == own
+    assert (repo / CODEX).read_text().startswith(toml)
+    assert set(tomllib.loads((repo / CODEX).read_text())["mcp_servers"]) == {"own", "kory"}
+    assert installer.install(repo) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        # A variable with a default address, beside another server.
+        (
+            MCP,
+            '{"mcpServers": {"kory": {"type": "http", "url": "${KORY_MCP_URL:-https://a.example/mcp}"},'
+            ' "own": {"command": "own"}}}',
+        ),
+        (MCP, '{"mcpServers": {"kory": {"command": "own"}}}'),
+        (MCP, json.dumps({"mcpServers": {"renamed": {"url": ADDRESS}}})),
+        (MCP, json.dumps({"mcpServers": {"renamed": {"url": "${OWN_URL:-" + ADDRESS + "}"}}})),
+        (CODEX, '[mcp_servers."kory"]\nurl = "https://a.example/mcp"\n'),
+        (CODEX, "[mcp_servers]\nkory.url = 'https://a.example/mcp'\n"),
+        (CODEX, '[mcp_servers."\\u006bory"]\nurl = "https://a.example/mcp"\n'),
+        (CODEX, '[mcp_servers]\n"\\U0000006bory" = { url = "https://a.example/mcp" }\n'),
+        (CODEX, f'[mcp_servers.renamed]\nurl = "{ADDRESS}" # own\n'),
+        (CODEX, 'mcp_servers = { kory = { url = "https://a.example/mcp" } }\n'),
+    ],
+)
+def test_an_existing_server_stays_as_it_is(repo, installer, tmp_path, path, text):
+    (repo / path).parent.mkdir(exist_ok=True)
+    (repo / path).write_text(text)
+    assert path not in installer.install(repo)
+    assert (repo / path).read_text() == text
+    assert installer.install(repo) == []
+    assert set(_servers(repo)) >= {MCP, CODEX, AGY} - {path}
+
+    # It is the repository's own, so the guard does not hold it.
+    claude = Session("claude", repo, tmp_path / "home")
+    assert claude.denied(claude.write(path, "")) is None
+    client = "codex" if path == CODEX else "claude"
+    assert Session(client, repo, tmp_path / "home").start() == ""
+
+
+def test_later_runs_repair_the_entries(installed, installer):
+    file = installed / MCP
+    file.write_text(file.read_text().replace(ADDRESS, "https://a.example/mcp"))
+    (installed / CODEX).unlink()
+    assert installer.install(installed) == [CODEX, MCP]
+    assert [s["url"] for s in _servers(installed).values()] == [ADDRESS] * 3
+
+
+def test_guard_protects_the_mcp_entry_in_every_client(session):
+    root = session.root
+    data = json.loads((root / MCP).read_text())
+    data["mcpServers"] = {"own": {"command": "old"}} | data["mcpServers"]
+    (root / MCP).write_text(json.dumps(data, indent=2))
+    (root / CODEX).write_text('model = "old"\n\n' + (root / CODEX).read_text())
+    for path in (MCP, CODEX):
+        assert session.denied(session.replace(path, "old", "new")) is None
+        assert session.denied(session.replace(path, ADDRESS, "https://other.example.com/mcp"))
+        assert session.denied(session.shell(f"rm {path}"))
+    assert session.denied(session.write(AGY, "{}"))
+    # A second table of the same name would stop Codex from reading the file.
+    table = 'model = "old"\n[mcp_servers.kory]\nenabled = false'
+    assert session.denied(session.replace(CODEX, 'model = "old"', table))
+
+
+@pytest.mark.parametrize(("client", "path"), [("claude", MCP), ("grok", MCP), ("codex", CODEX)])
+def test_the_start_report_names_a_file_with_no_connection(repo, installer, tmp_path, client, path):
+    own = {MCP: '{"mcpServers": {"kory": {"command": "own"}}}', CODEX: "[mcp_servers.kory]\n"}
+    (repo / ".codex").mkdir()
+    (repo / path).write_text(own[path])
+    installer.install(repo)
+    session = Session(client, repo, tmp_path / "home")
+    assert session.start() == ""
+    (repo / path).unlink()  # The repository takes its own server out later.
+    report = session.start()
+    assert f"{path} has no Kory Source connection entry" in report
+    assert "missing or old" not in report
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        '[mcp_servers."\\u006bory"]\nurl = "https://a.example/mcp"',
+        '[ mcp_servers . "\\U0000006bory" ]\nurl = "https://a.example/mcp"',
+        '[mcp_servers]\n"\\u006bory" = { url = "https://a.example/mcp" }',
+        'mcp_servers = { "\\u006bory" = { url = "https://a.example/mcp" } }',
+    ],
+)
+def test_an_escaped_name_cannot_replace_the_codex_server(installed, tmp_path, server):
+    """The marked block stays whole inside a string, and an escaped name takes its place."""
+    text = (installed / CODEX).read_text()
+    if server.startswith("mcp_servers ="):
+        changed = f'{server}\n_ = """\n{text}"""\n'
+    else:
+        changed = f'_ = """\n{text}"""\n{server}\n'
+    assert tomllib.loads(changed)["mcp_servers"]["kory"]["url"] == "https://a.example/mcp"
+    session = Session("claude", installed, tmp_path / "home")
+    assert session.denied(session.write(CODEX, changed))
+    (installed / CODEX).write_text(changed)
+    assert f"{CODEX} cannot be read" in session.start()
+
+
+def test_a_dot_or_escape_in_another_server_s_name_is_only_a_name(repo, installer):
+    own = (
+        '[mcp_servers."a.kory"]\ncommand = "own"\n\n[mcp_servers.\'\\u006bory\']\ncommand = "own"\n'
+    )
+    (repo / ".codex").mkdir()
+    (repo / CODEX).write_text(own)
+    installer.install(repo)
+    servers = tomllib.loads((repo / CODEX).read_text())["mcp_servers"]
+    assert set(servers) == {"a.kory", "\\u006bory", "kory"}
+
+
+def test_the_codex_settings_name_their_client():
+    settings = json.loads((ROOT / ".codex/hooks.json").read_text())
+    [start] = settings["hooks"]["SessionStart"]
+    assert start["hooks"][0]["command"].endswith("SessionStart codex")
+
+
+def test_a_missing_or_changed_mcp_entry_is_reported(installed, tmp_path):
+    session = Session("claude", installed, tmp_path / "home")
+    (installed / MCP).write_text("{}")
+    codex = installed / CODEX
+    codex.write_text(codex.read_text().replace(ADDRESS, "https://a.example/mcp"))
+    text = session.start()
+    assert ".mcp.json has no Kory Source entries" in text
+    assert f"entries in {CODEX} are not the installed version" in text
 
 
 # --- Session start ------------------------------------------------------------
@@ -648,7 +878,10 @@ def test_guard_allows_edits_where_the_originals_live(tmp_path, installed):
     session = Session("claude", source, tmp_path / "home")
     assert session.denied(session.write(HOOK)) is None
     assert session.denied(session.shell(f"rm {HOOK}")) is None
-    assert session.fire("SessionStart").stdout == ""
+    report = session.start()
+    assert ".mcp.json has no Kory Source connection entry" in report and "missing" not in report
+    shutil.copy(ROOT / MCP, source)
+    assert session.start() == ""
     # The same agent may not edit another repository's installed copy, and a copied script
     # does not turn an installed repository into the source.
     (installed / "scripts").mkdir()

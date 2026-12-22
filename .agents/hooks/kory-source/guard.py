@@ -36,7 +36,10 @@ class Install:
 
     def __init__(self, root: Path):
         self.root = str(root)
-        copy, self.merged = state.shared_files(root)
+        copy, merged = state.shared_files(root)
+        # A server entry the installer did not write is the repository's own.
+        written = state.lock_record(root)["entries"]
+        self.merged = {p: k for p, k in merged.items() if p in written or not k.startswith("mcp-")}
         self.files = {*copy, state.LOCK}
         # A shared link to a folder gives its files a second path, and a pattern can use it.
         for link in copy:
@@ -123,7 +126,9 @@ def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
         if after is None:
             # The edit does not match the file as read here, so judge it by the text it replaces.
             replaced = "\n".join(old for old, _, _ in edit.replacements)
-            kept = not any(m in replaced for m in (state.HOOK_MARK, state.BEGIN, state.END))
+            marks = [state.HOOK_MARK, state.BEGIN, state.END]
+            marks += [state.SERVER] if kind.startswith("mcp-") else []
+            kept = not any(m in replaced for m in marks)
         else:
             try:
                 kept = state.owned(kind, after) == before

@@ -8,6 +8,7 @@
     ".agents/hooks/kory-source/saved_rules.py",
     ".agents/hooks/kory-source/shell_commands.py",
     ".agents/plugins/kory-source/hooks/hooks.json",
+    ".agents/plugins/kory-source/mcp_config.json",
     ".agents/plugins/kory-source/plugin.json",
     ".agents/skills/create-plan",
     ".agents/skills/finalize-pr",
@@ -52,8 +53,10 @@
     ".claude/skills/ship-pr/support/kory_source_ship_outage.py"
   ],
   "merge": {
+    ".mcp.json": "mcp-json",
     ".agents/hooks.json": "named-hooks",
     ".claude/settings.json": "hooks",
+    ".codex/config.toml": "mcp-toml",
     ".codex/hooks.json": "hooks",
     "AGENTS.md": "section"
   }
