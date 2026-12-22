@@ -1101,6 +1101,29 @@ async def test_provider_requires_scoped_resolution_for_stable_selector(change):
         assert provider.call_log[-1]["model_resolution"] == _sonnet_evidence()
 
 
+@pytest.mark.parametrize(
+    "concrete_id", ["claude-3.5-sonnet[1m]", "claude-3-5-sonnet[1m]", "claude-sonnet-8-2[1m]"]
+)
+async def test_provider_accepts_matching_claude_family_variant(concrete_id):
+    selector = f"{_SONNET_SELECTOR}[1m]"
+    actual = f"claude@fixture/{concrete_id}"
+    evidence = _sonnet_evidence(actual, selector=selector, family="sonnet[1m]")
+
+    async def transport(request):
+        assert request["body"]["model"] == selector
+        return {
+            "text": "answer",
+            "requested_model": selector,
+            "actual_model": actual,
+            "model_resolution": evidence,
+        }
+
+    provider = _provider(transport, model=selector)
+    messages = [{"role": "user", "content": "hi"}]
+    assert await provider.complete(messages, json_mode=False) == "answer"
+    assert provider.call_log[-1]["actual_model"] == actual
+
+
 async def test_kept_stable_selector_refuses_an_in_conversation_upgrade():
     versions = iter((_SONNET_VERSION, "claude@fixture/claude-sonnet-8-3"))
     close = []

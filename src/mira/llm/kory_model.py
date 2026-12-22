@@ -73,7 +73,7 @@ class ModelResolution:
             or not re.search(r"\d", actual_stem)
             or (actual_variant and actual_variant != family.partition("[")[2])
             or requested_scope not in {actual_scope, actual_scope.split("@")[0]}
-            or _contradicts_claude_family(actual_scope, family, actual_name)
+            or _contradicts_claude_family(actual_scope, family, actual_stem)
         ):
             return None
         return cls(source, selector, candidate, family)
