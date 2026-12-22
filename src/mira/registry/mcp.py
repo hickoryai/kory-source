@@ -243,9 +243,10 @@ TOOLS = [
     ),
     _tool(
         "check_text_decisions",
-        "Check a ticket or plan against live owner decisions from a session and its "
-        "verified parent sessions. Also reports work the owner's messages do not ask for, as "
-        "relation unrequested; scope says whether that comparison ran. "
+        "Check a ticket or plan against every live decision and recorded statement of the "
+        "verified session's owner that the caller may read, from any session. Also reports work "
+        "none of them asks for, as relation unrequested; scope says whether that comparison ran. "
+        "Treat not_run as unchecked, never as a pass. "
         "Requires verified session evidence. Returns a requester job "
         "whose pending_work the submitting client completes on its seats. Submit answers "
         "to receive more work when pending_work_remaining is nonzero. If item_fragment is "

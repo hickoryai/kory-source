@@ -3135,15 +3135,17 @@ class Registry:
         pred, params = _access.visible_sql(access)
         return f"{pred} AND {where}", list(params)
 
-    def text_check_candidates(
-        self, sessions: tuple[str, ...], owner: str, access: AccessContext | None
-    ) -> list[dict]:
-        session_slots = ", ".join("?" for _ in sessions)
+    def text_check_candidates(self, owner: str, access: AccessContext | None) -> list[dict]:
+        """Every live record ``owner`` made or said that ``access`` may read, oldest first.
+
+        No session scope: a rule set in one session binds a plan written in
+        another. A statement imported from a session transcript is such a
+        record too, stored under its speaker with no session of its own.
+        """
         where, params = self._live_human_where(access)
         return self._select(
-            f"{where} AND session IN ({session_slots}) AND {_PERSON_SQL} "
-            "AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at, id",
-            (*params, *sessions, owner, f"registry-actor:{owner}"),
+            f"{where} AND {_PERSON_SQL} AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at, id",
+            (*params, owner, f"registry-actor:{owner}"),
         )
 
     def _human_word_candidates(

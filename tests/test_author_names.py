@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from mira.registry import compact_results, wording
+from mira.registry.access import DENIED
 from mira.registry.author_names import AuthorNames
 from mira.registry.model import Actor, Forbidden, RegistryError
 from mira.registry.provenance import agent_name
@@ -251,17 +252,19 @@ def test_typed_words_reach_the_owner_and_nobody_else_after_the_repair(setup):  #
         assert not seen["wording"]["visible"] and TYPED not in json.dumps(seen)
 
 
-def test_the_owner_decision_check_reads_the_same_records_before_and_after(setup):  # noqa: F811
-    """It selects by session too, and a session import stores none, so nothing changes."""
+def test_the_owner_decision_check_reads_an_imported_statement(setup):  # noqa: F811
+    """A transcript statement has no session of its own. It counts once it names its speaker."""
     tmp_path, _, registry, sources, transcript, _ = setup
     row = _import(tmp_path, registry, sources, transcript)
     assert registry.get(row["id"])["session"] == ""
     _as_before_the_fix(registry, row["id"], SESSION)
-    before = registry.text_check_candidates((SESSION,), USER, rp.operator())
+    assert registry.text_check_candidates(USER, rp.operator()) == []
     AuthorNames(registry).run(apply=True)
     assert registry.get(row["id"])["author"] == USER
-    after = registry.text_check_candidates((SESSION,), USER, rp.operator())
-    assert before == after == []
+    [found] = registry.text_check_candidates(USER, rp.operator())
+    assert found["id"] == row["id"]
+    assert registry.text_check_candidates(OTHER, rp.operator()) == []
+    assert registry.text_check_candidates(USER, DENIED) == []
 
 
 # ── the repair ────────────────────────────────────────────────────

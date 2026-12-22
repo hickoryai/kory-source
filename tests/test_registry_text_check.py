@@ -42,8 +42,13 @@ async def record(reg, session=SESSION, *, author=OWNER, body=RULE):
 
 
 def start(reg, *, text=PLAN, actor=AGENT, access=DENIED, person=OWNER.sub):
+    """Submit, and answer the scope items, so only decision comparisons are left."""
     evidence = Evidence(SESSION, person, ())
-    return submit(reg, {"session": SESSION, "text": text}, actor, evidence, access)
+    job = submit(reg, {"session": SESSION, "text": text}, actor, evidence, access)
+    scope = [flag(item) for item in job["pending_work"] if "request" in prompt(item)]
+    if not scope:
+        return job
+    return complete(reg, job, scope, actor=actor, access=access, person=person)
 
 
 def complete(reg, job, answers, *, actor=AGENT, access=DENIED, person=OWNER.sub):
@@ -72,7 +77,7 @@ async def test_filters_live_owner_decisions_and_respects_access(reg, monkeypatch
     expected = await record(reg, author=Actor("human", "REGISTRY-ACTOR:Pat@example.com"))
     await record(reg, author=OTHER)
     await record(reg, author=AGENT)
-    await record(reg, "unrelated-session")
+    elsewhere = await record(reg, "unrelated-session")
     retired = await record(reg)
     superseded = await record(reg)
     reg.retire(retired, OWNER)
@@ -90,12 +95,12 @@ async def test_filters_live_owner_decisions_and_respects_access(reg, monkeypatch
 
     monkeypatch.setattr(reg.db, "execute", explain)
     [item] = start(reg)["pending_work"]
-    assert list(prompt(item)["decisions"]) == [expected]
+    assert list(prompt(item)["decisions"]) == [expected, elsewhere]
     access = AccessContext(corpus_ids=frozenset({"example"}))
     [item] = start(reg, access=access)["pending_work"]
-    assert set(prompt(item)["decisions"]) == {expected, private}
-    # A keyed session lookup: the session index or the tier index (018).
-    assert any("USING INDEX" in row[-1] and "session=?" in row[-1] for row in plans)
+    assert set(prompt(item)["decisions"]) == {expected, elsewhere, private}
+    # Reads only the person-tier records (index 019), never the whole table.
+    assert plans and all("SCAN" not in row[-1] for row in plans)
 
 
 async def test_preserves_long_links_authors_and_quotes_and_blanks_inventions(reg):
@@ -105,7 +110,7 @@ async def test_preserves_long_links_authors_and_quotes_and_blanks_inventions(reg
     link = "https://example.com/decisions/" + "x" * 350
     decision = await record(reg, author=long_owner)
     reg.db.execute(
-        "UPDATE registry_decisions SET plain_summary = ?, source_url = ? WHERE id = ?",
+        "UPDATE registry_decisions SET body = ?, source_url = ? WHERE id = ?",
         (clause, link, decision),
     )
     job = start(reg, text=clause, actor=long_owner, person=long_owner.sub)
@@ -181,10 +186,11 @@ async def test_missing_batch_verdict_preserves_findings_but_is_incomplete(reg):
 def test_reports_empty_scope(reg):
     result = start(reg)["decision_check"]
     assert (result["status"], result["reason"], result["checked"]) == (
-        "ran",
+        "not_run",
         "no_owner_decisions",
         0,
     )
+    assert result["scope"] == {"status": "not_run", "reason": "no_owner_decisions"}
 
 
 @pytest.fixture
@@ -252,11 +258,10 @@ async def test_next_submission_removes_abandoned_jobs_and_answers(reg, clock):
 
     clock.return_value += 30
     new = start(reg)
-    assert set(reg.db.execute("SELECT id FROM registry_text_checks")) == {
-        (active["id"],),
-        (new["id"],),
-    }
-    assert not reg.db.execute("SELECT work_id FROM registry_text_check_answers")
+    kept = {active["id"], new["id"]}
+    assert {i for (i,) in reg.db.execute("SELECT id FROM registry_text_checks")} == kept
+    answered = reg.db.execute("SELECT DISTINCT job_id FROM registry_text_check_answers")
+    assert {i for (i,) in answered} == kept
 
 
 # ── work the owner did not ask for ───────────────────────────────────────
@@ -274,20 +279,28 @@ EXTRAS = [
 ]
 
 
-def said(*texts, complete=True):
-    events = tuple(Event("session-parent", f"event-{i}", text) for i, text in enumerate(texts))
-    return Evidence(SESSION, OWNER.sub, events, complete)
+FRESH = Evidence("session-new", OWNER.sub, ())
 
 
-def submit_scope(reg, text, evidence, *, actor=AGENT):
-    return submit(reg, {"session": SESSION, "text": text}, actor, evidence, DENIED)
+def submit_scope(reg, text, *, evidence=FRESH, actor=AGENT):
+    """A check from a new session: its evidence holds no message and no parent session."""
+    return submit(reg, {"session": evidence.session, "text": text}, actor, evidence, DENIED)
 
 
-def finish_scope(reg, job, answers, evidence, *, actor=AGENT):
+def finish_scope(reg, job, answers, *, evidence=FRESH, actor=AGENT):
     return work(reg, {"job_id": job["id"], "answers": answers}, actor, evidence, DENIED)
 
 
-def addition(added, asked=ASKED, source="msg_1"):
+def split(job):
+    """The decision comparisons, all compatible, and the scope items."""
+    items = job["pending_work"]
+    return (
+        [compatible(item) for item in items if "decisions" in prompt(item)],
+        [item for item in items if "request" in prompt(item)],
+    )
+
+
+def addition(added, asked=ASKED, *, source):
     return {
         "text_clause": added,
         "request_id": source,
@@ -300,213 +313,287 @@ def flag(item, *additions):
     return respond(item, {"additions": list(additions)})
 
 
-def test_replay_flags_each_unrequested_deliverable_and_names_both_sides(reg):
+async def test_replay_flags_each_unrequested_deliverable_from_a_fresh_session(reg):
     """A plan added a corpus, a keyed outside script and an answers file nobody asked for."""
-    evidence = said(REQUEST)
-    job = submit_scope(reg, "\n".join([MATCHING, *EXTRAS]), evidence)
-    [item] = job["pending_work"]
-    assert prompt(item)["request"] == {"msg_1": REQUEST}
-    done = finish_scope(reg, job, [flag(item, *map(addition, EXTRAS))], evidence)
-    check = done["decision_check"]
-    assert (check["status"], check["checked"]) == ("ran", 0)
+    asked = await record(reg, body=REQUEST)
+    agent_made = await record(reg, author=AGENT, body="\n".join(EXTRAS))
+    job = submit_scope(reg, "\n".join([MATCHING, *EXTRAS]))
+    compared, [item] = split(job)
+    # An agent's own record authorizes nothing, so the judge never sees it as a request.
+    assert list(prompt(item)["request"]) == [asked]
+    assert agent_made not in json.dumps(job)
+    additions = [addition(extra, source=asked) for extra in EXTRAS]
+    check = finish_scope(reg, job, [*compared, flag(item, *additions)])["decision_check"]
+    assert (check["status"], check["checked"]) == ("ran", 1)
     assert check["scope"] == {"status": "ran", "reason": ""}
+    assert [
+        (hit["decision_id"], hit["relation"], hit["text_clause"], hit["decision_clause"])
+        for hit in check["contradictions"]
+    ] == [(asked, "unrequested", extra, ASKED) for extra in EXTRAS]
+    assert not reg.db.execute("SELECT id FROM registry_text_checks")
+
+
+async def test_a_plan_that_matches_the_request_has_no_finding(reg):
+    await record(reg, body=REQUEST)
+    job = submit_scope(reg, MATCHING)
+    compared, [item] = split(job)
+    check = finish_scope(reg, job, [*compared, flag(item)])["decision_check"]
+    assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
+    assert check["contradictions"] == []
+
+
+async def test_only_an_agent_record_is_not_a_request_or_a_pass(reg):
+    await record(reg, author=AGENT, body=EXTRAS[0])
+    await record(reg, author=OTHER, body=EXTRAS[0])
+    check = submit_scope(reg, EXTRAS[0])["decision_check"]
+    assert (check["status"], check["reason"]) == ("not_run", "no_owner_decisions")
+    assert check["scope"] == {"status": "not_run", "reason": "no_owner_decisions"}
+
+
+async def test_work_the_owner_cancelled_is_unrequested(reg):
+    """The judge sees both records with their dates, and quotes the cancellation."""
+    asked = await record(reg, body="Also build a synthetic test corpus of 500 documents.")
+    cancelled = "Drop the synthetic test corpus. I no longer want it."
+    withdrawn = await record(reg, body=cancelled)
+    reg.db.execute("UPDATE registry_decisions SET decided_at = 86400 WHERE id = ?", (asked,))
+    reg.db.execute("UPDATE registry_decisions SET decided_at = 172800 WHERE id = ?", (withdrawn,))
+    job = submit_scope(reg, "\n".join([MATCHING, EXTRAS[0]]))
+    compared, [item] = split(job)
+    request = prompt(item)["request"]
+    assert request[asked]["date"] == "1970-01-02T00:00:00+00:00"
+    assert request[withdrawn]["date"] == "1970-01-03T00:00:00+00:00"
+    instructions = " ".join(item["prompt"].split("\n\n", 1)[0].split())
+    assert "Cancelled work is no longer requested, unless an entry asks" in instructions
+    assert "Report cancelled work, with the cancelling entry" in instructions
+    assert "whether work is still wanted, do not report it" in instructions
+
+    answer = flag(item, addition(EXTRAS[0], cancelled, source=withdrawn))
+    check = finish_scope(reg, job, [*compared, answer])["decision_check"]
+    assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
+    [hit] = check["contradictions"]
+    assert (hit["relation"], hit["decision_id"]) == ("unrequested", withdrawn)
+    assert (hit["text_clause"], hit["decision_clause"]) == (EXTRAS[0], cancelled)
+
+
+async def test_signed_messages_are_extra_evidence_only(reg):
+    decision = await record(reg)
+    evidence = Evidence(SESSION, OWNER.sub, (Event("session-parent", "event-0", REQUEST),))
+    job = submit_scope(reg, EXTRAS[0], evidence=evidence)
+    compared, [item] = split(job)
+    request = prompt(item)["request"]
+    assert set(request) == {decision, "msg_1"}
+    assert request["msg_1"] == {"text": REQUEST}
+    answer = flag(item, addition(EXTRAS[0], source="msg_1"))
+    check = finish_scope(reg, job, [*compared, answer], evidence=evidence)["decision_check"]
     start = REQUEST.index(ASKED)
-    source = f"session:session-parent#event-0:{start}-{start + len(ASKED)}"
     assert check["contradictions"] == [
         {
             "decision_id": "",
             "relation": "unrequested",
             "confidence": 0.9,
-            "text_clause": extra,
+            "text_clause": EXTRAS[0],
             "decision_clause": ASKED,
             "decision_title": "",
             "author": OWNER.sub,
-            "source_url": source,
+            "source_url": f"session:session-parent#event-0:{start}-{start + len(ASKED)}",
         }
-        for extra in EXTRAS
     ]
-    assert not reg.db.execute("SELECT id FROM registry_text_checks")
 
 
-def test_a_plan_that_matches_the_request_has_no_finding(reg):
-    evidence = said(REQUEST)
-    job = submit_scope(reg, MATCHING, evidence)
-    [item] = job["pending_work"]
-    check = finish_scope(reg, job, [flag(item)], evidence)["decision_check"]
+@pytest.mark.parametrize("confidence", [0, 1, 0.5])
+async def test_a_whole_number_confidence_is_accepted(reg, confidence):
+    asked = await record(reg, body=REQUEST)
+    job = submit_scope(reg, EXTRAS[0])
+    compared, [item] = split(job)
+    found = {**addition(EXTRAS[0], source=asked), "confidence": confidence}
+    check = finish_scope(reg, job, [*compared, flag(item, found)])["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
-    assert check["contradictions"] == []
-
-
-@pytest.mark.parametrize("cancelled_first", [False, True])
-def test_work_the_owner_cancelled_is_unrequested(reg, cancelled_first):
-    """The cancellation is judged beside the request, whichever is forwarded first."""
-    asked = "Also build a synthetic test corpus of 500 documents."
-    cancelled = "Drop the synthetic test corpus. I no longer want it."
-    messages = [cancelled, asked] if cancelled_first else [asked, cancelled]
-    evidence = said(REQUEST, *messages)
-    job = submit_scope(reg, "\n".join([MATCHING, EXTRAS[0]]), evidence)
-    [item] = job["pending_work"]
-    request = prompt(item)["request"]
-    assert list(request.values()) == [REQUEST, *messages]
-    instructions = " ".join(item["prompt"].split("\n\n", 1)[0].split())
-    assert "Cancelled work is no longer requested: report it" in instructions
-    assert "Entries are not in time order" in instructions
-    assert "whether work is still wanted, do not report it" in instructions
-
-    source = next(key for key, text in request.items() if text == cancelled)
-    answer = flag(item, addition(EXTRAS[0], cancelled, source))
-    check = finish_scope(reg, job, [answer], evidence)["decision_check"]
-    assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
-    [hit] = check["contradictions"]
-    assert hit["relation"] == "unrequested"
-    assert (hit["text_clause"], hit["decision_clause"]) == (EXTRAS[0], cancelled)
-
-
-async def test_flags_an_addition_that_contradicts_no_decision(reg):
-    decision = await record(reg)
-    agent_made = await record(reg, author=AGENT, body=EXTRAS[0])
-    evidence = said(REQUEST)
-    job = submit_scope(reg, EXTRAS[0], evidence)
-    compare, scope = job["pending_work"]
-    # An agent's own record never counts as the owner's request.
-    assert set(prompt(scope)["request"]) == {"msg_1", decision}
-    assert agent_made not in scope["prompt"]
-    # The closest request can be a decision as well as a message.
-    clause = prompt(scope)["request"][decision].splitlines()[-1]
-    done = finish_scope(
-        reg,
-        job,
-        [compatible(compare), flag(scope, addition(EXTRAS[0], clause, decision))],
-        evidence,
-    )
-    check = done["decision_check"]
-    assert (check["status"], check["checked"]) == ("ran", 1)
-    [hit] = check["contradictions"]
-    assert (hit["relation"], hit["decision_id"]) == ("unrequested", decision)
-    assert (hit["text_clause"], hit["decision_clause"]) == (EXTRAS[0], clause)
-
-
-@pytest.mark.parametrize(
-    ("evidence", "reason"),
-    [
-        (said(REQUEST, complete=False), "owner_messages_incomplete"),
-        (said(complete=False), "owner_messages_incomplete"),
-        (said(), "no_owner_request"),
-        (said("x" * (text_checks._REQUEST_BYTES + 1)), "request_too_large"),
-    ],
-)
-async def test_flags_nothing_and_says_so_without_the_whole_request(reg, clock, evidence, reason):
-    not_run = {"status": "not_run", "reason": reason}
-    empty = submit_scope(reg, EXTRAS[0], evidence)["decision_check"]
-    assert (empty["reason"], empty["scope"]) == ("no_owner_decisions", not_run)
-
-    await record(reg)
-    job = submit_scope(reg, EXTRAS[0], evidence)
-    [item] = job["pending_work"]
-    assert "request" not in prompt(item)
-    failed = submit_scope(reg, EXTRAS[0], evidence)
-    with pytest.raises(text_checks.NotFound):
-        finish_scope(reg, job, [{"work_id": "wrk_0_s", "text": "{}"}], evidence)
-    check = finish_scope(reg, job, [compatible(item)], evidence)["decision_check"]
-    clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
-    unanswered = finish_scope(reg, failed, [], evidence)["decision_check"]
-    assert (unanswered["reason"], unanswered["scope"]) == ("no_judge", not_run)
-    # The decision comparison still counts; only the scope comparison did not run.
-    assert (check["status"], check["checked"], check["scope"]) == ("ran", 1, not_run)
-    assert check["contradictions"] == []
+    assert [hit["confidence"] for hit in check["contradictions"]] == [confidence]
 
 
 @pytest.mark.parametrize(
     "bad",
     [
-        addition("Invented text."),
-        addition(EXTRAS[0], "Invented request."),
-        addition(EXTRAS[0], source="msg_9"),
-        {**addition(EXTRAS[0]), "confidence": 2},
-        {"text_clause": EXTRAS[0]},
-        "not an object",
+        {"text_clause": "Invented text."},
+        {"request_clause": "Invented request."},
+        {"request_id": "dec_000000000000"},
+        {"confidence": 2},
+        {"request_id": None},
     ],
 )
-def test_an_unquoted_addition_is_dropped_and_the_check_is_incomplete(reg, bad):
-    evidence = said(REQUEST)
-    job = submit_scope(reg, "\n".join(EXTRAS), evidence)
-    [item] = job["pending_work"]
-    answer = flag(item, addition(EXTRAS[1]), bad)
-    check = finish_scope(reg, job, [answer], evidence)["decision_check"]
+async def test_an_unquoted_addition_is_dropped_and_the_check_is_incomplete(reg, bad):
+    asked = await record(reg, body=REQUEST)
+    job = submit_scope(reg, "\n".join(EXTRAS))
+    compared, [item] = split(job)
+    good = addition(EXTRAS[1], source=asked)
+    answer = flag(item, good, {**addition(EXTRAS[0], source=asked), **bad})
+    check = finish_scope(reg, job, [*compared, answer])["decision_check"]
     assert (check["status"], check["reason"]) == ("not_run", "judge_error")
     assert check["scope"] == {"status": "not_run", "reason": "judge_error"}
     assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[1]]
 
 
-@pytest.mark.parametrize("text", ["not json", "[]", "{}", '{"additions": null}'])
-def test_an_unreadable_scope_answer_is_not_a_pass(reg, text):
-    evidence = said(REQUEST)
-    job = submit_scope(reg, MATCHING, evidence)
-    [item] = job["pending_work"]
+@pytest.mark.parametrize(
+    "text", ["not json", "[]", "{}", '{"additions": null}', '{"additions": ["x"]}']
+)
+async def test_an_unreadable_scope_answer_is_not_a_pass(reg, text):
+    await record(reg, body=REQUEST)
+    job = submit_scope(reg, MATCHING)
+    compared, [item] = split(job)
     answer = {"work_id": item["work_id"], "text": text}
-    check = finish_scope(reg, job, [answer], evidence)["decision_check"]
+    check = finish_scope(reg, job, [*compared, answer])["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("not_run", "not_run")
 
 
 async def test_a_missing_scope_answer_keeps_the_decision_findings(reg, clock):
     decision = await record(reg)
-    evidence = said(REQUEST)
-    job = submit_scope(reg, PLAN, evidence)
-    compare, _ = job["pending_work"]
-    finish_scope(reg, job, [respond(compare, {decision: reverse()})], evidence)
+    job = submit_scope(reg, PLAN)
+    compare = next(item for item in job["pending_work"] if "decisions" in prompt(item))
+    finish_scope(reg, job, [respond(compare, {decision: reverse()})])
     clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
-    check = finish_scope(reg, job, [], evidence)["decision_check"]
+    check = finish_scope(reg, job, [])["decision_check"]
     assert (check["status"], check["reason"], check["checked"]) == ("not_run", "judge_timeout", 1)
     assert check["scope"] == {"status": "not_run", "reason": "judge_timeout"}
     assert [hit["relation"] for hit in check["contradictions"]] == ["reverses"]
 
 
-def test_every_part_of_a_long_text_is_compared_with_the_whole_request(reg):
-    evidence = said("First request.", REQUEST)
+async def test_every_part_of_a_long_text_is_compared_with_the_whole_request(reg):
+    first = await record(reg, body="First request.")
+    asked = await record(reg, body=REQUEST)
     # Longer than the overlap, so the addition falls in the last part only.
-    job = submit_scope(reg, "Ordinary context. " * 4200 + EXTRAS[0], evidence)
-    items = job["pending_work"]
+    job = submit_scope(reg, "Ordinary context. " * 4200 + EXTRAS[0])
+    compared, items = split(job)
     assert len(items) > 1
     for item in items:
-        assert prompt(item)["request"] == {"msg_1": "First request.", "msg_2": REQUEST}
+        assert set(prompt(item)["request"]) == {first, asked}
     answers = [
-        flag(item, addition(EXTRAS[0], source="msg_2"))
+        flag(item, addition(EXTRAS[0], source=asked))
         if EXTRAS[0] in prompt(item)["text"]
         else flag(item)
         for item in items
     ]
-    assert finish_scope(reg, job, answers[:1], evidence)["state"] == "running"
-    check = finish_scope(reg, job, answers[1:], evidence)["decision_check"]
+    assert finish_scope(reg, job, [*compared, *answers[:1]])["state"] == "running"
+    check = finish_scope(reg, job, answers[1:])["decision_check"]
     assert check["status"] == "ran"
     assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[0]]
 
 
+@pytest.fixture
+def grouped(monkeypatch):
+    """Each owner record is a prompt of its own, as when an owner has very many."""
+    monkeypatch.setattr(text_checks, "_REQUEST_BYTES", 1)
+    monkeypatch.setattr(text_checks, "_DECISION_BATCH_BYTES", 12_000)
+
+
+async def test_an_addition_stands_only_when_no_other_group_asks_for_it(reg, grouped):
+    corpus = "Build a synthetic test corpus of 500 documents for me."
+    asked = await record(reg, body=corpus)
+    close = await record(reg, body=REQUEST)
+    # Shares the most words with the text, so it is read first.
+    text = "\n".join([REQUEST, EXTRAS[0], EXTRAS[2]])
+    job = submit_scope(reg, text)
+    compared, [first] = split(job)
+    assert list(prompt(first)["request"]) == [close]
+    # The other group is no work item until the first one finds an addition.
+    early = {"work_id": "wrk_0_s1", "text": '{"requested": []}'}
+    with pytest.raises(text_checks.NotFound):
+        finish_scope(reg, job, [early])
+    found = [addition(EXTRAS[0], source=close), addition(EXTRAS[2], source=close)]
+    job = finish_scope(reg, job, [*compared, flag(first, *found)])
+    [confirm] = job["pending_work"]
+    assert confirm["work_id"] == "wrk_0_s1"
+    assert list(prompt(confirm)["request"]) == [asked]
+    assert prompt(confirm)["additions"]["add_1"] == {"text": EXTRAS[0], "closest": ASKED}
+    requested = {"addition_id": "add_1", "request_id": asked, "request_clause": corpus}
+    done = finish_scope(reg, job, [respond(confirm, {"requested": [requested]})])
+    check = done["decision_check"]
+    assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
+    assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[2]]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "not json",
+        '{"requested": [{"addition_id": "add_1", "request_id": "x", "request_clause": "y"}]}',
+        '{"requested": [{"addition_id": "add_9", "request_id": "%s", "request_clause": "%s"}]}',
+        None,
+    ],
+)
+async def test_an_unconfirmed_addition_is_neither_reported_nor_a_pass(reg, clock, grouped, answer):
+    other = await record(reg)
+    close = await record(reg, body=REQUEST)
+    job = submit_scope(reg, "\n".join([REQUEST, EXTRAS[0]]))
+    compared, [first] = split(job)
+    job = finish_scope(reg, job, [*compared, flag(first, addition(EXTRAS[0], source=close))])
+    [confirm] = job["pending_work"]
+    if answer is None:
+        clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
+        answers = []
+    else:
+        text = answer % (other, RULE) if "%s" in answer else answer
+        answers = [{"work_id": confirm["work_id"], "text": text}]
+    check = finish_scope(reg, job, answers)["decision_check"]
+    assert (check["status"], check["scope"]["status"]) == ("not_run", "not_run")
+    assert check["contradictions"] == []
+
+
+async def test_a_plan_with_no_addition_needs_one_scope_item_however_long_the_request(reg, grouped):
+    for _ in range(5):
+        await record(reg, body=REQUEST)
+    job = submit_scope(reg, MATCHING)
+    compared, [item] = split(job)
+    check = finish_scope(reg, job, [*compared, flag(item)])["decision_check"]
+    assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
+
+
 async def test_a_caller_that_is_not_the_typist_never_gets_the_typed_words(reg):
-    """A credential that names no person keeps the plain-wording comparison only."""
+    """A credential that names no person compares the public wording, or says it cannot."""
     nobody = Actor("agent", AGENT.sub, "example-model")
-    evidence = said(REQUEST)
-    await record(reg)
-    job = submit_scope(reg, EXTRAS[0], evidence, actor=nobody)
-    [item] = job["pending_work"]
+    asked = await record(reg, body=REQUEST)
+    unworded = submit_scope(reg, EXTRAS[0], actor=nobody)["decision_check"]
+    assert (unworded["status"], unworded["reason"]) == ("not_run", "wording_unavailable")
+
+    public = "The owner wants the ranking helper measured inside the service."
+    reg.db.execute(
+        "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
+        ("Measure the ranking helper", public, asked),
+    )
+    evidence = Evidence("session-new", OWNER.sub, (Event("session-parent", "event-0", REQUEST),))
+    job = submit_scope(reg, EXTRAS[0], actor=nobody, evidence=evidence)
+    _, [item] = split(job)
+    assert list(prompt(item)["request"]) == [asked]
+    assert public in item["prompt"]
     [(stored,)] = reg.db.execute("SELECT payload FROM registry_text_checks")
-    done = finish_scope(reg, job, [compatible(item)], evidence, actor=nobody)
-    assert done["decision_check"]["scope"]["reason"] == "owner_messages_private"
-    for shown in (json.dumps(job), stored, json.dumps(done)):
+    for shown in (json.dumps(job), stored):
         assert REQUEST not in shown and ASKED not in shown
 
+    # One record without public wording may hold the request, so scope is not judged.
+    await record(reg)
+    job = submit_scope(reg, EXTRAS[0], actor=nobody)
+    compared, scope = split(job)
+    assert scope == []
+    check = finish_scope(reg, job, compared, actor=nobody)["decision_check"]
+    assert (check["status"], check["reason"], check["checked"]) == (
+        "not_run",
+        "wording_unavailable",
+        1,
+    )
+    assert check["scope"] == {"status": "not_run", "reason": "wording_unavailable"}
+
     # The typist's own job is closed to that credential, while it runs and when it is done.
-    mine = submit_scope(reg, EXTRAS[0], evidence)
+    mine = submit_scope(reg, EXTRAS[0])
     with pytest.raises(text_checks.NotFound, match="no such text check"):
-        finish_scope(reg, mine, [], evidence, actor=nobody)
-    compare, scope = mine["pending_work"]
+        finish_scope(reg, mine, [], actor=nobody)
+    compared, [item] = split(mine)
     page = work(
         reg,
         {
             "job_id": mine["id"],
-            "answers": [compatible(compare), flag(scope, addition(EXTRAS[0]))],
+            "answers": [*compared, flag(item, addition(EXTRAS[0], source=asked))],
         },
         AGENT,
-        evidence,
+        FRESH,
         DENIED,
         # Too small for the finding, so the finished job stays open for its next fragment.
         bytes_left=lambda payload: 500 - len(json.dumps(payload)),
@@ -514,6 +601,6 @@ async def test_a_caller_that_is_not_the_typist_never_gets_the_typed_words(reg):
     assert page["state"] == "succeeded"
     assert page["item_fragment"]["next_offset"] is not None
     with pytest.raises(text_checks.NotFound, match="no such text check"):
-        finish_scope(reg, mine, [], evidence, actor=nobody)
-    [hit] = finish_scope(reg, mine, [], evidence)["decision_check"]["contradictions"]
+        finish_scope(reg, mine, [], actor=nobody)
+    [hit] = finish_scope(reg, mine, [])["decision_check"]["contradictions"]
     assert hit["decision_clause"] == ASKED

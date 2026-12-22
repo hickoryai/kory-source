@@ -88,8 +88,10 @@ necessary to reach the tool but never sufficient for corpus data.
 
 Call the MCP tool `check_text_decisions(text, session, kind?)` before filing a
 ticket or approving a plan. `kind` accepts `ticket` and `plan` and defaults to
-`plan`. The check compares the text with live owner decisions recorded in the
-current session or its verified parent sessions and readable by the caller.
+`plan`. The check compares the text with every live decision the verified
+session's owner made or said, from any session, that the caller may read. That
+includes statements imported from session transcripts. An agent's record never
+counts. A new session with no messages of its own gets the same check.
 The gateway must bind the session chain and owner to the call with verified
 `decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
 with reason `unverified_session` and `chain_trusted: false`.
@@ -146,8 +148,13 @@ for more contradictions.
 Decisions are grouped into prompts by size. Long text is split into
 overlapping parts, and each part is compared with every decision batch.
 No decision or portion of the text is discarded. `checked` counts decisions
-with a valid verdict for every required comparison. An empty scope returns
-`ran` with reason `no_owner_decisions`. Missing or failed comparisons yield
+with a valid verdict for every required comparison. When the owner has no
+record the caller may read, the check ends at once as `not_run` with reason
+`no_owner_decisions`. When the registry token names the owner as its
+person, the prompts carry the words the owner typed, and only such a token can
+read the job. Any other caller gets the public wording. For that caller a typed
+decision with no plain wording stays unchecked, with reason
+`wording_unavailable`. Missing or failed comparisons yield
 `not_run` and keep any contradictions already found. If the agent submits no
 answers, the result is `no_judge`. A reported timeout or unanswered work
 after a partial submission yields `judge_timeout`, when there is no other
@@ -160,42 +167,44 @@ corresponding prompt statement and follow the registry's wording privacy rules.
 
 ### Work the owner did not ask for
 
-An addition can contradict no decision and still go beyond the request. For
-each part of the text, one more work item compares it with the whole request:
-the owner's messages in the verified evidence and the owner decisions the check
-selected. They stay in one prompt, because an addition is unrequested only when
-nothing in the request asks for it. Work the owner has since cancelled counts as
-unrequested, and `decision_clause` then quotes the cancellation. The forwarded
-messages are not in time order, so the judge reads the order from their wording
-and does not report work that may still be wanted. The answer is
-`{"additions": [{text_clause, request_id, request_clause, confidence}]}`.
+An addition can contradict no decision and still go beyond the request. The
+request is every record the check selected: all live owner decisions and
+statements the caller may read. Nothing from the conversation is needed. If a
+caller's signed evidence does hold owner messages, and the caller may read them,
+they are added to the request.
+
+For each part of the text, one work item compares it with the request and
+answers `{"additions": [{text_clause, request_id, request_clause, confidence}]}`.
+Each record carries its date, so work the owner has since cancelled counts as
+unrequested, and `decision_clause` then quotes the cancellation.
+
+A request over 200,000 bytes is divided into groups, and the records that share
+the most words with the text are read first. If that first item finds additions,
+one more item for each other group asks whether anything there requests them. It
+answers `{"requested": [{addition_id, request_id, request_clause}]}`. These items
+appear in `pending_work` after the first one is answered. An addition is reported
+only when every group has been read and none asks for it.
 
 Each addition is returned in `contradictions` with relation `unrequested`.
 `text_clause` quotes the added work and `decision_clause` quotes the closest
-owner request. `source_url` is that decision's link, or
-`session:<session>#<event>:<start>-<end>` for a message. `decision_id` and
-`decision_title` are empty for a message. An addition without an exact quote on
-both sides is dropped and the check ends as `not_run`.
+owner record. For a message, `source_url` is
+`session:<session>#<event>:<start>-<end>`, and `decision_id` and
+`decision_title` are empty. An answer without exact quotes is dropped and the
+check ends as `not_run`.
 
-`scope` is `{status, reason}` and says whether this comparison ran. Read it as
-well as the overall `status`: an empty `contradictions` list with
-`scope.status: not_run` does not mean the text matches the request. When the
-comparison cannot start, nothing is flagged and `scope.reason` is one of:
+`scope` is `{status, reason}` and says whether this comparison ran. An empty
+`contradictions` list with `scope.status: not_run` does not mean the text matches
+the request. The overall `status` is then `not_run` too. `wording_unavailable`
+means the caller cannot read one of the owner's records in any wording. That
+record may ask for the work, so nothing is flagged.
 
-- `owner_messages_incomplete`: the evidence does not carry
-  `"events_complete": true`. The forwarder sets it, inside the signed
-  `decisionEvidence` value, only when `events` holds every person event of the
-  session and its parents. With a partial list, requested work could look
-  unrequested.
-- `no_owner_request`: the complete list is empty.
-- `owner_messages_private`: the caller's credential does not name the person who
-  typed the messages, so it may not read them.
-- `request_too_large`: the request does not fit in one work item (200,000 bytes).
+Limits:
 
-These reasons do not change the overall `status`. A scope work item that fails,
-times out or cannot be read does, like any other missing comparison. The
-messages are held only in the temporary job, and only a credential for the
-person who typed them can read that job.
+- A request that nobody recorded looks unrequested.
+- An old record about other work can make an addition look requested. The prompt
+  tells the judge that sharing a topic is not asking.
+- When a request and its cancellation fall in different groups, the cancelled
+  work can look requested.
 
 ## Never
 
