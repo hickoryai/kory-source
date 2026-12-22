@@ -386,8 +386,8 @@ def test_incomplete_required_check_is_never_a_pass(store):
 
 
 def test_five_of_five_opinion_settles_a_waiting_or_skipped_gate(store):
-    post(store, 5, role="opinion")
     gate = start(store, role="gate")
+    post(store, 5, role="opinion")
     found = status(store)
     assert (found.state, found.settled_by) == ("passed", "opinion")
     assert {role.role: role.state for role in found.roles} == {
@@ -398,9 +398,19 @@ def test_five_of_five_opinion_settles_a_waiting_or_skipped_gate(store):
     assert status(store).state == "passed"
 
 
+def test_gate_review_the_queue_drops_after_a_five_of_five_is_not_a_failure(store):
+    post(store, 5, role="opinion")
+    push(store, role="gate")
+    assert store.claim_next("worker", lease_seconds=60, deadline_seconds=60) is None
+    found = status(store)
+    assert (found.state, found.settled_by) == ("passed", "opinion")
+    assert (found.roles[0].state, found.roles[0].next_step) == ("skipped", "No action needed.")
+
+
 def test_gate_blocker_outweighs_a_five_of_five_opinion(store):
+    gate = start(store, role="gate")
     post(store, 5, role="opinion", review_id=901)
-    post(store, 2, 1, role="gate")
+    finish(store, gate, 2, 1)
     found = status(store)
     assert (found.state, found.settled_by, found.blockers) == ("blockers", "gate", 1)
 
