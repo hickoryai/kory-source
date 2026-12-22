@@ -72,7 +72,7 @@ class TestLLMProviderInit:
     def test_default_config(self):
         config = LLMConfig()
         provider = LLMProvider(config)
-        assert provider.config.model == "anthropic/claude-sonnet-4-6"
+        assert provider.config.model == "anthropic/claude-sonnet"
         assert provider.total_prompt_tokens == 0
         assert provider.total_completion_tokens == 0
 

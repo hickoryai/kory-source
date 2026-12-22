@@ -307,8 +307,6 @@ class DecisionClassifier:
             from mira.llm import create_llm
 
             standard = create_llm(load_config().llm.model_copy(update={"model": self.model}))
-            # A standard provider serves the model it is asked for.
-            standard.served_model = self.model  # type: ignore[attr-defined]
             self.provider = standard
             return standard
 
@@ -323,9 +321,10 @@ class DecisionClassifier:
                 # Each call builds its own provider, so this records the model
                 # that served this completion, not a sibling's.
                 payload = await super()._complete_raw(prompt, requested)
-                self.served_model = str(
-                    payload.get("model") or payload.get("actual_model") or "unknown"
-                )
+                from mira.llm.kory_model import resolution_fields
+
+                self.served_model = str(payload.get("actual_model") or "unknown")
+                self.model_resolution = resolution_fields(payload)
                 return payload
 
         supplied = self._supplied_provider
@@ -498,7 +497,10 @@ class DecisionClassifier:
             if self.allow_model_fallback:
                 raise ClassificationProviderError(message, code=code) from exc
             raise RuntimeError(message) from exc
-        served_model = getattr(provider, "served_model", None) or "unknown"
+        served_model = getattr(provider, "served_model", None)
+        if not served_model:
+            served_model = "unknown" if provider.config.fallback_model else self.model
+        resolution = getattr(provider, "model_resolution", {})
         try:
             parsed = json.loads(raw)
             results = parsed["results"]
@@ -520,6 +522,7 @@ class DecisionClassifier:
                 validated[passage_hash(by_id[ident].text)] = {
                     **self._validate(result, by_id[ident].text),
                     "actual_model": served_model,
+                    **resolution,
                 }
             return validated
         except (ValueError, KeyError, TypeError) as exc:
@@ -639,9 +642,7 @@ class DecisionClassifier:
                     statement=result["statement"],
                     rationale=result["rationale"],
                     model_confidence=float(result["confidence"]),
-                    extractor_model=(result.get("actual_model") or self.model)
-                    if self.allow_model_fallback
-                    else self.model,
+                    extractor_model=result.get("actual_model") or self.model,
                     extractor_name=EXTRACTOR,
                     extractor_version=EXTRACTOR_VERSION,
                     plain_title=result.get("plain_title", ""),

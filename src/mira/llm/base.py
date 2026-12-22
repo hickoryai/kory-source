@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import logging
 import os
+from contextvars import ContextVar
 from typing import ClassVar, Protocol, runtime_checkable
 
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from mira.config import LLMConfig
+from mira.config import DEFAULT_LLM_MODEL, LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError
 from mira.llm import provider_profiles as profiles
+from mira.llm.stable_model import resolve_model
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 
 logger = logging.getLogger(__name__)
@@ -138,6 +140,7 @@ class OpenAICompatibleProvider:
     def __init__(self, config: LLMConfig) -> None:
         self.config = config
         self.profile = profiles.resolve(config.base_url)
+        self._served_model: ContextVar[str] = ContextVar("served_model", default="")
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self._no_forced_tool_choice: set[str] = set()
@@ -161,6 +164,19 @@ class OpenAICompatibleProvider:
         self._call_llm_agentic = self._retry(self._call_llm_agentic)
 
     # ── Shared helpers ─────────────────────────────────────────────
+
+    @property
+    def served_model(self) -> str:
+        return self._served_model.get()
+
+    def _note_served_model(self, data: dict, model: str) -> None:
+        self._served_model.set(str(data.get("model") or model))
+
+    async def _wire_model(self, requested: str) -> tuple[str, bool]:
+        model = await resolve_model(self.config, requested)
+        if requested == DEFAULT_LLM_MODEL:
+            return model.id, model.accepts_temperature
+        return _strip_model_prefix(model.id, self.config.base_url), model.accepts_temperature
 
     def _build_headers(self) -> dict[str, str]:
         """Build request headers: Content-Type, optional Bearer auth, and any
@@ -257,6 +273,7 @@ class OpenAICompatibleProvider:
         max_tokens: int | None = None,
     ) -> str:
         """Complete a prompt using JSON mode, with fallback model support."""
+        self._served_model.set("")
         try:
             return await self._call_llm(
                 self.config.model,
@@ -301,6 +318,7 @@ class OpenAICompatibleProvider:
         temperature: float | None = None,
     ) -> str:
         """Complete a prompt using tool calling for structured output."""
+        self._served_model.set("")
         try:
             return await self._call_llm_with_tools(
                 self.config.model, messages, tools, temperature=temperature
@@ -340,6 +358,7 @@ class OpenAICompatibleProvider:
         temperature: float | None = None,
     ) -> dict:
         """Single hop of an agentic loop. Returns the assistant message dict."""
+        self._served_model.set("")
         try:
             return await self._call_llm_agentic(
                 self.config.model, messages, tools, temperature=temperature

@@ -12,6 +12,7 @@ from dataclasses import asdict
 from typing import Any
 
 from mira.models import (
+    DecisionReviewReceipt,
     FileChangeType,
     KeyIssue,
     ReviewComment,
@@ -60,6 +61,7 @@ def load_result(text: str) -> ReviewResult | None:
         return None
     try:
         data = json.loads(text)
+        decision_review = data.get("decision_review")
         return ReviewResult(
             comments=[
                 ReviewComment(**{**c, "severity": Severity(int(c["severity"]))})
@@ -80,6 +82,7 @@ def load_result(text: str) -> ReviewResult | None:
             decisions_section=data.get("decisions_section", ""),
             rules_section=data.get("rules_section", ""),
             required_check_incomplete=data.get("required_check_incomplete", False),
+            decision_review=DecisionReviewReceipt(**decision_review) if decision_review else None,
         )
     except (ValueError, TypeError, KeyError):
         return None

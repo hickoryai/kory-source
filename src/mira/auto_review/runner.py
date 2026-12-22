@@ -255,6 +255,8 @@ def _answered_payload(work: AutoReviewWork) -> dict[str, Any]:
             payload.setdefault("conversation_id", work.conversation_id)
         return payload
     payload = {"text": work.text, "actual_model": work.actual_model}
+    if work.model_resolution_json:
+        payload.update(json.loads(work.model_resolution_json))
     conversation = work.conversation()
     if conversation is not None and conversation.get("id"):
         payload["conversation"] = conversation
@@ -761,7 +763,9 @@ async def _review(
             body = (pr_info.description or "").rstrip()
             pr_info = replace(pr_info, description=f"{body}\n\n{section}" if body else section)
         result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
-        await attach_review_decisions(engine, reader, snapshot, snapshot.diff_text, result)
+        await attach_review_decisions(
+            engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
+        )
         if provider.write_attempts:
             store.mark_skipped(
                 req.id,

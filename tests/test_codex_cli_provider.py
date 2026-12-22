@@ -182,7 +182,7 @@ class TestCodexCLIProvider:
         proc.communicate.return_value = (b'{"ok": true}', b"")
         spawn = AsyncMock(return_value=proc)
         monkeypatch.setattr("asyncio.create_subprocess_exec", spawn)
-        provider = CodexCLIProvider(LLMConfig(provider="codex-cli"))
+        provider = CodexCLIProvider(LLMConfig(provider="codex-cli", model="codex-default"))
 
         result = await provider._run_codex("return JSON")
 

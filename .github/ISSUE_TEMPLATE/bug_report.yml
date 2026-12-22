@@ -62,7 +62,7 @@ body:
     id: llm
     attributes:
       label: LLM provider + model
-      placeholder: "openrouter / anthropic/claude-sonnet-4-6"
+      placeholder: "openrouter / anthropic/claude-sonnet"
     validations:
       required: true
 

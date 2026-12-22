@@ -16,7 +16,7 @@ import httpx
 
 from mira.config import LLMConfig
 from mira.exceptions import LLMError
-from mira.llm.base import OpenAICompatibleProvider, _strip_model_prefix
+from mira.llm.base import OpenAICompatibleProvider
 from mira.llm.utils import _ensure_json_hint
 
 logger = logging.getLogger(__name__)
@@ -192,8 +192,9 @@ class ResponsesProvider(OpenAICompatibleProvider):
         max_tokens: int | None = None,
     ) -> str:
         """Make a single LLM call with retries against the /responses endpoint."""
+        api_model, use_temperature = await self._wire_model(model)
         body: dict = {
-            "model": _strip_model_prefix(model, self.config.base_url),
+            "model": api_model,
             "input": _responses_input(messages),
             "temperature": temperature if temperature is not None else self.config.temperature,
             "max_output_tokens": max_tokens if max_tokens is not None else self.config.max_tokens,
@@ -201,6 +202,8 @@ class ResponsesProvider(OpenAICompatibleProvider):
         if json_mode:
             body["text"] = {"format": {"type": "json_object"}}
             body["input"] = _ensure_json_hint(body["input"])
+        if not use_temperature:
+            body.pop("temperature", None)
         self._apply_reasoning(body)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
@@ -212,6 +215,7 @@ class ResponsesProvider(OpenAICompatibleProvider):
             self._handle_error(resp)
             data = resp.json()
 
+        self._note_served_model(data, api_model)
         self._account_usage(data)
         return _output_text(data)
 
@@ -227,7 +231,7 @@ class ResponsesProvider(OpenAICompatibleProvider):
         The LLM returns structured data by 'calling' a tool. We extract the
         tool arguments as the JSON response.
         """
-        api_model = _strip_model_prefix(model, self.config.base_url)
+        api_model, use_temperature = await self._wire_model(model)
         if not tools:
             raise LLMError("no_tools")
         forced_choice: dict | str = {
@@ -242,6 +246,8 @@ class ResponsesProvider(OpenAICompatibleProvider):
             "temperature": temperature if temperature is not None else self.config.temperature,
             "max_output_tokens": self.config.max_tokens,
         }
+        if not use_temperature:
+            body.pop("temperature", None)
         self._apply_reasoning(body)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
@@ -263,13 +269,15 @@ class ResponsesProvider(OpenAICompatibleProvider):
                 logger.info("Model %s rejected reasoning effort; retrying without it", api_model)
                 self._no_reasoning.add(api_model)
                 body.pop("reasoning", None)
-                body["temperature"] = (
-                    temperature if temperature is not None else self.config.temperature
-                )
+                if use_temperature:
+                    body["temperature"] = (
+                        temperature if temperature is not None else self.config.temperature
+                    )
                 resp = await client.post(self._url, headers=self._build_headers(), json=body)
             self._handle_error(resp)
             data = resp.json()
 
+        self._note_served_model(data, api_model)
         self._account_usage(data)
 
         # Check for tool calls in the response
@@ -313,14 +321,17 @@ class ResponsesProvider(OpenAICompatibleProvider):
         """
         if not tools:
             raise LLMError("no_tools")
+        api_model, use_temperature = await self._wire_model(model)
         body: dict = {
-            "model": _strip_model_prefix(model, self.config.base_url),
+            "model": api_model,
             "input": _responses_input(messages),
             "tools": [_responses_tool(t) for t in tools],
             "tool_choice": "auto",
             "temperature": temperature if temperature is not None else self.config.temperature,
             "max_output_tokens": self.config.max_tokens,
         }
+        if not use_temperature:
+            body.pop("temperature", None)
         self._apply_reasoning(body)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
@@ -330,16 +341,17 @@ class ResponsesProvider(OpenAICompatibleProvider):
                 json=body,
             )
             if resp.status_code == 400 and "reasoning" in body and "reasoning" in resp.text.lower():
-                api_model = _strip_model_prefix(model, self.config.base_url)
                 logger.info("Model %s rejected reasoning effort; retrying without it", api_model)
                 self._no_reasoning.add(api_model)
                 body.pop("reasoning", None)
-                body["temperature"] = (
-                    temperature if temperature is not None else self.config.temperature
-                )
+                if use_temperature:
+                    body["temperature"] = (
+                        temperature if temperature is not None else self.config.temperature
+                    )
                 resp = await client.post(self._url, headers=self._build_headers(), json=body)
             self._handle_error(resp)
             data = resp.json()
 
+        self._note_served_model(data, api_model)
         self._account_usage(data)
         return _response_message(data)

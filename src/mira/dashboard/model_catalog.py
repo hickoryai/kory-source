@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import defaultdict
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -27,7 +27,9 @@ logger = logging.getLogger(__name__)
 _CATALOG_TTL = 3600.0
 _FAILURE_TTL = 60.0
 _cache: dict[str, tuple[float, list[dict] | None]] = {}
-_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_locks: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock] = (
+    WeakValueDictionary()
+)
 
 
 def active_backend(config: LLMConfig) -> str:
@@ -66,7 +68,11 @@ async def _fetch_openai_style(config: LLMConfig, tools_only: bool) -> list[dict]
     for m in resp.json().get("data", []):
         if tools_only and "tools" not in (m.get("supported_parameters") or []):
             continue
-        out.append({"value": m["id"], "label": m.get("name") or m["id"]})
+        entry = {"value": m["id"], "label": m.get("name") or m["id"]}
+        if tools_only:
+            entry["supported_parameters"] = m["supported_parameters"]
+            entry["max_output_tokens"] = (m.get("top_provider") or {}).get("max_completion_tokens")
+        out.append(entry)
     return out
 
 
@@ -107,7 +113,7 @@ async def fetch_catalog(config: LLMConfig) -> list[dict] | None:
     elif backend in {"codex-cli", "kory"}:
         return None
     else:
-        cache_key = config.base_url
+        cache_key = config.base_url.rstrip("/") + ":" + config.api_key_env
 
     def cached() -> tuple[float, list[dict] | None] | None:
         hit = _cache.get(cache_key)
@@ -118,7 +124,12 @@ async def fetch_catalog(config: LLMConfig) -> list[dict] | None:
 
     if (hit := cached()) is not None:
         return hit[1]
-    async with _locks[cache_key]:
+    lock_key = (asyncio.get_running_loop(), cache_key)
+    lock = _locks.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _locks[lock_key] = lock
+    async with lock:
         if (hit := cached()) is not None:
             return hit[1]
         try:

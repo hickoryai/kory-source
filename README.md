@@ -105,8 +105,7 @@ Run Mira self-hosted to auto-review every PR and merge request and answer `@mira
 ```yaml
 # mira.yaml — deployment-wide defaults. Every key is optional.
 llm:
-  model: "anthropic/claude-sonnet-4-6"
-  indexing_model: "anthropic/claude-haiku-4-5"
+  model: "anthropic/claude-sonnet"
 ```
 
 ```bash

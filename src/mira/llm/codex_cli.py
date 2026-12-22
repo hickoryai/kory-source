@@ -142,6 +142,9 @@ class CodexCLIProvider:
         reraise=True,
     )
     async def _run_codex(self, prompt: str) -> str:
+        from mira.llm.stable_model import unsupported_default
+
+        unsupported_default(self.config, self.config.model)
         with tempfile.TemporaryDirectory(prefix="mira-codex-") as tmpdir:
             output_path = str(Path(tmpdir) / "last-message.txt")
             runtime_home = str(Path(tmpdir) / "runtime")

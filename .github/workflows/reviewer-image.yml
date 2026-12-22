@@ -20,6 +20,8 @@ on:
       - scripts/resolve_reviewer_deps.py
       - scripts/smoke_reviewer_image.sh
       - src/mira/auto_review/**
+      - src/mira/registry/review_decisions.py
+      - src/mira/registry/decision_review/**
       - tests/smoke/**
       - tests/fixtures/local_reviewer/**
       - .github/workflows/reviewer-image.yml

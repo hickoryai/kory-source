@@ -335,9 +335,19 @@ async def _summarize_batch(
             # Use the model's full output capacity instead of the default
             # 4096 — large batches were getting truncated mid-JSON
             # (`finish_reason: length` in OpenRouter logs).
+            from mira.config import DEFAULT_LLM_MODEL
+            from mira.llm.base import OpenAICompatibleProvider
             from mira.llm.registry import max_output_tokens
+            from mira.llm.stable_model import resolve_model
 
-            cap = min(max_output_tokens(llm.config.model, default=16384), 32768)
+            model = llm.config.model
+            catalog_cap = None
+            if model == DEFAULT_LLM_MODEL and isinstance(llm, OpenAICompatibleProvider):
+                resolved = await resolve_model(llm.config, model)
+                # The catalog may spell a registry ID with dots; prefer its
+                # live capacity and use the normalized registry ID as backup.
+                model, catalog_cap = resolved.id.replace(".", "-"), resolved.max_output_tokens
+            cap = min(catalog_cap or max_output_tokens(model, default=16384), 32768)
             raw = await llm.complete(
                 messages,
                 json_mode=True,

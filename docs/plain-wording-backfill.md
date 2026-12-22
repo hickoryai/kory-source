@@ -165,6 +165,7 @@ config also fails.
 Some facts are not readable by the import identity. The gated workflow
 supplies them as one JSON file, bound to the exact run target:
 
+<!-- model-version-ok: evidence records the exact model the operator passed -->
 ```json
 {
   "project": "example-project",

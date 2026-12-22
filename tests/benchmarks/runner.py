@@ -16,7 +16,14 @@ import subprocess
 import time
 from pathlib import Path
 
-from mira.config import FilterConfig, LLMConfig, MiraConfig, ReviewConfig, load_config
+from mira.config import (
+    DEFAULT_LLM_MODEL,
+    FilterConfig,
+    LLMConfig,
+    MiraConfig,
+    ReviewConfig,
+    load_config,
+)
 from mira.core.engine import ReviewEngine
 from mira.llm.provider import LLMProvider
 from mira.providers.github import GitHubProvider
@@ -28,7 +35,7 @@ logger = logging.getLogger(__name__)
 GROUND_TRUTH_PATH = Path(__file__).parent / "ground_truth.json"
 RUNS_DIR = Path(__file__).parent / "runs"
 
-DEFAULT_JUDGE_MODEL = "anthropic/claude-sonnet-4-6"
+DEFAULT_JUDGE_MODEL = DEFAULT_LLM_MODEL
 
 
 def hermetic_config() -> MiraConfig:

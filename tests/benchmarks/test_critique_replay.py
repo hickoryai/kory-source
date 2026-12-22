@@ -21,6 +21,13 @@ HELD_OUT = f"9@{SHA_A[:12]}"
 LONG = "detail " * 150  # a 1050-character draft body: past the judge's 700 and critic's 500 cuts
 
 
+@pytest.fixture(autouse=True)
+def replay_seat_ids(monkeypatch):
+    # The replay checks equality against the concrete seats in its recorded run.
+    monkeypatch.setattr(cr, "REVIEWER_MODEL", "claude@fixture/claude-opus-8-2")
+    monkeypatch.setattr(cr, "JUDGE_MODEL", "grok@fixture/grok-8.2")
+
+
 def _diff() -> str:
     rows = []
     for i in range(1, 31):
@@ -175,11 +182,11 @@ def _load(w: dict, selected=frozenset(UNITS)) -> cr.Inputs:
 class Scripted:
     """Scripted relay transports for the pinned critic and judge."""
 
-    def __init__(self, judge_verdicts=None, critic_model=cr.REVIEWER_MODEL):
+    def __init__(self, judge_verdicts=None, critic_model=None):
         self.critic_sent: list[dict] = []
         self.judge_sent: list[dict] = []
         self.judge_verdicts = judge_verdicts or {}  # line -> verdict, default real
-        self.critic_model = critic_model
+        self.critic_model = critic_model or cr.REVIEWER_MODEL
 
     async def critic(self, request):
         self.critic_sent.append(request)

@@ -508,6 +508,7 @@ def test_supersede_and_claim_stay_inside_one_role(db: AppDatabase) -> None:
     assert store.begin_post(first.id) is True
 
 
+@pytest.mark.usefixtures("clean_decision_review")
 async def test_later_head_reviews_the_delta_and_uses_stored_reviewer_company(
     db: AppDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1395,6 +1396,7 @@ async def test_execute_posts_frozen_sha_once(
     "outcome",
     ["posted", "empty", "exhausted", "new_head", "agentic", "agentic_exhausted", "unknown"],
 )
+@pytest.mark.usefixtures("clean_decision_review")
 async def test_invalid_gate_review_recovers_on_the_same_head(
     db: AppDatabase, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
@@ -2431,6 +2433,7 @@ async def test_server_error_on_post_requeues_and_later_attempt_posts_once(
     assert provider.find_calls == [review_preamble(HEAD, "opinion")] * 3
 
 
+@pytest.mark.usefixtures("clean_decision_review")
 async def test_server_error_after_review_landed_adopts_it(
     db: AppDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2447,6 +2450,40 @@ async def test_server_error_after_review_landed_adopts_it(
     assert provider.post_calls == 1
     assert provider.statuses == ["success"]
     assert provider.find_calls[-1] == review_preamble(HEAD, "gate")
+
+
+async def test_unchecked_decisions_retry_a_failed_gate_status_without_posting_a_review(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mira.auto_review.result_codec import load_result
+    from mira.registry.review_decisions import UNCHECKED
+
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    monkeypatch.setattr("mira.registry.review_decisions.get_registry", lambda **kwargs: None)
+    store = _store(db)
+    job = _gate_running(store)
+    provider = _FlakyProvider([])
+    post_status = AsyncMock(side_effect=[_server_error(503), None])
+    provider.post_commit_status = post_status
+
+    await _execute(store, job, monkeypatch, provider)
+    deferred = store.get(job.id)
+    assert deferred.error_code == "post_transient"
+    persisted = load_result(deferred.retry_result_json)
+    assert persisted is not None and persisted.required_check_incomplete
+    assert persisted.decisions_section == UNCHECKED
+    assert persisted.decision_review.reason == "no_registry"
+
+    _backoff_over(store, job.id)
+    again = store.claim_next("worker-b", lease_seconds=60, deadline_seconds=60)
+    assert again is not None and again.id == job.id
+    second = await _execute(store, again, monkeypatch, provider)
+    assert second.snapshot_calls == 0
+    assert provider.post_calls == 0
+    assert [call.args[1:4] for call in post_status.await_args_list] == [
+        (HEAD, "error", "Required decision check incomplete: no verdict after retries")
+    ] * 2
+    assert store.get(job.id).seat_retry_count == 1
 
 
 async def test_retry_adopts_review_that_appeared_after_the_failure(
