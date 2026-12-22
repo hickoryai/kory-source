@@ -337,6 +337,31 @@ def test_a_plan_that_matches_the_request_has_no_finding(reg):
     assert check["contradictions"] == []
 
 
+@pytest.mark.parametrize("cancelled_first", [False, True])
+def test_work_the_owner_cancelled_is_unrequested(reg, cancelled_first):
+    """The cancellation is judged beside the request, whichever is forwarded first."""
+    asked = "Also build a synthetic test corpus of 500 documents."
+    cancelled = "Drop the synthetic test corpus. I no longer want it."
+    messages = [cancelled, asked] if cancelled_first else [asked, cancelled]
+    evidence = said(REQUEST, *messages)
+    job = submit_scope(reg, "\n".join([MATCHING, EXTRAS[0]]), evidence)
+    [item] = job["pending_work"]
+    request = prompt(item)["request"]
+    assert list(request.values()) == [REQUEST, *messages]
+    instructions = " ".join(item["prompt"].split("\n\n", 1)[0].split())
+    assert "Cancelled work is no longer requested: report it" in instructions
+    assert "Entries are not in time order" in instructions
+    assert "whether work is still wanted, do not report it" in instructions
+
+    source = next(key for key, text in request.items() if text == cancelled)
+    answer = flag(item, addition(EXTRAS[0], cancelled, source))
+    check = finish_scope(reg, job, [answer], evidence)["decision_check"]
+    assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
+    [hit] = check["contradictions"]
+    assert hit["relation"] == "unrequested"
+    assert (hit["text_clause"], hit["decision_clause"]) == (EXTRAS[0], cancelled)
+
+
 async def test_flags_an_addition_that_contradicts_no_decision(reg):
     decision = await record(reg)
     agent_made = await record(reg, author=AGENT, body=EXTRAS[0])

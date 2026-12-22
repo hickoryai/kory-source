@@ -164,7 +164,10 @@ An addition can contradict no decision and still go beyond the request. For
 each part of the text, one more work item compares it with the whole request:
 the owner's messages in the verified evidence and the owner decisions the check
 selected. They stay in one prompt, because an addition is unrequested only when
-nothing in the request asks for it. Its answer is
+nothing in the request asks for it. Work the owner has since cancelled counts as
+unrequested, and `decision_clause` then quotes the cancellation. The forwarded
+messages are not in time order, so the judge reads the order from their wording
+and does not report work that may still be wanted. The answer is
 `{"additions": [{text_clause, request_id, request_clause, confidence}]}`.
 
 Each addition is returned in `contradictions` with relation `unrequested`.

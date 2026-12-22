@@ -45,6 +45,10 @@ work any entry asks for in other words, an ordinary step needed to deliver reque
 tests, documentation or migration), background, and text that says something will not be done.
 A step that brings a new deliverable, outside call, credential or stored data is an addition.
 An addition counts even when it contradicts nothing.
+An entry can cancel or withdraw work that another entry asked for. Cancelled work is no longer
+requested: report it, with the cancelling entry as the closest one, unless an entry asks for it
+again after that. Entries are not in time order, so judge the order from what they say. When you
+cannot tell whether work is still wanted, do not report it.
 Return a JSON object {"additions": [...]}, with an empty list when there are none. Each addition
 has "text_clause" (exact quote of the added work), "request_id" and "request_clause" (the closest
 entry and an exact quote from it, the request the addition goes beyond), and "confidence" as a
