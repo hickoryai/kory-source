@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import re
 import tarfile
 from typing import Protocol
 from urllib.parse import quote
@@ -20,6 +21,16 @@ import httpx
 from mira.platforms import profiles
 
 logger = logging.getLogger(__name__)
+
+
+_TREE_WALK_LIMIT = 100_000
+_TREE_REQUEST_LIMIT = 256
+_TREE_WALK_SECONDS = 120
+_TREE_PATH_BYTES = 32 * 1024 * 1024
+
+
+class IncompleteTreeError(Exception):
+    """A complete tree could not be obtained within the scan budget."""
 
 
 class EmptyRepoError(Exception):
@@ -136,7 +147,57 @@ class GitHubRepoFetcher:
                 raise EmptyRepoError(owner, repo)
             resp.raise_for_status()
             data = resp.json()
-        return [item["path"] for item in data.get("tree", []) if item.get("type") == "blob"]
+            if not data.get("truncated"):
+                return [item["path"] for item in data["tree"] if item.get("type") == "blob"]
+
+            # GitHub caps recursive responses. Discard the partial result and
+            # walk immutable tree SHAs so concurrent pushes cannot mix revisions.
+            root = f"{self._api}/repos/{owner}/{repo}/git/trees/"
+            pending = [("", data.get("sha"))]
+            del data, resp
+            deadline = asyncio.get_running_loop().time() + _TREE_WALK_SECONDS
+            cached: dict[str, list[dict]] = {}
+            paths: list[str] = []
+            entries = path_bytes = 0
+            while pending:
+                prefix, sha = pending.pop()
+                if not isinstance(sha, str) or not re.fullmatch(
+                    r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", sha
+                ):
+                    raise IncompleteTreeError("Missing or invalid tree SHA")
+                if sha not in cached:
+                    if len(cached) >= _TREE_REQUEST_LIMIT:
+                        raise IncompleteTreeError("GitHub tree request budget exhausted")
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        raise IncompleteTreeError("GitHub tree time budget exhausted")
+                    try:
+                        page = await asyncio.wait_for(
+                            client.get(root + sha, headers=self._headers(), timeout=30), remaining
+                        )
+                    except TimeoutError as exc:
+                        # An exhausted walk is terminal for this fingerprint.
+                        # HTTPX request errors remain retryable.
+                        raise IncompleteTreeError("GitHub tree time budget exhausted") from exc
+                    page.raise_for_status()
+                    directory = page.json()
+                    if directory.get("truncated"):
+                        raise IncompleteTreeError("GitHub truncated a non-recursive tree")
+                    cached[sha] = directory["tree"]
+                # Reused subtrees cost one request but expand once per prefix.
+                entries += len(cached[sha])
+                if entries > _TREE_WALK_LIMIT:
+                    raise IncompleteTreeError("GitHub tree entry budget exhausted")
+                for item in cached[sha]:
+                    path = prefix + item["path"]
+                    path_bytes += len(path.encode())
+                    if path_bytes > _TREE_PATH_BYTES:
+                        raise IncompleteTreeError("GitHub tree path budget exhausted")
+                    if item["type"] == "blob":
+                        paths.append(path)
+                    elif item["type"] == "tree":
+                        pending.append((path + "/", item.get("sha")))
+            return sorted(paths)
 
     async def file_content(
         self, owner: str, repo: str, path: str, ref: str, semaphore=None

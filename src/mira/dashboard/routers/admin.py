@@ -503,43 +503,8 @@ def delete_uninstall_data(installation_id: int, request: Request) -> dict:
 
 
 @router.get("/api/setup/status")
-async def get_setup_status() -> dict:
-    """Check if initial setup has been completed. Auto-syncs repos from GitHub if none registered."""
-    repo_count = len(_api._app_db.list_repos())
-
-    # If no repos registered, try to sync from GitHub App
-    if repo_count == 0:
-        try:
-            app_id = os.environ.get("MIRA_GITHUB_APP_ID", "")
-            private_key = os.environ.get("MIRA_GITHUB_PRIVATE_KEY", "")
-            if app_id and private_key:
-                import asyncio as _asyncio
-
-                from mira.platforms.github.auth import GitHubAppAuth
-                from mira.platforms.github.webhook import _count_files_for_repos
-
-                auth = GitHubAppAuth(app_id=app_id, private_key=private_key)
-                installations = await auth.list_installations()
-                for inst in installations:
-                    inst_id = int(str(inst.get("id", "0")))
-                    if not inst_id:
-                        continue
-                    repos_list = await auth.list_installation_repos(inst_id)
-                    for r in repos_list:
-                        full_name = str(r.get("full_name", ""))
-                        if "/" in full_name:
-                            owner, repo = full_name.split("/", 1)
-                            _api._app_db.register_repo(owner, repo, inst_id)
-                            _api._app_db.set_repo_visibility(
-                                owner, repo, bool(r.get("private", False))
-                            )
-                            repo_count += 1
-                    # Count files in background
-                    _asyncio.create_task(_count_files_for_repos(auth, inst_id, repos_list))
-                logger.info("Synced %d repos from GitHub App", repo_count)
-        except Exception as exc:
-            logger.warning("Failed to sync repos from GitHub: %s", exc)
-
+def get_setup_status() -> dict:
+    """Report stored setup state, including during initial discovery."""
     return {
         "setup_complete": _api._app_db.setup_complete,
         "repo_count": len(_api._app_db.list_visible_repos()),
@@ -550,23 +515,9 @@ async def get_setup_status() -> dict:
 async def complete_setup(body: SetupRequest, request: Request) -> dict:
     """Save setup choices and start indexing selected repos."""
     _require_admin(request)
-    from mira.core.repository_control import RepositoryKey, repository_work_allowed
+    from mira.platforms.github.refresh import run_worker
 
-    enabled_count = 0
-    for r in body.repos:
-        owner, repo = r["owner"], r["repo"]
-        platform = r.get("platform", "github")
-        if not repository_work_allowed(RepositoryKey(platform, owner, repo), controls=_api._app_db):
-            continue
-        enabled = r.get("enabled", True)
-        mode = body.index_mode if enabled else "none"
-        _api._app_db.set_repo_index_mode(owner, repo, mode, platform=platform)
-        if enabled:
-            _api._app_db.set_repo_status(owner, repo, "indexing", platform=platform)
-            enabled_count += 1
-
-    _api._app_db.mark_setup_complete()
-
+    enabled_count = await run_worker(_save_setup, body)
     # Only fire the background indexer if this request actually enabled repos.
     # Otherwise (Skip for now / all-disabled), don't start anything — the
     # indexer reads ALL repos from the DB and would race with sibling requests
@@ -583,3 +534,28 @@ async def complete_setup(body: SetupRequest, request: Request) -> dict:
         )
 
     return {"status": "indexing" if enabled_count else "skipped", "repos": enabled_count}
+
+
+async def _save_setup(body: SetupRequest) -> int:
+    with _api._app_db.worker_connection() as db:
+        return _apply_setup(db, body)
+
+
+def _apply_setup(db, body: SetupRequest) -> int:
+    from mira.core.repository_control import RepositoryKey, repository_work_allowed
+
+    enabled_count = 0
+    for r in body.repos:
+        owner, repo = r["owner"], r["repo"]
+        platform = r.get("platform", "github")
+        if not repository_work_allowed(RepositoryKey(platform, owner, repo), controls=db):
+            continue
+        enabled = r.get("enabled", True)
+        mode = body.index_mode if enabled else "none"
+        db.set_repo_index_mode(owner, repo, mode, platform=platform)
+        if enabled:
+            db.set_repo_status(owner, repo, "indexing", platform=platform)
+            enabled_count += 1
+
+    db.mark_setup_complete()
+    return enabled_count

@@ -1398,8 +1398,10 @@ def _diff_lines(path: str) -> int | None:
 # two-line call) so the dashboard can run under a URL prefix; the logic lives in
 # mira.base_path. server.py measures 34, and the cap moves by exactly those 4,
 # to 35.
+# Scheduled installation recovery replaces the one-shot startup task and
+# awaits cancellation on shutdown. server.py measures 45 (+35/-10).
 @pytest.mark.parametrize(
-    ("path", "cap"), [("src/mira/core/engine.py", 735), ("src/mira/platforms/server.py", 35)]
+    ("path", "cap"), [("src/mira/core/engine.py", 735), ("src/mira/platforms/server.py", 46)]
 )
 def test_upstream_edit_stays_under_cap(path, cap):
     changed = _diff_lines(path)

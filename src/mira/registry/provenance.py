@@ -711,10 +711,14 @@ class ProvenanceStore:
             ("owner_id", *ATTRIBUTION_COLS),
             access,
         )
+        # A record cites one evidence in many quotes. Reduce quotes to distinct
+        # (record, evidence) keys first, so each attribution row is read once per
+        # record rather than once per quote and then deduplicated wide.
         shared = self._rows(
-            f"SELECT DISTINCT e.object_id, {cols} FROM registry_decision_evidence e "
+            f"SELECT e.object_id, {cols} FROM (SELECT DISTINCT object_id, evidence_id "
+            f"FROM registry_decision_evidence WHERE object_id IN ({marks})) e "
             "JOIN registry_attributions a ON a.evidence_id = e.evidence_id AND a.object_id = '' "
-            f"WHERE e.object_id IN ({marks}) ORDER BY a.created_at, a.attribution_id",
+            "ORDER BY a.created_at, a.attribution_id",
             ids,
             ("owner_id", *ATTRIBUTION_COLS),
             access,

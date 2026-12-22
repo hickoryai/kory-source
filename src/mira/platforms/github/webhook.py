@@ -3,6 +3,7 @@ handlers (PRs, comments, installations, push indexing)."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -16,11 +17,12 @@ from typing import Any
 from fastapi import BackgroundTasks
 
 from mira.config import load_config
-from mira.index.indexer import _should_index
+from mira.index.indexer import indexable_paths
 from mira.index.store import IndexStore
 from mira.models import PRInfo
 from mira.platforms.command_policy import is_command_allowed
-from mira.platforms.fetch import make_fetcher
+from mira.platforms.fetch import IncompleteTreeError, make_fetcher
+from mira.platforms.github import refresh
 from mira.platforms.github.auth import GitHubAppAuth
 from mira.platforms.handlers import (
     _PAUSE_KEYWORDS,
@@ -329,8 +331,6 @@ def _schedule_contributor_backfill(
 ) -> None:
     """Kick off a one-time historical contributor backfill for newly added
     repos. Runs in the background, one repo at a time to spare the API budget."""
-    import asyncio
-
     from mira.platforms.github.contributor_backfill import backfill_repo_contributions
 
     pairs: list[tuple[str, str]] = []
@@ -351,7 +351,7 @@ def _schedule_contributor_backfill(
             except Exception:
                 logger.exception("Auto-backfill failed for %s/%s", owner, repo)
 
-    asyncio.create_task(_run())
+    asyncio.create_task(refresh.run_worker(_run, pool=refresh.index_worker))
 
 
 def _record_human_reply(owner: str, repo: str, number: int, pr_url: str, comment: dict) -> None:
@@ -438,7 +438,7 @@ async def _handle_thread_freeform_reply(
         logger.exception("Error handling free-form thread reply")
 
 
-def _auto_review_status(payload: dict[str, Any]) -> str | None:
+def _auto_review_status(payload: dict[str, Any], loop: asyncio.AbstractEventLoop) -> str | None:
     """Queue this head's reviews, or leave today's reviewer in place.
 
     ``None`` means the flag is off, so the caller keeps the existing path.
@@ -523,7 +523,7 @@ def _auto_review_status(payload: dict[str, Any]) -> str | None:
         )
         inserted_any = inserted_any or inserted
     if inserted_any:
-        wake_executor()
+        loop.call_soon_threadsafe(wake_executor)
         logger.info("auto review queued %s/%s#%s %s", owner, repo, number, head_sha)
     return "processing"
 
@@ -561,7 +561,7 @@ async def dispatch_github_event(
         work = RepositoryWork.from_slug(
             "github", payload.get("repository", {}).get("full_name", "")
         )
-        if work is not None and not work.allowed():
+        if work is not None and not await asyncio.to_thread(work.allowed):
             return "ignored"
 
     action = payload.get("action", "")
@@ -600,7 +600,9 @@ async def dispatch_github_event(
             logger.debug("Ignoring pull_request event from self (%s)", sender)
             return "ignored"
 
-        auto_status = _auto_review_status(payload)
+        auto_status = await asyncio.to_thread(
+            _auto_review_status, payload, asyncio.get_running_loop()
+        )
         if auto_status is not None:
             return auto_status
         if action not in _PR_ACTIONS:
@@ -1170,11 +1172,20 @@ async def _count_files_for_repos(
         try:
             # Resolve the repo's actual default branch — hardcoding "main"
             # 404s on repos whose default is "master" (or anything else).
-            branch = await fetcher.default_branch(owner, repo)
+            branch = repo_info.get("default_branch") or await fetcher.default_branch(owner, repo)
             tree_paths = await fetcher.repo_tree(owner, repo, branch)
-            indexable = [p for p in tree_paths if _should_index(p, exclude_patterns)]
-            app_db.set_repo_file_count(owner, repo, len(indexable))
-            logger.info("Counted %d indexable files in %s", len(indexable), full_name)
+            count = len(await indexable_paths(tree_paths, exclude_patterns))
+            if claim := repo_info.get("_claim"):
+                refresh.finish_count(app_db, owner, repo, count, claim)
+            else:
+                app_db.set_repo_file_count(owner, repo, count)
+            logger.info("Counted %d indexable files in %s", count, full_name)
+        except IncompleteTreeError:
+            if claim := repo_info.get("_claim"):
+                refresh.finish_count(app_db, owner, repo, None, claim)
+            logger.warning(
+                "Cannot count truncated directory in %s until the tree changes", full_name
+            )
         except Exception as exc:
             logger.warning("Failed to count files for %s: %s", full_name, exc)
 
@@ -1187,17 +1198,21 @@ def _queue_initial_index(only: set[tuple[str, str, str]] | None = None) -> None:
     covers every pending repo. Repos already indexing, ready, or opted out
     with ``index_mode='none'`` are skipped by the job itself.
     """
-    import asyncio
-
     from mira.dashboard.api import _run_initial_indexing
 
     task = asyncio.create_task(_run_initial_indexing("full", only=only, queued_at=time.time()))
     _INDEX_TASKS.add(task)
-    task.add_done_callback(_INDEX_TASKS.discard)
+    task.add_done_callback(_index_finished)
 
 
 # Strong references so fire-and-forget index runs aren't garbage collected.
 _INDEX_TASKS: set[Any] = set()
+
+
+def _index_finished(task: asyncio.Task) -> None:
+    _INDEX_TASKS.discard(task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.error("Background indexing failed", exc_info=error)
 
 
 async def handle_installation(
@@ -1211,34 +1226,15 @@ async def handle_installation(
 
     if not repos:
         try:
-            repos_from_api = await app_auth.list_installation_repos(installation_id)
-            repos = [
-                {"full_name": r.get("full_name", ""), "private": r.get("private", False)}
-                for r in repos_from_api
-            ]
+            repos = await refresh.run_worker(app_auth.list_installation_repos, installation_id)
         except Exception as exc:
             logger.warning("Failed to list repos via API: %s", exc)
 
     logger.info("handle_installation: registering %d repos", len(repos))
 
     try:
-        app_db = _get_app_db()
-        registered: set[tuple[str, str, str]] = set()
-        for repo_info in repos:
-            full_name = repo_info.get("full_name", "")
-            if "/" not in full_name:
-                continue
-            owner, repo = full_name.split("/", 1)
-            app_db.register_repo(owner, repo, installation_id)
-            if "private" in repo_info:
-                app_db.set_repo_visibility(owner, repo, bool(repo_info["private"]))
-            registered.add(("github", owner, repo))
-            logger.info("Registered repo %s (queued for indexing)", full_name)
-
-        # Count files in background — no LLM, just GitHub API
-        import asyncio
-
-        asyncio.create_task(_count_files_for_repos(app_auth, installation_id, repos))
+        registered = await refresh.run_worker(refresh.register_event, installation_id, repos)
+        refresh.wake_counts(app_auth)
         _schedule_contributor_backfill(app_auth, installation_id, repos)
         _queue_initial_index(registered)
 
@@ -1273,8 +1269,7 @@ async def handle_installation_deleted(
     )
 
     try:
-        app_db = _get_app_db()
-        app_db.add_pending_uninstall(installation_id, owner)
+        await refresh.run_worker(refresh.remove_event, installation_id, owner, [])
 
         from mira.dashboard.events import bus
 
@@ -1293,14 +1288,7 @@ async def handle_repos_removed(
     logger.info("handle_repos_removed: removing %d repos", len(repos))
 
     try:
-        app_db = _get_app_db()
-        for repo_info in repos:
-            full_name = repo_info.get("full_name", "")
-            if "/" not in full_name:
-                continue
-            owner, repo = full_name.split("/", 1)
-            app_db.delete_repo(owner, repo)
-            logger.info("Removed repo %s", full_name)
+        await refresh.run_worker(refresh.remove_event, payload["installation"]["id"], None, repos)
     except Exception:
         logger.exception("Error handling repos_removed")
 
@@ -1317,22 +1305,8 @@ async def handle_repos_added(
     logger.info("handle_repos_added: registering %d repos", len(repos))
 
     try:
-        app_db = _get_app_db()
-        registered: set[tuple[str, str, str]] = set()
-        for repo_info in repos:
-            full_name = repo_info.get("full_name", "")
-            if "/" not in full_name:
-                continue
-            owner, repo = full_name.split("/", 1)
-            app_db.register_repo(owner, repo, installation_id)
-            if "private" in repo_info:
-                app_db.set_repo_visibility(owner, repo, bool(repo_info["private"]))
-            registered.add(("github", owner, repo))
-            logger.info("Registered repo %s (queued for indexing)", full_name)
-
-        import asyncio
-
-        asyncio.create_task(_count_files_for_repos(app_auth, installation_id, repos))
+        registered = await refresh.run_worker(refresh.register_event, installation_id, repos)
+        refresh.wake_counts(app_auth)
         _schedule_contributor_backfill(app_auth, installation_id, repos)
         _queue_initial_index(registered)
 
@@ -1359,56 +1333,70 @@ async def handle_push_index(
     If the push touches more than _INCREMENTAL_FILE_CAP files (e.g. a large
     rebase), queues a full re-index instead of inline incremental updates.
     """
+    push_id = await asyncio.to_thread(refresh.remember_push, payload)
+
+    async def run():
+        await _push_index(payload, app_auth)
+        if push_id:
+            refresh.complete_push(push_id)
+
+    task = asyncio.create_task(refresh.run_worker(run, pool=refresh.index_worker))
+    _INDEX_TASKS.add(task)
+    task.add_done_callback(_index_finished)
+
+
+async def _push_index(payload, app_auth):
+    from mira.platforms.repository_work import webhook_work_allowed
+
+    if not webhook_work_allowed():
+        return
     installation_id: int = payload.get("installation", {}).get("id", 0)
 
-    try:
-        token = await app_auth.get_installation_token(installation_id)
+    token = await app_auth.get_installation_token(installation_id)
 
-        owner = payload["repository"]["owner"]["login"]
-        repo_name = payload["repository"]["name"]
-        default_branch = payload.get("repository", {}).get("default_branch", "main")
+    owner = payload["repository"]["owner"]["login"]
+    repo_name = payload["repository"]["name"]
+    default_branch = payload.get("repository", {}).get("default_branch", "main")
 
-        # Record commit contributions first — independent of index status, so
-        # contributor analytics covers repos that aren't indexed for review.
-        _record_push_commits(payload)
+    # Record commit contributions first — independent of index status, so
+    # contributor analytics covers repos that aren't indexed for review.
+    _record_push_commits(payload)
 
-        # Check repo status — only re-index repos that are already indexed
-        app_db = _get_app_db()
-        repo_record = app_db.get_repo(owner, repo_name)
-        if not repo_record or repo_record.status not in ("ready", "indexing"):
-            logger.debug(
-                "Push to %s/%s skipped — repo status is %s",
-                owner,
-                repo_name,
-                repo_record.status if repo_record else "not registered",
-            )
-            return
-
-        # Extract changed and removed paths from commits
-        changed_paths: set[str] = set()
-        removed_paths: set[str] = set()
-        for commit in payload.get("commits", []):
-            changed_paths.update(commit.get("added", []))
-            changed_paths.update(commit.get("modified", []))
-            removed_paths.update(commit.get("removed", []))
-
-        # Files that were removed shouldn't be re-indexed
-        changed_paths -= removed_paths
-
-        if not changed_paths and not removed_paths:
-            logger.debug("Push to %s/%s had no file changes", owner, repo_name)
-            return
-
-        await run_incremental_index(
+    # Check repo status — only re-index repos that are already indexed
+    app_db = _get_app_db()
+    repo_record = app_db.get_repo(owner, repo_name)
+    if not repo_record or repo_record.status not in ("ready", "indexing"):
+        logger.debug(
+            "Push to %s/%s skipped — repo status is %s",
             owner,
             repo_name,
-            make_fetcher("github", token),
-            list(changed_paths),
-            list(removed_paths),
-            default_branch,
+            repo_record.status if repo_record else "not registered",
         )
-    except Exception:
-        logger.exception("Error handling push indexing")
+        return
+
+    # Extract changed and removed paths from commits
+    changed_paths: set[str] = set()
+    removed_paths: set[str] = set()
+    for commit in payload.get("commits", []):
+        changed_paths.update(commit.get("added", []))
+        changed_paths.update(commit.get("modified", []))
+        removed_paths.update(commit.get("removed", []))
+
+    # Files that were removed shouldn't be re-indexed
+    changed_paths -= removed_paths
+
+    if not changed_paths and not removed_paths:
+        logger.debug("Push to %s/%s had no file changes", owner, repo_name)
+        return
+
+    await run_incremental_index(
+        owner,
+        repo_name,
+        make_fetcher("github", token),
+        list(changed_paths),
+        list(removed_paths),
+        default_branch,
+    )
 
 
 def _index_is_populated(owner: str, repo: str) -> bool:
@@ -1427,14 +1415,13 @@ def _index_is_populated(owner: str, repo: str) -> bool:
         return False
 
 
-def _reconcile_repo_statuses() -> None:
+def _reconcile_repo_statuses(app_db) -> None:
     """Heal any 'indexing' rows left over from a crashed/restarted indexing job.
 
     If the actual IndexStore has files for a repo whose row says 'indexing',
     promote the row to 'ready' with the real file count. If the store is
     empty, demote to 'pending' so the startup pass indexes it again.
     """
-    app_db = _get_app_db()
     for r in app_db.list_repos():
         if r.status != "indexing":
             continue
@@ -1454,61 +1441,30 @@ def _reconcile_repo_statuses() -> None:
             logger.info("Reconciled %s/%s: indexing → pending (no files)", r.owner, r.repo)
 
 
-async def backfill_missing_indexes(
-    app_auth: GitHubAppAuth,
-) -> None:
-    """Register all repos from GitHub App installations, then index pending ones.
+async def backfill_missing_indexes(app_auth: GitHubAppAuth, *, startup: bool = True) -> None:
+    """Repair interrupted indexing once, and rediscover missed installation events."""
 
-    Called at server startup. After healing crashed ``indexing`` rows and
-    registering every installation repo, queues one first index for every
-    repo still ``pending``. Ready and indexing repos are left alone.
-    """
+    async def reconcile():
+        with _get_app_db().worker_connection() as db:
+            # The lease covers GitHub enumeration only. A restart during the
+            # interval still has to heal interrupted indexes and queue pending work.
+            if startup:
+                _reconcile_repo_statuses(db)
+                refresh.recover_pushes(db)
+            result = await refresh.discover(app_auth, scheduled=True)
+            if result is None and not startup:
+                return None
+            return {
+                (r.platform, r.owner, r.repo)
+                for r in db.list_repos()
+                if r.platform == "github" and r.status == "pending"
+            }
+
     try:
-        # Reconcile any stale 'indexing' rows left over from a previous run
-        # that crashed or was restarted mid-flight.
-        _reconcile_repo_statuses()
-
-        installations = await app_auth.list_installations()
-        logger.info("Startup: found %d installation(s)", len(installations))
-
-        app_db = _get_app_db()
-        registered = 0
-
-        for inst in installations:
-            raw_id = inst.get("id", 0)
-            installation_id = int(raw_id) if isinstance(raw_id, (int, str)) else 0
-            if not installation_id:
-                continue
-
-            try:
-                repos = await app_auth.list_installation_repos(installation_id)
-            except Exception as exc:
-                logger.warning("Failed to list repos for installation %d: %s", installation_id, exc)
-                continue
-
-            for repo_info in repos:
-                full_name = str(repo_info.get("full_name", ""))
-                if "/" not in full_name:
-                    continue
-                owner, repo = full_name.split("/", 1)
-                app_db.register_repo(owner, repo, installation_id)
-                # Refresh visibility every startup so the blast-radius privacy
-                # filter has current data — backfills existing rows after upgrade.
-                app_db.set_repo_visibility(owner, repo, bool(repo_info.get("private", False)))
-                registered += 1
-
-            # Count files in background
-            import asyncio
-
-            asyncio.create_task(_count_files_for_repos(app_auth, installation_id, repos))
-
-        logger.info("Startup: registered %d repo(s)", registered)
+        pending = await refresh.run_worker(reconcile)
     except Exception:
-        logger.exception("Error during startup repo registration")
-
-    # Runs even when listing installations failed: repos registered on an
-    # earlier start still need their first index.
-    try:
-        _queue_initial_index()
-    except Exception:
-        logger.exception("Error queuing startup indexing")
+        logger.exception("Error during GitHub discovery")
+        pending = set()
+    refresh.wake_counts(app_auth)
+    if pending is not None and (startup or pending):
+        _queue_initial_index(None if startup else pending)

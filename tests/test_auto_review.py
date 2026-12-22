@@ -1722,8 +1722,22 @@ async def _abandoned_standalone_call(store: AutoReviewStore, prompt: str, timeou
     """A standalone call whose caller stopped waiting, as a timed-out write judge does."""
     transport = seat_transport(store)
     body = {"prompt": prompt, "model": ROUTEABLE_MODEL, "timeout_seconds": timeout}
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(transport({"body": body}), timeout=0.3)
+    # Abandon a parked call, independent of how quickly a worker thread starts.
+    # Cancellation during the insert itself is covered in test_review_api.
+    task = asyncio.create_task(transport({"body": body}))
+    try:
+        async with asyncio.timeout(5):
+            while await asyncio.to_thread(store.next_pending) is None:
+                if task.done():
+                    await task
+                    pytest.fail("seat call returned before a worker answered")
+                await asyncio.sleep(0.01)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(task, timeout=0)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
     work = store.next_pending()
     assert work is not None and work.prompt == prompt
     return work.id

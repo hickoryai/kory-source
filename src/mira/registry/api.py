@@ -97,6 +97,25 @@ class WorkPresentedRoute(PresentedRoute):
     work_read = True
 
 
+class DecisionsPresentedRoute(WorkPresentedRoute):
+    """A Decisions page read, presented through a read-only connection like Work."""
+
+
+def _decisions_get(path: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Register a Decisions page read where it stands, so route order is unchanged.
+
+    The full ``/api/registry`` template stays on the route for timing middleware.
+    """
+
+    def register(endpoint: Callable[..., Any]) -> Callable[..., Any]:
+        router.add_api_route(
+            path, endpoint, methods=["GET"], route_class_override=DecisionsPresentedRoute
+        )
+        return endpoint
+
+    return register
+
+
 class RetireBody(BaseModel):
     reason: str = ""
 
@@ -224,7 +243,7 @@ def queue(request: Request) -> list[dict]:
     return _with_agents(reg, reg.queue(ctx), ctx)
 
 
-@router.get("/objects")
+@_decisions_get("/objects")
 def search(
     request: Request,
     response: Response,
@@ -248,7 +267,6 @@ def search(
     visible ``concepts`` it belongs to. The body stays a plain list so callers
     that read only the first page keep working.
     """
-    reg = _reg()
     ctx = _access(request)
     filters: dict[str, Any] = {
         "kinds": kind or None,
@@ -263,27 +281,28 @@ def search(
         "access": ctx,
         "viewer": viewer_for_user(request.state.user),
     }
-    items, _ = _call(reg.search_page, q, limit=limit, offset=offset, **filters)
-    total = _call(reg.search_count, q, **filters)
-    response.headers["X-Total-Count"] = str(total)
-    titles = reg.concept_titles([o["id"] for o in items], ctx)
-    for obj in items:
-        obj["concepts"] = titles.get(obj["id"], [])
-    return _with_agents(reg, items, ctx)
+    with _reg().work_reader() as reader:
+        items, _ = _call(reader.search_page, q, limit=limit, offset=offset, **filters)
+        total = _call(reader.search_count, q, **filters)
+        response.headers["X-Total-Count"] = str(total)
+        titles = reader.concept_titles([o["id"] for o in items], ctx)
+        for obj in items:
+            obj["concepts"] = titles.get(obj["id"], [])
+        return _with_agents(reader, items, ctx)
 
 
-@router.get("/decision-counts")
+@_decisions_get("/decision-counts")
 def decision_counts(request: Request) -> dict:
     """Tile counts and repository choices for the Decisions page."""
-    reg, ctx = _reg(), _access(request)
-    counts = reg.decision_counts(ctx)
-    with reg.work_reader() as reader:
+    ctx = _access(request)
+    with _reg().work_reader() as reader:
+        counts = reader.decision_counts(ctx)
         extra = process_map_decisions.job_counts(reader.db, ctx)
     # Only a deployment with a map gains the two keys: with none the payload is as before.
     return {**counts, **extra} if extra else counts
 
 
-@router.get("/decision-jobs")
+@_decisions_get("/decision-jobs")
 def decision_jobs(request: Request, ids: str = "") -> dict:
     """The map jobs each listed decision serves, read through its ticket."""
     _actor(request)
@@ -295,16 +314,18 @@ def decision_jobs(request: Request, ids: str = "") -> dict:
         return process_map_decisions.decision_jobs(reader.db, wanted, ctx)
 
 
-@router.get("/objects/{object_id}")
+@_decisions_get("/objects/{object_id}")
 def detail(object_id: str, request: Request) -> dict:
-    reg, ctx = _reg(), _access(request)
-    return _with_agents(reg, [_call(reg.detail, object_id, ctx)], ctx)[0]
+    ctx = _access(request)
+    with _reg().work_reader() as reader:
+        return _with_agents(reader, [_call(reader.detail, object_id, ctx)], ctx)[0]
 
 
-@router.get("/objects/{object_id}/chain")
+@_decisions_get("/objects/{object_id}/chain")
 def chain(object_id: str, request: Request) -> list[dict]:
-    reg, ctx = _reg(), _access(request)
-    return _with_agents(reg, _call(reg.chain, object_id, ctx), ctx)
+    ctx = _access(request)
+    with _reg().work_reader() as reader:
+        return _with_agents(reader, _call(reader.chain, object_id, ctx), ctx)
 
 
 @router.get("/objects/{object_id}/history")
@@ -468,9 +489,10 @@ def concepts(request: Request) -> list[dict]:
     return _reg().concepts(_access(request))
 
 
-@router.get("/anchors")
+@_decisions_get("/anchors")
 def anchors(request: Request) -> list[dict]:
-    return _reg().anchor_index(_access(request))
+    with _reg().work_reader() as reader:
+        return reader.anchor_index(_access(request))
 
 
 def _work_filters(

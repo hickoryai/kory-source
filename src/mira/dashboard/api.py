@@ -602,6 +602,16 @@ async def _run_initial_indexing(
     *,
     queued_at: float | None = None,
 ) -> None:
+    from mira.platforms.github.refresh import index_worker, run_worker
+
+    async def run():
+        with _app_db.worker_connection() as db:
+            await _initial_index(db, default_mode, only, queued_at)
+
+    await run_worker(run, pool=index_worker)
+
+
+async def _initial_index(db, default_mode, only, queued_at):
     """Index repos that still need their first index.
 
     Called after ``complete_setup`` enables repos, when a GitHub installation
@@ -616,7 +626,7 @@ async def _run_initial_indexing(
     from mira.index.status import tracker
 
     started = time.time() if queued_at is None else queued_at
-    repos = _app_db.list_visible_repos()
+    repos = db.list_visible_repos()
     to_index = [
         r
         for r in repos
@@ -674,10 +684,10 @@ async def _run_initial_indexing(
         active = {(j.platform, j.repo) for j in tracker.get_active()}
         for r in to_index:
             if (r.platform, f"{r.owner}/{r.repo}") in active or not repository_work_allowed(
-                RepositoryKey(r.platform, r.owner, r.repo), started_at=started, controls=_app_db
+                RepositoryKey(r.platform, r.owner, r.repo), started_at=started, controls=db
             ):
                 continue  # another run owns this repo's status
-            _app_db.set_repo_status(r.owner, r.repo, "failed", error=str(exc), platform=r.platform)
+            db.set_repo_status(r.owner, r.repo, "failed", error=str(exc), platform=r.platform)
         return
 
     for queued in to_index:
@@ -688,9 +698,9 @@ async def _run_initial_indexing(
         def cancelled(repository: RepositoryKey = key, name: str = full_name) -> bool:
             return tracker.is_cancel_requested(
                 name, platform=repository.platform
-            ) or not repository_work_allowed(repository, started_at=started, controls=_app_db)
+            ) or not repository_work_allowed(repository, started_at=started, controls=db)
 
-        if not repository_work_allowed(key, started_at=started, controls=_app_db):
+        if not repository_work_allowed(key, started_at=started, controls=db):
             continue
         if platform == "gitlab":
             token = gitlab_token
@@ -707,17 +717,17 @@ async def _run_initial_indexing(
         # have indexed or started this repo since the batch was listed. The
         # check and ``tracker.start`` run with no await between them, so two
         # runs cannot both claim the repo.
-        repo_record = _app_db.get_repo(owner, repo, platform=platform)
+        repo_record = db.get_repo(owner, repo, platform=platform)
         if (
             not _wants_initial_index(repo_record)
-            or not repository_work_allowed(key, started_at=started, controls=_app_db)
+            or not repository_work_allowed(key, started_at=started, controls=db)
             or any(j.repo == full_name and j.platform == platform for j in tracker.get_active())
         ):
             continue
         assert repo_record is not None
         store = None
         try:
-            _app_db.set_repo_status(owner, repo, "indexing", platform=platform)
+            db.set_repo_status(owner, repo, "indexing", platform=platform)
             tracker.start(full_name, platform=platform)
             store = IndexStore.open(owner, repo, platform=platform)
             count = await index_repo(
@@ -736,7 +746,7 @@ async def _run_initial_indexing(
             # `count` is files re-indexed this run, not the store total.
             # Read the true total before closing to keep the DB in sync.
             total_files = len(store.all_paths())
-            _app_db.set_repo_status(
+            db.set_repo_status(
                 owner,
                 repo,
                 "ready",
@@ -753,11 +763,11 @@ async def _run_initial_indexing(
             tracker.cancel(full_name, stopped.files_indexed, platform=platform)
         except EmptyRepoError as empty:
             if not cancelled():
-                _app_db.set_repo_status(owner, repo, "empty", error=str(empty), platform=platform)
+                db.set_repo_status(owner, repo, "empty", error=str(empty), platform=platform)
             tracker.complete(full_name, 0, platform=platform)
         except Exception as exc:
             if not cancelled():
-                _app_db.set_repo_status(owner, repo, "failed", error=str(exc), platform=platform)
+                db.set_repo_status(owner, repo, "failed", error=str(exc), platform=platform)
             tracker.fail(full_name, str(exc), platform=platform)
             logger.exception("Failed to index %s", full_name)
         finally:

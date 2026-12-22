@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mira.auto_review.config import ENV_TOKEN, set_paused, switch_view
-from mira.auto_review.store import AutoReviewStore
+from mira.auto_review.store import AutoReviewStore, AutoReviewWork
 from mira.llm.kory_model import resolution_fields
 
 logger = logging.getLogger(__name__)
@@ -209,16 +209,41 @@ def _next_work(exclude: tuple[str, ...], import_capacity: int, worker: str = "")
     )
 
 
+def _answer_target(work_id: str) -> tuple[AutoReviewStore, Any, AutoReviewWork | None]:
+    """Open the store for one answer and read its work row, off the event loop.
+
+    Store construction runs schema statements and ``get_work`` is a read, so
+    both run here in one worker thread. Each opens, commits and closes its
+    own cursor in this thread; nothing is left open for the event loop.
+    """
+    store = _store()
+    imports = _import_store() if work_id.startswith("iw_") else None
+    return store, imports, store.get_work(work_id) if imports is None else None
+
+
+def _record_import_answer(imports: Any, work_id: str, payload: dict[str, Any]) -> tuple[bool, str]:
+    """Answer one import call and read its state back, in one worker thread."""
+    if not imports.answer(work_id, payload):
+        return False, ""
+    return True, imports.get(work_id.partition(":")[0])["state"]
+
+
 @router.post("/work/{work_id}")
 async def answer_work(work_id: str, request: Request) -> JSONResponse:
-    """Record one relay completion, a conversation close, or a seat failure."""
+    """Record one relay completion, a conversation close, or a seat failure.
+
+    Every database step runs in a worker thread as a whole transaction, so a
+    slow database or a held connection lock never stalls the event loop. The
+    request body is read on the loop between those steps, so a slow client
+    never holds a transaction open. If the request is cancelled while a step
+    runs, the handler stops waiting but the thread still commits or rolls
+    back the transaction it opened and releases its lock.
+    """
     if not getattr(request.state, "auto_review_worker", False):
         return _error(401, "worker_token_required", "The seat worker token is required.")
-    store = _store()
     worker = worker_id(request)
-    imports = _import_store() if work_id.startswith("iw_") else None
+    store, imports, work = await asyncio.to_thread(_answer_target, work_id)
     is_import = imports is not None
-    work = None if is_import else store.get_work(work_id)
     if work is None and not is_import:
         return _error(404, "work_not_found", "No such work item.")
     try:
@@ -227,6 +252,7 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
         return _error(422, "invalid_request", "Body must be JSON.")
     if not isinstance(raw, dict):
         return _error(422, "invalid_request", "Body must be a JSON object.")
+    import_state = ""
     if "error" in raw:
         code = str(raw.get("error") or "")
         if code not in WORK_ERRORS:
@@ -236,9 +262,12 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
             failure = {"error": code, "actual_model": actual_model}
             if isinstance(raw.get("detail"), str):
                 failure["detail"] = raw["detail"]
-            accepted = imports.answer(work_id, failure)
+            accepted, import_state = await asyncio.to_thread(
+                _record_import_answer, imports, work_id, failure
+            )
         else:
-            accepted = store.answer_work(
+            accepted = await asyncio.to_thread(
+                store.answer_work,
                 work_id,
                 actual_model=actual_model,
                 error_code=code,
@@ -246,9 +275,9 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
                 worker=worker,
             )
         content: dict[str, Any] = {"work_id": work_id, "state": "failed", "error": code}
-    elif not is_import and (work.is_close or raw.get("state") == "closed"):
-        accepted = store.answer_work(
-            work_id, state=str(raw.get("state") or "closed"), worker=worker
+    elif work is not None and (work.is_close or raw.get("state") == "closed"):
+        accepted = await asyncio.to_thread(
+            store.answer_work, work_id, state=str(raw.get("state") or "closed"), worker=worker
         )
         content = {"work_id": work_id, "state": "answered"}
     else:
@@ -270,10 +299,16 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
         if conversation is not None and not isinstance(conversation, dict):
             return _error(422, "invalid_request", "conversation must be an object.")
         resolution = resolution_fields(raw)
-        accepted = (
-            imports.answer(work_id, {"text": text, "actual_model": actual, **resolution})
-            if is_import
-            else store.answer_work(
+        if is_import:
+            accepted, import_state = await asyncio.to_thread(
+                _record_import_answer,
+                imports,
+                work_id,
+                {"text": text, "actual_model": actual, **resolution},
+            )
+        else:
+            accepted = await asyncio.to_thread(
+                store.answer_work,
                 work_id,
                 text=text,
                 actual_model=actual,
@@ -281,10 +316,9 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
                 resolution=resolution,
                 worker=worker,
             )
-        )
         content = {"work_id": work_id, "state": "answered"}
     if not accepted:
         return _error(409, "work_not_pending", "This work item is no longer waiting for an answer.")
     if is_import:
-        content["state"] = imports.get(work_id.partition(":")[0])["state"]
+        content["state"] = import_state
     return JSONResponse(content)
