@@ -30,17 +30,24 @@ _ASSERTED = re.compile(
     re.I,
 )
 _HEADING_ASSERTS = re.compile(r"\brequirements?\b|" + _OWNER_NOUN, re.I)
-# The text already says the record is an agent's, or not a requirement.
+# The sentence already says the record is an agent's, or not the owner's requirement.
 _DISCLAIMED = re.compile(
     r"\bagent(?:['’]s)?[\s-]+(?:authored|written|records?|decisions?)\b|"
-    r"\b(?:not|never|no\s+longer|(?:is|was|are|were)n['’]t)\b[^.;]{0,40}\b(?:requir|owner|mandat)|"
-    r"(?:n['’]t|\bcannot)\s+(?:\w+\s+)?(?:requir|mandat)|\bnothing\b[^.;,]{0,40}\brequir|"
-    # The owner did not say it.
+    r"\b(?:not|never|no\s+longer|(?:is|was|are|were)n['’]t)\b[^.;,]{0,40}\b(?:requir|owner|mandat)|"
+    r"\bno\s+(?:owner|requir|mandat)|"
     r"\bowner\s+(?:(?:has|had|did|does)\s+(?:not|never)|never|cannot|\w+n['’]t)\s+(?:\w+\s+)?"
-    r"(?:ask|decid|sa(?:y|id)|cho[os]|pick|instruct|confirm)|"
-    # The owner turned the record itself down. In "decided not to batch (dec_...)"
-    # the record is the source of a claimed decision, so that stays a citation.
-    r"\bowner\b[^.;]{0,300}(?:\b(?:not|nothing|never|cannot)|n['’]t)\b[^.;,(\[]{0,80}\s[`*_]*(?:dec|reg)_",
+    r"(?:requir|mandat|ask|decid|want|sa(?:y|id)|cho[os]|pick|instruct|approv|rul|confirm)",
+    re.I,
+)
+# A denial of one id, up to that id. Other ids in the sentence still count. In "decided
+# not to batch (dec_...)" the id is the source of a claimed decision, not what is denied.
+_DENIED = re.compile(
+    r"(?:(?:n['’]t|\bcannot)\s+(?:\w+\s+)?|\bnothing\b[^.;,]{0,40}\b)(?:requir|mandat)"
+    r"[^.;,]{0,80}?" + _ID + "|"
+    r"\b(?:nothing\s+about|not\s+to\s+(?:follow|adopt|use|keep|apply))\s+" + _ID + "|"
+    r"(?:\b(?:not|nothing|never|cannot)|n['’]t)\b"
+    r"(?:(?!\b(?:per|under|according|as|because|since|until|unless)\b)[^.;,(\[]){0,80}?\s[`*_]*"
+    r"(?:dec|reg)_[0-9a-f]{12}",
     re.I,
 )
 _REFERENCE = re.compile(
@@ -48,12 +55,11 @@ _REFERENCE = re.compile(
 )
 # Ids that a reference word introduces: "replaces dec_...", "see dec_... and dec_...".
 _REFERRED = re.compile(
-    r"\b(?:(?P<see>see)|related|background|context|supersed\w*|replac\w*|compared?)\b[\s:]*"
+    r"\b(?:(?P<see>see)|related|background|context|supersed\w*|replac\w*|compar\w*)\b[\s:]*"
     r"(?:(?:also|to|with|by|in|the|decisions?|records?)\s+)*"
     + _ID
-    + r"(?:[`*_\])]*(?:\s*,\s*|\s+)(?:(?:and|or)\s+)?"
-    + _ID
-    + ")*",
+    + r"(?:[`*_\])]*(?:\s*,\s*|\s+)(?:(?:and|or|with|by|to)\s+)?"
+    r"(?:(?:also|the|decisions?|records?)\s+)*" + _ID + ")*",
     re.I,
 )
 _SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z`\"*_])")
@@ -81,9 +87,9 @@ def _blocks(text: str) -> Iterator[tuple[bool, str]]:
 def _without_references(sentence: str) -> str:
     """Drop referred ids, but keep "the owner requires X, see dec_...": that is its source."""
     first = _ASSERTED.search(sentence)
-    asserted_by = first.end() if first else len(sentence)
+    asserted_at = first.start() if first else len(sentence)
     return _REFERRED.sub(
-        lambda match: match[0] if match["see"] and asserted_by <= match.start() else "", sentence
+        lambda match: match[0] if match["see"] and asserted_at < match.start() else "", sentence
     )
 
 
@@ -92,7 +98,7 @@ def cited(text: str) -> dict[str, str]:
     found: dict[str, str] = {}
     for under_heading, block in _blocks(text):
         for sentence in _SENTENCE.split(block):
-            claim = _without_references(sentence)
+            claim = _DENIED.sub("", _without_references(sentence))
             ids = _CITATION.findall(claim)
             if not ids or _DISCLAIMED.search(sentence):
                 continue
