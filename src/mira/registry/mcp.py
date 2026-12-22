@@ -436,6 +436,18 @@ TOOLS = [
         ["question"],
     ),
     _tool(
+        "request_review",
+        "Request a fresh review of an open GitHub pull request. Returns request_id, "
+        "status, head_sha and created. Reuse idempotency_key only for retries of one request.",
+        {
+            "repo": {"type": "string", "description": "owner/name"},
+            "pr_number": {"type": "integer", "minimum": 1},
+            "expected_head_sha": _STR,
+            "idempotency_key": _STR,
+        },
+        ["repo", "pr_number"],
+    ),
+    _tool(
         "explain_pr_decisions",
         "Does this PR override any prior decisions? Freezes base/head, resolves old and new "
         "anchors, walks every supersedes/corrects/conflict/compatible link, and returns a "
@@ -966,6 +978,10 @@ async def _call_tool(
             as_of_commit=args.get("as_of_commit") or None,
         )
         return _Presented(answer)
+    if name == "request_review":
+        from mira.auto_review.requests import from_mcp
+
+        return _Presented(await from_mcp(args, access))
     if name == "explain_pr_decisions":
         from mira.registry.questions import QuestionService
 
@@ -1153,6 +1169,11 @@ async def _call_tool_reply(
     try:
         evidence = _tool_evidence(name, params, actor, claims)
         args = params.get("arguments") or {}
+        if name == "request_review" and "repos" in (claims or {}):
+            from mira.registry.agent_keys import repo_allowed
+
+            if not repo_allowed((claims or {})["repos"], str(args.get("repo", ""))):
+                raise AccessDenied()
         if name in _DETAIL_TOOLS:
             compact_results.wants_full(args)
         if name in _TEXT_CHECK_TOOLS:

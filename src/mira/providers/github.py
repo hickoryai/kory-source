@@ -668,6 +668,16 @@ class GitHubProvider(BaseProvider):
         except Exception as e:
             raise ProviderError(f"Failed to post review: {e}") from e
 
+    async def acknowledge_review(self, owner: str, repo: str, number: int, comment_id: int) -> None:
+        gh = self._make_client(await self._resolve_token())
+
+        def react() -> None:
+            gh.get_repo(f"{owner}/{repo}").get_issue(number).get_comment(
+                comment_id
+            ).create_reaction("eyes")
+
+        await asyncio.to_thread(react)
+
     async def post_comment(self, pr_info: PRInfo, body: str) -> None:
         token = await self._resolve_token()
         gh = self._make_client(token)

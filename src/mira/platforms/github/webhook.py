@@ -11,7 +11,7 @@ import re
 import time
 from datetime import datetime
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 from fastapi import BackgroundTasks
 
@@ -45,6 +45,7 @@ from mira.platforms.mentions import (
 )
 from mira.platforms.repository_work import check_webhook_work
 from mira.providers import create_provider
+from mira.providers.github import GitHubProvider
 
 logger = logging.getLogger(__name__)
 
@@ -213,7 +214,9 @@ async def _classify_bare_approval(
             owner=owner,
             repo=name,
         )
-        comments = await provider.get_review_inline_comments(pr_info, int(review.get("id") or 0))
+        comments = await cast(GitHubProvider, provider).get_review_inline_comments(
+            pr_info, int(review.get("id") or 0)
+        )
     except Exception as exc:
         logger.debug("Could not fetch review comments for bare-approval check: %s", exc)
         comments = []
@@ -787,6 +790,39 @@ async def handle_comment(
         provider = create_provider(
             "github", partial(app_auth.get_installation_token, installation_id)
         )
+        from mira.auto_review.config import flag_on
+        from mira.auto_review.requests import RequestError, request_review
+
+        if flag_on() and question.strip().lower() in {"review", "re-review"}:
+            if not await is_command_allowed(
+                load_config(),
+                "review",
+                comment_user,
+                provider=provider,
+                owner=owner,
+                repo=repo,
+                user_id=payload["comment"]["user"].get("id"),
+            ):
+                return
+            check_webhook_work()
+            comment_id = int(payload["comment"]["id"])
+            try:
+                await request_review(
+                    f"{owner}/{repo}",
+                    number,
+                    delivery=f"github:{comment_id}",
+                    installation_id=installation_id,
+                )
+            except RequestError as exc:
+                info = await provider.get_pr_info(pr_url)
+                check_webhook_work()
+                await provider.post_comment(info, f"@{comment_user} {exc}")
+            else:
+                check_webhook_work()
+                await cast(GitHubProvider, provider).acknowledge_review(
+                    owner, repo, number, comment_id
+                )
+            return
         await run_pr_command(
             provider,
             owner,
