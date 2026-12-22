@@ -572,7 +572,12 @@ def test_request_trace_contains_its_sql_and_tool_spans(scenario) -> None:
 
     # The search runs on a worker thread and stays in the tool's span.
     assert any(span["name"] == "postgres.query" and under_tool(span) for span in mcp)
-    assert any(span["name"] == "mira.db.reader_checkout" and under_tool(span) for span in mcp)
+    assert {
+        "mira.mcp.admission_wait",
+        "mira.mcp.executor_wait",
+        "mira.db.reader_checkout",
+        "mira.mcp.serialize",
+    } <= {span["name"] for span in mcp if under_tool(span)}
 
 
 def test_no_request_content_reaches_a_span(scenario) -> None:

@@ -38,7 +38,7 @@ traces are dropped.
 | PostgreSQL | One `postgres.query` span per statement or batch, from psycopg 3. |
 | Outbound HTTP | One span per `httpx` or `requests` call, with the method, status and host. Trace headers are not sent to other services. |
 | Waiting, not querying | `mira.db.lock_wait` (the registry connection is held by another thread), `mira.db.connection_wait` (a shared connection is busy), `mira.db.reader_checkout` (tagged `mira.reused`), `mira.db.advisory_lock`, `mira.db.connect` and `mira.db.reconnect`. |
-| MCP | `mira.mcp.tool`, named by the tool. |
+| MCP | `mira.mcp.tool` names the tool. For bounded reads, `mira.mcp.admission_wait` measures time waiting for a slot. `mira.mcp.executor_wait` measures time from submission to worker start, including context reads. `mira.mcp.attribution` covers agent name lookup during presentation. `mira.mcp.serialize` measures encoding the reply for the size check. |
 | Reviews | `mira.review.run` and `mira.review_api.job`, each with a `queue_wait` span from the time the row was created and `mira.queue_wait_ms`. `mira.seat.work` for each call a seat worker takes. |
 | Background work | `mira.registry.jobs` with one `mira.registry.job_stage` per stage (`mira.stage`), `mira.import.stage` inside an import, `mira.cli.command` around `index-repos`, `backfill-contributors` and each `python -m mira.registry.<module>` command, and `mira.background` for work a request starts and does not wait for. |
 
