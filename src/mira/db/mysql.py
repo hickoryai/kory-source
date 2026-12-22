@@ -527,6 +527,13 @@ class MySQLCursor:
             value = self.lastrowid
         self._rows = [(value,)]
 
+    def lock_for_transaction(self, key: str) -> None:
+        """Acquire a MySQL named lock until commit or rollback."""
+        with self.connection.lock:
+            if not self.connection.in_transaction:
+                raise RuntimeError("a named transaction lock requires an active transaction")
+            self._execute_steps([_named_lock_step("h:", "%s", "xact_lock")], (key,))
+
     def _lock(self, cur: Any, step: Step, params: tuple[Any, ...] | None) -> None:
         cur.execute(step.sql, params if step.uses_params else None)
         (name,) = cur.fetchone()
@@ -711,13 +718,18 @@ def _lock_step(kind: str, arg: str) -> Step:
         namespace = "h:"
     else:
         namespace = "k:"
+    action = "xact_lock" if kind == "pg_advisory_xact_lock" else "try_lock"
+    return _named_lock_step(namespace, inner, action)
+
+
+def _named_lock_step(namespace: str, inner: str, action: str) -> Step:
     expr, uses = _placeholders(inner)
     # Lock names are capped at 64 characters; a digest keeps any key in range.
     name = f"SELECT CONCAT('{_LOCK_PREFIX}{namespace}', LEFT(SHA2(CAST({expr} AS CHAR), 256), 56))"
     return Step(
         sql=name,
         uses_params=uses,
-        action="xact_lock" if kind == "pg_advisory_xact_lock" else "try_lock",
+        action=action,
     )
 
 
@@ -844,7 +856,9 @@ def _epoch(sql: str) -> str:
 
 
 def _split_top(text: str) -> list[str]:
-    parts, depth, buf = [], 0, []
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
     for ch in text:
         if ch == "(":
             depth += 1

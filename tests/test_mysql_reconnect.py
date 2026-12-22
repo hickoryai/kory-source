@@ -270,3 +270,28 @@ def test_failed_session_replay_closes_the_new_socket() -> None:
     raw.fail_next = [True]
     assert conn.execute("SELECT 1").fetchone() == (1,)
     assert raw.executed[1 : 1 + len(mysql.SESSION_SETUP)] == list(mysql.SESSION_SETUP)
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_review_queue_locks_mysql_until_transaction_ends(monkeypatch, rollback):
+    from types import SimpleNamespace
+
+    from mira.auto_review.store import AutoReviewStore
+
+    conn, raw = _conn()
+    monkeypatch.setattr(mysql, "connect", lambda url: conn)
+    store = AutoReviewStore.__new__(AutoReviewStore)
+    store._db = SimpleNamespace(_backend="mysql", _url="mysql://example")
+    try:
+        with store._queue_transaction("example", "project", 42) as cur:
+            cur.execute("SELECT id FROM auto_review_requests WHERE pr_number = ?", (42,))
+            if rollback:
+                raise ValueError("abort reservation")
+    except ValueError as exc:
+        assert rollback and str(exc) == "abort reservation"
+    assert raw.executed[0] == "BEGIN"
+    assert raw.executed[1].startswith("SELECT CONCAT(")
+    assert raw.executed[2] == "SELECT GET_LOCK(%s, -1)"
+    assert raw.executed[3].endswith("pr_number = %s")
+    assert raw.executed[4:] == ["ROLLBACK" if rollback else "COMMIT", "SELECT RELEASE_LOCK(%s)"]
+    assert not any("pg_advisory" in sql or "hashtext" in sql for sql in raw.executed)

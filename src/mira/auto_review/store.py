@@ -634,15 +634,25 @@ class AutoReviewStore:
             return
         from contextlib import closing
 
+        # Serialize competing deliveries before a duplicate-key insert can
+        # acquire a shared lock. Supersession can affect several heads.
+        key = f"review:{owner}/{repo}#{pr_number}"
+        if self._db._backend == "mysql":
+            from mira.db import mysql
+
+            with (
+                closing(mysql.connect(self._db._url)) as db,
+                db.transaction(),
+                db.cursor() as cursor,
+            ):
+                cursor.lock_for_transaction(key)
+                yield _PgCursor(cursor)
+            return
+
         from mira.db.postgres import connect
 
         with closing(connect(self._db._url)) as conn, conn.transaction(), conn.cursor() as cur:
-            # Serialize competing deliveries before any duplicate-key insert
-            # acquires a shared lock. Supersession can affect several heads.
-            cur.execute(
-                "SELECT pg_advisory_xact_lock(hashtext(%s))",
-                (f"review:{owner}/{repo}#{pr_number}",),
-            )
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (key,))
             yield _PgCursor(cur)
 
     def request_review(
