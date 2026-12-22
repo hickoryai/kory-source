@@ -746,6 +746,28 @@ async def test_flags_agent_records_cited_as_requirements(reg):
         ("```\nThe owner requires {id}\n```", False),
         ("> The owner requires {id}", False),
         ("The owner requires weekly snapshots. Compare {id}.", False),
+        # Denials
+        ("The owner doesn't require {id}.", False),
+        ("The owner doesn’t want {id}.", False),
+        ("The owner decided not to follow {id}.", False),
+        ("The owner said nothing about {id}.", False),
+        ("The owner didn't ask for weekly snapshots ({id}).", False),
+        ("The owner has not decided on weekly snapshots ({id}).", False),
+        ("This doesn't require {id}.", False),
+        ("Nothing here requires {id}.", False),
+        # A negative requirement, or a negation about something else
+        ("The owner decided not to batch writes ({id}).", True),
+        ("The owner wants nothing sent outside ({id}).", True),
+        ("We don't batch because the owner requires it ({id}).", True),
+        ("We must not ask twice ({id}).", True),
+        ("The owner requires weekly snapshots ({id}) and nothing the owner forbids.", True),
+        # References
+        ("See {id} for the requirement.", False),
+        ("See dec_aaaaaaaaaaaa and {id} for the requirement.", False),
+        ("This replaces {id} as required.", False),
+        ("The owner requires weekly snapshots ({id}); see the appendix.", True),
+        ("The owner requires weekly snapshots (see {id}).", True),
+        ("This replaces dec_aaaaaaaaaaaa, as the owner requires ({id}).", True),
     ],
 )
 def test_only_an_asserted_requirement_is_a_citation(text, flagged):
