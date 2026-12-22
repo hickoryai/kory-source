@@ -1,4 +1,4 @@
-"""The paired Jev-off and Jev-on benchmark, and Jev-off equality (HAI-16276).
+"""The paired Jev-off and Jev-on benchmark, and Jev-off equality.
 
 No test here reaches the network. Hand-made scores below check the machinery
 only; they say nothing about how good Jev is.
