@@ -39,6 +39,7 @@ from mira.auto_review.poster import (
     POST_RETRY_WINDOW_SECONDS,
     TRANSIENT_POST_CODE,
     ReviewPostDeferred,
+    commit_status_enabled,
     post_if_current,
     review_routing_context,
 )
@@ -859,6 +860,8 @@ class AutoReviewExecutor:
                         self.worker_id,
                         lease_seconds=LEASE_SECONDS,
                         deadline_seconds=DEADLINE_SECONDS,
+                        # Only a gate review publishes the commit status.
+                        keep_gate=commit_status_enabled(),
                     )
                     if job is None:
                         break

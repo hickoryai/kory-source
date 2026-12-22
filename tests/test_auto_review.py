@@ -10,6 +10,7 @@ import asyncio
 import json
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -43,7 +44,12 @@ from mira.auto_review.runner import (
     execute_request,
     seat_transport,
 )
-from mira.auto_review.store import INTERRUPT_CAP_CODE, RETRYABLE_SKIP_CODES, AutoReviewStore
+from mira.auto_review.store import (
+    INTERRUPT_CAP_CODE,
+    RETRYABLE_SKIP_CODES,
+    AutoReviewRequest,
+    AutoReviewStore,
+)
 from mira.auto_review.worker import _complete_item, run_worker
 from mira.config import load_config
 from mira.core.engine import ReviewEngine
@@ -2760,6 +2766,185 @@ async def test_posted_four_of_five_head_still_queues_its_gate(
 
     rows = {row.role: row.state for row in store.list_for_head("hickoryai", "hickory-ai", 7, HEAD)}
     assert rows == {"opinion": "posted", "gate": "queued"}
+
+
+def _wait_for_retry(store: AutoReviewStore, role: str = "gate") -> AutoReviewRequest:
+    """A review of HEAD whose first attempt failed and is back in the queue."""
+    job = _running(store, role=role)
+    store.retry_seat_failure(job, "provider failed")
+    with store._cursor() as cur:
+        cur.execute("UPDATE auto_review_requests SET retry_at = 0 WHERE id = ?", (job.id,))
+    row = store.get(job.id)
+    assert row is not None and row.state == "queued"
+    return row
+
+
+def _post_score(store: AutoReviewStore, score: int, *, role: str = "opinion") -> None:
+    store.enqueue(
+        platform="github",
+        owner="hickoryai",
+        repo="hickory-ai",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        role=role,
+    )
+    row = store.get_by_head("hickoryai", "hickory-ai", 7, HEAD, role=role)
+    with store._cursor() as cur:
+        cur.execute("UPDATE auto_review_requests SET state = 'running' WHERE id = ?", (row.id,))
+    assert store.begin_post(row.id)
+    assert store.mark_posted(row.id, 900 + score, confidence=score)
+
+
+def _ask_for_review(store: AutoReviewStore, role: str = "gate") -> AutoReviewRequest:
+    row, _ = store.request_review(
+        owner="hickoryai",
+        repo="hickory-ai",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        title="trial",
+        delivery_key=uuid.uuid4().hex,
+        role=role,
+        skill="",
+    )
+    return row
+
+
+def _claim(store: AutoReviewStore, **options: bool) -> AutoReviewRequest | None:
+    return store.claim_next("worker-b", lease_seconds=60, deadline_seconds=60, **options)
+
+
+def test_waiting_review_is_skipped_once_its_head_has_a_five_of_five(db: AppDatabase) -> None:
+    """The gate failed and went back to the queue, then the opinion posted 5/5."""
+    store = _store(db)
+    gate = _wait_for_retry(store)
+    _post_score(store, 5)
+    other, _ = store.enqueue(
+        platform="github",
+        owner="hickoryai",
+        repo="hickory-ai",
+        pr_number=8,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+    )
+    # The other pull request is older, so the skipped review is considered first.
+    with store._cursor() as cur:
+        cur.execute("UPDATE auto_review_requests SET created_at = 1 WHERE id = ?", (other.id,))
+
+    claimed = _claim(store)
+
+    assert claimed is not None and claimed.id == other.id
+    skipped = store.get(gate.id)
+    assert (skipped.state, skipped.error_code) == ("skipped", "final_review_posted")
+    assert skipped.finished_at > 0
+    key = ("github", "hickoryai", "hickory-ai", 7)
+    assert store.queue_activity([key])[key].status == "Completed"
+    # A later pull request event does not bring it back.
+    row, revived = _revive_gate(store)
+    assert (row.id, revived) == (gate.id, False)
+
+
+def _revive_gate(store: AutoReviewStore) -> tuple[AutoReviewRequest, bool]:
+    return store.enqueue(
+        platform="github",
+        owner="hickoryai",
+        repo="hickory-ai",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        role="gate",
+        revive_unposted=True,
+    )
+
+
+@pytest.mark.parametrize("score", [0, 2, 4])
+def test_waiting_review_runs_when_a_posted_review_is_not_five(db: AppDatabase, score: int) -> None:
+    store = _store(db)
+    _post_score(store, score)
+    _ask_for_review(store, "opinion")
+    _post_score(store, 5)
+    gate = _wait_for_retry(store)
+
+    claimed = _claim(store)
+
+    assert claimed is not None and claimed.id == gate.id
+
+
+def test_requested_review_runs_after_a_five_of_five(db: AppDatabase) -> None:
+    store = _store(db)
+    _post_score(store, 5)
+    requested = _ask_for_review(store)
+
+    claimed = _claim(store)
+
+    assert claimed is not None and claimed.id == requested.id
+
+
+def test_waiting_review_someone_asked_for_runs_after_a_five_of_five(db: AppDatabase) -> None:
+    """A request joins the automatic review already in the queue."""
+    store = _store(db)
+    gate = _wait_for_retry(store)
+    assert _ask_for_review(store).id == gate.id
+    _post_score(store, 5)
+
+    claimed = _claim(store)
+
+    assert claimed is not None and claimed.id == gate.id
+
+
+@pytest.mark.parametrize("column, value", [("retry_result_json", "{}"), ("verify_pending_post", 1)])
+def test_finished_review_still_posts_after_a_five_of_five(
+    db: AppDatabase, column: str, value: object
+) -> None:
+    """Its findings, or a review GitHub may already hold, must not be dropped."""
+    store = _store(db)
+    gate = _wait_for_retry(store)
+    with store._cursor() as cur:
+        cur.execute(f"UPDATE auto_review_requests SET {column} = ? WHERE id = ?", (value, gate.id))
+    _post_score(store, 5)
+
+    claimed = _claim(store)
+
+    assert claimed is not None and claimed.id == gate.id
+
+
+def test_commit_status_keeps_the_gate_but_not_the_opinion(db: AppDatabase) -> None:
+    store = _store(db)
+    gate = _wait_for_retry(store)
+    _post_score(store, 5)
+    claimed = _claim(store, keep_gate=True)
+    assert claimed is not None and claimed.id == gate.id
+
+    assert store.begin_post(gate.id)
+    assert store.mark_posted(gate.id, 950, confidence=5)
+    with store._cursor() as cur:
+        cur.execute("UPDATE auto_review_requests SET state = 'queued' WHERE role = 'opinion'")
+    assert _claim(store, keep_gate=True) is None
+    row = store.get_by_head("hickoryai", "hickory-ai", 7, HEAD, role="opinion")
+    assert row.state == "skipped"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_executor_keeps_the_gate_only_for_the_commit_status(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1" if enabled else "0")
+    executor = AutoReviewExecutor(_store(db), MagicMock())
+    seen: list[bool] = []
+
+    def claim(*_: object, keep_gate: bool, **__: object) -> None:
+        seen.append(keep_gate)
+        executor._stopping = True
+
+    monkeypatch.setattr(executor.store, "claim_next", claim)
+    executor.wake()
+    await asyncio.wait_for(executor._loop(), timeout=10)
+    assert seen == [enabled]
 
 
 def test_late_delivery_for_skipped_older_head_does_not_supersede_newer_head(

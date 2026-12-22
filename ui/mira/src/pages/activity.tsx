@@ -52,6 +52,7 @@ import {
   type PRReplyModel,
   type ReviewEventModel,
 } from "@/lib/api"
+import { formatMinutes } from "@/lib/duration-format"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
 import { withBase } from "@/lib/base-path"
@@ -244,10 +245,6 @@ function prSortValue(g: PRGroup, key: SortKey): string | number | null {
         suggestions: g.totalSuggestions,
       }) : null
   }
-}
-
-function formatDuration(ms: number | null) {
-  return ms === null ? "—" : `${(ms / 1000).toFixed(1)}s`
 }
 
 function formatChartDate(d: string) {
@@ -465,9 +462,9 @@ export function ActivityPage() {
     )
   }, [prs, windowSel, filterTime])
 
-  // Client-side sort over the grouped PRs. Default: most recently reviewed.
+  // Client-side sort over the grouped PRs. Default: most recently queued.
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir }>({
-    key: "last_reviewed",
+    key: "last_queued",
     dir: "desc",
   })
 
@@ -761,8 +758,8 @@ export function ActivityPage() {
                       <TableCell className="whitespace-nowrap text-muted-foreground">
                         {g.lastReviewedAt === null ? "—" : relativeTime(g.lastReviewedAt)}
                       </TableCell>
-                      <TableCell className="tabular-nums">{formatDuration(g.avgWaitMs)}</TableCell>
-                      <TableCell className="tabular-nums">{formatDuration(g.avgReviewMs)}</TableCell>
+                      <TableCell className="tabular-nums">{formatMinutes(g.avgWaitMs)}</TableCell>
+                      <TableCell className="tabular-nums">{formatMinutes(g.avgReviewMs)}</TableCell>
                       <TableCell
                         className="whitespace-nowrap text-muted-foreground"
                         title={g.lastQueuedAt === null ? undefined : formatTimestamp(g.lastQueuedAt)}
@@ -949,7 +946,7 @@ function ActivityReviewDetail({ detail }: { detail: ActivityDetailModel }) {
         <Stat label="Files reviewed" value={latest.files_reviewed} />
         <Stat label="Lines changed" value={latest.lines_changed.toLocaleString()} />
         <Stat label="Tokens used" value={totals.totalTokens.toLocaleString()} />
-        <Stat label="Total time" value={formatDuration(totals.totalDurationMs)} />
+        <Stat label="Total time" value={formatMinutes(totals.totalDurationMs)} />
       </dl>
 
       {totals.categories.length > 0 && (
@@ -1162,7 +1159,7 @@ function ReviewEntry({
 
       <div className="mt-2 text-xs text-muted-foreground">
         {plural(review.comments_posted, "comment")} · {review.lines_changed.toLocaleString()} lines ·{" "}
-        {review.tokens_used.toLocaleString()} tokens · {(review.duration_ms / 1000).toFixed(1)}s
+        {review.tokens_used.toLocaleString()} tokens · {formatMinutes(review.duration_ms)}
       </div>
     </>
   )

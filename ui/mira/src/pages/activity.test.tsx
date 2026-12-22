@@ -78,14 +78,15 @@ function tableRows() {
 
 it("shows active PRs, keeps one row per PR, and opens an empty detail panel before the first review", async () => {
   renderActivity(
-    [review(1, 1000), { ...review(1, 3000), id: 10 }],
-    [queuePR(1, "In-Flight"), queuePR(2, "Waiting")],
+    [review(1, 60_000), { ...review(1, 180_000), id: 10 }],
+    [{ ...queuePR(1, "In-Flight"), avg_wait_ms: 1_968_300, wait_rounds: 1 }, queuePR(2, "Waiting")],
   )
 
   const inFlight = (await screen.findByText("In-Flight")).closest("tr")!
   const waiting = screen.getByText("Waiting").closest("tr")!
   expect(tableRows()).toHaveLength(2)
-  expect(within(inFlight).getByText("2.0s")).toBeTruthy()
+  expect(within(inFlight).getByText("2m")).toBeTruthy()
+  expect(within(inFlight).getByText("33m")).toBeTruthy()
   expect(within(waiting).getByText("0")).toBeTruthy()
   expect(within(waiting).getAllByText("—").length).toBeGreaterThan(0)
   fireEvent.click(waiting)
@@ -93,10 +94,10 @@ it("shows active PRs, keeps one row per PR, and opens an empty detail panel befo
 })
 
 it.each([false, true])("uses all review rounds and opens the active PR when the feed includes a round: %s", async (hasFeedRound) => {
-  const newest = review(1, 5000)
-  const recent = { ...review(2, 7000), files_reviewed: 2 }
+  const newest = review(1, 300_000)
+  const recent = { ...review(2, 420_000), files_reviewed: 2 }
   const older = {
-    ...review(2, 1000),
+    ...review(2, 60_000),
     id: 3,
     created_at: now - 400,
     files_reviewed: 3,
@@ -113,13 +114,13 @@ it.each([false, true])("uses all review rounds and opens the active PR when the 
     ...queuePR(2, "Waiting"),
     latest_review: hasFeedRound ? null : recent,
   }], [
-    { ...repository, ...noFindings, pr_number: 1, review_count: 1, avg_review_ms: 5000, last_reviewed_at: newest.created_at },
+    { ...repository, ...noFindings, pr_number: 1, review_count: 1, avg_review_ms: 300_000, last_reviewed_at: newest.created_at },
     {
       ...repository,
       ...noFindings,
       pr_number: 2,
       review_count: 2,
-      avg_review_ms: 4000,
+      avg_review_ms: 240_000,
       last_reviewed_at: recent.created_at,
       comments: older.comments_posted,
       blockers: older.blockers,
@@ -129,7 +130,7 @@ it.each([false, true])("uses all review rounds and opens the active PR when the 
 
   const waiting = (await screen.findByText("Waiting")).closest("tr")!
   expect(within(waiting).getByText("2")).toBeTruthy()
-  expect(within(waiting).getByText("4.0s")).toBeTruthy()
+  expect(within(waiting).getByText("4m")).toBeTruthy()
   expect(within(waiting).getByText("6", { exact: true })).toBeTruthy()
   expect(within(waiting).getByText("4 blockers")).toBeTruthy()
   expect(within(waiting).getByText("older finding")).toBeTruthy()
@@ -147,6 +148,8 @@ it.each([false, true])("uses all review rounds and opens the active PR when the 
   fireEvent.click(waiting)
   expect(await screen.findByText("Kory reviewed 2 files")).toBeTruthy()
   expect(screen.getByText("Kory reviewed 3 files")).toBeTruthy()
+  expect(screen.getByText(/0 tokens · 7m$/)).toBeTruthy()
+  expect(screen.getByText(/0 tokens · 1m$/)).toBeTruthy()
   expect(details).toHaveBeenCalledWith("example", "service", 2, "github")
 })
 
@@ -166,6 +169,20 @@ it("keeps a recently requeued PR in the time window and handles an empty detail 
   expect(tableRows()).toHaveLength(1)
   fireEvent.click(tableRows()[0])
   expect(await screen.findByText("No timeline recorded.")).toBeTruthy()
+})
+
+it("opens with the most recently queued PR first", async () => {
+  renderActivity(
+    [review(1, 60_000), review(2, 60_000), review(3, 60_000)],
+    [
+      { ...queuePR(1, "Completed"), last_queued_at: now - 900 },
+      { ...queuePR(2, "Completed"), last_queued_at: now - 300 },
+      { ...queuePR(3, "Completed"), last_queued_at: now - 600 },
+    ],
+  )
+  await screen.findByRole("table")
+
+  expect(tableRows().map((row) => within(row).getByText(/^#\d+$/).textContent)).toEqual(["#2", "#3", "#1"])
 })
 
 it("sorts all three timing columns before paging and keeps missing values last in either direction", async () => {

@@ -43,7 +43,7 @@ const orgStats: OrgStatsModel = {
     total_lines_changed: 2500,
     total_tokens: 90000,
     avg_comments_per_pr: 2.5,
-    avg_duration_ms: 42000,
+    avg_duration_ms: 3_268_800,
     categories: {},
   },
 }
@@ -105,7 +105,7 @@ describe("DashboardPage stat cards", () => {
     expect(within(cards[0]).getByText("7")).toBeTruthy()
     expect(within(cards[0]).getByText("2m avg review wait time")).toBeTruthy()
     expect(within(cards[1]).getByText("Avg Review Time")).toBeTruthy()
-    expect(within(cards[1]).getByText("42.0s")).toBeTruthy()
+    expect(within(cards[1]).getByText("54m")).toBeTruthy()
     expect(within(cards[2]).getByText("Security Alerts")).toBeTruthy()
     await waitFor(() => expect(within(cards[2]).getByText("3")).toBeTruthy())
 

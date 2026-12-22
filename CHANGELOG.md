@@ -6,8 +6,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Review and wait times read in whole minutes.** Activity, its detail panel
+  and the Dashboard's Avg Review Time card show `54m` instead of `3268.8s`.
+  Anything under one minute shows `<1m`. Activity opens sorted by Last Queued
+  At, newest first.
+
 ### Fixed
 
+- **A waiting automatic review no longer starts on a commit that is already
+  final.** When every posted review of the commit is 5/5, the waiting review is
+  skipped with `final_review_posted`, and Activity shows the pull request as
+  Completed. A review someone asked for still runs, and so does one that has
+  finished and only waits to post. With `MIRA_GITHUB_COMMIT_STATUS=1`, the
+  gate review still runs, because only it sets the commit status.
 - **Jev settings survive restarts and releases.** The registry database stores
   the key as authenticated ciphertext. Only a service with the configured
   webhook secret can decrypt it. Replicas pick up changes every 15 seconds.

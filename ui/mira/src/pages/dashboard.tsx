@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/chart"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api } from "@/lib/api"
+import { formatMinutes } from "@/lib/duration-format"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { withBase } from "@/lib/base-path"
 
@@ -161,7 +162,7 @@ export function DashboardPage() {
               {statsLoading ? (
                 <Skeleton className="h-9 w-20" />
               ) : rs && rs.avg_duration_ms > 0 ? (
-                `${(rs.avg_duration_ms / 1000).toFixed(1)}s`
+                formatMinutes(rs.avg_duration_ms)
               ) : (
                 "—"
               )}
