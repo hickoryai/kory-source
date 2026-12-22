@@ -3126,6 +3126,39 @@ async def test_explicit_review_concurrency_after_final_and_redelivery(
     assert duplicate["status"] == "posted"
 
 
+def test_previous_queue_writer_still_deduplicates_after_a_rerun(db):
+    store = _store(db)
+    old = _running(store)
+    assert store.begin_post(old.id)
+    assert store.mark_posted(old.id, 741, confidence=3)
+    current, created = store.request_review(
+        owner=old.owner,
+        repo=old.repo,
+        pr_number=old.pr_number,
+        head_sha=old.head_sha,
+        base_sha=old.base_sha,
+        installation_id=old.installation_id,
+        title=old.title,
+        delivery_key="rerun",
+        role=old.role,
+        skill=old.skill,
+    )
+    assert created
+    # The previous revision's INSERT still runs while a new revision starts.
+    with store._cursor() as cur:
+        cur.execute(
+            "INSERT INTO auto_review_requests "
+            "(id, platform, owner, repo, pr_number, head_sha, role, state, created_at, updated_at) "
+            "VALUES ('old-writer', ?, ?, ?, ?, ?, ?, 'queued', 1, 1) "
+            "ON CONFLICT (platform, owner, repo, pr_number, head_sha, role) DO NOTHING",
+            (old.platform, old.owner, old.repo, old.pr_number, old.head_sha, old.role),
+        )
+        assert cur.rowcount == 0
+    assert store.get("old-writer") is None
+    assert store.get(current.id).state == "queued"
+    assert store.get(old.id).posted_review_id == "741"
+
+
 @pytest.mark.parametrize("command", ["review", "re-review"])
 async def test_github_command_and_mcp_share_current_review(requested_reviews, monkeypatch, command):
     from mira.platforms.github import webhook
@@ -3207,9 +3240,7 @@ def test_previous_head_role_schema_retains_posted_review(db, monkeypatch):
 
     if db._backend != "sqlite":
         pytest.skip("SQLite table rebuild")
-    legacy = SCHEMA.replace("    archive_id TEXT NOT NULL DEFAULT '',\n", "").replace(
-        "role, archive_id)", "role)"
-    )
+    legacy = SCHEMA.replace(", head_sha, role)\n);", ", head_sha)\n);", 1)
     db._sqlite_conn.executescript(legacy)
     db._sqlite_conn.execute(
         "INSERT INTO auto_review_requests (id, platform, owner, repo, pr_number, head_sha, role,"
@@ -3244,6 +3275,47 @@ def test_previous_head_role_schema_retains_posted_review(db, monkeypatch):
     assert created and row.id != "old"
     assert _store(db).get("old").posted_review_id == "42"
     assert len(store.list_for_head("example", "project", 7, HEAD)) == 2
+
+
+def test_intermediate_queue_schema_moves_archived_rows_to_history(db, monkeypatch):
+    from mira.auto_review import store as store_module
+
+    legacy = store_module.SCHEMA.replace(
+        "    UNIQUE (platform, owner, repo, pr_number, head_sha, role)",
+        "    archive_id TEXT NOT NULL DEFAULT '',\n"
+        "    UNIQUE (platform, owner, repo, pr_number, head_sha, role, archive_id)",
+        1,
+    )
+    with monkeypatch.context() as patcher:
+        patcher.setattr(store_module, "SCHEMA", legacy)
+        patcher.setattr(AutoReviewStore, "_ensure_head_role_unique", lambda *_: None)
+        store = _store(db)
+    with store._cursor() as cur:
+        for request_id, archive_id, review_id in (("current", "", "43"), ("old", "old", "42")):
+            cur.execute(
+                "INSERT INTO auto_review_requests "
+                "(id, platform, owner, repo, pr_number, head_sha, role, state, posted_review_id, "
+                "created_at, updated_at, archive_id) "
+                "VALUES (?, 'github', 'example', 'project', 7, ?, 'gate', 'posted', ?, 1, 1, ?)",
+                (request_id, HEAD, review_id, archive_id),
+            )
+    # Run startup twice to catch partially applied or repeated migrations.
+    _store(db)
+    store = _store(db)
+    assert store.get("old").posted_review_id == "42"
+    assert store.get_by_head("example", "project", 7, HEAD, role="gate").id == "current"
+    assert len(store.list_for_head("example", "project", 7, HEAD)) == 2
+    row, created = store.enqueue(
+        platform="github",
+        owner="example",
+        repo="project",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        role="gate",
+    )
+    assert not created and row.id == "current"
 
 
 def test_failed_manual_review_keeps_automatic_post_suppression(db):
