@@ -399,6 +399,10 @@ class AutoReviewStore:
     def __init__(self, db: AppDatabase) -> None:
         self._db = db
         with self._cursor() as cur:
+            # sqlite3 does not start transactions for DDL. Keep rename, copy
+            # and index recreation atomic, including across process restarts.
+            if db._backend == "sqlite" and not cur.connection.in_transaction:
+                cur.execute("BEGIN IMMEDIATE")
             for statement in SCHEMA.split(";"):
                 if statement.strip():
                     cur.execute(statement)
@@ -622,7 +626,7 @@ class AutoReviewStore:
             ]
 
     @contextmanager
-    def _queue_transaction(self) -> Iterator[Any]:
+    def _queue_transaction(self, owner: str, repo: str, pr_number: int) -> Iterator[Any]:
         """The shared server connection uses autocommit. Isolate multi-step reservations."""
         if self._db._backend == "sqlite":
             with self._cursor() as cur:
@@ -633,6 +637,12 @@ class AutoReviewStore:
         from mira.db.postgres import connect
 
         with closing(connect(self._db._url)) as conn, conn.transaction(), conn.cursor() as cur:
+            # Serialize competing deliveries before any duplicate-key insert
+            # acquires a shared lock. Supersession can affect several heads.
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (f"review:{owner}/{repo}#{pr_number}",),
+            )
             yield _PgCursor(cur)
 
     def request_review(
@@ -653,7 +663,7 @@ class AutoReviewStore:
         key = ("github", owner, repo, pr_number, head_sha, role)
         request_id = "ar_manual_" + uuid.uuid4().hex
         now = time.time()
-        with self._queue_transaction() as cur:
+        with self._queue_transaction(owner, repo, pr_number) as cur:
             cur.execute(
                 "INSERT INTO review_deliveries (delivery_key, request_id) VALUES (?, ?) "
                 "ON CONFLICT (delivery_key) DO NOTHING",
@@ -661,7 +671,7 @@ class AutoReviewStore:
             )
             lock = "" if self._db._backend == "sqlite" else " FOR UPDATE"
             cur.execute(
-                "SELECT request_id FROM review_deliveries WHERE delivery_key = ?" + lock,
+                "SELECT request_id FROM review_deliveries WHERE delivery_key = ?",
                 (delivery_key,),
             )
             bound = cur.fetchone()[0]
@@ -768,14 +778,15 @@ class AutoReviewStore:
         request_id = "ar_" + uuid.uuid4().hex
         datadog.remember_origin(f"auto_review:{request_id}")
         now = time.time()
-        with self._queue_transaction() as cur:
+        with self._queue_transaction(owner, repo, pr_number) as cur:
             inserted = False
 
-            def insert_current() -> bool:
+            def insert_current(verify_pending: int = 0, seat_retries: int = 0) -> bool:
                 cur.execute(
                     "INSERT INTO auto_review_requests (id, platform, owner, repo, pr_number, "  # noqa: S608
                     "head_sha, base_sha, title, installation_id, state, created_at, updated_at, "
-                    "role, skill) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?) "
+                    "role, skill, verify_pending_post, seat_retry_count) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (platform, owner, repo, pr_number, head_sha, role, archive_id) DO NOTHING",
                     (
                         request_id,
@@ -791,6 +802,8 @@ class AutoReviewStore:
                         now,
                         role,
                         skill,
+                        verify_pending,
+                        seat_retries,
                     ),
                 )
                 return cur.rowcount == 1
@@ -826,34 +839,36 @@ class AutoReviewStore:
                 retryable = (
                     ("review_failed",) if legacy_gate_request_id else sorted(RETRYABLE_SKIP_CODES)
                 )
+                # A failed explicit rerun never makes an already posted role
+                # eligible for another automatic review on an unchanged head.
+                key = (platform, owner, repo, pr_number, head_sha, role)
+                lock = "" if self._db._backend == "sqlite" else " FOR UPDATE"
                 cur.execute(
-                    "UPDATE auto_review_requests SET archive_id = ? "  # noqa: S608
+                    "SELECT id, verify_pending_post, seat_retry_count FROM auto_review_requests "  # noqa: S608
                     "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
                     "AND head_sha = ? AND role = ? AND archive_id = '' AND state = 'skipped' "
                     "AND posted_review_id = '' AND (? = '' OR (role = 'gate' AND id = ?)) "
-                    f"AND error_code IN ({', '.join('?' for _ in retryable)})",
-                    (
-                        request_id,
-                        platform,
-                        owner,
-                        repo,
-                        pr_number,
-                        head_sha,
-                        role,
-                        legacy_gate_request_id,
-                        legacy_gate_request_id,
-                        *retryable,
-                    ),
+                    f"AND error_code IN ({', '.join('?' for _ in retryable)}) "
+                    "AND NOT EXISTS (SELECT 1 FROM auto_review_requests AS prior "
+                    "WHERE prior.platform = ? AND prior.owner = ? AND prior.repo = ? "
+                    "AND prior.pr_number = ? AND prior.head_sha = ? AND prior.role = ? "
+                    "AND prior.state = 'posted')" + lock,
+                    (*key, legacy_gate_request_id, legacy_gate_request_id, *retryable, *key),
                 )
-                if cur.rowcount == 1:
-                    # Preserve IDs handed out to explicit callers, including
-                    # those who joined an automatic review already in flight.
+                if skipped := cur.fetchone():
+                    # Keep every ID already returned to an explicit caller.
+                    prior_id, verify_pending, seat_retries = skipped
                     cur.execute(
-                        "DELETE FROM auto_review_requests WHERE archive_id = ? AND NOT EXISTS "
-                        "(SELECT 1 FROM review_deliveries d WHERE d.request_id = auto_review_requests.id)",
-                        (request_id,),
+                        "SELECT 1 FROM review_deliveries WHERE request_id = ? LIMIT 1", (prior_id,)
                     )
-                    inserted = insert_current()
+                    if cur.fetchone():
+                        cur.execute(
+                            "UPDATE auto_review_requests SET archive_id = id WHERE id = ?",
+                            (prior_id,),
+                        )
+                    else:
+                        cur.execute("DELETE FROM auto_review_requests WHERE id = ?", (prior_id,))
+                    inserted = insert_current(verify_pending, seat_retries)
                     logger.info(
                         "auto review: queued %s/%s#%s %s %s again after an unposted skip",
                         owner,

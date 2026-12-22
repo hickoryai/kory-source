@@ -3188,7 +3188,7 @@ async def test_request_rejects_moved_head_and_installation(requested_reviews):
         await capture(reader, job)
 
 
-def test_previous_head_role_schema_retains_posted_review(db):
+def test_previous_head_role_schema_retains_posted_review(db, monkeypatch):
     from mira.auto_review.store import SCHEMA
 
     if db._backend != "sqlite":
@@ -3204,6 +3204,16 @@ def test_previous_head_role_schema_retains_posted_review(db):
         (HEAD,),
     )
     db._sqlite_conn.commit()
+
+    def interrupt_rebuild(self, cur):
+        cur.execute("ALTER TABLE auto_review_requests RENAME TO auto_review_requests_old")
+        raise RuntimeError("interrupted migration")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(AutoReviewStore, "_rebuild_sqlite_requests", interrupt_rebuild)
+        with pytest.raises(RuntimeError, match="interrupted migration"):
+            _store(db)
+    assert db._sqlite_conn.execute("SELECT id FROM auto_review_requests").fetchone()[0] == "old"
     store = _store(db)
     row, created = store.request_review(
         owner="example",
@@ -3220,3 +3230,40 @@ def test_previous_head_role_schema_retains_posted_review(db):
     assert created and row.id != "old"
     assert _store(db).get("old").posted_review_id == "42"
     assert len(store.list_for_head("example", "project", 7, HEAD)) == 2
+
+
+def test_failed_manual_review_keeps_automatic_post_suppression(db):
+    store = _store(db)
+    old = _running(store)
+    assert store.begin_post(old.id)
+    assert store.mark_posted(old.id, 741, confidence=3)
+    row, created = store.request_review(
+        owner=old.owner,
+        repo=old.repo,
+        pr_number=old.pr_number,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        title="example",
+        delivery_key="after-post",
+        role=old.role,
+        skill=old.skill,
+    )
+    assert created
+    job = store.claim_next("test", lease_seconds=60, deadline_seconds=60)
+    assert job.id == row.id
+    assert store.mark_skipped(job.id, "provider_error", "transient")
+    assert not _revive(store)[1]
+    assert store.get(old.id).posted_review_id == "741"
+
+
+def test_automatic_revival_still_verifies_uncertain_post(db):
+    store = _store(db)
+    old = _running(store)
+    assert store.begin_post(old.id)
+    assert store.interrupt_expired(now=time.time() + 3600) == 1
+    job = store.claim_next("test", lease_seconds=60, deadline_seconds=60)
+    assert job.verify_pending_post
+    assert store.mark_skipped(job.id, "post_transient_failed", "transient")
+    row, created = _revive(store)
+    assert created and row.verify_pending_post
