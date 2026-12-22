@@ -30,6 +30,28 @@ authorized recovery, read the pull request's current head from GitHub and
 verify that the submitted review's commit and the `kory-source/gate` status
 both match that SHA. A status on an earlier SHA cannot satisfy the current gate.
 
+## Automatic decision review
+
+Automatic gate and opinion reviews use a versioned set of instructions, an
+output schema and a formatter installed with Kory Source. Enabled repositories
+get the check on upgrade without adding configuration. Kory Source reads any
+existing Investigate review-mode section or decision review reference from the
+frozen PR base as supplemental context under the packaged evidence rules.
+Those files and local review commands remain available for use in the checkout.
+
+The automatic pass renders with the packaged Node formatter when Node is
+available and with the equivalent Python renderer otherwise. Repository
+formatters are never loaded by the automatic reviewer. Required-decision
+Blockers still use the same review and gate path, and a person can cite a
+live decision to resolve one even when the repository has no review skills.
+An incomplete pass shows
+`Decisions were not checked.` The outcome record includes the package revision,
+frozen head and failure reason in the review log and when results are saved
+for posting retries.
+An unchecked gate uses the existing required-check retry and status handling.
+Existing Blockers still report failure. An unchecked opinion review continues
+to post its other findings.
+
 ## Finishing: `mira/core/review_finish.py`
 
 `finish_review(result, diff_text)` runs after the last change to the findings,

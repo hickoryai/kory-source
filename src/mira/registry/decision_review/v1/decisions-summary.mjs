@@ -12,8 +12,9 @@ const CONFLICT_VERDICTS = new Set(["contradicted-without-approval"]);
 const NEW_BEHAVIOR_VERDICTS = new Set(["extrapolates", "extrapolated-without-approval"]);
 const VERDICT_WORDS =
   /\b(?:contradicted-without-approval|extrapolated-without-approval|changed-with-approval|implicitly-superseded)\b/g;
-const REGISTRY_ID = /\breg_[A-Za-z0-9_]+/g;
-const HAS_REGISTRY_ID = /\breg_[A-Za-z0-9_]+/;
+const REGISTRY_ID = /\b(?:reg|dec|cpt|evd|doc)_[A-Za-z0-9_]+/g;
+const HAS_REGISTRY_ID = /\b(?:reg|dec|cpt|evd|doc)_[A-Za-z0-9_]+/;
+const SAFE_SOURCE_URL = /^https?:\/\/[^\s()<>\[\]`]+$/i;
 const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/;
 const MONTHS = [
   "January", "February", "March", "April", "May", "June",
@@ -22,6 +23,7 @@ const MONTHS = [
 const HARD_BREAK = "  \n";
 const NOT_DESCRIBED = "The review did not describe this change in plain words.";
 const NO_FACTS = "someone (name not recorded)";
+const UNNAMED_PERSON = "a person (name not recorded)";
 
 export function formatDecisions(input) {
   if (!isReview(input)) return { section: UNCHECKED, findings: "" };
@@ -70,7 +72,7 @@ function mergeConflict(notes, row) {
         note.earlier = note.earlier.filter((item) => item !== NO_FACTS);
         note.earlier.push(earlier);
       }
-      if (note.chooser === "") note.chooser = conflictChooser(row);
+      note.chooser = betterChooser(note.chooser, conflictChooser(row));
       return;
     }
   }
@@ -84,7 +86,7 @@ function mergeAddition(notes, row) {
   for (const note of notes) {
     if (note.key === key) {
       if (near && !note.closest.includes(near)) note.closest.push(near);
-      if (note.chooser === "") note.chooser = additionChooser(row);
+      note.chooser = betterChooser(note.chooser, additionChooser(row));
       return;
     }
   }
@@ -171,8 +173,18 @@ function agentLabel(chosen) {
   return model ? `the coding agent (${model})` : "the coding agent";
 }
 
+function betterChooser(current, incoming) {
+  function rank(label) {
+    if (!label) return 0;
+    if (label === "the coding agent" || label === "the coding agent, not a person" ||
+        label.startsWith("the coding agent (") || label.startsWith(UNNAMED_PERSON)) return 1;
+    return 2;
+  }
+  return rank(incoming) > rank(current) ? incoming : current;
+}
+
 function personLabel(chosen) {
-  const person = clean(chosen.person) || "a person (name not recorded)";
+  const person = clean(chosen.person) || UNNAMED_PERSON;
   const when = date(chosen.date);
   let text = when ? `${person}, ${when}` : person;
   const link = url(chosen.url);
@@ -205,13 +217,16 @@ function date(value) {
   const match = ISO_DATE.exec(text);
   if (!match) return text;
   const [year, month, day] = match.slice(1).map(Number);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return text;
+  if (month < 1 || month > 12 || day < 1) return text;
+  const lastDay = new Date(0);
+  lastDay.setUTCFullYear(year, month, 0);
+  if (day > lastDay.getUTCDate()) return text;
   return `${MONTHS[month - 1]} ${day}, ${year}`;
 }
 
 function url(value) {
   const link = oneLine(value);
-  if (link === "" || link.includes(" ") || HAS_REGISTRY_ID.test(link)) return "";
+  if (!SAFE_SOURCE_URL.test(link) || HAS_REGISTRY_ID.test(link)) return "";
   return link;
 }
 

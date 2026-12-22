@@ -1,8 +1,8 @@
 """Decisions section for one frozen secondary review.
 
-The seat reads the investigate skill's review mode and the review-pr
-decisions reference from the pull request's base commit. This module prints
-that answer in the Decisions section as short plain-language notes: one note
+The seat uses the installed review instructions with optional repository
+context from the pull request's base commit. This module prints
+the answer in the Decisions section as short plain-language notes: one note
 per behavior change, with person names, calendar dates and source links.
 A change that contradicts an earlier decision with no approval also becomes
 a required-decision finding: a Blocker a person must settle
@@ -14,36 +14,39 @@ raise.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import re
 import shutil
 import subprocess
 import tempfile
+from calendar import monthrange
 from dataclasses import replace
 from datetime import UTC, datetime
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from mira.models import ReviewComment, ReviewResult, Severity
+from mira.models import DecisionReviewReceipt, ReviewComment, ReviewResult, Severity
 from mira.registry import get_registry
-from mira.registry.access import reviewer_context
+from mira.registry.access import AccessDenied, reviewer_context
+from mira.registry.model import NotFound
 from mira.registry.wording import NOBODY, present
 
 logger = logging.getLogger(__name__)
 
 UNCHECKED = "Decisions were not checked."
 MAX_STEPS = 40
+PACKAGE_REVISION = "v1"
 
 INVESTIGATE_PATH = ".claude/skills/investigate/SKILL.md"
 DECISIONS_PATH = ".claude/skills/review-pr/references/decisions.md"
-SCRIPT_PATH = ".claude/skills/review-pr/scripts/decisions-summary.mjs"
 
 _BADGE = "🛑 Blocker — must fix before merge"
 _FYI = "FYI — for the author"
 _NEXT_H2 = re.compile(r"^## [^#]")
 _NEWLINES = re.compile(r"[\r\n]+")
+_SECTION_START = "## Decisions\n\n"
 
 _READ_TOOLS: tuple[dict[str, Any], ...] = (
     {
@@ -125,113 +128,38 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
     },
 )
 
-_SOURCE_PROPERTIES: dict[str, Any] = {
-    "person": {"type": "string"},
-    "date": {"type": "string", "description": "Calendar date, YYYY-MM-DD."},
-    "source": {"type": "string"},
-    "quote": {"type": "string"},
-    "url": {"type": "string"},
-}
 
-_SUBMIT_TOOL: dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "submit_decisions",
-        "description": "Submit the one review-mode JSON object. No other prose.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "mode": {"type": "string"},
-                "repo": {"type": "string"},
-                "base": {"type": "string"},
-                "head": {"type": "string"},
-                "registry": {"type": "string"},
-                "decision_changes": {"type": "boolean"},
-                "summary": {"type": "string"},
-                "rows": {
-                    "type": ["array", "null"],
-                    "description": (
-                        "One row per behavior change, not per line or per pasted clause. "
-                        "A person reads each row as a plain-language note."
-                    ),
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "verdict": {"type": "string"},
-                            "decision_id": {"type": "string"},
-                            "behavior": {
-                                "type": "string",
-                                "description": (
-                                    "What the pull request changes, in plain words a person "
-                                    "understands without knowing the review machinery. One or "
-                                    "two sentences about behavior. Never paste rule, skill or "
-                                    "code text. No registry ids and no verdict names."
-                                ),
-                            },
-                            "requested": {
-                                "type": "boolean",
-                                "description": (
-                                    "True when a person asked for this change: in a ticket, a "
-                                    "session, the pull request, or a question pick."
-                                ),
-                            },
-                            "earlier": {
-                                "type": "object",
-                                "description": (
-                                    "The earlier decision this change departs from: the person's "
-                                    "name, the date, where it was said (for example Linear, "
-                                    "GitHub or a coding session), a short quote, and its link."
-                                ),
-                                "properties": _SOURCE_PROPERTIES,
-                            },
-                            "chosen_by": {
-                                "type": "object",
-                                "description": (
-                                    "Who chose this pull request's version. kind is person or "
-                                    "agent. For a person: name, date and link. For an agent: "
-                                    "the model name when the pull request shows it."
-                                ),
-                                "properties": {
-                                    "kind": {"type": "string", "enum": ["person", "agent"]},
-                                    "person": {"type": "string"},
-                                    "date": {"type": "string"},
-                                    "url": {"type": "string"},
-                                    "model": {"type": "string"},
-                                },
-                            },
-                            "closest_request": {
-                                "type": "object",
-                                "description": (
-                                    "For new behavior: the closest thing a person asked for, "
-                                    "if any."
-                                ),
-                                "properties": _SOURCE_PROPERTIES,
-                            },
-                            "human_clause": {"type": "string"},
-                            "source_url": {"type": "string"},
-                            "file_anchor": {
-                                "type": "string",
-                                "description": "path:line of the change in this diff, if one.",
-                            },
-                            "confidence": {
-                                "type": "number",
-                                "minimum": 0.0,
-                                "maximum": 1.0,
-                                "description": (
-                                    "How certain you are of this row's verdict, from 0 to 1. "
-                                    "A contradicted row becomes a Blocker at this confidence."
-                                ),
-                            },
-                        },
-                    },
-                },
-            },
-            "required": [],
-        },
-    },
-}
+class _Unchecked(Exception):
+    """A decision pass that could not complete."""
 
-DECISION_TOOLS: list[dict[str, Any]] = [*_READ_TOOLS, _SUBMIT_TOOL]
+
+def _load_package() -> tuple[str, dict[str, Any], str]:
+    root = files("mira.registry").joinpath("decision_review", PACKAGE_REVISION)
+    instructions = root.joinpath("review.md").read_text(encoding="utf-8")
+    submit = _load_submit_tool()
+    script = root.joinpath("decisions-summary.mjs").read_text(encoding="utf-8")
+    schema = submit["function"]["parameters"]
+    if (
+        not instructions.strip()
+        or not script.strip()
+        or submit["function"]["name"] != "submit_decisions"
+        or not schema["properties"]["rows"]["items"]["properties"]["verdict"]["enum"]
+    ):
+        raise ValueError("Incomplete decision review package")
+    return instructions, submit, script
+
+
+def _load_submit_tool() -> dict[str, Any]:
+    root = files("mira.registry").joinpath("decision_review", PACKAGE_REVISION)
+    return json.loads(root.joinpath("submit-decisions.json").read_text(encoding="utf-8"))
+
+
+def citation_tools() -> list[dict[str, Any]]:
+    """The citation judge submits a judgment for one finding, without a review envelope."""
+    submit = _load_submit_tool()
+    envelope = submit["function"]["parameters"]
+    envelope["required"] = ["head", "rows"]
+    return [*_READ_TOOLS, submit]
 
 
 def review_mode_section(text: str) -> str | None:
@@ -261,6 +189,7 @@ def without_decision_pass(result: ReviewResult) -> ReviewResult:
         result,
         comments=[comment for comment in result.comments if comment.source_pass != "decisions"],
         decisions_section="",
+        decision_review=None,
     )
 
 
@@ -270,15 +199,32 @@ async def attach_review_decisions(
     snapshot: Any,
     diff_text: str,
     result: ReviewResult,
+    *,
+    required: bool = True,
 ) -> None:
-    """Print the Decisions section onto ``result``. Never raises."""
+    """Attach the pass, recording failure without interrupting the other reviewers."""
+    result.decisions_section = UNCHECKED
+    meta = getattr(snapshot, "meta", None)
+    head = getattr(meta, "head_sha", "")
+    reason = ""
     try:
-        result.decisions_section = UNCHECKED
         await _attach(engine, reader, snapshot, diff_text, result)
+    except _Unchecked as exc:
+        reason = str(exc)
     except Exception:
         logger.warning("decision pass failed", exc_info=True)
-        with contextlib.suppress(Exception):
-            result.decisions_section = UNCHECKED
+        reason = "internal_error"
+    outcome = "unchecked" if reason else "checked"
+    result.decision_review = DecisionReviewReceipt(PACKAGE_REVISION, head, outcome, reason)
+    if reason and required:
+        result.required_check_incomplete = True
+    logger.info(
+        "decision pass package=%s head=%s outcome=%s reason=%s",
+        PACKAGE_REVISION,
+        head,
+        outcome,
+        reason,
+    )
 
 
 async def _attach(
@@ -288,40 +234,47 @@ async def _attach(
     diff_text: str,
     result: ReviewResult,
 ) -> None:
-    if reader is None or snapshot is None or getattr(snapshot, "meta", None) is None:
-        logger.info("decision pass unchecked reason=no_snapshot")
-        return
-    base = snapshot.meta.base_sha
-    review_mode, decisions = await _skill_texts(reader, base)
-    if review_mode is None or decisions is None:
-        logger.info("decision pass unchecked reason=missing_skill")
-        return
+    if snapshot is None or getattr(snapshot, "meta", None) is None:
+        raise _Unchecked("no_snapshot")
+    meta = snapshot.meta
+    if not meta.head_sha or not meta.base_sha:
+        raise _Unchecked("no_snapshot")
+    try:
+        instructions, submit, script = _load_package()
+    except Exception as exc:
+        raise _Unchecked("invalid_package") from exc
     registry = get_registry(create=False)
     if registry is None:
-        logger.info("decision pass unchecked reason=no_registry")
-        return
-    node = shutil.which("node") is not None
-    script: str | None = None
-    if node:
-        script = await _file_at_base(reader, SCRIPT_PATH, base)
-        if not script or not script.strip():
-            logger.info("decision pass unchecked reason=missing_script")
-            return
+        raise _Unchecked("no_registry")
     llm = getattr(engine, "llm", None)
     if llm is None or not hasattr(llm, "complete_agentic"):
-        logger.info("decision pass unchecked reason=no_seat")
-        return
-    prompt = _prompt(review_mode, decisions, snapshot, diff_text or "")
-    payload = await _ask(llm, prompt, _DecisionReads(registry, snapshot))
-    if not isinstance(payload, dict) or payload.get("head") != snapshot.meta.head_sha:
-        logger.info("decision pass unchecked reason=no_review_json")
-        return
-    _add_sources(payload, registry)
-    section, findings = _print(payload, script, node)
-    if not section.startswith("## Decisions"):
-        result.decisions_section = UNCHECKED
-        return
-    del findings
+        raise _Unchecked("no_seat")
+    context = await _repository_context(reader, meta.base_sha)
+    messages = [
+        {"role": "system", "content": instructions},
+        {"role": "user", "content": _prompt(context, snapshot, diff_text or "")},
+    ]
+    reads = _DecisionReads(
+        registry, snapshot, frozen_base=meta.base_sha, changed_paths=tuple(snapshot.changed_paths)
+    )
+    try:
+        payload = await _ask(llm, messages, [*_READ_TOOLS, submit], reads)
+    except _Unchecked:
+        raise
+    except Exception as exc:
+        raise _Unchecked("model_failure") from exc
+    _validate_submission(payload, reads, submit)
+    try:
+        await asyncio.to_thread(_add_sources, payload, registry)
+    except Exception as exc:
+        raise _Unchecked("registry_read_failed") from exc
+    try:
+        node = shutil.which("node")
+        section = await asyncio.to_thread(_print, payload, script, node)
+    except Exception as exc:
+        raise _Unchecked("renderer_failed") from exc
+    if not section.startswith(_SECTION_START) or not section[len(_SECTION_START) :].strip():
+        raise _Unchecked("invalid_renderer_output")
     comments = required_comments(payload)
     result.comments = [*result.comments, *comments]
     if comments:
@@ -330,6 +283,46 @@ async def _attach(
             "It is posted as a Blocker that a person must settle."
         )
     result.decisions_section = section
+
+
+def _validate_submission(
+    payload: dict[str, Any], reads: _DecisionReads, submit: dict[str, Any]
+) -> None:
+    if payload.get("head") != reads.head:
+        raise _Unchecked("wrong_head")
+    if payload.get("base") != reads.base or payload.get("repo") != reads.repo:
+        raise _Unchecked("wrong_snapshot")
+    if reads.failure:
+        raise _Unchecked(reads.failure)
+    if payload.get("registry") == "unreachable":
+        raise _Unchecked("registry_unreachable")
+    props = submit["function"]["parameters"]["properties"]
+    verdicts = props["rows"]["items"]["properties"]["verdict"]["enum"]
+    if (
+        not _is_review(payload)
+        or not isinstance(payload.get("decision_changes"), bool)
+        or not isinstance(payload.get("summary"), str)
+        or any(
+            not isinstance(row, dict)
+            or row.get("verdict") not in verdicts
+            or row.get("approval", "none") not in ("human", "none")
+            for row in payload["rows"]
+        )
+    ):
+        raise _Unchecked("invalid_submission")
+    rows = payload["rows"]
+    if payload["decision_changes"] != any(
+        row["verdict"] in _CHANGE_VERDICTS for row in rows
+    ) or any(
+        (row["verdict"] in _UNAPPROVED_VERDICTS and row.get("approval") == "human")
+        or (row["verdict"] == "changed-with-approval" and row.get("approval") != "human")
+        for row in rows
+    ):
+        raise _Unchecked("invalid_submission")
+    if not reads.context_read:
+        raise _Unchecked("missing_registry_evidence")
+    if not reads.explanation_checked:
+        raise _Unchecked("missing_frozen_evidence")
 
 
 _SOURCE_NAMES = {
@@ -347,9 +340,8 @@ _AGENT_AUTHOR = "the coding agent, not a person"
 def _add_sources(payload: dict[str, Any], registry: Any) -> None:
     """Fill each row's earlier decision from its registry record.
 
-    The record knows who said it, when, where, and the link, so it wins over
-    what the seat wrote. The seat's quote is kept. A record that cannot be
-    read leaves the row alone.
+    The record takes precedence for the source, attribution and date. Keep
+    the seat's quote and leave rows without a visible record as supplied.
     """
     rows = payload.get("rows")
     if not isinstance(rows, list):
@@ -363,7 +355,7 @@ def _add_sources(payload: dict[str, Any], registry: Any) -> None:
             continue
         try:
             record = registry.get_visible(decision, access)
-        except Exception:
+        except NotFound:
             continue
         if not isinstance(record, dict):
             continue
@@ -400,12 +392,16 @@ def _record_source(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _skill_texts(reader: Any, base: str) -> tuple[str | None, str | None]:
+async def _repository_context(reader: Any, base: str) -> dict[str, str]:
+    if reader is None:
+        return {}
     investigate = await _file_at_base(reader, INVESTIGATE_PATH, base)
     decisions = await _file_at_base(reader, DECISIONS_PATH, base)
-    if investigate is None or decisions is None:
-        return None, None
-    return review_mode_section(investigate), decisions
+    candidates = {
+        INVESTIGATE_PATH: review_mode_section(investigate) if investigate else None,
+        DECISIONS_PATH: decisions,
+    }
+    return {path: text for path, text in candidates.items() if text and text.strip()}
 
 
 async def _file_at_base(reader: Any, path: str, base: str) -> str | None:
@@ -416,7 +412,7 @@ async def _file_at_base(reader: Any, path: str, base: str) -> str | None:
         return None
 
 
-def _prompt(review_mode: str, decisions: str, snapshot: Any, diff_text: str) -> str:
+def _prompt(context: dict[str, str], snapshot: Any, diff_text: str) -> str:
     meta = snapshot.meta
     facts = {
         "mode": "review",
@@ -428,34 +424,49 @@ def _prompt(review_mode: str, decisions: str, snapshot: Any, diff_text: str) -> 
         "title": meta.title,
         "body": meta.description,
         "diff": diff_text,
+        "repository_context": context,
     }
-    return (
-        review_mode
-        + "\n\n"
-        + decisions
-        + "\n\n"
-        + json.dumps(facts, ensure_ascii=False, indent=2)
-        + "\n"
-    )
+    return json.dumps(facts, ensure_ascii=False, indent=2)
 
 
 class _DecisionReads:
     """The four review-mode reads. Write tools are not implemented."""
 
-    def __init__(self, registry: Any, snapshot: Any) -> None:
+    def __init__(
+        self,
+        registry: Any,
+        snapshot: Any,
+        *,
+        frozen_base: str | None = None,
+        changed_paths: tuple[str, ...] = (),
+    ) -> None:
         meta = snapshot.meta
         self.registry = registry
         self.access = reviewer_context()
         self.repo = f"{meta.owner}/{meta.repo}"
         self.pr_number = meta.number
         self.head = meta.head_sha
+        self.base = frozen_base
+        self.changed_paths = changed_paths
+        self.context_read = False
+        self.explanation_checked = False
+        self.failure = ""
 
     async def execute(self, name: str, args: dict[str, Any]) -> str:
         try:
             if name == "explain_pr_decisions":
                 return json.dumps(await self._explain(args), default=str)
-            return await asyncio.to_thread(self._execute_sync, name, args)
+            answer = await asyncio.to_thread(self._execute_sync, name, args)
+            if name == "get_context" and self._context_repo(args) == self.repo:
+                self.context_read = True
+            return answer
+        except NotFound:
+            return json.dumps({"error": "NotFound"})
+        except AccessDenied:
+            self.failure = "registry_read_failed"
+            return json.dumps({"error": "AccessDenied"})
         except Exception as exc:
+            self.failure = "registry_read_failed"
             return json.dumps({"error": type(exc).__name__})
 
     def _execute_sync(self, name: str, args: dict[str, Any]) -> str:
@@ -474,25 +485,42 @@ class _DecisionReads:
     async def _explain(self, args: dict[str, Any]) -> Any:
         from mira.registry.questions import QuestionService
 
-        repo = args.get("repo")
-        if not isinstance(repo, str) or repo == "":
-            repo = self.repo
-        number = args.get("pr_number")
-        if number is None or number == "":
-            number = self.pr_number
-        sent = args.get("expected_head_sha") if "expected_head_sha" in args else None
-        if sent in (None, ""):
-            expected: str | None = self.head
-        else:
-            expected = sent if isinstance(sent, str) else str(sent)
-        return await QuestionService(
+        repo = self._context_repo(args)
+        try:
+            number = int(args.get("pr_number") or self.pr_number)
+        except (TypeError, ValueError, OverflowError):
+            return {"error": "InvalidPullRequestNumber"}
+        expected_head = str(args.get("expected_head_sha") or self.head)
+        if self.base is not None and (
+            repo != self.repo or number != self.pr_number or expected_head != self.head
+        ):
+            return {"error": "ExpectedFrozenPullRequest"}
+        service = QuestionService(
             self.registry, present_answer=lambda reader, payload: present(reader.db, payload)
-        ).explain_pr_decisions(
-            str(repo),
-            int(number),
-            self.access,
-            expected_head_sha=expected,
         )
+        try:
+            answer = await service.explain_pr_decisions(
+                repo, number, self.access, expected_head_sha=expected_head
+            )
+        except AccessDenied:
+            # Corpus access is optional when the reviewer has scoped context.
+            self.explanation_checked = True
+            return {"error": "AccessDenied"}
+        if self.base is None:
+            return answer
+        pr = answer.get("pr") or {}
+        if not pr.get("head_sha"):
+            self.failure = "missing_frozen_evidence"
+            return {"error": "MissingFrozenEvidence"}
+        if (
+            answer.get("revision_bound") is not True
+            or pr.get("head_sha") != self.head
+            or pr.get("base_sha") != self.base
+        ):
+            self.failure = "wrong_evidence_revision"
+            return {"error": "WrongEvidenceRevision"}
+        self.explanation_checked = True
+        return answer
 
     def _search(self, args: dict[str, Any]) -> dict[str, Any]:
         items, has_more = self.registry.search_page(
@@ -510,15 +538,25 @@ class _DecisionReads:
         return {"items": items, "has_more": has_more}
 
     def _chain(self, args: dict[str, Any]) -> Any:
-        return self.registry.chain(str(args["id"]), self.access)
+        decision_id = args.get("id")
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            return {"error": "InvalidDecisionId"}
+        return self.registry.chain(decision_id, self.access)
+
+    def _context_repo(self, args: dict[str, Any]) -> str:
+        repo = args.get("repo")
+        if not isinstance(repo, str) or not repo:
+            return self.repo
+        return self.repo if repo.casefold() == self.repo.casefold() else repo
 
     def _context(self, args: dict[str, Any]) -> Any:
-        repo = args.get("repo")
-        if not isinstance(repo, str) or repo == "":
-            repo = self.repo
+        repo = self._context_repo(args)
+        paths = args.get("paths") or []
+        if repo == self.repo:
+            paths = list(dict.fromkeys([*self.changed_paths, *paths]))
         return self.registry.context_for_paths(
-            str(repo),
-            args.get("paths") or [],
+            repo,
+            paths,
             platform="github",
             symbols=args.get("symbols") or [],
             concepts=args.get("concepts") or [],
@@ -527,18 +565,24 @@ class _DecisionReads:
         )
 
 
-async def _ask(llm: Any, prompt: str, reads: _DecisionReads) -> dict[str, Any] | None:
-    messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+async def _ask(
+    llm: Any,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    reads: _DecisionReads,
+) -> dict[str, Any]:
     try:
         for _step in range(MAX_STEPS):
-            message = await llm.complete_agentic(messages, tools=DECISION_TOOLS)
+            message = await llm.complete_agentic(messages, tools=tools)
             calls = message.get("tool_calls") or []
             if not calls:
-                return None
+                raise _Unchecked("no_submission")
             submit = _submit_call(calls)
             if submit is not None:
                 payload = _parse_json(submit.get("arguments"))
-                return payload if isinstance(payload, dict) else None
+                if not isinstance(payload, dict):
+                    raise _Unchecked("invalid_submission")
+                return payload
             messages.append(
                 {
                     "role": "assistant",
@@ -560,8 +604,7 @@ async def _ask(llm: Any, prompt: str, reads: _DecisionReads) -> dict[str, Any] |
                         "content": content,
                     }
                 )
-        logger.info("decision pass unchecked reason=step_cap")
-        return None
+        raise _Unchecked("step_cap")
     finally:
         end = getattr(llm, "end_agentic", None)
         if end is not None:
@@ -588,25 +631,18 @@ def _parse_json(raw: Any) -> Any:
     return raw
 
 
-def _print(payload: dict[str, Any], script: str | None, node: bool) -> tuple[str, str]:
+def _print(payload: dict[str, Any], script: str, node: str | None) -> str:
     if node:
-        if not script:
-            return UNCHECKED, ""
-        try:
-            stdout = _run_node(script, payload)
-        except Exception:
-            logger.warning("decision summary script failed", exc_info=True)
-            return UNCHECKED, ""
-        return split_cli(stdout)
-    return format_decisions(payload)
+        return split_cli(_run_node(node, script, payload))[0]
+    return format_decisions(payload)[0]
 
 
-def _run_node(script: str, payload: Any) -> str:
+def _run_node(node: str, script: str, payload: Any) -> str:
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "decisions-summary.mjs"
         path.write_text(script, encoding="utf-8")
         proc = subprocess.run(
-            ["node", str(path)],
+            [node, str(path)],
             input=json.dumps(payload),
             capture_output=True,
             text=True,
@@ -622,9 +658,8 @@ def _run_node(script: str, payload: Any) -> str:
 def split_cli(stdout: str) -> tuple[str, str]:
     """Split printer stdout into the section and any trailing finding text.
 
-    The current printer returns no findings. An older base script may still
-    print an FYI line or the blocker badge. The split keeps that text out of
-    the section. Callers do not post it as a review comment.
+    The packaged printer returns no findings. This also accepts older
+    printer output containing an FYI line or the blocker badge.
     """
     text = stdout[:-1] if stdout.endswith("\n") else stdout
     index = -1
@@ -678,11 +713,14 @@ def format_decisions(payload: Any) -> tuple[str, str]:
 
 _CONFLICT_VERDICTS = frozenset({"contradicted-without-approval"})
 _NEW_BEHAVIOR_VERDICTS = frozenset({"extrapolates", "extrapolated-without-approval"})
+_UNAPPROVED_VERDICTS = _CONFLICT_VERDICTS | _NEW_BEHAVIOR_VERDICTS
+_CHANGE_VERDICTS = _UNAPPROVED_VERDICTS | {"changed-with-approval", "implicitly-superseded"}
 _VERDICT_WORDS = re.compile(
     r"\b(?:contradicted-without-approval|extrapolated-without-approval|"
     r"changed-with-approval|implicitly-superseded)\b"
 )
 _REGISTRY_ID = re.compile(r"\b(?:reg|dec|cpt|evd|doc)_[A-Za-z0-9_]+")
+_SAFE_SOURCE_URL = re.compile(r"https?://[^\s()<>\[\]`]+", re.IGNORECASE)
 _SPACES = re.compile(r"[ \t]{2,}")
 _ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])")
 _MONTHS = (
@@ -702,6 +740,7 @@ _MONTHS = (
 _HARD_BREAK = "  \n"
 _NOT_DESCRIBED = "The review did not describe this change in plain words."
 _NO_FACTS = "someone (name not recorded)"
+_UNNAMED_PERSON = "a person (name not recorded)"
 
 
 def _is_new_behavior(row: dict[str, Any]) -> bool:
@@ -721,8 +760,7 @@ def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
             if _has_facts(source) and earlier not in note["earlier"]:
                 note["earlier"] = [item for item in note["earlier"] if item != _NO_FACTS]
                 note["earlier"].append(earlier)
-            if note["chooser"] == "":
-                note["chooser"] = _conflict_chooser(row)
+            note["chooser"] = _better_chooser(note["chooser"], _conflict_chooser(row))
             return
     notes.append(
         {
@@ -742,8 +780,7 @@ def _merge_addition(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
         if note["key"] == key:
             if closest and closest not in note["closest"]:
                 note["closest"].append(closest)
-            if note["chooser"] == "":
-                note["chooser"] = _addition_chooser(row)
+            note["chooser"] = _better_chooser(note["chooser"], _addition_chooser(row))
             return
     notes.append(
         {
@@ -848,8 +885,21 @@ def _agent_label(chosen: dict[str, Any]) -> str:
     return f"the coding agent ({model})" if model else "the coding agent"
 
 
+def _better_chooser(current: str, incoming: str) -> str:
+    def rank(label: str) -> int:
+        if not label:
+            return 0
+        if label in {"the coding agent", _AGENT_AUTHOR} or label.startswith(
+            ("the coding agent (", _UNNAMED_PERSON)
+        ):
+            return 1
+        return 2
+
+    return incoming if rank(incoming) > rank(current) else current
+
+
 def _person_label(chosen: dict[str, Any]) -> str:
-    person = _clean(chosen.get("person")) or "a person (name not recorded)"
+    person = _clean(chosen.get("person")) or _UNNAMED_PERSON
     date = _date(chosen.get("date"))
     text = f"{person}, {date}" if date else person
     url = _url(chosen.get("url"))
@@ -893,7 +943,7 @@ def _date(value: Any) -> str:
     if match is None:
         return text
     year, month, day = (int(group) for group in match.groups())
-    if not 1 <= month <= 12 or not 1 <= day <= 31:
+    if not 1 <= month <= 12 or not 1 <= day <= monthrange(year, month)[1]:
         return text
     return f"{_MONTHS[month - 1]} {day}, {year}"
 
@@ -901,7 +951,7 @@ def _date(value: Any) -> str:
 def _url(value: Any) -> str:
     """A source link. A link that carries a registry id is not shown."""
     url = _one_line(value)
-    if url == "" or " " in url or _REGISTRY_ID.search(url):
+    if not _SAFE_SOURCE_URL.fullmatch(url) or _REGISTRY_ID.search(url):
         return ""
     return url
 
