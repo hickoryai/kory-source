@@ -254,11 +254,25 @@ judge decides them. If scoring fails, the original candidate order applies.
 Each call is recorded as ids, counts, scores and timings; see
 `docs/decision-search.md`.
 
-Keep the runtime index directory private and persistent. The server stores
-the key in an owner-only file at `$MIRA_INDEX_DIR/.jev-key` (default
-`/data/indexes/.jev-key`). Protect this volume and its backups as secrets.
-Replicas must share the directory to see the same setting, even when they
-share a database.
+Migration 032 stores the Jev key in the existing registry database. The
+service derives a wrapping key with HKDF-SHA256 and the fixed
+`kory-source/jev-settings/v1` context. It uses the first configured webhook
+secret in this order: `MIRA_WEBHOOK_SECRET`, `MIRA_FORGEJO_WEBHOOK_SECRET`,
+`MIRA_GITLAB_WEBHOOK_SECRET`. Use a high-entropy webhook secret and keep the
+same value across replicas and releases. Only service processes with that
+secret can unwrap the saved key. Database readers, writers and backups carry
+the authenticated ciphertext. Table writers can still erase or roll back data.
+
+Replicas sharing the database refresh their decrypted in-memory setting every
+15 seconds. A replica that saves an update uses it as soon as it commits.
+If the wrapping secret changes or the stored value fails authentication, Jev
+turns off and the admin sees a prompt to enter the key again. With no webhook
+secret configured, Jev stays off and the dashboard explains what to configure.
+
+At startup the server can import a readable legacy `$MIRA_INDEX_DIR/.jev-key`
+file if the database has no Jev setting and the service can encrypt it. It
+removes the file only after confirming a readable committed setting. A saved
+disable prevents a stale file from enabling Jev again.
 
 ## Upstream sync
 

@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import tempfile
 import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import httpx
 
+from mira.registry import jev_settings
 from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
@@ -55,43 +53,8 @@ class Call:
     scores: dict[str, float] = field(default_factory=dict)
 
 
-def _path() -> Path:
-    return Path(os.environ.get("MIRA_INDEX_DIR", "/data/indexes")) / ".jev-key"
-
-
 def key() -> str:
-    try:
-        return _path().read_text(encoding="ascii").strip()
-    except (OSError, UnicodeError):
-        return ""
-
-
-@contextmanager
-def settings_lock() -> Iterator[None]:
-    """Reject overlapping updates across workers sharing the index volume."""
-    import fcntl
-
-    path = _path().with_suffix(".lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-
-
-def save(value: str) -> None:
-    """Atomic rotation on the private runtime volume. Disable removes the key."""
-    path = _path()
-    if not value:
-        path.unlink(missing_ok=True)
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        try:
-            tmp.write(value.encode("ascii"))
-            tmp.close()
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+    return jev_settings.settings.key()
 
 
 def _post(url: str, *, headers: dict, json: dict, timeout: float) -> httpx.Response:

@@ -6,6 +6,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Jev settings survive restarts and releases.** The registry database stores
+  the key as authenticated ciphertext. Only a service with the configured
+  webhook secret can decrypt it. Replicas pick up changes every 15 seconds.
+  If the wrapping secret changes or the stored key fails authentication, Jev
+  turns off and Settings prompts the admin to enter the key again. Startup
+  can import an existing local key file. Deployments that used ephemeral
+  storage need an admin to enter their key once after the upgrade.
+
 ### Added
 
 - **Every Jev call is recorded, with what it changed.** Kory Source keeps each

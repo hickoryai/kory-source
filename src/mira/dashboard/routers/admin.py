@@ -31,7 +31,7 @@ from mira.dashboard.api import (
     router,
 )
 from mira.index.store import IndexStore
-from mira.registry import jev
+from mira.registry import jev, jev_settings
 from mira.tracing import datadog
 
 
@@ -155,7 +155,7 @@ async def register_forgejo_repo(body: ForgejoRepoRegister, request: Request) -> 
 @router.get("/api/settings/jev")
 def get_jev(request: Request) -> dict:
     _require_admin(request)
-    return {"enabled": bool(jev.key())}
+    return jev_settings.settings.status()
 
 
 @router.put("/api/settings/jev")
@@ -179,17 +179,24 @@ async def set_jev(request: Request) -> dict:
             raise HTTPException(400, "Enter a valid TypeSafe API key.")
         token = value.strip()
     try:
-        with jev.settings_lock():
-            if token:
-                await _validate_jev(token)
-            jev.save(token)
-    except BlockingIOError:
-        raise HTTPException(409, "Another Jev update is in progress.") from None
-    except OSError:
+        if token and not jev_settings.wrapping_available():
+            raise jev_settings.WrappingUnavailable
+        db = await asyncio.to_thread(jev_settings.database)
+        revision = await asyncio.to_thread(jev_settings.revision, db)
+        if token:
+            await _validate_jev(token)
+        await asyncio.to_thread(jev_settings.settings.save, db, token, revision)
+    except jev_settings.WrappingUnavailable:
+        raise HTTPException(503, jev_settings.MISSING_SECRET_MESSAGE) from None
+    except jev_settings.ConcurrentUpdate:
+        raise HTTPException(409, "Another Jev update completed. Reload and try again.") from None
+    except HTTPException:
+        raise
+    except Exception:
         raise HTTPException(
-            500, "Could not update Jev. Check runtime directory permissions."
+            500, "Could not update Jev settings in the registry database."
         ) from None
-    return {"enabled": bool(token)}
+    return jev_settings.settings.status()
 
 
 async def _validate_jev(token: str) -> None:
