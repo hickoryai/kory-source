@@ -2897,6 +2897,30 @@ def test_waiting_review_someone_asked_for_runs_after_a_five_of_five(db: AppDatab
     assert claimed is not None and claimed.id == gate.id
 
 
+def test_gate_replayed_by_an_administrator_runs_after_a_five_of_five(db: AppDatabase) -> None:
+    store = _store(db)
+    failed = _running(store, role="gate")
+    assert store.mark_skipped(failed.id, "review_failed", "invalid output")
+    _post_score(store, 5)
+    replayed, inserted = store.enqueue(
+        platform="github",
+        owner="hickoryai",
+        repo="hickory-ai",
+        pr_number=7,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        role="gate",
+        revive_unposted=True,
+        legacy_gate_request_id=failed.id,
+    )
+    assert inserted
+
+    claimed = _claim(store)
+
+    assert claimed is not None and claimed.id == replayed.id
+
+
 @pytest.mark.parametrize("column, value", [("retry_result_json", "{}"), ("verify_pending_post", 1)])
 def test_finished_review_still_posts_after_a_five_of_five(
     db: AppDatabase, column: str, value: object

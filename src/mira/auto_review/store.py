@@ -905,6 +905,14 @@ class AutoReviewStore:
                     else:
                         cur.execute("DELETE FROM auto_review_requests WHERE id = ?", (prior_id,))
                     inserted = insert_current(verify_pending, seat_retries)
+                    if inserted and legacy_gate_request_id:
+                        # An administrator asked for this run, so a 5/5 on the
+                        # head does not skip it. See ``_skip_if_final``.
+                        cur.execute(
+                            "INSERT INTO review_deliveries (delivery_key, request_id) "
+                            "VALUES (?, ?) ON CONFLICT (delivery_key) DO NOTHING",
+                            (f"legacy-gate:{legacy_gate_request_id}", request_id),
+                        )
                     logger.info(
                         "auto review: queued %s/%s#%s %s %s again after an unposted skip",
                         owner,
