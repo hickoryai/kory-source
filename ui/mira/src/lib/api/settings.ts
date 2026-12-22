@@ -2,7 +2,8 @@ import { fetchJson, putJson } from "./http"
 
 // Model selection, cost estimate, and admin review-config overrides.
 export const settingsApi = {
-  getJev: () => fetchJson<{ enabled: boolean }>("/api/settings/jev"),
+  getJev: () =>
+    fetchJson<{ enabled: boolean; warning?: string }>("/api/settings/jev"),
   saveJev: (key: string | null) =>
     putJson<{ enabled: boolean }>(
       "/api/settings/jev",

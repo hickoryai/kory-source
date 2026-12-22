@@ -8,7 +8,8 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
+from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -18,6 +19,8 @@ from mira.registry import install, jev, jev_settings, mcp
 from mira.registry.db import RegistryDB
 from mira.registry.model import RegistryError
 from tests.server_db import BACKENDS, fresh_database
+
+pytestmark = pytest.mark.usefixtures("jev_wrapping_secret")
 
 
 @pytest.fixture(params=BACKENDS)
@@ -100,7 +103,7 @@ def test_legacy_file_survives_failed_write_and_failed_commit_confirmation(
             patch.setattr(db, "execute", fail)
             assert not jev_settings.load(initialize=True)
         assert legacy.exists() and not settings.key()
-        assert jev_settings.revision(db) == 0
+        assert jev_settings.revision(db) is None
 
         read = jev_settings._read
 
@@ -126,7 +129,7 @@ def test_fresh_process_reads_shared_settings_with_empty_index_dir(connect, tmp_p
     open_db, location = connect
     first = open_db()
     writer = jev_settings.Settings()
-    writer.save(first, "saved-example", 0)
+    writer.save(first, "saved-example", None)
     empty_index = tmp_path / "empty-index"
     empty_index.mkdir()
     subprocess.run(
@@ -157,7 +160,7 @@ async def test_polling_keeps_previous_value_on_failure_and_invalidates_cursors(
     open_db, _ = connect
     writer_db, reader_db = open_db(), open_db()
     writer, replica = jev_settings.Settings(), jev_settings.Settings()
-    writer.save(writer_db, "first-example", 0)
+    writer.save(writer_db, "first-example", None)
     replica.refresh(reader_db)
     monkeypatch.setattr(jev_settings, "settings", replica)
     monkeypatch.setattr(jev_settings, "REFRESH_SECONDS", 0)
@@ -201,7 +204,7 @@ def test_stale_inflight_refresh_cannot_undo_a_committed_save(connect, monkeypatc
     open_db, _ = connect
     writer_db, reader_db = open_db(), open_db()
     settings = jev_settings.Settings()
-    settings.save(writer_db, "first-example", 0)
+    settings.save(writer_db, "first-example", None)
     read = jev_settings._read
     started, release = threading.Event(), threading.Event()
 
@@ -212,12 +215,112 @@ def test_stale_inflight_refresh_cannot_undo_a_committed_save(connect, monkeypatc
         return snapshot
 
     monkeypatch.setattr(jev_settings, "_read", delayed)
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         refresh = pool.submit(settings.refresh, reader_db)
         try:
             assert started.wait(5)
-            settings.save(writer_db, "second-example", 1)
+            save = pool.submit(settings.save, writer_db, "second-example", 1)
+            assert settings.key() == "first-example"
         finally:
             release.set()
         refresh.result(timeout=5)
+        save.result(timeout=5)
     assert settings.key() == "second-example"
+
+
+@contextmanager
+def _table_writer(db):
+    with db.transaction():
+        if not db.postgres:
+            yield db
+            return
+        role = f"jev_test_{uuid4().hex}"
+        db.execute(f"CREATE ROLE {role}")
+        db.execute(f"GRANT SELECT, UPDATE ON registry_jev_settings TO {role}")
+        db.execute(f"SET LOCAL ROLE {role}")
+        yield db
+        db.execute("RESET ROLE")
+        db.execute(f"REVOKE ALL ON registry_jev_settings FROM {role}")
+        db.execute(f"DROP ROLE {role}")
+
+
+@pytest.mark.parametrize("alter", ["plaintext", "ciphertext", "revision", "null"])
+def test_table_writer_cannot_replace_a_key(connect, caplog, alter):
+    open_db, _ = connect
+    service, writer = open_db(), open_db()
+    settings = jev_settings.Settings()
+    settings.save(service, "owner-example", None)
+    with _table_writer(writer):
+        [(stored,)] = writer.execute(
+            "SELECT encrypted_token FROM registry_jev_settings WHERE id = 1"
+        )
+        assert stored.startswith("v1:") and "owner-example" not in stored
+        if alter == "revision":
+            writer.execute("UPDATE registry_jev_settings SET revision = 2 WHERE id = 1")
+        else:
+            replacement = {
+                "plaintext": "forged-example",
+                "ciphertext": stored[:3] + ("A" if stored[3] != "A" else "B") + stored[4:],
+                "null": None,
+            }[alter]
+            writer.execute(
+                "UPDATE registry_jev_settings SET encrypted_token = ? WHERE id = 1", (replacement,)
+            )
+    settings.refresh(service)
+    settings.refresh(service)
+    assert not settings.key()
+    assert "enter the typesafe api key again" in str(settings.status()["warning"]).lower()
+    assert caplog.text.count("Could not decrypt the saved Jev key.") == 1
+    assert all(
+        value not in caplog.text + str(settings.status())
+        for value in (stored, "owner-example", "forged-example", "synthetic-jev-wrapper")
+    )
+
+    settings.save(service, "replacement-example", jev_settings.revision(service))
+    settings.refresh(service)
+    assert settings.key() == "replacement-example"
+    assert settings.status() == {"enabled": True}
+
+
+def test_changed_runtime_secret_disables_jev_and_preserves_a_legacy_file(
+    connect, tmp_path, monkeypatch, caplog
+):
+    open_db, _ = connect
+    writer_db, reader_db = open_db(), open_db()
+    settings = jev_settings.Settings()
+    settings.save(writer_db, "original-example", None)
+    legacy = tmp_path / ".jev-key"
+    legacy.write_text("legacy-example", encoding="ascii")
+    monkeypatch.setenv("MIRA_WEBHOOK_SECRET", "synthetic-rotated-wrapper")
+
+    replica = jev_settings.Settings()
+    replica.initialize(reader_db, legacy)
+    replica.refresh(reader_db)
+    settings.refresh(writer_db)
+    for instance in (replica, settings):
+        assert not instance.key()
+        assert "enter the typesafe api key again" in str(instance.status()["warning"]).lower()
+    assert legacy.exists()
+    assert "synthetic-rotated-wrapper" not in caplog.text
+    assert jev_settings.revision(reader_db) == 1
+
+
+def test_no_service_secret_preserves_the_legacy_file_and_cannot_store_plaintext(
+    connect, tmp_path, monkeypatch
+):
+    open_db, _ = connect
+    db = open_db()
+    legacy = tmp_path / ".jev-key"
+    legacy.write_text("legacy-example", encoding="ascii")
+    monkeypatch.delenv("MIRA_WEBHOOK_SECRET")
+
+    settings = jev_settings.Settings()
+    settings.initialize(db, legacy)
+    assert legacy.exists()
+    assert settings.status() == {
+        "enabled": False,
+        "warning": jev_settings.MISSING_SECRET_MESSAGE,
+    }
+    with pytest.raises(jev_settings.WrappingUnavailable):
+        settings.save(db, "new-example", None)
+    assert jev_settings.revision(db) is None

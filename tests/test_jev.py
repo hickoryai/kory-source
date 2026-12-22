@@ -12,6 +12,8 @@ from mira.dashboard.api import router
 from mira.registry import jev, jev_settings
 from mira.registry.db import RegistryDB
 
+pytestmark = pytest.mark.usefixtures("jev_wrapping_secret")
+
 
 @pytest.fixture
 def provider(monkeypatch):
@@ -80,7 +82,7 @@ def test_jev_settings_require_an_admin(provider, settings_db, admin_client):
     assert admin_client.get(path, headers=headers).status_code == 403
     assert admin_client.put(path, headers=headers, json={"enabled": False}).status_code == 403
     assert not provider
-    assert jev_settings.revision(settings_db) == 0
+    assert jev_settings.revision(settings_db) is None
 
 
 def test_rotation_loses_to_a_disable_committed_during_validation(
@@ -88,7 +90,7 @@ def test_rotation_loses_to_a_disable_committed_during_validation(
 ):
     from mira.dashboard.routers import admin
 
-    jev_settings.settings.save(settings_db, "previous", 0)
+    jev_settings.settings.save(settings_db, "previous", None)
     other_instance = jev_settings.Settings()
 
     async def validate(token):
@@ -106,7 +108,7 @@ def test_rotation_loses_to_a_disable_committed_during_validation(
 def test_failed_admin_save_keeps_previous_setting(
     provider, monkeypatch, settings_db, admin_client, caplog
 ):
-    jev_settings.settings.save(settings_db, "previous", 0)
+    jev_settings.settings.save(settings_db, "previous", None)
 
     def fail(sql, params):
         raise RuntimeError("Sensitive parameter: synthetic-new-key")
@@ -208,3 +210,31 @@ def test_the_screen_repr_omits_the_key():
         request=("secret-example", "", "", [], 0), ranked=[], remainder=0, pool={}, counted=set()
     )
     assert "secret-example" not in repr(screen)
+
+
+def test_admin_get_explains_unreadable_key_and_allows_replacement(
+    provider, settings_db, admin_client, monkeypatch
+):
+    path = "/api/settings/jev"
+    assert admin_client.put(path, json={"enabled": True, "api_key": "previous"}).is_success
+    monkeypatch.setenv("MIRA_WEBHOOK_SECRET", "rotated-example")
+    jev_settings.settings.refresh(settings_db)
+    response = admin_client.get(path)
+    assert response.status_code == 200
+    assert response.json()["enabled"] is False
+    assert "enter the typesafe api key again" in response.json()["warning"].lower()
+    assert "previous" not in response.text and "rotated-example" not in response.text
+    assert admin_client.put(path, json={"enabled": True, "api_key": "replacement"}).is_success
+    assert admin_client.get(path).json() == {"enabled": True}
+
+
+def test_admin_cannot_enable_without_a_wrapping_secret(
+    provider, settings_db, admin_client, monkeypatch
+):
+    monkeypatch.delenv("MIRA_WEBHOOK_SECRET")
+    path = "/api/settings/jev"
+    denied = admin_client.put(path, json={"enabled": True, "api_key": "unused-example"})
+    assert denied.status_code == 503
+    assert admin_client.get(path).json()["warning"] == jev_settings.MISSING_SECRET_MESSAGE
+    assert not provider
+    assert jev_settings.revision(settings_db) is None

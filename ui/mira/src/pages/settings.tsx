@@ -583,11 +583,15 @@ function JevSettings() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
+  const [warning, setWarning] = useState("")
 
   useEffect(() => {
     api
       .getJev()
-      .then(({ enabled }) => setEnabled(enabled))
+      .then(({ enabled, warning }) => {
+        setEnabled(enabled)
+        setWarning(warning ?? "")
+      })
       .catch(() => setError("Could not load Jev settings. Check admin access."))
   }, [])
 
@@ -599,6 +603,7 @@ function JevSettings() {
       const result = await api.saveJev(value)
       setEnabled(result.enabled)
       setKey("")
+      setWarning("")
       setNotice(
         result.enabled
           ? "Key verified and saved."
@@ -611,9 +616,11 @@ function JevSettings() {
       } else if (message.startsWith("API error 409:")) {
         setError("Another Jev update is in progress. Try again shortly.")
       } else if (message.startsWith("API error 500:")) {
-        setError("Check write permissions on the server’s index directory.")
+        setError("Could not save Jev settings in the registry database.")
       } else if (message.startsWith("API error 502:")) {
         setError("Could not verify the key with TypeSafe. Try again later.")
+      } else if (message.startsWith("API error 503:")) {
+        setError("Configure a server webhook secret, then enter the TypeSafe API key.")
       } else {
         setError("Could not save Jev settings. Check admin access and retry.")
       }
@@ -639,6 +646,11 @@ function JevSettings() {
             <p className="text-sm font-medium">
               Jev is {enabled ? "on" : "off"}
             </p>
+            {warning && (
+              <p className="text-sm text-destructive" role="alert">
+                {warning}
+              </p>
+            )}
             <label htmlFor="jev-key" className="text-sm">
               {enabled ? "Replace TypeSafe API key" : "TypeSafe API key"}
             </label>

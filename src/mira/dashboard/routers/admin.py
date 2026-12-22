@@ -155,7 +155,7 @@ async def register_forgejo_repo(body: ForgejoRepoRegister, request: Request) -> 
 @router.get("/api/settings/jev")
 def get_jev(request: Request) -> dict:
     _require_admin(request)
-    return {"enabled": bool(jev.key())}
+    return jev_settings.settings.status()
 
 
 @router.put("/api/settings/jev")
@@ -179,11 +179,15 @@ async def set_jev(request: Request) -> dict:
             raise HTTPException(400, "Enter a valid TypeSafe API key.")
         token = value.strip()
     try:
+        if token and not jev_settings.wrapping_available():
+            raise jev_settings.WrappingUnavailable
         db = await asyncio.to_thread(jev_settings.database)
         revision = await asyncio.to_thread(jev_settings.revision, db)
         if token:
             await _validate_jev(token)
         await asyncio.to_thread(jev_settings.settings.save, db, token, revision)
+    except jev_settings.WrappingUnavailable:
+        raise HTTPException(503, jev_settings.MISSING_SECRET_MESSAGE) from None
     except jev_settings.ConcurrentUpdate:
         raise HTTPException(409, "Another Jev update completed. Reload and try again.") from None
     except HTTPException:

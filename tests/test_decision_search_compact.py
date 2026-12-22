@@ -564,6 +564,7 @@ def _jev_scores(calls, promote: str):
     return post
 
 
+@pytest.mark.usefixtures("jev_wrapping_secret")
 def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(reg, client, monkeypatch):
     import base64
     from threading import BoundedSemaphore
@@ -586,7 +587,7 @@ def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(reg, cl
 
     monkeypatch.setattr(jev, "_post", score)
     settings = jev_settings.Settings()
-    settings.save(reg.db, "example", 0)
+    settings.save(reg.db, "example", None)
     monkeypatch.setattr(jev_settings, "settings", settings)
     run = RegistryDB._run
 

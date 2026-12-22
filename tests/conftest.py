@@ -43,6 +43,14 @@ def _fresh_deprecation_warnings() -> None:
 
 
 @pytest.fixture
+def jev_wrapping_secret(monkeypatch):
+    """Use an isolated runtime secret for tests of Jev persistence."""
+    monkeypatch.setenv("MIRA_WEBHOOK_SECRET", "synthetic-jev-wrapper")
+    monkeypatch.delenv("MIRA_FORGEJO_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("MIRA_GITLAB_WEBHOOK_SECRET", raising=False)
+
+
+@pytest.fixture
 def clean_decision_review(monkeypatch: pytest.MonkeyPatch) -> None:
     """Supply a completed decision pass to tests of the other review stages."""
 
