@@ -188,6 +188,12 @@ it("shows the author and link of a PR on its first review", async () => {
   expect(document.querySelector('a[href="https://git.example/pr/4"]')).toBeTruthy()
 })
 
+it("does not call a finished PR without a review waiting", async () => {
+  renderActivity([], [queuePR(5, "Completed")])
+  fireEvent.click((await screen.findByText("Completed")).closest("tr")!)
+  expect(screen.getByText("No completed reviews yet.")).toBeTruthy()
+})
+
 it.each([
   ["In-Flight", ["#1"]],
   ["Waiting", ["#2"]],

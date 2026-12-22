@@ -603,19 +603,29 @@ class AutoReviewStore:
 
     def record_pull(self, key: ReviewPRKey, *, url: str, author: str, avatar_url: str) -> None:
         """Keep who opened a pull request and its link, so Activity can show them
-        before the first review finishes."""
+        before the first review finishes.
+
+        A blank value keeps the one already saved. These details are only
+        shown to people, so a failed write is logged and never raised: it must
+        not stop a review or the wake that starts one.
+        """
         if not url and not author:
             return
-        with self._cursor() as cur:
-            cur.execute(
-                "INSERT INTO auto_review_pulls "
-                "(platform, owner, repo, pr_number, url, author, author_avatar_url) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT (platform, owner, repo, pr_number) DO UPDATE SET "
-                "url = excluded.url, author = excluded.author, "
-                "author_avatar_url = excluded.author_avatar_url",
-                (*key, url, author, avatar_url),
-            )
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    "INSERT INTO auto_review_pulls "
+                    "(platform, owner, repo, pr_number, url, author, author_avatar_url) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT (platform, owner, repo, pr_number) DO UPDATE SET "
+                    "url = COALESCE(NULLIF(excluded.url, ''), auto_review_pulls.url), "
+                    "author = COALESCE(NULLIF(excluded.author, ''), auto_review_pulls.author), "
+                    "author_avatar_url = COALESCE(NULLIF(excluded.author_avatar_url, ''), "
+                    "auto_review_pulls.author_avatar_url)",
+                    (*key, url, author, avatar_url),
+                )
+        except Exception:
+            logger.exception("auto review: pull request details not saved for %s/%s/%s#%s", *key)
 
     def queue_activity(self, keys: list[ReviewPRKey]) -> dict[ReviewPRKey, QueueActivity]:
         """Summarize all known rounds for the requested PRs using the unique key prefix."""

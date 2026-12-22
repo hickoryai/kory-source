@@ -938,7 +938,9 @@ export function ActivityPage() {
                 {selected.reviewCount === 0
                   ? selected.status === "In-Flight"
                     ? "First review in progress. Findings appear here when it finishes."
-                    : "Waiting for its first review."
+                    : selected.status === "Waiting"
+                      ? "Waiting for its first review."
+                      : "No completed reviews yet."
                   : detailLoading ? "Loading timeline…" : "No timeline recorded."}
               </p>
             )}
