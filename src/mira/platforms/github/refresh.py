@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 
@@ -35,7 +36,17 @@ async def run_worker(fn, *args, pool=_inventory):
     def run():
         return asyncio.run(fn(*args))
 
-    return await asyncio.get_running_loop().run_in_executor(pool, copy_context().run, run)
+    work = asyncio.get_running_loop().run_in_executor(pool, copy_context().run, run)
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        # Cancellation cannot interrupt a transaction in another thread. Join
+        # the worker before its caller can close the resources it is using.
+        try:
+            await work
+        except Exception:
+            logger.exception("GitHub worker failed during shutdown")
+        raise
 
 
 async def sync_installations(auth, backfill):
@@ -157,17 +168,32 @@ async def discover(auth, scheduled):
         _write(execute, _LEASE, lease)
         generation = _read(execute, _GENERATION)
     batches = {}
+    unresolved = set()
     for installation in await auth.list_installations():
         inst = int(installation["id"])
-        if inst <= 0 or inst in batches:
+        if inst <= 0 or inst in batches or inst in unresolved:
             raise ValueError("Invalid GitHub installation inventory")
-        batches[inst] = await auth.list_installation_repos(inst)
+        try:
+            batches[inst] = await auth.list_installation_repos(inst)
+        except Exception:
+            unresolved.add(inst)
+            logger.warning("Incomplete GitHub inventory for installation %d", inst, exc_info=True)
     rules = _rules()
     removed = 0
     with db.repository_transaction() as execute:
         if _read(execute, _LEASE) != str(lease) or _read(execute, _GENERATION) != generation:
             raise RuntimeError("Installation changed during discovery, retry sync")
         actual, existing = _register(execute, db, batches, rules)
+        if unresolved:
+            # Accept positive information only. A failed listing cannot prove
+            # that a repository disappeared or an installation was removed.
+            previous = set(json.loads(_read(execute, "github_known_installations")) or [])
+            _write(
+                execute,
+                "github_known_installations",
+                json.dumps(sorted(previous | batches.keys() | unresolved)),
+            )
+            return {"synced": len(actual), "removed": 0, "installations_reachable": True}
         pending = {
             row[0] for row in execute("SELECT installation_id FROM pending_uninstalls").fetchall()
         }
@@ -221,10 +247,13 @@ async def drain(auth):
                 return
             owner, repo, wanted, branch, inst = row
             lease = now + 300
-            execute(
-                "UPDATE github_file_counts SET lease_until=? WHERE owner=? AND repo=?",
-                (lease, owner, repo),
+            claimed = execute(
+                "UPDATE github_file_counts SET lease_until=? WHERE owner=? AND repo=? "
+                "AND wanted=? AND completed<>wanted AND lease_until<=?",
+                (lease, owner, repo, wanted, now),
             )
+            if claimed.rowcount != 1:
+                continue
         await _count_files_for_repos(
             auth,
             inst,
@@ -245,10 +274,13 @@ def finish_count(db, owner, repo, count, claim):
             "UPDATE github_file_counts SET lease_until=0 WHERE owner=? AND repo=?", (owner, repo)
         )
         if row[0] == wanted:
-            execute(
-                "UPDATE repos SET file_count_estimate=? WHERE platform='github' AND owner=? AND repo=?",
-                (count, owner, repo),
-            )
+            # Terminal truncation completes this fingerprint without publishing
+            # a partial estimate. A push or rule change creates new work.
+            if count is not None:
+                execute(
+                    "UPDATE repos SET file_count_estimate=? WHERE platform='github' AND owner=? AND repo=?",
+                    (count, owner, repo),
+                )
             execute(
                 "UPDATE github_file_counts SET completed=? WHERE owner=? AND repo=?",
                 (wanted, owner, repo),
@@ -309,3 +341,57 @@ def _pending_uninstall(db, execute, inst, account):
         f"VALUES (?, ?, {timestamp}) ON CONFLICT(installation_id) DO NOTHING",
         params,
     )
+
+
+def remember_push(payload: dict) -> str | None:
+    """Record each delivery separately so a later success cannot clear a failed push."""
+    repository = payload.get("repository") or {}
+    owner = (repository.get("owner") or {}).get("login")
+    repo = repository.get("name")
+    if not owner or not repo:
+        return None
+    push_id = uuid.uuid4().hex
+    with _get_app_db().repository_transaction() as execute:
+        row = execute(
+            "SELECT status, index_mode FROM repos WHERE platform='github' AND owner=? AND repo=?",
+            (owner, repo),
+        ).fetchone()
+        if not row or row[0] not in ("ready", "indexing") or row[1] == "none":
+            return None
+        execute(
+            "INSERT INTO github_pending_pushes (push_id, owner, repo, pushed_ref, queued_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (push_id, owner, repo, payload.get("ref") or "", time.time()),
+        )
+    return push_id
+
+
+def complete_push(push_id: str) -> None:
+    with _get_app_db().repository_transaction() as execute:
+        execute("DELETE FROM github_pending_pushes WHERE push_id=?", (push_id,))
+
+
+def recover_pushes(db) -> None:
+    """Transfer interrupted pushes to the durable initial-index queue atomically.
+
+    Rebuild the current default branch once, even if several pushes were lost.
+    Never revive work invalidated by a disable or pending uninstall.
+    """
+    with db.repository_transaction() as execute:
+        rows = execute(
+            "SELECT push_id, owner, repo, queued_at FROM github_pending_pushes"
+        ).fetchall()
+        for push_id, owner, repo, queued_at in rows:
+            control = execute(
+                "SELECT enabled, changed_at FROM repository_controls "
+                "WHERE platform='github' AND owner=? AND repo=?",
+                (owner.lower(), repo.lower()),
+            ).fetchone()
+            if not control or (control[0] and control[1] <= queued_at):
+                execute(
+                    "UPDATE repos SET status='pending' WHERE platform='github' AND owner=? AND repo=? "
+                    "AND status='ready' AND index_mode<>'none' AND installation_id NOT IN "
+                    "(SELECT installation_id FROM pending_uninstalls)",
+                    (owner, repo),
+                )
+            execute("DELETE FROM github_pending_pushes WHERE push_id=?", (push_id,))

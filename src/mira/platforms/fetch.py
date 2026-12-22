@@ -22,6 +22,10 @@ from mira.platforms import profiles
 logger = logging.getLogger(__name__)
 
 
+class IncompleteTreeError(Exception):
+    """Even a single directory exceeded the GitHub tree limit."""
+
+
 class EmptyRepoError(Exception):
     """Raised when a repo has no commits/files to index (not a failure)."""
 
@@ -136,9 +140,28 @@ class GitHubRepoFetcher:
                 raise EmptyRepoError(owner, repo)
             resp.raise_for_status()
             data = resp.json()
-        if data.get("truncated"):
-            raise ValueError("Incomplete GitHub tree")
-        return [item["path"] for item in data["tree"] if item.get("type") == "blob"]
+            if not data.get("truncated"):
+                return [item["path"] for item in data["tree"] if item.get("type") == "blob"]
+
+            # GitHub caps recursive responses. Discard the partial result and
+            # walk immutable tree SHAs so concurrent pushes cannot mix revisions.
+            root = f"{self._api}/repos/{owner}/{repo}/git/trees/"
+            pending = [("", data.get("sha") or branch)]
+            paths: list[str] = []
+            while pending:
+                prefix, sha = pending.pop()
+                page = await client.get(root + sha, headers=self._headers(), timeout=30)
+                page.raise_for_status()
+                directory = page.json()
+                if directory.get("truncated"):
+                    raise IncompleteTreeError("GitHub truncated a non-recursive tree")
+                for item in directory["tree"]:
+                    path = prefix + item["path"]
+                    if item["type"] == "blob":
+                        paths.append(path)
+                    elif item["type"] == "tree":
+                        pending.append((path + "/", item["sha"]))
+            return sorted(paths)
 
     async def file_content(
         self, owner: str, repo: str, path: str, ref: str, semaphore=None

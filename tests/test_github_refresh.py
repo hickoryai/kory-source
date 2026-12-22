@@ -79,18 +79,24 @@ async def test_periodic_recovery_and_restart(db, auth, monkeypatch):
 @pytest.mark.asyncio
 async def test_incomplete_snapshot_never_prunes_and_uninstall_survives(db, auth):
     db.register_repo("example", "old", 1)
+    db.register_repo("other", "untouched", 2)
+    db.set_repo_visibility("other", "untouched", False)
     auth.list_installations.return_value.append({"id": 2})
     auth.list_installation_repos.side_effect = [
         auth.list_installation_repos.return_value,
         OSError(),
     ]
-    with pytest.raises(OSError):
-        await refresh.discover(auth, False)
+    result = await refresh.discover(auth, False)
+    assert result["removed"] == 0
     assert db.get_repo("example", "old")
-    assert not db.get_repo("example", "code")
+    assert db.get_repo("example", "code")
+    assert not db.get_repo("other", "untouched").private
+    assert not db.list_pending_uninstalls()
     await refresh.remove_event(1, "example", [])
-    auth.list_installations.return_value.pop()
-    auth.list_installation_repos.side_effect = None
+    auth.list_installation_repos.side_effect = [
+        auth.list_installation_repos.return_value,
+        [{"full_name": "other/untouched", "private": False}],
+    ]
     await refresh.discover(auth, False)
     assert db.get_repo("example", "old").private
     assert db.list_pending_uninstalls() == [(1, "example")]
@@ -225,7 +231,7 @@ async def test_periodic_check_recovers_missed_uninstall_only_once(db, auth, monk
         patch.object(
             refresh,
             "asyncio",
-            MagicMock(sleep=advance, get_running_loop=asyncio.get_running_loop, run=asyncio.run),
+            MagicMock(wraps=asyncio, sleep=advance, CancelledError=asyncio.CancelledError),
         ),
         pytest.raises(asyncio.CancelledError),
     ):
@@ -316,3 +322,124 @@ async def test_push_returns_while_initial_index_occupies_worker(auth, monkeypatc
         release.set()
         await asyncio.gather(job, *webhook._INDEX_TASKS)
     push.assert_awaited_once_with({}, auth)
+
+
+@pytest.mark.asyncio
+async def test_failed_push_survives_another_push_and_restarts_without_new_delivery(
+    db, auth, monkeypatch
+):
+    db.register_repo("example", "code", 1)
+    db.set_repo_status("example", "code", "ready")
+    payload = {
+        "repository": {"owner": {"login": "example"}, "name": "code"},
+        "ref": "refs/heads/trunk",
+        "installation": {"id": 1},
+    }
+
+    def pending():
+        with db.repository_transaction() as execute:
+            return execute("SELECT owner, repo, pushed_ref FROM github_pending_pushes").fetchall()
+
+    mock = AsyncMock(side_effect=[RuntimeError("worker failed"), None])
+    monkeypatch.setattr(webhook, "_push_index", mock)
+    await webhook.handle_push_index(payload, auth, "bot")
+    assert pending() == [("example", "code", "refs/heads/trunk")]
+    with pytest.raises(RuntimeError, match="worker failed"):
+        await asyncio.gather(*webhook._INDEX_TASKS)
+    await webhook.handle_push_index(payload, auth, "bot")
+    await asyncio.gather(*webhook._INDEX_TASKS)
+    assert pending() == [("example", "code", "refs/heads/trunk")]
+    enqueue = MagicMock()
+    monkeypatch.setattr(webhook, "_queue_initial_index", enqueue)
+    monkeypatch.setattr(refresh, "wake_counts", MagicMock())
+    await webhook.backfill_missing_indexes(auth)
+    assert not pending()
+    assert db.get_repo("example", "code").status == "pending"
+    enqueue.assert_called_once_with(None)
+
+
+def test_push_recovery_preserves_disable_and_uninstall(db):
+    from mira.core.repository_control import RepositoryKey
+
+    for repo in ["disabled", "uninstalled"]:
+        db.register_repo("example", repo, 1 if repo == "disabled" else 2)
+        db.set_repo_status("example", repo, "ready")
+        assert refresh.remember_push(
+            {"repository": {"owner": {"login": "example"}, "name": repo}, "ref": "refs/heads/trunk"}
+        )
+    with db.repository_transaction() as execute:
+        db.write_repository_control(
+            execute, RepositoryKey("github", "example", "disabled"), False, 1
+        )
+    db.add_pending_uninstall(2, "example")
+    refresh.recover_pushes(db)
+    assert db.get_repo("example", "disabled").status == "ready"
+    assert db.get_repo("example", "uninstalled").status == "ready"
+
+
+@pytest.mark.asyncio
+async def test_truncated_tree_walks_complete_snapshot(monkeypatch):
+    from mira.platforms.fetch import GitHubRepoFetcher
+
+    pages = [
+        {"truncated": True, "sha": "root", "tree": [{"type": "blob", "path": "partial.py"}]},
+        {
+            "tree": [
+                {"type": "blob", "path": "a.py"},
+                {"type": "tree", "path": "src", "sha": "child"},
+            ]
+        },
+        {"tree": [{"type": "blob", "path": "b.py"}]},
+    ]
+
+    async def get(client, url, **kwargs):
+        assert url.rsplit("/", 1)[1] == ["child", "root", "main?recursive=1"][len(pages) - 1]
+        return httpx.Response(200, request=httpx.Request("GET", url), json=pages.pop(0))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    assert await GitHubRepoFetcher("unused").repo_tree("example", "code", "main") == [
+        "a.py",
+        "src/b.py",
+    ]
+    assert not pages
+
+
+@pytest.mark.asyncio
+async def test_truncated_directory_keeps_estimate_until_a_new_push(db, auth, monkeypatch):
+    from mira.platforms.fetch import IncompleteTreeError
+
+    fetcher = AsyncMock()
+    fetcher.repo_tree.side_effect = [IncompleteTreeError(), ["new.py"]]
+    monkeypatch.setattr(webhook, "make_fetcher", lambda *a: fetcher)
+    await refresh.discover(auth, False)
+    db.set_repo_file_count("example", "code", 12)
+    await refresh.drain(auth)
+    await refresh.drain(auth)
+    assert fetcher.repo_tree.await_count == 1
+    assert db.get_repo("example", "code").file_count_estimate == 12
+    auth.list_installation_repos.return_value[0]["pushed_at"] = "later"
+    await refresh.discover(auth, False)
+    await refresh.drain(auth)
+    assert db.get_repo("example", "code").file_count_estimate == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_joins_active_worker():
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    async def job():
+        started.set()
+        assert release.wait(5)
+        finished.set()
+
+    task = asyncio.create_task(refresh.run_worker(job))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()

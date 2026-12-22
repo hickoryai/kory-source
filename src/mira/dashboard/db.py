@@ -31,6 +31,13 @@ _RULE_SOURCE_NUMBERS = frozenset(
 )
 
 _REPOSITORY_CONTROLS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS github_pending_pushes (
+    push_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    pushed_ref TEXT NOT NULL,
+    queued_at DOUBLE PRECISION NOT NULL
+);
 CREATE TABLE IF NOT EXISTS github_file_counts (
     owner TEXT NOT NULL,
     repo TEXT NOT NULL,
@@ -1506,6 +1513,7 @@ class AppDatabase:
         for platform, owner, repo in rows:
             if platform == "github":
                 execute("DELETE FROM github_file_counts WHERE owner=? AND repo=?", (owner, repo))
+                execute("DELETE FROM github_pending_pushes WHERE owner=? AND repo=?", (owner, repo))
             key = RepositoryKey(platform, owner, repo)
             execute(
                 "INSERT INTO repository_controls (platform, owner, repo) VALUES (?, ?, ?) "

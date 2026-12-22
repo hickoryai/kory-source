@@ -21,7 +21,7 @@ from mira.index.indexer import indexable_paths
 from mira.index.store import IndexStore
 from mira.models import PRInfo
 from mira.platforms.command_policy import is_command_allowed
-from mira.platforms.fetch import make_fetcher
+from mira.platforms.fetch import IncompleteTreeError, make_fetcher
 from mira.platforms.github import refresh
 from mira.platforms.github.auth import GitHubAppAuth
 from mira.platforms.handlers import (
@@ -1169,6 +1169,12 @@ async def _count_files_for_repos(
             else:
                 app_db.set_repo_file_count(owner, repo, count)
             logger.info("Counted %d indexable files in %s", count, full_name)
+        except IncompleteTreeError:
+            if claim := repo_info.get("_claim"):
+                refresh.finish_count(app_db, owner, repo, None, claim)
+            logger.warning(
+                "Cannot count truncated directory in %s until the tree changes", full_name
+            )
         except Exception as exc:
             logger.warning("Failed to count files for %s: %s", full_name, exc)
 
@@ -1316,9 +1322,14 @@ async def handle_push_index(
     If the push touches more than _INCREMENTAL_FILE_CAP files (e.g. a large
     rebase), queues a full re-index instead of inline incremental updates.
     """
-    task = asyncio.create_task(
-        refresh.run_worker(_push_index, payload, app_auth, pool=refresh.index_worker)
-    )
+    push_id = await asyncio.to_thread(refresh.remember_push, payload)
+
+    async def run():
+        await _push_index(payload, app_auth)
+        if push_id:
+            refresh.complete_push(push_id)
+
+    task = asyncio.create_task(refresh.run_worker(run, pool=refresh.index_worker))
     _INDEX_TASKS.add(task)
     task.add_done_callback(_index_finished)
 
@@ -1330,54 +1341,51 @@ async def _push_index(payload, app_auth):
         return
     installation_id: int = payload.get("installation", {}).get("id", 0)
 
-    try:
-        token = await app_auth.get_installation_token(installation_id)
+    token = await app_auth.get_installation_token(installation_id)
 
-        owner = payload["repository"]["owner"]["login"]
-        repo_name = payload["repository"]["name"]
-        default_branch = payload.get("repository", {}).get("default_branch", "main")
+    owner = payload["repository"]["owner"]["login"]
+    repo_name = payload["repository"]["name"]
+    default_branch = payload.get("repository", {}).get("default_branch", "main")
 
-        # Record commit contributions first — independent of index status, so
-        # contributor analytics covers repos that aren't indexed for review.
-        _record_push_commits(payload)
+    # Record commit contributions first — independent of index status, so
+    # contributor analytics covers repos that aren't indexed for review.
+    _record_push_commits(payload)
 
-        # Check repo status — only re-index repos that are already indexed
-        app_db = _get_app_db()
-        repo_record = app_db.get_repo(owner, repo_name)
-        if not repo_record or repo_record.status not in ("ready", "indexing"):
-            logger.debug(
-                "Push to %s/%s skipped — repo status is %s",
-                owner,
-                repo_name,
-                repo_record.status if repo_record else "not registered",
-            )
-            return
-
-        # Extract changed and removed paths from commits
-        changed_paths: set[str] = set()
-        removed_paths: set[str] = set()
-        for commit in payload.get("commits", []):
-            changed_paths.update(commit.get("added", []))
-            changed_paths.update(commit.get("modified", []))
-            removed_paths.update(commit.get("removed", []))
-
-        # Files that were removed shouldn't be re-indexed
-        changed_paths -= removed_paths
-
-        if not changed_paths and not removed_paths:
-            logger.debug("Push to %s/%s had no file changes", owner, repo_name)
-            return
-
-        await run_incremental_index(
+    # Check repo status — only re-index repos that are already indexed
+    app_db = _get_app_db()
+    repo_record = app_db.get_repo(owner, repo_name)
+    if not repo_record or repo_record.status not in ("ready", "indexing"):
+        logger.debug(
+            "Push to %s/%s skipped — repo status is %s",
             owner,
             repo_name,
-            make_fetcher("github", token),
-            list(changed_paths),
-            list(removed_paths),
-            default_branch,
+            repo_record.status if repo_record else "not registered",
         )
-    except Exception:
-        logger.exception("Error handling push indexing")
+        return
+
+    # Extract changed and removed paths from commits
+    changed_paths: set[str] = set()
+    removed_paths: set[str] = set()
+    for commit in payload.get("commits", []):
+        changed_paths.update(commit.get("added", []))
+        changed_paths.update(commit.get("modified", []))
+        removed_paths.update(commit.get("removed", []))
+
+    # Files that were removed shouldn't be re-indexed
+    changed_paths -= removed_paths
+
+    if not changed_paths and not removed_paths:
+        logger.debug("Push to %s/%s had no file changes", owner, repo_name)
+        return
+
+    await run_incremental_index(
+        owner,
+        repo_name,
+        make_fetcher("github", token),
+        list(changed_paths),
+        list(removed_paths),
+        default_branch,
+    )
 
 
 def _index_is_populated(owner: str, repo: str) -> bool:
@@ -1431,6 +1439,7 @@ async def backfill_missing_indexes(app_auth: GitHubAppAuth, *, startup: bool = T
             # interval still has to heal interrupted indexes and queue pending work.
             if startup:
                 _reconcile_repo_statuses(db)
+                refresh.recover_pushes(db)
             result = await refresh.discover(app_auth, scheduled=True)
             if result is None and not startup:
                 return None
