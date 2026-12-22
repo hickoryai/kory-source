@@ -264,7 +264,7 @@ async def test_complete_agentic_without_tools_does_not_call_the_relay():
 # ------------------------------------------------- JSON tool-call adapter (HAI-12817)
 
 
-def _scripted(replies: list[str], model: str = "claude@x/opus"):
+def _scripted(replies: list[str], model: str = "claude@x/claude-opus-8-2"):
     prompts: list[str] = []
     requests: list[dict] = []
 
@@ -306,7 +306,7 @@ async def test_agentic_loop_reads_then_submits_through_the_seat():
         [_call("read_file", path="src/consumer.py"), _call("submit_review", **_REVIEW)]
     )
     provider = KoryProvider(
-        _config(model="claude@x/opus"), transport=transport, sleep=_no_sleep, relay=False
+        _config(model="claude@x/claude-opus-8-2"), transport=transport, sleep=_no_sleep, relay=False
     )
     executor = _RecordingExecutor()
     token = attribution_key.set("review|unit")
@@ -326,7 +326,7 @@ async def test_agentic_loop_reads_then_submits_through_the_seat():
     assert "RESULT-1 for read_file" in prompts[1]
     # Requester transport: no relay URL or credentials, pinned model on every hop.
     assert all(set(r) == {"body", "timeout"} for r in requests)
-    assert all(r["body"]["model"] == "claude@x/opus" for r in requests)
+    assert all(r["body"]["model"] == "claude@x/claude-opus-8-2" for r in requests)
     assert [e["state"] for e in provider.call_log] == ["ok", "ok"]
     assert all(e["attribution"] == "review|unit" for e in provider.call_log)
     assert provider.usage["prompt_tokens"] == 10 and provider.usage["completion_tokens"] == 4
@@ -404,7 +404,7 @@ async def test_agentic_hop_with_the_wrong_model_is_refused_and_falls_back():
     from mira.core.passes import agentic_review_loop
 
     transport, _, _ = _scripted([_call("read_file", path="a.py")], model="grok/grok-4.7")
-    provider = _provider(transport, model="claude@x/opus", kory_max_retries=0)
+    provider = _provider(transport, model="claude@x/claude-opus-8-2", kory_max_retries=0)
     executor = _RecordingExecutor()
     assert await agentic_review_loop(provider, list(_SYSTEM), executor) == ""
     assert executor.calls == []
@@ -1030,3 +1030,86 @@ async def test_gate_recovers_a_kept_turn_with_the_full_lookup_transcript():
     assert "the diff" in fallback["prompt"]
     assert '"path": "consumer.py"' in fallback["prompt"]
     assert "RESULT-1 for read_file" in fallback["prompt"]
+
+
+_SONNET_SELECTOR = "claude@fixture/sonnet"
+_SONNET_VERSION = "claude@fixture/claude-sonnet-8-2"
+
+
+def _sonnet_evidence(candidate=_SONNET_VERSION, **changes):
+    return {
+        "source": "router_candidate_config",
+        "selector": _SONNET_SELECTOR,
+        "candidate": candidate,
+        "family": "sonnet",
+        **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"model_resolution": None},
+        {"requested_model": "claude/opus"},
+        {"actual_model": "unknown"},
+        {"actual_model": "claude@fixture/sonnet"},
+        {"model_resolution": _sonnet_evidence(family="sonnet[1m]")},
+        {"model_resolution": _sonnet_evidence(source="model_output")},
+        {
+            "actual_model": "claude@other/claude-sonnet-8-2",
+            "model_resolution": _sonnet_evidence("claude@other/claude-sonnet-8-2"),
+        },
+        {
+            "actual_model": "grok@fixture/claude-sonnet-8-2",
+            "model_resolution": _sonnet_evidence("grok@fixture/claude-sonnet-8-2"),
+        },
+    ],
+)
+async def test_provider_requires_scoped_resolution_for_stable_selector(change):
+    async def transport(request):
+        assert request["body"]["model"] == _SONNET_SELECTOR
+        return {
+            "text": "answer",
+            "requested_model": _SONNET_SELECTOR,
+            "actual_model": _SONNET_VERSION,
+            "model_resolution": _sonnet_evidence(),
+            **change,
+        }
+
+    provider = _provider(transport, model=_SONNET_SELECTOR)
+    messages = [{"role": "user", "content": "hi"}]
+    if change:
+        with pytest.raises(NonRetriableLLMError) as raised:
+            await provider.complete(messages)
+        assert raised.value.code == "kory_model_mismatch"
+    else:
+        assert await provider.complete(messages, json_mode=False) == "answer"
+        assert provider.call_log[-1]["actual_model"] == _SONNET_VERSION
+        assert provider.call_log[-1]["model_resolution"] == _sonnet_evidence()
+
+
+async def test_kept_stable_selector_refuses_an_in_conversation_upgrade():
+    versions = iter((_SONNET_VERSION, "claude@fixture/claude-sonnet-8-3"))
+    close = []
+
+    async def transport(request):
+        body = request["body"]
+        conversation = body["conversation_id"]
+        if body.get("close"):
+            close.append(conversation)
+            return {"state": "closed"}
+        actual = next(versions)
+        return {
+            "conversation": {"id": conversation, "opened": actual == _SONNET_VERSION},
+            "text": "answer",
+            "requested_model": _SONNET_SELECTOR,
+            "actual_model": actual,
+            "model_resolution": _sonnet_evidence(actual),
+        }
+
+    provider = _provider(transport, model=_SONNET_SELECTOR)
+    with pytest.raises(NonRetriableLLMError) as raised:
+        await provider.check_conversation("hello")
+    assert raised.value.code == "kory_model_mismatch"
+    assert len(close) == 1

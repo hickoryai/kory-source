@@ -113,6 +113,7 @@ from mira.exceptions import (
 )
 from mira.legacy_names import env as kory_env
 from mira.legacy_names import is_kory_provider
+from mira.llm.kory_model import ModelResolution, stable_selector, verified_resolution
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +181,7 @@ class _Conversation:
     tools: tuple[str, ...]
     sent: list  # snapshot of the transcript the seat has seen
     last_reply: float
+    actual_model: str = ""
     reopened: bool = False  # already this transcript's one reopen
 
 
@@ -210,7 +212,9 @@ def _import_tracing() -> tuple[Callable[..., None], Callable[..., Awaitable[Any]
     return module.setup_otlp_tracing, module.traced_llm_call
 
 
-def _note_span(requested: str, actual: str | None = None) -> None:
+def _note_span(
+    requested: str, actual: str | None = None, resolution: ModelResolution | None = None
+) -> None:
     try:
         from opentelemetry import trace
     except ImportError:
@@ -220,7 +224,13 @@ def _note_span(requested: str, actual: str | None = None) -> None:
         span.set_attribute("gen_ai.request.model", actual or requested)
         span.set_attribute(
             "mira.metadata",
-            json.dumps({"requested_model": requested, "actual_model": actual or ""}),
+            json.dumps(
+                {
+                    "requested_model": requested,
+                    "actual_model": actual or "",
+                    **(resolution.fields() if resolution else {}),
+                }
+            ),
         )
     except Exception:
         logger.debug("router span attribute skipped", exc_info=True)
@@ -375,6 +385,7 @@ class KoryProvider:
         attempts: int,
         wall_s: float | None = None,
         session: str | None = None,
+        resolution: ModelResolution | None = None,
     ) -> None:
         entry: dict[str, Any] = {
             "state": state,
@@ -384,6 +395,8 @@ class KoryProvider:
             "priority": self._priority(),
             "attribution": attribution_key.get(),
         }
+        if resolution:
+            entry.update(resolution.fields())
         if wall_s is not None:
             entry["wall_s"] = wall_s
         if _turn.get():
@@ -623,7 +636,9 @@ class KoryProvider:
             fallback_allowed = (
                 self._allow_model_fallback and conversation is None and actual != "unknown"
             )
-            if pinned and actual != requested and not fallback_allowed:
+            resolution = verified_resolution(requested, payload)
+            exact = actual == requested and not stable_selector(requested)
+            if pinned and not (exact or resolution or fallback_allowed):
                 raise self._fail(
                     "model_mismatch",
                     requested=requested,
@@ -654,8 +669,34 @@ class KoryProvider:
                     attempts=attempts,
                     wall_s=wall(),
                 )
+            # Reopening can select a newer version. While a transcript is
+            # alive, every pinned turn must still be served by its first model.
+            bound = next(
+                (
+                    conv
+                    for conv in self._conversations
+                    if conversation and conv.id == conversation[0]
+                ),
+                None,
+            )
+            if pinned and bound is not None:
+                if bound.actual_model and bound.actual_model != actual:
+                    raise self._fail(
+                        "model_mismatch",
+                        requested=requested,
+                        actual=actual,
+                        detail=f"conversation is bound to {bound.actual_model}",
+                        attempts=attempts,
+                        wall_s=wall(),
+                    )
+                bound.actual_model = actual
             self._record(
-                state="ok", requested=requested, actual=actual, attempts=attempts, wall_s=wall()
+                state="ok",
+                requested=requested,
+                actual=actual,
+                attempts=attempts,
+                wall_s=wall(),
+                resolution=resolution,
             )
             logger.info(
                 "router completion state=ok requested=%s actual=%s attempts=%s",
@@ -684,7 +725,7 @@ class KoryProvider:
             _note_span(requested)
             payload = await self._complete_raw(prompt, requested)
             actual = str(payload.get("actual_model") or payload.get("model") or "unknown")
-            _note_span(requested, actual)
+            _note_span(requested, actual, verified_resolution(requested, payload))
             return {
                 "model": actual,
                 "text": str(payload.get("text") or ""),

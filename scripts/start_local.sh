@@ -38,7 +38,6 @@ mkdir -p "$MIRA_INDEX_DIR"
 
 # Set defaults only if not already set by .env
 export ADMIN_PASSWORD="${ADMIN_PASSWORD:-admin}"
-export MIRA_MODEL="${MIRA_MODEL:-anthropic/claude-sonnet-4-6}"
 export MIRA_INDEX_DIR="${MIRA_INDEX_DIR:-./data/indexes}"
 
 # Debug

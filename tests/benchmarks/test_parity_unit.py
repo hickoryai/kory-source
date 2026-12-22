@@ -696,7 +696,9 @@ async def _artifact(monkeypatch, fail_on=frozenset(), engine=None):
     ]
     units = load_units(fx)
     cfg = parity_runner.ParityConfig(
-        reviewer_llm=LLMConfig(provider="kory", model="claude@x/opus", kory_token="secret"),
+        reviewer_llm=LLMConfig(
+            provider="kory", model="claude@x/claude-opus-8-2", kory_token="secret"
+        ),
         judge_llm=LLMConfig(provider="kory", model="grok/grok-4.6"),
         runs=2,
     )
@@ -1009,7 +1011,7 @@ async def test_excluded_reviewer_reply_is_a_failed_call_and_retried(monkeypatch,
 
     monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     monkeypatch.setattr(KoryProvider, "call_log", type(KoryProvider.call_log)())
-    llm, sent = _scripted_reviewer([refused, "claude@x/opus"])
+    llm, sent = _scripted_reviewer([refused, "claude@x/claude-opus-8-2"])
     meter = parity_runner.SeatMeter(10)
     llm = meter.guard(parity_runner.exclude_reviewer_families(llm, {"xai"}))
     token = attribution_key.set("review|t")
@@ -1023,7 +1025,7 @@ async def test_excluded_reviewer_reply_is_a_failed_call_and_retried(monkeypatch,
     log = [(e["state"], e["actual_model"], e["attempts"]) for e in KoryProvider.call_log]
     assert log == [
         (parity_runner.EXCLUDED_STATE, refused or "unknown", 1),
-        ("ok", "claude@x/opus", 1),
+        ("ok", "claude@x/claude-opus-8-2", 1),
     ]
     assert len(sent) == 2 and meter.used == 2  # the refused reply still used a seat session
 
@@ -1061,7 +1063,7 @@ async def test_run_parity_never_scores_a_judge_family_reviewer_reply(monkeypatch
     monkeypatch.setattr("mira.registry.get_registry", lambda create=True: FakeRegistry())
     judge = FakeJudge()
     # Every review's first reply comes from the judge's family, the retry from Claude.
-    replies = iter(["grok@x/grok-4.6", "claude@x/opus"] * 4)
+    replies = iter(["grok@x/grok-4.6", "claude@x/claude-opus-8-2"] * 4)
 
     def llm_factory(cfg):
         if cfg.model == "grok/grok-4.6":
@@ -1106,7 +1108,7 @@ async def test_run_parity_never_scores_a_judge_family_reviewer_reply(monkeypatch
 
 async def test_same_family_judge_is_refused():
     cfg = parity_runner.ParityConfig(
-        reviewer_llm=LLMConfig(provider="kory", model="claude@x/opus"),
+        reviewer_llm=LLMConfig(provider="kory", model="claude@x/claude-opus-8-2"),
         judge_llm=LLMConfig(provider="kory", model="claude@y/sonnet"),
     )
     with pytest.raises(SystemExit, match="anthropic"):
@@ -1302,7 +1304,7 @@ async def test_capture_transport_records_bodies_not_headers(monkeypatch, tmp_pat
 
     async def drive(sink):
         llm, sent = _scripted_reviewer(
-            ["grok@x/grok-4.7", "claude@x/opus"], kory_token="relay-secret"
+            ["grok@x/grok-4.7", "claude@x/claude-opus-8-2"], kory_token="relay-secret"
         )
         meter = parity_runner.SeatMeter(10)
         llm = parity_runner.capture_transport(llm, sink)
@@ -1325,7 +1327,10 @@ async def test_capture_transport_records_bodies_not_headers(monkeypatch, tmp_pat
     calls = _capture_lines(tmp_path / "c.jsonl")
     assert [c["kind"] for c in calls] == ["seat_call", "seat_call"]
     assert [c["request"] for c in calls] == [r["body"] for r in plain[1]]
-    assert [c["response"]["actual_model"] for c in calls] == ["grok@x/grok-4.7", "claude@x/opus"]
+    assert [c["response"]["actual_model"] for c in calls] == [
+        "grok@x/grok-4.7",
+        "claude@x/claude-opus-8-2",
+    ]
     assert {c["attribution"] for c in calls} == {"review|registry_off|r1|u1"}
 
 
@@ -1366,10 +1371,10 @@ async def test_capture_records_full_drafts_critique_and_tools(monkeypatch, tmp_p
 
         async def transport(request):
             sent.append(request)
-            return {"text": verdicts, "actual_model": "claude@x/opus"}
+            return {"text": verdicts, "actual_model": "claude@x/claude-opus-8-2"}
 
         llm = KoryProvider(
-            LLMConfig(provider="kory", model="claude@x/opus", kory_url="http://x"),
+            LLMConfig(provider="kory", model="claude@x/claude-opus-8-2", kory_url="http://x"),
             transport=transport,
         )
         return llm, sent
@@ -1521,10 +1526,13 @@ async def test_judge_keeps_its_lenient_single_attempt(monkeypatch):
 
     async def transport(request):
         sent.append(request)
-        return {"text": 'Verdicts follow.\n{"issues": []}', "actual_model": "claude@x/opus"}
+        return {
+            "text": 'Verdicts follow.\n{"issues": []}',
+            "actual_model": "claude@x/claude-opus-8-2",
+        }
 
     llm = parity_runner.make_judge_llm(
-        LLMConfig(provider="kory", model="claude@x/opus", kory_url="http://x")
+        LLMConfig(provider="kory", model="claude@x/claude-opus-8-2", kory_url="http://x")
     )
     llm._transport = transport
     out = await llm.complete_with_tools(
@@ -1603,10 +1611,10 @@ async def test_preflight_reports_requested_and_reported_models(
 async def test_preflight_judge_goes_through_the_judge_provider(monkeypatch):
     monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     rp = _run_parity_module()
-    cfg = LLMConfig(provider="kory", model="claude@x/opus", kory_url="http://x")
-    llm = _preflight_provider(cfg, '{"preflight": "ok"}', "claude@x/opus", judge=True)
+    cfg = LLMConfig(provider="kory", model="claude@x/claude-opus-8-2", kory_url="http://x")
+    llm = _preflight_provider(cfg, '{"preflight": "ok"}', "claude@x/claude-opus-8-2", judge=True)
     check = await rp._preflight_one("judge", cfg, llm)
-    assert check["state"] == "ok" and check["reported_model"] == "claude@x/opus"
+    assert check["state"] == "ok" and check["reported_model"] == "claude@x/claude-opus-8-2"
 
 
 def test_cli_plan_uses_a_measured_calls_per_review():
@@ -1647,7 +1655,7 @@ def test_review_timeout_above_the_relay_cap_is_refused(monkeypatch):
 def test_review_timeout_reaches_reviewer_requests_only():
     rp = _run_parity_module()
     reviewer = rp._llm("kory", "grok@x/grok-4.7", "http://127.0.0.1:1", "t", "review", 1800)
-    judge = rp._llm("kory", "claude@x/opus", "http://127.0.0.1:1", "t", "review")
+    judge = rp._llm("kory", "claude@x/claude-opus-8-2", "http://127.0.0.1:1", "t", "review")
     assert reviewer.kory_timeout_seconds == 1800
     assert judge.kory_timeout_seconds == 900
 
@@ -1660,7 +1668,7 @@ def test_cli_run_refuses_a_review_timeout_the_relay_would_cut():
             str(HICKORY / "run_parity.py"),
             "run",
             "--judge-model",
-            "claude@x/opus",
+            "claude@x/claude-opus-8-2",
             "--review-timeout-seconds",
             "1800",
         ],

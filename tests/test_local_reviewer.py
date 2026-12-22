@@ -952,3 +952,60 @@ async def test_outside_worker_that_claims_an_import_first_keeps_it(
         finally:
             await worker.stop_local_reviewer()
             _close_registry()
+
+
+@pytest.mark.parametrize(
+    "variant, status",
+    [
+        ("correct", 200),
+        ("missing", 409),
+        ("duplicate", 409),
+        ("other_account", 409),
+        ("variant", 409),
+        ("unexpected_announcement", 409),
+        ("manual_only", 409),
+    ],
+)
+async def test_stable_pin_uses_catalog_and_router_candidate(stub_router, variant, status):
+    import shlex
+
+    from mira.llm.kory_model import verified_resolution
+
+    selector = "claude@fixture/sonnet"
+    actual = "claude@fixture/claude-sonnet-8-2"
+    selected = actual.replace("@fixture", "@different") if variant == "other_account" else actual
+    announced = (
+        actual.replace("sonnet", "opus") if variant == "unexpected_announcement" else selected
+    )
+    family = "sonnet[1m]" if variant == "variant" else "sonnet"
+    row = {
+        "value": selected,
+        "_meta": {"router_acp": {"family": family, "auto_eligible": variant != "manual_only"}},
+    }
+    catalog = [row] * {"missing": 0, "duplicate": 2}.get(variant, 1)
+    launcher = Path(os.environ["KORY_BIN"])
+    launcher.write_text(
+        launcher.read_text().replace(
+            "exec ",
+            f"STUB_ROUTER_MODEL={shlex.quote(announced)} "
+            f"STUB_ROUTER_SELECTED={shlex.quote(selected)} "
+            f"STUB_ROUTER_CATALOG={shlex.quote(json.dumps(catalog))} exec ",
+            1,
+        )
+    )
+    seat = LocalSeat()
+    try:
+        body = {"prompt": "hello", "model": selector, "conversation_id": "example"}
+        actual_status, payload = await seat.complete(body, 30)
+        assert actual_status == status
+        if status == 200:
+            assert _log(stub_router)[1]["pinned"] == selector
+            assert payload["actual_model"] == actual
+            assert verified_resolution(selector, payload)
+            next_status, next_payload = await seat.complete(body, 30)
+            assert next_status == 200
+            assert next_payload["model_resolution"] == payload["model_resolution"]
+        else:
+            assert payload["state"] == "model_mismatch"
+    finally:
+        await seat.close_all()

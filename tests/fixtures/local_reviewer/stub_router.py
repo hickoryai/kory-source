@@ -17,6 +17,8 @@ import sys
 
 MODEL = os.environ.get("STUB_ROUTER_MODEL", "grok@" + "ab" * 16 + "/grok-4.7")
 NOTICE = os.environ.get("STUB_ROUTER_NOTICE", "kory")
+CATALOG = json.loads(os.environ.get("STUB_ROUTER_CATALOG", "[]"))
+SELECTED = os.environ.get("STUB_ROUTER_SELECTED")
 
 
 def send(message):
@@ -24,13 +26,14 @@ def send(message):
     sys.stdout.flush()
 
 
-def update(session_id, text):
+def update(session_id, text, candidate=""):
     send(
         {
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
                 "sessionId": session_id,
+                "_meta": {"router_acp": {"candidate": candidate}},
                 "update": {
                     "sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": text},
@@ -50,10 +53,13 @@ def main():
     config = sys.argv[sys.argv.index("--config") + 1]
     log = os.environ.get("STUB_ROUTER_LOG")
     if log:
-        with open(log, "a", encoding="utf-8") as handle:
+        with (
+            open(log, "a", encoding="utf-8") as handle,
+            open(config, encoding="utf-8") as config_file,
+        ):
             started = {
                 "argv": sys.argv[1:],
-                "config": open(config, encoding="utf-8").read(),
+                "config": config_file.read(),
                 "env": dict(os.environ),
             }
             handle.write(json.dumps(started) + "\n")
@@ -67,10 +73,24 @@ def main():
         if method == "initialize":
             send({"jsonrpc": "2.0", "id": request_id, "result": {"protocolVersion": 1}})
         elif method == "session/new":
-            send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": "s-1"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "sessionId": "s-1",
+                        "configOptions": [{"id": "router.candidate", "options": CATALOG}],
+                    },
+                }
+            )
         elif method == "session/set_config_option":
             pinned = params.get("value", "")
-            send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+            result = {}
+            if SELECTED:
+                result["configOptions"] = [
+                    {"id": "router.candidate", "currentValue": SELECTED, "options": CATALOG}
+                ]
+            send({"jsonrpc": "2.0", "id": request_id, "result": result})
         elif method == "session/prompt":
             turns += 1
             prompt = params["prompt"][0]["text"]
@@ -92,6 +112,8 @@ def main():
                 continue
             if turns == 1:
                 update("s-1", f"{NOTICE} · auto → {MODEL}\n> why: first match\n")
+                if CATALOG:
+                    update("s-1", "", MODEL)
             if "EMPTY" not in prompt:
                 update("s-1", f"turn {turns}: {prompt}")
             send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})

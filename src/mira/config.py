@@ -36,8 +36,11 @@ def _is_local_host(host: str) -> bool:
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
+DEFAULT_LLM_MODEL = "anthropic/claude-sonnet"
+
+
 class LLMConfig(BaseModel):
-    model: str = "anthropic/claude-sonnet-4-6"
+    model: str = DEFAULT_LLM_MODEL
     fallback_model: str | None = None
     # Optional per-purpose overrides. Fall back to `model` if not set.
     indexing_model: str | None = None

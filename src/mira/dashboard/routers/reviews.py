@@ -29,6 +29,7 @@ from pydantic import (
 )
 
 from mira.dashboard.api import router
+from mira.llm.kory_model import resolution_fields
 from mira.review_api import service
 from mira.review_api.snapshot import SnapshotError
 from mira.review_api.store import ReviewJob, ReviewJobStore
@@ -78,11 +79,22 @@ _SUBMIT_MESSAGE = (
 )
 
 
+class WorkModelResolution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["router_candidate_config"]
+    selector: Annotated[StrictStr, Field(min_length=1, max_length=200)]
+    candidate: Annotated[StrictStr, Field(min_length=1, max_length=200)]
+    family: Annotated[StrictStr, Field(min_length=1, max_length=160)]
+
+
 class WorkAnswer(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     text: Annotated[StrictStr, Field(min_length=1, pattern=r"\S")]
     actual_model: Annotated[StrictStr, Field(min_length=1, max_length=200, pattern=r"\S")]
+    requested_model: Annotated[StrictStr, Field(min_length=1, max_length=200)] | None = None
+    model_resolution: WorkModelResolution | None = None
 
 
 class WorkFailure(BaseModel):
@@ -388,7 +400,7 @@ async def answer_work(job_id: str, work_id: str, request: Request) -> JSONRespon
         return _error(
             422,
             "invalid_request",
-            "Body must be exactly {text, actual_model} or {error, actual_model?}.",
+            "Body must contain text and actual_model, or a supported error code.",
             fields=detail,
         )
     if isinstance(answer, WorkFailure):
@@ -398,7 +410,11 @@ async def answer_work(job_id: str, work_id: str, request: Request) -> JSONRespon
         content: dict[str, Any] = {"work_id": work_id, "state": "failed", "error": answer.error}
     else:
         accepted = svc.store.answer_work(
-            job.id, work_id, text=answer.text, actual_model=answer.actual_model
+            job.id,
+            work_id,
+            text=answer.text,
+            actual_model=answer.actual_model,
+            resolution=resolution_fields(answer.model_dump()),
         )
         content = {"work_id": work_id, "state": "answered"}
     if not accepted:

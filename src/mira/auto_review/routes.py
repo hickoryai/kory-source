@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mira.auto_review.config import ENV_TOKEN, set_paused, switch_view
 from mira.auto_review.store import AutoReviewStore
+from mira.llm.kory_model import resolution_fields
 
 logger = logging.getLogger(__name__)
 
@@ -268,11 +269,17 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
         conversation = raw.get("conversation")
         if conversation is not None and not isinstance(conversation, dict):
             return _error(422, "invalid_request", "conversation must be an object.")
+        resolution = resolution_fields(raw)
         accepted = (
-            imports.answer(work_id, {"text": text, "actual_model": actual})
+            imports.answer(work_id, {"text": text, "actual_model": actual, **resolution})
             if is_import
             else store.answer_work(
-                work_id, text=text, actual_model=actual, conversation=conversation, worker=worker
+                work_id,
+                text=text,
+                actual_model=actual,
+                conversation=conversation,
+                resolution=resolution,
+                worker=worker,
             )
         )
         content = {"work_id": work_id, "state": "answered"}
