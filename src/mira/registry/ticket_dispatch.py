@@ -825,12 +825,12 @@ class TicketDispatch:
             )
             return self.view(row)
 
-    @staticmethod
-    def _finished(row: dict) -> bool:
+    def _finished(self, row: dict) -> bool:
         """Shipped, or an update job whose started session had nothing to change."""
-        return row["status"] == "shipped" or (
-            row["status"] == "held" and bool(row["progress_state"])
-        )
+        if row["status"] != "held" or not row["progress_state"]:
+            return row["status"] == "shipped"
+        job = self.jobs.for_assignment(row["id"])
+        return job is not None and job["state"] == "current"
 
     def _matches_session(self, row: dict, session: dict, issue: dict | None = None) -> bool:
         owner = resolve_person(claimed_owner(session), self.net.members())

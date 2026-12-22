@@ -19,6 +19,7 @@ from mira.registry.repo_rules.resolve import TreeEntry
 from mira.registry.service import Registry
 from mira.registry.ticket_dispatch import NOTHING_CHANGED, TicketDispatch
 from mira.registry.ticket_evidence import EvidenceUnavailable
+from mira.registry.workstations import StartRefused
 from tests.test_shared_tooling import ROOT
 from tests.test_ticket_dispatch import (
     ORGANIZATION,
@@ -429,10 +430,56 @@ def test_a_source_that_goes_back_closes_what_is_no_longer_wanted(world):
     world.change("# newer\n")
     world.push()
     world.change(original)
-    running, dropped = world.push()
+    dropped, running = world.push()  # The job wanted now is the newest.
     assert (running["state"], dropped["state"]) == ("ticketed", "superseded")
     assert world.assignment(dropped)["status"] == "held"
-    assert world.push() == [running, dropped]
+    assert world.push() == [dropped, running]
+
+
+def release(world, claim):
+    world.service.receipt(
+        claim["id"],
+        world.box["workstation_id"],
+        claim["claim_id"],
+        outcome="not_started",
+        session_id="",
+        reason="launch_failed",
+    )
+
+
+@pytest.mark.parametrize("target", ["back_to_first", "third"])
+def test_a_released_job_beside_a_running_one_keeps_its_ticket(world, target):
+    guard = ".agents/hooks/kory-source/guard.py"
+    original = world.reader.repos[SOURCE][guard]
+    [first] = world.push()
+    claim = world.claim(first)
+    world.change("# second\n")
+    _, second = world.push()
+    release(world, claim)
+    # The released job is older, so hold it back to let the second be claimed.
+    row = world.service._update(world.assignment(first), status="held")
+    running = world.begin(second)
+    world.service._update(row, status="released")
+
+    version = world.change(original if target == "back_to_first" else "# third\n")
+    jobs = {job["id"]: job for job in world.push()}
+    assert set(jobs) == {first["id"], second["id"]}
+    kept = jobs[first["id"]]
+    assert (kept["version"], kept["state"]) == (version, "ticketed")
+    assert kept["assignment_id"] == first["assignment_id"]
+    assert world.service.jobs.owns_ticket(REPO, first["issue_id"])
+    assert world.offers() == []
+
+    # The second version lands. It is not the one wanted now.
+    wanted = world.reader.repos[SOURCE][guard]
+    world.change("# second\n")
+    world.install()
+    world.change(wanted)
+    world.report(running, "stopped")
+    world.service.reconcile()
+    assert world.offers() == [first["assignment_id"]]
+    assert world.claim(kept)["launch_allowed"]
+    assert {job["id"] for job in world.push()} == set(jobs)
 
 
 def test_a_version_that_returns_after_its_job_ended_gets_a_new_job(world):
@@ -573,6 +620,28 @@ def test_nothing_changed_and_current_frees_the_seat(world):
         )["status"]
         == "held"
     )
+
+
+def test_an_ordinary_held_ticket_with_old_progress_is_not_finished(world):
+    world.evidence.eligible = True
+    row = queue(world.service)
+    claim = world.begin({"assignment_id": row["id"]})
+    world.report(claim, "working")
+    saved = world.service._get(row["id"])
+    world.service._update(saved, status="held", stall_reason="Existing ticket work")
+    with pytest.raises(StartRefused) as progress:
+        world.report(claim, "working", 2)
+    assert progress.value.code == "not_started"
+    with pytest.raises(StartRefused) as receipt:
+        world.service.receipt(
+            claim["id"],
+            world.box["workstation_id"],
+            claim["claim_id"],
+            outcome="started",
+            session_id="session-1",
+            reason="",
+        )
+    assert receipt.value.code == "settled"
 
 
 def test_nothing_changed_and_not_current_is_stalled_until_it_is(world):

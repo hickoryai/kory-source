@@ -218,7 +218,11 @@ class SharedToolingJobs:
                 self.close(job, "current")
             return
         same = next((job for job in jobs if job["version"] == version), None)
-        if same and (same is jobs[0] or self._assignment_status(same) in LIVE):
+        now = self.clock()
+        if same and (same is jobs[0] or same in waiting or self._assignment_status(same) in LIVE):
+            if same is not jobs[0]:
+                # Newest means wanted now: ``finished_state`` accepts later versions.
+                self.update(same, created_at=now)
             for job in waiting:
                 if job is not same:
                     self.close(job, "superseded")
@@ -227,9 +231,8 @@ class SharedToolingJobs:
             # The source moved away from this version and came back to it.
             self.db.execute("DELETE FROM registry_shared_tooling_jobs WHERE id = ?", (same["id"],))
         if waiting:
-            self.update(waiting[0], version=version, source_repository=source)
+            self.update(waiting[0], version=version, source_repository=source, created_at=now)
             return
-        now = self.clock()
         row = {
             "id": uuid.uuid4().hex,
             "repository": repository,
