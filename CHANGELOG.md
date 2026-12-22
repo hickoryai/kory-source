@@ -36,6 +36,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   two creates race, and refuses an `id` and `ticket` that name different work.
   `link_work` no longer names a parent the caller may not see. See
   `docs/mcp-standalone.md`.
+- **Decision searches accept an `intent` sentence.** `search_decisions` and
+  `get_live_decisions` take an optional `intent` (up to 2,000 characters). When
+  Jev screening is on, Jev scores decisions against it instead of the query.
+  Word matches, filters and cursors never read it, and with Jev off it is
+  ignored.
 - **The Decisions page shows which job each decision serves.** Where a map is
   imported, the page gains a Job column, "On a job" and "Not on a job yet"
   tiles, a Job filter, and a "Where it sits on the map" block on the panel

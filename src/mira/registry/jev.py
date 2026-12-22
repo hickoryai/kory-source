@@ -25,6 +25,8 @@ MAX_PROMOTED = 8
 # the time actually spent, so lexical work keeps its own budget.
 SEARCH_SECONDS = 1.5
 MAX_RESPONSE_BYTES = 1 << 20
+# Characters of the query, intent or proposal sent with a request.
+MAX_STATE = 2000
 THRESHOLD = 0.5
 SEARCH = "Does this decision govern or directly apply to the request, even if phrased differently?"
 CONFLICT = "Could the proposed change contradict, narrow or reverse this decision?"
@@ -100,7 +102,7 @@ def request_scores(
     response = _post(
         "https://api.typesafe.ai/v1/systemone",
         headers={"Authorization": f"Bearer {token}"},
-        json={"model": "jev-latest", "state": state[:2000], "questions": questions},
+        json={"model": "jev-latest", "state": state[:MAX_STATE], "questions": questions},
         timeout=timeout,
     )
     response.raise_for_status()

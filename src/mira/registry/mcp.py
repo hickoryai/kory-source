@@ -137,6 +137,14 @@ _DECISION_FILTERS = {
     "session": {"type": "string", "description": "Records from this session only."},
     "detail": _DETAIL,
 }
+_INTENT = {
+    "type": "string",
+    "maxLength": jev.MAX_STATE,
+    "description": "Optional. One sentence on what you are about to do and why, in plain "
+    'words, keeping words such as "not". Only the optional semantic screening of a query '
+    "reads it, in place of the query. It never changes the word matches; keep query to "
+    "keywords.",
+}
 _FOLLOW_CURSOR = (
     "has_more=true means this page is not the full result. Call again with next_cursor "
     "as cursor and the same search filters until has_more is false. A page can be "
@@ -307,6 +315,7 @@ TOOLS = [
         "get_live_decisions ids.",
         {
             "query": _STR,
+            "intent": _INTENT,
             "concept": _STR,
             "repo": _STR,
             "path": _STR,
@@ -332,6 +341,7 @@ TOOLS = [
         {
             "ids": _STRS,
             "query": _STR,
+            "intent": _INTENT,
             "concept": _STR,
             "repo": _STR,
             "path": _STR,
@@ -816,6 +826,18 @@ async def _bounded_read(
         raise timeout() from exc
 
 
+def _jev_state(args: dict) -> str:
+    """What Jev scores decisions against: the caller's intent, else its query.
+
+    Only Jev reads the intent. It stays out of the word search and the filters
+    hash, so an unusable one is ignored rather than refused.
+    """
+    intent = args.get("intent")
+    if isinstance(intent, str) and intent.strip():
+        return intent.strip()
+    return str(args["query"])
+
+
 async def _bounded_decision_search(
     reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
 ) -> _DecisionPage:
@@ -869,7 +891,7 @@ async def _bounded_decision_search(
         budget = min(jev.SEARCH_SECONDS, deadline - started)
         call, word_ids = jev.Call("search"), page.word_ids
         scores = await jev.rank_async(
-            token, str(args["query"]), jev.SEARCH, page.public, budget, call
+            token, _jev_state(args), jev.SEARCH, page.public, budget, call
         )
         picks = scores[: jev.MAX_PROMOTED]
         deadline += time.monotonic() - started

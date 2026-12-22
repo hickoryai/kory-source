@@ -239,9 +239,10 @@ Jev starts off. In **Settings → Models**, an admin can verify a TypeSafe API
 key to enable Jev, replace it, or disable Jev and remove the key. Validation
 uses synthetic text. A failed validation leaves the previous setting intact.
 
-Enabling Jev sends MCP search queries or redacted proposals and up to 24
-eligible decision excerpts per request to TypeSafe. Review your data sharing
-requirements before enabling it. Search includes high-confidence decisions
+Enabling Jev sends MCP search queries, or the caller's `intent` sentence in
+place of the query, or redacted proposals, and up to 24 eligible decision
+excerpts per request to TypeSafe. Review your data sharing requirements
+before enabling it. Search includes high-confidence decisions
 outside the word matches. They alternate with the word matches, so the best
 word match stays first, and later pages reuse the first page's results.
 Replacing or removing the key invalidates cursors with Jev results.
