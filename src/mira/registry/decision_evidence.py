@@ -9,7 +9,8 @@ label. Two inputs can make a record a person's:
   verified registry JWT carries ``decision_evidence_sha256`` equal to the
   SHA-256 of the value's canonical JSON (``json.dumps(value, sort_keys=True,
   separators=(",", ":"), ensure_ascii=False)``, UTF-8). Anything else is
-  ignored. The forwarder sends only person events, current session first.
+  ignored. The forwarder sends only person events, current session first. It
+  adds ``"events_complete": true`` only when no person event was left out.
 - A trusted source store. A Linear or GitHub URL names a stored source
   revision whose own attribution says a person wrote it, with no agent marker.
 
@@ -70,6 +71,8 @@ class Evidence:
     session: str
     subject: str
     events: tuple[Event, ...]
+    # The forwarder states that ``events`` is every person event of the chain.
+    events_complete: bool = False
 
 
 @dataclass(frozen=True)
@@ -119,7 +122,7 @@ def trusted_evidence(params: Any, claims: dict | None) -> Evidence | None:
             if not (event.session and event.event and event.text):
                 return None
             events.append(event)
-        return Evidence(session, subject, tuple(events))
+        return Evidence(session, subject, tuple(events), value.get("events_complete") is True)
     except Exception:  # noqa: BLE001 - evidence never fails a call
         return None
 

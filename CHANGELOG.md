@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The ticket and plan check reports work the owner did not ask for.**
+  `check_text_decisions` returns such an addition with relation `unrequested`,
+  quoting the added text and the closest owner request. A new `scope` field says
+  whether that comparison ran. It runs only when the signed session evidence
+  carries `events_complete: true`, so a partial message list never makes
+  requested work look unrequested. Only the person who typed the messages can
+  read a job that holds them. No migration. See `docs/source-questions.md`.
 - **Every Jev call is recorded, with what it changed.** Kory Source keeps each
   call's outcome, latency and counts, the word-match ids, the ids only Jev
   added, and how each judged conflict candidate was found. A search that Jev

@@ -2125,6 +2125,58 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
     _assert_no_side_effects(env)
 
 
+def test_signed_complete_messages_reach_only_their_typist(env, text_registry):
+    _record_text_decision(text_registry)
+    text_registry.db.execute("UPDATE registry_decisions SET plain_summary = ?", (_TEXT_SUMMARY,))
+    partial = _text_evidence()
+    evidence = {**partial, "events_complete": True}
+    tok = _text_token(evidence)
+    with _client() as client:
+        # The marker counts only when the token's hash covers it.
+        unsigned = _submit_text(client, _text_token(partial), evidence)
+        assert unsigned["reason"] == "unverified_session"
+        created = _submit_text(client, tok, evidence)
+        compare, scope = created["pending_work"]
+        assert _TEXT_RULE not in compare["prompt"]
+        request = json.loads(scope["prompt"].split("\n\n", 1)[1])["request"]
+        assert request["msg_1"] == _TEXT_RULE
+        for other in (
+            _text_token(evidence, subject="caller-two"),
+            _text_token({**evidence, "subject": "different@example.com"}),
+        ):
+            refused = _work_text(client, other, evidence, created["id"])
+            assert refused["isError"] and _TEXT_RULE not in json.dumps(refused)
+        decisions = json.loads(compare["prompt"].split("\n\n", 1)[1])["decisions"]
+        answers = [
+            {
+                "work_id": compare["work_id"],
+                "text": json.dumps({key: {"relation": "none"} for key in decisions}),
+            },
+            {
+                "work_id": scope["work_id"],
+                "text": json.dumps(
+                    {
+                        "additions": [
+                            {
+                                "text_clause": _SUBMITTED_TEXT,
+                                "request_id": "msg_1",
+                                "request_clause": _TEXT_RULE,
+                                "confidence": 1,
+                            }
+                        ]
+                    }
+                ),
+            },
+        ]
+        done = _work_text(client, tok, evidence, created["id"], answers)["structuredContent"]
+    check = done["decision_check"]
+    assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
+    [hit] = check["contradictions"]
+    assert (hit["relation"], hit["decision_clause"]) == ("unrequested", _TEXT_RULE)
+    assert hit["source_url"] == f"session:{_TEXT_PARENT}#event-1:0-{len(_TEXT_RULE)}"
+    _assert_no_side_effects(env)
+
+
 def test_text_work_is_isolated_by_verified_caller_and_corpus(env, text_registry):
     from tests.registry_policy import CORPUS, manifest, policy
 

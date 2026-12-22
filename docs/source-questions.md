@@ -123,7 +123,7 @@ Submit answers as each item finishes to receive more work. A poll without
 answers starts with the first unanswered item again.
 
 A completed job has an empty `pending_work` array and a `decision_check` of
-`{status, reason, checked, chain_trusted, contradictions}`. While work is
+`{status, reason, checked, chain_trusted, contradictions, scope}`. While work is
 pending, `decision_check` is null. Invalid session evidence on submission
 returns the check object directly with `status: not_run` and
 `chain_trusted: false`. Each result page includes the overall check status
@@ -154,9 +154,45 @@ after a partial submission yields `judge_timeout`, when there is no other
 judge error.
 
 Each contradiction contains `decision_id`, `relation` (`narrows`, `widens`,
-or `reverses`), `confidence`, `text_clause`, `decision_clause`,
+`reverses`, or `unrequested`), `confidence`, `text_clause`, `decision_clause`,
 `decision_title`, `author`, and `source_url`. Quotes must appear in the
 corresponding prompt statement and follow the registry's wording privacy rules.
+
+### Work the owner did not ask for
+
+An addition can contradict no decision and still go beyond the request. For
+each part of the text, one more work item compares it with the whole request:
+the owner's messages in the verified evidence and the owner decisions the check
+selected. They stay in one prompt, because an addition is unrequested only when
+nothing in the request asks for it. Its answer is
+`{"additions": [{text_clause, request_id, request_clause, confidence}]}`.
+
+Each addition is returned in `contradictions` with relation `unrequested`.
+`text_clause` quotes the added work and `decision_clause` quotes the closest
+owner request. `source_url` is that decision's link, or
+`session:<session>#<event>:<start>-<end>` for a message. `decision_id` and
+`decision_title` are empty for a message. An addition without an exact quote on
+both sides is dropped and the check ends as `not_run`.
+
+`scope` is `{status, reason}` and says whether this comparison ran. Read it as
+well as the overall `status`: an empty `contradictions` list with
+`scope.status: not_run` does not mean the text matches the request. When the
+comparison cannot start, nothing is flagged and `scope.reason` is one of:
+
+- `owner_messages_incomplete`: the evidence does not carry
+  `"events_complete": true`. The forwarder sets it, inside the signed
+  `decisionEvidence` value, only when `events` holds every person event of the
+  session and its parents. With a partial list, requested work could look
+  unrequested.
+- `no_owner_request`: the complete list is empty.
+- `owner_messages_private`: the caller's credential does not name the person who
+  typed the messages, so it may not read them.
+- `request_too_large`: the request does not fit in one work item (200,000 bytes).
+
+These reasons do not change the overall `status`. A scope work item that fails,
+times out or cannot be read does, like any other missing comparison. The
+messages are held only in the temporary job, and only a credential for the
+person who typed them can read that job.
 
 ## Never
 

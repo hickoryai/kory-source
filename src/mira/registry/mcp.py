@@ -236,7 +236,9 @@ TOOLS = [
     _tool(
         "check_text_decisions",
         "Check a ticket or plan against live owner decisions from a session and its "
-        "verified parent sessions. Requires verified session evidence. Returns a requester job "
+        "verified parent sessions. Also reports work the owner's messages do not ask for, as "
+        "relation unrequested; scope says whether that comparison ran. "
+        "Requires verified session evidence. Returns a requester job "
         "whose pending_work the submitting client completes on its seats. Submit answers "
         "to receive more work when pending_work_remaining is nonzero. If item_fragment is "
         "present, collect its JSON text using fragment_offset before answering.",

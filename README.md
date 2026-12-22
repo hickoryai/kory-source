@@ -70,6 +70,8 @@ and posted through one route; see [docs/review-pipeline.md](docs/review-pipeline
 The `check_text_decisions` MCP tool checks a ticket or plan against the session
 owner's recorded decisions. The submitting agent judges the comparisons and sends
 its answers back with `complete_text_decision_check` on the same MCP connection.
+When the session evidence holds all of the owner's messages, the check also reports
+work they did not ask for. See [docs/source-questions.md](docs/source-questions.md).
 
 If your engineering team needs answers like *"which of our repos are exposed to this CVE?"* or *"what's the blast radius of changing this function?"*, those questions stop being multi-day investigations and start being one-click dashboard pages.
 
