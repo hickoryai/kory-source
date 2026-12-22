@@ -27,6 +27,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reports missing or old ones when a session starts. A repository's own
   settings and rules are kept, and a second run changes nothing. See
   `docs/shared-tooling.md`.
+- **The same script installs the core agent skills.** `create-plan`,
+  `select-plan`, `implement-work`, `review-work`, `integrate-plan`, `ship-pr`,
+  `finalize-pr`, `review-pr`, `investigate` and `linear` reach every repository
+  that runs it, and work on a stock macOS. `ship-pr` takes its gate helpers from
+  the merge base, so a pull request cannot change the gate that judges it. A
+  repository's own skill of the same name is never replaced.
 - **Every Jev call is recorded, with what it changed.** Kory Source keeps each
   call's outcome, latency and counts, the word-match ids, the ids only Jev
   added, and how each judged conflict candidate was found. A search that Jev

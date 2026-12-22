@@ -45,11 +45,15 @@ def _git(root: Path, *args: str) -> str:
     return done.stdout
 
 
+def _content(path: Path) -> bytes:
+    return os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
+
+
 def _snapshot(root: Path) -> dict[str, bytes]:
     return {
-        str(p.relative_to(root)): p.read_bytes()
+        str(p.relative_to(root)): _content(p)
         for p in root.rglob("*")
-        if p.is_file() and ".git" not in p.relative_to(root).parts
+        if (p.is_file() or p.is_symlink()) and ".git" not in p.relative_to(root).parts
     }
 
 
@@ -226,7 +230,8 @@ def test_installs_only_the_listed_files_and_a_second_run_changes_nothing(repo, i
     lock = ".agents/hooks/kory-source/installed.json"
     assert set(changed) == {*listed["copy"], *listed["merge"], lock} == set(_snapshot(repo))
     for path in listed["copy"]:
-        assert (repo / path).read_bytes() == (ROOT / path).read_bytes()
+        assert _content(repo / path) == _content(ROOT / path)
+        assert os.access(repo / path, os.X_OK) == os.access(ROOT / path, os.X_OK)
     before = _snapshot(repo)
     assert installer.install(repo) == []
     assert _snapshot(repo) == before
@@ -306,7 +311,7 @@ def test_updates_old_files_removes_retired_ones_and_copies_links(repo, installer
     names = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())
     for path in [*names["copy"], *names["merge"], "scripts/install_shared_tooling.py"]:
         (source / path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(ROOT / path, source / path)
+        shutil.copy(ROOT / path, source / path, follow_symlinks=False)
     listing = source / ".agents/hooks/kory-source/files.json"
 
     def share(*extra: str) -> None:
@@ -317,7 +322,6 @@ def test_updates_old_files_removes_retired_ones_and_copies_links(repo, installer
     # How a later change shares a skill: a file, and a link to its folder. No code changes.
     (source / ".claude/skills/demo").mkdir(parents=True)
     (source / ".claude/skills/demo/SKILL.md").write_text("one")
-    (source / ".agents/skills").mkdir()
     (source / ".agents/skills/demo").symlink_to("../../.claude/skills/demo")
     share(".claude/skills/demo/SKILL.md", ".agents/skills/demo")
     assert os.readlink(repo / ".agents/skills/demo") == "../../.claude/skills/demo"
@@ -337,14 +341,112 @@ def test_an_unlisted_file_beside_the_originals_is_refused(installer, tmp_path, m
     source = tmp_path / "source"
     for folder in (".agents", ".claude", ".codex"):
         shutil.copytree(
-            ROOT / folder, source / folder, ignore=shutil.ignore_patterns("__pycache__")
+            ROOT / folder,
+            source / folder,
+            symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__"),
         )
     shutil.copy(ROOT / "AGENTS.md", source)
     monkeypatch.setattr(installer, "SOURCE", source)
     installer.originals()
-    (source / ".agents/hooks/kory-source/helper.py").write_text("")
-    with pytest.raises(installer.InstallError, match="helper.py"):
-        installer.originals()
+    for path in (".agents/hooks/kory-source/helper.py", ".claude/skills/linear/helper.py"):
+        (source / path).write_text("")
+        with pytest.raises(installer.InstallError, match="helper.py"):
+            installer.originals()
+        (source / path).unlink()
+
+
+# --- Skills -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", [".claude/skills/linear", ".agents/skills/linear"])
+def test_a_repository_s_own_skill_of_the_same_name_is_never_replaced(repo, installer, capsys, path):
+    (repo / path).mkdir(parents=True)
+    (repo / path / "SKILL.md").write_text("our own steps")
+    (repo / ".claude/skills/other").mkdir(parents=True)
+    (repo / ".claude/skills/other/SKILL.md").write_text("another skill")
+    before = _snapshot(repo)
+    assert installer.main(["--target", str(repo)]) == 1
+    error = capsys.readouterr().err
+    assert path in error and "other" not in error
+    assert _snapshot(repo) == before
+
+    (repo / path).rename(repo / f"{path}-own")
+    installer.install(repo)
+    assert (repo / f"{path}-own/SKILL.md").read_text() == "our own steps"
+    assert (repo / ".claude/skills/other/SKILL.md").read_text() == "another skill"
+    assert (repo / ".agents/skills/linear/SKILL.md").read_bytes() == (
+        ROOT / ".claude/skills/linear/SKILL.md"
+    ).read_bytes()
+    assert installer.install(repo) == []
+
+
+def test_a_skills_folder_that_is_a_link_is_refused(repo, installer, capsys):
+    (repo / ".claude/skills").mkdir(parents=True)
+    (repo / ".agents").mkdir()
+    (repo / ".agents/skills").symlink_to("../.claude/skills")
+    before = _snapshot(repo)
+    assert installer.main(["--target", str(repo)]) == 1
+    assert ".agents/skills" in capsys.readouterr().err
+    assert _snapshot(repo) == before
+
+
+def test_an_equal_skill_is_adopted_and_an_installed_one_is_updated(repo, installer):
+    skill = ".claude/skills/linear/SKILL.md"
+    (repo / skill).parent.mkdir(parents=True)
+    shutil.copy(ROOT / skill, repo / skill)
+    assert skill not in installer.install(repo)
+    # The lock records the file, so a changed copy is an old install, not an own skill.
+    (repo / skill).write_text("an older version")
+    assert installer.install(repo) == [skill]
+    assert (repo / skill).read_bytes() == (ROOT / skill).read_bytes()
+
+
+def test_guard_refuses_edits_and_deletes_of_installed_skills_in_every_client(session):
+    listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())["copy"]
+    skills = [p for p in listed if p.startswith((".claude/skills/", ".agents/skills/"))]
+    assert len(skills) > 20
+    for path in (
+        ".claude/skills/ship-pr/SKILL.md",
+        ".agents/skills/ship-pr/SKILL.md",
+        ".agents/skills/ship-pr/scripts/ship-target.sh",
+        str(session.root / ".claude/skills/linear/SKILL.md"),
+    ):
+        assert session.denied(session.write(path)), path
+        assert session.denied(session.replace(path, "a", "b")), path
+        assert session.denied(session.shell(f"rm {path}")), path
+        assert session.denied(session.shell(f"echo x > {path}")), path
+        if session.client == "codex":
+            patch = f"*** Begin Patch\n*** Delete File: {path}\n*** End Patch"
+            assert session.denied(session._tool("apply_patch", {"command": patch})), path
+    for command in (
+        "rm -rf .claude/skills",
+        "rm -rf .claude/skills/linear",
+        "rm .agents/skills/linear",
+        "rm .claude/skills/*/SKILL.md",
+        "rm .agents/skills/*/SKILL.md",
+        "rm .agents/skills/ship-pr/scripts/*.sh",
+        "cd .agents/skills/ship-pr && rm SK*",
+        "find .agents/skills/ -name '*.md' -delete",
+    ):
+        assert session.denied(session.shell(command)), command
+    # The repository's own skills and its reads stay open.
+    own = ".claude/skills/own/SKILL.md"
+    assert session.denied(session.write(own)) is None
+    for command in (f"rm {own}", "rm -rf .agents/skills/own", "cat .claude/skills/linear/SKILL.md"):
+        assert session.denied(session.shell(command)) is None, command
+
+
+def test_guard_refuses_every_installed_skill_file(installed, tmp_path):
+    claude = Session("claude", installed, tmp_path / "home")
+    listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())["copy"]
+    allowed = [
+        path
+        for path in listed
+        if "/skills/" in path
+        and not (claude.denied(claude.write(path)) and claude.denied(claude.shell(f"rm {path}")))
+    ]
+    assert allowed == []
 
 
 def test_shared_content_is_public_and_neutral():
@@ -352,7 +454,7 @@ def test_shared_content_is_public_and_neutral():
     listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())
     rules = (ROOT / "AGENTS.md").read_text()
     section = rules[rules.index("<!-- kory-source:begin") :]
-    texts = {p: (ROOT / p).read_text() for p in [*listed["copy"], *listed["merge"]]}
+    texts = {p: _content(ROOT / p).decode() for p in [*listed["copy"], *listed["merge"]]}
     texts["AGENTS.md"] = section[: section.index("<!-- kory-source:end")]
     for path, text in texts.items():
         assert not audit.scan(text.encode()), path

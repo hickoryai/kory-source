@@ -62,6 +62,7 @@ ui/mira/node_modules/
 ui/mira/dist/
 ui/mira/.vite/
 
-# Claude Code workspace artifacts, except the shared hook settings
+# Claude Code workspace artifacts, except the shared hook settings and skills
 .claude/*
 !.claude/settings.json
+!.claude/skills/
