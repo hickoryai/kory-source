@@ -15,6 +15,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   turns off and Settings prompts the admin to enter the key again. Startup
   can import an existing local key file. Deployments that used ephemeral
   storage need an admin to enter their key once after the upgrade.
+- **The map import command prints a short report.** A large map made one report
+  line too long for a log service to keep whole. The line now gives counts
+  without the placed and skipped ticket lists, and lists kept jobs by id and
+  ticket count, up to 20 KB. The admin route's response is unchanged. See
+  `docs/process-map-import.md`.
 
 ### Added
 
