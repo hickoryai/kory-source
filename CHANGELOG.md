@@ -18,7 +18,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The map import command prints a short report.** A large map made one report
   line too long for a log service to keep whole. The line now gives counts
   without the placed and skipped ticket lists, and lists kept jobs by id and
-  ticket count, up to 20 KB. The admin route's response is unchanged. See
+  ticket count, up to 20 KB. `kept_jobs_omitted` counts the jobs that list
+  leaves out. The admin route's response is unchanged. See
   `docs/process-map-import.md`.
 
 ### Added

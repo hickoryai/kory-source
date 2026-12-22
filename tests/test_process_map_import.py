@@ -171,6 +171,7 @@ def test_a_large_report_stays_one_short_line(reg, tmp_path, capsys, monkeypatch)
         assert item["counts"]["work"] == {"placed": 3000, "skipped": 0, "unchanged": 0}
         assert item["counts"]["jobs"] == {"total": 1000, "kept": 0}
         assert item["kept_jobs"] == []
+        assert item["kept_jobs_omitted"] == 0
         assert "work_placed" not in item and "work_skipped" not in item
 
     # A second file without those jobs keeps them all.
@@ -178,6 +179,8 @@ def test_a_large_report_stays_one_short_line(reg, tmp_path, capsys, monkeypatch)
     second = printed()["maps"]
     for item in second:
         assert item["counts"]["jobs"] == {"total": 1001, "kept": 1000}
+        assert len(item["kept_jobs"]) + item["kept_jobs_omitted"] == item["counts"]["jobs"]["kept"]
+    assert any(item["kept_jobs_omitted"] > 0 for item in second)
     listed = [job for item in second for job in item["kept_jobs"]]
     assert 0 < len(listed) < 2000
     assert all(job.keys() == {"id", "tickets"} and job["tickets"] == 3 for job in listed)

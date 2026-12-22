@@ -70,7 +70,7 @@ def run(paths: list[str], *, dry_run: bool, db, actor: str) -> list[dict]:
 def printable(reports: list[dict]) -> list[dict]:
     """The reports as printed: no ticket lists, and a bounded list of kept jobs.
 
-    ``counts.jobs.kept`` stays the true total, so a cut list shows.
+    ``kept_jobs_omitted`` counts the kept jobs left out of a map's list.
     """
     room = KEPT_JOBS_BYTES
     out = []
@@ -84,7 +84,13 @@ def printable(reports: list[dict]) -> list[dict]:
                 break
             room -= size
             kept.append(entry)
-        out.append({**{key: report[key] for key in REPORT_KEYS}, "kept_jobs": kept})
+        out.append(
+            {
+                **{key: report[key] for key in REPORT_KEYS},
+                "kept_jobs": kept,
+                "kept_jobs_omitted": len(report["kept_jobs"]) - len(kept),
+            }
+        )
     return out
 
 

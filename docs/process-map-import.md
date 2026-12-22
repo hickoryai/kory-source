@@ -18,8 +18,8 @@ accepts. The command does the same load from a shell.
   admin route still returns those lists.
 - `kept_jobs` lists jobs that the file no longer has but that still hold placed
   work, so they were not deleted: each job id and its number of tickets. All
-  these lists together take at most 20 KB. `counts.jobs.kept` is the true
-  number, so a shorter list was cut.
+  these lists together take at most 20 KB. `kept_jobs_omitted` is the number
+  of kept jobs left out of that map's list, and 0 when the list is complete.
 - A refusal prints `{"refused": "..."}`, names the
   file and field, never prints file content, and exits 1.
 
