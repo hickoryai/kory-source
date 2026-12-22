@@ -158,8 +158,7 @@ def citation_tools() -> list[dict[str, Any]]:
     """The citation judge submits a judgment for one finding, without a review envelope."""
     submit = _load_submit_tool()
     envelope = submit["function"]["parameters"]
-    envelope["required"] = []
-    envelope["properties"]["rows"]["type"] = ["array", "null"]
+    envelope["required"] = ["head", "rows"]
     return [*_READ_TOOLS, submit]
 
 
@@ -487,7 +486,10 @@ class _DecisionReads:
         from mira.registry.questions import QuestionService
 
         repo = self._context_repo(args)
-        number = int(args.get("pr_number") or self.pr_number)
+        try:
+            number = int(args.get("pr_number") or self.pr_number)
+        except (TypeError, ValueError, OverflowError):
+            return {"error": "InvalidPullRequestNumber"}
         expected_head = str(args.get("expected_head_sha") or self.head)
         if self.base is not None and (
             repo != self.repo or number != self.pr_number or expected_head != self.head
@@ -536,7 +538,10 @@ class _DecisionReads:
         return {"items": items, "has_more": has_more}
 
     def _chain(self, args: dict[str, Any]) -> Any:
-        return self.registry.chain(str(args["id"]), self.access)
+        decision_id = args.get("id")
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            return {"error": "InvalidDecisionId"}
+        return self.registry.chain(decision_id, self.access)
 
     def _context_repo(self, args: dict[str, Any]) -> str:
         repo = args.get("repo")

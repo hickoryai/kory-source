@@ -1271,6 +1271,22 @@ async def test_scoped_context_alone_is_unchecked(
     assert result.required_check_incomplete
 
 
+async def test_invalid_tool_arguments_allow_a_retry(frozen_registry_evidence: AsyncMock) -> None:
+    registry = _registry()
+    reads = _DecisionReads(registry, _snapshot(), frozen_base=BASE)
+
+    answer = await reads.execute("explain_pr_decisions", {"pr_number": "invalid"})
+    assert json.loads(answer) == {"error": "InvalidPullRequestNumber"}
+    answer = await reads.execute("get_decision_chain", {})
+    assert json.loads(answer) == {"error": "InvalidDecisionId"}
+    frozen_registry_evidence.assert_not_awaited()
+    registry.chain.assert_not_called()
+
+    await reads.execute("explain_pr_decisions", {})
+    assert reads.explanation_checked
+    assert not reads.failure
+
+
 async def test_explain_without_a_head_returns_only_an_error(
     frozen_registry_evidence: AsyncMock,
 ) -> None:

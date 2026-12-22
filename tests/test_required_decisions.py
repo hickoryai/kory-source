@@ -1363,8 +1363,11 @@ def test_decision_row_confidence_is_the_reviewers_own() -> None:
     assert "reviewer confidence not given" in format_comment_body(missing, "kory-source")
     from mira.registry.review_decisions import citation_tools
 
-    submit = citation_tools()[-1]["function"]["parameters"]["properties"]["rows"]["items"]
-    assert submit["properties"]["confidence"]["maximum"] == 1.0
+    submit = citation_tools()[-1]["function"]["parameters"]
+    assert set(submit["required"]) == {"head", "rows"}
+    rows = submit["properties"]["rows"]
+    assert rows["type"] == "array"
+    assert rows["items"]["properties"]["confidence"]["maximum"] == 1.0
 
 
 def test_the_reviewer_prompt_has_one_rule_for_decisions() -> None:
