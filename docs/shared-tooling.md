@@ -63,6 +63,10 @@ and it can hold a turn that made no such claim. That costs one extra reply. It
 sees memory files that an agent's tool call wrote, not notes a CLI saves by
 itself in the background.
 
+In a shell command it sees redirects, common file commands, and paths named to an
+interpreter such as `python3` or `node`. A memory written inside a script file that
+the command runs directly, such as `./save.sh`, is not seen.
+
 Session state is kept in `~/.local/state/kory-source-hooks/`. It holds file
 paths, hashes and times, never memory or reply text.
 

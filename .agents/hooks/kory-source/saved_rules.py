@@ -23,7 +23,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from payload import Payload
-from shell_commands import operations, parse
+from shell_commands import operations, parse, scripts
 
 try:
     import fcntl
@@ -142,17 +142,22 @@ def memory_path(path: str, cwd: str) -> str | None:
         return None
     if any(fnmatch.fnmatchcase(name, index) for index in _INDEXES):
         return None
-    # Claude Code: <config folder>/projects/<project>/memory/. A repository may have such a path too.
-    claude = (_home("CLAUDE_CONFIG_DIR", ".claude"), Path.home() / ".claude")
-    outside = not file.startswith(os.path.normpath(cwd) + os.sep)
-    outside = outside or file.startswith(tuple(f"{folder}{os.sep}" for folder in claude))
-    if outside and re.search(r"/projects/[^/]+/memory/", file.replace(os.sep, "/")):
-        return file
+    folders = _memory_folders(cwd)
+    if re.search(r"/projects/[^/]+/memory/", file.replace(os.sep, "/")):
+        # Claude Code: <config folder>/projects/<project>/memory/. Other folders may look the same.
+        folders += [_home("CLAUDE_CONFIG_DIR", ".claude"), Path.home() / ".claude"]
     real = os.path.realpath(file)
-    for folder in _memory_folders(cwd):
-        if file.startswith(f"{folder}{os.sep}") or real.startswith(os.path.realpath(folder) + "/"):
+    for folder in folders:
+        inside = real.startswith(os.path.realpath(folder) + os.sep)
+        if inside or file.startswith(f"{folder}{os.sep}"):
             return file
     return None
+
+
+def _names(text: str, path: str) -> bool:
+    """Whether ``text`` has the file name of ``path``, and not only as part of a longer name."""
+    name = re.escape(os.path.basename(path))
+    return bool(re.search(rf"(?<![\w.-]){name}(?![\w-]|\.\w)", text))
 
 
 def _digest(path: str) -> str | None:
@@ -171,16 +176,19 @@ def _written(payload: Payload, cwd: str) -> list[str]:
         targets = operations(command, base)
         paths += [os.path.join(f, p) for mode, p, f in targets if mode in ("write", "append")]
         # A script writes by itself, so take a memory path it names that changed just now.
-        for path in re.findall(r"[~/][^\s'\"`;|&<>()]*\.(?:md|txt|json)\b", command):
+        # Other programs, such as cat, only read the paths that are not in the targets.
+        named = r"[~/][^\s'\"`;|&<>()]*\.(?:md|txt|json)\b"
+        for path in re.findall(named, "\n".join(scripts(command))):
             with contextlib.suppress(OSError):
                 if time.time() - Path(path).expanduser().stat().st_mtime < _RECENT_SECONDS:
                     paths.append(path)
-    elif payload.client == "kory" and payload.tool.startswith("memory__"):
-        # The memory tool of the kory CLI picks the file itself.
+    elif payload.client == "kory" and re.match(r"memory__(?!retrieve|remove)", payload.tool):
+        # The memory tool of the kory CLI picks the file itself: the one that changed last.
+        changed = []
         for file in (f for folder in _kory_folders(base) for f in folder.glob("*.txt")):
             with contextlib.suppress(OSError):
-                if time.time() - file.stat().st_mtime < 60:
-                    paths.append(str(file))
+                changed.append((file.stat().st_mtime, str(file)))
+        paths += [path for at, path in sorted(changed)[-1:] if time.time() - at < 60]
     found = (memory_path(path, base) for path in paths)
     return list(dict.fromkeys(path for path in found if path and os.path.isfile(path)))
 
@@ -294,7 +302,7 @@ def after_tool(payload: Payload, root: Path) -> None:
     cwd = payload.cwd or str(root)
     text = save_arguments(payload)
     saved = text is not None and succeeded(payload)
-    written = [] if text is not None else _written(payload, cwd)
+    written = _written(payload, cwd)  # One shell call can write a memory and save a decision.
     if not (saved or written or payload.client == "kory"):
         return
     with _open(payload.session) as session:
@@ -311,7 +319,7 @@ def after_tool(payload: Payload, root: Path) -> None:
                 pending.append(path)
         if saved:
             session["saved"] = True
-            named = [path for path in pending if os.path.basename(path) in str(text)]
+            named = [path for path in pending if _names(str(text), path)]
             for path in named:
                 recorded[path] = _digest(path)
             known = {os.path.basename(path) for path in named}

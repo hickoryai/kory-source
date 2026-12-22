@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -623,6 +624,78 @@ def test_a_save_that_names_another_file_does_not_cover_a_memory(session):
     assert "scoring-pr-scope.md" in session.stop("Done.")
 
 
+def test_a_save_covers_only_the_whole_file_name(session):
+    session.prompt()
+    session.memory("notes.md")
+    session.memory("release-notes.md")
+    session.save("Memory file: release-notes.md.")
+    held = session.stop("Done.")
+    assert "/notes.md" in held
+    assert "release-notes.md" not in held
+
+
+def test_a_shell_read_is_not_a_write(session):
+    file = session.home / ".claude/projects/-work-repo/memory/read.md"
+    file.parent.mkdir(parents=True)
+    file.write_text("rule")
+    session.prompt()
+    for command in (f"cat {file}", f"grep -n rule {file} | head", f"python3 -V; cat {file}"):
+        session.fire("PostToolUse", **session.shell(command))
+    assert session.stop("Done.") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd /tmp && python3 - <<'E'\nopen('{file}','w')\nE",
+        "X=1 python3.12 write.py {file}",
+        'bash -c "node write.js {file}"',
+        "F={file}\nuv run write.py $F",
+    ],
+)
+def test_a_script_write_is_found_anywhere_in_a_command(installed, tmp_path, command):
+    session = Session("claude", installed, tmp_path / "home")
+    file = session.home / ".claude/projects/-work-repo/memory/script.md"
+    file.parent.mkdir(parents=True)
+    file.write_text("rule")
+    session.fire("PostToolUse", **session.shell(command.replace("{file}", str(file))))
+    assert "script.md" in session.stop("Done.")
+
+
+@pytest.mark.parametrize(
+    ("name", "stored", "held"),
+    [("other.md", True, True), ("other.md", False, True), ("both.md", False, True)]
+    + [("both.md", True, False)],
+)
+def test_one_command_can_write_a_memory_and_save(installed, tmp_path, name, stored, held):
+    session = Session("claude", installed, tmp_path / "home")
+    file = session.home / ".claude/projects/-work-repo/memory/both.md"
+    file.parent.mkdir(parents=True)
+    file.write_text("rule")
+    body = json.dumps({"body": f"Memory file: {name}"})
+    call = f"echo rule > {file}; kory mcp-call kory-source put_decision --args '{body}'"
+    answer = json.dumps({"object": {"id": "dec_0123456789ab"}}) if stored else "refused"
+    session.fire("PostToolUse", **session.shell(call), tool_response={"stdout": answer})
+    assert bool(session.stop("Done.")) is held
+
+
+def test_the_kory_memory_tool_wrote_only_the_newest_file(installed, tmp_path):
+    session = Session("kory", installed, tmp_path / "home")
+    folder = session.home / ".config/kory/memory"
+    folder.mkdir(parents=True)
+    for name, age in (("older.txt", 20), ("newer.txt", 5)):
+        (folder / name).write_text("rule")
+        os.utime(folder / name, (time.time() - age,) * 2)
+    session.prompt()
+    session.fire("PostToolUse", tool_name="memory__retrieve_memories", tool_input={})
+    assert session.stop("Done.") is None
+    session.prompt()
+    session.fire("PostToolUse", tool_name="memory__store", tool_input={"category": "newer"})
+    held = session.stop("Done.")
+    assert "newer.txt" in held
+    assert "older.txt" not in held
+
+
 def test_a_shell_write_is_a_memory_too(session):
     session.prompt()
     file = session.home / ".claude/projects/-work-repo/memory/shell.md"
@@ -638,6 +711,7 @@ def test_only_memory_files_count(session):
     for path in (
         session.home / ".claude/projects/-work-repo/memory/MEMORY.md",
         session.root / "projects/app/memory/design.md",
+        session.home / "projects/app/memory/notes.md",
         session.root / "README.md",
     ):
         path.parent.mkdir(parents=True, exist_ok=True)

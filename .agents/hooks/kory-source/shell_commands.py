@@ -21,6 +21,7 @@ _WRAPPER_VALUES = {
     "xargs": {"-I", "-n", "-P", "-L", "-d"},
 }
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_INTERPRETER = re.compile(r"(?:python|pypy|node|deno|bun|ruby|perl|php|uv)[\d.]*")
 _REMOVERS = {"rm", "rmdir", "unlink", "shred", "trash"}
 _COPIERS = {"cp", "install", "ln", "rsync"}
 _ROOT_COMMAND = "git rev-parse --show-toplevel"
@@ -262,6 +263,21 @@ def _operations(words: list[str]) -> list[tuple[str, str]]:
     if name == "git" and args[:1] == ["mv"]:
         return [("remove", a) for a in _plain(args[1:])[:-1]] + _onto(args[1:], recursive=True)
     return []
+
+
+def scripts(text: str, depth: int = 0) -> list[str]:
+    """The words and input of each interpreter ``text`` runs. Such a program can write by itself."""
+    found: list[str] = []
+    for command in parse(text, {"HOME": os.path.expanduser("~")}):
+        words = _unwrap(command.words)
+        name = os.path.basename(words[0]) if words else ""
+        if _INTERPRETER.fullmatch(name):
+            found.append("\n".join([*words, command.stdin]))
+        elif name in _SHELLS and depth < 4:
+            flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
+            script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
+            found += scripts(script, depth + 1)
+    return found
 
 
 def operations(text: str, cwd: str, root: str | None = None, depth: int = 0) -> list:
