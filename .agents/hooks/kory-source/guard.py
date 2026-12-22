@@ -38,6 +38,15 @@ class Install:
         self.root = str(root)
         copy, self.merged = state.shared_files(root)
         self.files = {*copy, state.LOCK}
+        # A shared link to a folder gives its files a second path, and a pattern can use it.
+        for link in copy:
+            if (root / link).is_symlink():
+                real = os.path.normpath(
+                    os.path.join(os.path.dirname(link), os.readlink(root / link))
+                )
+                self.files |= {
+                    link + path[len(real) :] for path in copy if path.startswith(real + "/")
+                }
         self.folders = {
             parent
             for path in [*self.files, *self.merged]

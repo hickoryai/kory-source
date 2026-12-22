@@ -93,6 +93,23 @@ jobs:
           $run .agents/hooks/kory-source/hook.py PreToolUse < "$RUNNER_TEMP/call.json" || code=$?
           test "$code" = 2
 
+  # Engineers run the shared skills on laptops. macOS runs the scripts with
+  # bash 3.2 and BSD tools, which Linux CI cannot show.
+  shared-skills-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Check that the stock bash is the old one
+        run: /bin/bash -c '[ "${BASH_VERSINFO[0]}" = 3 ]'
+
+      - name: Test the shared skills
+        run: >-
+          uv run --no-project --python 3.9 --with pytest
+          pytest tests/test_shared_skills.py -v --noconftest
+
   # The same suite against MySQL. Store tests parametrized over servers run
   # their MySQL case here; the Postgres cases run in the job above.
   python-mysql:
