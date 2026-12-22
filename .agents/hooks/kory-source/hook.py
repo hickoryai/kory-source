@@ -47,7 +47,16 @@ def _start_report(root: Path, client: str) -> str:
     import install_state as state
 
     parts = []
-    if found := state.problems(root):
+    problems = state.problems(root)
+    twice = [problem for problem in problems if problem.endswith(state.TWICE)]
+    if twice:
+        parts.append(
+            "A client may use a changed Kory Source server here:\n"
+            + "\n".join(f"- {problem}" for problem in twice)
+            + "\nThe installer cannot repair this. Delete the extra definition or keys, keep the "
+            "marked block, and tell the person."
+        )
+    if found := [problem for problem in problems if problem not in twice]:
         parts.append(
             "The shared Kory Source files in this repository are missing or old:\n"
             + "\n".join(f"- {problem}" for problem in found)

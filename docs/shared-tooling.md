@@ -92,6 +92,11 @@ same address, the script adds nothing to that file, and the guard does not
 protect the entry. The session-start report tells a client when its file has no
 entry.
 
+In `.codex/config.toml`, a key below the end marker still belongs to the marked
+table, because the markers are only comments. The guard refuses an edit that
+changes the server from outside the block. If the file already has one, the
+installer writes nothing and the session-start report says what to delete.
+
 **The address must be exactly the gateway address that the kory router
 trusts**, which is `gateway_url` under `agent_networks` in its configuration.
 The router joins its agent network from a checkout that has no `.mcp.json`. Once

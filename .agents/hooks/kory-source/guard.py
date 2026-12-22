@@ -39,6 +39,7 @@ class Install:
         copy, merged = state.shared_files(root)
         # A server entry the installer did not write is the repository's own.
         written = state.lock_record(root)["entries"]
+        self.written = written
         self.merged = {p: k for p, k in merged.items() if p in written or not k.startswith("mcp-")}
         self.files = {*copy, state.LOCK}
         # A shared link to a folder gives its files a second path, and a pattern can use it.
@@ -105,6 +106,15 @@ def _installs(path: str, cache: dict[str, Install | None]) -> list[tuple[Install
     return found
 
 
+def _restores(after: str | None, written: list) -> bool:
+    try:
+        return (
+            after is not None and state.owned_digest(state.owned("mcp-toml", after)) == written[1]
+        )
+    except ValueError:
+        return False
+
+
 def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
     path = os.path.join(cwd, os.path.expanduser(edit.path.replace("file://", "", 1)))
     for install, relative in _installs(path, cache):
@@ -118,8 +128,18 @@ def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
         try:
             text = (Path(install.root) / relative).read_text(encoding="utf-8")
             before = state.owned(kind, text)
-        except (OSError, ValueError):
+        except OSError:
             continue
+        except ValueError:
+            if kind != "mcp-toml":
+                continue
+            # The server is already changed or unreadable. Only an edit that restores it may run.
+            if _restores(edit.apply(text), install.written[relative]):
+                continue
+            return (
+                f"{relative} no longer defines the Kory Source server as installed, and this edit "
+                f"does not restore it. Take out what was added around the marked block. {ADVICE}"
+            )
         if before is None:
             continue
         after = edit.apply(text)

@@ -18,6 +18,8 @@ import os
 import re
 from pathlib import Path
 
+import toml_reader
+
 HOOK_DIR = ".agents/hooks/kory-source"
 OWNED_DIRS = (HOOK_DIR, ".agents/plugins/kory-source")
 LIST = HOOK_DIR + "/files.json"
@@ -31,6 +33,7 @@ END = "<!-- kory-source:end -->"
 # The MCP server entry. The name is the one the kory router's agent network looks for.
 SERVER = "kory"
 MCP_FILE = ".mcp.json"
+TWICE = f"it defines the `{SERVER}` server twice, or adds keys to it outside the marked block"
 TOML_BEGIN = "# kory-source:begin"
 TOML_END = "# kory-source:end"
 KINDS = ("hooks", "named-hooks", "section", "mcp-json", "mcp-toml")
@@ -114,76 +117,30 @@ def section_span(text: str, kind: str = "section") -> tuple[int, int] | None:
     return begins[0], ends[0]
 
 
-_TOML_KEY = re.compile(r"""\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([\w-]+))\s*(\.?)""")
-_TOML_ESCAPE = re.compile(r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))")
-
-
-def _toml_keys(text: str) -> tuple[list[str], str]:
-    """The dotted key at the start of ``text``, with its escapes read, and what follows it."""
-
-    def plain(found: re.Match) -> str:
-        code = found.group(1) or found.group(2)
-        return chr(int(code, 16)) if code else found.group(3)
-
-    keys: list[str] = []
-    while found := _TOML_KEY.match(text):
-        quoted, literal, bare, dot = found.groups()
-        keys.append(
-            _TOML_ESCAPE.sub(plain, quoted) if quoted is not None else literal or bare or ""
-        )
-        text = text[found.end() :]
-        if not dot:
-            break
-    return keys, text
-
-
-def _toml_servers(text: str) -> tuple[set[str], set[str], bool]:
-    """The names and addresses of a TOML file's MCP servers, and whether they are in an inline
-    table, which nothing can be added to. Python 3.9 has no TOML parser.
-    """
-    names, addresses, inline = set(), set(), False
-    table: list[str] = []
-    for line in map(str.strip, text.splitlines()):
-        keys, rest = _toml_keys(line.lstrip("["))
-        value = ""
-        if line.startswith("[") and rest.startswith("]"):
-            path = table = keys
-        elif keys and rest.startswith("="):
-            path, value = table + keys, rest[1:]
-            if path == ["mcp_servers"]:
-                inline = True
-                names |= set(re.findall(r"""([\w-]+)["']?\s*=\s*\{""", value))
-                addresses |= set(re.findall(r"""\burl\s*=\s*["'](.*?)["']""", value))
-        else:
-            continue
-        if path[:1] == ["mcp_servers"] and len(path) > 1:
-            names.add(path[1])
-            if path[2:] == ["url"] and (found := re.match(r"""\s*(["'])(.*?)\1""", value)):
-                addresses.add(found.group(2))
-    return names, addresses, inline
-
-
-def _json_servers(text: str) -> dict:
-    servers = load_json(text).get("mcpServers", {})
+def _servers(kind: str, text: str) -> dict:
+    """The MCP servers in a client's settings file, by name."""
+    if kind == "mcp-toml":
+        key = "mcp_servers"
+        try:
+            servers = toml_reader.loads(text).get(key, {})
+        except toml_reader.TomlError as exc:
+            raise StateError(f"it is not valid TOML ({exc})") from exc
+    else:
+        key = "mcpServers"
+        servers = load_json(text).get(key, {})
     if not isinstance(servers, dict):
-        raise StateError("its `mcpServers` value is not an object")
+        raise StateError(f"its `{key}` value is not an object")
     return servers
 
 
 def has_server(kind: str, text: str, address: str | None) -> bool:
     """Whether a file has a server of our name, or any server at ``address``."""
-    inline = False
-    if kind == "mcp-toml":
-        names, addresses, inline = _toml_servers(text)
-    else:
-        names = _json_servers(text)
-        urls = [str(s.get("url", "")) for s in names.values() if isinstance(s, dict)]
+    servers = _servers(kind, text)
+    urls = [str(s.get("url", "")) for s in servers.values() if isinstance(s, dict)]
+    if kind == "mcp-json":
         # `${VARIABLE:-address}` is at that address unless a person sets the variable.
-        addresses = {re.sub(r"\$\{\w+:-([^}]*)\}", r"\1", url) for url in urls}
-    found = SERVER in names or (address is not None and address in addresses)
-    if inline and not found:
-        raise StateError("it has an inline `mcp_servers` table, which cannot be extended")
-    return found
+        urls = [re.sub(r"\$\{\w+:-([^}]*)\}", r"\1", url) for url in urls]
+    return SERVER in servers or (address is not None and address in urls)
 
 
 def owned(kind: str, text: str) -> object:
@@ -191,12 +148,14 @@ def owned(kind: str, text: str) -> object:
     if kind in ("section", "mcp-toml"):
         span = section_span(text, kind)
         if span and kind == "mcp-toml":
-            names, _, inline = _toml_servers(text[: span[0]] + text[span[1] :])
-            if inline or SERVER in names:
-                raise StateError(f"it defines the `{SERVER}` server twice")
+            # The markers are comments, so a key after the last one can still be in our table, and
+            # a block inside a string defines nothing. What a client reads must be the block alone.
+            alone = _servers(kind, text[span[0] : span[1]])
+            if _servers(kind, text).get(SERVER) != alone.get(SERVER):
+                raise StateError(TWICE)
         return text[span[0] : span[1]].replace("\r\n", "\n") if span else None
     if kind == "mcp-json":
-        return _json_servers(text).get(SERVER)
+        return _servers(kind, text).get(SERVER)
     data = load_json(text)
     if kind == "named-hooks":
         return data.get(HOOK_NAME)
@@ -271,8 +230,9 @@ def problems(root: Path) -> list[str]:
             value = owned(kind, (root / path).read_text(encoding="utf-8"))
         except FileNotFoundError:
             value = None
-        except (OSError, ValueError):
-            found.append(f"{path} cannot be read")
+        except (OSError, ValueError) as exc:
+            twice = str(exc) == TWICE
+            found.append(f"{path}: {TWICE}" if twice else f"{path} cannot be read")
             continue
         if value is None:
             found.append(f"{path} has no Kory Source entries")

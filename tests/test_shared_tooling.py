@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -618,6 +619,10 @@ def test_the_mcp_entry_leaves_a_repository_s_other_servers(repo, installer):
         (CODEX, '[mcp_servers]\n"\\U0000006bory" = { url = "https://a.example/mcp" }\n'),
         (CODEX, f'[mcp_servers.renamed]\nurl = "{ADDRESS}" # own\n'),
         (CODEX, 'mcp_servers = { kory = { url = "https://a.example/mcp" } }\n'),
+        (CODEX, 'mcp_servers = { "\\u006bory" = { url = "https://a.example/mcp" } }\n'),
+        (CODEX, f'[mcp_servers]\nrenamed = {{ url = "{ADDRESS}" }}\n'),
+        (CODEX, f'[mcp_servers]\nrenamed = {{ args = ["}}"], "url" = "{ADDRESS}" }}\n'),
+        (CODEX, 'mcp_servers.kory.url = "https://a.example/mcp"\n'),
     ],
 )
 def test_an_existing_server_stays_as_it_is(repo, installer, tmp_path, path, text):
@@ -693,7 +698,49 @@ def test_an_escaped_name_cannot_replace_the_codex_server(installed, tmp_path, se
     session = Session("claude", installed, tmp_path / "home")
     assert session.denied(session.write(CODEX, changed))
     (installed / CODEX).write_text(changed)
-    assert f"{CODEX} cannot be read" in session.start()
+    report = session.start()
+    assert "defines the `kory` server twice" in report and "Delete" in report
+    assert "cannot be read" not in report and "Run `" not in report
+    # Only the edit that takes the extra definition out again is allowed.
+    assert session.denied(session.write(CODEX, changed + "# more\n"))
+    assert session.denied(session.write(CODEX, text)) is None
+
+
+@pytest.mark.parametrize("end", ["enabled = false", 'command = "own"', 'url = "https://a.example"'])
+def test_a_key_after_the_end_marker_still_belongs_to_the_server(
+    installed, installer, tmp_path, end
+):
+    text = (installed / CODEX).read_text()
+    session = Session("claude", installed, tmp_path / "home")
+    assert session.denied(session.write(CODEX, text + "# own\n")) is None
+    assert session.denied(session.write(CODEX, text + end + "\n"))
+    (installed / CODEX).write_text(text + end + "\n")
+    assert CODEX in session.start()
+    before = _snapshot(installed)
+    with pytest.raises(installer.InstallError, match="kory|twice"):
+        installer.install(installed)
+    assert _snapshot(installed) == before
+
+
+def test_a_multiline_inline_table_with_our_server_stays(repo, installer):
+    text = 'mcp_servers = {\n  kory = { url = "https://a.example/mcp" }\n}\n'
+    (repo / ".codex").mkdir()
+    (repo / CODEX).write_text(text)
+    assert CODEX not in installer.install(repo)
+    assert (repo / CODEX).read_text() == text
+
+
+@pytest.mark.parametrize("value", ["[]", "null"])
+def test_a_later_install_refuses_servers_that_are_not_an_object(
+    installed, installer, capsys, value
+):
+    (installed / MCP).write_text('{"mcpServers": ' + value + "}")
+    before = _snapshot(installed)
+    assert installer.main(["--target", str(installed)]) == 1
+    assert "Nothing installed: .mcp.json: its `mcpServers` value is not an object" in (
+        capsys.readouterr().err
+    )
+    assert _snapshot(installed) == before
 
 
 def test_a_dot_or_escape_in_another_server_s_name_is_only_a_name(repo, installer):
@@ -705,6 +752,73 @@ def test_a_dot_or_escape_in_another_server_s_name_is_only_a_name(repo, installer
     installer.install(repo)
     servers = tomllib.loads((repo / CODEX).read_text())["mcp_servers"]
     assert set(servers) == {"a.kory", "\\u006bory", "kory"}
+
+
+def _shape(value: object) -> object:
+    """Tables, keys and strings. The reader does not convert other values."""
+    if isinstance(value, dict):
+        return {key: _shape(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_shape(item) for item in value]
+    return value if isinstance(value, str) else None
+
+
+def test_the_toml_reader_agrees_with_tomllib():
+    reader = _module("toml_reader", ROOT / ".agents/hooks/kory-source/toml_reader.py")
+    parts = [
+        "[",
+        "[[",
+        "]",
+        "]]",
+        "{",
+        "}",
+        "=",
+        ",",
+        ".",
+        "#",
+        "'",
+        '"',
+        "\\",
+        "\n",
+        "\r\n",
+        '"""',
+        "'''",
+        "a",
+        "b",
+        '"a"',
+        "'b'",
+        '"\\u0061"',
+        "1",
+        "-1.5e3",
+        "0x1F",
+        "1a",
+        "true",
+        "2026-01-02",
+        "2026-01-02T03:04:05Z",
+        "[a]\n",
+        "[[a]]\n",
+        "[a.b]\n",
+        "a.b=1\n",
+        'b.c="x"\n',
+        'a={b="x"}\n',
+        'x=[1,"a",{b=1}]\n',
+        '_="""\n',
+        '"""\n',
+    ]
+    pick = random.Random(1)
+    valid = 0
+    for _ in range(40_000):
+        text = "".join(pick.choices(parts, k=pick.randint(1, 8)))
+        try:
+            expected = _shape(tomllib.loads(text))
+        except ValueError:
+            continue
+        valid += 1
+        assert _shape(reader.loads(text)) == expected, text
+    assert valid > 2_000
+    for text in ("a = 1a", "a = 1\na = 2", "[a]\n[a]", "a = {}\n[a.b]", "a = " + "[" * 5000):
+        with pytest.raises(reader.TomlError):
+            reader.loads(text)
 
 
 def test_the_codex_settings_name_their_client():

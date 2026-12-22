@@ -54,19 +54,28 @@ def _dump(data: dict, like: str | None) -> str:
     return text.replace("\n", "\r\n") if like and "\r\n" in like else text
 
 
+def _merge_section(kind: str, body: str, ours: str) -> str:
+    span = state.section_span(body, kind)
+    if span and body[span[0] : span[1]].replace("\r\n", "\n") == ours:
+        return body
+    eol = "\r\n" if "\r\n" in body else "\n"
+    section = ours.replace("\n", eol)
+    if span:
+        return body[: span[0]] + section + body[span[1] :]
+    body = body.rstrip("\r\n")
+    return (body + eol * 2 if body else "") + section + eol
+
+
 def merge(kind: str, text: str | None, ours: object) -> str:
     """``text`` with its Kory Source part replaced by ``ours`` and nothing else changed."""
+    if kind == "mcp-toml":
+        merged = _merge_section(kind, text or "", str(ours))
+        state.owned(kind, merged)  # Refuses when the rest of the file changes the server.
+        return merged
     if text is not None and text.strip() and state.owned(kind, text) == ours:
         return text
-    if kind in ("section", "mcp-toml"):
-        body = text or ""
-        eol = "\r\n" if "\r\n" in body else "\n"
-        section = str(ours).replace("\n", eol)
-        span = state.section_span(body, kind)
-        if span:
-            return body[: span[0]] + section + body[span[1] :]
-        body = body.rstrip("\r\n")
-        return (body + eol * 2 if body else "") + section + eol
+    if kind == "section":
+        return _merge_section(kind, text or "", str(ours))
     data = state.load_json(text) if text and text.strip() else {}
     if kind == "named-hooks":
         data[state.HOOK_NAME] = ours
@@ -168,7 +177,7 @@ def install(target: Path) -> list[str]:
             continue
         try:
             # A server that no earlier install wrote is the repository's own, and stays.
-            marked = kind == "mcp-toml" and state.owned(kind, text)
+            marked = kind == "mcp-toml" and state.section_span(text, kind)
             if not marked and state.has_server(kind, text, address):
                 del entries[path]
         except ValueError as exc:
