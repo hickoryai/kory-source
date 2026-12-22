@@ -148,6 +148,8 @@ class Actor:
     # Only the trusted gateway adapter may populate this. Ordinary JWTs,
     # including signed session claims, confer no ticket dispatch authority.
     ticket_dispatch: TicketDispatchBinding | None = None
+    # Set only by the gateway token verifiers for scoped agent messaging.
+    verified_workstation: bool = False
 
     @property
     def is_human(self) -> bool:

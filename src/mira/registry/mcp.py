@@ -984,6 +984,8 @@ async def _call_tool(
         # Sessions and messages: identity from the token, no corpus access involved.
         # Blocking database work runs off the event loop that serves the streams.
         return await asyncio.to_thread(agent_network.call_tool, name, args, actor)
+    if actor.verified_workstation:
+        raise Forbidden("this token is scoped to agent messaging")
     if name in workstations.TOOL_NAMES:
         return await asyncio.to_thread(workstations.call_tool, name, args, actor)
     if name in ticket_tools.TOOL_NAMES:
@@ -1486,6 +1488,11 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
     if "id" not in msg:
         return None  # notification
     params = msg.get("params") or {}
+    if actor.verified_workstation:
+        if claims is not None and time.time() >= claims["exp"]:
+            return _error(msg_id, -32001, "verified workstation token has expired")
+        if not isinstance(params, dict):
+            return _error(msg_id, -32602, "params must be an object")
     if method == "initialize":
         requested = params.get("protocolVersion")
         version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
@@ -1495,15 +1502,25 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": "1"},
-                "instructions": guidance.mcp_instructions(),
+                "instructions": (
+                    "Use the agent session and messaging tools with your pinned session."
+                    if actor.verified_workstation
+                    else guidance.mcp_instructions()
+                ),
             },
         )
     if method == "ping":
         return _result(msg_id, {})
     if method == "tools/list":
-        return _result(msg_id, {"tools": TOOLS})
+        tools = agent_network.VERIFIED_WORKSTATION_TOOLS if actor.verified_workstation else TOOLS
+        return _result(msg_id, {"tools": tools})
     if method == "tools/call":
         name = str(params.get("name") or "")
+        if actor.verified_workstation:
+            if name not in agent_network.TOOL_NAMES:
+                return _tool_error(msg_id, "this token is scoped to agent messaging")
+            if not isinstance(params.get("arguments", {}), dict):
+                return _error(msg_id, -32602, "arguments must be an object")
         if name not in {t["name"] for t in TOOLS}:
             return _error(msg_id, -32602, f"unknown tool {name}")
         if name in workstations.TOOL_NAMES and "repos" in (claims or {}):

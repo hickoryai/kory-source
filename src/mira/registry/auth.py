@@ -14,7 +14,8 @@ accepts it only by opting in. A workstation stream token has its own
 audience and a signed workstation ID. Only the workstation stream verifier
 accepts that audience. A ticket dispatch token is RS256, names a live
 workstation connection, and is accepted only by the MCP verifier for a
-single bound call. Ordinary tokens omit ``aud``.
+single bound call. Verified shared workstation tokens have separate MCP and
+receive-stream audiences and a pinned session. Ordinary tokens omit ``aud``.
 
 ``mint_token`` signs a token that ``verify_token`` accepts, for deployments
 without a gateway that issues them (see ``docs/mcp-standalone.md``).
@@ -27,8 +28,8 @@ import re
 import time
 from dataclasses import replace
 
-from mira.registry.agent_network import session_principal
-from mira.registry.model import Actor, OriginalTicketSession, TicketDispatchBinding
+from mira.registry.agent_network import _address, session_principal, workstation_session_address
+from mira.registry.model import Actor, OriginalTicketSession, RegistryError, TicketDispatchBinding
 
 
 class AuthError(Exception):
@@ -44,6 +45,20 @@ STREAM_AUDIENCE = "kory-source:agent-stream"
 RECEIVE_ONLY_REFUSED = "this token can only receive messages on the agent stream"
 WORKSTATION_STREAM_AUDIENCE = "kory-source:workstation-stream"
 TICKET_DISPATCH_AUDIENCE = "kory-source:ticket-dispatch"
+AGENT_MESSAGING_AUDIENCE = "kory-source:agent-messaging"
+AGENT_MESSAGING_STREAM_AUDIENCE = "kory-source:agent-messaging-stream"
+_MESSAGING_AUDIENCES = (AGENT_MESSAGING_AUDIENCE, AGENT_MESSAGING_STREAM_AUDIENCE)
+_MESSAGING_REQUIRED = {
+    "aud",
+    "exp",
+    "iat",
+    "kind",
+    "model",
+    "owner",
+    "session",
+    "sub",
+    "verified_workstation",
+}
 _WORKSTATION_ID = re.compile(r"w-[0-9a-f]{32}")
 _CONNECTION_ID = re.compile(r"c-[0-9a-f]{32}")
 _FENCE_ID = re.compile(r"[0-9a-f]{32}")
@@ -69,7 +84,11 @@ _TICKET_DISPATCH_CLAIMS = _WORKSTATION_STREAM_CLAIMS | {
 
 def is_receive_only(claims: dict) -> bool:
     """Whether verified ``claims`` belong to a receive-only stream token."""
-    return claims.get("aud") in (STREAM_AUDIENCE, [STREAM_AUDIENCE])
+    return claims.get("aud") in (
+        STREAM_AUDIENCE,
+        [STREAM_AUDIENCE],
+        AGENT_MESSAGING_STREAM_AUDIENCE,
+    )
 
 
 def actor_from_token(token: str) -> Actor:
@@ -85,6 +104,10 @@ def verify_token(token: str, *, allow_receive_only: bool = False) -> tuple[Actor
 
 
 def _verify_ordinary_claims(claims: dict, *, allow_receive_only: bool) -> tuple[Actor, dict]:
+    if claims.get("aud") == AGENT_MESSAGING_STREAM_AUDIENCE and not allow_receive_only:
+        raise ReceiveOnlyToken(RECEIVE_ONLY_REFUSED)
+    if claims.get("aud") in _MESSAGING_AUDIENCES:
+        raise AuthError("invalid token: Invalid audience")
     if "aud" in claims and not is_receive_only(claims):
         raise AuthError("invalid token: Invalid audience")
     actor = _actor_from_claims(claims)
@@ -122,6 +145,11 @@ def _verified_claims(token: str) -> dict:
         raise AuthError(f"invalid token: {exc}") from None
     if claims.get("aud") == TICKET_DISPATCH_AUDIENCE and alg != "RS256":
         raise AuthError("ticket dispatch requires an RS256 gateway token")
+    if claims.get("aud") in _MESSAGING_AUDIENCES:
+        if alg != "RS256":
+            raise AuthError("verified workstation messaging requires an RS256 gateway token")
+    elif "verified_workstation" in claims:
+        raise AuthError("verified_workstation is reserved for scoped agent messaging")
     return claims
 
 
@@ -168,6 +196,8 @@ def verify_header(authorization: str, *, allow_receive_only: bool = False) -> tu
 def verify_mcp_header(authorization: str) -> tuple[Actor, dict]:
     """Verify a registry bearer for /mcp. Dispatch still requires a matching call."""
     claims = _verified_claims(_bearer_token(authorization))
+    if claims.get("aud") == AGENT_MESSAGING_AUDIENCE:
+        return _verified_workstation_actor(claims), claims
     if claims.get("aud") != TICKET_DISPATCH_AUDIENCE:
         return _verify_ordinary_claims(claims, allow_receive_only=False)
     if claims.keys() - _TICKET_DISPATCH_CLAIMS:
@@ -187,6 +217,46 @@ def verify_mcp_header(authorization: str) -> tuple[Actor, dict]:
     )
     binding = TicketDispatchBinding(workstation_id, connection_id, original)
     return replace(actor, ticket_dispatch=binding), claims
+
+
+def verify_agent_stream_header(authorization: str) -> tuple[Actor, dict]:
+    """Verify a bearer for the agent receive stream."""
+    claims = _verified_claims(_bearer_token(authorization))
+    if claims.get("aud") == AGENT_MESSAGING_STREAM_AUDIENCE:
+        return _verified_workstation_actor(claims), claims
+    return _verify_ordinary_claims(claims, allow_receive_only=True)
+
+
+def _verified_workstation_actor(claims: dict) -> Actor:
+    if not _MESSAGING_REQUIRED <= claims.keys() <= _MESSAGING_REQUIRED | {"client"}:
+        raise AuthError("missing or unexpected claims in verified workstation token")
+    if claims["kind"] != "agent" or claims["verified_workstation"] is not True:
+        raise AuthError("token must represent a verified workstation agent")
+    issued, expires = claims["iat"], claims["exp"]
+    if type(issued) is not int or type(expires) is not int or not 0 < expires - issued <= 300:
+        raise AuthError("verified workstation token lifetime must be at most five minutes")
+    now = int(time.time())
+    if issued > now:
+        raise AuthError("verified workstation token is not yet valid")
+    if now >= expires:
+        raise AuthError("verified workstation token has expired")
+    for name in ("sub", "model", "owner", "session", "client"):
+        if name not in claims:
+            continue
+        value = claims[name]
+        if (
+            not isinstance(value, str)
+            or not 0 < len(value) <= _MAX_FACT
+            or value != value.strip()
+            or not value.isprintable()
+        ):
+            raise AuthError(f"invalid {name} in verified workstation token")
+    try:
+        _address(claims["session"])
+    except RegistryError as exc:
+        raise AuthError(str(exc)) from None
+    actor = replace(_actor_from_claims(claims), verified_workstation=True)
+    return replace(actor, session=workstation_session_address(actor))
 
 
 def _bound_id(claims: dict, name: str, pattern: re.Pattern[str]) -> str:

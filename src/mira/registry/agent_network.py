@@ -72,13 +72,14 @@ MAX_QUEUED_PER_SENDER = 500
 DELIVERY_BATCH = 50
 RETENTION_SECONDS = 7 * 24 * 3600.0
 PRUNE_INTERVAL_SECONDS = 600.0
-# An address a caller chose (or a token pinned) stays bound to its principal for
+# An ordinary caller-chosen address stays bound to its principal for
 # good, so a saved destination never reaches someone else. An address the
 # server issued is recorded as such and normally deleted this long after its session
-# ended. Issued addresses use GENERATED_PREFIX, which no caller or token can
-# claim in any letter case, so a deleted one can never be registered again. A principal holds at
-# most MAX_ADDRESSES_PER_PRINCIPAL addresses at a time.
+# ended. Only Source allocates addresses under GENERATED_PREFIX. Random
+# addresses cannot be recreated after deletion. A verified workstation address
+# can be recreated only by a token with the same signed binding.
 GENERATED_PREFIX = "s-"
+_WORKSTATION_ADDRESS_PREFIX = f"{GENERATED_PREFIX}workstation-"
 ADDRESS_RESERVATION_SECONDS = 90 * 24 * 3600.0
 MAX_ADDRESSES_PER_PRINCIPAL = 10_000
 FREE_ADDRESS_TARGET = 100
@@ -99,6 +100,8 @@ MESSAGING_UNAVAILABLE = (
 LOCK_KEY = 1530_9001
 METADATA_FIELDS = ("task", "repo", "workstation", "ticket", "pr", "client", "parent_session")
 _ADDRESS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+_WORKSTATION_PRINCIPAL = "verified-workstation"
+_WORKSTATION_LINK_FIELDS = {"workstation_association", "launch_request"}
 _ORG_ROW = 1
 
 _SESSION_COLUMNS = (
@@ -156,6 +159,10 @@ _MESSAGE_COLUMNS = (
 )
 _S = ", ".join(_SESSION_COLUMNS)
 _M = ", ".join(_MESSAGE_COLUMNS)
+_UNREFERENCED_ADDRESS = (
+    "id NOT IN (SELECT recipient_session FROM registry_agent_messages) "
+    "AND id NOT IN (SELECT sender_session FROM registry_agent_messages)"
+)
 
 
 class SessionFenced(Forbidden):
@@ -202,38 +209,58 @@ def person_of(actor: Actor, accounts: Iterable[str] = ()) -> str:
     as ``owner``. Otherwise a human's ``sub`` (a dashboard username, or a
     standalone human token). An agent token without ``owner`` has no person.
     """
+    if actor.verified_workstation:
+        return actor.owner  # The gateway already supplied the canonical owner.
     return resolve_person(actor.owner or (actor.sub if actor.is_human else ""), accounts)
+
+
+def _principal_kind(actor: Actor) -> str:
+    return _WORKSTATION_PRINCIPAL if actor.verified_workstation else actor.kind
+
+
+def _is_workstation_principal(principal: str) -> bool:
+    return bool(principal) and json.loads(principal)[0] == _WORKSTATION_PRINCIPAL
 
 
 def session_principal(actor: Actor) -> str:
     """Who holds a session address: the token's kind, ``sub`` and ``owner`` as signed.
 
-    Stable while dashboard accounts change, unlike the resolved owner.
+    Stable while dashboard accounts change. Verified workstations use a separate
+    kind in the principal key while remaining agents in the session and wire data.
     """
-    return json.dumps([actor.kind, actor.sub, actor.owner], separators=(",", ":"))
+    return json.dumps([_principal_kind(actor), actor.sub, actor.owner], separators=(",", ":"))
 
 
 def sender_principal(actor: Actor) -> str:
     """Whose sent messages these are: the session principal plus a pinned ``session``."""
-    return json.dumps([actor.kind, actor.sub, actor.owner, actor.session], separators=(",", ":"))
+    return json.dumps(
+        [_principal_kind(actor), actor.sub, actor.owner, actor.session], separators=(",", ":")
+    )
 
 
-def claimed_owner(row: dict) -> str:
-    """The person a session's registering token named, before resolution.
+def claimed_owner(row: dict, accounts: Iterable[str] = ()) -> str:
+    """The person a session's registering token named.
 
     Read from the stored principal, so the owner follows dashboard accounts
-    as they change instead of the account resolved at registration.
+    as they change. A verified workstation uses its canonical owner as signed.
     """
     principal = row.get("principal")
     if not principal:
-        return row.get("owner") or ""
+        return resolve_person(row.get("owner") or "", accounts)
     kind, sub, owner = json.loads(principal)
-    return owner or (sub if kind == "human" else "")
+    if kind == _WORKSTATION_PRINCIPAL:
+        return owner
+    return resolve_person(owner or (sub if kind == "human" else ""), accounts)
 
 
 def principal_key(principal: str) -> str:
     """A fixed-size index key for a principal. Queries also compare the principal itself."""
     return hashlib.sha256(principal.encode("utf-8")).hexdigest()
+
+
+def workstation_session_address(actor: Actor) -> str:
+    """The reserved Source address for a verified machine, owner and session binding."""
+    return _WORKSTATION_ADDRESS_PREFIX + principal_key(sender_principal(actor))
 
 
 def lease_digest(lease: str) -> str:
@@ -416,6 +443,16 @@ class AgentNetwork:
 
     @staticmethod
     def public_message(row: dict) -> dict:
+        sender = {
+            "kind": row["sender_kind"],
+            "sub": row["sender_sub"],
+            "owner": row["sender_owner"],
+            "model": row["sender_model"],
+            "session": row["sender_session"],
+            "client": row["sender_client"],
+        }
+        if _is_workstation_principal(row["sender_principal"]):
+            sender["verified_workstation"] = True
         return {
             "id": row["id"],
             "client_message_id": row["client_message_id"],
@@ -424,14 +461,7 @@ class AgentNetwork:
             "body": row["body"],
             "status": row["status"],
             "status_reason": row["status_reason"],
-            "sender": {
-                "kind": row["sender_kind"],
-                "sub": row["sender_sub"],
-                "owner": row["sender_owner"],
-                "model": row["sender_model"],
-                "session": row["sender_session"],
-                "client": row["sender_client"],
-            },
+            "sender": sender,
             "attempts": int(row["attempts"]),
             "created_at": row["created_at"],
             "last_delivered_at": row["last_delivered_at"],
@@ -478,12 +508,13 @@ class AgentNetwork:
             if now - self._pruned_at >= PRUNE_INTERVAL_SECONDS:
                 self._pruned_at = now
                 cutoff = now - RETENTION_SECONDS
-                # A listed-only address reserves nothing: it never had a
-                # mailbox, so nobody can have saved it as a destination.
+                # A verified workstation's listed-only address can later gain a
+                # mailbox at the same address. Keep it while messages reference it.
                 self.db.execute(
                     "DELETE FROM registry_agent_sessions WHERE listed_only = 1 "
-                    "AND status <> 'live' AND ended_at > 0 AND ended_at < ?",
-                    (cutoff,),
+                    "AND status <> 'live' AND ended_at > 0 AND ended_at < ? "
+                    f"AND (id NOT LIKE ? OR ({_UNREFERENCED_ADDRESS}))",
+                    (cutoff, f"{_WORKSTATION_ADDRESS_PREFIX}%"),
                 )
                 self.db.execute(
                     "DELETE FROM registry_agent_messages WHERE status <> 'queued' "
@@ -506,9 +537,8 @@ class AgentNetwork:
                 )
                 self.db.execute(
                     "DELETE FROM registry_agent_sessions WHERE status <> 'live' "
-                    "AND server_issued = 1 AND ended_at > 0 AND ended_at < ? AND id NOT IN "
-                    "(SELECT recipient_session FROM registry_agent_messages) AND id NOT IN "
-                    "(SELECT sender_session FROM registry_agent_messages)",
+                    "AND server_issued = 1 AND ended_at > 0 AND ended_at < ? "
+                    f"AND {_UNREFERENCED_ADDRESS}",
                     (now - ADDRESS_RESERVATION_SECONDS,),
                 )
 
@@ -532,8 +562,7 @@ class AgentNetwork:
             "SELECT id FROM registry_agent_sessions WHERE principal_key = ? "
             "AND principal = ? AND listed_only = 0 AND server_issued = 1 "
             "AND status <> 'live' AND ended_at > 0 "
-            "AND id NOT IN (SELECT recipient_session FROM registry_agent_messages) "
-            "AND id NOT IN (SELECT sender_session FROM registry_agent_messages) "
+            f"AND {_UNREFERENCED_ADDRESS} "
             "ORDER BY ended_at, id LIMIT ?",
             (principal_key(principal), principal, shortfall),
         )
@@ -566,9 +595,9 @@ class AgentNetwork:
         """
         requested = args.get("session_id")
         address = self._claimed_address(actor, requested)
-        # Issued by the server just now: the only way a new address in the
-        # reserved namespace is created, and the only kind retention deletes.
-        issued = not actor.session and requested in (None, "")
+        # Source issues random addresses and derives verified workstation
+        # addresses at authentication. Only Source-issued mailboxes are prunable.
+        issued = actor.verified_workstation or (not actor.session and requested in (None, ""))
         meta = {name: _text(args, name) for name in METADATA_FIELDS}
         if meta["parent_session"]:
             meta["parent_session"] = _address(meta["parent_session"], "parent_session")
@@ -606,7 +635,7 @@ class AgentNetwork:
                 and int(row["listed_only"])
                 and not row["moved_to"]
                 and row["principal"] == principal
-                and not actor.session
+                and (not actor.session or actor.verified_workstation)
             )
             # Include the prospective mailbox so crossing the threshold and
             # making room at the hard limit both need just one ordered prune.
@@ -615,15 +644,17 @@ class AgentNetwork:
             if allocating:
                 held = self._restore_capacity(principal, held, incoming=1)
             upgraded = None
-            if can_upgrade and held < MAX_ADDRESSES_PER_PRINCIPAL:
-                # An address came free: the session moves to a real one, and
-                # its start request follows it.
-                upgraded, row = row, None
-                address, issued = self._new_address(), True
             listed = bool(row and int(row["listed_only"]))
+            if can_upgrade and held < MAX_ADDRESSES_PER_PRINCIPAL:
+                listed = False
+                if not actor.verified_workstation:
+                    # The ordinary listed-only address moves, and its start follows it.
+                    upgraded, row = row, None
+                    address, issued = self._new_address(), True
             if row is None and issued and held >= MAX_ADDRESSES_PER_PRINCIPAL:
                 listed = True
-                address = f"{LISTED_PREFIX}{uuid.uuid4().hex}"
+                if not actor.verified_workstation:
+                    address = f"{LISTED_PREFIX}{uuid.uuid4().hex}"
                 self._make_listed_room(principal)
             # Every address this registration replaces: its start request
             # follows, and a retry with it lands here.
@@ -704,7 +735,7 @@ class AgentNetwork:
                     "workstation = ?, repo = ?, repo_platform = ?, task = ?, ticket = ?, pr = ?, "
                     "parent_session = ?, status = 'live', epoch = ?, lease_sha256 = ?, "
                     "registered_at = ?, renewed_at = ?, expires_at = ?, ended_at = 0, "
-                    "workstation_id = ?, launch_request = ? WHERE id = ?",
+                    "workstation_id = ?, launch_request = ?, listed_only = ? WHERE id = ?",
                     (
                         owner,
                         actor.model,
@@ -723,6 +754,7 @@ class AgentNetwork:
                         expires,
                         workstation_id,
                         launch,
+                        int(listed),
                         address,
                     ),
                 )
@@ -795,12 +827,13 @@ class AgentNetwork:
         excess = held - MAX_LISTED_PER_PRINCIPAL + 1
         if excess <= 0:
             return
+        references = f"AND {_UNREFERENCED_ADDRESS} " if _is_workstation_principal(principal) else ""
         ended = [
             str(r[0])
             for r in self.db.execute(
                 "SELECT id FROM registry_agent_sessions WHERE principal_key = ? "
                 "AND principal = ? AND listed_only = 1 AND status <> 'live' "
-                "ORDER BY ended_at, id LIMIT ?",
+                f"{references}ORDER BY ended_at, id LIMIT ?",
                 (key, principal, excess),
             )
         ]
@@ -825,8 +858,7 @@ class AgentNetwork:
         if not isinstance(lease, str) or not lease:
             raise RegistryError("lease is required")
         row = self._get_session(address)
-        if row is None and is_listed_only(address):
-            # Deleted after it ended (it reserved nothing), for any caller.
+        if row is None and (actor.verified_workstation or is_listed_only(address)):
             raise SessionEnded("this session ended; register again")
         if row is None or row["principal"] != session_principal(actor):
             raise NotFound(f"no agent session {address} for this caller")
@@ -940,15 +972,22 @@ class AgentNetwork:
     def find(self, sender: Actor, args: dict | None = None) -> dict:
         """Live sessions in this organization, each with whether ``sender`` may message it."""
         args = args or {}
-        filters = {name: _text(args, name) for name in ("owner", "workstation", "repo", "ticket")}
+        filters = {name: _text(args, name) for name in ("workstation", "repo", "ticket")}
+        owner_filter = _text(args, "owner")
         query = _text(args, "query").lower()
         org = self.org_allows_all()
         members = self.members()
-        filters["owner"] = resolve_person(filters["owner"], members)
+        resolved_filter = resolve_person(owner_filter, members)
         policy = self._policy_snapshot()
         items = []
         for row in self.live_sessions():
-            row = {**row, "owner": resolve_person(claimed_owner(row), members)}
+            row = {**row, "owner": claimed_owner(row, members)}
+            if owner_filter:
+                selected_owner = (
+                    owner_filter if _is_workstation_principal(row["principal"]) else resolved_filter
+                )
+                if row["owner"] != selected_owner:
+                    continue
             if any(value and row[name] != value for name, value in filters.items()):
                 continue
             if query and not any(
@@ -974,7 +1013,7 @@ class AgentNetwork:
         row = self._get_session(_address(session_id))
         if row is None or row["status"] != "live" or not record_visible(row):
             raise NotFound(f"no live agent session {session_id}")
-        row = {**row, "owner": resolve_person(claimed_owner(row), self.members())}
+        row = {**row, "owner": claimed_owner(row, self.members())}
         decision = self.decide(viewer, row)
         return {
             **self.public_session(row),
@@ -1006,9 +1045,13 @@ class AgentNetwork:
         person = person_of(sender, team)
         # Resolved from the signed claim each time: accounts may have changed
         # since the session registered.
-        owner = resolve_person(claimed_owner(recipient), team)
+        owner = claimed_owner(recipient, team)
         if not owner:
-            if sender.sub == recipient["sub"] and sender.kind == recipient["actor_kind"]:
+            if (
+                not sender.verified_workstation
+                and sender.sub == recipient["sub"]
+                and sender.kind == recipient["actor_kind"]
+            ):
                 return Decision(True, "same_agent")
             return Decision(False, "denied")
         if person and person == owner:
@@ -1131,7 +1174,20 @@ class AgentNetwork:
 
     def _sender_session(self, sender: Actor, requested: Any) -> str:
         """The sending session: the token's claim, or one this principal registered."""
+        if sender.verified_workstation:
+            address = self._claimed_address(sender, requested)
+            row = self._get_session(address)
+            if (
+                row is None
+                or row["principal"] != session_principal(sender)
+                or row["status"] != "live"
+                or row["expires_at"] <= self.clock()
+            ):
+                raise Forbidden("register your pinned session before sending messages")
+            return address
         if sender.session:
+            if sender.session.casefold().startswith(_WORKSTATION_ADDRESS_PREFIX):
+                raise Forbidden("from_session must be a session this caller registered")
             return sender.session
         if requested in (None, ""):
             return ""
@@ -1233,7 +1289,7 @@ class AgentNetwork:
                 "id": message_id,
                 "client_message_id": client_id or message_id,
                 "recipient_session": to,
-                "recipient_owner": resolve_person(claimed_owner(recipient), team),
+                "recipient_owner": claimed_owner(recipient, team),
                 "sender_principal": sender_principal(sender),
                 "sender_key": principal_key(sender_principal(sender)),
                 "sender_kind": sender.kind,
@@ -1518,9 +1574,25 @@ TOOLS = [
     ),
 ]
 TOOL_NAMES = frozenset(t["name"] for t in TOOLS)
+VERIFIED_WORKSTATION_TOOLS = [
+    {
+        **tool,
+        "inputSchema": {
+            **tool["inputSchema"],
+            "properties": {
+                key: value
+                for key, value in tool["inputSchema"]["properties"].items()
+                if key not in _WORKSTATION_LINK_FIELDS
+            },
+        },
+    }
+    for tool in TOOLS
+]
 
 
 def call_tool(name: str, args: dict, actor: Actor) -> dict:
+    if actor.verified_workstation and _WORKSTATION_LINK_FIELDS.intersection(args):
+        raise Forbidden("verified workstation messaging cannot link workstations or launches")
     net = get_network()
     if name == "register_agent_session":
         return net.register(actor, args)
