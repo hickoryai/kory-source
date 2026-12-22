@@ -758,6 +758,25 @@ dashboard pages. No upstream file is edited.
 the dashboard middleware does not see it, and it authenticates the registry
 JWT itself.
 
+## MCP decision and work guidance (HAI-16170)
+
+The `/mcp` server tells a client with no repository file or hook how to look
+up and record decisions and work. The reviewer and MCP clients share one
+versioned package, and the reviewer's prompt is unchanged.
+
+- `src/mira/registry/guidance.py` (new): loads the package and builds the
+  `guidance` summary of a repository-scoped `get_context` answer;
+- `src/mira/registry/decision_review/v1/`: `approval.md`, `mcp.md` and
+  `operations.json` (new); `review.md` includes `approval.md`;
+- `src/mira/registry/mcp.py` (instructions, tool descriptions, `get_context`
+  and `put_work`), `src/mira/registry/service.py` and
+  `src/mira/registry/api.py` (repeated and racing work creates, and links);
+- `scripts/audit_public_image.py` (the two new text files);
+- `docs/mcp-standalone.md`, `docs/decision-search.md` and
+  `tests/test_mcp_guidance.py`.
+
+No table, migration or permission is added.
+
 ## Workstation directory and remote starts (HAI-15930)
 
 Registered workstations with presence, start requests an owner or an

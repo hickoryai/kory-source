@@ -30,6 +30,7 @@ from typing import Any
 from mira.models import DecisionReviewReceipt, ReviewComment, ReviewResult, Severity
 from mira.registry import get_registry
 from mira.registry.access import AccessDenied, reviewer_context
+from mira.registry.guidance import PACKAGE_REVISION, review_instructions
 from mira.registry.model import NotFound
 from mira.registry.wording import NOBODY, present
 
@@ -37,7 +38,6 @@ logger = logging.getLogger(__name__)
 
 UNCHECKED = "Decisions were not checked."
 MAX_STEPS = 40
-PACKAGE_REVISION = "v1"
 
 INVESTIGATE_PATH = ".claude/skills/investigate/SKILL.md"
 DECISIONS_PATH = ".claude/skills/review-pr/references/decisions.md"
@@ -135,7 +135,7 @@ class _Unchecked(Exception):
 
 def _load_package() -> tuple[str, dict[str, Any], str]:
     root = files("mira.registry").joinpath("decision_review", PACKAGE_REVISION)
-    instructions = root.joinpath("review.md").read_text(encoding="utf-8")
+    instructions = review_instructions()
     submit = _load_submit_tool()
     script = root.joinpath("decisions-summary.mjs").read_text(encoding="utf-8")
     schema = submit["function"]["parameters"]

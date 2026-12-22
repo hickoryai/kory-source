@@ -1,0 +1,13 @@
+{
+  "get_context": "Call before the first source edit, scoped by repo plus paths, symbols or concepts, or by ticket.",
+  "search_decisions": "Look up earlier decisions before deciding or asking. With work=true, find existing work before creating any.",
+  "get_live_decisions": "Read whole decisions or work items by id.",
+  "get_decision_chain": "See which decision replaced which, and which one is live.",
+  "put_decision": "Record a decision before announcing it. When a person decided, quote their exact words.",
+  "supersede_decision": "Link a new decision to the one it replaces.",
+  "put_work": "Create work with its ticket key, such as ENG-123, which becomes its id. Change it later by that id. Fields synced from Linear are read-only here.",
+  "link_work": "Join work to a decision, child work, a dependency or related work, by id. Repeating a link is safe.",
+  "put_evidence": "Record what was tested, at which revision, and the result.",
+  "ask_source_question": "Ask how a decision came about, with cited sources.",
+  "explain_pr_decisions": "Check whether a pull request overrides earlier decisions."
+}

@@ -1649,14 +1649,12 @@ class Registry:
             key = _tables.work_key(str(fields.get("ticket") or ""))
             if not key:
                 raise RegistryError("work needs a ticket (such as ABC-123); its ticket is its id")
-            existing = self._get_direct(key)
+            unused = sorted(k for k in fields if k != "kind")
+            existing = self._resolved(key)
             if existing is not None:
                 # One work item per ticket: putting it again returns the one there.
-                return (
-                    self.get_visible(existing["id"], access),
-                    sorted(k for k in fields if k != "kind"),
-                    True,
-                )
+                # A key its ticket has left still names that ticket's work.
+                return self.get_visible(existing["id"], access), unused, True
             obj = self._blank(kind, actor, object_id=key)
         else:
             obj = self._blank(kind, actor)
@@ -1678,7 +1676,16 @@ class Registry:
             raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
         key = _write_key(fields, obj, actor, evidence) if kind in CLAIM_KINDS else ""
         if not key:
-            return self._store_new(kind, fields, actor, evidence, access, obj), ignored, False
+            try:
+                # The record and who wrote it are saved together, or neither is.
+                with self.db.transaction():
+                    new = self._store_new(kind, fields, actor, evidence, access, obj)
+            except Exception as exc:
+                if kind != "work" or self.db.in_transaction or not is_unique_violation(exc):
+                    raise
+                # Another caller created this ticket's work after the read above.
+                return self.get_visible(obj["id"], access), unused, True
+            return new, ignored, False
         # Claim the key and save the decision and its provenance atomically.
         # The unique key also serializes competing writes on other connections.
         with self.db.transaction():
@@ -1755,8 +1762,10 @@ class Registry:
         if obj["kind"] == "work" and obj["delivery_state"] not in DELIVERY_STATES:
             raise RegistryError(f"delivery_state must be one of {', '.join(DELIVERY_STATES)}")
 
-    async def put_work(self, fields: dict, actor: Actor) -> dict:
-        return (await self.put_object({**fields, "kind": "work"}, actor))["object"]
+    async def put_work(
+        self, fields: dict, actor: Actor, access: AccessContext | None = None
+    ) -> dict:
+        return (await self.put_object({**fields, "kind": "work"}, actor, access=access))["object"]
 
     def update_work(
         self, work_id: str, fields: dict, actor: Actor, access: AccessContext | None = None
@@ -1769,6 +1778,9 @@ class Registry:
         obj = self.get_visible(work_id, access)
         if obj["kind"] != "work":
             raise RegistryError(f"{work_id} is not a work object")
+        ticket = str(fields.get("ticket") or "").strip()
+        if ticket and self.current_id(_tables.work_key(ticket) or ticket) != obj["id"]:
+            raise RegistryError("id and ticket name different work; pass only the one you mean")
         if obj["source_system"] == "linear":
             changed = [
                 k
@@ -1784,7 +1796,7 @@ class Registry:
             if fields.get(key) is not None:
                 obj[key] = fields[key]
         self._validate(obj)
-        return self._write(obj)
+        return self._write(obj, require_visible_repo=True)
 
     def edit_work_text(
         self,
@@ -1987,7 +1999,7 @@ class Registry:
                 f"{work['ticket']} and {target['ticket']} are Linear tickets; Linear is "
                 f"authoritative for {type} between them, so link them in Linear"
             )
-        self._check_work_link(work_id, target_id, type)
+        self._check_work_link(work_id, target_id, type, access)
         self._add_rel(work_id, target_id, type, actor)
         if owner is not None:
             words = self._owner_approved(work, "work_linked", actor, owner)
@@ -1997,7 +2009,9 @@ class Registry:
             self.follow_tickets_of([work_id])
         return {"source_id": work_id, "target_id": target_id, "type": type}
 
-    def _check_work_link(self, source_id: str, target_id: str, type: str) -> None:
+    def _check_work_link(
+        self, source_id: str, target_id: str, type: str, access: Any = _UNFILTERED
+    ) -> None:
         if type == "parent_of":
             parents = [
                 r
@@ -2005,7 +2019,10 @@ class Registry:
                 if r["source_id"] != source_id
             ]
             if parents:
-                raise RegistryError(f"{target_id} already has parent {parents[0]['source_id']}")
+                parent = parents[0]["source_id"]
+                if access is not _UNFILTERED and not self._visible_id(parent, access):
+                    raise RegistryError(f"{target_id} already has a parent")
+                raise RegistryError(f"{target_id} already has parent {parent}")
             if self._reaches(target_id, source_id, "parent_of"):
                 raise RegistryError("that parent link would make a cycle")
         if type == "blocks" and self._reaches(target_id, source_id, "blocks"):
