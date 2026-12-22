@@ -1,11 +1,12 @@
 import { fetchJson, putJson } from "./http"
 
+type JevStatus = { enabled: boolean; warning?: string }
+
 // Model selection, cost estimate, and admin review-config overrides.
 export const settingsApi = {
-  getJev: () =>
-    fetchJson<{ enabled: boolean; warning?: string }>("/api/settings/jev"),
+  getJev: () => fetchJson<JevStatus>("/api/settings/jev"),
   saveJev: (key: string | null) =>
-    putJson<{ enabled: boolean }>(
+    putJson<JevStatus>(
       "/api/settings/jev",
       key === null ? { enabled: false } : { enabled: true, api_key: key }
     ),

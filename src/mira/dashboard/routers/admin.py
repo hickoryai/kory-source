@@ -196,7 +196,7 @@ async def set_jev(request: Request) -> dict:
         raise HTTPException(
             500, "Could not update Jev settings in the registry database."
         ) from None
-    return {"enabled": bool(token)}
+    return jev_settings.settings.status()
 
 
 async def _validate_jev(token: str) -> None:

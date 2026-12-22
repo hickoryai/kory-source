@@ -603,7 +603,7 @@ function JevSettings() {
       const result = await api.saveJev(value)
       setEnabled(result.enabled)
       setKey("")
-      setWarning("")
+      setWarning(result.warning ?? "")
       setNotice(
         result.enabled
           ? "Key verified and saved."

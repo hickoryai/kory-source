@@ -224,8 +224,9 @@ def test_admin_get_explains_unreadable_key_and_allows_replacement(
     assert response.json()["enabled"] is False
     assert "enter the typesafe api key again" in response.json()["warning"].lower()
     assert "previous" not in response.text and "rotated-example" not in response.text
-    assert admin_client.put(path, json={"enabled": True, "api_key": "replacement"}).is_success
-    assert admin_client.get(path).json() == {"enabled": True}
+    response = admin_client.put(path, json={"enabled": True, "api_key": "replacement"})
+    assert response.json() == {"enabled": True}
+    assert admin_client.get(path).json() == response.json()
 
 
 def test_admin_cannot_enable_without_a_wrapping_secret(
@@ -238,3 +239,7 @@ def test_admin_cannot_enable_without_a_wrapping_secret(
     assert admin_client.get(path).json()["warning"] == jev_settings.MISSING_SECRET_MESSAGE
     assert not provider
     assert jev_settings.revision(settings_db) is None
+    disabled = admin_client.put(path, json={"enabled": False})
+    assert disabled.status_code == 200
+    assert disabled.json() == {"enabled": False, "warning": jev_settings.MISSING_SECRET_MESSAGE}
+    assert disabled.json() == admin_client.get(path).json()
