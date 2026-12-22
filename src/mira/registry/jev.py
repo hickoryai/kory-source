@@ -16,6 +16,8 @@ from pathlib import Path
 
 import httpx
 
+from mira.tracing import datadog
+
 logger = logging.getLogger(__name__)
 
 POOL_SIZE = 24
@@ -37,6 +39,20 @@ class SearchPool:
     """Public excerpts to score after the search reader has closed."""
 
     public: list[dict] = field(repr=False)
+    # The code-only answer: every word match, best first.
+    word_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Call:
+    """What one request did. Counts, scores and timings only, never its text."""
+
+    mode: str = ""  # search | conflict
+    outcome: str = ""  # ok | timeout | busy | error | skipped
+    latency_ms: float = 0.0
+    pool_size: int = 0
+    # Each flagged id and its score.
+    scores: dict[str, float] = field(default_factory=dict)
 
 
 def _path() -> Path:
@@ -143,13 +159,33 @@ def excerpt(row: dict) -> str:
 _ERRORS = (TimeoutError, httpx.HTTPError, ValueError, LookupError, TypeError)
 
 
+@contextmanager
+def _measured(call: Call, public: list[dict]) -> Iterator[None]:
+    """Fill in ``call`` and trace it. A failed request ends the block quietly."""
+    call.pool_size = len(public)
+    call.outcome = "error"
+    began, at = time.monotonic(), time.time()
+    try:
+        yield
+    except _ERRORS as exc:
+        if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+            call.outcome = "timeout"
+    finally:
+        call.latency_ms = (time.monotonic() - began) * 1000
+        datadog.record_wait(
+            "mira.jev.call", at, tags={"mira.kind": call.mode, "mira.outcome": call.outcome}
+        )
+
+
 def _submit(
-    token: str, state: str, instruction: str, public: list[dict], budget: float
+    token: str, state: str, instruction: str, public: list[dict], budget: float, call: Call
 ) -> Future | None:
     if not public or budget <= 0:
+        call.outcome = "skipped"
         return None
     if not _slots.acquire(blocking=False):
         logger.warning("Jev skipped: every request slot is busy")
+        call.outcome = "busy"
         return None
     try:
         future = _workers.submit(
@@ -162,34 +198,46 @@ def _submit(
     return future
 
 
-def _flagged(public: list[dict], scores: list[float]) -> list[str]:
-    return [
-        public[i]["id"]
-        for i in sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
-        if scores[i] >= THRESHOLD
-    ]
+def _flagged(public: list[dict], scores: list[float], call: Call) -> list[str]:
+    order = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
+    call.scores = {public[i]["id"]: scores[i] for i in order if scores[i] >= THRESHOLD}
+    call.outcome = "ok"
+    return list(call.scores)
 
 
-def rank(token: str, state: str, instruction: str, public: list[dict], budget: float) -> list[str]:
-    """Ids scoring at least ``THRESHOLD``, best first. Any failure returns []."""
-    future = _submit(token, state, instruction, public, budget)
-    if future is None:
-        return []
-    try:
-        return _flagged(public, future.result(timeout=budget))
-    except _ERRORS:
-        return []
+def rank(
+    token: str,
+    state: str,
+    instruction: str,
+    public: list[dict],
+    budget: float,
+    call: Call | None = None,
+) -> list[str]:
+    """Ids scoring at least ``THRESHOLD``, best first. Any failure returns [].
+
+    ``call``, when given, is filled in with what the request did.
+    """
+    call = call or Call()
+    with _measured(call, public):
+        future = _submit(token, state, instruction, public, budget, call)
+        if future is not None:
+            return _flagged(public, future.result(timeout=budget), call)
+    return []
 
 
 async def rank_async(
-    token: str, state: str, instruction: str, public: list[dict], budget: float
+    token: str,
+    state: str,
+    instruction: str,
+    public: list[dict],
+    budget: float,
+    call: Call | None = None,
 ) -> list[str]:
     """``rank`` without holding an event-loop executor thread while waiting."""
-    future = _submit(token, state, instruction, public, budget)
-    if future is None:
-        return []
-    try:
-        scores = await asyncio.wait_for(asyncio.wrap_future(future), budget)
-        return _flagged(public, scores)
-    except _ERRORS:
-        return []
+    call = call or Call()
+    with _measured(call, public):
+        future = _submit(token, state, instruction, public, budget, call)
+        if future is not None:
+            scores = await asyncio.wait_for(asyncio.wrap_future(future), budget)
+            return _flagged(public, scores, call)
+    return []

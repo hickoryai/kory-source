@@ -131,3 +131,30 @@ code before a change.
 synthetic corpus: a 12-word search under one second, a ticket-filtered read
 under half a second, and a read of ten ids under 0.2 seconds, including while
 another thread holds a write transaction on the registry connection.
+
+## Jev records
+
+With [Jev](../FORK.md#optional-jev-decision-screening) on, a search that Jev
+added to carries `jev_promoted`: the ids Jev flagged, best first, at most
+eight. Every page of that search carries the same list. It can name a record
+that is on another page, or one the word search also matched. The field is
+absent when Jev is off, fails or flags nothing.
+
+The service also records what each Jev call did:
+
+| Table | One row for | Holds |
+|---|---|---|
+| `registry_jev_calls` | each Jev call | mode, outcome, latency, pool size, flagged and promoted counts, the word-match ids (up to 200, with the full count), and the ids and scores only Jev added |
+| `registry_jev_reads` | each read by id while Jev is on | the decision ids read |
+| `registry_conflict_judgments` | each conflict judge verdict, with Jev on or off | the two ids, the verdict, and how the candidate was found: `anchor`, `concept`, `word`, `org_rule` or `jev` |
+
+Records hold ids, counts, scores and timings, never decision wording or query
+text. A caller is stored as a one-way hash that pairs a search with later
+reads. One background thread writes the records, so no answer waits for them.
+If the queue is full or a write fails, the record is dropped and logged.
+
+`python -m mira.registry.jev_report [--days 14] [--follow-up-minutes 30]`
+prints the totals as JSON. A follow-up is a read by id that names a row of the
+same caller's search within the window. A contradiction is confirmed when a
+person answered the conflict with keep or supersede. Callers that share one
+identity and name no session count as one caller.

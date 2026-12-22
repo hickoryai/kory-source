@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Every Jev call is recorded, with what it changed.** Kory Source keeps each
+  call's outcome, latency and counts, the word-match ids, the ids only Jev
+  added, and how each judged conflict candidate was found. A search that Jev
+  added to returns the ids in `jev_promoted`. Records hold ids, counts, scores
+  and timings only, and are written in the background.
+  `python -m mira.registry.jev_report` joins them to later reads and conflict
+  answers. Migration 031 adds three tables. With Jev off or unreachable, every
+  answer is unchanged. See `docs/decision-search.md`.
 - **MCP clients get decision and work guidance from the server.** `initialize`
   and the tool descriptions explain the workflow, so a client needs no
   repository file or hook. A repository-scoped `get_context` answer adds

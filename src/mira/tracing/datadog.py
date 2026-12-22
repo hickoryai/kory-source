@@ -62,6 +62,7 @@ SPAN_NAMES = frozenset(
         "mira.db.reconnect",
         "mira.import.run",
         "mira.import.stage",
+        "mira.jev.call",
         "mira.mcp.admission_wait",
         "mira.mcp.attribution",
         "mira.mcp.executor_wait",

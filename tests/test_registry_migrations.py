@@ -483,7 +483,7 @@ def test_015_keeps_provenance_and_only_a_persons_approval_gives_explicit_human(t
     _legacy_lifecycle_event(db, "reg_0000000000a4", "restored", "automation:registry")
     _legacy_lifecycle_event(db, "reg_0000000000a7", "approved", "agent:importer")
 
-    assert migrations.migrate(db) == list(range(15, 31))
+    assert migrations.migrate(db) == list(range(15, 32))
     # Startup creates 016's tables; the registry jobs copy the rows into them.
     from mira.registry import split
 
