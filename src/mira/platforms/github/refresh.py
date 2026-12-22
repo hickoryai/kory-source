@@ -180,7 +180,8 @@ async def discover(auth, scheduled):
         for owner, repo in existing.keys() - actual:
             inst = existing[owner, repo][0]
             # An absent installation may be awaiting a user's keep/delete decision.
-            if actual and inst in batches and inst not in pending:
+            # A verified empty page is positive confirmation for this installation.
+            if inst in batches and inst not in pending:
                 removed += db._remove_repos(
                     execute, "platform='github' AND owner=? AND repo=?", (owner, repo)
                 )

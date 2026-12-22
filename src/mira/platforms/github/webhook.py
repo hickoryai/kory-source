@@ -1185,11 +1185,17 @@ def _queue_initial_index(only: set[tuple[str, str, str]] | None = None) -> None:
 
     task = asyncio.create_task(_run_initial_indexing("full", only=only, queued_at=time.time()))
     _INDEX_TASKS.add(task)
-    task.add_done_callback(_INDEX_TASKS.discard)
+    task.add_done_callback(_index_finished)
 
 
 # Strong references so fire-and-forget index runs aren't garbage collected.
 _INDEX_TASKS: set[Any] = set()
+
+
+def _index_finished(task: asyncio.Task) -> None:
+    _INDEX_TASKS.discard(task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.error("Background indexing failed", exc_info=error)
 
 
 async def handle_installation(
@@ -1310,10 +1316,18 @@ async def handle_push_index(
     If the push touches more than _INCREMENTAL_FILE_CAP files (e.g. a large
     rebase), queues a full re-index instead of inline incremental updates.
     """
-    await refresh.run_worker(_push_index, payload, app_auth, pool=refresh.index_worker)
+    task = asyncio.create_task(
+        refresh.run_worker(_push_index, payload, app_auth, pool=refresh.index_worker)
+    )
+    _INDEX_TASKS.add(task)
+    task.add_done_callback(_index_finished)
 
 
 async def _push_index(payload, app_auth):
+    from mira.platforms.repository_work import webhook_work_allowed
+
+    if not webhook_work_allowed():
+        return
     installation_id: int = payload.get("installation", {}).get("id", 0)
 
     try:
@@ -1413,16 +1427,13 @@ async def backfill_missing_indexes(app_auth: GitHubAppAuth, *, startup: bool = T
 
     async def reconcile():
         with _get_app_db().worker_connection() as db:
-            try:
-                result = await refresh.discover(app_auth, True)
-            except Exception:
-                if startup:
-                    _reconcile_repo_statuses(db)
-                raise
-            if result is None:
-                return None
+            # The lease covers GitHub enumeration only. A restart during the
+            # interval still has to heal interrupted indexes and queue pending work.
             if startup:
                 _reconcile_repo_statuses(db)
+            result = await refresh.discover(app_auth, scheduled=True)
+            if result is None and not startup:
+                return None
             return {
                 (r.platform, r.owner, r.repo)
                 for r in db.list_repos()

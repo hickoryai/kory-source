@@ -265,3 +265,54 @@ async def test_batched_filter_matches_original_globs():
         )
     ]
     assert await indexable_paths(paths, exclusions) == expected
+
+
+@pytest.mark.asyncio
+async def test_restart_heals_interrupted_index_during_inventory_lease(db, auth, monkeypatch):
+    db.register_repo("example", "code", 1)
+    db.set_repo_status("example", "code", "indexing")
+    db.set_setting(refresh._LEASE, str(refresh.time.time() + 900))
+    enqueue = MagicMock()
+    monkeypatch.setattr(webhook, "_queue_initial_index", enqueue)
+    monkeypatch.setattr(refresh, "wake_counts", MagicMock())
+    await webhook.backfill_missing_indexes(auth)
+    auth.list_installations.assert_not_awaited()
+    assert db.get_repo("example", "code").status == "pending"
+    enqueue.assert_called_once_with(None)
+
+
+@pytest.mark.asyncio
+async def test_last_repo_removed_only_for_complete_active_installation(db, auth):
+    db.register_repo("example", "gone", 1)
+    db.register_repo("other", "keep", 2)
+    db.add_pending_uninstall(2, "other")
+    auth.list_installations.return_value.append({"id": 2})
+    auth.list_installation_repos.return_value = []
+    result = await refresh.discover(auth, scheduled=False)
+    assert result == {"synced": 0, "removed": 1, "installations_reachable": True}
+    assert db.get_repo("example", "gone") is None
+    assert db.get_repo("other", "keep") is not None
+    assert db.list_pending_uninstalls() == [(2, "other")]
+
+
+@pytest.mark.asyncio
+async def test_push_returns_while_initial_index_occupies_worker(auth, monkeypatch):
+    release = threading.Event()
+    occupied = threading.Event()
+
+    async def initial():
+        occupied.set()
+        assert release.wait(5)
+
+    push = AsyncMock()
+    monkeypatch.setattr(webhook, "_push_index", push)
+    job = asyncio.create_task(refresh.run_worker(initial, pool=refresh.index_worker))
+    try:
+        assert await asyncio.to_thread(occupied.wait, 2)
+        await asyncio.wait_for(webhook.handle_push_index({}, auth, "bot"), timeout=1)
+        push.assert_not_awaited()
+        assert not job.done()
+    finally:
+        release.set()
+        await asyncio.gather(job, *webhook._INDEX_TASKS)
+    push.assert_awaited_once_with({}, auth)
