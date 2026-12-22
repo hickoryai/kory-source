@@ -375,6 +375,23 @@ def test_push_recovery_preserves_disable_and_uninstall(db):
     refresh.recover_pushes(db)
     assert db.get_repo("example", "disabled").status == "ready"
     assert db.get_repo("example", "uninstalled").status == "ready"
+    with db.repository_transaction() as execute:
+        assert execute("SELECT repo FROM github_pending_pushes").fetchall() == [("uninstalled",)]
+    db.remove_pending_uninstall(2)
+    refresh.recover_pushes(db)
+    assert db.get_repo("example", "uninstalled").status == "pending"
+
+
+def test_restart_requeues_indexing_after_enable(db):
+    from mira.core.repository_control import RepositoryKey
+
+    db.register_repo("example", "code", 1)
+    db.set_repo_status("example", "code", "indexing")
+    assert refresh.remember_push({"repository": {"owner": {"login": "example"}, "name": "code"}})
+    with db.repository_transaction() as execute:
+        db.write_repository_control(execute, RepositoryKey("github", "example", "code"), True, 2)
+    refresh.recover_pushes(db)
+    assert db.get_repo("example", "code").status == "pending"
 
 
 @pytest.mark.asyncio
@@ -382,23 +399,25 @@ async def test_truncated_tree_walks_complete_snapshot(monkeypatch):
     from mira.platforms.fetch import GitHubRepoFetcher
 
     pages = [
-        {"truncated": True, "sha": "root", "tree": [{"type": "blob", "path": "partial.py"}]},
+        {"truncated": True, "sha": "a" * 40, "tree": [{"type": "blob", "path": "partial.py"}]},
         {
             "tree": [
                 {"type": "blob", "path": "a.py"},
-                {"type": "tree", "path": "src", "sha": "child"},
+                {"type": "tree", "path": "src", "sha": "b" * 40},
+                {"type": "tree", "path": "lib", "sha": "b" * 40},
             ]
         },
         {"tree": [{"type": "blob", "path": "b.py"}]},
     ]
 
     async def get(client, url, **kwargs):
-        assert url.rsplit("/", 1)[1] == ["child", "root", "main?recursive=1"][len(pages) - 1]
+        assert url.rsplit("/", 1)[1] == ["b" * 40, "a" * 40, "main?recursive=1"][len(pages) - 1]
         return httpx.Response(200, request=httpx.Request("GET", url), json=pages.pop(0))
 
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
     assert await GitHubRepoFetcher("unused").repo_tree("example", "code", "main") == [
         "a.py",
+        "lib/b.py",
         "src/b.py",
     ]
     assert not pages
@@ -443,3 +462,25 @@ async def test_cancel_joins_active_worker():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert finished.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sha", [None, "../invalid", "a" * 40])
+async def test_tree_fallback_rejects_invalid_sha_or_oversized_directory(monkeypatch, sha):
+    from mira.platforms import fetch
+
+    pages = [
+        {"truncated": True, "sha": sha},
+        {"tree": [{"type": "blob", "path": str(i)} for i in range(3)]},
+    ]
+
+    async def get(client, url, **kwargs):
+        if len(pages) == 1:
+            assert sha == "a" * 40
+        return httpx.Response(200, request=httpx.Request("GET", url), json=pages.pop(0))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    monkeypatch.setattr(fetch, "_TREE_WALK_LIMIT", 2)
+    with pytest.raises(fetch.IncompleteTreeError):
+        await fetch.GitHubRepoFetcher("unused").repo_tree("example", "code", "main")
+    assert len(pages) == (0 if sha == "a" * 40 else 1)

@@ -379,19 +379,25 @@ def recover_pushes(db) -> None:
     """
     with db.repository_transaction() as execute:
         rows = execute(
-            "SELECT push_id, owner, repo, queued_at FROM github_pending_pushes"
+            "SELECT p.push_id, p.owner, p.repo, r.status, r.index_mode, u.installation_id "
+            "FROM github_pending_pushes p LEFT JOIN repos r ON r.platform='github' "
+            "AND r.owner=p.owner AND r.repo=p.repo "
+            "LEFT JOIN pending_uninstalls u ON u.installation_id=r.installation_id"
         ).fetchall()
-        for push_id, owner, repo, queued_at in rows:
+        for push_id, owner, repo, status, mode, uninstall in rows:
+            # Keep the delivery until the user chooses. Confirmed deletion
+            # removes it together with the repository in _remove_repos.
+            if uninstall is not None:
+                continue
             control = execute(
-                "SELECT enabled, changed_at FROM repository_controls "
+                "SELECT enabled FROM repository_controls "
                 "WHERE platform='github' AND owner=? AND repo=?",
                 (owner.lower(), repo.lower()),
             ).fetchone()
-            if not control or (control[0] and control[1] <= queued_at):
+            if status and mode != "none" and (not control or control[0]):
                 execute(
                     "UPDATE repos SET status='pending' WHERE platform='github' AND owner=? AND repo=? "
-                    "AND status='ready' AND index_mode<>'none' AND installation_id NOT IN "
-                    "(SELECT installation_id FROM pending_uninstalls)",
+                    "AND status IN ('ready', 'indexing', 'failed')",
                     (owner, repo),
                 )
             execute("DELETE FROM github_pending_pushes WHERE push_id=?", (push_id,))
