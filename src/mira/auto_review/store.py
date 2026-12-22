@@ -27,7 +27,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from mira.auto_review.diagnostics import validated_failure_reason
 from mira.dashboard.db import AppDatabase
@@ -50,6 +50,41 @@ class QueueActivity:
     last_queued_at: float
     wait_rounds: int
     avg_wait_ms: float | None
+
+
+class StatusRow(NamedTuple):
+    """The part of one review round that its status depends on."""
+
+    id: str
+    pr_number: int
+    head_sha: str
+    role: str
+    state: str
+    created_at: float
+    started_at: float
+    finished_at: float
+    interrupt_count: int
+    seat_retry_count: int
+    post_attempts: int
+    error_code: str
+    posted_review_id: str
+    posted_confidence: int
+    required_check_incomplete: int
+    check_incomplete_error: int
+    archived: int
+
+
+class StatusFinding(NamedTuple):
+    """One required-decision finding, without its text."""
+
+    pr_number: int
+    head_sha: str
+    role: str
+    review_id: int
+    gate_blockers: int
+    gate_warnings: int
+    status: str
+    comment_synced: int
 
 
 # Standalone decision judgments have no pull request or kept conversation.
@@ -626,6 +661,48 @@ class AutoReviewStore:
                         float(avg) * 1000 if avg is not None else None,
                     )
         return activity
+
+    def status_rows(
+        self, platform: str, owner: str, repo: str, pr_numbers: list[int]
+    ) -> list[StatusRow]:
+        """Every round of these pull requests, archived ones included.
+
+        Leaves out the stored error text and the saved review: the first is
+        internal and the second is large.
+        """
+        from mira.auto_review.poster import REQUIRED_CHECK_INCOMPLETE
+
+        if not pr_numbers:
+            return []
+        columns = ", ".join(
+            name for name in StatusRow._fields if name not in ("check_incomplete_error", "archived")
+        )
+        where = (
+            "WHERE platform = ? AND owner = ? AND repo = ? "
+            f"AND pr_number IN ({', '.join('?' for _ in pr_numbers)})"
+        )
+        params = (REQUIRED_CHECK_INCOMPLETE, platform, owner, repo, *pr_numbers)
+        incomplete = "CASE WHEN error_message = ? THEN 1 ELSE 0 END"
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT {columns}, {incomplete}, 0 FROM auto_review_requests {where} "  # noqa: S608
+                f"UNION ALL SELECT {columns}, {incomplete}, 1 FROM auto_review_history {where}",
+                (*params, *params),
+            )
+            return [StatusRow(*row) for row in cur.fetchall()]
+
+    def status_findings(self, owner: str, repo: str, pr_numbers: list[int]) -> list[StatusFinding]:
+        """The required-decision findings of these pull requests."""
+        if not pr_numbers:
+            return []
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT {', '.join(StatusFinding._fields)} FROM auto_review_dispositions "  # noqa: S608
+                "WHERE owner = ? AND repo = ? "
+                f"AND pr_number IN ({', '.join('?' for _ in pr_numbers)})",
+                (owner, repo, *pr_numbers),
+            )
+            return [StatusFinding(*row) for row in cur.fetchall()]
 
     def recent_wait_totals(
         self, since: float, until: float

@@ -30,6 +30,34 @@ completion starts a fresh run, even after a 5/5 review. Earlier reviews
 remain on GitHub. Check the submitted review and commit on GitHub to
 confirm publication.
 
+## See where a review stands
+
+MCP callers with access to the repository can use `get_review_status` with
+`repo` and up to 100 `pr_numbers`. It answers for each pull request's newest
+commit from stored records. It never starts a review or calls GitHub.
+
+| State | Meaning |
+| --- | --- |
+| `none` | No review is on record |
+| `queued` | The review has not started |
+| `waiting` | An older commit of the pull request is still in review |
+| `reviewing` | The review is running |
+| `retrying` | A model failure, restart or GitHub failure stopped it, and it will run again |
+| `skipped` | It ended without a usable result. `reason` and `next_step` say more |
+| `passed` | It finished with no Blocker |
+| `blockers` | It found a Blocker, or scored 2/5 or lower |
+| `superseded` | A newer push replaced this commit |
+
+A posted 5/5 review of any role settles the commit, unless the latest gate
+review still has a Blocker. Otherwise the gate review settles it. `roles` holds
+each role's own state, and `settled_by` names the role that decided. A review
+whose required decision check did not finish is `skipped`, never `passed`.
+Blockers that a recorded decision settled are not counted. A `null` count means
+the stored records cannot confirm the number.
+
+`mira.auto_review.status.review_statuses` holds this rule. Use it for every
+display of a review state. It also accepts a named older commit.
+
 ## Diagnosing a skipped automatic review
 
 A skip with code `final_review_posted` is not a failure. The commit earned a

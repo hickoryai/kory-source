@@ -90,6 +90,7 @@ _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
 _BOOL = {"type": "boolean"}
 _TEXT_CHECK_TOOLS = {"check_text_decisions", "complete_text_decision_check"}
+_REVIEW_TOOLS = {"request_review", "get_review_status"}
 _BACKFILL_TOOLS = {"list_missing_plain_summaries", "set_decision_plain_summary"}
 DEFAULT_DECISION_LIMIT = 5
 # A free-text question with no repository still gets this many decision matches.
@@ -466,6 +467,25 @@ TOOLS = [
             "idempotency_key": _STR,
         },
         ["repo", "pr_number"],
+    ),
+    _tool(
+        "get_review_status",
+        "Where the Kory Source review of each pull request's newest commit stands. Returns, "
+        "per pull request: head_sha, state, reason, next_step, started_at, attempt, "
+        "max_attempts, blockers, warnings, settled_by and each role's own state. States: "
+        "queued, reviewing, waiting (an older commit is still in review), retrying, skipped, "
+        "passed, blockers, superseded, or none when no review is on record. A null count is "
+        "unknown, not zero. Read-only: it never starts a review or asks GitHub.",
+        {
+            "repo": {"type": "string", "description": "owner/name"},
+            "pr_numbers": {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 1},
+                "minItems": 1,
+                "maxItems": 100,
+            },
+        },
+        ["repo", "pr_numbers"],
     ),
     _tool(
         "explain_pr_decisions",
@@ -1040,6 +1060,10 @@ async def _call_tool(
         from mira.auto_review.requests import from_mcp
 
         return _Presented(await from_mcp(args, access))
+    if name == "get_review_status":
+        from mira.auto_review.requests import status_from_mcp
+
+        return _Presented(await status_from_mcp(args, access))
     if name == "explain_pr_decisions":
         from mira.registry.questions import QuestionService
 
@@ -1249,7 +1273,7 @@ async def _call_tool_reply(
     try:
         evidence = _tool_evidence(name, params, actor, claims)
         args = params.get("arguments") or {}
-        if name == "request_review" and "repos" in (claims or {}):
+        if name in _REVIEW_TOOLS and "repos" in (claims or {}):
             from mira.registry.agent_keys import repo_allowed
 
             if not repo_allowed((claims or {})["repos"], str(args.get("repo", ""))):

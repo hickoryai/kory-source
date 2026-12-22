@@ -1086,6 +1086,20 @@ class PgIndexStore(_StoreSharedMixin):
         )
         return combine_review_round_stats(rows)
 
+    def review_counts(self, pr_numbers: list[int]) -> list[tuple[int, int, int, int, float]]:
+        """``(pr, blockers, warnings, duration_ms, created_at)`` of each review of these PRs."""
+        if not pr_numbers:
+            return []
+        placeholders = ", ".join("%s" for _ in pr_numbers)
+        return [
+            tuple(row)
+            for row in self._fetchall(
+                "SELECT pr_number, blockers, warnings, duration_ms, created_at "  # noqa: S608
+                f"FROM review_events WHERE owner=%s AND repo=%s AND pr_number IN ({placeholders})",
+                (self._owner, self._repo, *pr_numbers),
+            )
+        ]
+
     def list_review_events_for_pr(self, pr_number: int) -> list[ReviewEvent]:
         rows = self._fetchall(
             "SELECT id, pr_number, pr_title, pr_url, comments_posted, blockers, warnings, "

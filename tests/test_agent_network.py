@@ -2843,6 +2843,7 @@ def test_verified_workstation_token_only_allows_messaging_calls(
         "register_workstation",
         "poll_ticket_dispatch",
         "request_review",
+        "get_review_status",
     )
     batch = [
         {"jsonrpc": "2.0", "id": index, "method": method}
