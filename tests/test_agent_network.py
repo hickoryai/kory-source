@@ -2807,11 +2807,9 @@ def test_verified_workstation_clock_checks_report_the_invalid_time_window(
     monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: now))
     # The signature verifier normally rejects future and expired JWTs first.
     # Exercise the scoped verifier's own check at its clock boundary.
-    claims = jwt.decode(
-        workstation_messaging(iat=now, exp=now + 300),
-        options={"verify_signature": False},
-    )
-    assert auth._verified_workstation_actor(claims).verified_workstation
+    token = workstation_messaging(iat=now, exp=now + 300)
+    actor, claims = auth.verify_mcp_header(f"Bearer {token}")
+    assert actor.verified_workstation
     with pytest.raises(AuthError, match="verified workstation token is not yet valid"):
         auth._verified_workstation_actor({**claims, "iat": now + 1, "exp": now + 301})
     with pytest.raises(AuthError, match="verified workstation token has expired"):
