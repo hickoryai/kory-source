@@ -250,9 +250,14 @@ def audit_image(path: Path) -> list[tuple[str, str]]:
     return findings
 
 
+# Packed into the wheel, so the image versions shared files as the installer does.
+SHARED_INSTALL_STATE = ".agents/hooks/kory-source/install_state.py"
+
+
 def audit_source(root: Path) -> list[tuple[str, str]]:
     findings = []
     paths = [root / p for p in ("Dockerfile", "pyproject.toml", "README.md", "LICENSE")]
+    paths.append(root / SHARED_INSTALL_STATE)
     paths += list((root / "src/mira").rglob("*"))
     paths += list((root / "ui/mira/src").rglob("*"))
     paths += list((root / "ui/mira/public").rglob("*"))
@@ -305,6 +310,7 @@ def audit_context(root: Path) -> list[tuple[str, str]]:
         elif path.is_file():
             allowed = (
                 name in required
+                or name == SHARED_INSTALL_STATE
                 or (
                     name.startswith("src/mira/")
                     and path.suffix in {".py", ".typed", ".json", ".sql", ".jinja2"}

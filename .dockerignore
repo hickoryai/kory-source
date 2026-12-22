@@ -9,6 +9,7 @@
 src/*
 !src/mira/
 !src/mira/**
+!.agents/hooks/kory-source/install_state.py
 !ui/
 ui/*
 !ui/mira/

@@ -1,0 +1,689 @@
+"""Update jobs for the shared hooks and rules, from the push event to the closed seat."""
+
+import gzip
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+
+from mira.registry import linear as lin
+from mira.registry import set_registry, ticket_api
+from mira.registry import shared_tooling_jobs as stj
+from mira.registry.realization import observe_github
+from mira.registry.repo_rules.mirror import RulesReadError
+from mira.registry.repo_rules.resolve import TreeEntry
+from mira.registry.service import Registry
+from mira.registry.ticket_dispatch import NOTHING_CHANGED, TicketDispatch
+from mira.registry.ticket_evidence import EvidenceUnavailable
+from tests.test_shared_tooling import ROOT
+from tests.test_ticket_dispatch import (
+    ORGANIZATION,
+    OTHER_REPO,
+    PR,
+    REPO,
+    TEAM,
+    Evidence,
+    authorize,
+    checkin,
+    connect,
+    dispatch,
+    network,  # noqa: F401 - a fixture
+    queue,
+    start,
+)
+
+SOURCE = "example/Shared-Source"
+LOCK = ".agents/hooks/kory-source/installed.json"
+SCRIPT = "scripts/install_shared_tooling.py"
+
+
+class Reader:
+    """GitHub as ``{repository: {path: text}}``."""
+
+    def __init__(self):
+        self.repos: dict[str, dict[str, str]] = {}
+        self.broken: set[str] = set()
+        self.reads: list[str] = []
+
+    def head(self, repo):
+        self.reads.append(repo)
+        if repo in self.broken:
+            raise RulesReadError("GitHub returned HTTP 502")
+        return "1" * 40
+
+    def tree(self, repo, commit):
+        return {path: TreeEntry(path, "100644") for path in self.repos[repo]}
+
+    def blob(self, repo, sha):
+        return self.repos[repo][sha]
+
+
+class Linear:
+    """The creator's contract: one ticket per id, whatever is retried."""
+
+    def __init__(self):
+        self.tickets: dict[str, dict] = {}
+        self.broken = False
+
+    def create(self, issue_id, **fields):
+        if self.broken:
+            raise lin.LinearError("no answer")
+        self.tickets[issue_id] = fields
+        number = 500 + len(self.tickets)
+        return {
+            "id": issue_id,
+            "identifier": f"EX-{number}",
+            "url": f"https://linear.app/example/issue/EX-{number}",
+        }
+
+
+class JobEvidence(Evidence):
+    """No ticket carries the ``agent`` label. A closed ticket answers None."""
+
+    eligible = False
+    closed = False
+
+    def __init__(self, linear):
+        self.linear = linear
+
+    def issue(self, issue_id, organization, team_id, *, include_closed=False):
+        if self.closed:
+            return None
+        found = super().issue(issue_id, organization, team_id)
+        for index, known in enumerate(self.linear.tickets, 501):
+            if known == issue_id:
+                found["identifier"] = f"EX-{index}"
+                found["url"] = f"https://linear.app/example/issue/EX-{index}"
+        return found
+
+
+def originals():
+    listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())
+    paths = [SCRIPT, *listed["copy"], *listed["merge"]]
+    return {path: (ROOT / path).read_bytes().decode() for path in paths}
+
+
+class World:
+    def __init__(self, net):
+        self.net = net
+        self.reader = Reader()
+        self.reader.repos = {
+            SOURCE: originals(),
+            REPO: {LOCK: "old"},
+            OTHER_REPO: {"README.md": "never installed"},
+        }
+        self.linear = Linear()
+        self.evidence = JobEvidence(self.linear)
+        self.box = connect(net)
+        base = dispatch(net, self.evidence, self.box)
+        self.service = self.build(base.config)
+        authorize(self.service, self.box)
+
+    def build(self, config):
+        jobs = stj.SharedToolingJobs(
+            self.net.db, self.net.clock, reader=self.reader, linear=self.linear
+        )
+        return TicketDispatch(self.net, config, self.evidence, jobs)
+
+    def change(self, text):
+        """A new version at the source."""
+        path = ".agents/hooks/kory-source/guard.py"
+        self.reader.repos[SOURCE][path] = text
+        return stj.source_version(self.reader, SOURCE)
+
+    def push(self):
+        self.net.clock.now += 1
+        self.service.request_shared_updates(SOURCE)
+        return self.jobs()
+
+    def jobs(self):
+        return self.service.jobs._rows("1 = 1 ORDER BY created_at, id")
+
+    def install(self, repo=REPO):
+        """Record the source as it is now in ``repo``."""
+        self.reader.repos[repo][LOCK] = json.dumps(
+            {"source": stj.source_version(self.reader, SOURCE)}
+        )
+
+    def offers(self):
+        checkin(self.net, self.box)
+        return [o["id"] for o in self.service.poll(self.box["workstation_id"])["offers"]]
+
+    def claim(self, job):
+        checkin(self.net, self.box)
+        return self.service.claim(job["assignment_id"], self.box["workstation_id"])
+
+    def begin(self, job, session="session-1"):
+        claim = self.claim(job)
+        assert claim["launch_allowed"]
+        start(self.service, claim, self.box, session)
+        return claim
+
+    def report(self, claim, state, sequence=1, **fields):
+        return self.service.progress(
+            claim["id"],
+            self.box["workstation_id"],
+            claim["claim_id"],
+            sequence=sequence,
+            progress=0,
+            state=state,
+            number=fields.get("number", 0),
+            merge_sha="",
+        )
+
+    def assignment(self, job):
+        return self.service._get(job["assignment_id"])
+
+
+@pytest.fixture
+def world(network):  # noqa: F811
+    return World(network[0])
+
+
+# ── the version ────────────────────────────────────────────────────────
+
+
+class Checkouts:
+    """A real source and target checkout, installed with the real script."""
+
+    def __init__(self, world, folder):
+        self.world = world
+        self.source, self.target = folder / "source", folder / "target"
+        for path, text in originals().items():
+            (self.source / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.source / path).write_bytes(text.encode())
+        self.target.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.target)], check=True)
+
+    def install(self):
+        """Run the script, merge the result, and return what it printed."""
+        done = subprocess.run(
+            [sys.executable, str(self.source / SCRIPT), "--target", str(self.target)],
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode == 0, done.stderr
+        self.merge()
+        return done.stdout
+
+    def merge(self):
+        for name, root in ((SOURCE, self.source), (REPO, self.target)):
+            self.world.reader.repos[name] = {
+                str(path.relative_to(root)): path.read_bytes().decode()
+                for path in root.rglob("*")
+                if path.is_file()
+                and not {".git", "__pycache__"} & set(path.relative_to(root).parts)
+            }
+
+
+@pytest.fixture
+def checkouts(world, tmp_path_factory):
+    return Checkouts(world, tmp_path_factory.mktemp("checkouts"))
+
+
+OWN_ENTRY = {"mcpServers": {"kory": {"type": "http", "url": "https://own.example.com/mcp"}}}
+
+
+@pytest.mark.parametrize("own_entry", [False, True])
+def test_a_repository_is_current_after_an_install_until_an_original_changes(
+    world, checkouts, own_entry
+):
+    if own_entry:
+        (checkouts.target / ".mcp.json").write_text(json.dumps(OWN_ENTRY))
+    checkouts.install()
+    lock = json.loads((checkouts.target / LOCK).read_text())
+    assert (".mcp.json" in lock["entries"]) is not own_entry
+    assert lock["source"] == stj.source_version(world.reader, SOURCE)
+    assert world.push() == []
+
+    # An original this repository leaves out changes too: its record must still move.
+    entry = checkouts.source / ".mcp.json"
+    entry.write_text(entry.read_text().replace("/mcp", "/mcp2"))
+    checkouts.merge()
+    [job] = world.push()
+    assert job["state"] == "ticketed"
+    assert LOCK in checkouts.install()
+    if own_entry:
+        assert json.loads((checkouts.target / ".mcp.json").read_text()) == OWN_ENTRY
+    assert world.claim(job)["launch_allowed"] is False
+    assert world.push()[0]["state"] == "current" and len(world.jobs()) == 1
+
+
+def test_an_install_from_before_the_field_gets_one_job_that_adds_it(world, checkouts):
+    checkouts.install()
+    path = checkouts.target / LOCK
+    lock = json.loads(path.read_text())
+    version = lock.pop("source")
+    path.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n")
+    checkouts.merge()
+    [job] = world.push()
+    assert world.push() == [job]
+    claim = world.begin(job)
+    # The session has a change to commit, so it does not end in a stall.
+    assert checkouts.install().split() == ["updated", LOCK]
+    assert json.loads(path.read_text())["source"] == version
+    world.report(claim, "stopped")
+    world.service.reconcile()
+    assert world.assignment(job)["status"] == "held"
+    assert [j["state"] for j in world.push()] == ["current"]
+
+
+def test_incomplete_originals_have_no_version():
+    reader = Reader()
+    reader.repos[SOURCE] = originals()
+    del reader.repos[SOURCE][".agents/hooks/kory-source/guard.py"]
+    with pytest.raises(RulesReadError, match="incomplete"):
+        stj.source_version(reader, SOURCE)
+
+
+# ── the trigger ────────────────────────────────────────────────────────
+
+
+def push_event(repo=SOURCE, ref="refs/heads/main", **fields):
+    owner, name = repo.split("/")
+    return {
+        "ref": ref,
+        "after": "2" * 40,
+        "repository": {
+            "full_name": repo,
+            "name": name,
+            "owner": {"login": owner},
+            "default_branch": "main",
+        },
+        **fields,
+    }
+
+
+@pytest.fixture
+def hooked(world, monkeypatch):
+    """The world behind the real webhook entry point."""
+    registry = Registry(world.net.db)
+    set_registry(registry)
+    monkeypatch.setenv(stj.SOURCE_ENV, SOURCE.lower())
+    monkeypatch.setattr(ticket_api, "dispatcher", lambda: world.service)
+    yield lambda event: observe_github("push", event, registry)
+    set_registry(None)
+
+
+def test_a_default_branch_push_to_the_named_source_creates_one_job(world, hooked):
+    hooked(push_event())
+    hooked(push_event())
+    [job] = world.jobs()
+    assert (job["repository"], job["state"]) == (REPO, "ticketed")
+    [ticket] = world.linear.tickets.values()
+    assert ticket["team_id"] == TEAM and ticket["organization"] == ORGANIZATION
+    assert ticket["title"] == f"Update the shared Kory Source hooks and rules in {REPO}"
+    assert SOURCE in ticket["description"] and "{" not in ticket["description"]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        push_event("example/impostor"),
+        push_event(REPO),
+        push_event(ref="refs/heads/feature"),
+        push_event(deleted=True),
+    ],
+)
+def test_other_pushes_create_no_job(world, hooked, event):
+    # The other repositories hold the script too. Only the named source counts.
+    world.reader.repos["example/impostor"] = originals()
+    world.reader.repos[REPO] |= originals()
+    hooked(event)
+    assert world.jobs() == [] and world.reader.reads == []
+
+
+def test_no_named_source_trusts_no_push(world, hooked, monkeypatch):
+    monkeypatch.delenv(stj.SOURCE_ENV)
+    hooked(push_event())
+    assert world.jobs() == []
+
+
+@pytest.mark.parametrize("fault", ["installed", "no_script"])
+def test_the_named_source_must_hold_the_originals(world, hooked, fault):
+    if fault == "installed":
+        world.reader.repos[SOURCE][LOCK] = "{}"
+    else:
+        del world.reader.repos[SOURCE][SCRIPT]
+    hooked(push_event())
+    assert world.jobs() == []
+
+
+# ── which repositories ─────────────────────────────────────────────────
+
+
+def test_current_never_installed_and_source_repositories_get_no_job(world):
+    world.install()
+    world.service.config.repositories[SOURCE.lower()] = TEAM
+    assert world.push() == []
+    assert SOURCE.lower() not in world.reader.reads
+
+
+def test_a_failed_read_creates_nothing(world):
+    world.reader.repos[OTHER_REPO] = {LOCK: "old"}
+    world.reader.broken = {REPO}
+    [job] = world.push()  # The readable repository is still served.
+    assert job["repository"] == OTHER_REPO
+    world.reader.broken = {SOURCE}
+    with pytest.raises(RulesReadError):
+        world.service.request_shared_updates(SOURCE)
+    assert len(world.jobs()) == 1
+
+
+@pytest.mark.parametrize("stop", ["switch", "pause"])
+def test_a_stopped_dispatcher_creates_and_launches_nothing(world, stop):
+    from dataclasses import replace
+
+    [job] = world.push()
+    if stop == "switch":
+        world.service = world.build(replace(world.service.config, enabled=False))
+    else:
+        world.service.switch(True)
+    assert world.offers() == []
+    world.change("# next\n")
+    world.reader.repos[OTHER_REPO] = {LOCK: "old"}
+    assert world.push() == [job]
+    world.service.reconcile()
+    assert len(world.linear.tickets) == 1
+
+
+# ── versions ───────────────────────────────────────────────────────────
+
+
+def test_a_newer_version_moves_a_waiting_job(world):
+    [first] = world.push()
+    newer = world.change("# newer\n")
+    [job] = world.push()
+    assert (job["id"], job["issue_id"], job["version"]) == (first["id"], first["issue_id"], newer)
+    assert len(world.linear.tickets) == 1
+
+
+def test_a_newer_version_waits_for_the_running_job(world):
+    [first] = world.push()
+    claim = world.begin(first)
+    world.change("# newer\n")
+    running, waiting = world.push()
+    assert running["version"] == first["version"]
+    assert world.assignment(running)["status"] == "started"
+    assert waiting["state"] == "ticketed"
+    assert world.offers() == []
+    # The running session installed the newer files and its job ends.
+    world.install()
+    world.report(claim, "stopped")
+    world.service.reconcile()
+    assert world.assignment(running)["status"] == "held"
+    assert world.offers() == [waiting["assignment_id"]]
+    closed = world.claim(waiting)
+    assert (closed["status"], closed["launch_allowed"]) == ("held", False)
+    assert [job["state"] for job in world.jobs()] == ["current", "current"]
+
+
+def test_a_source_that_goes_back_closes_what_is_no_longer_wanted(world):
+    original = world.reader.repos[SOURCE][".agents/hooks/kory-source/guard.py"]
+    [first] = world.push()
+    world.begin(first)
+    world.change("# newer\n")
+    world.push()
+    world.change(original)
+    running, dropped = world.push()
+    assert (running["state"], dropped["state"]) == ("ticketed", "superseded")
+    assert world.assignment(dropped)["status"] == "held"
+    assert world.push() == [running, dropped]
+
+
+def test_a_version_that_returns_after_its_job_ended_gets_a_new_job(world):
+    original = world.reader.repos[SOURCE][".agents/hooks/kory-source/guard.py"]
+    [first] = world.push()
+    world.install()
+    world.claim(first)  # Closes as current.
+    world.change("# newer\n")
+    world.push()
+    world.reader.repos[REPO][LOCK] = "newer"
+    version = world.change(original)
+    [job] = world.push()
+    assert job["version"] == version and job["issue_id"] != first["issue_id"]
+    assert world.offers() == [job["assignment_id"]]
+
+
+def test_a_repository_that_became_current_closes_its_waiting_job(world):
+    world.push()
+    world.install()
+    [job] = world.push()
+    assert job["state"] == "current" and world.offers() == []
+
+
+# ── the ticket ─────────────────────────────────────────────────────────
+
+
+def test_no_create_key_saves_the_job_and_launches_nothing(world, monkeypatch):
+    monkeypatch.delenv(stj.CREATE_KEY_ENV, raising=False)
+    world.service.jobs._linear = None
+    [job] = world.push()
+    world.service.reconcile()
+    assert job["state"] == "needs_ticket" and world.offers() == []
+    world.service.jobs._linear = world.linear
+    world.service.reconcile()
+    [job] = world.jobs()
+    assert world.offers() == [job["assignment_id"]]
+
+
+def test_a_failed_creation_is_retried_later_with_the_same_id(world):
+    world.linear.broken = True
+    [job] = world.push()
+    world.linear.broken = False
+    world.service.reconcile()
+    assert world.linear.tickets == {}
+    world.net.clock.now += stj.RECHECK_SECONDS
+    world.service.reconcile()
+    assert list(world.linear.tickets) == [job["issue_id"]]
+    assert world.jobs()[0]["state"] == "ticketed"
+
+
+def test_a_ticket_intake_already_saved_is_reused(world):
+    world.linear.broken = True
+    [job] = world.push()
+    world.linear.broken = False
+    world.evidence.eligible = True
+    saved = world.service.intake(REPO, job["issue_id"], legacy_started=False)
+    world.net.clock.now += stj.RECHECK_SECONDS
+    world.service.reconcile()
+    assert world.jobs()[0]["assignment_id"] == saved["id"]
+
+
+def test_a_repository_removed_from_the_allowlist_is_not_read(world):
+    [job] = world.push()
+    world.report(world.begin(job), "stopped")
+    del world.service.config.repositories[REPO]
+    reads = len(world.reader.reads)
+    world.service.reconcile()
+    assert len(world.reader.reads) == reads
+
+
+def test_only_a_job_ticket_is_eligible_without_the_label(world):
+    from mira.registry.model import Forbidden
+
+    [job] = world.push()
+    with pytest.raises(Forbidden):
+        queue(world.service)
+    claim = world.claim(job)
+    assert claim["launch_allowed"]
+    policy = (claim["id"], world.box["workstation_id"], claim["claim_id"])
+    assert world.service.launch_policy(*policy, privileged=False)["allowed"]
+    world.evidence.closed = True
+    assert not world.service.launch_policy(*policy, privileged=False)["allowed"]
+
+
+def test_a_closed_job_ticket_is_held(world):
+    [job] = world.push()
+    world.evidence.closed = True
+    claim = world.claim(job)
+    assert (claim["status"], claim["stall_reason"]) == ("held", "Ticket ineligible")
+
+
+# ── claim and settle ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("state", ["current", "not_installed"])
+def test_a_claim_rechecks_the_repository(world, state):
+    [job] = world.push()
+    if state == "current":
+        world.install()
+    else:
+        del world.reader.repos[REPO][LOCK]
+    claim = world.claim(job)
+    assert (claim["status"], claim["launch_allowed"]) == ("held", False)
+    assert world.jobs()[0]["state"] == state
+    assert world.offers() == []
+
+
+def test_a_claim_that_cannot_read_the_repository_decides_nothing(world):
+    [job] = world.push()
+    world.reader.broken = {REPO}
+    with pytest.raises(EvidenceUnavailable):
+        world.claim(job)
+    assert world.assignment(job)["status"] == "queued"
+
+
+def test_nothing_changed_and_current_frees_the_seat(world):
+    [job] = world.push()
+    claim = world.begin(job)
+    world.install()
+    world.report(claim, "working")
+    world.service.reconcile()
+    assert world.assignment(job)["status"] == "started"
+    world.report(claim, "session_idle", 2)
+    world.service.reconcile()
+    row = world.assignment(job)
+    assert (row["status"], row["stall_reason"]) == ("held", "")
+    assert world.jobs()[0]["state"] == "current"
+    # Late worker messages read the settled answer.
+    assert world.report(claim, "stopped", 3)["status"] == "held"
+    assert (
+        world.service.receipt(
+            claim["id"],
+            world.box["workstation_id"],
+            claim["claim_id"],
+            outcome="started",
+            session_id="session-1",
+            reason="",
+        )["status"]
+        == "held"
+    )
+
+
+def test_nothing_changed_and_not_current_is_stalled_until_it_is(world):
+    [job] = world.push()
+    claim = world.begin(job)
+    world.report(claim, "stopped")
+    world.service.reconcile()
+    row = world.assignment(job)
+    assert (row["status"], row["stall_reason"]) == ("stalled", NOTHING_CHANGED)
+    assert world.report(claim, "stopped", 2)["status"] == "stalled"
+    reads = len(world.reader.reads)
+    world.service.reconcile()
+    assert len(world.reader.reads) == reads
+    world.install()
+    world.net.clock.now += stj.RECHECK_SECONDS
+    world.service.reconcile()
+    assert world.assignment(job)["status"] == "held"
+
+
+def test_an_open_pull_request_is_never_settled_as_unchanged(world):
+    [job] = world.push()
+    claim = world.begin(job)
+    world.evidence.existing = PR
+    world.report(claim, "stopped")
+    world.service.reconcile()
+    assert world.assignment(job)["status"] == "started"
+    linked = world.report(claim, "waiting_review", 2, number=12)
+    assert linked["pr"] == PR
+
+
+# ── the Linear write ───────────────────────────────────────────────────
+
+ISSUE = "00000000-0000-4000-8000-000000000001"
+FIELDS = {"organization": ORGANIZATION, "team_id": TEAM, "title": "T", "description": "D"}
+
+
+class LinearServer:
+    def __init__(self, organization=ORGANIZATION):
+        self.organization = organization
+        self.issue = None
+        self.lose_answer = False
+        self.sent: list[dict] = []
+
+    def __call__(self, request):
+        body = json.loads(request.content)
+        self.sent.append(body)
+        if body["query"] == lin.ISSUE_CREATE:
+            given = body["variables"]["input"]
+            self.issue = {
+                "id": given["id"],
+                "identifier": "EX-9",
+                "url": "https://linear.app/example/issue/EX-9",
+            }
+            if self.lose_answer:
+                raise httpx.ReadTimeout("timed out", request=request)
+            data = {"issueCreate": {"success": True, "issue": self.issue}}
+        elif self.issue is None:
+            error = {"message": "Entity not found: Issue"}
+            return httpx.Response(200, json={"errors": [error]})
+        else:
+            data = {"organization": {"id": self.organization}, "issue": self.issue}
+        return httpx.Response(200, json={"data": data})
+
+    def creator(self):
+        http = httpx.Client(transport=httpx.MockTransport(self))
+        return lin.LinearIssueCreator("key", http=http, sleep=lambda _: None)
+
+    @property
+    def writes(self):
+        return [body for body in self.sent if body["query"] == lin.ISSUE_CREATE]
+
+
+def test_a_lost_answer_never_makes_a_second_ticket():
+    server = LinearServer()
+    server.lose_answer = True
+    with pytest.raises(httpx.TimeoutException):
+        server.creator().create(ISSUE, **FIELDS)
+    assert server.creator().create(ISSUE, **FIELDS)["identifier"] == "EX-9"
+    assert len(server.writes) == 1
+
+
+def test_a_key_of_another_organization_is_refused():
+    server = LinearServer(organization="another")
+    server.issue = {"id": ISSUE, "identifier": "EX-9", "url": "https://linear.app/x"}
+    with pytest.raises(lin.LinearError, match="another organization"):
+        server.creator().create(ISSUE, **FIELDS)
+    assert server.writes == []
+
+
+def test_the_documents_validate_against_linear_schema():
+    graphql = pytest.importorskip("graphql")
+    from graphql.execution.values import get_variable_values
+
+    path = os.path.join(os.path.dirname(__file__), "fixtures", "linear_schema.graphql.gz")
+    with gzip.open(path, "rt", encoding="utf-8") as fh:
+        schema = graphql.build_schema(fh.read())
+    server = LinearServer()
+    server.creator().create(ISSUE, **FIELDS)
+    assert [body["query"] for body in server.sent] == [lin.CREATED_ISSUE_QUERY, lin.ISSUE_CREATE]
+    for body in server.sent:
+        document = graphql.parse(body["query"])
+        assert graphql.validate(schema, document) == []
+        definitions = document.definitions[0].variable_definitions
+        coerced = get_variable_values(schema, definitions, body["variables"])
+        assert not isinstance(coerced, list), coerced
+
+
+def test_the_wheel_packs_the_original_module():
+    text = Path(ROOT / "pyproject.toml").read_text()
+    assert (
+        '".agents/hooks/kory-source/install_state.py" = "mira/registry/shared_install_state.py"'
+        in text
+    )
+    assert not (ROOT / "src/mira/registry/shared_install_state.py").exists()

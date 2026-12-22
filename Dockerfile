@@ -33,6 +33,7 @@ FROM ${PYTHON_IMAGE} AS python-builder
 WORKDIR /build
 COPY pyproject.toml README.md LICENSE ./
 COPY src/mira/ src/mira/
+COPY .agents/hooks/kory-source/install_state.py .agents/hooks/kory-source/install_state.py
 RUN pip wheel --no-cache-dir --wheel-dir /wheels ".[serve,bedrock,mysql]"
 
 # ── Reviewer programs, built from source ──────────────────────────

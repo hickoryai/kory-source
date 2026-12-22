@@ -24,6 +24,8 @@ Supply these settings at runtime.
 | `KORY_SOURCE_TICKET_INTAKE_TOKEN` | Dedicated bearer secret for the trusted intake runner. |
 | `KORY_SOURCE_TICKET_GITHUB_TOKEN` | Read-only GitHub token with access to pull requests in the configured repositories. |
 | `LINEAR_SYNC_API_KEY` | Read-only Linear credential. |
+| `KORY_SOURCE_SHARED_TOOLING_SOURCE` | The one GitHub `owner/name` that holds the shared hooks and rules. See "Shared files update jobs". |
+| `KORY_SOURCE_TICKET_LINEAR_CREATE_KEY` | Linear credential that may read and create issues in the mapped teams. Only shared files update jobs use it. |
 | `KORY_SOURCE_AUTO_REVIEW_TOKEN` | Existing review worker bearer. |
 
 The owner authorizes ticket execution by repository on the workstation's Agents
@@ -101,6 +103,67 @@ runner before either starts a ticket. A network error carries an ambiguous
 outcome, so retry intake before treating the work as eligible for legacy
 execution. Keep the current To-Do status and PR link when no newer evidence is
 available.
+
+## Shared files update jobs
+
+When the [shared hooks and rules](shared-tooling.md) change, Source gives each
+enabled repository that is behind one update job. A job is a Linear ticket that
+Source creates and a normal queued assignment. Offers, claims, launch policy,
+receipts, progress and ship checks are the same as for any ticket.
+
+**Trigger.** A signed push event for the default branch of the repository named
+by `KORY_SOURCE_SHARED_TOOLING_SOURCE`. A push from any other repository creates
+no job, even if that repository holds the install script. The named repository
+must also hold the script and no `installed.json`. While the setting is empty,
+no push is trusted and no job is made.
+
+**Version.** A digest of every shared file and entry in the originals, computed
+by the install script's own `install_state.py`. The script records it as `source`
+in `installed.json`. It is the same in every repository, also in one that keeps
+its own server entry. An `installed.json` from before this field counts as
+behind: the repository gets one job, and that install adds the field.
+
+**Enabled repositories.** Those in `KORY_SOURCE_TICKET_REPOSITORIES` that are
+visible to the deployment and already have `installed.json` on their default
+branch. A repository that was never installed is skipped. A repository whose
+`installed.json` already has the version gets no job.
+
+**One job per repository and version.**
+
+- The same push again finds the same job.
+- A newer version moves a job that nobody has claimed, with its ticket.
+- A newer version beside a running job gets its own job. It is not offered until
+  the running one ends.
+- A claim reads the repository again. If it is current, or no longer installed,
+  the job closes and no session starts.
+- A session that reports `stopped`, `pr_missing` or `session_idle` with no pull
+  request is checked. If the repository is current, the job closes and the seat
+  is free. If it is not and the session stopped, the assignment is `stalled`
+  with "The install changed nothing, but the repository is not current". An idle
+  session gets the normal wake message first. Source checks again every five
+  minutes, so installing by hand clears the stall.
+
+**Ticket.** It is created in the repository's mapped team, with no label and no
+assignee. It is eligible without the `agent` label while it is open in that
+team. All other tickets still need the label.
+
+**Access.** The GitHub App needs `contents: read` and push events on the source
+and on each enabled repository. Without the create credential a job is saved as
+`needs_ticket` and nothing launches. A failed creation is tried again after five
+minutes under the same issue ID, so a lost answer makes no second ticket.
+
+**Limits.**
+
+- The dispatcher switch and the administrator pause decide. A push that arrives
+  while dispatch is stopped creates no job.
+- A lost push event is not retried and nothing polls for one. The next push to
+  the source creates the missing jobs, and the check at claim time closes a job
+  whose repository is already current.
+- The deployed image versions files with the `install_state.py` it was built
+  with. If a push changes how that file computes the version, jobs can be wrong
+  until the next release.
+- Source does not close Linear tickets. A person closes the ticket of a job that
+  ended without a pull request.
 
 ## MCP handoff
 

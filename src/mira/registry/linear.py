@@ -1,10 +1,11 @@
 """Read-only Linear import into the registry.
 
 Linear stays authoritative during the dual-write. The import only reads
-Linear: its client refuses any GraphQL mutation. The one write is
-``LinearIssueWriter``: a person's own edit of a ticket's title and description
-on the Work page, sent to Linear before Kory Source stores it. The import has
-three parts:
+Linear: its client refuses any GraphQL mutation. There are two writes, each in
+its own class. ``LinearIssueWriter`` sends a person's own edit of a ticket's
+title and description on the Work page before Kory Source stores it.
+``LinearIssueCreator`` creates the ticket of a shared files update job, with its
+own key. The import has three parts:
 
 - ``LinearClient``: GraphQL over HTTP with ``LINEAR_SYNC_API_KEY``, which is the
   sync's own key, so its calls are never counted as agent Linear calls. It
@@ -449,9 +450,9 @@ class LinearClient:
 
 # ── a person's edit, written to Linear ─────────────────────────────────
 
-# The only Linear write Kory Source makes: a person's own edit of a ticket's
-# title and description on the Work page, sent to Linear before it is stored.
-# ``LinearClient.query`` stays read-only; nothing else can reach this document.
+# A person's own edit of a ticket's title and description on the Work page, sent
+# to Linear before it is stored. ``LinearClient.query`` stays read-only; nothing
+# else can reach this document.
 ISSUE_TEXT_QUERY = """
 query IssueText($id: String!) {
   issue(id: $id) { id title description updatedAt }
@@ -563,6 +564,97 @@ class LinearIssueWriter:
             # guess could blank the untouched field.
             raise LinearError("Linear accepted the edit but did not return the ticket")
         return _issue_text(payload["issue"])
+
+
+# ── the ticket of a shared files update job ────────────────────────────
+
+CREATED_ISSUE_QUERY = """
+query CreatedIssue($id: String!) {
+  organization { id }
+  issue(id: $id) { id identifier url }
+}
+"""
+ISSUE_CREATE = """
+mutation JobIssueCreate($input: IssueCreateInput!) {
+  issueCreate(input: $input) { success issue { id identifier url } }
+}
+"""
+
+
+class LinearIssueCreator:
+    """Creates one ticket under an id the caller chose beforehand.
+
+    Only ``mira.registry.shared_tooling_jobs`` uses it, with a key that may
+    create issues. The write is sent once per call. A lost answer is safe: the
+    next call finds the ticket by its id and creates no second one.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        endpoint: str = DEFAULT_ENDPOINT,
+        http: httpx.Client | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._owns_http = http is None
+        self._http = http or httpx.Client(timeout=EDIT_TIMEOUT_SECONDS)
+        self._reader = LinearClient(
+            api_key,
+            endpoint=endpoint,
+            http=self._http,
+            sleep=lambda seconds: sleep(min(seconds, EDIT_RETRY_WAIT_CAP_SECONDS)),
+        )
+        self._endpoint = endpoint
+        self._headers = {
+            "Authorization": api_key,
+            "Content-Type": "application/json",
+            "User-Agent": "kory-source-ticket-create",
+        }
+
+    def close(self) -> None:
+        if self._owns_http:
+            self._http.close()
+
+    def _existing(self, issue_id: str, organization: str) -> dict | None:
+        try:
+            data = self._reader.query(CREATED_ISSUE_QUERY, {"id": issue_id})
+        except LinearGraphQLError as exc:
+            if _not_found(exc):
+                return None
+            raise
+        if (data.get("organization") or {}).get("id") != organization:
+            raise LinearError("the Linear key belongs to another organization")
+        return data.get("issue")
+
+    def create(
+        self, issue_id: str, *, organization: str, team_id: str, title: str, description: str
+    ) -> dict:
+        """``{"id", "identifier", "url"}`` of the ticket with this id."""
+        issue = self._existing(issue_id, organization)
+        if issue is None:
+            fields = {
+                "id": issue_id,
+                "teamId": team_id,
+                "title": title,
+                "description": description,
+            }
+            resp = self._http.post(
+                self._endpoint,
+                headers=self._headers,
+                json={"query": ISSUE_CREATE, "variables": {"input": fields}},
+                timeout=EDIT_TIMEOUT_SECONDS,
+            )
+            if resp.status_code != 200:
+                raise LinearError(f"Linear refused the ticket: HTTP {resp.status_code}")
+            body = resp.json()
+            if body.get("errors"):
+                raise LinearGraphQLError("Linear refused the ticket", body["errors"])
+            payload = (body.get("data") or {}).get("issueCreate") or {}
+            issue = payload.get("issue") if payload.get("success") else None
+        if not issue or issue.get("id") != issue_id:
+            raise LinearError("Linear did not return the ticket")
+        return {key: issue[key] for key in ("id", "identifier", "url")}
 
 
 # ── mapping ─────────────────────────────────────────────────────────────
