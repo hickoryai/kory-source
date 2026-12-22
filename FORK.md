@@ -121,14 +121,15 @@ commits, not fork-authored edits. After an upstream-sync PR lands, any
 remaining output is the intentional fork delta and must comply with the policy
 above.
 
-## Shared agent tooling (HAI-16293)
+## Shared agent tooling (HAI-16293, HAI-16294)
 
 New fork-owned files, with no upstream source edited: `.agents/`,
-`.claude/settings.json`, `.codex/hooks.json`,
+`.claude/settings.json`, `.claude/skills/`, `.codex/hooks.json`,
 `scripts/install_shared_tooling.py`, `docs/shared-tooling.md`,
-`tests/test_shared_tooling.py` and the marked section of `AGENTS.md`.
-`.gitignore` lets `.claude/settings.json` through, `pyproject.toml` allows
-`print` in the hooks, and `ci.yml` gains the `shared-tooling` job.
+`tests/test_shared_tooling.py`, `tests/test_shared_skills.py` and the marked
+section of `AGENTS.md`. `.gitignore` lets `.claude/settings.json` and
+`.claude/skills/` through, `pyproject.toml` allows `print` in the hooks and
+skills, and `ci.yml` gains the `shared-tooling` and `shared-skills-macos` jobs.
 
 ## Review-without-post API (HAI-12286)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the shared Kory Source hooks and rules into a repository.
+"""Install the shared Kory Source hooks, skills and rules into a repository.
 
     python3 scripts/install_shared_tooling.py --target /path/to/repository
 
@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
+SKILL_DIRS = (".claude/skills/", ".agents/skills/")
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SOURCE / ".agents/hooks/kory-source"))
 
@@ -92,9 +93,11 @@ def originals() -> tuple[list[str], dict[str, tuple[str, object]]]:
     for path in copy:
         if state.file_digest(SOURCE / path) is None:
             raise InstallError(f"{path} is listed in {state.LIST} but is missing")
+    # A shared skill is shared whole: a file missing from the list would never be installed.
+    skills = {"/".join(p.split("/")[:3]) for p in copy if p.startswith(".claude/skills/")}
     present = {
         file.relative_to(SOURCE).as_posix()
-        for folder in state.OWNED_DIRS
+        for folder in (*state.OWNED_DIRS, *skills)
         for file in (SOURCE / folder).rglob("*")
         if (file.is_file() or file.is_symlink()) and "__pycache__" not in file.parts
     }
@@ -166,6 +169,11 @@ def install(target: Path) -> list[str]:
     if lock_text != old_lock:
         writes[state.LOCK] = lock_text
     copies = [p for p in copy if state.file_digest(target / p) != lock["files"][p]]
+    if own := _own_skills(target, copies, _installed_files(old_lock)):
+        raise InstallError(
+            "this repository has its own skills at these paths, and an install would replace "
+            f"them: {', '.join(own)}. Rename or remove them first"
+        )
     for path in copies:
         if (target / path).is_dir() and not (target / path).is_symlink():
             raise InstallError(f"{path} is a folder in {target}")
@@ -191,14 +199,33 @@ def install(target: Path) -> list[str]:
     return sorted([*copies, *retired, *writes])
 
 
+def _installed_files(old_lock: str | None) -> dict[str, str]:
+    """The files an earlier install wrote, with their hashes."""
+    try:
+        return dict(state.load_json(old_lock)["files"]) if old_lock else {}
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
+def _own_skills(target: Path, copies: list[str], installed: dict[str, str]) -> list[str]:
+    """Skills of the repository itself that an install would overwrite."""
+    found = set()
+    for path in copies:
+        if not path.startswith(SKILL_DIRS) or path in installed:
+            continue
+        # A skills folder that is itself a link would make a shared link point at itself.
+        folder = target / Path(path).parent
+        if os.path.lexists(target / path) or (
+            (SOURCE / path).is_symlink() and Path(os.path.realpath(folder)) != folder
+        ):
+            found.add("/".join(path.split("/")[:3]))
+    return sorted(found)
+
+
 def _retired(target: Path, old_lock: str | None, current: set[str]) -> list[str]:
     """Files an earlier install wrote, unchanged since, that are no longer shared."""
-    try:
-        files = dict(state.load_json(old_lock)["files"]) if old_lock else {}
-    except (KeyError, TypeError, ValueError):
-        return []
     found = []
-    for path, expected in files.items():
+    for path, expected in _installed_files(old_lock).items():
         if path in current or ".." in Path(path).parts or Path(path).is_absolute():
             continue
         if state.file_digest(target / path) == expected:

@@ -117,6 +117,8 @@ ignore = [
 "scripts/**" = ["T20"]
 # Hooks answer the agent CLI on stdout and stderr.
 ".agents/hooks/**" = ["T20"]
+# Skill scripts print their result for the agent.
+".claude/skills/**" = ["T20"]
 # Tests routinely have unused vars (fixtures, intentional throwaways), and
 # eval scripts intentionally print results to stdout.
 "tests/**" = ["F841", "B007", "T20"]

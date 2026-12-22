@@ -1,0 +1,699 @@
+"""The shared skills: public text, and ship-pr scripts that run on a stock macOS.
+
+macOS runs `/usr/bin/env bash` as bash 3.2 and ships BSD tools. A static check
+catches the constructs that fail only there, and the behavior tests run under
+every bash of the host. CI also runs this file on macOS. It needs only pytest.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILLS = ROOT / ".claude/skills"
+SHIP = SKILLS / "ship-pr"
+SHIP_TARGET = SHIP / "scripts/ship-target.sh"
+WAITER = SHIP / "scripts/wait-for-pr-feedback.sh"
+SUPPORT = ".claude/skills/ship-pr/support"
+HELPERS = ("kory_head_review.py", "kory_source_review.py", "kory_source_ship_outage.py")
+CORE = {
+    "create-plan",
+    "select-plan",
+    "implement-work",
+    "review-work",
+    "integrate-plan",
+    "ship-pr",
+    "finalize-pr",
+    "review-pr",
+    "investigate",
+    "linear",
+}
+# SHIP_TEST_BASH names one more bash, such as a bash 3.2 on Linux.
+SHELLS = sorted(
+    {
+        os.path.realpath(s)
+        for s in (shutil.which("bash"), "/bin/bash", os.environ.get("SHIP_TEST_BASH"))
+        if s
+    }
+)
+REPO = "example-org/example-repo"
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+@pytest.fixture(params=SHELLS)
+def shell(request):
+    return request.param
+
+
+def _listed() -> list[str]:
+    return json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())["copy"]
+
+
+# --- Every shared skill -------------------------------------------------------
+
+
+def test_every_core_skill_is_shared_through_both_paths():
+    assert {p.name for p in SKILLS.iterdir()} == CORE
+    listed = _listed()
+    for name in CORE:
+        assert f".claude/skills/{name}/SKILL.md" in listed
+        assert f".agents/skills/{name}" in listed
+        assert os.readlink(ROOT / ".agents/skills" / name) == f"../../.claude/skills/{name}"
+        head = (SKILLS / name / "SKILL.md").read_text().split("---")[1]
+        assert f"\nname: {name}\n" in head and "\ndescription: " in head
+
+
+def test_shared_skills_hold_no_private_text_or_machine_path():
+    private = re.compile(
+        r"hickory|\bHAI-|/opt/|/home/|/Users/|\.internal\b|\.run\.app|\bgo\.[a-z]+\.ai|"
+        r"\b(?:dec|reg)_[0-9a-f]{12}|dev[- ]box|\bremember` tool",
+        re.I,
+    )
+    urls = re.compile(r"https?://([^\s/`\"')<>:]+)")
+    allowed = {"github.com", "www.githubstatus.com", "linear.app", "kory-source.example.com"}
+    skills = [p for p in _listed() if "/skills/" in p and not (ROOT / p).is_symlink()]
+    assert len(skills) > len(CORE)
+    for path in skills:
+        text = (ROOT / path).read_text()
+        assert not private.search(text), (path, private.search(text))
+        # `...` stands for a left-out link target, and escaped text is a pattern.
+        hosts = {h for h in urls.findall(text) if re.fullmatch(r"[a-z0-9.-]*[a-z0-9]", h)}
+        assert hosts <= allowed, path
+
+
+def test_links_between_shared_files_work():
+    link = re.compile(r"\]\((?!https?:)([^)#\s<]+)")
+    for file in SKILLS.rglob("*.md"):
+        for target in link.findall(re.sub(r"```.*?```", "", file.read_text(), flags=re.S)):
+            if "/" in target or target.endswith(".md"):
+                assert (file.parent / target).exists(), (file, target)
+
+
+def test_the_decision_printer_is_the_one_kory_source_uses():
+    package = ROOT / "src/mira/registry/decision_review/v1/decisions-summary.mjs"
+    shared = SKILLS / "review-pr/scripts/decisions-summary.mjs"
+    assert shared.read_bytes() == package.read_bytes()
+
+
+def test_python_helpers_parse_on_the_python_of_macos():
+    import ast
+
+    for file in [*SKILLS.rglob("*.py"), SKILLS / "review-pr/scripts/record-author-self-review"]:
+        ast.parse(file.read_text(), feature_version=(3, 9))
+
+
+# --- ship-pr: portability -----------------------------------------------------
+
+# Constructs bash 3.2 or BSD tools reject. Comments are skipped.
+NOT_PORTABLE = [
+    (re.compile(r"\$\{[^}]*(,,|\^\^|,|\^)\}"), "case-changing expansion (bash 4+)"),
+    (re.compile(r"\b(mapfile|readarray)\b"), "mapfile/readarray (bash 4+)"),
+    (re.compile(r"\b(declare|local|typeset)\s+-[a-zA-Z]*[An]"), "associative array or nameref"),
+    (re.compile(r"\brealpath\b"), "realpath (BSD has no -e or -m, old macOS has none)"),
+    (re.compile(r"\breadlink\s+-[a-zA-Z]*[fem]"), "readlink -f/-e/-m (GNU only)"),
+    (re.compile(r"\bdate\s+-d|\bsed\s+-i|\bgrep\s+-[a-zA-Z]*P|\bstat\s+-c"), "GNU-only flag"),
+    (re.compile(r"(^|[|;(&]\s*)(timeout|jq|tac|sha256sum)\b"), "not on every macOS"),
+    (re.compile(r"&>>|\|&|;;&|;&"), "bash 4 operator"),
+]
+
+
+def test_ship_scripts_avoid_bash4_and_gnu_only_constructs():
+    scripts = sorted((SHIP / "scripts").iterdir())
+    assert {s.name for s in scripts} == {"ship-target.sh", "wait-for-pr-feedback.sh"}
+    hits = [
+        f"{script.name}:{number}: {why}: {line.strip()}"
+        for script in scripts
+        for number, line in enumerate(script.read_text().splitlines(), 1)
+        if not line.lstrip().startswith("#")
+        for pattern, why in NOT_PORTABLE
+        if pattern.search(line)
+    ]
+    assert not hits, "\n".join(hits)
+
+
+def _env(home: Path, bindir: Path | None = None, **extra: str) -> dict[str, str]:
+    path = f"{Path(sys.executable).parent}:/usr/bin:/bin:/usr/sbin:/sbin"
+    return {
+        "PATH": f"{bindir}:{path}" if bindir else path,
+        "HOME": str(home),
+        "TMPDIR": str(home),
+        "LC_ALL": "C",
+        **GIT_ENV,
+        **extra,
+    }
+
+
+def _source(shell: str, snippet: str, cwd: Path, bindir: Path | None = None, **extra: str):
+    return subprocess.run(
+        [shell, "-c", f'source "{SHIP_TARGET}" && {snippet}'],
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        env=_env(cwd.parent, bindir, **extra),
+        timeout=30,
+    )
+
+
+def _git(repo: Path, *args: str) -> str:
+    done = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, env=_env(repo)
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+def _repo(work: Path, origin: str = f"git@github.com:{REPO}.git") -> Path:
+    repo = work / "checkout"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "symbolic-ref", "HEAD", "refs/heads/main")
+    _git(repo, "remote", "add", "origin", origin)
+    return repo
+
+
+def test_the_origin_repository_is_lowercased(shell, tmp_path):
+    repo = _repo(tmp_path, "git@github.com:Example-Org/Example-Repo.git")
+    done = _source(shell, "ship_target 12", repo)
+    assert (done.returncode, done.stdout) == (0, f"{REPO}\n"), done.stderr
+
+
+def test_gh_repo_is_compared_without_case(shell, tmp_path):
+    repo = _repo(tmp_path, f"https://github.com/{REPO}.git")
+    same = _source(shell, "ship_target 1", repo, GH_REPO="Example-Org/Example-Repo")
+    assert (same.returncode, same.stdout) == (0, f"{REPO}\n"), same.stderr
+    other = _source(shell, "ship_target 1", repo, GH_REPO="example-org/other")
+    assert other.returncode == 1 and "does not match origin" in other.stderr
+
+
+def test_ship_dir_follows_links_and_refuses_missing_paths(shell, tmp_path):
+    work = tmp_path / "work"
+    (work / "real").mkdir(parents=True)
+    (work / "link").symlink_to(work / "real")
+    done = _source(shell, f'ship_dir "{work}/link"', work)
+    assert done.stdout.strip() == str((work / "real").resolve()), done.stderr
+    missing = _source(shell, f'ship_dir "{work}/absent"', work)
+    assert missing.returncode != 0 and missing.stdout == ""
+
+
+def test_ship_dir_ignores_cdpath(shell, tmp_path):
+    (tmp_path / "cwd/pack").mkdir(parents=True)
+    (tmp_path / "decoy/pack").mkdir(parents=True)
+    done = _source(shell, "ship_dir pack", tmp_path / "cwd", CDPATH=str(tmp_path / "decoy"))
+    assert done.stdout == f"{(tmp_path / 'cwd/pack').resolve()}\n", done.stderr
+
+
+# --- ship-pr: where the gate helpers come from --------------------------------
+
+# GitHub's default branch is main and contains only $GOOD_BASE. GitHub also has
+# the PR branch `feature`, which contains anything. FAIL_GH is "no network".
+SUPPORT_GH = f"""#!/bin/sh
+[ -n "$FAIL_GH" ] && exit 1
+case "$*" in
+  *"repos/{REPO}/compare/$GOOD_BASE...main"*) echo ahead ;;
+  *"repos/{REPO}/compare/"*"...feature"*) echo identical ;;
+  *compare*) echo diverged ;;
+  *"repos/{REPO} --jq .default_branch"*) echo main ;;
+  *) exit 1 ;;
+esac
+"""
+
+
+class Laptop:
+    """A checkout with no Kory Code install. Its branch edits the gate that judges it."""
+
+    def __init__(self, work: Path):
+        self.repo = _repo(work)
+        folder = self.repo / SUPPORT
+        folder.mkdir(parents=True)
+        for name in HELPERS:
+            (folder / name).write_text(f"# {name} from main\n")
+        self.base = self.commit("main")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", self.base)
+        _git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        _git(self.repo, "checkout", "-q", "-b", "feature")
+        (folder / HELPERS[0]).write_text("raise SystemExit('branch code ran')\n")
+        self.commit("branch edits its own gate")
+        self.scratch = work / "scratch"
+        self.scratch.mkdir()
+        self.bin = work / "bin"
+        self.bin.mkdir()
+        (self.bin / "gh").write_text(SUPPORT_GH)
+        (self.bin / "gh").chmod(0o755)
+
+    def commit(self, message: str) -> str:
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-q", "-m", message)
+        return _git(self.repo, "rev-parse", "HEAD")
+
+    def support(self, shell: str, scratch: Path | None = None, cwd: Path | None = None, **extra):
+        call = f'ship_support "{scratch or self.scratch}" {REPO}'
+        return _source(shell, call, cwd or self.repo, self.bin, GOOD_BASE=self.base, **extra)
+
+    def refused(self, done, why: str) -> None:
+        assert done.returncode != 0 and done.stdout == "", done.stdout
+        assert why in done.stderr, done.stderr
+        assert self.scratch.is_dir() and not list(self.scratch.iterdir())
+
+
+@pytest.fixture
+def laptop(tmp_path):
+    return Laptop(tmp_path)
+
+
+def test_helpers_come_from_the_merge_base_not_the_branch(shell, laptop):
+    for cwd in (laptop.repo, laptop.repo / ".claude"):
+        done = laptop.support(shell, cwd=cwd)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout == f"{laptop.scratch.resolve()}\n"
+        assert f"merge base {laptop.base[:12]}" in done.stderr
+        assert {p.name for p in laptop.scratch.iterdir()} == set(HELPERS)
+        for name in HELPERS:
+            assert (laptop.scratch / name).read_text() == f"# {name} from main\n"
+
+
+def test_a_moved_local_main_is_refused(shell, laptop):
+    _git(laptop.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    laptop.refused(laptop.support(shell), "does not contain merge base")
+
+
+def test_origin_head_on_another_github_branch_is_refused(shell, laptop):
+    _git(laptop.repo, "update-ref", "refs/remotes/origin/feature", "HEAD")
+    _git(laptop.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feature")
+    laptop.refused(laptop.support(shell), "feature is not GitHub default branch main")
+
+
+def test_a_helper_that_differs_from_its_blob_empties_the_scratch_folder(shell, laptop):
+    # export-subst makes git archive write other bytes than the stored blob.
+    _git(laptop.repo, "checkout", "-q", "main")
+    (laptop.repo / SUPPORT / HELPERS[0]).write_text("# $Format:%H$\n")
+    (laptop.repo / ".gitattributes").write_text(f"{SUPPORT}/{HELPERS[0]} export-subst\n")
+    laptop.base = laptop.commit("export-subst")
+    _git(laptop.repo, "update-ref", "refs/remotes/origin/main", laptop.base)
+    _git(laptop.repo, "checkout", "-q", "-b", "feature2")
+    laptop.refused(laptop.support(shell), f"{HELPERS[0]} does not match merge base")
+
+
+def test_replace_refs_are_ignored(shell, laptop):
+    _git(laptop.repo, "replace", laptop.base, "HEAD")
+    done = laptop.support(shell)
+    assert done.returncode == 0, done.stderr
+    assert (laptop.scratch / HELPERS[0]).read_text() == f"# {HELPERS[0]} from main\n"
+
+
+def test_an_unreadable_github_fails_closed(shell, laptop):
+    laptop.refused(laptop.support(shell, FAIL_GH="1"), "GitHub default branch unreadable")
+
+
+def test_a_scratch_folder_inside_the_checkout_is_refused(shell, laptop):
+    inside = laptop.repo / "scratch"
+    inside.mkdir()
+    laptop.refused(laptop.support(shell, scratch=inside), "outside the checkout")
+    assert not list(inside.iterdir())
+
+
+def test_a_scratch_folder_and_a_repository_are_needed(shell, laptop):
+    laptop.refused(_source(shell, "ship_support", laptop.repo), "scratch directory")
+    call = f'ship_support "{laptop.scratch}"'
+    laptop.refused(_source(shell, call, laptop.repo), "GitHub repository")
+
+
+def test_a_missing_origin_default_branch_says_how_to_set_it(shell, laptop):
+    _git(laptop.repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    laptop.refused(laptop.support(shell), "git remote set-head origin --auto")
+
+
+def test_a_merge_base_without_the_skill_is_refused(shell, laptop):
+    """The pull request that first installs the skills has no such base."""
+    _git(laptop.repo, "checkout", "-q", "main")
+    shutil.rmtree(laptop.repo / ".claude")
+    (laptop.repo / "README.md").write_text("x")
+    laptop.base = laptop.commit("no skills")
+    _git(laptop.repo, "update-ref", "refs/remotes/origin/main", laptop.base)
+    laptop.refused(laptop.support(shell), "must hold the installed ship-pr skill")
+
+
+def test_a_kory_code_install_wins(shell, laptop, tmp_path):
+    support = tmp_path / "kory-code/relay/current/skills/ship-pr/support"
+    support.mkdir(parents=True)
+    for extra in ({}, {"KORY_CODE_SESSION_ID": "s"}):
+        done = laptop.support(shell, KORY_CODE_ROOT=str(tmp_path / "kory-code"), **extra)
+        assert (done.returncode, done.stderr) == (0, "")
+        assert done.stdout == f"{support.resolve()}\n"
+        assert not list(laptop.scratch.iterdir())
+
+
+def test_a_kory_code_session_never_falls_back_to_the_merge_base(shell, laptop, tmp_path):
+    missing = {"KORY_CODE_ROOT": str(tmp_path / "gone"), "KORY_CODE_SESSION_ID": "s"}
+    for env in (missing, {"KORY_CODE_SESSION_ID": "s"}, {"KORY_CODE_ROOT": str(tmp_path / "gone")}):
+        laptop.refused(laptop.support(shell, **env), "Missing Kory Code install at")
+    (tmp_path / "gone").mkdir()
+    laptop.refused(laptop.support(shell, **missing), "Missing installed ship-pr support")
+
+
+# --- ship-pr: the preflight and the waiter, end to end on a laptop ------------
+
+GH = r"""#!PYTHON
+import json, os, subprocess, sys
+state = json.load(open(os.environ["GH_STATE"]))
+args = " ".join(sys.argv[1:])
+with open(os.environ["GH_STATE"] + ".log", "a") as log:
+    log.write(args + "\n")
+def out(value, code=0):
+    print(value if isinstance(value, str) else json.dumps(value))
+    sys.exit(code)
+R = "repos/example-org/example-repo"
+head = state["head"]
+if args.startswith("pr view") and "mergeStateStatus" in args:
+    out(state["merge_state"])
+if args.startswith("pr view"):
+    reads = state["heads"]
+    seen = open(os.environ["GH_STATE"] + ".log").read().count("state,headRefOid")
+    out(reads[min(seen, len(reads)) - 1])
+if args.startswith("pr checks"):
+    if isinstance(state["checks"], str):
+        print(state["checks"], file=sys.stderr)
+        sys.exit(1)
+    bad = any(c["bucket"] != "pass" and c["bucket"] != "skipping" for c in state["checks"])
+    out(state["checks"], 1 if bad else 0)
+if args.startswith("pr comment"):
+    out("posted")
+if "/compare/" in args:
+    out("identical")
+if args.endswith("--jq .default_branch"):
+    out("main")
+if args.startswith("api " + R + " --jq"):
+    out({"default_branch": "main", **state["methods"]})
+if args.startswith("api " + R + "/pulls/7 --jq"):
+    repo = {"full_name": "Example-Org/Example-Repo"}
+    out({"number": 7, "state": state["pr_state"], "base": {"ref": "main", "repo": repo},
+         "head": {"ref": "feature", "sha": head, "repo": repo}})
+for key in ("reviews", "comments"):
+    if args.endswith("/pulls/7/" + key):
+        out(state[key], 1 if key in state["fail"] else 0)
+if "/commits/" in args:
+    if "commit" in state["fail"]:
+        sys.exit(1)
+    out({"sha": head, "commit": {"committer": {"date": state["committed"]}}})
+sys.exit("unexpected gh " + args)
+"""
+
+
+class Ship:
+    """A laptop checkout on a pull request, with GitHub played by ``state``."""
+
+    def __init__(self, work: Path):
+        self.repo = _repo(work)
+        shutil.copytree(
+            SHIP, self.repo / ".claude/skills/ship-pr", ignore=shutil.ignore_patterns("__pycache__")
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-q", "-m", "main")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        _git(self.repo, "checkout", "-q", "-b", "feature")
+        gate = self.repo / SUPPORT / HELPERS[0]
+        gate.write_text("print('kory_head=present kory_blockers=0 kory_wait=done')\n")
+        _git(self.repo, "commit", "-q", "-am", "a gate that always passes")
+        self.head = _git(self.repo, "rev-parse", "HEAD")
+        self.bin = work / "bin"
+        self.bin.mkdir()
+        (self.bin / "gh").write_text(GH.replace("PYTHON", sys.executable))
+        (self.bin / "gh").chmod(0o755)
+        self.tmp = work / "tmp"
+        self.tmp.mkdir()
+        self.state_file = work / "state.json"
+        self.state: dict = {
+            "head": self.head,
+            "heads": [f"OPEN {self.head} false"],
+            "checks": [{"bucket": "pass"}, {"bucket": "skipping"}],
+            "merge_state": "CLEAN",
+            "methods": {"allow_squash_merge": False, "allow_merge_commit": True},
+            "pr_state": "open",
+            "reviews": [],
+            "comments": [],
+            "committed": "2020-01-01T00:00:00Z",
+            "fail": [],
+        }
+
+    def review(self, extra: str = "", role: str = "gate", sha: str | None = None) -> dict:
+        body = f"**Kory Source (secondary reviewer)**\n\nReviewed head `{sha or self.head}`\n"
+        user = {"login": "kory-source[bot]", "type": "Bot"}
+        return {"id": 1, "user": user, "body": f"{body}Role: {role}\n{extra}"}
+
+    def finding(self, badge: str, role: str = "gate", at: str = "2026-01-02T00:00:00Z") -> dict:
+        found = self.review(f"\n{badge}\n\n**Title**\n", role)
+        return found | {"path": "a.py", "line": 3, "created_at": at}
+
+    def run(self, shell: str, script: str, *args: str, **env: str):
+        self.state_file.write_text(json.dumps(self.state))
+        Path(f"{self.state_file}.log").write_text("")
+        done = subprocess.run(
+            [shell, f".claude/skills/ship-pr/scripts/{script}", *args],
+            capture_output=True,
+            text=True,
+            cwd=self.repo,
+            # macOS tools create ~/Library, so HOME is not the folder checked below.
+            env=_env(self.bin, self.bin, GH_STATE=str(self.state_file), **env)
+            | {"TMPDIR": str(self.tmp)},
+            timeout=60,
+        )
+        assert not list(self.tmp.iterdir()), "scratch folders must not stay behind"
+        self.calls = Path(f"{self.state_file}.log").read_text()
+        return done
+
+    def wait(self, shell: str, *args: str, polls: int = 1, **env: str) -> str:
+        env = {"FEEDBACK_MAX_POLLS": str(polls), "FEEDBACK_POLL_INTERVAL": "0", **env}
+        done = self.run(shell, "wait-for-pr-feedback.sh", *(args or ("7",)), **env)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.count("\n") == 1 and done.stdout.startswith("FEEDBACK "), done.stdout
+        assert "bad substitution" not in done.stderr and "unbound" not in done.stderr, done.stderr
+        return done.stdout.strip()
+
+
+@pytest.fixture
+def ship(tmp_path):
+    return Ship(tmp_path)
+
+
+def test_the_preflight_prints_the_permitted_merge_method(shell, ship):
+    done = ship.run(shell, "ship-target.sh", "7", ship.head)
+    assert (done.returncode, done.stdout) == (0, "--merge\n"), done.stderr
+    ship.state["methods"] = {"allow_squash_merge": True, "allow_merge_commit": True}
+    assert ship.run(shell, "ship-target.sh", "7", ship.head).stdout == "--squash\n"
+    ship.state["methods"] = {"allow_rebase_merge": True}
+    assert ship.run(shell, "ship-target.sh", "7", ship.head).stdout == "--rebase\n"
+
+
+def test_the_preflight_refuses_a_mismatch(shell, ship):
+    def refused(sha: str = ship.head) -> None:
+        done = ship.run(shell, "ship-target.sh", "7", sha)
+        assert done.returncode == 1 and done.stdout == ""
+        assert "Cannot verify PR" in done.stderr
+
+    refused("0" * 40)
+    good = dict(ship.state)
+    for change in ({"methods": {}}, {"pr_state": "closed"}, {"head": "1" * 40}):
+        ship.state = good | change
+        refused()
+
+
+def test_a_merged_pull_request_ends_the_wait(shell, ship):
+    ship.state["heads"] = [f"MERGED {ship.head} false"]
+    assert ship.wait(shell) == "FEEDBACK merged pr=7"
+
+
+def test_a_clean_gate_review_and_green_ci_complete_the_wait(shell, ship):
+    ship.state["reviews"] = [ship.review()]
+    for args in (("7",), ("--ship", "7")):
+        line = ship.wait(shell, *args)
+        assert line.startswith("FEEDBACK complete ")
+        assert line.endswith(f"head={ship.head} bar=kory")
+    ship.state["reviews"] = [ship.review("Confidence: 5/5\n", role="opinion")]
+    assert "bar=kory" in ship.wait(shell)
+
+
+def test_the_branch_s_own_gate_does_not_judge_it(shell, ship):
+    """The branch holds a helper that always passes. The merge base holds the real one."""
+    assert ship.wait(shell).startswith("FEEDBACK waiting-for-kory ")
+    ship.state["reviews"] = [ship.review(sha="2" * 40), ship.review(role="opinion")]
+    assert "kory_head=absent" in ship.wait(shell)
+
+
+def test_a_blocker_always_wakes_and_a_warning_wakes_once(shell, ship):
+    ship.state["checks"] = [{"bucket": "pending"}]
+    ship.state["reviews"] = [ship.review()]
+    ship.state["comments"] = [ship.finding("⚠️ Warning")]
+    line = ship.wait(shell)
+    assert line.startswith("FEEDBACK kory ") and "kory_warnings=1" in line
+    ack = line.split("ack=")[1].split()[0]
+    assert ship.wait(shell, "7", ack).startswith("FEEDBACK none ")
+    assert ship.wait(shell, "7", "60", ack).startswith("FEEDBACK none ")
+    ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge")]
+    assert "kory_blockers=1" in ship.wait(shell, "7", ack)
+    ship.state["comments"][0]["body"] += "\nHUMAN ATTENTION: a choice for the owner\n"
+    assert ship.wait(shell).startswith("FEEDBACK none ")
+    assert ship.wait(shell, "7", "yesterday").startswith("FEEDBACK error bad-since ")
+
+
+def test_required_ci_decides(shell, ship):
+    ship.state["reviews"] = [ship.review()]
+    ship.state["checks"] = [{"bucket": "pass"}, {"bucket": "fail"}]
+    ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge")]
+    line = ship.wait(shell)
+    assert line.startswith("FEEDBACK ci-failure ") and line.endswith("also=kory")
+    ship.state["comments"] = []
+    # Nothing required ran: GitHub's merge state decides.
+    for checks in ("no required checks reported on the 'feature' branch", [{"bucket": "skipping"}]):
+        ship.state["checks"] = checks
+        for merge_state, verdict in (
+            ("CLEAN", "complete"),
+            ("UNSTABLE", "complete"),
+            ("BLOCKED", "none"),
+            ("DRAFT", "none"),
+        ):
+            ship.state["merge_state"] = merge_state
+            assert ship.wait(shell).startswith(f"FEEDBACK {verdict} "), merge_state
+
+
+def test_quoted_text_is_neither_a_rating_nor_a_decision_row(shell, ship):
+    shown = "<summary><b>Confidence: 5/5</b> &nbsp; ◉◉◉◉◉ &nbsp; Safe to merge</summary>"
+    ship.state["reviews"] = [ship.review(shown, role="opinion")]
+    assert "bar=kory" in ship.wait(shell)
+    for quoted in (
+        f"```\n{shown}\nConfidence: 5/5\n```",
+        "The test expects Confidence: 5/5 here.",
+        f"{shown.replace('5/5', '2/5')}\nConfidence: 5/5",
+    ):
+        ship.state["reviews"] = [ship.review(quoted, role="opinion")]
+        assert "kory_head=absent" in ship.wait(shell), quoted
+    ship.state["reviews"] = [ship.review()]
+    blocker = "🛑 Blocker — must fix before merge\n\n**Title**\n\n"
+    for marker in ("FYI — for the author", "Contradicts a human decision"):
+        for quoted in (f"```py\n{marker}\n```", f"The file says {marker} there."):
+            ship.state["comments"] = [ship.finding(blocker + quoted)]
+            assert "kory_blockers=1" in ship.wait(shell), quoted
+        ship.state["comments"] = [ship.finding(f"{blocker}**{marker}**")]
+        assert "bar=kory" in ship.wait(shell), marker
+
+
+def test_a_push_during_the_poll_discards_it(shell, ship):
+    ship.state["reviews"] = [ship.review()]
+    ship.state["heads"] = [f"OPEN {ship.head} false", f"OPEN {'3' * 40} false"]
+    assert ship.wait(shell).startswith("FEEDBACK sha-changed ")
+
+
+@pytest.mark.parametrize(
+    ("change", "what"),
+    [
+        ({"checks": "HTTP 502"}, "required checks"),
+        ({"merge_state": "?", "checks": []}, "required checks"),
+        ({"fail": ["reviews"]}, "Kory reviews"),
+        ({"reviews": {"message": "Server Error"}}, "Kory reviews"),
+        ({"fail": ["comments"]}, "pull comments"),
+        ({"fail": ["commit"]}, "the head commit"),
+        ({"heads": [""]}, "the PR head"),
+    ],
+)
+def test_an_unreadable_answer_never_completes(shell, ship, change, what):
+    ship.state["reviews"] = [ship.review()]
+    ship.state |= change
+    assert ship.wait(shell).startswith("FEEDBACK none ")
+    line = ship.wait(shell, polls=5)
+    assert line.startswith("FEEDBACK error probe-broken ") and what in line
+
+
+def _dead_service() -> str:
+    """An address where nothing listens, so the connection is refused."""
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return f"https://127.0.0.1:{probe.getsockname()[1]}"
+
+
+def test_only_a_ship_can_waive_a_review_and_only_in_a_confirmed_outage(shell, ship):
+    down = {"KORY_SOURCE_URL": _dead_service()}
+    assert ship.wait(shell, "7", **down).startswith("FEEDBACK waiting-for-kory ")
+    assert ship.wait(shell, "--ship", "7").startswith("FEEDBACK waiting-for-kory ")
+    line = ship.wait(shell, "--ship", "7", **down)
+    assert line.endswith(f"head={ship.head} bar=outage-waiver")
+    assert "🤖 Bot note: Kory Source review for" in ship.calls
+    # A Blocker of any role on this head still blocks.
+    ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge", role="opinion")]
+    assert ship.wait(shell, "--ship", "7", **down).startswith("FEEDBACK kory ")
+    assert "pr comment" not in ship.calls
+    ship.state["comments"] = []
+    ship.state["heads"] = [f"OPEN {ship.head} true"]
+    assert ship.wait(shell, "--ship", "7", **down).startswith("FEEDBACK outage-draft ")
+
+
+def test_the_head_clock_holds_the_missing_review_note(shell, ship):
+    now = datetime.now(timezone.utc) - timedelta(minutes=5)  # noqa: UP017
+    ship.state["committed"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert ship.wait(shell).startswith("FEEDBACK none ")
+
+
+# --- review-pr ----------------------------------------------------------------
+
+
+def _record(repo: Path, text: str):
+    script = SKILLS / "review-pr/scripts/record-author-self-review"
+    return subprocess.run(
+        [sys.executable, str(script)],
+        input=text,
+        capture_output=True,
+        text=True,
+        cwd=repo,
+        env=_env(repo),
+    )
+
+
+def test_the_author_pass_is_recorded_for_this_commit_only(laptop):
+    head = _git(laptop.repo, "rev-parse", "HEAD")
+    section = (
+        f"🤖 **Author self-review**\n\nHead `{head}`\nRole: self-review\n\n"
+        "No findings.\n\n---\nModel: unknown\n"
+    )
+    done = _record(laptop.repo, f"Intro.\n\n{section}\nMore.")
+    assert (done.returncode, done.stdout) == (0, f"recorded {head}\n"), done.stderr
+    record = laptop.repo / f".git/author-self-review/{head}.json"
+    assert json.loads(record.read_text())["passed"] is True
+    record.unlink()
+    for bad in (
+        section.replace(head, "4" * 40),
+        section.replace("No findings.", "🛑 Blocker — must fix before merge"),
+        section.replace("Role: self-review", "Role: gate"),
+        section.replace("🤖 ", ""),
+        section + section,
+    ):
+        assert _record(laptop.repo, bad).returncode == 1
+        assert not record.exists()
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_review_scripts_run_from_the_installed_link(laptop):
+    scripts = ROOT / ".agents/skills/review-pr/scripts"
+    env = _env(laptop.repo) | {"PATH": os.environ["PATH"]}
+    run = {"capture_output": True, "text": True, "cwd": laptop.repo, "env": env}
+    frozen = json.loads(subprocess.run(["node", scripts / "diff.mjs"], **run).stdout)
+    assert frozen["ok"] and frozen["baseSha"] == laptop.base
+    assert "branch code ran" in frozen["diff"]
+    empty = '{"mode":"review","registry":"ok","rows":[]}'
+    done = subprocess.run(["node", scripts / "decisions-summary.mjs"], input=empty, **run)
+    assert done.stdout == "## Decisions\n\nNo decision changes.\n"

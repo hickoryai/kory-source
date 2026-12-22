@@ -1,6 +1,6 @@
-# Shared agent hooks and rules
+# Shared agent hooks, skills and rules
 
-Kory Source keeps the hooks and rules that agent CLIs need to use it well, and
+Kory Source keeps the hooks, skills and rules that agent CLIs need to use it well, and
 installs them in the repositories that use it. An engineer gets them with
 `git pull`. Nothing is installed on a machine.
 
@@ -20,13 +20,15 @@ Commit the result. The script
   the one marked section;
 - changes nothing on a second run;
 - writes nothing at all if a settings file is not valid JSON, a path is ignored
-  by git, or a folder link leads out of the repository.
+  by git, a folder link leads out of the repository, or the repository has its
+  own skill with the name of a shared one.
 
 This repository holds the originals, at the paths they are installed to. There
 is no second copy, so the script changes nothing here. CI checks that.
 
 To share another file, add its path to `copy` in `files.json`. A path may be a
-relative link to a listed file or its folder.
+relative link to a listed file or its folder. Every file of a shared skill must
+be listed, and it must hold nothing about one organization.
 
 ## What is installed
 
@@ -38,9 +40,38 @@ relative link to a listed file or its folder.
 | `.agents/hooks.json` | Antigravity (`agy`) |
 | `.agents/plugins/kory-source/` | the kory CLI |
 | `AGENTS.md`, one marked section | every client |
+| `.claude/skills/<name>/` | Claude Code, and Grok through its Claude Code support |
+| `.agents/skills/<name>`, a link to the folder above | Codex, Antigravity and the kory CLI |
 
 `.agents/hooks/kory-source/installed.json` exists only in a repository the
 script installed into. It holds the hash of everything installed.
+
+## Skills
+
+| Skill | Use |
+|---|---|
+| `create-plan`, `select-plan`, `integrate-plan` | write, choose and combine plans |
+| `implement-work`, `review-work` | build a plan, and check the result |
+| `ship-pr`, `finalize-pr`, `review-pr` | open, review and merge a pull request |
+| `investigate` | answer a question from recorded decisions and the code |
+| `linear` | read and write issues |
+
+They run on a stock macOS: bash 3.2, BSD tools and Python 3.9. `ship-pr` needs
+`git` and a signed-in `gh`. `review-pr` also needs `node`.
+
+**Same name.** The script never replaces a skill the repository wrote itself. It
+lists the paths and writes nothing. Rename or remove them, then run it again.
+
+**The merge gate on a laptop.** A pull request must not be judged by gate code it
+changed itself. So `ship-pr` takes its gate helpers from the merge base with the
+default branch, and checks that branch against GitHub. The pull request that first
+installs the skills, and a branch cut before it, has no helpers there. Wait for
+their checks and review by hand, or update the branch. In a Kory Code session the helpers come from
+the Kory Code install, and there is no fallback.
+
+**Review outage.** Set `KORY_SOURCE_URL` to the address of your Kory Source
+service to let `ship-pr` confirm that it is down. Without it, a missing review
+always holds the merge.
 
 ## Saved-rule check
 
@@ -81,7 +112,7 @@ redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
 `ln`, `rsync`, `tee`, `truncate`, `dd`, `chmod`, `find` with `-delete` or an
 `-exec` of a remover, in-place `sed`, `perl` and `ruby`, `git rm` and `git mv`.
 It follows `cd`, simple variables, `sudo` and `env` style wrappers, and
-`bash -c`.
+`bash -c`. A path through a `.agents/skills/` link counts as the file it leads to.
 
 It does not catch
 
