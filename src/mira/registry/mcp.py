@@ -1261,13 +1261,18 @@ async def _call_tool_reply(
 async def _context_reply(
     msg_id: Any, args: dict, payload: dict, actor: Actor, claims: dict | None, limit: int
 ) -> dict:
-    """Add ``guidance`` to a repository-scoped answer, unless it would not fit."""
+    """Add ``guidance`` to a repository-scoped answer, unless it fails or would not fit."""
     from mira.registry import get_registry
 
     reply = _tool_success(msg_id, payload)
-    summary = await asyncio.to_thread(
-        guidance.for_context, get_registry(), args, payload, actor, claims
-    )
+    try:
+        summary = await asyncio.to_thread(
+            guidance.for_context, get_registry(), args, payload, actor, claims
+        )
+    except Exception as exc:
+        # Only the type: the message or traceback could quote the request.
+        logger.warning("get_context guidance omitted: %s", type(exc).__name__)
+        return reply
     if summary is None:
         return reply
     guided = _tool_success(msg_id, {**payload, "guidance": summary})

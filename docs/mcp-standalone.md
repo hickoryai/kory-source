@@ -211,7 +211,8 @@ also has `guidance`:
 `unknown` also covers a caller who may not read that setup. Coverage reads the
 stored installation; it does not prove that a review worker is running. Neither
 field limits what a caller may do: work needs no GitHub App and no Linear. An
-answer that would pass the size limit drops `guidance` first.
+answer that would pass the size limit drops `guidance` first. If `guidance`
+cannot be built, the answer comes back without it.
 
 `put_work` with a `ticket` creates work, and the ticket key becomes its id.
 Repeating it returns the stored work with `existing: true` and changes nothing.
