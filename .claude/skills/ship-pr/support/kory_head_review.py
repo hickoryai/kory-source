@@ -57,6 +57,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -66,7 +67,8 @@ HEAD_WAIT = timedelta(minutes=30)
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _HEAD_LINE = re.compile(r"Reviewed head `([0-9a-f]{40})`")
 _ROLE_LINE = re.compile(r"(?m)^Role: ([a-z]+)\s*$")
-_CONFIDENCE = re.compile(r"\bConfidence: (\d+)/5\b")
+# The rating line of a posted review, or the bare line. Not a rating inside a sentence.
+_CONFIDENCE = re.compile(r"^(<summary><b>)?Confidence: ([0-5])/5(?(1)</b> .*|\s*)$")
 _TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
 _FENCE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 _GATE_ON = {"", "1", "true", "yes", "on"}
@@ -119,17 +121,38 @@ _DECISION_TITLES = (
     "Contradicts a human decision",
     "Extrapolates without a human approval",
     "Contradicts what a human said",
+    "FYI — for the author",
+    "FYI - for the author",
 )
 
 
+def _unfenced_lines(body: object) -> Iterator[str]:
+    """The lines outside code samples, so quoted code never clears a finding.
+
+    Fences follow CommonMark: a run of 3+ backticks or tildes opens one, and
+    only a bare run of the same character, at least as long, closes it. A
+    language-tagged fence line inside a sample does not close the sample.
+    """
+    fence = ""
+    for line in str(body or "").splitlines():
+        match = _FENCE.match(line)
+        if fence:
+            if match and match[1].startswith(fence) and not match[2].strip():
+                fence = ""
+        elif match:
+            fence = match[1]
+        else:
+            yield line
+
+
 def confidence_of(body: object) -> int | None:
-    """The first ``Confidence: N/5`` rating in a review body, or None."""
-    match = _CONFIDENCE.search(str(body or ""))
-    return int(match.group(1)) if match else None
+    """The ``Confidence: N/5`` rating line of a review body, or None. The lowest one counts."""
+    found = (_CONFIDENCE.match(line) for line in _unfenced_lines(body))
+    return min((int(match[2]) for match in found if match), default=None)
 
 
 def _decision_line(line: str) -> bool:
-    """True when this line is one of the decision-row titles."""
+    """True when this line is a decision-row title or the FYI marker."""
     text = line.strip()
     if text.startswith("**") and text.endswith("**") and len(text) > 4:
         text = text[2:-2].strip()
@@ -150,13 +173,10 @@ def _human_attention_line(line: str) -> bool:
 def _is_decision_fyi(body: object) -> bool:
     """A decision comment is an FYI even when an older gate still prints a badge.
 
-    The title has to be its own line. A sentence that merely quotes the
-    title stays a real finding.
+    The title has to be its own line. A sentence or a code sample that merely
+    quotes the title stays a real finding.
     """
-    text = str(body or "")
-    if "FYI — for the author" in text or "FYI - for the author" in text:
-        return True
-    return any(_decision_line(line) for line in text.splitlines())
+    return any(_decision_line(line) for line in _unfenced_lines(body))
 
 
 def _is_human_attention(body: object) -> bool:
@@ -164,22 +184,8 @@ def _is_human_attention(body: object) -> bool:
 
     The opening has to start its own line. A sentence that merely quotes it
     stays a real finding. Opinion dispositions still list it.
-
-    Fences follow CommonMark: a run of 3+ backticks or tildes opens one, and
-    only a bare run of the same character, at least as long, closes it. A
-    language-tagged fence line inside a sample does not close the sample.
     """
-    fence = ""
-    for line in str(body or "").splitlines():
-        match = _FENCE.match(line)
-        if fence:
-            if match and match[1].startswith(fence) and not match[2].strip():
-                fence = ""
-        elif match:
-            fence = match[1]
-        elif _human_attention_line(line):
-            return True
-    return False
+    return any(_human_attention_line(line) for line in _unfenced_lines(body))
 
 
 def severity_of(body: object) -> str:

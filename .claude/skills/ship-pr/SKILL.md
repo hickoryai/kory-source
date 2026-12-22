@@ -61,10 +61,10 @@ repository's default branch.
 
      ```bash
      <ship-pr>/scripts/ship-target.sh <n> <full-sha>
-     gh pr merge <n> --repo <owner/repo> --squash --match-head-commit <full-sha>
+     gh pr merge <n> --repo <owner/repo> <printed-method> --match-head-commit <full-sha>
      ```
 
-     Use the method the preflight printed. If the head moved, wait for the new
+     `<printed-method>` is the flag the preflight printed. If the head moved, wait for the new
      head's verdict. **Do not use `gh pr merge --auto`**: it fires on green CI and
      merges past open findings. Never use an admin override. Follow a required
      merge queue.

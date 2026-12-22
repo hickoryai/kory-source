@@ -571,6 +571,27 @@ def test_required_ci_decides(shell, ship):
             assert ship.wait(shell).startswith(f"FEEDBACK {verdict} "), merge_state
 
 
+def test_quoted_text_is_neither_a_rating_nor_a_decision_row(shell, ship):
+    shown = "<summary><b>Confidence: 5/5</b> &nbsp; ◉◉◉◉◉ &nbsp; Safe to merge</summary>"
+    ship.state["reviews"] = [ship.review(shown, role="opinion")]
+    assert "bar=kory" in ship.wait(shell)
+    for quoted in (
+        f"```\n{shown}\nConfidence: 5/5\n```",
+        "The test expects Confidence: 5/5 here.",
+        f"{shown.replace('5/5', '2/5')}\nConfidence: 5/5",
+    ):
+        ship.state["reviews"] = [ship.review(quoted, role="opinion")]
+        assert "kory_head=absent" in ship.wait(shell), quoted
+    ship.state["reviews"] = [ship.review()]
+    blocker = "🛑 Blocker — must fix before merge\n\n**Title**\n\n"
+    for marker in ("FYI — for the author", "Contradicts a human decision"):
+        for quoted in (f"```py\n{marker}\n```", f"The file says {marker} there."):
+            ship.state["comments"] = [ship.finding(blocker + quoted)]
+            assert "kory_blockers=1" in ship.wait(shell), quoted
+        ship.state["comments"] = [ship.finding(f"{blocker}**{marker}**")]
+        assert "bar=kory" in ship.wait(shell), marker
+
+
 def test_a_push_during_the_poll_discards_it(shell, ship):
     ship.state["reviews"] = [ship.review()]
     ship.state["heads"] = [f"OPEN {ship.head} false", f"OPEN {'3' * 40} false"]

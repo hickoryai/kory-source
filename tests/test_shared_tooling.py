@@ -391,6 +391,12 @@ def test_a_skills_folder_that_is_a_link_is_refused(repo, installer, capsys):
     assert _snapshot(repo) == before
 
 
+def test_a_repository_below_a_linked_folder_installs(repo, installer):
+    link = repo.parent.parent / "link"
+    link.symlink_to(repo.parent)
+    assert ".agents/skills/linear" in installer.install(link / repo.name)
+
+
 def test_an_equal_skill_is_adopted_and_an_installed_one_is_updated(repo, installer):
     skill = ".claude/skills/linear/SKILL.md"
     (repo / skill).parent.mkdir(parents=True)

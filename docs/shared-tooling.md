@@ -53,7 +53,7 @@ script installed into. It holds the hash of everything installed.
 | `create-plan`, `select-plan`, `integrate-plan` | write, choose and combine plans |
 | `implement-work`, `review-work` | build a plan, and check the result |
 | `ship-pr`, `finalize-pr`, `review-pr` | open, review and merge a pull request |
-| `investigate` | find a root cause from evidence |
+| `investigate` | answer a question from recorded decisions and the code |
 | `linear` | read and write issues |
 
 They run on a stock macOS: bash 3.2, BSD tools and Python 3.9. `ship-pr` needs
