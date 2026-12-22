@@ -81,8 +81,9 @@ Public interface for later callers (indexing relink, reviews, the benchmark):
   (the seat had not finished), or whose object is not a submission is
   ``bad_response``. Such a reply
   gets ``repair_turns`` (one) more completion that quotes the rejected reply
-  and asks for the final JSON. Automatic gate reviews instead use the next
-  configured route with the original review prompt. Retry entries carry
+  and asks for the final JSON. An automatic gate review that still has no
+  answer moves to the next configured route with the original review prompt,
+  and that route gets the same resubmission. Retry entries carry
   ``"turn": "repair"``. Exhaustion raises so the caller sees the failure.
 
 Every logical call goes through the runtime-configured tracing adapter.
@@ -458,21 +459,25 @@ class KoryProvider:
         schema: dict | None = None,
         *,
         gate_review: bool = False,
-        rejected_model: str | None = None,
+        rejected: tuple[str, str, LLMError] | None = None,
     ) -> str:
-        """Validate the reply before returning it, and retry on the configured route."""
+        """Validate the reply before returning it, and ask again when it is unusable.
+
+        Each route line gets ``repair_turns`` resubmissions that quote the
+        rejected reply. A gate review then moves to its next route line.
+        ``rejected`` is a (model, reply, reason) the caller already received.
+        """
         route = review_recovery_route.get() if gate_review else None
         current = prompt
-        rejected: list[str] = []
         line = review_skill_line.get()
-        turn = 0
-        if route is not None and rejected_model is not None:
-            rejected.append(rejected_model)
-            next_line = route(tuple(rejected))
-            if next_line is None or next_line == line:
-                raise ReviewOutputExhausted("kory_bad_response", detail="no remaining gate route")
-            line = next_line
-            turn = 1
+        tried: list[str] = []  # models rejected on earlier route lines
+        on_line: list[str] = []  # models rejected on this one
+        repairs = turn = 0
+        if rejected is not None:
+            model, reply, reason = rejected
+            on_line.append(model)
+            current = self._repair_prompt(prompt, reply, reason)
+            repairs = turn = 1
         while True:
             token = _turn.set("repair") if turn else None
             skill_token = review_skill_line.set(line)
@@ -495,22 +500,25 @@ class KoryProvider:
                         self._record_bad_response(actual)
                     else:
                         raise
-                    if route is not None:
-                        rejected.append(actual)
-                        next_line = route(tuple(rejected))
-                        if next_line is None or next_line == line:
-                            raise ReviewOutputExhausted(
-                                exc.code, detail="no remaining gate route"
-                            ) from exc
-                        line = next_line
-                        # The fallback receives the original task and its evidence.
-                        # It must reach an independent review of the same diff.
-                        logger.info("router gate answer unusable; retrying after model=%s", actual)
-                    else:
-                        if turn >= self.repair_turns:
-                            raise
-                        current = self._repair_prompt(prompt, raw or "", exc)
+                    on_line.append(actual)
                     turn += 1
+                    if repairs < self.repair_turns:
+                        repairs += 1
+                        logger.info("router answer unusable; asking model=%s again", actual)
+                        current = self._repair_prompt(prompt, raw or "", exc)
+                        continue
+                    if route is None:
+                        raise
+                    tried += dict.fromkeys(on_line)
+                    next_line = route(tuple(tried))
+                    if next_line is None or next_line == line:
+                        raise ReviewOutputExhausted(
+                            exc.code, detail="no remaining gate route"
+                        ) from exc
+                    # The fallback receives the original task and its evidence.
+                    # It must reach an independent review of the same diff.
+                    logger.info("router gate answer unusable; retrying after model=%s", actual)
+                    line, current, on_line, repairs = next_line, prompt, [], 0
             finally:
                 review_skill_line.reset(skill_token)
                 if token is not None:
@@ -921,15 +929,15 @@ class KoryProvider:
             await self.end_agentic(messages)
             if not recover:
                 return {"role": "assistant", "content": "", "tool_calls": []}
-            # A kept conversation belongs to its original model. Supply the
-            # entire transcript to the alternate route, including lookup results.
+            # The kept session is closed. Ask for the review again with the entire
+            # transcript, including lookup results, and the rejected reply.
             submit = specs["submit_review"]
             tool = {"function": {"name": "submit_review", **submit}}
             answer = await self._final_json(
                 self._tool_prompt(messages, [tool]),
                 submit["parameters"],
                 gate_review=True,
-                rejected_model=actual,
+                rejected=(actual, raw or "", exc),
             )
             calls, skipped = [("submit_review", json.loads(answer))], []
         if any(name.startswith("submit_") for name, _ in calls):

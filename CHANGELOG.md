@@ -23,6 +23,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   format before the diff, and sends the diff and registry results as many short
   lines, so a seat that shows a long request in parts can read all of it.
   Nothing is left out, and a gate review still requires the check.
+- **A gate review asks for its answer again when the reply is not usable.**
+  Since the change that let a gate move to another model, a gate reply with no
+  valid JSON was never sent back to the seat. When only one model was
+  available, the review ended without posting. Each model is now told why its
+  reply was rejected and asked once to resubmit before the gate moves on.
 - **The map import command prints a short report.** A large map made one report
   line too long for a log service to keep whole. The line now gives counts
   without the placed and skipped ticket lists, and lists kept jobs by id and
