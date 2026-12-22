@@ -417,11 +417,12 @@ async def run_thread_reply(
         logger.warning("Free-form thread reply LLM call failed: %s", exc)
         intent, reply_text = "other", ""
 
+    if not reply_text and failure_reply_to_id is not None:
+        check_webhook_work()
     try:
         if reply_text:
             await provider.reply_to_review_comment(pr_info, comment_id, reply_text)
         elif failure_reply_to_id is not None:
-            check_webhook_work()
             await provider.reply_to_review_comment(
                 pr_info,
                 failure_reply_to_id,

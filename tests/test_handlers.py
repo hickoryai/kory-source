@@ -579,6 +579,34 @@ async def test_github_citation_fallback_reports_generation_failures(
     provider.resolve_threads.assert_not_awaited()
 
 
+async def test_stopped_work_does_not_post_the_failure_reply(monkeypatch) -> None:
+    from mira.platforms.handlers import run_thread_reply
+    from mira.platforms.repository_work import RepositoryWorkStopped
+
+    provider = AsyncMock()
+    provider.get_repo_permission.return_value = "write"
+    llm = AsyncMock()
+    llm.complete_with_tools.return_value = '{"intent": "other", "reply": ""}'
+    monkeypatch.setattr("mira.platforms.handlers.load_config", MiraConfig)
+    monkeypatch.setattr("mira.platforms.handlers.create_llm", lambda *args: llm)
+    monkeypatch.setattr(
+        "mira.platforms.handlers.check_webhook_work", MagicMock(side_effect=RepositoryWorkStopped)
+    )
+
+    with pytest.raises(RepositoryWorkStopped):
+        await run_thread_reply(
+            provider,
+            SimpleNamespace(owner="testowner", repo="testrepo", number=42),
+            "dec_example because it covers the finding",
+            101,
+            actor="alice",
+            failure_reply_to_id=100,
+        )
+
+    llm.complete_with_tools.assert_awaited_once()
+    provider.reply_to_review_comment.assert_not_awaited()
+
+
 @pytest.mark.parametrize("keyword", sorted(_REJECT_KEYWORDS))
 @patch("mira.platforms.github.webhook.create_provider")
 async def test_handle_thread_reject_resolves_for_each_keyword(
