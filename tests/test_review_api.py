@@ -1976,7 +1976,7 @@ def text_registry(env, monkeypatch):
     return reg
 
 
-def _text_token(evidence: dict, subject: str = "caller-one") -> str:
+def _text_token(evidence: dict, subject: str = "caller-one", owner: str = _TEXT_OWNER) -> str:
     import jwt
 
     from mira.registry.decision_evidence import CLAIM, canonical_sha256
@@ -1986,7 +1986,7 @@ def _text_token(evidence: dict, subject: str = "caller-one") -> str:
             "kind": "agent",
             "sub": subject,
             "model": "example-model",
-            "owner": _TEXT_OWNER,
+            "owner": owner,
             "session": _TEXT_SESSION,
             "exp": int(time.time()) + 120,
             CLAIM: canonical_sha256(evidence),
@@ -2004,7 +2004,9 @@ def _text_evidence() -> dict:
     }
 
 
-def _record_text_decision(reg, *, session: str = _TEXT_PARENT, title: str = _TEXT_RULE) -> str:
+def _record_text_decision(
+    reg, *, session: str = _TEXT_PARENT, title: str = _TEXT_RULE, plain: bool = True
+) -> str:
     from mira.registry.model import Actor
 
     result = asyncio.run(
@@ -2019,7 +2021,13 @@ def _record_text_decision(reg, *, session: str = _TEXT_PARENT, title: str = _TEX
             Actor("human", _TEXT_OWNER),
         )
     )
-    return result["object"]["id"]
+    object_id = result["object"]["id"]
+    if plain:
+        reg.db.execute(
+            "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
+            ("Backup retention", _TEXT_SUMMARY, object_id),
+        )
+    return object_id
 
 
 def _text_rpc(client, tok, evidence, name, args, *, budget=None):
@@ -2043,13 +2051,13 @@ def _text_rpc(client, tok, evidence, name, args, *, budget=None):
     return response.json()["result"]
 
 
-def _submit_text(client, tok, evidence, kind="plan", text=_SUBMITTED_TEXT):
+def _submit_text(client, tok, evidence, kind="plan", text=_SUBMITTED_TEXT, **args):
     result = _text_rpc(
         client,
         tok,
         evidence,
         "check_text_decisions",
-        {"session": _TEXT_SESSION, "text": text, "kind": kind},
+        {"session": _TEXT_SESSION, "text": text, "kind": kind, **args},
     )
     return result["structuredContent"]
 
@@ -2075,14 +2083,13 @@ def _answer_text(item, decision_id, *, clause=_TEXT_SUMMARY):
 
 @pytest.mark.parametrize("kind", ["ticket", "plan"])
 def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
-    decision = _record_text_decision(text_registry)
-    text_registry.db.execute(
-        "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
-        ("Backup retention", _TEXT_SUMMARY, decision),
-    )
-    _record_text_decision(text_registry, session="unrelated-session")
+    from mira.registry.wording import HIDDEN
+
+    decision = _record_text_decision(text_registry, session="unrelated-session")
+    unworded = _record_text_decision(text_registry, plain=False)
     evidence = _text_evidence()
-    tok = _text_token(evidence)
+    # This token names no owner, so it reads only what anyone may read.
+    tok = _text_token(evidence, owner="")
     with _client() as client:
         changed = {**evidence, "events": []}
         assert _submit_text(client, tok, changed, kind)["reason"] == "unverified_session"
@@ -2097,7 +2104,9 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
         [item] = created["pending_work"]
         prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
         assert (prompt["kind"], prompt["text"]) == (kind, _SUBMITTED_TEXT)
+        # A typed record with no plain wording is counted, never sent.
         assert list(prompt["decisions"]) == [decision]
+        assert unworded not in item["prompt"]
         assert _TEXT_SUMMARY in prompt["decisions"][decision]
         assert _TEXT_RULE not in item["prompt"]
         assert client.get(f"/api/reviews/{job}", headers=_auth(tok)).status_code == 401
@@ -2113,15 +2122,79 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
         done = _work_text(client, tok, evidence, job, [_answer_text(item, decision)])[
             "structuredContent"
         ]
+        # The owner's own agent compares the typed words of both.
+        [own] = _submit_text(client, _text_token(evidence), evidence, kind)["pending_work"]
+        typed = json.loads(own["prompt"].split("\n\n", 1)[1])["decisions"]
+        assert set(typed) == {decision, unworded}
+        assert all(_TEXT_RULE in statement for statement in typed.values())
     assert done["state"] == "succeeded"
     assert done["pending_work"] == []
     check = done["decision_check"]
-    assert (check["status"], check["checked"]) == ("ran", 1)
+    assert (check["status"], check["reason"]) == ("not_run", "no_ticket")
+    assert check["checked"] == 1
+    assert check["scope"] == {"status": "not_run", "reason": "no_ticket", "tickets": []}
     [hit] = check["contradictions"]
     assert hit["decision_id"] == decision
     assert hit["decision_title"] == "Backup retention"
     assert hit["text_clause"] == _SUBMITTED_TEXT
-    assert hit["decision_clause"] == _TEXT_SUMMARY
+    # A clause of a typed record stays hidden from a caller that is not its typist.
+    assert hit["decision_clause"] == HIDDEN
+    _assert_no_side_effects(env)
+
+
+def test_unrequested_work_is_reported_in_a_session_with_no_messages(env, text_registry):
+    from mira.registry.model import Actor
+    from tests.registry_policy import CORPUS_TAG, manifest, policy
+
+    issue = {"kind": "work", "source_id": "uuid-1", "source_version": 1, "ticket": "ENG-1"}
+    text_registry.import_items(
+        "linear", [{**issue, "title": "Backups"}], Actor("agent", "import"), corpus=CORPUS_TAG
+    )
+    decision = _record_text_decision(text_registry, session="unrelated-session")
+    text_registry.db.execute("UPDATE registry_decisions SET ticket = 'ENG-1'")
+    evidence = {**_text_evidence(), "events": []}
+    tok = _text_token(evidence)
+    readers = manifest(readers=[{"namespace": "registry-jwt", "id": "caller-one"}])
+    with policy(readers), _client() as client:
+        created = _submit_text(client, tok, evidence, ticket="ENG-1")
+        compare, scope = created["pending_work"]
+        request = json.loads(scope["prompt"].split("\n\n", 1)[1])["request"]
+        assert list(request) == [decision]
+        assert _TEXT_RULE in request[decision]["text"]
+        for other in (
+            _text_token(evidence, subject="caller-two"),
+            _text_token({**evidence, "subject": "different@example.com"}),
+        ):
+            refused = _work_text(client, other, evidence, created["id"])
+            assert refused["isError"] and _TEXT_RULE not in json.dumps(refused)
+        decisions = json.loads(compare["prompt"].split("\n\n", 1)[1])["decisions"]
+        answers = [
+            {
+                "work_id": compare["work_id"],
+                "text": json.dumps({key: {"relation": "none"} for key in decisions}),
+            },
+            {
+                "work_id": scope["work_id"],
+                "text": json.dumps(
+                    {
+                        "additions": [
+                            {
+                                "text_clause": _SUBMITTED_TEXT,
+                                "request_id": decision,
+                                "request_clause": _TEXT_RULE,
+                                "confidence": 1,
+                            }
+                        ]
+                    }
+                ),
+            },
+        ]
+        done = _work_text(client, tok, evidence, created["id"], answers)["structuredContent"]
+    check = done["decision_check"]
+    assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
+    [hit] = check["contradictions"]
+    assert (hit["relation"], hit["decision_clause"]) == ("unrequested", _TEXT_RULE)
+    assert hit["decision_id"] == decision
     _assert_no_side_effects(env)
 
 
@@ -2156,6 +2229,7 @@ def test_text_work_is_isolated_by_verified_caller_and_corpus(env, text_registry)
             assert _work_text(client, token, chain, job, [_answer_text(item, private)])["isError"]
         other_job = _submit_text(client, other, evidence)
         [other_item] = other_job["pending_work"]
+        assert private not in json.dumps(other_job)
         assert public in other_item["prompt"]
         assert private not in other_item["prompt"]
         check = _work_text(
@@ -2187,10 +2261,9 @@ def test_reissued_text_token_can_complete_its_session_job(env, text_registry):
         resumed = _work_text(client, token, grown, created["id"])["structuredContent"]
         [item] = resumed["pending_work"]
         assert item["work_id"] == created["pending_work"][0]["work_id"]
-        finished = _work_text(client, token, grown, created["id"], [_answer_text(item, decision)])[
-            "structuredContent"
-        ]
-        assert finished["decision_check"]["status"] == "ran"
+        answers = [_answer_text(item, decision)]
+        finished = _work_text(client, token, grown, created["id"], answers)["structuredContent"]
+        assert finished["decision_check"]["checked"] == 1
 
 
 @pytest.mark.parametrize("client_reports_timeout", [False, True])
@@ -2209,7 +2282,10 @@ def test_text_check_timeout(env, text_registry, monkeypatch, client_reports_time
         job = created["id"]
         [item] = created["pending_work"]
         if client_reports_timeout:
-            answers = [{"work_id": item["work_id"], "error": "timeout"}]
+            answers = [
+                {"work_id": pending["work_id"], "error": "timeout"}
+                for pending in created["pending_work"]
+            ]
         else:
             clock.return_value += text_checks.WORK_TIMEOUT_SECONDS + 1
             answers = []
@@ -2238,10 +2314,9 @@ def test_text_checks_work_without_the_review_executor(env, text_registry, monkey
         assert review_service.current().executor is None
         created = _submit_text(client, tok, evidence)
         [item] = created["pending_work"]
-        done = _work_text(client, tok, evidence, created["id"], [_answer_text(item, decision)])[
-            "structuredContent"
-        ]
-        assert done["decision_check"]["status"] == "ran"
+        answers = [_answer_text(item, decision)]
+        done = _work_text(client, tok, evidence, created["id"], answers)["structuredContent"]
+        assert done["decision_check"]["checked"] == 1
 
 
 def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_registry, monkeypatch):
@@ -2255,7 +2330,7 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
         summary = f"Example {idx} 🔒 " + "Keep each backup for thirty days. " * 11
         decision = _record_text_decision(text_registry, title=f"Backup rule {idx}")
         text_registry.db.execute(
-            "UPDATE registry_decisions SET plain_summary = ? WHERE id = ?", (summary, decision)
+            "UPDATE registry_decisions SET body = ? WHERE id = ?", (summary, decision)
         )
         decisions[decision] = summary.strip()
     evidence = _text_evidence()
@@ -2299,7 +2374,7 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
         hits = []
         while True:
             check = page["decision_check"]
-            assert (check["status"], check["checked"]) == ("ran", len(decisions))
+            assert (check["reason"], check["checked"]) == ("no_ticket", len(decisions))
             hits.extend(hit["decision_id"] for hit in check["contradictions"])
             assert len(hits) + page["contradictions_remaining"] == len(decisions)
             offset = page["next_result_offset"]
@@ -2312,13 +2387,13 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
 
 
 def test_text_check_can_deliver_one_oversized_item_in_fragments(env, text_registry, monkeypatch):
-    budget = 950
+    budget = 1_200
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
     text = _SUBMITTED_TEXT + " Trailing context. 📝" * 70
     summary = "Keep the backup for thirty days. 🔒 " * 16
     decision = _record_text_decision(text_registry)
     text_registry.db.execute(
-        "UPDATE registry_decisions SET plain_summary = ? WHERE id = ?", (summary, decision)
+        "UPDATE registry_decisions SET body = ? WHERE id = ?", (summary, decision)
     )
     evidence = _text_evidence()
     tok = _text_token(evidence)

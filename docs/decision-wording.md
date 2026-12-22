@@ -121,9 +121,12 @@ Hand-typed text includes:
   All of these carry only what anyone may read. A judge that runs inside the
   service reads the full text, and its stored clauses are hidden on the way out.
 
+  One exception: `check_text_decisions` gives the owner's own verified session
+  the words that owner typed, because that session may read them.
+
 Until plain summaries exist, a judge that runs on a seat compares a
 hand-typed record by its placeholder, so it can miss a contradiction with that
-record.
+record. `check_text_decisions` reports such a record as unchecked instead.
 
 ## Classifying stored records
 

@@ -3135,16 +3135,65 @@ class Registry:
         pred, params = _access.visible_sql(access)
         return f"{pred} AND {where}", list(params)
 
-    def text_check_candidates(
-        self, sessions: tuple[str, ...], owner: str, access: AccessContext | None
-    ) -> list[dict]:
-        session_slots = ", ".join("?" for _ in sessions)
+    def text_check_candidates(self, owner: str, access: AccessContext | None) -> list[dict]:
+        """Every live record ``owner`` made or said that ``access`` may read, oldest first.
+
+        No session scope: a rule set in one session binds a plan written in
+        another. A statement imported from a session transcript is such a
+        record too, stored under its speaker with no session of its own.
+        """
         where, params = self._live_human_where(access)
         return self._select(
-            f"{where} AND session IN ({session_slots}) AND {_PERSON_SQL} "
-            "AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at, id",
-            (*params, *sessions, owner, f"registry-actor:{owner}"),
+            f"{where} AND {_PERSON_SQL} AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at, id",
+            (*params, owner, f"registry-actor:{owner}"),
         )
+
+    def ticket_lineage(self, ticket: str, access: AccessContext | None) -> tuple[list[str], str]:
+        """A ticket's key, then every ticket above it, and why the walk stopped early, if it did.
+
+        ``ticket_unresolved``: no imported ticket this caller may read has that
+        key. ``parent_unresolved``: a ticket's import still waits on a link
+        target or a link was refused, or its parent is not readable here. The
+        missing link may be the parent, so "no parent stored" is not "no parent".
+        """
+        try:
+            work = self.get_visible(self.work_id_for(ticket, access), access)
+        except NotFound:
+            return [], "ticket_unresolved"
+        tickets: list[str] = []
+        seen: set[str] = set()
+        while work["id"] not in seen:
+            seen.add(work["id"])
+            tickets.append(work["ticket"] or work["id"].upper())
+            if work["sync_status"] in ("pending_links", "error"):
+                return tickets, "parent_unresolved"
+            parents = [
+                rel["source_id"]
+                for rel in self.relationships(work["id"], direction="in", type="parent_of")
+                if rel["status"] not in INACTIVE_REL_STATUSES
+            ]
+            if not parents:
+                break
+            try:
+                # Work has one parent (``_check_work_link``).
+                work = self.get_visible(parents[0], access)
+            except NotFound:
+                return tickets, "parent_unresolved"
+        return tickets, ""
+
+    def decisions_of_tickets(self, tickets: Iterable[str]) -> set[str]:
+        """Ids of the decisions that belong to these tickets (``ticket_decisions_sql``).
+
+        Not filtered by access: callers keep only the ids they already may read.
+        """
+        belongs = ticket_decisions_sql(tickets, operative=True)
+        if belongs is None:
+            return set()
+        where, params = belongs
+        rows = self.db.execute(
+            f"SELECT id FROM {_tables.table('decision')} WHERE {where}", tuple(params)
+        )
+        return {row[0] for row in rows}
 
     def _human_word_candidates(
         self, mine: set[str], seen: set[str], slots: int, access: Any

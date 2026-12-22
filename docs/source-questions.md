@@ -86,10 +86,12 @@ necessary to reach the tool but never sufficient for corpus data.
 
 ## Check a ticket or plan
 
-Call the MCP tool `check_text_decisions(text, session, kind?)` before filing a
+Call the MCP tool `check_text_decisions(text, session, ticket?, kind?)` before filing a
 ticket or approving a plan. `kind` accepts `ticket` and `plan` and defaults to
-`plan`. The check compares the text with live owner decisions recorded in the
-current session or its verified parent sessions and readable by the caller.
+`plan`. The check compares the text with every live decision the verified
+session's owner made or said, from any session, that the caller may read. That
+includes statements imported from session transcripts. An agent's record never
+counts. A new session with no messages of its own gets the same check.
 The gateway must bind the session chain and owner to the call with verified
 `decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
 with reason `unverified_session` and `chain_trusted: false`.
@@ -101,7 +103,7 @@ evidence-bound registry credential. Use the current signed
 session events. It can still access the job when the registry caller,
 verified person and session, and registry access scope match.
 
-- `check_text_decisions({text, session, kind?})` creates a job and returns its
+- `check_text_decisions({text, session, ticket?, kind?})` creates a job and returns its
   pending judge work in `structuredContent`.
 - `complete_text_decision_check({job_id, answers?})` gets the current job
   without submitting answers when `answers` is omitted. Otherwise pass an
@@ -123,7 +125,7 @@ Submit answers as each item finishes to receive more work. A poll without
 answers starts with the first unanswered item again.
 
 A completed job has an empty `pending_work` array and a `decision_check` of
-`{status, reason, checked, chain_trusted, contradictions}`. While work is
+`{status, reason, checked, chain_trusted, contradictions, scope}`. While work is
 pending, `decision_check` is null. Invalid session evidence on submission
 returns the check object directly with `status: not_run` and
 `chain_trusted: false`. Each result page includes the overall check status
@@ -146,17 +148,63 @@ for more contradictions.
 Decisions are grouped into prompts by size. Long text is split into
 overlapping parts, and each part is compared with every decision batch.
 No decision or portion of the text is discarded. `checked` counts decisions
-with a valid verdict for every required comparison. An empty scope returns
-`ran` with reason `no_owner_decisions`. Missing or failed comparisons yield
+with a valid verdict for every required comparison. When the owner has no
+record the caller may read, the check ends at once as `not_run` with reason
+`no_owner_decisions`. When the registry token names the owner as its
+person, the prompts carry the words the owner typed, and only such a token can
+read the job. Any other caller gets the public wording. For that caller a typed
+decision with no plain wording stays unchecked, with reason
+`wording_unavailable`. Missing or failed comparisons yield
 `not_run` and keep any contradictions already found. If the agent submits no
 answers, the result is `no_judge`. A reported timeout or unanswered work
 after a partial submission yields `judge_timeout`, when there is no other
 judge error.
 
 Each contradiction contains `decision_id`, `relation` (`narrows`, `widens`,
-or `reverses`), `confidence`, `text_clause`, `decision_clause`,
+`reverses`, or `unrequested`), `confidence`, `text_clause`, `decision_clause`,
 `decision_title`, `author`, and `source_url`. Quotes must appear in the
 corresponding prompt statement and follow the registry's wording privacy rules.
+
+### Work the owner did not ask for
+
+An addition can contradict no decision and still go beyond the request. Pass
+`ticket`, a key such as `ENG-123`, to check for that. For a plan or ticket that is
+not filed yet, pass the ticket it would belong to.
+
+The request is every live owner record the caller may read that belongs to that
+ticket or to any ticket above it. A record belongs to a ticket when it names the
+ticket, or the ticket's work item records it. Records on other tickets, records
+tied to no ticket, agent records and conversation messages are not part of it.
+
+For each part of the text, one more work item compares it with the whole request
+and answers `{"additions": [{text_clause, request_id, request_clause, confidence}]}`.
+Each record carries its date, so work the owner has since cancelled counts as
+unrequested, and `decision_clause` then quotes the cancellation. Each addition is
+returned in `contradictions` with relation `unrequested`: `text_clause` quotes the
+added work and `decision_clause` quotes the closest owner record. An answer
+without exact quotes is dropped and the check ends as `not_run`.
+
+`scope` is `{status, reason, tickets}`. `tickets` lists the ticket and those above
+it that were read. When `scope.status` is `not_run`, the overall `status` is too,
+and an empty `contradictions` list is not a pass. When this comparison cannot
+start, `scope.reason` is one of:
+
+- `no_ticket`: the call named no ticket.
+- `ticket_unresolved`: the caller can read no imported ticket with that key. A
+  ticket filed a moment ago may not be imported yet.
+- `parent_unresolved`: the last ticket in `tickets` may have a parent that is not
+  known here. The import stores a parent only once both tickets are imported, and
+  marks the child as waiting until then. The mark does not say which link is
+  missing, so a missing blocker or related ticket gives this reason too. So do a
+  refused link and a parent the caller cannot read.
+- `no_owner_request`: the owner has no record on those tickets.
+- `wording_unavailable`: the caller cannot read one of those records in any wording.
+- `request_too_large`: those records do not fit in one work item (200,000 bytes).
+
+The comparison with recorded decisions still runs in each case.
+
+Limits: a request that nobody recorded on these tickets looks unrequested, and a
+broad statement on an epic can excuse an addition to one of its children.
 
 ## Never
 

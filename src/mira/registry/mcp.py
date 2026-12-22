@@ -243,14 +243,20 @@ TOOLS = [
     ),
     _tool(
         "check_text_decisions",
-        "Check a ticket or plan against live owner decisions from a session and its "
-        "verified parent sessions. Requires verified session evidence. Returns a requester job "
+        "Check a ticket or plan against every live decision and recorded statement of the "
+        "verified session's owner that the caller may read, from any session. Pass ticket (such as "
+        "ENG-123) to also report work that the owner's records on that ticket and the tickets "
+        "above it do not ask for, as relation unrequested. For text not filed yet, pass the ticket "
+        "it would belong to. scope says whether that comparison ran. "
+        "Treat not_run as unchecked, never as a pass. "
+        "Requires verified session evidence. Returns a requester job "
         "whose pending_work the submitting client completes on its seats. Submit answers "
         "to receive more work when pending_work_remaining is nonzero. If item_fragment is "
         "present, collect its JSON text using fragment_offset before answering.",
         {
             "text": _STR,
             "session": _STR,
+            "ticket": _STR,
             "kind": {"type": "string", "enum": ["ticket", "plan"], "default": "plan"},
         },
         ["text", "session"],
