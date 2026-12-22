@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
@@ -41,7 +41,9 @@ from mira.models import (
     WalkthroughConfidenceScore,
     WalkthroughResult,
 )
+from mira.platforms.github import webhook
 from mira.providers.formatting import format_comment_body
+from mira.providers.github import GitHubProvider
 from mira.registry import required_decisions as rd
 from mira.registry.access import AccessDenied
 from mira.registry.review_decisions import UNCHECKED, required_comments, without_decision_pass
@@ -1193,6 +1195,83 @@ async def test_two_decision_findings_on_one_line_stay_distinct(
     statuses = sorted(r.status for r in store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD))
     assert statuses == [rd.STATUS_OPEN, rd.STATUS_RESOLVED]
     assert github.statuses[-1][1] == "failure"
+
+
+@pytest.mark.parametrize("line", [12, None])
+async def test_github_same_line_findings_route_citations_to_their_own_threads(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, line: int | None
+) -> None:
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    store = AutoReviewStore(db)
+    client = MagicMock()
+    pull = client.get_repo.return_value.get_pull.return_value
+    pull.head.sha = HEAD
+    transport = GitHubProvider(token="test-token")
+    monkeypatch.setattr(transport, "_make_single_post_client", lambda token: client)
+    github = _GitHub()
+    github.post_review = transport.post_review
+
+    def create_review(**kwargs):
+        comments = kwargs["comments"]
+        posted = [
+            SimpleNamespace(
+                id=100 + index, line=line, original_line=None, path=item["path"], body=item["body"]
+            )
+            for index, item in enumerate(comments)
+        ]
+        return SimpleNamespace(id=900, get_comments=lambda: reversed(posted))
+
+    pull.create_review.side_effect = create_review
+    result = _result(_finding(), _finding(title="Owner must rule on the added flag"))
+    await _post(store, github, result)
+    first, second = result.comments
+    for index, finding in enumerate(result.comments):
+        row = store.disposition_by_comment(OWNER, REPO, NUMBER, 100 + index)
+        assert row is not None
+        assert (row.finding_key, row.head_sha) == (rd.finding_key(finding), HEAD)
+
+    monkeypatch.setattr(rd, "disposition_store", lambda: store)
+    monkeypatch.setattr("mira.registry.get_registry", lambda **kwargs: _Registry(_record()))
+    monkeypatch.setattr(rd, "citation_llm", lambda: _Seat([_approved()]))
+    monkeypatch.setattr(webhook, "create_provider", lambda *args: github)
+    app_auth = AsyncMock()
+    app_auth.get_bot_identity.return_value = "example-reviewer"
+
+    async def cite(comment_id: int, decision_id: str) -> None:
+        await webhook.handle_thread_reject(
+            {
+                "repository": {"owner": {"login": OWNER}, "name": REPO},
+                "pull_request": {"number": NUMBER, "head": {"sha": HEAD_NEXT}},
+                "comment": {
+                    "in_reply_to_id": comment_id,
+                    "body": f"@example-reviewer {decision_id} because it covers this finding",
+                },
+            },
+            app_auth,
+            "example-reviewer",
+        )
+
+    await cite(101, "dec_unknown")
+    await cite(100, DECISION)
+    assert [(comment_id, body.split(":")[0]) for comment_id, body in github.replies] == [
+        (101, "Not accepted"),
+        (100, "Accepted"),
+    ]
+    rows = {
+        row.finding_key: row.status
+        for row in store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    }
+    assert rows == {
+        rd.finding_key(first): rd.STATUS_RESOLVED,
+        rd.finding_key(second): rd.STATUS_NEEDS_OWNER,
+    }
+    assert set(github.edits) == {100}
+    assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
+    await cite(101, DECISION)
+    assert github.replies[-1][0] == 101 and github.replies[-1][1].startswith("Accepted")
+    assert set(github.edits) == {100, 101}
+    assert github.statuses[-1] == (HEAD, "success", "No blockers")
+    assert store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD_NEXT) == []
 
 
 def test_identical_findings_get_distinct_ids_that_survive_finishing() -> None:

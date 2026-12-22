@@ -75,6 +75,9 @@ KEY_PREFIX = "rdf_"
 _FINDING_KEY = re.compile(r"(?<![\w-])(rdf_[0-9a-f]{16})(?![\w-])")
 # A finding on one reviewed head: the finding id, "@", the full head commit.
 _FINDING_REF = re.compile(r"(?<![\w-])(rdf_[0-9a-f]{16})@([0-9a-f]{40})(?![\w-])")
+_POSTED_FINDING_REF = re.compile(
+    r"^Finding `" + _FINDING_REF.pattern + r"`, reviewer confidence ", re.MULTILINE
+)
 _DECISION_ID = re.compile(r"(?<![\w-])(dec_[A-Za-z0-9]+)(?![\w-])")
 _MENTION = re.compile(r"(?<![\w@])@[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?")
 
@@ -491,6 +494,13 @@ def finding_ref_in(text: str) -> tuple[str, str] | None:
     """``(finding id, head)`` named in ``text``, or None without a full reference."""
     found = _FINDING_REF.search(text or "")
     return (found.group(1), found.group(2)) if found else None
+
+
+def posted_finding_refs(body: str) -> list[tuple[str, str]]:
+    """Read the marker lines a required finding prints, including any duplicates."""
+    if REQUIRED_LINE not in body.splitlines():
+        return []
+    return _POSTED_FINDING_REF.findall(body)
 
 
 def statement_of(record: dict[str, Any]) -> str:

@@ -432,6 +432,7 @@ async def _handle_thread_freeform_reply(
             actor=comment["user"]["login"],
             bot_name=bot_name,
             user_id=comment["user"].get("id"),
+            failure_reply_to_id=in_reply_to_id if _cites_decision(payload) else None,
         )
     except Exception:
         logger.exception("Error handling free-form thread reply")
@@ -827,6 +828,7 @@ async def _handle_required_decision(
         finding_key_in,
         handle_pr_comment,
         handle_thread_reply,
+        posted_finding_refs,
     )
 
     comment = payload.get("comment", {}) or {}
@@ -840,10 +842,7 @@ async def _handle_required_decision(
     number = (payload.get("pull_request") or payload.get("issue") or {}).get("number")
     if not number:
         return False
-    if reply_to:
-        if store.disposition_by_comment(owner, repo, number, reply_to) is None:
-            return False
-    else:
+    if not reply_to:
         key = finding_key_in(body)
         if not key or not store.dispositions_by_key(owner, repo, number, key):
             return False
@@ -859,10 +858,22 @@ async def _handle_required_decision(
         owner=owner,
         repo=repo,
     )
-    names = mention_names(bot_name, await app_auth.get_bot_identity())
+    app_slug = await app_auth.get_bot_identity()
+    names = mention_names(bot_name, app_slug)
     text = strip_mentions(body, names)
     if reply_to:
-        return await handle_thread_reply(store, provider, pr_info, reply_to, text)
+        if await handle_thread_reply(store, provider, pr_info, reply_to, text):
+            return True
+        if not app_slug:
+            return False
+        parent_body = await provider.get_own_review_comment_body(pr_info, reply_to, app_slug)
+        if not posted_finding_refs(parent_body):
+            return False
+        check_webhook_work()
+        await provider.reply_to_review_comment(
+            pr_info, reply_to, "Finding not found. This reply did not change the review."
+        )
+        return True
     return await handle_pr_comment(store, provider, pr_info, text)
 
 

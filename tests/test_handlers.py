@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,6 +18,8 @@ from mira.platforms.github.webhook import (
     handle_thread_reject,
 )
 from mira.platforms.handlers import _REJECT_KEYWORDS, classify_command
+from mira.providers.github import GitHubProvider
+from mira.registry import required_decisions as rd
 
 
 def _make_pr_payload() -> dict[str, Any]:
@@ -468,6 +471,140 @@ def _make_review_comment_payload(body: str, node_id: str = "MDI0Ol_abc") -> dict
             "name": "testrepo",
         },
     }
+
+
+@pytest.mark.parametrize(
+    ("author", "pr_url", "has_marker", "handled"),
+    [
+        ("mira-bot[bot]", "/pulls/42", True, True),
+        ("another-bot[bot]", "/pulls/42", True, False),
+        ("alice", "/pulls/42", True, False),
+        ("mira-bot[bot]", "/pulls/43", True, False),
+        ("mira-bot[bot]", "/pulls/42", False, False),
+    ],
+)
+async def test_missing_required_finding_checks_the_parent_comment(
+    author,
+    pr_url,
+    has_marker,
+    handled,
+    mock_app_auth,
+    monkeypatch,
+) -> None:
+    store = MagicMock()
+    store.disposition_by_comment.return_value = None
+    monkeypatch.setattr(rd, "disposition_store", lambda: store)
+    provider = GitHubProvider(token="test-token")
+    client = MagicMock()
+    pull = client.get_repo.return_value.get_pull.return_value
+    pull.url = "https://api.github.com/repos/testowner/testrepo/pulls/42"
+    body = f"{rd.REQUIRED_LINE}\n\nFinding `rdf_{'a' * 16}@{'b' * 40}`, reviewer confidence 80%."
+    pull.get_review_comment.return_value = SimpleNamespace(
+        body=body if has_marker else "An ordinary suggestion.",
+        pull_request_url=f"https://api.github.com/repos/testowner/testrepo{pr_url}",
+        user=SimpleNamespace(login=author),
+    )
+    monkeypatch.setattr(provider, "_make_client", lambda token: client)
+    reply = AsyncMock()
+    monkeypatch.setattr(provider, "reply_to_review_comment", reply)
+    freeform = AsyncMock()
+    monkeypatch.setattr("mira.platforms.github.webhook.create_provider", lambda *args: provider)
+    monkeypatch.setattr("mira.platforms.github.webhook._handle_thread_freeform_reply", freeform)
+    payload = _make_review_comment_payload("@mira-bot dec_example because it covers the finding")
+    payload["comment"]["in_reply_to_id"] = 100
+
+    await handle_thread_reject(payload, mock_app_auth, "mira-bot")
+
+    if handled:
+        reply.assert_awaited_once()
+        assert reply.call_args.args[1:] == (
+            100,
+            "Finding not found. This reply did not change the review.",
+        )
+        freeform.assert_not_awaited()
+    else:
+        reply.assert_not_awaited()
+        freeform.assert_awaited_once()
+    store.resolve_finding.assert_not_called()
+    pull.get_review_comment.assert_called_once_with(100)
+
+
+@pytest.mark.parametrize("failure", ["create", "generate", "empty"])
+@pytest.mark.parametrize(
+    ("body", "allowed", "should_reply"),
+    [
+        ("@mira-bot dec_example because it covers the finding", True, True),
+        ("@mira-bot why does this matter?", True, False),
+        ("@mira-bot dec_example because it covers the finding", False, False),
+    ],
+)
+async def test_github_citation_fallback_reports_generation_failures(
+    failure,
+    body,
+    allowed,
+    should_reply,
+    mock_app_auth,
+    monkeypatch,
+) -> None:
+    provider = AsyncMock()
+    provider.get_comment_body.return_value = "Original suggestion"
+    provider.get_repo_permission.return_value = "write" if allowed else "read"
+    llm = AsyncMock()
+    llm.complete_with_tools.return_value = '{"intent": "disagreement", "reply": ""}'
+    if failure == "generate":
+        llm.complete_with_tools.side_effect = RuntimeError("model call failed")
+    factory = MagicMock(return_value=llm)
+    if failure == "create":
+        factory.side_effect = RuntimeError("model configuration failed")
+    monkeypatch.setattr(rd, "disposition_store", lambda: None)
+    monkeypatch.setattr("mira.platforms.github.webhook.create_provider", lambda *args: provider)
+    monkeypatch.setattr("mira.platforms.github.webhook._record_human_reply", MagicMock())
+    monkeypatch.setattr("mira.platforms.handlers.load_config", MiraConfig)
+    monkeypatch.setattr("mira.platforms.handlers.create_llm", factory)
+    payload = _make_review_comment_payload(body)
+    payload["comment"].update(id=101, in_reply_to_id=100)
+
+    await handle_thread_reject(payload, mock_app_auth, "mira-bot")
+
+    if should_reply:
+        provider.reply_to_review_comment.assert_awaited_once()
+        assert provider.reply_to_review_comment.call_args.args[1:] == (
+            100,
+            "Could not generate a reply. This reply did not change the review.",
+        )
+    else:
+        provider.reply_to_review_comment.assert_not_awaited()
+    if not allowed:
+        factory.assert_not_called()
+    provider.resolve_threads.assert_not_awaited()
+
+
+async def test_stopped_work_does_not_post_the_failure_reply(monkeypatch) -> None:
+    from mira.platforms.handlers import run_thread_reply
+    from mira.platforms.repository_work import RepositoryWorkStopped
+
+    provider = AsyncMock()
+    provider.get_repo_permission.return_value = "write"
+    llm = AsyncMock()
+    llm.complete_with_tools.return_value = '{"intent": "other", "reply": ""}'
+    monkeypatch.setattr("mira.platforms.handlers.load_config", MiraConfig)
+    monkeypatch.setattr("mira.platforms.handlers.create_llm", lambda *args: llm)
+    monkeypatch.setattr(
+        "mira.platforms.handlers.check_webhook_work", MagicMock(side_effect=RepositoryWorkStopped)
+    )
+
+    with pytest.raises(RepositoryWorkStopped):
+        await run_thread_reply(
+            provider,
+            SimpleNamespace(owner="testowner", repo="testrepo", number=42),
+            "dec_example because it covers the finding",
+            101,
+            actor="alice",
+            failure_reply_to_id=100,
+        )
+
+    llm.complete_with_tools.assert_awaited_once()
+    provider.reply_to_review_comment.assert_not_awaited()
 
 
 @pytest.mark.parametrize("keyword", sorted(_REJECT_KEYWORDS))
