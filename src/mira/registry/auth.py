@@ -28,7 +28,7 @@ import re
 import time
 from dataclasses import replace
 
-from mira.registry.agent_network import _address, session_principal
+from mira.registry.agent_network import _address, session_principal, workstation_session_address
 from mira.registry.model import Actor, OriginalTicketSession, RegistryError, TicketDispatchBinding
 
 
@@ -250,7 +250,8 @@ def _verified_workstation_actor(claims: dict) -> Actor:
         _address(claims["session"])
     except RegistryError as exc:
         raise AuthError(str(exc)) from None
-    return replace(_actor_from_claims(claims), verified_workstation=True)
+    actor = replace(_actor_from_claims(claims), verified_workstation=True)
+    return replace(actor, session=workstation_session_address(actor))
 
 
 def _bound_id(claims: dict, name: str, pattern: re.Pattern[str]) -> str:

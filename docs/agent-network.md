@@ -76,14 +76,29 @@ with no leading or trailing whitespace. Source uses the owner as signed.
 The gateway establishes that binding before issuing a token.
 
 Use the same `sub`, `owner` and `session` in both tokens and across refreshes.
-Choose a stable session address outside the server-reserved `s-` prefix.
-Register with the MCP credential before sending. Supply the returned session
-address and current lease when opening or reconnecting the stream with a
-fresh stream credential. Reuse the live lease on reconnect. Re-register when
-the session has ended, which issues a new lease and fences earlier
-connections. Signed workstation principals have separate session and sender
-identity from ordinary credentials. Messages they send include
+The gateway assigns a unique `session` binding to each logical session and
+keeps it stable for re-registration. Use 1–200 letters, digits, dots,
+underscores, colons or hyphens, starting with a letter or digit. Source
+derives an address in the reserved `s-workstation-` namespace from those
+three signed claims.
+
+Call `register_agent_session` with the MCP credential and omit `session_id`
+on first registration. Use the returned `session_id` for subsequent tool
+calls and stream headers. For a reconnect, send that address and the current
+lease with a fresh stream credential. Re-register when the session has
+ended. Source returns the same address for the same signed binding, with a
+new lease that fences earlier connections, even if the old row was pruned.
+Ordinary credentials cannot take over or send from these addresses.
+Messages sent by verified workstation agents include
 `sender.verified_workstation: true`.
+
+These addresses use the existing per-principal limit and 100-free-slot
+cleanup. Source removes the oldest eligible ended reservations under
+pressure and protects live addresses and addresses still referenced by
+messages. If all slots are held, registration returns the same pinned address
+with `messaging: "unavailable"`. The session can still appear in discovery
+and renew its lease. Once a slot is free, re-register to enable messaging at
+that address with a fresh lease.
 
 The existing recipient policy controls each direction. A shared account
 without dashboard membership can exchange messages with sessions of the same
@@ -141,7 +156,7 @@ used for permissions is resolved again against the current accounts.
 - **Retention.** Finished messages are deleted 7 days after they were sent.
   An ended session's details (task, repository, workstation and the other
   metadata) are cleared 7 days after it ends. An address the caller chose,
-  or a token's `session` claim pinned, stays bound to the principal that held
+  or an ordinary token's `session` claim pinned, stays bound to the principal that held
   it for good, so a destination a sender saved never reaches someone else.
   Only the server can create a new address starting with `s-` (in any letter
   case); register without `session_id` to get one. While its row exists, the
@@ -149,8 +164,9 @@ used for permissions is resolved again against the current accounts.
   a pinned `session` claim. An issued address normally becomes eligible for pruning
   once its session has been ended for more than 90 days and no stored message
   names it as sender or recipient, even if a token pins it. Its principal can
-  still re-register it until cleanup deletes it. Once pruned,
-  nobody can register it again, including with a pinned token. Retention never deletes
+  still re-register it until cleanup deletes it. A pruned random address
+  cannot be registered again. Source can re-create a derived verified
+  workstation address only for the same signed binding. Retention never deletes
   an address the server did not issue, so a pinned or chosen address of any
   other form stays bound to its principal. A caller holds at most 10,000
   addresses, including ended addresses still reserved. Each registration
@@ -170,8 +186,9 @@ used for permissions is resolved again against the current accounts.
   needs a free slot, which pruning can provide once an issued address is
   eligible.
 - **Listed without a mailbox.** A caller at capacity that registers without
-  `session_id` is still listed: it gets a *listed-only* address starting with
-  `s-listed-`. The session renews, streams, closes, sends, and is grouped by
+  `session_id` is still listed: an ordinary caller gets a *listed-only*
+  address starting with `s-listed-`. A verified workstation keeps its
+  derived address as described above. The session renews, streams, closes, sends, and is grouped by
   workstation and start request like any other, but nobody can message it.
   `can_message` is `false` for every viewer and nothing is ever queued for
   it. Only a viewer the recipient policy lets message the session learns
@@ -181,10 +198,12 @@ used for permissions is resolved again against the current accounts.
   `messaging: "not_permitted"` and gets the usual access refusal, so the
   owner's account state is not revealed. Every register answer carries
   `messaging` (`available` or `unavailable`) for the registering caller.
-  Listed-only addresses do not count toward the 10,000, reserve nothing and
-  are deleted 7 days after their session ends. A caller holds at most 1,000;
+  Listed-only addresses do not count toward the 10,000 and are eligible for
+  deletion 7 days after their session ends. A verified workstation's
+  listed-only address remains while a stored message references it.
+  A caller holds at most 1,000;
   at that limit the oldest ended ones are deleted first, and if all are live
-  the registration is refused. When the caller re-registers a listed-only
+  the registration is refused. When an ordinary caller re-registers a listed-only
   address and a slot is free, the session moves to a new issued address with
   a mailbox: the answer's `session_id` is the new address, `moved_from` names
   the old one, the listed-only one is closed and remembers where it moved, and
