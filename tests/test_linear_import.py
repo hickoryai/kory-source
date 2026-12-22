@@ -582,9 +582,9 @@ async def test_get_context_by_ticket_is_denied_without_corpus_membership(reg, cl
     importer(reg, client, clock).run(apply=True)
     # HAI-12825: an agent token that is not an approved corpus reader sees no
     # imported ticket, with the same answer as a ticket that was never imported.
-    with pytest.raises(RegistryError, match="no imported work for ticket HAI-2"):
+    with pytest.raises(RegistryError, match="no work for ticket HAI-2"):
         await call_tool("get_context", {"ticket": "HAI-2"}, AGENT)
-    with pytest.raises(RegistryError, match="no imported work for ticket HAI-404"):
+    with pytest.raises(RegistryError, match="no work for ticket HAI-404"):
         await call_tool("get_context", {"ticket": "HAI-404"}, AGENT)
     ctx = reg.work_context(reg.work_by_ticket("HAI-2", rp.reader())["id"], rp.reader())
     assert len(ctx["comments"]) == 2

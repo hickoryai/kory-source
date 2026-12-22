@@ -35,6 +35,7 @@ from fastapi.responses import JSONResponse
 from mira.registry import (
     agent_network,
     compact_results,
+    guidance,
     jev,
     mcp_limits,
     process_map_place,
@@ -161,9 +162,11 @@ _ANCHOR: dict[str, Any] = {
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    # Clients that drop the server's instructions still see when to use each tool.
+    use = guidance.operations().get(name)
     return {
         "name": name,
-        "description": description,
+        "description": f"{use} {description}" if use else description,
         "inputSchema": {"type": "object", "properties": properties, "required": required},
     }
 
@@ -171,7 +174,7 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
 TOOLS = [
     _tool(
         "put_decision",
-        "Record a decision. Needs the session and branch so PR events can realize it. Confidence, status, author, decided_by, "
+        "Needs the session and branch so PR events can realize it. Confidence, status, author, decided_by, "
         "pr, and merge_commit are derived; values you send for them are ignored. The "
         "server labels the record as a person's or as yours. Without source, it searches "
         "every quoted span in the title, summary, body, and rationale against what a "
@@ -394,7 +397,7 @@ TOOLS = [
     ),
     _tool(
         "get_context",
-        "Call before the first source edit. With work_id, or ticket (a Linear key such as "
+        "With work_id, or ticket (a Linear key such as "
         "ENG-123): the plan, then decisions, children, dependencies, "
         "evidence, and the ticket's comments. With repo plus paths, symbols, or concepts: "
         "live claims in play with who said each (a person or an agent), realization, and "
@@ -492,9 +495,10 @@ TOOLS = [
     ),
     _tool(
         "put_work",
-        "Create the work for a ticket (goal, scope, plan, owner, delivery_state), or update "
-        "one by id. The ticket key (such as ENG-123) is required and is the work's id; "
-        "putting a ticket that already has work returns that work unchanged.",
+        "Holds a goal, scope, plan, owner and delivery_state. To create, pass ticket. To "
+        "update, pass id. Creating a ticket that already has work changes nothing and "
+        "returns that work with existing=true, so a retry is safe. With both, id and "
+        "ticket must name the same work.",
         {
             "id": _STR,
             "title": _STR,
@@ -515,7 +519,7 @@ TOOLS = [
     ),
     _tool(
         "link_work",
-        "Link work: records (decision), parent_of (child work, one parent), blocks "
+        "Types: records (decision), parent_of (child work, one parent), blocks "
         "(dependency, no cycles), or relates.",
         {
             "work_id": _STR,
@@ -915,7 +919,8 @@ def _work_context(
     from mira.registry import freshness
 
     with reg.work_reader() as reader:
-        work_id = args.get("work_id") or reader.work_by_ticket(str(args["ticket"]), access)["id"]
+        # A ticket names its work whether Linear mirrors it or only Kory Source holds it.
+        work_id = args.get("work_id") or reader.work_id_for(str(args["ticket"]), access)
         payload = reader.work_context(work_id, access)
         placed = process_map_place.ticket_jobs(reader.db, work_id, access)
         if placed:
@@ -1089,7 +1094,9 @@ async def _call_tool(
     if name == "put_work":
         if args.get("id"):
             return await asyncio.to_thread(reg.update_work, args["id"], args, actor, access)
-        return await reg.put_work(args, actor)
+        written = await reg.put_object({**args, "kind": "work"}, actor, access=access)
+        work = written["object"]
+        return {**work, "existing": True} if written.get("existing") else work
     if name == "link_work":
         return await asyncio.to_thread(
             functools.partial(
@@ -1230,7 +1237,10 @@ async def _call_tool_reply(
         payload = value.payload
         if name == "ask_source_question" and payload.get("kind") == "needs_context":
             payload = await _with_matches(payload, args, actor)
-        return _tool_success(msg_id, _shape(name, args, payload))
+        payload = _shape(name, args, payload)
+        if name == "get_context":
+            return await _context_reply(msg_id, args, payload, actor, claims, limit)
+        return _tool_success(msg_id, payload)
     payload = value if isinstance(value, dict) else {"items": value}
     if name == "get_context":
         from mira.registry import freshness, get_registry
@@ -1243,7 +1253,25 @@ async def _call_tool_reply(
     if name != "list_missing_plain_summaries" and name not in _TEXT_CHECK_TOOLS:
         payload = await asyncio.to_thread(_present, payload, actor)
     payload = _shape(name, params.get("arguments") or {}, payload)
+    if name == "get_context":
+        return await _context_reply(msg_id, args, payload, actor, claims, limit)
     return _tool_success(msg_id, payload)
+
+
+async def _context_reply(
+    msg_id: Any, args: dict, payload: dict, actor: Actor, claims: dict | None, limit: int
+) -> dict:
+    """Add ``guidance`` to a repository-scoped answer, unless it would not fit."""
+    from mira.registry import get_registry
+
+    reply = _tool_success(msg_id, payload)
+    summary = await asyncio.to_thread(
+        guidance.for_context, get_registry(), args, payload, actor, claims
+    )
+    if summary is None:
+        return reply
+    guided = _tool_success(msg_id, {**payload, "guidance": summary})
+    return guided if len(JSONResponse(guided).body) <= limit else reply
 
 
 async def _ticket_tool_reply(
@@ -1424,8 +1452,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": "1"},
-                "instructions": "Call get_context before the first source edit. Record "
-                "decisions with put_decision before announcing them.",
+                "instructions": guidance.mcp_instructions(),
             },
         )
     if method == "ping":

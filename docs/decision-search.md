@@ -101,6 +101,10 @@ newest 20 comments come back, each at most 500 characters, with
 `comments_total` and `comments_has_more`. `detail: "full"` returns
 everything, subject to the answer size limit.
 
+`ticket` finds work that Linear mirrors and work held only in Kory Source. An
+answer about a repository also has `guidance`; see
+[working from the tools alone](mcp-standalone.md#working-from-the-tools-alone).
+
 ## `ask_source_question`
 
 The default answer is short:
