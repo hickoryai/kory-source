@@ -20,10 +20,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **The ticket and plan check reports work the owner did not ask for.**
   `check_text_decisions` returns such an addition with relation `unrequested`,
-  quoting the added text and the closest owner record. A new `scope` field says
-  whether that comparison ran. The check now reads every live record of the
-  owner that the caller may read, from any session, so it works in a new session
-  and needs no message from the conversation. With no owner record it answers
+  quoting the added text and the closest owner record. The new `ticket` argument
+  names the request: the owner's records on that ticket and every ticket above
+  it. A new `scope` field says whether that comparison ran and why not. Without a
+  ticket, or when a parent ticket is not known, the check answers `not_run`. It
+  now compares every live record of the owner that the caller may read, from any
+  session, so it works in a new session. With no owner record it answers
   `not_run` instead of `ran`. No migration. See `docs/source-questions.md`.
 - **One script installs shared agent hooks and rules in a repository.**
   `python3 scripts/install_shared_tooling.py --target <repository>` adds hooks

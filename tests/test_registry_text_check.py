@@ -27,12 +27,13 @@ def reg(tmp_path):
     return Registry(RegistryDB(path=str(tmp_path / "registry.db")))
 
 
-async def record(reg, session=SESSION, *, author=OWNER, body=RULE):
+async def record(reg, session=SESSION, *, author=OWNER, body=RULE, ticket=""):
     result = await reg.put_object(
         {
             "title": body,
             "body": body,
             "session": session,
+            "ticket": ticket,
             "branch": "feature/backups",
             "repo": "example/backups",
         },
@@ -42,13 +43,9 @@ async def record(reg, session=SESSION, *, author=OWNER, body=RULE):
 
 
 def start(reg, *, text=PLAN, actor=AGENT, access=DENIED, person=OWNER.sub):
-    """Submit, and answer the scope items, so only decision comparisons are left."""
+    """Submit with no ticket, so only decision comparisons are left."""
     evidence = Evidence(SESSION, person, ())
-    job = submit(reg, {"session": SESSION, "text": text}, actor, evidence, access)
-    scope = [flag(item) for item in job["pending_work"] if "request" in prompt(item)]
-    if not scope:
-        return job
-    return complete(reg, job, scope, actor=actor, access=access, person=person)
+    return submit(reg, {"session": SESSION, "text": text}, actor, evidence, access)
 
 
 def complete(reg, job, answers, *, actor=AGENT, access=DENIED, person=OWNER.sub):
@@ -148,7 +145,7 @@ async def test_checks_all_thirty_decisions_including_the_oldest(reg):
     assert seen == decisions
     assert len(answers) < len(decisions)
     result = complete(reg, job, answers)["decision_check"]
-    assert (result["status"], result["checked"]) == ("ran", 30)
+    assert (result["reason"], result["checked"]) == ("no_ticket", 30)
     assert [hit["decision_id"] for hit in result["contradictions"]] == [oldest]
 
 
@@ -169,7 +166,7 @@ async def test_checks_contradiction_after_twenty_thousand_characters(reg):
     assert partial["decision_check"] is None
     assert len(partial["pending_work"]) == len(answers) - 1
     result = complete(reg, job, answers)["decision_check"]
-    assert (result["status"], result["checked"]) == ("ran", 1)
+    assert (result["reason"], result["checked"]) == ("no_ticket", 1)
     assert result["contradictions"][0]["text_clause"] == PLAN
 
 
@@ -190,7 +187,7 @@ def test_reports_empty_scope(reg):
         "no_owner_decisions",
         0,
     )
-    assert result["scope"] == {"status": "not_run", "reason": "no_owner_decisions"}
+    assert result["scope"] == not_run("no_owner_decisions")
 
 
 @pytest.fixture
@@ -220,7 +217,7 @@ async def test_text_check_can_run_across_multiple_inactivity_windows(reg, clock)
             for pending in job["pending_work"]
         )
     assert clock.return_value - initial_time > text_checks.WORK_TIMEOUT_SECONDS
-    assert job["decision_check"]["status"] == "ran"
+    assert job["decision_check"]["reason"] == "no_ticket"
     assert job["decision_check"]["checked"] == len(decisions)
     assert not reg.db.execute("SELECT id FROM registry_text_checks")
     assert not reg.db.execute("SELECT work_id FROM registry_text_check_answers")
@@ -258,10 +255,11 @@ async def test_next_submission_removes_abandoned_jobs_and_answers(reg, clock):
 
     clock.return_value += 30
     new = start(reg)
-    kept = {active["id"], new["id"]}
-    assert {i for (i,) in reg.db.execute("SELECT id FROM registry_text_checks")} == kept
-    answered = reg.db.execute("SELECT DISTINCT job_id FROM registry_text_check_answers")
-    assert {i for (i,) in answered} == kept
+    assert {i for (i,) in reg.db.execute("SELECT id FROM registry_text_checks")} == {
+        active["id"],
+        new["id"],
+    }
+    assert not reg.db.execute("SELECT work_id FROM registry_text_check_answers")
 
 
 # ── work the owner did not ask for ───────────────────────────────────────
@@ -279,16 +277,61 @@ EXTRAS = [
 ]
 
 
+EPIC, CHILD, OTHER_TICKET = "ENG-1", "ENG-2", "ENG-9"
 FRESH = Evidence("session-new", OWNER.sub, ())
+# A caller that may read tickets imported from Linear.
+READS = AccessContext(legacy_sources=frozenset({"linear"}))
 
 
-def submit_scope(reg, text, *, evidence=FRESH, actor=AGENT):
+def not_run(reason, *tickets):
+    return {"status": "not_run", "reason": reason, "tickets": list(tickets)}
+
+
+def issue(ticket, parent="", *, version=1, **links):
+    """One imported ticket, as the Linear import writes it."""
+    owned = [{"type": "parent_of", "target_source_id": parent, "reverse": True}] if parent else []
+    owned += [{"type": kind, "target_source_id": target} for kind, target in links.items()]
+    return {
+        "kind": "work",
+        "source_id": ticket,
+        "source_version": version,
+        "title": ticket,
+        "ticket": ticket,
+        "links": owned,
+    }
+
+
+def imported(reg, *items, corpus=("", "")):
+    results = reg.import_items("linear", list(items), Actor("agent", "importer"), corpus=corpus)
+    assert all(result["outcome"] in ("created", "updated") for result in results), results
+
+
+@pytest.fixture
+def tree(reg):
+    """A child ticket, its epic and an unrelated ticket."""
+    imported(reg, issue(EPIC), issue(CHILD, EPIC), issue(OTHER_TICKET))
+    return reg
+
+
+def submit_scope(reg, text, *, ticket=CHILD, evidence=FRESH, actor=AGENT, access=READS):
     """A check from a new session: its evidence holds no message and no parent session."""
-    return submit(reg, {"session": evidence.session, "text": text}, actor, evidence, DENIED)
+    args = {"session": evidence.session, "text": text}
+    if ticket is not None:
+        args["ticket"] = ticket
+    return submit(reg, args, actor, evidence, access)
 
 
-def finish_scope(reg, job, answers, *, evidence=FRESH, actor=AGENT):
-    return work(reg, {"job_id": job["id"], "answers": answers}, actor, evidence, DENIED)
+def finish_scope(reg, job, answers, *, evidence=FRESH, actor=AGENT, access=READS):
+    return work(reg, {"job_id": job["id"], "answers": answers}, actor, evidence, access)
+
+
+def unscoped(reg, **kwargs):
+    """The finished check of a job that has no scope item to answer."""
+    job = submit_scope(reg, EXTRAS[0], **kwargs)
+    compared, scope = split(job)
+    assert scope == []
+    kwargs.pop("ticket", None)
+    return finish_scope(reg, job, compared, **kwargs)["decision_check"]
 
 
 def split(job):
@@ -313,100 +356,176 @@ def flag(item, *additions):
     return respond(item, {"additions": list(additions)})
 
 
-async def test_replay_flags_each_unrequested_deliverable_from_a_fresh_session(reg):
+async def test_replay_flags_each_unrequested_deliverable_from_a_fresh_session(tree):
     """A plan added a corpus, a keyed outside script and an answers file nobody asked for."""
-    asked = await record(reg, body=REQUEST)
-    agent_made = await record(reg, author=AGENT, body="\n".join(EXTRAS))
-    job = submit_scope(reg, "\n".join([MATCHING, *EXTRAS]))
+    asked = await record(tree, ticket=CHILD, body=REQUEST)
+    agent_made = await record(tree, ticket=CHILD, author=AGENT, body="\n".join(EXTRAS))
+    job = submit_scope(tree, "\n".join([MATCHING, *EXTRAS]))
     compared, [item] = split(job)
     # An agent's own record authorizes nothing, so the judge never sees it as a request.
     assert list(prompt(item)["request"]) == [asked]
     assert agent_made not in json.dumps(job)
     additions = [addition(extra, source=asked) for extra in EXTRAS]
-    check = finish_scope(reg, job, [*compared, flag(item, *additions)])["decision_check"]
+    check = finish_scope(tree, job, [*compared, flag(item, *additions)])["decision_check"]
     assert (check["status"], check["checked"]) == ("ran", 1)
-    assert check["scope"] == {"status": "ran", "reason": ""}
+    assert check["scope"] == {"status": "ran", "reason": "", "tickets": [CHILD, EPIC]}
     assert [
         (hit["decision_id"], hit["relation"], hit["text_clause"], hit["decision_clause"])
         for hit in check["contradictions"]
     ] == [(asked, "unrequested", extra, ASKED) for extra in EXTRAS]
-    assert not reg.db.execute("SELECT id FROM registry_text_checks")
+    assert not tree.db.execute("SELECT id FROM registry_text_checks")
 
 
-async def test_a_plan_that_matches_the_request_has_no_finding(reg):
-    await record(reg, body=REQUEST)
-    job = submit_scope(reg, MATCHING)
+async def test_a_plan_that_matches_the_request_has_no_finding(tree):
+    await record(tree, ticket=CHILD, body=REQUEST)
+    job = submit_scope(tree, MATCHING)
     compared, [item] = split(job)
-    check = finish_scope(reg, job, [*compared, flag(item)])["decision_check"]
+    check = finish_scope(tree, job, [*compared, flag(item)])["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
     assert check["contradictions"] == []
 
 
-async def test_only_an_agent_record_is_not_a_request_or_a_pass(reg):
-    await record(reg, author=AGENT, body=EXTRAS[0])
-    await record(reg, author=OTHER, body=EXTRAS[0])
-    check = submit_scope(reg, EXTRAS[0])["decision_check"]
+async def test_only_an_agent_record_is_not_a_request_or_a_pass(tree):
+    await record(tree, ticket=CHILD, author=AGENT, body=EXTRAS[0])
+    await record(tree, ticket=CHILD, author=OTHER, body=EXTRAS[0])
+    check = submit_scope(tree, EXTRAS[0])["decision_check"]
     assert (check["status"], check["reason"]) == ("not_run", "no_owner_decisions")
-    assert check["scope"] == {"status": "not_run", "reason": "no_owner_decisions"}
+    assert check["scope"] == not_run("no_owner_decisions")
 
 
-async def test_work_the_owner_cancelled_is_unrequested(reg):
+async def test_work_the_owner_cancelled_is_unrequested(tree):
     """The judge sees both records with their dates, and quotes the cancellation."""
-    asked = await record(reg, body="Also build a synthetic test corpus of 500 documents.")
+    asked = await record(
+        tree, ticket=CHILD, body="Also build a synthetic test corpus of 500 documents."
+    )
     cancelled = "Drop the synthetic test corpus. I no longer want it."
-    withdrawn = await record(reg, body=cancelled)
-    reg.db.execute("UPDATE registry_decisions SET decided_at = 86400 WHERE id = ?", (asked,))
-    reg.db.execute("UPDATE registry_decisions SET decided_at = 172800 WHERE id = ?", (withdrawn,))
-    job = submit_scope(reg, "\n".join([MATCHING, EXTRAS[0]]))
+    withdrawn = await record(tree, ticket=CHILD, body=cancelled)
+    tree.db.execute("UPDATE registry_decisions SET decided_at = 86400 WHERE id = ?", (asked,))
+    tree.db.execute("UPDATE registry_decisions SET decided_at = 172800 WHERE id = ?", (withdrawn,))
+    job = submit_scope(tree, "\n".join([MATCHING, EXTRAS[0]]))
     compared, [item] = split(job)
     request = prompt(item)["request"]
     assert request[asked]["date"] == "1970-01-02T00:00:00+00:00"
     assert request[withdrawn]["date"] == "1970-01-03T00:00:00+00:00"
     instructions = " ".join(item["prompt"].split("\n\n", 1)[0].split())
-    assert "Cancelled work is no longer requested, unless an entry asks" in instructions
-    assert "Report cancelled work, with the cancelling entry" in instructions
+    assert "Cancelled work is no longer requested: report it" in instructions
+    assert "unless a later entry asks for it again" in instructions
     assert "whether work is still wanted, do not report it" in instructions
 
     answer = flag(item, addition(EXTRAS[0], cancelled, source=withdrawn))
-    check = finish_scope(reg, job, [*compared, answer])["decision_check"]
+    check = finish_scope(tree, job, [*compared, answer])["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
     [hit] = check["contradictions"]
     assert (hit["relation"], hit["decision_id"]) == ("unrequested", withdrawn)
     assert (hit["text_clause"], hit["decision_clause"]) == (EXTRAS[0], cancelled)
 
 
-async def test_signed_messages_are_extra_evidence_only(reg):
-    decision = await record(reg)
-    evidence = Evidence(SESSION, OWNER.sub, (Event("session-parent", "event-0", REQUEST),))
-    job = submit_scope(reg, EXTRAS[0], evidence=evidence)
+async def test_the_request_is_the_ticket_and_every_ticket_above_it(tree):
+    imported(tree, issue("ENG-3", CHILD))
+    on_epic = await record(tree, body=REQUEST, ticket=EPIC)
+    on_child = await record(tree, ticket=CHILD.lower())
+    linked = await record(tree, body="Ship the comparison first.")
+    tree.link_work("eng-2", linked, "records", OWNER, READS)
+    unrelated = await record(tree, body=EXTRAS[0], ticket=OTHER_TICKET)
+    untied = await record(tree, body=EXTRAS[1])
+    below = await record(tree, body=EXTRAS[2], ticket="ENG-3")
+    agent_made = await record(tree, author=AGENT, body=EXTRAS[0], ticket=EPIC)
+
+    job = submit_scope(tree, "\n".join([MATCHING, EXTRAS[0]]), ticket="eng-2")
     compared, [item] = split(job)
-    request = prompt(item)["request"]
-    assert set(request) == {decision, "msg_1"}
-    assert request["msg_1"] == {"text": REQUEST}
-    answer = flag(item, addition(EXTRAS[0], source="msg_1"))
-    check = finish_scope(reg, job, [*compared, answer], evidence=evidence)["decision_check"]
-    start = REQUEST.index(ASKED)
-    assert check["contradictions"] == [
-        {
-            "decision_id": "",
-            "relation": "unrequested",
-            "confidence": 0.9,
-            "text_clause": EXTRAS[0],
-            "decision_clause": ASKED,
-            "decision_title": "",
-            "author": OWNER.sub,
-            "source_url": f"session:session-parent#event-0:{start}-{start + len(ASKED)}",
-        }
-    ]
+    assert set(prompt(item)["request"]) == {on_epic, on_child, linked}
+    assert not {unrelated, untied, below, agent_made} & set(prompt(item)["request"])
+    # The epic's statement asks for the plan. Nothing on these tickets asks for the addition.
+    answer = flag(item, addition(EXTRAS[0], source=on_epic))
+    check = finish_scope(tree, job, [*compared, answer])["decision_check"]
+    assert check["scope"] == {"status": "ran", "reason": "", "tickets": [CHILD, EPIC]}
+    [hit] = check["contradictions"]
+    assert (hit["decision_id"], hit["text_clause"]) == (on_epic, EXTRAS[0])
+
+    _, [item] = split(submit_scope(tree, MATCHING, ticket="ENG-3"))
+    assert set(prompt(item)["request"]) == {on_epic, on_child, linked, below}
+
+
+@pytest.mark.parametrize("ticket", [None, "", "  "])
+async def test_no_ticket_is_not_a_pass(tree, ticket):
+    await record(tree, body=REQUEST, ticket=CHILD)
+    check = unscoped(tree, ticket=ticket)
+    assert (check["status"], check["reason"], check["checked"]) == ("not_run", "no_ticket", 1)
+    assert check["scope"] == not_run("no_ticket")
+
+
+async def test_a_ticket_with_no_owner_record_is_not_a_pass(tree):
+    await record(tree, body=EXTRAS[0], ticket=OTHER_TICKET)
+    await record(tree, author=AGENT, body=EXTRAS[0], ticket=CHILD)
+    await record(tree, author=OTHER, body=EXTRAS[0], ticket=EPIC)
+    check = unscoped(tree)
+    assert check["scope"] == not_run("no_owner_request", CHILD, EPIC)
+    assert (check["status"], check["contradictions"]) == ("not_run", [])
+
+
+async def test_an_unknown_parent_is_not_no_parent(tree):
+    """A ticket imported before its parent is stored without the link, marked pending."""
+    await record(tree, body=REQUEST, ticket="ENG-6")
+    imported(tree, issue("ENG-6", "ENG-5"))
+    check = unscoped(tree, ticket="ENG-6")
+    assert (check["status"], check["scope"]) == ("not_run", not_run("parent_unresolved", "ENG-6"))
+
+    # The parent arrives, itself waiting on its own parent.
+    imported(tree, issue("ENG-5", "ENG-4"))
+    imported(tree, issue("ENG-6", "ENG-5", version=2))
+    assert unscoped(tree, ticket="ENG-6")["scope"] == not_run("parent_unresolved", "ENG-6", "ENG-5")
+    imported(tree, issue("ENG-4"))
+    imported(tree, issue("ENG-5", "ENG-4", version=2))
+    _, [item] = split(submit_scope(tree, MATCHING, ticket="ENG-6"))
+    assert len(prompt(item)["request"]) == 1
+
+
+async def test_a_refused_parent_link_is_not_no_parent(tree):
+    await record(tree, body=REQUEST, ticket=EPIC)
+    # The epic now names its own child as its parent, which the registry refuses.
+    imported(tree, issue(EPIC, CHILD, version=2))
+    assert unscoped(tree)["scope"] == not_run("parent_unresolved", CHILD, EPIC)
+
+
+async def test_an_unknown_ticket_or_unreadable_parent_is_not_a_pass(tree):
+    await record(tree, body=REQUEST, ticket=CHILD)
+    for ticket in ("ENG-404", "not a ticket"):
+        assert unscoped(tree, ticket=ticket)["scope"] == not_run("ticket_unresolved")
+
+    tree.db.execute(
+        "UPDATE registry_work SET corpus_id = 'example', source_system = 'other' WHERE id = 'eng-1'"
+    )
+    assert unscoped(tree)["scope"] == not_run("parent_unresolved", CHILD)
+    assert unscoped(tree, access=DENIED)["scope"] == not_run("ticket_unresolved")
+    reader = AccessContext(corpus_ids=frozenset({"example"}), legacy_sources=frozenset({"linear"}))
+    job = submit_scope(tree, MATCHING, access=reader)
+    compared, [item] = split(job)
+    check = finish_scope(tree, job, [*compared, flag(item)], access=reader)["decision_check"]
+    assert check["scope"]["tickets"] == [CHILD, EPIC]
+
+
+async def test_a_request_too_large_to_judge_whole_is_not_cut(tree, monkeypatch):
+    await record(tree, body=REQUEST, ticket=CHILD)
+    monkeypatch.setattr(text_checks, "_REQUEST_BYTES", 10)
+    assert unscoped(tree)["scope"] == not_run("request_too_large", CHILD, EPIC)
+
+
+async def test_an_unanswered_check_keeps_the_scope_reason(tree, clock):
+    await record(tree, ticket=OTHER_TICKET)
+    job = submit_scope(tree, EXTRAS[0])
+    clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
+    check = finish_scope(tree, job, [])["decision_check"]
+    assert check["reason"] == "no_judge"
+    assert check["scope"] == not_run("no_owner_request", CHILD, EPIC)
 
 
 @pytest.mark.parametrize("confidence", [0, 1, 0.5])
-async def test_a_whole_number_confidence_is_accepted(reg, confidence):
-    asked = await record(reg, body=REQUEST)
-    job = submit_scope(reg, EXTRAS[0])
+async def test_a_whole_number_confidence_is_accepted(tree, confidence):
+    asked = await record(tree, ticket=CHILD, body=REQUEST)
+    job = submit_scope(tree, EXTRAS[0])
     compared, [item] = split(job)
     found = {**addition(EXTRAS[0], source=asked), "confidence": confidence}
-    check = finish_scope(reg, job, [*compared, flag(item, found)])["decision_check"]
+    check = finish_scope(tree, job, [*compared, flag(item, found)])["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
     assert [hit["confidence"] for hit in check["contradictions"]] == [confidence]
 
@@ -421,47 +540,47 @@ async def test_a_whole_number_confidence_is_accepted(reg, confidence):
         {"request_id": None},
     ],
 )
-async def test_an_unquoted_addition_is_dropped_and_the_check_is_incomplete(reg, bad):
-    asked = await record(reg, body=REQUEST)
-    job = submit_scope(reg, "\n".join(EXTRAS))
+async def test_an_unquoted_addition_is_dropped_and_the_check_is_incomplete(tree, bad):
+    asked = await record(tree, ticket=CHILD, body=REQUEST)
+    job = submit_scope(tree, "\n".join(EXTRAS))
     compared, [item] = split(job)
     good = addition(EXTRAS[1], source=asked)
     answer = flag(item, good, {**addition(EXTRAS[0], source=asked), **bad})
-    check = finish_scope(reg, job, [*compared, answer])["decision_check"]
+    check = finish_scope(tree, job, [*compared, answer])["decision_check"]
     assert (check["status"], check["reason"]) == ("not_run", "judge_error")
-    assert check["scope"] == {"status": "not_run", "reason": "judge_error"}
+    assert check["scope"] == not_run("judge_error", CHILD, EPIC)
     assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[1]]
 
 
 @pytest.mark.parametrize(
     "text", ["not json", "[]", "{}", '{"additions": null}', '{"additions": ["x"]}']
 )
-async def test_an_unreadable_scope_answer_is_not_a_pass(reg, text):
-    await record(reg, body=REQUEST)
-    job = submit_scope(reg, MATCHING)
+async def test_an_unreadable_scope_answer_is_not_a_pass(tree, text):
+    await record(tree, ticket=CHILD, body=REQUEST)
+    job = submit_scope(tree, MATCHING)
     compared, [item] = split(job)
     answer = {"work_id": item["work_id"], "text": text}
-    check = finish_scope(reg, job, [*compared, answer])["decision_check"]
+    check = finish_scope(tree, job, [*compared, answer])["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("not_run", "not_run")
 
 
-async def test_a_missing_scope_answer_keeps_the_decision_findings(reg, clock):
-    decision = await record(reg)
-    job = submit_scope(reg, PLAN)
+async def test_a_missing_scope_answer_keeps_the_decision_findings(tree, clock):
+    decision = await record(tree, ticket=CHILD)
+    job = submit_scope(tree, PLAN)
     compare = next(item for item in job["pending_work"] if "decisions" in prompt(item))
-    finish_scope(reg, job, [respond(compare, {decision: reverse()})])
+    finish_scope(tree, job, [respond(compare, {decision: reverse()})])
     clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
-    check = finish_scope(reg, job, [])["decision_check"]
+    check = finish_scope(tree, job, [])["decision_check"]
     assert (check["status"], check["reason"], check["checked"]) == ("not_run", "judge_timeout", 1)
-    assert check["scope"] == {"status": "not_run", "reason": "judge_timeout"}
+    assert check["scope"] == not_run("judge_timeout", CHILD, EPIC)
     assert [hit["relation"] for hit in check["contradictions"]] == ["reverses"]
 
 
-async def test_every_part_of_a_long_text_is_compared_with_the_whole_request(reg):
-    first = await record(reg, body="First request.")
-    asked = await record(reg, body=REQUEST)
+async def test_every_part_of_a_long_text_is_compared_with_the_whole_request(tree):
+    first = await record(tree, ticket=CHILD, body="First request.")
+    asked = await record(tree, ticket=CHILD, body=REQUEST)
     # Longer than the overlap, so the addition falls in the last part only.
-    job = submit_scope(reg, "Ordinary context. " * 4200 + EXTRAS[0])
+    job = submit_scope(tree, "Ordinary context. " * 4200 + EXTRAS[0])
     compared, items = split(job)
     assert len(items) > 1
     for item in items:
@@ -472,135 +591,67 @@ async def test_every_part_of_a_long_text_is_compared_with_the_whole_request(reg)
         else flag(item)
         for item in items
     ]
-    assert finish_scope(reg, job, [*compared, *answers[:1]])["state"] == "running"
-    check = finish_scope(reg, job, answers[1:])["decision_check"]
+    assert finish_scope(tree, job, [*compared, *answers[:1]])["state"] == "running"
+    check = finish_scope(tree, job, answers[1:])["decision_check"]
     assert check["status"] == "ran"
     assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[0]]
 
 
-@pytest.fixture
-def grouped(monkeypatch):
-    """Each owner record is a prompt of its own, as when an owner has very many."""
-    monkeypatch.setattr(text_checks, "_REQUEST_BYTES", 1)
-    monkeypatch.setattr(text_checks, "_DECISION_BATCH_BYTES", 12_000)
-
-
-async def test_an_addition_stands_only_when_no_other_group_asks_for_it(reg, grouped):
-    corpus = "Build a synthetic test corpus of 500 documents for me."
-    asked = await record(reg, body=corpus)
-    close = await record(reg, body=REQUEST)
-    # Shares the most words with the text, so it is read first.
-    text = "\n".join([REQUEST, EXTRAS[0], EXTRAS[2]])
-    job = submit_scope(reg, text)
-    compared, [first] = split(job)
-    assert list(prompt(first)["request"]) == [close]
-    # The other group is no work item until the first one finds an addition.
-    early = {"work_id": "wrk_0_s1", "text": '{"requested": []}'}
-    with pytest.raises(text_checks.NotFound):
-        finish_scope(reg, job, [early])
-    found = [addition(EXTRAS[0], source=close), addition(EXTRAS[2], source=close)]
-    job = finish_scope(reg, job, [*compared, flag(first, *found)])
-    [confirm] = job["pending_work"]
-    assert confirm["work_id"] == "wrk_0_s1"
-    assert list(prompt(confirm)["request"]) == [asked]
-    assert prompt(confirm)["additions"]["add_1"] == {"text": EXTRAS[0], "closest": ASKED}
-    requested = {"addition_id": "add_1", "request_id": asked, "request_clause": corpus}
-    done = finish_scope(reg, job, [respond(confirm, {"requested": [requested]})])
-    check = done["decision_check"]
-    assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
-    assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[2]]
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "not json",
-        '{"requested": [{"addition_id": "add_1", "request_id": "x", "request_clause": "y"}]}',
-        '{"requested": [{"addition_id": "add_9", "request_id": "%s", "request_clause": "%s"}]}',
-        None,
-    ],
-)
-async def test_an_unconfirmed_addition_is_neither_reported_nor_a_pass(reg, clock, grouped, answer):
-    other = await record(reg)
-    close = await record(reg, body=REQUEST)
-    job = submit_scope(reg, "\n".join([REQUEST, EXTRAS[0]]))
-    compared, [first] = split(job)
-    job = finish_scope(reg, job, [*compared, flag(first, addition(EXTRAS[0], source=close))])
-    [confirm] = job["pending_work"]
-    if answer is None:
-        clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
-        answers = []
-    else:
-        text = answer % (other, RULE) if "%s" in answer else answer
-        answers = [{"work_id": confirm["work_id"], "text": text}]
-    check = finish_scope(reg, job, answers)["decision_check"]
-    assert (check["status"], check["scope"]["status"]) == ("not_run", "not_run")
-    assert check["contradictions"] == []
-
-
-async def test_a_plan_with_no_addition_needs_one_scope_item_however_long_the_request(reg, grouped):
-    for _ in range(5):
-        await record(reg, body=REQUEST)
-    job = submit_scope(reg, MATCHING)
-    compared, [item] = split(job)
-    check = finish_scope(reg, job, [*compared, flag(item)])["decision_check"]
-    assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
-
-
-async def test_a_caller_that_is_not_the_typist_never_gets_the_typed_words(reg):
+async def test_a_caller_that_is_not_the_typist_never_gets_the_typed_words(tree):
     """A credential that names no person compares the public wording, or says it cannot."""
     nobody = Actor("agent", AGENT.sub, "example-model")
-    asked = await record(reg, body=REQUEST)
-    unworded = submit_scope(reg, EXTRAS[0], actor=nobody)["decision_check"]
+    asked = await record(tree, ticket=CHILD, body=REQUEST)
+    unworded = submit_scope(tree, EXTRAS[0], actor=nobody)["decision_check"]
     assert (unworded["status"], unworded["reason"]) == ("not_run", "wording_unavailable")
 
     public = "The owner wants the ranking helper measured inside the service."
-    reg.db.execute(
+    tree.db.execute(
         "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
         ("Measure the ranking helper", public, asked),
     )
+    # Messages in the evidence are not records, so they never reach a prompt.
     evidence = Evidence("session-new", OWNER.sub, (Event("session-parent", "event-0", REQUEST),))
-    job = submit_scope(reg, EXTRAS[0], actor=nobody, evidence=evidence)
+    job = submit_scope(tree, EXTRAS[0], actor=nobody, evidence=evidence)
     _, [item] = split(job)
     assert list(prompt(item)["request"]) == [asked]
     assert public in item["prompt"]
-    [(stored,)] = reg.db.execute("SELECT payload FROM registry_text_checks")
+    [(stored,)] = tree.db.execute("SELECT payload FROM registry_text_checks")
     for shown in (json.dumps(job), stored):
         assert REQUEST not in shown and ASKED not in shown
 
     # One record without public wording may hold the request, so scope is not judged.
-    await record(reg)
-    job = submit_scope(reg, EXTRAS[0], actor=nobody)
+    await record(tree, ticket=CHILD)
+    job = submit_scope(tree, EXTRAS[0], actor=nobody)
     compared, scope = split(job)
     assert scope == []
-    check = finish_scope(reg, job, compared, actor=nobody)["decision_check"]
+    check = finish_scope(tree, job, compared, actor=nobody)["decision_check"]
     assert (check["status"], check["reason"], check["checked"]) == (
         "not_run",
         "wording_unavailable",
         1,
     )
-    assert check["scope"] == {"status": "not_run", "reason": "wording_unavailable"}
+    assert check["scope"] == not_run("wording_unavailable", CHILD, EPIC)
 
     # The typist's own job is closed to that credential, while it runs and when it is done.
-    mine = submit_scope(reg, EXTRAS[0])
+    mine = submit_scope(tree, EXTRAS[0])
     with pytest.raises(text_checks.NotFound, match="no such text check"):
-        finish_scope(reg, mine, [], actor=nobody)
+        finish_scope(tree, mine, [], actor=nobody)
     compared, [item] = split(mine)
     page = work(
-        reg,
+        tree,
         {
             "job_id": mine["id"],
             "answers": [*compared, flag(item, addition(EXTRAS[0], source=asked))],
         },
         AGENT,
         FRESH,
-        DENIED,
+        READS,
         # Too small for the finding, so the finished job stays open for its next fragment.
         bytes_left=lambda payload: 500 - len(json.dumps(payload)),
     )
     assert page["state"] == "succeeded"
     assert page["item_fragment"]["next_offset"] is not None
     with pytest.raises(text_checks.NotFound, match="no such text check"):
-        finish_scope(reg, mine, [], actor=nobody)
-    [hit] = finish_scope(reg, mine, [])["decision_check"]["contradictions"]
+        finish_scope(tree, mine, [], actor=nobody)
+    [hit] = finish_scope(tree, mine, [])["decision_check"]["contradictions"]
     assert hit["decision_clause"] == ASKED

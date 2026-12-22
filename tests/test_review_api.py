@@ -2051,13 +2051,13 @@ def _text_rpc(client, tok, evidence, name, args, *, budget=None):
     return response.json()["result"]
 
 
-def _submit_text(client, tok, evidence, kind="plan", text=_SUBMITTED_TEXT):
+def _submit_text(client, tok, evidence, kind="plan", text=_SUBMITTED_TEXT, **args):
     result = _text_rpc(
         client,
         tok,
         evidence,
         "check_text_decisions",
-        {"session": _TEXT_SESSION, "text": text, "kind": kind},
+        {"session": _TEXT_SESSION, "text": text, "kind": kind, **args},
     )
     return result["structuredContent"]
 
@@ -2067,17 +2067,6 @@ def _work_text(client, tok, evidence, job, answers=None):
     if answers is not None:
         args["answers"] = answers
     return _text_rpc(client, tok, evidence, "complete_text_decision_check", args)
-
-
-def _text_items(page):
-    """The decision comparisons, and an answer to each scope item that finds no addition."""
-    comparisons, scope = [], []
-    for item in page["pending_work"]:
-        if "request" in json.loads(item["prompt"].split("\n\n", 1)[1]):
-            scope.append({"work_id": item["work_id"], "text": '{"additions": []}'})
-        else:
-            comparisons.append(item)
-    return comparisons, scope
 
 
 def _answer_text(item, decision_id, *, clause=_TEXT_SUMMARY):
@@ -2134,16 +2123,16 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
             "structuredContent"
         ]
         # The owner's own agent compares the typed words of both.
-        [own], _ = _text_items(_submit_text(client, _text_token(evidence), evidence, kind))
+        [own] = _submit_text(client, _text_token(evidence), evidence, kind)["pending_work"]
         typed = json.loads(own["prompt"].split("\n\n", 1)[1])["decisions"]
         assert set(typed) == {decision, unworded}
         assert all(_TEXT_RULE in statement for statement in typed.values())
     assert done["state"] == "succeeded"
     assert done["pending_work"] == []
     check = done["decision_check"]
-    assert (check["status"], check["reason"]) == ("not_run", "wording_unavailable")
+    assert (check["status"], check["reason"]) == ("not_run", "no_ticket")
     assert check["checked"] == 1
-    assert check["scope"] == {"status": "not_run", "reason": "wording_unavailable"}
+    assert check["scope"] == {"status": "not_run", "reason": "no_ticket", "tickets": []}
     [hit] = check["contradictions"]
     assert hit["decision_id"] == decision
     assert hit["decision_title"] == "Backup retention"
@@ -2154,11 +2143,20 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
 
 
 def test_unrequested_work_is_reported_in_a_session_with_no_messages(env, text_registry):
+    from mira.registry.model import Actor
+    from tests.registry_policy import CORPUS_TAG, manifest, policy
+
+    issue = {"kind": "work", "source_id": "uuid-1", "source_version": 1, "ticket": "ENG-1"}
+    text_registry.import_items(
+        "linear", [{**issue, "title": "Backups"}], Actor("agent", "import"), corpus=CORPUS_TAG
+    )
     decision = _record_text_decision(text_registry, session="unrelated-session")
+    text_registry.db.execute("UPDATE registry_decisions SET ticket = 'ENG-1'")
     evidence = {**_text_evidence(), "events": []}
     tok = _text_token(evidence)
-    with _client() as client:
-        created = _submit_text(client, tok, evidence)
+    readers = manifest(readers=[{"namespace": "registry-jwt", "id": "caller-one"}])
+    with policy(readers), _client() as client:
+        created = _submit_text(client, tok, evidence, ticket="ENG-1")
         compare, scope = created["pending_work"]
         request = json.loads(scope["prompt"].split("\n\n", 1)[1])["request"]
         assert list(request) == [decision]
@@ -2219,7 +2217,7 @@ def test_text_work_is_isolated_by_verified_caller_and_corpus(env, text_registry)
     ):
         created = _submit_text(client, reader, evidence)
         job = created["id"]
-        [item], _ = _text_items(created)
+        [item] = created["pending_work"]
         assert private in item["prompt"]
         for token, chain in (
             (other, evidence),
@@ -2230,12 +2228,12 @@ def test_text_work_is_isolated_by_verified_caller_and_corpus(env, text_registry)
             assert _work_text(client, token, chain, job)["isError"]
             assert _work_text(client, token, chain, job, [_answer_text(item, private)])["isError"]
         other_job = _submit_text(client, other, evidence)
-        [other_item], scope = _text_items(other_job)
+        [other_item] = other_job["pending_work"]
         assert private not in json.dumps(other_job)
         assert public in other_item["prompt"]
         assert private not in other_item["prompt"]
         check = _work_text(
-            client, other, evidence, other_job["id"], [_answer_text(other_item, public), *scope]
+            client, other, evidence, other_job["id"], [_answer_text(other_item, public)]
         )["structuredContent"]["decision_check"]
         assert check["checked"] == 1
         assert [hit["decision_id"] for hit in check["contradictions"]] == [public]
@@ -2261,11 +2259,11 @@ def test_reissued_text_token_can_complete_its_session_job(env, text_registry):
         token = _text_token(grown)
         assert token != _text_token(evidence)
         resumed = _work_text(client, token, grown, created["id"])["structuredContent"]
-        [item], scope = _text_items(resumed)
+        [item] = resumed["pending_work"]
         assert item["work_id"] == created["pending_work"][0]["work_id"]
-        answers = [_answer_text(item, decision), *scope]
+        answers = [_answer_text(item, decision)]
         finished = _work_text(client, token, grown, created["id"], answers)["structuredContent"]
-        assert finished["decision_check"]["status"] == "ran"
+        assert finished["decision_check"]["checked"] == 1
 
 
 @pytest.mark.parametrize("client_reports_timeout", [False, True])
@@ -2282,7 +2280,7 @@ def test_text_check_timeout(env, text_registry, monkeypatch, client_reports_time
     with _client() as client:
         created = _submit_text(client, tok, evidence)
         job = created["id"]
-        [item], _ = _text_items(created)
+        [item] = created["pending_work"]
         if client_reports_timeout:
             answers = [
                 {"work_id": pending["work_id"], "error": "timeout"}
@@ -2315,10 +2313,10 @@ def test_text_checks_work_without_the_review_executor(env, text_registry, monkey
     with _client() as client:
         assert review_service.current().executor is None
         created = _submit_text(client, tok, evidence)
-        [item], scope = _text_items(created)
-        answers = [_answer_text(item, decision), *scope]
+        [item] = created["pending_work"]
+        answers = [_answer_text(item, decision)]
         done = _work_text(client, tok, evidence, created["id"], answers)["structuredContent"]
-        assert done["decision_check"]["status"] == "ran"
+        assert done["decision_check"]["checked"] == 1
 
 
 def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_registry, monkeypatch):
@@ -2346,11 +2344,6 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
             client, "check_text_decisions", {"session": _TEXT_SESSION, "text": _SUBMITTED_TEXT}
         )
         assert page["pending_work_remaining"] > 0
-        # The scope item is larger than a reply. The next test collects one in fragments.
-        no_addition = {"work_id": "wrk_0_s0", "text": '{"additions": []}'}
-        page = call(
-            client, "complete_text_decision_check", {"job_id": page["id"], "answers": [no_addition]}
-        )
         first_page_count = len(page["pending_work"]) + page["pending_work_remaining"]
         args = {"job_id": page["id"]}
         seen = set()
@@ -2381,7 +2374,7 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
         hits = []
         while True:
             check = page["decision_check"]
-            assert (check["status"], check["checked"]) == ("ran", len(decisions))
+            assert (check["reason"], check["checked"]) == ("no_ticket", len(decisions))
             hits.extend(hit["decision_id"] for hit in check["contradictions"])
             assert len(hits) + page["contradictions_remaining"] == len(decisions)
             offset = page["next_result_offset"]
@@ -2433,13 +2426,6 @@ def test_text_check_can_deliver_one_oversized_item_in_fragments(env, text_regist
                 "job_id": created["id"],
                 "answers": [_answer_text(item, decision, clause=summary.strip())],
             },
-        )
-        scope = join(done)
-        request = json.loads(scope["prompt"].split("\n\n", 1)[1])["request"]
-        assert summary.strip() in request[decision]["text"]
-        no_addition = {"work_id": scope["work_id"], "text": '{"additions": []}'}
-        done = call(
-            "complete_text_decision_check", {"job_id": created["id"], "answers": [no_addition]}
         )
         hit = join(done)
         assert hit["decision_id"] == decision

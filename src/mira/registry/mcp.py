@@ -244,8 +244,10 @@ TOOLS = [
     _tool(
         "check_text_decisions",
         "Check a ticket or plan against every live decision and recorded statement of the "
-        "verified session's owner that the caller may read, from any session. Also reports work "
-        "none of them asks for, as relation unrequested; scope says whether that comparison ran. "
+        "verified session's owner that the caller may read, from any session. Pass ticket (such as "
+        "ENG-123) to also report work that the owner's records on that ticket and the tickets "
+        "above it do not ask for, as relation unrequested. For text not filed yet, pass the ticket "
+        "it would belong to. scope says whether that comparison ran. "
         "Treat not_run as unchecked, never as a pass. "
         "Requires verified session evidence. Returns a requester job "
         "whose pending_work the submitting client completes on its seats. Submit answers "
@@ -254,6 +256,7 @@ TOOLS = [
         {
             "text": _STR,
             "session": _STR,
+            "ticket": _STR,
             "kind": {"type": "string", "enum": ["ticket", "plan"], "default": "plan"},
         },
         ["text", "session"],

@@ -86,7 +86,7 @@ necessary to reach the tool but never sufficient for corpus data.
 
 ## Check a ticket or plan
 
-Call the MCP tool `check_text_decisions(text, session, kind?)` before filing a
+Call the MCP tool `check_text_decisions(text, session, ticket?, kind?)` before filing a
 ticket or approving a plan. `kind` accepts `ticket` and `plan` and defaults to
 `plan`. The check compares the text with every live decision the verified
 session's owner made or said, from any session, that the caller may read. That
@@ -103,7 +103,7 @@ evidence-bound registry credential. Use the current signed
 session events. It can still access the job when the registry caller,
 verified person and session, and registry access scope match.
 
-- `check_text_decisions({text, session, kind?})` creates a job and returns its
+- `check_text_decisions({text, session, ticket?, kind?})` creates a job and returns its
   pending judge work in `structuredContent`.
 - `complete_text_decision_check({job_id, answers?})` gets the current job
   without submitting answers when `answers` is omitted. Otherwise pass an
@@ -167,44 +167,44 @@ corresponding prompt statement and follow the registry's wording privacy rules.
 
 ### Work the owner did not ask for
 
-An addition can contradict no decision and still go beyond the request. The
-request is every record the check selected: all live owner decisions and
-statements the caller may read. Nothing from the conversation is needed. If a
-caller's signed evidence does hold owner messages, and the caller may read them,
-they are added to the request.
+An addition can contradict no decision and still go beyond the request. Pass
+`ticket`, a key such as `ENG-123`, to check for that. For a plan or ticket that is
+not filed yet, pass the ticket it would belong to.
 
-For each part of the text, one work item compares it with the request and
-answers `{"additions": [{text_clause, request_id, request_clause, confidence}]}`.
+The request is every live owner record the caller may read that belongs to that
+ticket or to any ticket above it. A record belongs to a ticket when it names the
+ticket, or the ticket's work item records it. Records on other tickets, records
+tied to no ticket, agent records and conversation messages are not part of it.
+
+For each part of the text, one more work item compares it with the whole request
+and answers `{"additions": [{text_clause, request_id, request_clause, confidence}]}`.
 Each record carries its date, so work the owner has since cancelled counts as
-unrequested, and `decision_clause` then quotes the cancellation.
+unrequested, and `decision_clause` then quotes the cancellation. Each addition is
+returned in `contradictions` with relation `unrequested`: `text_clause` quotes the
+added work and `decision_clause` quotes the closest owner record. An answer
+without exact quotes is dropped and the check ends as `not_run`.
 
-A request over 200,000 bytes is divided into groups, and the records that share
-the most words with the text are read first. If that first item finds additions,
-one more item for each other group asks whether anything there requests them. It
-answers `{"requested": [{addition_id, request_id, request_clause}]}`. These items
-appear in `pending_work` after the first one is answered. An addition is reported
-only when every group has been read and none asks for it.
+`scope` is `{status, reason, tickets}`. `tickets` lists the ticket and those above
+it that were read. When `scope.status` is `not_run`, the overall `status` is too,
+and an empty `contradictions` list is not a pass. When this comparison cannot
+start, `scope.reason` is one of:
 
-Each addition is returned in `contradictions` with relation `unrequested`.
-`text_clause` quotes the added work and `decision_clause` quotes the closest
-owner record. For a message, `source_url` is
-`session:<session>#<event>:<start>-<end>`, and `decision_id` and
-`decision_title` are empty. An answer without exact quotes is dropped and the
-check ends as `not_run`.
+- `no_ticket`: the call named no ticket.
+- `ticket_unresolved`: the caller can read no imported ticket with that key. A
+  ticket filed a moment ago may not be imported yet.
+- `parent_unresolved`: the last ticket in `tickets` may have a parent that is not
+  known here. The import stores a parent only once both tickets are imported, and
+  marks the child as waiting until then. The mark does not say which link is
+  missing, so a missing blocker or related ticket gives this reason too. So do a
+  refused link and a parent the caller cannot read.
+- `no_owner_request`: the owner has no record on those tickets.
+- `wording_unavailable`: the caller cannot read one of those records in any wording.
+- `request_too_large`: those records do not fit in one work item (200,000 bytes).
 
-`scope` is `{status, reason}` and says whether this comparison ran. An empty
-`contradictions` list with `scope.status: not_run` does not mean the text matches
-the request. The overall `status` is then `not_run` too. `wording_unavailable`
-means the caller cannot read one of the owner's records in any wording. That
-record may ask for the work, so nothing is flagged.
+The comparison with recorded decisions still runs in each case.
 
-Limits:
-
-- A request that nobody recorded looks unrequested.
-- An old record about other work can make an addition look requested. The prompt
-  tells the judge that sharing a topic is not asking.
-- When a request and its cancellation fall in different groups, the cancelled
-  work can look requested.
+Limits: a request that nobody recorded on these tickets looks unrequested, and a
+broad statement on an epic can excuse an addition to one of its children.
 
 ## Never
 
