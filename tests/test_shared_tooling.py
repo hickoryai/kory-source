@@ -1,0 +1,764 @@
+"""The shared installer, the guard and the saved-rule check, in synthetic repositories.
+
+Payload shapes marked "captured" were recorded from the real CLI. The Grok ones
+follow Grok's own hook documentation.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+INSTALLER = ROOT / "scripts/install_shared_tooling.py"
+HOOK = ".agents/hooks/kory-source/hook.py"
+CLIENTS = ("claude", "codex", "grok", "agy", "kory")
+SAVED_REPLY = "Scored all three. I also saved your rule for future scoring PRs."
+
+
+def _module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def installer():
+    before = list(sys.path)
+    module = _module("install_shared_tooling", INSTALLER)
+    yield module
+    sys.path[:] = before
+
+
+def _git(root: Path, *args: str) -> str:
+    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def _snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(root)): p.read_bytes()
+        for p in root.rglob("*")
+        if p.is_file() and ".git" not in p.relative_to(root).parts
+    }
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "work" / "repo"
+    root.mkdir(parents=True)
+    _git(root, "init", "-q")
+    return root
+
+
+@pytest.fixture
+def installed(repo, installer):
+    installer.install(repo)
+    return repo
+
+
+class Session:
+    """One agent session of ``client`` in ``root``, talking to the installed hook."""
+
+    def __init__(self, client: str, root: Path, home: Path, session: str = "s-1"):
+        self.client, self.root, self.home, self.id = client, root, home, session
+        home.mkdir(exist_ok=True)
+
+    def fire(self, event: str, **fields) -> subprocess.CompletedProcess[str]:
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.home)}
+        base: dict = {"cwd": str(self.root)}
+        if self.client in ("claude", "codex"):
+            base |= {"session_id": self.id, "hook_event_name": event}
+        elif self.client == "grok":
+            base |= {"sessionId": self.id, "hookEventName": event}
+        elif self.client == "agy":
+            base |= {"conversationId": self.id, "hookEventName": event}
+        else:
+            base = {"session_id": self.id, "event": event, "working_dir": str(self.root)}
+        done = subprocess.run(
+            [sys.executable, str(self.root / HOOK), event],
+            input=json.dumps(base | fields),
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=self.root,
+            timeout=30,
+        )
+        assert "hook skipped" not in done.stderr, done.stderr
+        return done
+
+    def _tool(self, name: str, given: dict) -> dict:
+        if self.client == "agy":
+            return {"toolCall": {"id": "1", "name": name, "args": given}}
+        if self.client == "grok":
+            return {"toolName": name, "toolInput": given}
+        return {"tool_name": name, "tool_input": given}
+
+    def shell(self, command: str) -> dict:
+        name, key = {
+            "grok": ("run_terminal_command", "command"),
+            "agy": ("run_command", "CommandLine"),
+            "kory": ("developer__shell", "command"),
+        }.get(self.client, ("Bash", "command"))
+        return self._tool(name, {key: command})
+
+    def write(self, path: Path | str, content: str = "text\n") -> dict:
+        if self.client == "codex":
+            patch = f"*** Begin Patch\n*** Add File: {path}\n+{content.strip()}\n*** End Patch"
+            return self._tool("apply_patch", {"command": patch})
+        name, where, what = {
+            "claude": ("Write", "file_path", "content"),
+            "grok": ("write_file", "path", "contents"),
+            "agy": ("write_file", "Path", "Content"),
+            "kory": ("write", "path", "content"),
+        }[self.client]
+        return self._tool(name, {where: str(path), what: content})
+
+    def replace(self, path: str, old: str, new: str) -> dict:
+        if self.client == "codex":
+            lines = [f"-{x}" for x in old.split("\n")] + [f"+{x}" for x in new.split("\n")]
+            body = "\n".join(["*** Begin Patch", f"*** Update File: {path}", "@@", *lines])
+            return self._tool("apply_patch", {"command": body + "\n*** End Patch\n"})
+        name, keys = {
+            "claude": ("Edit", ("file_path", "old_string", "new_string")),
+            "grok": ("search_replace", ("file_path", "old_string", "new_string")),
+            "agy": ("edit_file", ("Path", "Target", "Replacement")),
+            "kory": ("edit", ("path", "before", "after")),
+        }[self.client]
+        return self._tool(name, dict(zip(keys, (path, old, new), strict=True)))
+
+    def denied(self, tool: dict) -> str | None:
+        done = self.fire("PreToolUse", **tool)
+        if not done.stdout:
+            assert done.returncode == 0, done.stderr
+            return None
+        answer = json.loads(done.stdout)
+        assert answer["decision"] == "deny"
+        # agy reads a deny only from a hook that exits 0. The others block on exit 2.
+        assert done.returncode == (0 if self.client == "agy" else 2)
+        return answer["reason"]
+
+    def memory(self, name: str = "scoring-pr-scope.md", text: str = "Score by scope.\n") -> Path:
+        """Write a memory file the way an agent does: the tool runs, then its hook."""
+        file = self.home / ".claude/projects/-work-repo/memory" / name
+        tool = self.write(file, text)
+        assert self.denied(tool) is None  # a memory is never blocked
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+        self.fire("PostToolUse", **tool)
+        return file
+
+    def save(self, body: str = "Score by scope.", ok: bool = True) -> None:
+        name = {
+            "grok": "kory-source__put_decision",
+            "agy": "mcp_kory-source_put_decision",
+            "kory": "kory-source__put_decision",
+        }.get(self.client, "mcp__kory-source__put_decision")
+        tool = self._tool(name, {"title": "Score PRs by scope", "body": body})
+        if self.client == "kory":
+            # Captured: this client sends no result, and another event for a failed call.
+            if ok:
+                self.fire("PostToolUse", **tool)
+            return
+        text = json.dumps({"object": {"id": "dec_0123456789ab"}}) if ok else "registry unavailable"
+        result = {"content": [{"type": "text", "text": text}], "isError": not ok}
+        key = {"grok": "toolResult", "agy": "result"}.get(self.client, "tool_response")
+        self.fire("PostToolUse", **tool, **{key: json.dumps(result) if key == "result" else result})
+
+    def prompt(self) -> None:
+        if self.client != "agy":  # agy has no such event
+            self.fire("UserPromptSubmit", prompt="next")
+
+    def stop(self, reply: str = "Done.", again: bool = False) -> str | None:
+        fields: dict = {"last_assistant_message": reply, "stop_hook_active": again}
+        if self.client == "grok":
+            fields = {"lastAssistantMessage": reply, "stopHookActive": again, "reason": "end_turn"}
+        elif self.client == "kory":
+            fields = {"last_assistant_message": reply}
+        elif self.client == "agy":
+            transcript = self.home / "transcript.jsonl"
+            steps = [
+                {"source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "x"}]},
+                {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": reply},
+            ]
+            transcript.write_text("\n".join(map(json.dumps, steps)))
+            fields = {
+                "transcriptPath": str(transcript),
+                "continuationActive": again,
+                "terminationReason": "NO_TOOL_CALL",
+            }
+        done = self.fire("Stop", **fields)
+        assert done.returncode == 0
+        if not done.stdout:
+            return None
+        answer = json.loads(done.stdout)
+        assert answer["decision"] == ("continue" if self.client == "agy" else "block")
+        return answer["reason"]
+
+
+@pytest.fixture(params=CLIENTS)
+def session(request, installed, tmp_path):
+    return Session(request.param, installed, tmp_path / "home")
+
+
+# --- Installer ----------------------------------------------------------------
+
+
+def test_run_in_the_source_repository_changes_nothing(installer):
+    before = _git(ROOT, "status", "--porcelain", "--untracked-files=all")
+    assert installer.install(ROOT) == []
+    assert _git(ROOT, "status", "--porcelain", "--untracked-files=all") == before
+
+
+def test_installs_only_the_listed_files_and_a_second_run_changes_nothing(repo, installer):
+    listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())
+    changed = installer.install(repo)
+    lock = ".agents/hooks/kory-source/installed.json"
+    assert set(changed) == {*listed["copy"], *listed["merge"], lock} == set(_snapshot(repo))
+    for path in listed["copy"]:
+        assert (repo / path).read_bytes() == (ROOT / path).read_bytes()
+    before = _snapshot(repo)
+    assert installer.install(repo) == []
+    assert _snapshot(repo) == before
+
+
+def test_keeps_a_repository_s_own_settings_and_rules(repo, installer):
+    own_hook = {"type": "command", "command": "./own.sh"}
+    ours = {"type": "command", "command": "python3 old/hooks/kory-source/hook.py Stop"}
+    settings = {
+        "permissions": {"allow": ["Bash(ls:*)"]},
+        "hooks": {
+            "Stop": [{"hooks": [own_hook, ours]}],
+            "Notification": [{"hooks": [own_hook]}],
+            "PreCompact": [{"hooks": [ours]}],
+        },
+        "model": "é",
+    }
+    (repo / ".claude").mkdir()
+    (repo / ".claude/settings.json").write_text(json.dumps(settings, indent=4, ensure_ascii=False))
+    (repo / ".agents").mkdir()
+    (repo / ".agents/hooks.json").write_text('{"own": {"Stop": []}}')
+    (repo / "AGENTS.md").write_bytes(b"# Own rules\r\n\r\nBe kind.\r\n")
+    installer.install(repo)
+
+    text = (repo / ".claude/settings.json").read_text()
+    data = json.loads(text)
+    assert list(data) == ["permissions", "hooks", "model"] and '\n    "hooks"' in text
+    assert "é" in text and data["permissions"] == settings["permissions"]
+    assert data["hooks"]["Stop"][0] == {"hooks": [own_hook]}
+    assert len(data["hooks"]["Stop"]) == 2 and "old/hooks" not in text
+    assert data["hooks"]["Notification"] == settings["hooks"]["Notification"]
+    assert "PreCompact" not in data["hooks"]
+    assert set(json.loads((repo / ".agents/hooks.json").read_text())) == {"own", "kory-source"}
+    rules = (repo / "AGENTS.md").read_bytes()
+    assert rules.startswith(b"# Own rules\r\n\r\nBe kind.\r\n\r\n<!-- kory-source:begin -->\r\n")
+    assert rules.count(b"\n") == rules.count(b"\r\n")
+
+    # The repository's text around the section stays when the section is replaced.
+    (repo / "AGENTS.md").write_bytes(rules.replace(b"exact words", b"words") + b"After.\r\n")
+    assert installer.install(repo) == ["AGENTS.md"]
+    assert (repo / "AGENTS.md").read_bytes() == rules + b"After.\r\n"
+    assert installer.install(repo) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "why"),
+    [
+        (".claude/settings.json", "{// comment\n}", "not valid JSON"),
+        (".codex/hooks.json", '{"hooks": {}, "hooks": {}}', "twice"),
+        (".codex/hooks.json", '{"hooks": []}', "not an object"),
+        ("AGENTS.md", "<!-- kory-source:begin -->\n", "exactly one"),
+        (".gitignore", ".claude/\n", "git ignores"),
+    ],
+)
+def test_a_refused_install_writes_nothing(repo, installer, capsys, path, text, why):
+    (repo / path).parent.mkdir(exist_ok=True)
+    (repo / path).write_text(text)
+    before = _snapshot(repo)
+    assert installer.main(["--target", str(repo)]) == 1
+    assert why in capsys.readouterr().err
+    assert _snapshot(repo) == before
+
+
+def test_never_writes_outside_the_target(repo, installer, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (repo / ".codex").symlink_to(outside)
+    with pytest.raises(installer.InstallError):
+        installer.install(repo)
+    assert not list(outside.iterdir())
+    with pytest.raises(installer.InstallError, match="top folder"):
+        installer.install(outside)
+
+
+def test_updates_old_files_removes_retired_ones_and_copies_links(repo, installer, tmp_path):
+    source = tmp_path / "source"
+    names = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())
+    for path in [*names["copy"], *names["merge"], "scripts/install_shared_tooling.py"]:
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / path, source / path)
+    listing = source / ".agents/hooks/kory-source/files.json"
+
+    def share(*extra: str) -> None:
+        listing.write_text(json.dumps(names | {"copy": [*names["copy"], *extra]}))
+        run = [sys.executable, str(source / "scripts/install_shared_tooling.py")]
+        subprocess.run([*run, "--target", str(repo)], check=True, capture_output=True)
+
+    # How a later change shares a skill: a file, and a link to its folder. No code changes.
+    (source / ".claude/skills/demo").mkdir(parents=True)
+    (source / ".claude/skills/demo/SKILL.md").write_text("one")
+    (source / ".agents/skills").mkdir()
+    (source / ".agents/skills/demo").symlink_to("../../.claude/skills/demo")
+    share(".claude/skills/demo/SKILL.md", ".agents/skills/demo")
+    assert os.readlink(repo / ".agents/skills/demo") == "../../.claude/skills/demo"
+    assert (repo / ".agents/skills/demo/SKILL.md").read_text() == "one"
+
+    (source / ".claude/skills/demo/SKILL.md").write_text("two")
+    share(".claude/skills/demo/SKILL.md", ".agents/skills/demo")
+    assert (repo / ".claude/skills/demo/SKILL.md").read_text() == "two"
+    (repo / ".claude/skills/own.md").write_text("mine")
+    share()
+    assert not (repo / ".claude/skills/demo/SKILL.md").exists()
+    assert not (repo / ".agents/skills/demo").is_symlink()
+    assert (repo / ".claude/skills/own.md").read_text() == "mine"
+
+
+def test_an_unlisted_file_beside_the_originals_is_refused(installer, tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    for folder in (".agents", ".claude", ".codex"):
+        shutil.copytree(
+            ROOT / folder, source / folder, ignore=shutil.ignore_patterns("__pycache__")
+        )
+    shutil.copy(ROOT / "AGENTS.md", source)
+    monkeypatch.setattr(installer, "SOURCE", source)
+    installer.originals()
+    (source / ".agents/hooks/kory-source/helper.py").write_text("")
+    with pytest.raises(installer.InstallError, match="helper.py"):
+        installer.originals()
+
+
+def test_shared_content_is_public_and_neutral():
+    audit = _module("audit_public_image", ROOT / "scripts/audit_public_image.py")
+    listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())
+    rules = (ROOT / "AGENTS.md").read_text()
+    section = rules[rules.index("<!-- kory-source:begin") :]
+    texts = {p: (ROOT / p).read_text() for p in [*listed["copy"], *listed["merge"]]}
+    texts["AGENTS.md"] = section[: section.index("<!-- kory-source:end")]
+    for path, text in texts.items():
+        assert not audit.scan(text.encode()), path
+        assert "`remember`" not in text and "/opt/" not in text, path
+
+
+def test_every_settings_file_survives_a_missing_hook(installed):
+    """``python3 <missing file>`` exits 2, which would block every tool call."""
+    shutil.rmtree(installed / ".agents/hooks/kory-source")
+    commands = []
+
+    def collect(value):
+        if isinstance(value, dict):
+            commands.extend([value["command"]] if "command" in value else [])
+            value = list(value.values())
+        if isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for path in (".claude/settings.json", ".codex/hooks.json", ".agents/hooks.json"):
+        collect(json.loads((installed / path).read_text()))
+    collect(json.loads((installed / ".agents/plugins/kory-source/hooks/hooks.json").read_text()))
+    env = os.environ | {
+        "CLAUDE_PROJECT_DIR": str(installed),
+        "PLUGIN_ROOT": str(installed / ".agents/plugins/kory-source"),
+    }
+    assert len(commands) == 19
+    for command in set(commands):
+        done = subprocess.run(["sh", "-c", command], cwd=installed, env=env, input="{}", text=True)
+        assert done.returncode == 0, command
+
+
+# --- Session start ------------------------------------------------------------
+
+
+def test_reports_missing_and_old_files_at_session_start(session):
+    assert session.fire("SessionStart").stdout == ""
+    root = session.root
+    (root / ".agents/hooks/kory-source/files.json").write_text("{}")
+    (root / ".codex/hooks.json").unlink()
+    rules = root / "AGENTS.md"
+    rules.write_text(rules.read_text().replace("exact words", "words"))
+    answer = json.loads(session.fire("SessionStart").stdout)
+    text = json.dumps(answer)
+    assert "files.json is not the installed version" in text
+    assert ".codex/hooks.json has no Kory Source entries" in text
+    assert "entries in AGENTS.md are not the installed version" in text
+    key = {"agy": "injectSteps", "kory": "banner"}.get(session.client, "hookSpecificOutput")
+    assert list(answer) == [key]
+
+
+def test_a_repository_s_own_edit_is_not_reported(installed, tmp_path):
+    rules = installed / "AGENTS.md"
+    rules.write_text("# Own\n\n" + rules.read_text())
+    settings = installed / ".claude/settings.json"
+    settings.write_text(json.dumps(json.loads(settings.read_text()) | {"model": "x"}))
+    assert Session("claude", installed, tmp_path / "home").fire("SessionStart").stdout == ""
+
+
+# --- Guard --------------------------------------------------------------------
+
+
+def test_guard_blocks_edits_and_deletes_in_every_client(session):
+    for tool in (
+        session.write(HOOK),
+        session.write(session.root / ".agents/hooks/kory-source/json.py"),
+        session.replace(HOOK, "import json", "import os"),
+        session.write(".claude/settings.json", "{}"),
+        session.shell(f"rm {HOOK}"),
+        session.shell("rm -rf .agents"),
+    ):
+        reason = session.denied(tool)
+        assert reason and "Kory Source repository" in reason, tool
+    # Unrelated files, and reading a shared one, are free.
+    assert session.denied(session.write("src/app.py")) is None
+    assert session.denied(session.shell(f"cat {HOOK} > /tmp/copy.py")) is None
+
+
+def test_guard_protects_only_the_kory_source_part_of_a_merged_file(session):
+    root = session.root
+    rules = root / "AGENTS.md"
+    rules.write_text("# Own rules\n\nBe kind.\n\n" + rules.read_text())
+    assert session.denied(session.replace("AGENTS.md", "Be kind.", "Be brief.")) is None
+    assert session.denied(session.replace("AGENTS.md", "# Kory Source rules", "# Rules"))
+    settings = (root / ".claude/settings.json").read_text()
+    if session.client != "codex":  # its patch format cannot replace a whole file in place
+        more = json.dumps(json.loads(settings) | {"model": "x"})
+        assert session.denied(session.write(".claude/settings.json", more)) is None
+        assert session.denied(session.write(".claude/settings.json", settings[:-4]))
+
+
+def test_guard_reads_whole_codex_patches(installed, tmp_path):
+    codex = Session("codex", installed, tmp_path / "home")
+
+    def patch(*lines: str) -> dict:
+        body = "\n".join(["*** Begin Patch", *lines, "*** End Patch"])
+        return codex._tool("apply_patch", {"command": body})
+
+    assert codex.denied(patch(f"*** Delete File: {HOOK}"))
+    assert codex.denied(patch("*** Delete File: AGENTS.md"))
+    assert codex.denied(patch("*** Add File: a.md", "+x", f"*** Delete File: {HOOK}"))
+    assert codex.denied(patch(f"*** Update File: {HOOK}", "*** Move to: gone.py"))
+    # Text about a command is not a command.
+    assert codex.denied(patch("*** Update File: notes.md", "@@", f" rm {HOOK}", "+x")) is None
+    script = f"apply_patch <<'EOF'\n*** Begin Patch\n*** Delete File: {HOOK}\n*** End Patch\nEOF"
+    assert codex.denied(codex.shell(script))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf .agents/hooks/kory-source/",
+        "cd .agents/hooks && rm -rf kory-source",
+        "rm .agents/hooks/kory-source/*.py",
+        "rm -f .agents/{hooks,plugins}/kory-source/hook.py",
+        "rm -rf .ag*",
+        'd=.agents/hooks; rm -rf "$d/kory-source"',
+        'rm "$(git rev-parse --show-toplevel)/AGENTS.md"',
+        'rm -rf "$SOMEWHERE/.agents/hooks/kory-source"',
+        "sudo -u root rm AGENTS.md",
+        "bash -lc 'rm AGENTS.md'",
+        "bash <<'EOF'\nrm AGENTS.md\nEOF",
+        "echo $(rm AGENTS.md)",
+        "true && { unlink AGENTS.md; }",
+        "if true; then rm AGENTS.md; fi",
+        "mv .claude old",
+        "mv new.json .codex/hooks.json",
+        "cp x.json .claude/settings.json",
+        "cp settings.json .claude/",
+        "cp -r ../other/.agents .",
+        "ln -sf /dev/null .agents/hooks/kory-source/hook.py",
+        "echo '{}' > .agents/hooks.json",
+        "echo x >> .agents/hooks/kory-source/guard.py",
+        ": >| AGENTS.md",
+        "echo x | tee AGENTS.md",
+        "sed -i 's/a/b/' AGENTS.md",
+        "perl -pi -e 's/a/b/' .codex/hooks.json",
+        "truncate -s 0 AGENTS.md",
+        "dd if=/dev/null of=AGENTS.md",
+        "chmod 000 .agents/hooks/kory-source/hook.py",
+        "find .agents -name '*.py' -delete",
+        "find . -name AGENTS.md -exec rm {} +",
+        "git rm -r .agents",
+        "git -C . mv AGENTS.md RULES.md",
+    ],
+)
+def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
+    assert Session("claude", installed, tmp_path / "home").denied(
+        {"tool_name": "Bash", "tool_input": {"command": command}}
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat AGENTS.md",
+        "git add -A && git commit -m 'rm AGENTS.md'",
+        "echo 'rm -rf .agents' # rm AGENTS.md",
+        "cat > notes.md <<'EOF'\nrm -rf .agents\nEOF",
+        "echo 'own rule' >> AGENTS.md",
+        "rm -rf build node_modules",
+        "rm .agents/own.json",
+        "cp hooks.txt .agents/",
+        "sed -n 1,5p AGENTS.md 2>/dev/null",
+        "sed 's/a/b/' AGENTS.md > /tmp/out.md",
+        "find . -name '*.pyc' -delete",
+        "rm -rf .agents/hooks/kory-source/__pycache__",
+        "git checkout -- AGENTS.md",
+        "rm -rf ../repo",
+        "python3 ../kory-source/scripts/install_shared_tooling.py --target .",
+    ],
+)
+def test_guard_allows_reads_own_files_and_the_installer(installed, tmp_path, command):
+    session = Session("claude", installed, tmp_path / "home")
+    assert session.denied(session.shell(command)) is None
+
+
+def test_guard_allows_edits_where_the_originals_live(tmp_path, installed):
+    source = tmp_path / "source"
+    shutil.copytree(ROOT / ".agents", source / ".agents")
+    (source / "scripts").mkdir()
+    shutil.copy(INSTALLER, source / "scripts")
+    session = Session("claude", source, tmp_path / "home")
+    assert session.denied(session.write(HOOK)) is None
+    assert session.denied(session.shell(f"rm {HOOK}")) is None
+    assert session.fire("SessionStart").stdout == ""
+    # The same agent may not edit another repository's installed copy, and a copied script
+    # does not turn an installed repository into the source.
+    (installed / "scripts").mkdir()
+    shutil.copy(INSTALLER, installed / "scripts")
+    assert session.denied(session.write(installed / HOOK))
+
+
+# --- Saved-rule check ---------------------------------------------------------
+
+
+def test_replays_the_reported_turn(session):
+    """A rule went to a private memory file, and the reply said it was saved."""
+    session.prompt()
+    memory = session.memory()
+    reason = session.stop(SAVED_REPLY)
+    assert "scoring-pr-scope.md" in reason and "put_decision" in reason
+    assert "no `put_decision` call succeeded" in reason
+    assert memory.exists()
+    # The agent records it and finishes.
+    session.save("Score by scope.\nMemory file: scoring-pr-scope.md")
+    assert session.stop("Your rule is saved in Kory Source.", again=True) is None
+    session.prompt()
+    assert session.stop("Done.") is None
+
+
+def test_an_outage_holds_the_turn_only_once(session):
+    session.prompt()
+    memory = session.memory()
+    assert session.stop(SAVED_REPLY)
+    session.save("Memory file: scoring-pr-scope.md", ok=False)
+    # Even a reply that still claims it ends the turn: there is never a second hold.
+    assert session.stop(SAVED_REPLY, again=True) is None
+    session.prompt()
+    assert session.stop("Done.") is None
+    assert memory.exists()
+
+
+def test_a_failed_save_does_not_support_a_claim(session):
+    session.prompt()
+    session.save(ok=False)
+    assert session.stop(SAVED_REPLY)
+
+
+def test_a_failed_save_still_leaves_a_memory_without_a_record(session):
+    session.prompt()
+    session.memory()
+    session.save("Memory file: scoring-pr-scope.md", ok=False)
+    reason = session.stop("The memory file is kept, but the Kory Source save failed.")
+    assert reason and "scoring-pr-scope.md" in reason and "The reply claims" not in reason
+
+
+def test_a_saved_rule_is_not_held(session):
+    session.prompt()
+    session.memory()
+    session.save("Score by scope.\nMemory file: scoring-pr-scope.md")
+    assert session.stop(SAVED_REPLY) is None
+    # Saved first, written second.
+    session.prompt()
+    session.save("Be brief.\nMemory file: brief.md")
+    session.memory("brief.md")
+    assert session.stop(SAVED_REPLY) is None
+
+
+def test_each_turn_needs_its_own_save_and_each_version_its_own_record(session):
+    session.prompt()
+    session.memory()
+    session.save("Memory file: scoring-pr-scope.md")
+    assert session.stop(SAVED_REPLY) is None
+    session.prompt()
+    assert session.stop(SAVED_REPLY)
+    assert session.stop("Correction: nothing new was stored.", again=True) is None
+    session.prompt()
+    session.memory(text="Score by risk.\n")
+    assert "scoring-pr-scope.md" in session.stop("Done.")
+
+
+def test_a_save_that_names_another_file_does_not_cover_a_memory(session):
+    session.prompt()
+    session.memory()
+    session.save("Memory file: something-else.md")
+    assert "scoring-pr-scope.md" in session.stop("Done.")
+
+
+def test_a_shell_write_is_a_memory_too(session):
+    session.prompt()
+    file = session.home / ".claude/projects/-work-repo/memory/shell.md"
+    file.parent.mkdir(parents=True)
+    file.write_text("rule")
+    for command in (f"echo rule > {file}", f"python3 - <<'E'\nopen('{file}','w')\nE"):
+        session.fire("PostToolUse", **session.shell(command))
+    assert "shell.md" in session.stop("Done.")
+
+
+def test_only_memory_files_count(session):
+    session.prompt()
+    for path in (
+        session.home / ".claude/projects/-work-repo/memory/MEMORY.md",
+        session.root / "projects/app/memory/design.md",
+        session.root / "README.md",
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+        session.fire("PostToolUse", **session.write(path))
+    assert session.stop("Done.") is None
+
+
+def test_a_save_through_the_command_line_counts(installed, tmp_path):
+    session = Session("claude", installed, tmp_path / "home")
+    call = "kory mcp-call kory-source put_decision --args '{}' | jq ."
+    stored = {"stdout": json.dumps({"object": {"id": "dec_0123456789ab"}}), "stderr": ""}
+    session.fire("PostToolUse", **session.shell(call), tool_response=stored)
+    assert session.stop(SAVED_REPLY) is None
+    session.prompt()
+    stored = {"stdout": "", "stderr": "connection refused"}
+    session.fire("PostToolUse", **session.shell(call), tool_response=stored)
+    assert session.stop(SAVED_REPLY)
+
+
+def test_kory_cli_trusts_the_agent_it_runs(installed, tmp_path):
+    """Captured: the kory CLI sees no tool calls when it runs another agent CLI."""
+    outer = Session("kory", installed, tmp_path / "home", "outer")
+    inner = Session("codex", installed, tmp_path / "home", "inner")
+    outer.prompt()
+    inner.prompt()
+    inner.save()
+    assert inner.stop(SAVED_REPLY) is None
+    assert outer.stop(SAVED_REPLY) is None
+    # The inner hold ended the claim. The outer reply still repeats the text before it.
+    outer.prompt()
+    assert inner.stop(SAVED_REPLY)
+    assert outer.stop(SAVED_REPLY + "\n\nThe Kory Source save did not work.") is None
+    # With no inner check, the outer one holds.
+    outer.prompt()
+    assert outer.stop(SAVED_REPLY)
+
+
+def test_a_cancelled_turn_is_not_held(installed, tmp_path):
+    agy = Session("agy", installed, tmp_path / "home")
+    agy.memory()
+    assert agy.fire("Stop", terminationReason="USER_CANCELED").stdout == ""
+    grok = Session("grok", installed, tmp_path / "home", "s-2")
+    grok.memory()
+    assert grok.fire("Stop", reason="shutdown").stdout == ""
+
+
+@pytest.mark.parametrize("stdin", ["", "[]", "{", '{"session_id": 3, "tool_input": 5}'])
+@pytest.mark.parametrize("event", ["PreToolUse", "PostToolUse", "Stop", "SessionStart", "Other"])
+def test_hook_errors_let_the_agent_go_on(installed, stdin, event, tmp_path):
+    blocked = tmp_path / "file"
+    blocked.write_text("not a folder")
+    env = {"PATH": os.environ["PATH"], "HOME": str(blocked), "XDG_STATE_HOME": str(blocked)}
+    run = [sys.executable, str(installed / HOOK), event]
+    done = subprocess.run(run, input=stdin, capture_output=True, text=True, env=env, timeout=30)
+    assert (done.returncode, done.stdout) == (0, "")
+
+
+def test_no_hold_when_it_cannot_be_remembered(installed, tmp_path):
+    """Without its state on disk, a hold could repeat for ever."""
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    (home / ".local/state").write_text("not a folder")
+    data = {"session_id": "s", "stop_hook_active": False, "last_assistant_message": SAVED_REPLY}
+    done = subprocess.run(
+        [sys.executable, str(installed / HOOK), "Stop"],
+        input=json.dumps(data),
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ["PATH"], "HOME": str(home)},
+    )
+    assert (done.returncode, done.stdout) == (0, "")
+
+
+@pytest.fixture(scope="module")
+def saved_rules():
+    sys.path.insert(0, str(ROOT / ".agents/hooks/kory-source"))
+    yield _module("saved_rules", ROOT / ".agents/hooks/kory-source/saved_rules.py")
+    sys.path.pop(0)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        SAVED_REPLY,
+        "Done, and saved your rule for future scoring PRs.",
+        "I've recorded this as a standing rule.",
+        "Saved that as a preference.",
+        "Your new scoring rule is now saved.",
+        "**The preference has been recorded.**",
+        "Got it. I'll remember that.",
+        "I've added it to memory.",
+        "I saved this for future sessions.",
+        "I recorded your decision in Kory Source.",
+    ],
+)
+def test_claims(saved_rules, reply):
+    assert saved_rules.claims_saved_rule(reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Done.",
+        "I have not saved your rule.",
+        "Should I save this as a rule?",
+        "Your rule is saved to memory, but the Kory Source save failed.",
+        "I saved the memory file. I could not record it in Kory Source.",
+        "I saved the firewall rule and reran the tests.",
+        "I saved the file and ran the tests.",
+        "The hook holds a turn when a reply claims a saved rule.",
+        "Results are stored in memory buffers.",
+        "I recorded the plan in Kory Source.",
+        "Decisions are recorded in Kory Source.",
+        "```\nI saved your rule.\n```",
+        "> I saved your rule.",
+        "If the call works, your rule is saved.",
+    ],
+)
+def test_not_claims(saved_rules, reply):
+    assert not saved_rules.claims_saved_rule(reply)
+
+
+def test_the_hold_text_is_not_itself_a_claim(saved_rules):
+    text = saved_rules._message(["/m/rule.md"], True)
+    assert not saved_rules.claims_saved_rule(text.replace("Kory Source", "the registry"))
