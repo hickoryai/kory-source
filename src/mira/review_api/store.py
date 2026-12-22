@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS review_api_work (
     deadline_at DOUBLE PRECISION NOT NULL,
     text TEXT NOT NULL DEFAULT '',
     actual_model TEXT NOT NULL DEFAULT '',
-    error_code TEXT NOT NULL DEFAULT ''
+    error_code TEXT NOT NULL DEFAULT '',
+    model_resolution_json TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS review_api_work_job_idx ON review_api_work (job_id, state);
 """
@@ -89,7 +90,7 @@ WORK_ERRORS = ("seat_exhausted", "workstation_outage", "model_mismatch", "timeou
 
 _WORK_COLUMNS = (
     "id, job_id, state, prompt, model, timeout_seconds, created_at, deadline_at, text, "
-    "actual_model, error_code"
+    "actual_model, error_code, model_resolution_json"
 )
 
 _COLUMNS = (
@@ -151,6 +152,7 @@ class ReviewWork:
     text: str
     actual_model: str
     error_code: str
+    model_resolution_json: str
 
 
 class ReviewJobStore:
@@ -162,6 +164,21 @@ class ReviewJobStore:
                 if statement.strip():
                     cur.execute(statement)
             self._ensure_job_columns(cur)
+            self._ensure_work_columns(cur)
+
+    def _ensure_work_columns(self, cur: Any) -> None:
+        if self._db._backend == "sqlite":
+            cur.execute("PRAGMA table_info(review_api_work)")
+            if any(row[1] == "model_resolution_json" for row in cur.fetchall()):
+                return
+            cur.execute(
+                "ALTER TABLE review_api_work ADD COLUMN model_resolution_json TEXT NOT NULL DEFAULT ''"
+            )
+        else:
+            cur.execute(
+                "ALTER TABLE review_api_work ADD COLUMN IF NOT EXISTS "
+                "model_resolution_json TEXT NOT NULL DEFAULT ''"
+            )
 
     def _ensure_job_columns(self, cur: Any) -> None:
         """Add columns introduced after the table was first created.
@@ -462,7 +479,7 @@ class ReviewJobStore:
         with self._cursor() as cur:
             cur.execute(
                 f"INSERT INTO review_api_work ({_WORK_COLUMNS}) "
-                "VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, '', '', '')",
+                "VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, '', '', '', '')",
                 (work_id, job_id, prompt, model, timeout_seconds, now, now + timeout_seconds),
             )
         return work_id
@@ -491,6 +508,7 @@ class ReviewJobStore:
         text: str = "",
         actual_model: str = "",
         error_code: str = "",
+        resolution: dict[str, Any] | None = None,
     ) -> bool:
         """Record the requester's answer if the item is still pending and in time.
 
@@ -501,15 +519,30 @@ class ReviewJobStore:
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE review_api_work SET state = ?, text = ?, actual_model = ?, "
-                "error_code = ? WHERE id = ? AND job_id = ? AND state = 'pending' "
+                "error_code = ?, model_resolution_json = ? WHERE id = ? AND job_id = ? AND state = 'pending' "
                 "AND deadline_at >= ? AND EXISTS (SELECT 1 FROM review_api_jobs j "
                 "WHERE j.id = review_api_work.job_id AND j.state = 'running')",
-                (state, text, actual_model, error_code, work_id, job_id, time.time()),
+                (
+                    state,
+                    text,
+                    actual_model,
+                    error_code,
+                    json.dumps(resolution) if resolution else "",
+                    work_id,
+                    job_id,
+                    time.time(),
+                ),
             )
             return cur.rowcount == 1
 
     def settle_work(
-        self, work_id: str, *, text: str = "", actual_model: str = "", error_code: str = ""
+        self,
+        work_id: str,
+        *,
+        text: str = "",
+        actual_model: str = "",
+        error_code: str = "",
+        resolution: dict[str, Any] | None = None,
     ) -> bool:
         """Record the service's own answer to a server job's call.
 
@@ -520,8 +553,15 @@ class ReviewJobStore:
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE review_api_work SET state = ?, text = ?, actual_model = ?, "
-                "error_code = ? WHERE id = ? AND state = 'pending'",
-                (state, text, actual_model, error_code[:100], work_id),
+                "error_code = ?, model_resolution_json = ? WHERE id = ? AND state = 'pending'",
+                (
+                    state,
+                    text,
+                    actual_model,
+                    error_code[:100],
+                    json.dumps(resolution) if resolution else "",
+                    work_id,
+                ),
             )
             return cur.rowcount == 1
 

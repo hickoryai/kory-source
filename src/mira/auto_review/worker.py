@@ -38,6 +38,7 @@ from mira.auto_review.config import (
 )
 from mira.auto_review.diagnostics import RELAY_FAILURE_STATES
 from mira.legacy_names import env as kory_env
+from mira.llm.kory_model import resolution_fields
 from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
@@ -365,6 +366,7 @@ async def _complete_item(
             "text": str(payload.get("text") or ""),
             "actual_model": str(payload.get("actual_model") or "unknown"),
             "conversation": payload.get("conversation"),
+            **resolution_fields(payload),
         },
         worker,
     )

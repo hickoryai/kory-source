@@ -15,10 +15,7 @@ from typing import ClassVar
 import httpx
 
 from mira.exceptions import LLMError
-from mira.llm.base import (
-    OpenAICompatibleProvider,
-    _strip_model_prefix,
-)
+from mira.llm.base import OpenAICompatibleProvider, _strip_model_prefix  # noqa: F401
 from mira.llm.utils import _ensure_json_hint
 
 logger = logging.getLogger(__name__)
@@ -53,8 +50,9 @@ class LLMProvider(OpenAICompatibleProvider):
         Responses-only upstream, which rejects ``json_object`` without an
         explicit user-turn instruction.
         """
+        api_model, use_temperature = await self._wire_model(model)
         body: dict = {
-            "model": _strip_model_prefix(model, self.config.base_url),
+            "model": api_model,
             "messages": messages,
             "temperature": temperature if temperature is not None else self.config.temperature,
             "max_tokens": max_tokens if max_tokens is not None else self.config.max_tokens,
@@ -63,6 +61,8 @@ class LLMProvider(OpenAICompatibleProvider):
             body["response_format"] = {"type": "json_object"}
             # Copied container — caller-owned ``messages`` stay untouched.
             body["messages"] = _ensure_json_hint(messages)
+        if not use_temperature:
+            body.pop("temperature", None)
         self._apply_reasoning(body)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
@@ -74,6 +74,7 @@ class LLMProvider(OpenAICompatibleProvider):
             self._handle_error(resp)
             data = resp.json()
 
+        self._note_served_model(data, api_model)
         self._account_usage(data)
         return data["choices"][0]["message"].get("content") or ""
 
@@ -89,7 +90,7 @@ class LLMProvider(OpenAICompatibleProvider):
         The LLM returns structured data by 'calling' a tool. We extract the
         tool arguments as the JSON response.
         """
-        api_model = _strip_model_prefix(model, self.config.base_url)
+        api_model, use_temperature = await self._wire_model(model)
         if not tools:
             raise LLMError("no_tools")
         forced_choice: dict | str = {
@@ -106,6 +107,8 @@ class LLMProvider(OpenAICompatibleProvider):
             "temperature": temperature if temperature is not None else self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }
+        if not use_temperature:
+            body.pop("temperature", None)
         self._apply_reasoning(body)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
@@ -147,13 +150,15 @@ class LLMProvider(OpenAICompatibleProvider):
                 logger.info("Model %s rejected reasoning effort; retrying without it", api_model)
                 self._no_reasoning.add(api_model)
                 body.pop("reasoning", None)
-                body["temperature"] = (
-                    temperature if temperature is not None else self.config.temperature
-                )
+                if use_temperature:
+                    body["temperature"] = (
+                        temperature if temperature is not None else self.config.temperature
+                    )
                 resp = await client.post(self._chat_url(), headers=self._build_headers(), json=body)
             self._handle_error(resp)
             data = resp.json()
 
+        self._note_served_model(data, api_model)
         self._account_usage(data)
 
         choice = data["choices"][0]
@@ -200,14 +205,17 @@ class LLMProvider(OpenAICompatibleProvider):
         """
         if not tools:
             raise LLMError("no_tools")
+        api_model, use_temperature = await self._wire_model(model)
         body: dict = {
-            "model": _strip_model_prefix(model, self.config.base_url),
+            "model": api_model,
             "messages": messages,
             "tools": tools,
             "tool_choice": "auto",
             "temperature": temperature if temperature is not None else self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }
+        if not use_temperature:
+            body.pop("temperature", None)
         self._apply_reasoning(body)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
@@ -219,5 +227,6 @@ class LLMProvider(OpenAICompatibleProvider):
             self._handle_error(resp)
             data = resp.json()
 
+        self._note_served_model(data, api_model)
         self._account_usage(data)
         return data["choices"][0]["message"]

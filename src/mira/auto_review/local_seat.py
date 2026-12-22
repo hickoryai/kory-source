@@ -55,6 +55,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from mira.llm.kory_model import ModelResolution, picker_resolution, stable_selector
+
 logger = logging.getLogger(__name__)
 
 ENV_ROUTER_BIN = "KORY_BIN"
@@ -316,6 +318,8 @@ def classify_error(err: BaseException) -> dict[str, Any]:
     message = str(err) or "router completion failed"
     code = getattr(err, "code", "")
     detail = message[:500]
+    if code == "MODEL_MISMATCH":
+        return _failure("model_mismatch", "pinned model was not used", detail, False)
     if code == "ENOENT" or re.search(
         r"ENOENT|not installed|spawn .*(?:kory|router-acp)", message, re.I
     ):
@@ -357,6 +361,7 @@ def _number(value: Any) -> float | int | None:
 class _Turn:
     raw: str = ""
     actual: str = ""
+    router_candidates: set[str] = field(default_factory=set)
     usage: dict[str, Any] | None = None
 
     def note(self, params: Any) -> None:
@@ -385,7 +390,6 @@ class _Turn:
         from_text = candidate_from_text(text)
         if from_text:
             self.actual = from_text
-            return
         meta = params.get("_meta")
         # The kory CLI still names its ``_meta`` key ``router_acp`` on the wire.
         routed = None
@@ -394,6 +398,7 @@ class _Turn:
         candidate = routed.get("candidate") if isinstance(routed, dict) else None
         if isinstance(candidate, str) and candidate and candidate not in UNPINNED:
             self.actual = candidate
+            self.router_candidates.add(candidate)
 
 
 class AcpConnection:
@@ -403,6 +408,8 @@ class AcpConnection:
         self.process = process
         self.exited = False
         self.turn: _Turn | None = None
+        self.session_id = ""
+        self._early_updates: list[dict[str, Any]] = []
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._reader = asyncio.create_task(self._read())
@@ -432,8 +439,16 @@ class AcpConnection:
         method = message.get("method")
         if isinstance(method, str):
             if "id" not in message:
-                if self.turn is not None:
-                    self.turn.note(message.get("params"))
+                params = message.get("params")
+                if (
+                    method == "session/update"
+                    and self.turn is not None
+                    and isinstance(params, dict)
+                ):
+                    if not self.session_id:
+                        self._early_updates.append(params)
+                    elif params.get("sessionId") in (None, self.session_id):
+                        self.turn.note(params)
                 return
             # The router may ask for a permission or an answer. Nothing here grants one.
             if method == "session/request_permission":
@@ -463,6 +478,14 @@ class AcpConnection:
             future.set_exception(RouterError(f"{text or 'agent error'}{suffix}"))
         else:
             future.set_result(message.get("result"))
+
+    def identify_session(self, session_id: str) -> None:
+        self.session_id = session_id
+        if self.turn is not None:
+            for params in self._early_updates:
+                if params.get("sessionId") in (None, session_id):
+                    self.turn.note(params)
+        self._early_updates.clear()
 
     def _send(self, message: dict[str, Any]) -> None:
         stdin = self.process.stdin
@@ -527,6 +550,7 @@ class _Session:
     model: str
     session_id: str = ""
     verified_actual: str = ""
+    resolution: ModelResolution | None = None
     busy: bool = False
     closed: bool = False
     last_used: float = field(default_factory=time.monotonic)
@@ -599,8 +623,8 @@ class LocalSeat:
                 return 400, {"error": "conversation_id is required", "state": "bad_request"}
             await self.close_conversation(key)
             return 200, {"state": "closed", "conversation_id": key}
-        prompt = body.get("prompt") if isinstance(body.get("prompt"), str) else ""
-        if not prompt.strip():
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
             return 400, {"error": "prompt is required", "state": "bad_request"}
         model = completion_model(body.get("model"))
         prompt_timeout = float(self._timeout_cap)
@@ -643,6 +667,8 @@ class LocalSeat:
         }
         if result.get("conversation"):
             payload["conversation"] = result["conversation"]
+        if "model_resolution" in result:
+            payload["model_resolution"] = result["model_resolution"]
         return 200, payload
 
     async def close_conversation(self, key: str) -> bool:
@@ -701,7 +727,7 @@ class LocalSeat:
 
     async def _start_session(
         self, conn: AcpConnection, cwd: str, requested: str, pinned: bool
-    ) -> str:
+    ) -> tuple[str, ModelResolution | None]:
         await conn.request(
             "initialize",
             {
@@ -718,14 +744,21 @@ class LocalSeat:
         )
         session_id = created.get("sessionId") if isinstance(created, dict) else ""
         if not session_id:
-            return ""
+            return "", None
+        conn.identify_session(str(session_id))
+        resolution = None
         if pinned:
-            await conn.request(
+            selected = await conn.request(
                 "session/set_config_option",
                 {"sessionId": session_id, "configId": "router.candidate", "value": requested},
                 _HANDSHAKE_SECONDS,
             )
-        return str(session_id)
+            resolution = picker_resolution(requested, created, selected)
+            if stable_selector(requested) and resolution is None:
+                raise RouterError(
+                    f"No verified router catalog resolution for {requested}", code="MODEL_MISMATCH"
+                )
+        return str(session_id), resolution
 
     @staticmethod
     async def _prompt(conn: AcpConnection, session_id: str, prompt: str, timeout: float) -> None:
@@ -736,8 +769,24 @@ class LocalSeat:
         )
 
     @staticmethod
-    def _finish(requested: str, pinned: bool, actual: str, turn: _Turn) -> dict[str, Any]:
-        if pinned and actual != requested:
+    def _finish(
+        requested: str,
+        pinned: bool,
+        turn: _Turn,
+        resolution: ModelResolution | None,
+        previous_actual: str = "",
+    ) -> dict[str, Any]:
+        actual = turn.actual or previous_actual
+        expected = requested
+        if resolution:
+            expected = resolution.candidate
+            if turn.router_candidates == {expected}:
+                actual = expected
+            elif turn.router_candidates - {expected}:
+                actual = min(turn.router_candidates - {expected})
+            else:
+                actual = previous_actual if not turn.actual else "unknown"
+        if pinned and actual != expected:
             return {
                 **_failure(
                     "model_mismatch",
@@ -762,6 +811,7 @@ class LocalSeat:
             "actual_model": actual or "unknown",
             "usage": turn.usage,
             "seat": {"candidate": actual or "unknown", "pinned": pinned},
+            **(resolution.fields() if resolution else {}),
         }
 
     @staticmethod
@@ -786,15 +836,13 @@ class LocalSeat:
         try:
             try:
                 conn, workdir = await self._spawn()
-                # Record from the first byte, so a routing notice sent during
-                # the handshake still names the model.
                 turn = _Turn()
                 conn.turn = turn
-                session_id = await self._start_session(conn, workdir, requested, pinned)
+                session_id, resolution = await self._start_session(conn, workdir, requested, pinned)
                 if not session_id:
                     return self._no_session(requested)
                 await self._prompt(conn, session_id, prompt, timeout)
-                return self._finish(requested, pinned, turn.actual, turn)
+                return self._finish(requested, pinned, turn, resolution)
             except RouterError as exc:
                 return _router_error(exc, requested)
         finally:
@@ -859,6 +907,7 @@ class LocalSeat:
                 if mismatch:
                     return stamp(mismatch)
                 try:
+                    turn = _Turn()
                     if session is None:
                         opened = True
                         conn, workdir = await self._spawn()
@@ -867,7 +916,8 @@ class LocalSeat:
                         if self._stopped or self._generation.get(key, 0) != generation:
                             await self._close(session)
                             return stamp(_closed(requested))
-                        session.session_id = await self._start_session(
+                        conn.turn = turn
+                        session.session_id, session.resolution = await self._start_session(
                             conn, workdir, requested, pinned
                         )
                         if not session.session_id:
@@ -877,22 +927,18 @@ class LocalSeat:
                             return stamp(_closed(requested))
                     session.busy = True
                     self._disarm(session)
-                    # Only this prompt. The handshake leaves the turn unset, so
-                    # its notices cannot leak into a later reply.
-                    turn = _Turn()
                     session.conn.turn = turn
                     await self._prompt(session.conn, session.session_id, prompt, timeout)
                     if session.closed:
                         return stamp(_closed(requested))
-                    announced = turn.actual
                     result = self._finish(
-                        requested, pinned, announced or session.verified_actual, turn
+                        requested, pinned, turn, session.resolution, session.verified_actual
                     )
                     if result.get("state") == "model_mismatch":
                         await self._close(session)
                         return stamp(result)
-                    if announced:
-                        session.verified_actual = announced
+                    if result.get("ok"):
+                        session.verified_actual = result["actual_model"]
                     session.busy = False
                     session.conn.turn = None
                     session.last_used = self._monotonic()

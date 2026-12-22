@@ -264,7 +264,7 @@ def _seat_that_follows_results():
                 else []
             )
             reply = {"tool": "submit_review", "arguments": {"comments": comments, "summary": "s"}}
-        return {"text": _json.dumps(reply), "actual_model": "claude@x/opus"}
+        return {"text": _json.dumps(reply), "actual_model": "claude@x/claude-opus-8-2"}
 
     return transport, prompts
 
@@ -282,7 +282,9 @@ async def test_router_seat_retrieves_the_consumer_before_submitting(monkeypatch,
     monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
     transport, prompts = _seat_that_follows_results()
     provider = KoryProvider(
-        LLMConfig(provider="kory", model="claude@x/opus"), transport=transport, relay=False
+        LLMConfig(provider="kory", model="claude@x/claude-opus-8-2"),
+        transport=transport,
+        relay=False,
     )
     sources = {"billing/producer.py": "def build(cents):\n    return {'amount_cents': cents}\n"}
     sources["billing/consumer.py"] = consumer

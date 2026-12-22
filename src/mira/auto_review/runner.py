@@ -257,6 +257,8 @@ def _answered_payload(work: AutoReviewWork) -> dict[str, Any]:
             payload.setdefault("conversation_id", work.conversation_id)
         return payload
     payload = {"text": work.text, "actual_model": work.actual_model}
+    if work.model_resolution_json:
+        payload.update(json.loads(work.model_resolution_json))
     conversation = work.conversation()
     if conversation is not None and conversation.get("id"):
         payload["conversation"] = conversation

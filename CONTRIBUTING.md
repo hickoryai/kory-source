@@ -63,7 +63,24 @@ uv run pytest tests/ --ignore=tests/evals --ignore=tests/test_integration.py
 cd ui/mira && npx tsc --noEmit
 ```
 
-CI runs the same matrix on Python 3.11 and 3.12.
+CI runs the same matrix on Python 3.11 and 3.12. It also runs every
+pre-commit hook. Install them once so they run on each commit:
+
+```bash
+uv sync --extra dev
+uv run pre-commit install
+uv run pre-commit run --all-files   # the same check CI runs
+```
+
+### Model names
+
+The `model-selectors` hook rejects a versioned model id in a default, a
+fallback or an automated choice. Use a stable name such as
+`anthropic/claude-sonnet`, or read the version from explicit runtime input.
+The model catalog, tests, fixtures and recorded results may state versions.
+For other genuine metadata, put a comment with a reason on the same line or the
+line above, for example `# model-version-ok: wire id returned by the vendor API`.
+In Markdown, put the same comment in `<!-- -->` above a fence to cover that fence.
 
 ## PR flow
 

@@ -7,7 +7,7 @@ import os
 import time
 from datetime import UTC, datetime
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from mira.auto_review.store import AutoReviewStore, ReviewPRKey
@@ -79,9 +79,9 @@ def get_indexing_status() -> list[IndexStatusModel]:
 
 
 @router.get("/api/indexing/estimate", response_model=CostEstimate)
-def estimate_cost() -> CostEstimate:
+async def estimate_cost() -> CostEstimate:
     """Estimate the cost of indexing all pending repos with the current model."""
-    from mira.config import load_config
+    from mira.config import DEFAULT_LLM_MODEL, load_config
     from mira.dashboard.models_config import (
         estimate_indexing_cost,
         get_indexing_model,
@@ -89,6 +89,14 @@ def estimate_cost() -> CostEstimate:
 
     config = load_config()
     model = get_indexing_model(config.llm, _api._app_db.get_setting("indexing_model"))
+    if model == DEFAULT_LLM_MODEL and config.llm.provider == "openai":
+        from mira.exceptions import LLMError
+        from mira.llm.stable_model import resolve_model
+
+        try:
+            model = (await resolve_model(config.llm, model)).id
+        except LLMError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     # Sum file counts across all pending repos
     total_files = sum(

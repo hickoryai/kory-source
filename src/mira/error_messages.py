@@ -35,6 +35,10 @@ LLM_ERROR_MESSAGES: dict[str, ErrorMessage] = {
         ),
         safe="No API key found",
     ),
+    "model_resolution_failed": ErrorMessage(
+        full="Could not resolve model {model}. {detail}",
+        safe="Could not resolve the configured model",
+    ),
     "api_error": ErrorMessage(
         full="LLM API error {status}: {body}",
         safe="LLM API error {status}",

@@ -226,7 +226,7 @@ _REQUEST_COLUMN_NAMES = tuple(part.strip() for part in _REQUEST_COLUMNS.split(",
 _WORK_COLUMNS = (
     "id, request_id, state, prompt, model, timeout_seconds, conversation_id, close, "
     "priority, created_at, deadline_at, text, actual_model, error_code, conversation_json, "
-    "failure_reason"
+    "failure_reason, model_resolution_json"
 )
 
 ACTIVE_POST_STATES = ("queued", "running")
@@ -340,6 +340,7 @@ class AutoReviewWork:
     error_code: str
     conversation_json: str
     failure_reason: str
+    model_resolution_json: str
 
     @property
     def is_close(self) -> bool:
@@ -856,6 +857,7 @@ class AutoReviewStore:
             ("claim_owner", "claim_owner TEXT NOT NULL DEFAULT ''"),
             ("claim_expires_at", "claim_expires_at DOUBLE PRECISION NOT NULL DEFAULT 0"),
             ("failure_reason", "failure_reason TEXT NOT NULL DEFAULT ''"),
+            ("model_resolution_json", "model_resolution_json TEXT NOT NULL DEFAULT ''"),
         )
         if self._db._backend == "sqlite":
             cur.execute("PRAGMA table_info(auto_review_work)")
@@ -1471,7 +1473,7 @@ class AutoReviewStore:
                 )
             cur.execute(
                 f"INSERT INTO auto_review_work ({_WORK_COLUMNS}) VALUES "
-                "(?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', '')",
+                "(?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', '', '')",
                 (
                     work_id,
                     request_id,
@@ -1688,6 +1690,7 @@ class AutoReviewStore:
         error_code: str = "",
         failure_reason: object = None,
         conversation: dict[str, Any] | None = None,
+        resolution: dict[str, Any] | None = None,
         state: str = "",
         worker: str = "",
     ) -> bool:
@@ -1711,7 +1714,7 @@ class AutoReviewStore:
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE auto_review_work SET state = ?, text = ?, actual_model = ?, "
-                "error_code = ?, conversation_json = ?, failure_reason = ? "
+                "error_code = ?, conversation_json = ?, failure_reason = ?, model_resolution_json = ? "
                 "WHERE id = ? AND state = 'pending' "
                 "AND deadline_at >= ? AND (claim_owner = '' OR claim_owner = ?) "
                 f"AND {_WORK_ACTIVE}",
@@ -1722,6 +1725,7 @@ class AutoReviewStore:
                     error_code,
                     payload,
                     reason,
+                    json.dumps(resolution) if resolution else "",
                     work_id,
                     now_ok,
                     worker,

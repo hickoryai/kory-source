@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextvars import ContextVar
 from typing import ClassVar
 
 from tenacity import (
@@ -125,6 +126,7 @@ class BedrockProvider:
             region_name=config.region,
         )
         self._client = session.client("bedrock-runtime")
+        self._served_model: ContextVar[str] = ContextVar("bedrock_served_model", default="")
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         logger.info(
@@ -146,6 +148,10 @@ class BedrockProvider:
         )
         self._call_converse = self._retry(self._call_converse)
 
+    @property
+    def served_model(self) -> str:
+        return self._served_model.get()
+
     async def _call_converse(
         self,
         model: str,
@@ -158,6 +164,9 @@ class BedrockProvider:
         """Call Bedrock Converse API via thread executor."""
         import asyncio
 
+        from mira.llm.stable_model import unsupported_default
+
+        unsupported_default(self.config, model)
         system, conversation = _messages_to_bedrock(messages)
 
         max_out = max_tokens if max_tokens is not None else self.config.max_tokens
@@ -208,6 +217,7 @@ class BedrockProvider:
             response.get("stopReason"),
         )
 
+        self._served_model.set(model)
         return response
 
     def _handle_api_error(self, error: Exception, model: str) -> None:

@@ -25,6 +25,7 @@ review.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -34,6 +35,7 @@ from typing import Any
 from mira.core.review_finish import finish_review
 from mira.exceptions import LLMError, MiraError
 from mira.legacy_names import is_kory_provider
+from mira.llm.kory_model import resolution_fields
 from mira.registry.required_decisions import (
     disposition_store,
     dispositions,
@@ -136,7 +138,8 @@ def requester_transport(
                 if work is None or work.state == "expired":
                     raise RouterTransportError("work item expired", kind="router_failed")
                 if work.state == "answered":
-                    return {"text": work.text, "actual_model": work.actual_model}
+                    evidence = json.loads(work.model_resolution_json or "{}")
+                    return {"text": work.text, "actual_model": work.actual_model, **evidence}
                 if work.state == "failed":
                     raise RouterTransportError(
                         f"requester reported {work.error_code}",
@@ -203,7 +206,12 @@ def server_transport(
             detail = str(payload.get("detail") or payload.get("error") or state)
             raise RouterTransportError(detail, kind=state, body=payload)
         if store is not None:
-            store.settle_work(work_id, text=str(payload.get("text") or ""), actual_model=actual)
+            store.settle_work(
+                work_id,
+                text=str(payload.get("text") or ""),
+                actual_model=actual,
+                resolution=resolution_fields(payload),
+            )
         return payload
 
     return transport
@@ -252,7 +260,11 @@ class ObservedProvider:
         model = str(getattr(config, "model", "") or "unknown")
         # A configured fallback may have answered, and the provider does not
         # say which model did; never claim the primary model then.
-        served = model if state == "ok" and not getattr(config, "fallback_model", None) else ""
+        served = ""
+        if state == "ok":
+            served = getattr(self._inner, "served_model", "") or (
+                model if not getattr(config, "fallback_model", None) else ""
+            )
         entry: dict[str, Any] = {
             "state": state,
             "requested_model": model,
