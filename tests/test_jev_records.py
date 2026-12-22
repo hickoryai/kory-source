@@ -217,11 +217,16 @@ def test_a_slow_or_full_recorder_never_delays_a_search(reg, client, monkeypatch)
         release.set()
 
 
-def test_records_hold_no_wording_query_or_caller(reg, client, monkeypatch):  # noqa: F811
+def test_records_hold_no_wording_query_intent_or_caller(reg, client, monkeypatch):  # noqa: F811
     ids = corpus.seed(reg, fillers=0)
-    monkeypatch.setattr(jev, "_post", _jev_scores([], PROMOTE))
+    calls: list = []
+    monkeypatch.setattr(jev, "_post", _jev_scores(calls, PROMOTE))
     monkeypatch.setattr(jev, "key", lambda: "example")
+    intent = "I am about to squash vendor changes to keep the log short."
     ok(client, "search_decisions", {"query": QUERY})
+    for name in ("search_decisions", "get_live_decisions"):
+        ok(client, name, {"query": QUERY, "intent": intent})
+    assert [call["state"] for call in calls] == [QUERY, intent, intent]
     actor = Actor("agent", rp.READER_SUB, session="example-session")
     jev_records.read(reg, actor, [ids["merge"], "free text typed as an id"])
     jev_records.flush()
@@ -232,7 +237,16 @@ def test_records_hold_no_wording_query_or_caller(reg, client, monkeypatch):  # n
         ]
     )
     assert ids["merge"] in stored
-    for text in (QUERY, "free text", rp.READER_SUB, "example-session", "Merge upstream"):
+    assert len(rows(reg, "registry_jev_calls", "id")) == len(calls)
+    for text in (
+        QUERY,
+        intent,
+        "squash vendor",
+        "free text",
+        rp.READER_SUB,
+        "example-session",
+        "Merge upstream",
+    ):
         assert text not in stored
 
 
