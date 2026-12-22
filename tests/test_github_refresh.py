@@ -484,3 +484,27 @@ async def test_tree_fallback_rejects_invalid_sha_or_oversized_directory(monkeypa
     with pytest.raises(fetch.IncompleteTreeError):
         await fetch.GitHubRepoFetcher("unused").repo_tree("example", "code", "main")
     assert len(pages) == (0 if sha == "a" * 40 else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["before", "during", "network"])
+async def test_tree_deadline_is_terminal_but_network_timeout_retries(monkeypatch, scenario):
+    from mira.platforms import fetch
+
+    async def get(client, url, **kwargs):
+        if url.endswith("?recursive=1"):
+            return httpx.Response(
+                200, request=httpx.Request("GET", url), json={"truncated": True, "sha": "a" * 40}
+            )
+        assert scenario != "before"
+        if scenario == "network":
+            raise httpx.ReadTimeout("request timed out")
+        return await asyncio.Event().wait()
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    monkeypatch.setattr(
+        fetch, "_TREE_WALK_SECONDS", {"before": 0, "during": 0.02, "network": 5}[scenario]
+    )
+    expected = httpx.ReadTimeout if scenario == "network" else fetch.IncompleteTreeError
+    with pytest.raises(expected):
+        await fetch.GitHubRepoFetcher("unused").repo_tree("example", "code", "main")

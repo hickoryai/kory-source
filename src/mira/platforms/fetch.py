@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 _TREE_WALK_LIMIT = 100_000
 _TREE_REQUEST_LIMIT = 256
+_TREE_WALK_SECONDS = 120
 _TREE_PATH_BYTES = 32 * 1024 * 1024
 
 
@@ -154,7 +155,7 @@ class GitHubRepoFetcher:
             root = f"{self._api}/repos/{owner}/{repo}/git/trees/"
             pending = [("", data.get("sha"))]
             del data, resp
-            deadline = asyncio.get_running_loop().time() + 120
+            deadline = asyncio.get_running_loop().time() + _TREE_WALK_SECONDS
             cached: dict[str, list[dict]] = {}
             paths: list[str] = []
             entries = path_bytes = 0
@@ -169,10 +170,15 @@ class GitHubRepoFetcher:
                         raise IncompleteTreeError("GitHub tree request budget exhausted")
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
-                        raise TimeoutError("GitHub tree walk timed out")
-                    page = await asyncio.wait_for(
-                        client.get(root + sha, headers=self._headers(), timeout=30), remaining
-                    )
+                        raise IncompleteTreeError("GitHub tree time budget exhausted")
+                    try:
+                        page = await asyncio.wait_for(
+                            client.get(root + sha, headers=self._headers(), timeout=30), remaining
+                        )
+                    except TimeoutError as exc:
+                        # An exhausted walk is terminal for this fingerprint.
+                        # HTTPX request errors remain retryable.
+                        raise IncompleteTreeError("GitHub tree time budget exhausted") from exc
                     page.raise_for_status()
                     directory = page.json()
                     if directory.get("truncated"):
