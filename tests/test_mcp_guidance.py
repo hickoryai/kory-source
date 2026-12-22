@@ -376,6 +376,33 @@ def test_a_failed_setup_read_is_unknown_and_keeps_the_answer(reg, app_db, tool, 
     assert guided["review_coverage"] == guided["ticket_integration"] == "unknown"
 
 
+def test_failed_guidance_keeps_the_finished_answer(reg, tool, refused, monkeypatch, caplog):
+    def fail(*_args, **_kwargs):
+        raise OSError("private detail")
+
+    mirror(reg, "HAI-1")
+    calls = [
+        {"repo": REPO, "paths": ["src/a.py"]},
+        {"repo": REPO, "ticket": "HAI-1"},
+        {"repo": REPO, "ticket": "HAI-1", "detail": "full"},
+    ]
+    expected = [tool("get_context", args) for args in calls]
+    for answer in expected:
+        del answer["guidance"]
+
+    monkeypatch.setattr(guidance, "_readable_policy", fail)
+    for args, answer in zip(calls, expected, strict=True):
+        caplog.clear()
+        assert tool("get_context", args) == answer
+        [warning] = [r for r in caplog.records if "guidance omitted" in r.getMessage()]
+        assert warning.levelname == "WARNING"
+        assert "OSError" in caplog.text
+        assert "private detail" not in caplog.text and REPO not in caplog.text
+    # A caller who may not read the work is still refused.
+    hidden = {"repo": REPO, "ticket": "HAI-1"}
+    assert refused("get_context", hidden, sub="outsider") == "no work for ticket HAI-1"
+
+
 def test_answers_without_a_repository_are_unchanged(reg, tool):
     mirror(reg, "HAI-1")
     assert set(tool("get_context", {"concepts": ["Water"]})) == {"items", "stale", "stale_sources"}
