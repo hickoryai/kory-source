@@ -655,3 +655,41 @@ async def test_a_caller_that_is_not_the_typist_never_gets_the_typed_words(tree):
         finish_scope(tree, mine, [], actor=nobody)
     [hit] = finish_scope(tree, mine, [])["decision_check"]["contradictions"]
     assert hit["decision_clause"] == ASKED
+
+
+def edit_payload(reg, change):
+    [(job_id, stored)] = reg.db.execute("SELECT id, payload FROM registry_text_checks")
+    payload = json.loads(stored)
+    change(payload)
+    reg.db.execute(
+        "UPDATE registry_text_checks SET payload = ? WHERE id = ?", (json.dumps(payload), job_id)
+    )
+
+
+async def test_a_stored_request_without_dates_still_pages(tree):
+    asked = await record(tree, body=REQUEST, ticket=CHILD)
+    job = submit_scope(tree, MATCHING)
+    edit_payload(tree, lambda payload: [entry.pop("date") for entry in payload["request"]])
+    _, [item] = split(finish_scope(tree, job, []))
+    [entry] = prompt(item)["request"].items()
+    assert entry[0] == asked and entry[1]["date"] == "" and REQUEST in entry[1]["text"]
+
+
+async def test_a_stored_request_without_a_typed_mark_is_the_typists_alone(tree):
+    asked = await record(tree, body=REQUEST, ticket=CHILD)
+    nobody = Actor("agent", AGENT.sub, "example-model")
+    job = submit_scope(tree, MATCHING)
+    edit_payload(tree, lambda payload: payload.pop("typed"))
+    with pytest.raises(text_checks.NotFound, match="no such text check"):
+        finish_scope(tree, job, [], actor=nobody)
+    assert finish_scope(tree, job, [])["state"] == "running"
+
+    # A job marked as public wording stays open to the caller that started it.
+    tree.db.execute("DELETE FROM registry_text_checks")
+    tree.db.execute(
+        "UPDATE registry_decisions SET plain_title = 'Measure it', plain_summary = 'Measure it.' "
+        "WHERE id = ?",
+        (asked,),
+    )
+    public = submit_scope(tree, MATCHING, actor=nobody)
+    assert finish_scope(tree, public, [], actor=nobody)["state"] == "running"

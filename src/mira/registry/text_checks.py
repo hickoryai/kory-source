@@ -402,7 +402,8 @@ def work(
         [(deadline, encoded)] = rows
         payload = json.loads(encoded)
         # The job may hold the owner's typed words: only a caller that may read them gets it.
-        typed = bool(payload.get("typed"))
+        # A stored request that does not say whether it is typed is taken to be.
+        typed = bool(payload.get("typed", payload.get("request")))
         if typed and not wording.viewer_for_actor(actor).typed(person):
             raise NotFound("no such text check")
         now = time.time()
@@ -507,7 +508,7 @@ def _pending_work(payload: dict, answers: dict, remaining: float) -> Iterator[di
         if work_id in answers:
             continue
         request = {
-            entry["id"]: {"date": entry["date"], "text": entry["text"]}
+            entry["id"]: {"date": entry.get("date", ""), "text": entry["text"]}
             for entry in payload["request"]
         }
         prompt = json.dumps(
