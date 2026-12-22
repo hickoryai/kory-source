@@ -287,6 +287,11 @@ def test_every_retryable_code_has_plain_words():
     assert {PROVIDER_ERROR_CODE, POST_TRANSIENT_FAILED_CODE} <= set(_SKIP_REASONS)
 
 
+def test_passed_with_no_warnings_needs_no_action(store):
+    post(store, 4)
+    assert (status(store).warnings, status(store).next_step) == (0, "No action needed.")
+
+
 def test_passed_with_warnings(store):
     post(store, 4, 0, 2)
     found = status(store)
@@ -303,7 +308,9 @@ def test_blockers_count(store):
 
 def test_unknown_counts_are_null_and_never_a_pass_without_a_score(store):
     post(store, 4, event=False)
-    assert (status(store).state, status(store).warnings) == ("passed", None)
+    found = status(store)
+    assert (found.state, found.warnings) == ("passed", None)
+    assert "warning count is unknown" in found.next_step
     for confidence, state in ((2, "blockers"), (0, "skipped")):
         row = store.get_by_head(OWNER, REPO, PR, NEW)
         set_columns(store, row.id, posted_confidence=confidence)
@@ -405,6 +412,18 @@ def test_gate_review_the_queue_drops_after_a_five_of_five_is_not_a_failure(store
     found = status(store)
     assert (found.state, found.settled_by) == ("passed", "opinion")
     assert (found.roles[0].state, found.roles[0].next_step) == ("skipped", "No action needed.")
+
+
+@pytest.mark.parametrize("last", ["gate", "opinion"])
+def test_latest_of_two_five_of_five_reviews_settles_during_a_rerun(store, last):
+    jobs = {role: start(store, role=role) for role in ("gate", "opinion")}
+    first = "opinion" if last == "gate" else "gate"
+    finish(store, jobs[first], 5, 0, 0, review_id=901)
+    finish(store, jobs[last], 5, 0, 2, review_id=902)
+    _rerun(store, "one")
+    found = status(store)
+    assert found.roles[0].state == "queued"
+    assert (found.state, found.settled_by, found.warnings) == ("passed", last, 2)
 
 
 def test_gate_blocker_outweighs_a_five_of_five_opinion(store):

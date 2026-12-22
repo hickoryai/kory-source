@@ -236,16 +236,17 @@ def _head_status(
         gate_post is not None
         and _posted_status(gate_post, results[gate_post.id]).state == "blockers"
     )
-    if not gate_blocked:
+    if not gate_blocked and settled.state != "passed":
         finals = [
-            status
+            row
             for row in rows
             if row.state == "posted"
             and row.posted_confidence == FINAL_CONFIDENCE
-            and (status := _posted_status(row, results[row.id])).state == "passed"
+            and _posted_status(row, results[row.id]).state == "passed"
         ]
-        if finals and settled.state != "passed":
-            settled = finals[0]
+        if finals:
+            latest = max(finals, key=lambda row: (row.finished_at, row.id))
+            settled = _posted_status(latest, results[latest.id])
     return ReviewStatus(
         number,
         head_sha,
@@ -313,7 +314,7 @@ def _posted_status(row: StatusRow, result: _Result) -> RoleStatus:
         row.role,
         "passed",
         "The review passed.",
-        "Read the warnings on the pull request." if result.warnings else _NO_ACTION,
+        _passed_next_step(result.warnings),
         started_at=_iso(row.started_at),
         attempt=attempt,
         max_attempts=limit,
@@ -347,6 +348,12 @@ def _posted_status(row: StatusRow, result: _Result) -> RoleStatus:
             next_step="Read the review on the pull request, or request a new one.",
         )
     return status
+
+
+def _passed_next_step(warnings: int | None) -> str:
+    if warnings is None:
+        return "Read the review on the pull request. Its warning count is unknown."
+    return "Read the warnings on the pull request." if warnings else _NO_ACTION
 
 
 def _attempts(row: StatusRow) -> tuple[int, int]:
