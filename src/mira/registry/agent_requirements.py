@@ -30,16 +30,17 @@ _ASSERTED = re.compile(
     re.I,
 )
 _HEADING_ASSERTS = re.compile(r"\brequirements?\b|" + _OWNER_NOUN, re.I)
-# The sentence already says the record is an agent's, or not the owner's requirement.
+# The sentence already says the record is an agent's.
+_AGENTS = re.compile(r"\bagent(?:['’]s)?[\s-]+(?:authored|written|records?|decisions?)\b", re.I)
+# The clause says something is not the owner's requirement.
 _DISCLAIMED = re.compile(
-    r"\bagent(?:['’]s)?[\s-]+(?:authored|written|records?|decisions?)\b|"
     r"\b(?:not|never|no\s+longer|(?:is|was|are|were)n['’]t)\b[^.;,]{0,40}\b(?:requir|owner|mandat)|"
     r"\bno\s+(?:owner|requir|mandat)|"
     r"\bowner\s+(?:(?:has|had|did|does)\s+(?:not|never)|never|cannot|\w+n['’]t)\s+(?:\w+\s+)?"
     r"(?:requir|mandat|ask|decid|want|sa(?:y|id)|cho[os]|pick|instruct|approv|rul|confirm)",
     re.I,
 )
-# A denial of one id, up to that id. Other ids in the sentence still count. In "decided
+# A denial of one id, up to that id. Other ids in the clause still count. In "decided
 # not to batch (dec_...)" the id is the source of a claimed decision, not what is denied.
 _DENIED = re.compile(
     r"(?:(?:n['’]t|\bcannot)\s+(?:\w+\s+)?|\bnothing\b[^.;,]{0,40}\b)(?:requir|mandat)"
@@ -55,11 +56,18 @@ _REFERENCE = re.compile(
 )
 # Ids that a reference word introduces: "replaces dec_...", "see dec_... and dec_...".
 _REFERRED = re.compile(
-    r"\b(?:(?P<see>see)|related|background|context|supersed\w*|replac\w*|compar\w*)\b[\s:]*"
+    r"\b(?:(?P<see>see)|related|background|context|supersed\w*|replac\w*|compar(?:e[sd]?|ing))\b[\s:]*"
     r"(?:(?:also|to|with|by|in|the|decisions?|records?)\s+)*"
     + _ID
-    + r"(?:[`*_\])]*(?:\s*,\s*|\s+)(?:(?:and|or|with|by|to)\s+)?"
-    r"(?:(?:also|the|decisions?|records?)\s+)*" + _ID + ")*",
+    + r"(?:[`*_\])]*(?:\s*,\s*|\s+)(?:(?:and|or|with|by|to)\s+"
+    r"(?:(?:also|the|decisions?|records?)\s+)*)?" + _ID + ")*",
+    re.I,
+)
+# Where a clause with its own claim starts, so a denial before it does not reach it:
+# "we don't require a freeze | and the owner requires snapshots (dec_...)".
+_CLAUSE = re.compile(
+    r"(?=(?:[;:,]|\b(?:and|but|because|as|since|until|unless|while|whereas|although|however)\b)"
+    r"(?:(?!\b(?:dec|reg)_)[^.;:,]){0,80}?\b(?:owner|requir|mandat|must|shall))",
     re.I,
 )
 _SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z`\"*_])")
@@ -93,17 +101,22 @@ def _without_references(sentence: str) -> str:
     )
 
 
+def _claims(sentence: str) -> str:
+    """The sentence without its plain references and without what it denies."""
+    clauses = _CLAUSE.split(_without_references(sentence))
+    return "".join(_DENIED.sub("", part) for part in clauses if not _DISCLAIMED.search(part))
+
+
 def cited(text: str) -> dict[str, str]:
     """Each id cited as a requirement, with the first sentence that does so."""
     found: dict[str, str] = {}
     for under_heading, block in _blocks(text):
         for sentence in _SENTENCE.split(block):
-            claim = _DENIED.sub("", _without_references(sentence))
-            ids = _CITATION.findall(claim)
-            if not ids or _DISCLAIMED.search(sentence):
+            if not _CITATION.search(sentence) or _AGENTS.search(sentence):
                 continue
-            if _ASSERTED.search(claim) or (under_heading and not _REFERENCE.search(sentence)):
-                for object_id in ids:
+            claims = _claims(sentence)
+            if _ASSERTED.search(claims) or (under_heading and not _REFERENCE.search(sentence)):
+                for object_id in _CITATION.findall(claims):
                     found.setdefault(object_id, sentence[:_MAX_CLAUSE])
     return found
 
