@@ -183,12 +183,16 @@ def _written(payload: Payload, cwd: str) -> list[str]:
                 if time.time() - Path(path).expanduser().stat().st_mtime < _RECENT_SECONDS:
                     paths.append(path)
     elif payload.client == "kory" and re.match(r"memory__(?!retrieve|remove)", payload.tool):
-        # The memory tool of the kory CLI picks the file itself: the one that changed last.
-        changed = []
-        for file in (f for folder in _kory_folders(base) for f in folder.glob("*.txt")):
-            with contextlib.suppress(OSError):
-                changed.append((file.stat().st_mtime, str(file)))
-        paths += [path for at, path in sorted(changed)[-1:] if time.time() - at < 60]
+        # The memory tool of the kory CLI picks the file itself: the last to change in its folder.
+        # The call does not say which folder. A time in the future is not from this call.
+        for folder in _kory_folders(base):
+            changed = {}
+            for file in folder.glob("*.txt"):
+                with contextlib.suppress(OSError):
+                    at = file.stat().st_mtime
+                    if 0 <= time.time() - at < 60:
+                        changed[str(file)] = at
+            paths += [path for path, at in changed.items() if at == max(changed.values())]
     found = (memory_path(path, base) for path in paths)
     return list(dict.fromkeys(path for path in found if path and os.path.isfile(path)))
 

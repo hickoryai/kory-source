@@ -679,21 +679,30 @@ def test_one_command_can_write_a_memory_and_save(installed, tmp_path, name, stor
     assert bool(session.stop("Done.")) is held
 
 
-def test_the_kory_memory_tool_wrote_only_the_newest_file(installed, tmp_path):
+def test_the_kory_memory_tool_wrote_only_the_newest_file_of_a_folder(installed, tmp_path):
     session = Session("kory", installed, tmp_path / "home")
-    folder = session.home / ".config/kory/memory"
-    folder.mkdir(parents=True)
-    for name, age in (("older.txt", 20), ("newer.txt", 5)):
-        (folder / name).write_text("rule")
-        os.utime(folder / name, (time.time() - age,) * 2)
+    now = time.time()
+    for name, age in (
+        ("kory/memory/older.txt", 20),
+        ("kory/memory/newer.txt", 5),
+        ("kory/memory/same-time.txt", 5),
+        ("kory/memory/future.txt", -3600),
+        ("goose/memory/goose.txt", 2),
+    ):
+        file = session.home / ".config" / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("rule")
+        os.utime(file, (now - age,) * 2)
     session.prompt()
     session.fire("PostToolUse", tool_name="memory__retrieve_memories", tool_input={})
     assert session.stop("Done.") is None
     session.prompt()
     session.fire("PostToolUse", tool_name="memory__store", tool_input={"category": "newer"})
     held = session.stop("Done.")
-    assert "newer.txt" in held
+    for name in ("newer.txt", "same-time.txt", "goose.txt"):
+        assert name in held
     assert "older.txt" not in held
+    assert "future.txt" not in held
 
 
 def test_a_shell_write_is_a_memory_too(session):
