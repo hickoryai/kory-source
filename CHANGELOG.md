@@ -18,6 +18,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **One script installs shared agent hooks and rules in a repository.**
+  `python3 scripts/install_shared_tooling.py --target <repository>` adds hooks
+  for Claude Code, Codex, Grok, Antigravity (`agy`) and the kory CLI, and one
+  marked section in `AGENTS.md`. A turn is held once when an agent saved a
+  memory file with no decision record, or says a rule is saved when no
+  `put_decision` call succeeded. A guard stops edits to the installed files and
+  reports missing or old ones when a session starts. A repository's own
+  settings and rules are kept, and a second run changes nothing. See
+  `docs/shared-tooling.md`.
 - **Every Jev call is recorded, with what it changed.** Kory Source keeps each
   call's outcome, latency and counts, the word-match ids, the ids only Jev
   added, and how each judged conflict candidate was found. A search that Jev

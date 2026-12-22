@@ -1,0 +1,19 @@
+{
+  "copy": [
+    ".agents/hooks/kory-source/files.json",
+    ".agents/hooks/kory-source/guard.py",
+    ".agents/hooks/kory-source/hook.py",
+    ".agents/hooks/kory-source/install_state.py",
+    ".agents/hooks/kory-source/payload.py",
+    ".agents/hooks/kory-source/saved_rules.py",
+    ".agents/hooks/kory-source/shell_commands.py",
+    ".agents/plugins/kory-source/hooks/hooks.json",
+    ".agents/plugins/kory-source/plugin.json"
+  ],
+  "merge": {
+    ".agents/hooks.json": "named-hooks",
+    ".claude/settings.json": "hooks",
+    ".codex/hooks.json": "hooks",
+    "AGENTS.md": "section"
+  }
+}

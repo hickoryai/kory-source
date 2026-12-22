@@ -1,0 +1,107 @@
+# Shared agent hooks and rules
+
+Kory Source keeps the hooks and rules that agent CLIs need to use it well, and
+installs them in the repositories that use it. An engineer gets them with
+`git pull`. Nothing is installed on a machine.
+
+## Install or update
+
+From an up-to-date Kory Source checkout, with Python 3.9 or later:
+
+```bash
+python3 scripts/install_shared_tooling.py --target /path/to/repository
+```
+
+Commit the result. The script
+
+- copies the files that `.agents/hooks/kory-source/files.json` lists, and no
+  other file;
+- in settings files and `AGENTS.md`, changes only the Kory Source entries and
+  the one marked section;
+- changes nothing on a second run;
+- writes nothing at all if a settings file is not valid JSON, a path is ignored
+  by git, or a folder link leads out of the repository.
+
+This repository holds the originals, at the paths they are installed to. There
+is no second copy, so the script changes nothing here. CI checks that.
+
+To share another file, add its path to `copy` in `files.json`. A path may be a
+relative link to a listed file or its folder.
+
+## What is installed
+
+| Path | Read by |
+|---|---|
+| `.agents/hooks/kory-source/` | every client, through its settings file |
+| `.claude/settings.json` | Claude Code, and Grok through its Claude Code support |
+| `.codex/hooks.json` | Codex |
+| `.agents/hooks.json` | Antigravity (`agy`) |
+| `.agents/plugins/kory-source/` | the kory CLI |
+| `AGENTS.md`, one marked section | every client |
+
+`.agents/hooks/kory-source/installed.json` exists only in a repository the
+script installed into. It holds the hash of everything installed.
+
+## Saved-rule check
+
+When a turn ends, it is held once if
+
+- this session wrote an agent memory file and no `put_decision` call recorded
+  it, or
+- the reply says that a rule is saved, and no `put_decision` call succeeded in
+  that turn.
+
+A memory is never blocked, changed or deleted. After the hold the agent calls
+`put_decision`. If that fails, it says so in one line and the turn ends. There
+is no second hold, so an outage cannot trap a session.
+
+A decision that covers a memory file names it in its body, on a line
+`Memory file: <file name>`.
+
+The check reads the reply with English patterns. It can miss an unusual wording,
+and it can hold a turn that made no such claim. That costs one extra reply. It
+sees memory files that an agent's tool call wrote, not notes a CLI saves by
+itself in the background.
+
+In a shell command it sees redirects, common file commands, and paths named to an
+interpreter such as `python3` or `node`. A memory written inside a script file that
+the command runs directly, such as `./save.sh`, is not seen.
+
+Session state is kept in `~/.local/state/kory-source-hooks/`. It holds file
+paths, hashes and times, never memory or reply text.
+
+## Guard
+
+In an installed repository, an agent cannot edit or delete the installed files,
+or the Kory Source part of a settings file or `AGENTS.md`. The rest of those
+files stays open. In this repository every edit is allowed.
+
+The guard reads edit tools, patches and these shell commands: output
+redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
+`ln`, `rsync`, `tee`, `truncate`, `dd`, `chmod`, `find` with `-delete` or an
+`-exec` of a remover, in-place `sed`, `perl` and `ruby`, `git rm` and `git mv`.
+It follows `cd`, simple variables, `sudo` and `env` style wrappers, and
+`bash -c`.
+
+It does not catch
+
+- a script or program that writes files itself, such as `python3 -c`, `node`,
+  `ed`, `patch` or `git apply`;
+- `git checkout`, `git restore`, `git reset` and `git stash`, which move between
+  committed versions;
+- a folder copied over an installed one with `rsync`, or a command that hides
+  the path, such as `xargs rm` with names from a pipe.
+
+When a session starts, the hook compares the installed files with
+`installed.json` and reports any that are missing or differ. It makes no network
+call, so it cannot tell that Kory Source has a newer version.
+
+## Trust
+
+Some clients run a repository's hooks only after the person trusts them:
+
+- **Codex**: trust the project, then approve its hooks.
+- **Grok**: run `/hooks-trust`, or start it with `--trust`.
+
+Until then those hooks do not run, and nothing reports it. Any error inside a
+hook lets the agent go on.

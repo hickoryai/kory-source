@@ -73,3 +73,23 @@ failed check or a failed build withdraws it, and the release waits for a new
 approval. It covers no other tag, no later refresh and no change of package
 visibility. Record the instruction on the release pull request. The script
 never tags and never publishes.
+
+<!-- kory-source:begin -->
+# Kory Source rules
+
+Kory Source installs this section and the hooks that go with it. Change them in
+the Kory Source repository, not here.
+
+- When a person states a rule, preference or decision that should outlast this
+  chat, record it with the Kory Source `put_decision` tool. An agent memory file
+  is not a record: it stays on one machine.
+- Pass the person's exact words as `quote` only if they said them in this chat.
+  Otherwise leave `quote` out, so the record stays the agent's own.
+- If you also save a memory file, put `Memory file: <file name>` on its own line
+  of the decision's body.
+- Say that a rule is saved only after `put_decision` succeeds. If it fails or is
+  not available, keep the memory file and say in one plain line that the Kory
+  Source save failed.
+- Do not edit or delete the installed files. If a session starts with a report
+  that they are missing or old, tell the person.
+<!-- kory-source:end -->
