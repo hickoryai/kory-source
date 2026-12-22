@@ -48,15 +48,16 @@ def _start_report(root: Path, client: str) -> str:
 
     parts = []
     problems = state.problems(root)
-    twice = [problem for problem in problems if problem.endswith(state.TWICE)]
-    if twice:
+    by_hand = [problem for problem in problems if state.BY_HAND in problem]
+    if by_hand:
         parts.append(
-            "A client may use a changed Kory Source server here:\n"
-            + "\n".join(f"- {problem}" for problem in twice)
-            + "\nThe installer cannot repair this. Delete the extra definition or keys, keep the "
-            "marked block, and tell the person."
+            "Kory Source cannot use its entries in these files, and its installer cannot repair "
+            "them:\n"
+            + "\n".join(f"- {problem}" for problem in by_hand)
+            + "\nRepair what is named here and keep the Kory Source entries as they are. Delete an "
+            "extra definition or extra keys. Tell the person."
         )
-    if found := [problem for problem in problems if problem not in twice]:
+    if found := [problem for problem in problems if problem not in by_hand]:
         parts.append(
             "The shared Kory Source files in this repository are missing or old:\n"
             + "\n".join(f"- {problem}" for problem in found)

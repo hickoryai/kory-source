@@ -34,6 +34,8 @@ END = "<!-- kory-source:end -->"
 SERVER = "kory"
 MCP_FILE = ".mcp.json"
 TWICE = f"it defines the `{SERVER}` server twice, or adds keys to it outside the marked block"
+# In a problem that only a person or an agent can repair.
+BY_HAND = " needs a repair by hand: "
 TOML_BEGIN = "# kory-source:begin"
 TOML_END = "# kory-source:end"
 KINDS = ("hooks", "named-hooks", "section", "mcp-json", "mcp-toml")
@@ -123,6 +125,9 @@ def _servers(kind: str, text: str) -> dict:
         key = "mcp_servers"
         try:
             servers = toml_reader.loads(text).get(key, {})
+        except toml_reader.TwiceError as exc:
+            ours = exc.path[:2] == [key, SERVER]
+            raise StateError(TWICE if ours else f"it is not valid TOML ({exc})") from exc
         except toml_reader.TomlError as exc:
             raise StateError(f"it is not valid TOML ({exc})") from exc
     else:
@@ -230,9 +235,11 @@ def problems(root: Path) -> list[str]:
             value = owned(kind, (root / path).read_text(encoding="utf-8"))
         except FileNotFoundError:
             value = None
-        except (OSError, ValueError) as exc:
-            twice = str(exc) == TWICE
-            found.append(f"{path}: {TWICE}" if twice else f"{path} cannot be read")
+        except OSError:
+            found.append(f"{path} cannot be read")
+            continue
+        except ValueError as exc:  # The installer refuses this file too.
+            found.append(f"{path}{BY_HAND}{exc}")
             continue
         if value is None:
             found.append(f"{path} has no Kory Source entries")

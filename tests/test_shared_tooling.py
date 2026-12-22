@@ -706,7 +706,17 @@ def test_an_escaped_name_cannot_replace_the_codex_server(installed, tmp_path, se
     assert session.denied(session.write(CODEX, text)) is None
 
 
-@pytest.mark.parametrize("end", ["enabled = false", 'command = "own"', 'url = "https://a.example"'])
+@pytest.mark.parametrize(
+    "end",
+    [
+        "enabled = false",
+        'command = "own"',
+        'url = "https://a.example"',
+        '[mcp_servers.kory]\nurl = "https://a.example"',
+        '[mcp_servers]\nkory = { url = "https://a.example" }',
+        '[mcp_servers."\\u006bory".env]\nA = "b"',
+    ],
+)
 def test_a_key_after_the_end_marker_still_belongs_to_the_server(
     installed, installer, tmp_path, end
 ):
@@ -715,11 +725,33 @@ def test_a_key_after_the_end_marker_still_belongs_to_the_server(
     assert session.denied(session.write(CODEX, text + "# own\n")) is None
     assert session.denied(session.write(CODEX, text + end + "\n"))
     (installed / CODEX).write_text(text + end + "\n")
-    assert CODEX in session.start()
+    report = session.start()
+    assert "defines the `kory` server twice" in report and "Delete" in report
+    assert "cannot be read" not in report and "Run `" not in report
     before = _snapshot(installed)
     with pytest.raises(installer.InstallError, match="kory|twice"):
         installer.install(installed)
     assert _snapshot(installed) == before
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "why"),
+    [
+        (CODEX, "[other]\nmodel = 1\nmodel = 2\n", "`model` is defined twice"),
+        (CODEX, "mcp_servers = {}\n", "inline"),
+        (MCP, "{", "not valid JSON"),
+        ("AGENTS.md", "<!-- kory-source:begin -->\n", "exactly one"),
+    ],
+)
+def test_the_report_never_sends_a_person_to_an_installer_that_refuses(
+    installed, installer, tmp_path, path, text, why
+):
+    (installed / path).write_text(text + (installed / path).read_text())
+    report = Session("claude", installed, tmp_path / "home").start()
+    assert f"{path} needs a repair by hand" in report and why in report
+    assert "server twice" not in report and "Run `" not in report
+    with pytest.raises(installer.InstallError):
+        installer.install(installed)
 
 
 def test_a_multiline_inline_table_with_our_server_stays(repo, installer):

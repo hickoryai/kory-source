@@ -37,6 +37,12 @@ class TomlError(ValueError):
     """The text is not TOML."""
 
 
+class TwiceError(TomlError):
+    """The key at ``path`` is defined twice."""
+
+    path: list[str] = []
+
+
 def _unescape(found: re.Match) -> str:
     short, long, line_break, plain = found.groups()
     if line_break:
@@ -56,6 +62,7 @@ class _Reader:
         self.text = text.replace("\r\n", "\n")
         self.at = 0
         self.root: dict = {}
+        self.path: list[str] = []  # Of the table that is being read.
         # By ``id``, which is safe because every table stays in the tree.
         self.closed: set[int] = set()  # Inline tables and arrays. Nothing can be added.
         self.headed: set[int] = set()  # Tables that a header or a dotted key made.
@@ -63,6 +70,11 @@ class _Reader:
 
     def fail(self, why: str) -> TomlError:
         return TomlError(f"line {self.text.count(chr(10), 0, self.at) + 1}: {why}")
+
+    def twice(self, path: list[str]) -> TwiceError:
+        error = TwiceError(str(self.fail(f"`{path[-1]}` is defined twice")))
+        error.path = path
+        return error
 
     def skip(self, pattern: re.Pattern) -> None:
         if found := pattern.match(self.text, self.at):
@@ -114,7 +126,8 @@ class _Reader:
         many = self.take("[[")
         if not many:
             self.need("[")
-        *parents, last = self.keys()
+        self.path = self.keys()
+        *parents, last = self.path
         self.need("]]" if many else "]")
         table = self.root
         for key in parents:
@@ -124,30 +137,33 @@ class _Reader:
             if not tables and isinstance(tables, list) and id(tables) not in self.closed:
                 self.lists.add(id(tables))
             if id(tables) not in self.lists:
-                raise self.fail(f"`{last}` is defined twice")
+                raise self.twice(self.path)
             tables.append({})
             return tables[-1]
         if id(table.get(last)) in self.lists:
-            raise self.fail(f"`{last}` is defined twice")
+            raise self.twice(self.path)
         table = self.child(table, last)
         if id(table) in self.headed:
-            raise self.fail(f"`{last}` is defined twice")
+            raise self.twice(self.path)
         self.headed.add(id(table))
         return table
 
     def pair(self, table: dict, depth: int) -> None:
-        *parents, last = self.keys()
+        outer, keys = self.path, self.keys()
+        *parents, last = keys
         self.need("=")
         made = []
-        for key in parents:
+        for at, key in enumerate(parents, 1):
             new = key not in table
             if id(table.get(key)) in self.lists or (not new and id(table[key]) in self.headed):
-                raise self.fail(f"`{key}` is defined twice")
+                raise self.twice(outer + keys[:at])
             table = self.child(table, key)
             made.append(table)
+        self.path = outer + keys
         if last in table:
-            raise self.fail(f"`{last}` is defined twice")
+            raise self.twice(self.path)
         table[last] = self.value(depth)
+        self.path = outer
         self.dotted.extend(made)
 
     def value(self, depth: int) -> object:
