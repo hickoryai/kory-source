@@ -115,6 +115,8 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # Helper scripts use print() as their primary output mechanism.
 "scripts/**" = ["T20"]
+# Hooks answer the agent CLI on stdout and stderr.
+".agents/hooks/**" = ["T20"]
 # Tests routinely have unused vars (fixtures, intentional throwaways), and
 # eval scripts intentionally print results to stdout.
 "tests/**" = ["F841", "B007", "T20"]

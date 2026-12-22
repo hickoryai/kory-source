@@ -65,6 +65,34 @@ jobs:
       - name: Test
         run: uv run pytest tests/ -v --ignore=tests/evals --ignore=tests/test_integration.py
 
+  # This repository holds the originals of the shared hooks and rules, at the
+  # paths they are installed to. Installing them here must change nothing.
+  shared-tooling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # The oldest Python the hooks support: the python3 of a stock macOS.
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Install into this repository
+        run: |
+          uv run --no-project --python 3.9 scripts/install_shared_tooling.py --target .
+          changed="$(git status --porcelain --untracked-files=all)"
+          test -z "$changed" || { echo "$changed"; git diff; exit 1; }
+
+      - name: Install twice into an empty repository, then run a hook
+        run: |
+          git init -q "$RUNNER_TEMP/target"
+          run="uv run --no-project --python 3.9"
+          $run scripts/install_shared_tooling.py --target "$RUNNER_TEMP/target"
+          $run scripts/install_shared_tooling.py --target "$RUNNER_TEMP/target" | grep -x "Nothing to change."
+          cd "$RUNNER_TEMP/target"
+          echo '{"session_id": "ci", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "rm -rf .agents"}}' > "$RUNNER_TEMP/call.json"
+          code=0
+          $run .agents/hooks/kory-source/hook.py PreToolUse < "$RUNNER_TEMP/call.json" || code=$?
+          test "$code" = 2
+
   # The same suite against MySQL. Store tests parametrized over servers run
   # their MySQL case here; the Postgres cases run in the job above.
   python-mysql:

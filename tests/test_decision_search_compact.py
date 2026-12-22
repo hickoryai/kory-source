@@ -11,6 +11,7 @@ import pytest
 
 from mira.registry import Actor, compact_results, search_rank, set_registry
 from mira.registry.db import READER_POOL_SIZE, RegistryDB
+from mira.registry.model import LIVE_STATUSES
 from mira.registry.service import Registry
 from tests import decision_search_corpus as corpus
 from tests import registry_policy as rp
@@ -504,7 +505,7 @@ def test_jev_promotes_public_paraphrase_and_restores_original_page(
     args = {"query": "Can I flatten vendor changes?", "limit": 1}
     original = ok(client, "search_decisions", args)
     assert not calls and not original["items"]
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     found = ok(client, "search_decisions", args)
     assert found["items"][0]["id"] == ids["merge"]
     assert found["items"][0]["url"] == f"{DASHBOARD}/decisions/{ids['merge']}"
@@ -512,7 +513,7 @@ def test_jev_promotes_public_paraphrase_and_restores_original_page(
     assert "Upstream merges use a merge commit" not in str(calls)
     assert calls[0]["state"] == args["query"]
     assert len(calls[0]["questions"]) <= jev.POOL_SIZE
-    jev.save("")
+    monkeypatch.setattr(jev, "key", lambda: "")
     assert ok(client, "search_decisions", args) == original
     assert len(calls) == 1
 
@@ -541,7 +542,7 @@ def test_jev_failure_retains_search_and_review(reg, client, monkeypatch, tmp_pat
         return httpx.Response(status, request=httpx.Request("POST", url), json={"answers": bad})
 
     monkeypatch.setattr(jev, "_post", post)
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     assert ok(client, "search_decisions", args) == original
     assert reg.conflict_candidates(obj, None) == baseline
     assert len(calls) == 2
@@ -564,17 +565,124 @@ def _jev_scores(calls, promote: str):
     return post
 
 
-def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(
-    reg, client, monkeypatch, tmp_path
-):
+INTENT = "I am about to squash vendor changes, not merge them, to keep the log short."
+
+
+@pytest.mark.parametrize("name", ["search_decisions", "get_live_decisions"])
+@pytest.mark.parametrize("state", ["off", "unreachable"])
+@pytest.mark.parametrize("intent", [INTENT, "every audit passes", "x" * 5000, "", None, 7])
+def test_intent_changes_nothing_without_jev(reg, client, monkeypatch, name, state, intent):
+    import httpx
+
+    from mira.registry import jev
+
+    ids = corpus.seed(reg, fillers=0)
+    searches: list[dict] = [
+        {"query": "merge upstream commit", "limit": 1},
+        {"query": "Can I flatten vendor changes?"},
+        {"limit": 2},
+        {"query": "merge", "work": True},
+    ]
+    if name == "get_live_decisions":
+        searches.append({"ids": [ids["merge"]]})
+    today = [ok(client, name, args) for args in searches]
+    cursor = today[0]["next_cursor"]
+    assert cursor
+    later = ok(client, name, {**searches[0], "cursor": cursor})
+    calls = []
+
+    def down(url, **kwargs):
+        calls.append(url)
+        raise httpx.ConnectError("example")
+
+    monkeypatch.setattr(jev, "_post", down)
+    if state == "unreachable":
+        monkeypatch.setattr(jev, "key", lambda: "example")
+    # The same answers, cursors included, with and without the intent.
+    assert [ok(client, name, args) for args in searches] == today
+    assert [ok(client, name, {**args, "intent": intent}) for args in searches] == today
+    assert ok(client, name, {**searches[0], "cursor": cursor, "intent": intent}) == later
+    assert bool(calls) == (state == "unreachable")
+
+
+@pytest.mark.parametrize("name", ["search_decisions", "get_live_decisions"])
+def test_jev_scores_the_intent_and_word_search_never_reads_it(reg, client, monkeypatch, name):
+    from mira.registry import jev
+
+    corpus.seed(reg, fillers=0)
+    calls: list = []
+    monkeypatch.setattr(jev, "_post", _jev_scores(calls, "every audit passes"))
+    read: list[str] = []
+    terms = search_rank.query_terms
+    monkeypatch.setattr(search_rank, "query_terms", lambda q: read.append(q) or terms(q))
+    monkeypatch.setattr(jev, "key", lambda: "example")
+    args = {"query": "merge upstream commit", "limit": 1}
+
+    plain = ok(client, name, args)
+    assert calls[-1]["state"] == args["query"]
+    first = ok(client, name, {**args, "intent": f"  {INTENT} "})
+    assert calls[-1]["state"] == INTENT
+    # Same scores, so the same page and cursor: the intent is in neither hash.
+    assert first == plain and first["next_cursor"]
+    assert calls[-1]["questions"] == calls[0]["questions"]
+
+    ok(client, name, {**args, "intent": "y" * 5000})
+    assert calls[-1]["state"] == "y" * jev.MAX_STATE
+    for unusable in ("", "   ", None, 7, [INTENT]):
+        ok(client, name, {**args, "intent": unusable})
+        assert calls[-1]["state"] == args["query"]
+
+    # A later page is never rescored, with or without the intent.
+    scored = len(calls)
+    paged = {**args, "cursor": first["next_cursor"]}
+    assert ok(client, name, paged) == ok(client, name, {**paged, "intent": INTENT})
+    # An intent alone is not a word query.
+    ok(client, name, {"intent": INTENT})
+    assert len(calls) == scored
+    assert read and not any("squash" in q or "yyy" in q for q in read)
+
+
+def test_a_search_without_intent_keeps_its_filters_hash(reg):
+    import hashlib
+
+    from mira.registry import mcp
+    from mira.registry.wording import viewer_for_actor
+
+    corpus.seed(reg, fillers=0)
+    actor = Actor(kind="human", sub="reader@example.com")
+    # The hash as it was before intent existed. A cursor already handed out must still match.
+    filters = {
+        **dict.fromkeys(("concept", "repo", "path", "symbol", "tickets", "session")),
+        "query": "commit merge upstream",
+        "statuses": sorted(LIVE_STATUSES),
+    }
+    parts = [False, actor.kind, actor.sub, sorted(viewer_for_actor(actor).identities), filters]
+    before = hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+    args = {"query": "merge upstream commit"}
+    for sent in (args, {**args, "intent": INTENT}):
+        with reg.decision_search_reader(time.monotonic() + 30) as reader:
+            page = mcp._decision_search(reader, sent, actor, None, grouped=False, picks=[])
+        assert page.filters_hash == before
+
+
+def test_both_search_tools_declare_intent():
+    from mira.registry import jev, mcp
+
+    tools = {t["name"]: t["inputSchema"] for t in mcp.TOOLS}
+    for name in ("search_decisions", "get_live_decisions"):
+        assert tools[name]["properties"]["intent"]["maxLength"] == jev.MAX_STATE == 2000
+        assert "intent" not in tools[name]["required"]
+
+
+@pytest.mark.usefixtures("jev_wrapping_secret")
+def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(reg, client, monkeypatch):
     import base64
     from threading import BoundedSemaphore
 
     import httpx
 
-    from mira.registry import jev, mcp
+    from mira.registry import jev, jev_settings, mcp
 
-    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
     ids = corpus.seed(reg, fillers=0)
     args = {"query": "merge upstream commit", "limit": 1}
     lexical = ok(client, "search_decisions", args)
@@ -588,7 +696,16 @@ def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(
         return _jev_scores(calls, "every audit passes")(url, **kwargs)
 
     monkeypatch.setattr(jev, "_post", score)
-    jev.save("example")
+    settings = jev_settings.Settings()
+    settings.save(reg.db, "example", None)
+    monkeypatch.setattr(jev_settings, "settings", settings)
+    run = RegistryDB._run
+
+    def no_settings_queries(db, sql, params):
+        assert "registry_jev_settings" not in sql
+        return run(db, sql, params)
+
+    monkeypatch.setattr(RegistryDB, "_run", no_settings_queries)
     first = ok(client, "search_decisions", args)
     # A promoted record cannot push the best word match off the first page.
     assert first["items"][0]["id"] == lexical["items"][0]["id"]
@@ -621,7 +738,7 @@ def test_a_cursor_cannot_promote_a_record_outside_the_pool(reg, client, monkeypa
     corpus.seed(reg, fillers=0)
     calls: list = []
     monkeypatch.setattr(jev, "_post", _jev_scores(calls, "every audit passes"))
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     args = {"query": "merge upstream commit", "limit": 1}
     first = ok(client, "search_decisions", args)
     payload = json.loads(base64.urlsafe_b64decode(first["next_cursor"]))
@@ -651,7 +768,7 @@ def test_a_promoted_cursor_survives_unrelated_writes(reg, client, monkeypatch, t
     ids = corpus.seed(reg, fillers=0)
     calls: list = []
     monkeypatch.setattr(jev, "_post", _jev_scores(calls, "every audit passes"))
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     args = {"query": "merge upstream commit", "limit": 1}
     first = ok(client, "search_decisions", args)
     # Push the promoted record out of the top of the scored pool.

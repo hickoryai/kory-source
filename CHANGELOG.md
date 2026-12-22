@@ -6,15 +6,34 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Jev settings survive restarts and releases.** The registry database stores
+  the key as authenticated ciphertext. Only a service with the configured
+  webhook secret can decrypt it. Replicas pick up changes every 15 seconds.
+  If the wrapping secret changes or the stored key fails authentication, Jev
+  turns off and Settings prompts the admin to enter the key again. Startup
+  can import an existing local key file. Deployments that used ephemeral
+  storage need an admin to enter their key once after the upgrade.
+
 ### Added
 
 - **The ticket and plan check reports work the owner did not ask for.**
   `check_text_decisions` returns such an addition with relation `unrequested`,
-  quoting the added text and the closest owner request. A new `scope` field says
-  whether that comparison ran. It runs only when the signed session evidence
-  carries `events_complete: true`, so a partial message list never makes
-  requested work look unrequested. Only the person who typed the messages can
-  read a job that holds them. No migration. See `docs/source-questions.md`.
+  quoting the added text and the closest owner record. A new `scope` field says
+  whether that comparison ran. The check now reads every live record of the
+  owner that the caller may read, from any session, so it works in a new session
+  and needs no message from the conversation. With no owner record it answers
+  `not_run` instead of `ran`. No migration. See `docs/source-questions.md`.
+- **One script installs shared agent hooks and rules in a repository.**
+  `python3 scripts/install_shared_tooling.py --target <repository>` adds hooks
+  for Claude Code, Codex, Grok, Antigravity (`agy`) and the kory CLI, and one
+  marked section in `AGENTS.md`. A turn is held once when an agent saved a
+  memory file with no decision record, or says a rule is saved when no
+  `put_decision` call succeeded. A guard stops edits to the installed files and
+  reports missing or old ones when a session starts. A repository's own
+  settings and rules are kept, and a second run changes nothing. See
+  `docs/shared-tooling.md`.
 - **Every Jev call is recorded, with what it changed.** Kory Source keeps each
   call's outcome, latency and counts, the word-match ids, the ids only Jev
   added, and how each judged conflict candidate was found. A search that Jev
@@ -33,6 +52,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   two creates race, and refuses an `id` and `ticket` that name different work.
   `link_work` no longer names a parent the caller may not see. See
   `docs/mcp-standalone.md`.
+- **Decision searches accept an `intent` sentence.** `search_decisions` and
+  `get_live_decisions` take an optional `intent` (up to 2,000 characters). When
+  Jev screening is on, Jev scores decisions against it instead of the query.
+  Word matches, filters and cursors never read it, and with Jev off it is
+  ignored.
 - **The Decisions page shows which job each decision serves.** Where a map is
   imported, the page gains a Job column, "On a job" and "Not on a job yet"
   tiles, a Job filter, and a "Where it sits on the map" block on the panel

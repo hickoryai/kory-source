@@ -137,6 +137,14 @@ _DECISION_FILTERS = {
     "session": {"type": "string", "description": "Records from this session only."},
     "detail": _DETAIL,
 }
+_INTENT = {
+    "type": "string",
+    "maxLength": jev.MAX_STATE,
+    "description": "Optional. One sentence on what you are about to do and why, in plain "
+    'words, keeping words such as "not". Only the optional semantic screening of a query '
+    "reads it, in place of the query. It never changes the word matches; keep query to "
+    "keywords.",
+}
 _FOLLOW_CURSOR = (
     "has_more=true means this page is not the full result. Call again with next_cursor "
     "as cursor and the same search filters until has_more is false. A page can be "
@@ -309,6 +317,7 @@ TOOLS = [
         "get_live_decisions ids.",
         {
             "query": _STR,
+            "intent": _INTENT,
             "concept": _STR,
             "repo": _STR,
             "path": _STR,
@@ -334,6 +343,7 @@ TOOLS = [
         {
             "ids": _STRS,
             "query": _STR,
+            "intent": _INTENT,
             "concept": _STR,
             "repo": _STR,
             "path": _STR,
@@ -818,6 +828,18 @@ async def _bounded_read(
         raise timeout() from exc
 
 
+def _jev_state(args: dict) -> str:
+    """What Jev scores decisions against: the caller's intent, else its query.
+
+    Only Jev reads the intent. It stays out of the word search and the filters
+    hash, so an unusable one is ignored rather than refused.
+    """
+    intent = args.get("intent")
+    if isinstance(intent, str) and intent.strip():
+        return intent.strip()
+    return str(args["query"])
+
+
 async def _bounded_decision_search(
     reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
 ) -> _DecisionPage:
@@ -871,7 +893,7 @@ async def _bounded_decision_search(
         budget = min(jev.SEARCH_SECONDS, deadline - started)
         call, word_ids = jev.Call("search"), page.word_ids
         scores = await jev.rank_async(
-            token, str(args["query"]), jev.SEARCH, page.public, budget, call
+            token, _jev_state(args), jev.SEARCH, page.public, budget, call
         )
         picks = scores[: jev.MAX_PROMOTED]
         deadline += time.monotonic() - started
@@ -964,6 +986,8 @@ async def _call_tool(
         # Sessions and messages: identity from the token, no corpus access involved.
         # Blocking database work runs off the event loop that serves the streams.
         return await asyncio.to_thread(agent_network.call_tool, name, args, actor)
+    if actor.verified_workstation:
+        raise Forbidden("this token is scoped to agent messaging")
     if name in workstations.TOOL_NAMES:
         return await asyncio.to_thread(workstations.call_tool, name, args, actor)
     if name in ticket_tools.TOOL_NAMES:
@@ -1466,6 +1490,11 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
     if "id" not in msg:
         return None  # notification
     params = msg.get("params") or {}
+    if actor.verified_workstation:
+        if claims is not None and time.time() >= claims["exp"]:
+            return _error(msg_id, -32001, "verified workstation token has expired")
+        if not isinstance(params, dict):
+            return _error(msg_id, -32602, "params must be an object")
     if method == "initialize":
         requested = params.get("protocolVersion")
         version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
@@ -1475,15 +1504,25 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": "1"},
-                "instructions": guidance.mcp_instructions(),
+                "instructions": (
+                    "Use the agent session and messaging tools with your pinned session."
+                    if actor.verified_workstation
+                    else guidance.mcp_instructions()
+                ),
             },
         )
     if method == "ping":
         return _result(msg_id, {})
     if method == "tools/list":
-        return _result(msg_id, {"tools": TOOLS})
+        tools = agent_network.VERIFIED_WORKSTATION_TOOLS if actor.verified_workstation else TOOLS
+        return _result(msg_id, {"tools": tools})
     if method == "tools/call":
         name = str(params.get("name") or "")
+        if actor.verified_workstation:
+            if name not in agent_network.TOOL_NAMES:
+                return _tool_error(msg_id, "this token is scoped to agent messaging")
+            if not isinstance(params.get("arguments", {}), dict):
+                return _error(msg_id, -32602, "arguments must be an object")
         if name not in {t["name"] for t in TOOLS}:
             return _error(msg_id, -32602, f"unknown tool {name}")
         if name in workstations.TOOL_NAMES and "repos" in (claims or {}):

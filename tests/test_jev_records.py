@@ -90,7 +90,7 @@ def test_a_search_records_both_answers_and_returns_the_promoted_ids(
     args = {"query": QUERY, "limit": 1}
     code_only = ok(client, "search_decisions", {**args, "limit": 200})
     monkeypatch.setattr(jev, "_post", _jev_scores([], PROMOTE))
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     first = ok(client, "search_decisions", args)
     assert first["jev_promoted"] == [ids["release"]]
     # Every page and every shape carries the same list.
@@ -117,7 +117,7 @@ def test_a_search_records_both_answers_and_returns_the_promoted_ids(
 def test_a_word_match_that_jev_also_flags_is_not_jev_only(reg, client, monkeypatch):  # noqa: F811
     corpus.seed(reg, fillers=0)
     monkeypatch.setattr(jev, "_post", _jev_scores([], ""))  # Flags every record.
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     promoted = ok(client, "search_decisions", {"query": QUERY})["jev_promoted"]
     ((words, only),) = rows(reg, "registry_jev_calls", "word_ids", "jev_only_ids")
     assert len(promoted) == jev.MAX_PROMOTED
@@ -130,7 +130,7 @@ def test_a_trimmed_page_keeps_the_promoted_ids(reg, client, monkeypatch):  # noq
 
     corpus.seed(reg, fillers=0)
     monkeypatch.setattr(jev, "_post", _jev_scores([], PROMOTE))
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     args = {"query": QUERY, "detail": "full", "limit": 50}
     whole = ok(client, "search_decisions", args)
     size = len(json.dumps(whole)) * 2
@@ -165,7 +165,7 @@ def test_answers_are_unchanged_with_jev_off_or_unreachable(
         before = [tool(client, name, args) for name, args in calls]
     if state != "off":
         monkeypatch.setattr(jev, "_post", _failing(state))
-        jev.save("example")
+        monkeypatch.setattr(jev, "key", lambda: "example")
     if state == "busy":
         slots = threading.BoundedSemaphore(1)
         slots.acquire()
@@ -204,7 +204,7 @@ async def test_a_write_answers_the_same_with_the_recorder_failing(monkeypatch, t
 def test_a_slow_or_full_recorder_never_delays_a_search(reg, client, monkeypatch):  # noqa: F811
     corpus.seed(reg, fillers=0)
     monkeypatch.setattr(jev, "_post", _jev_scores([], PROMOTE))
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     release = threading.Event()
     monkeypatch.setattr(jev_records, "_insert", lambda *a: release.wait(30))
     monkeypatch.setattr(jev_records, "_pending", threading.BoundedSemaphore(1))
@@ -217,11 +217,16 @@ def test_a_slow_or_full_recorder_never_delays_a_search(reg, client, monkeypatch)
         release.set()
 
 
-def test_records_hold_no_wording_query_or_caller(reg, client, monkeypatch):  # noqa: F811
+def test_records_hold_no_wording_query_intent_or_caller(reg, client, monkeypatch):  # noqa: F811
     ids = corpus.seed(reg, fillers=0)
-    monkeypatch.setattr(jev, "_post", _jev_scores([], PROMOTE))
-    jev.save("example")
+    calls: list = []
+    monkeypatch.setattr(jev, "_post", _jev_scores(calls, PROMOTE))
+    monkeypatch.setattr(jev, "key", lambda: "example")
+    intent = "I am about to squash vendor changes to keep the log short."
     ok(client, "search_decisions", {"query": QUERY})
+    for name in ("search_decisions", "get_live_decisions"):
+        ok(client, name, {"query": QUERY, "intent": intent})
+    assert [call["state"] for call in calls] == [QUERY, intent, intent]
     actor = Actor("agent", rp.READER_SUB, session="example-session")
     jev_records.read(reg, actor, [ids["merge"], "free text typed as an id"])
     jev_records.flush()
@@ -232,7 +237,16 @@ def test_records_hold_no_wording_query_or_caller(reg, client, monkeypatch):  # n
         ]
     )
     assert ids["merge"] in stored
-    for text in (QUERY, "free text", rp.READER_SUB, "example-session", "Merge upstream"):
+    assert len(rows(reg, "registry_jev_calls", "id")) == len(calls)
+    for text in (
+        QUERY,
+        intent,
+        "squash vendor",
+        "free text",
+        rp.READER_SUB,
+        "example-session",
+        "Merge upstream",
+    ):
         assert text not in stored
 
 
@@ -269,7 +283,7 @@ async def test_each_candidate_names_the_step_that_found_it(reg, monkeypatch):  #
     assert _found_by(reg, obj) == code_only
 
     monkeypatch.setattr(jev, "_post", _jev_scores([], "Lanterns"))
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     assert _found_by(reg, obj) == {**code_only, made["jev"]: "jev"}
     columns = ("mode", "outcome", "object_id", "promoted", "jev_only_ids", "word_ids")
     assert rows(reg, "registry_jev_calls", *columns) == [

@@ -50,7 +50,7 @@ from mira.registry.agent_network import (
     SessionFenced,
     get_network,
 )
-from mira.registry.auth import AuthError, is_receive_only, verify_header
+from mira.registry.auth import AuthError, is_receive_only, verify_agent_stream_header
 from mira.registry.model import Actor, RegistryError
 
 logger = logging.getLogger(__name__)
@@ -197,7 +197,7 @@ async def _handle_frame(
 @router.websocket(STREAM_PATH)
 async def agent_stream(ws: WebSocket) -> None:
     try:
-        actor, claims = verify_header(ws.headers.get("authorization", ""), allow_receive_only=True)
+        actor, claims = verify_agent_stream_header(ws.headers.get("authorization", ""))
     except AuthError:
         await ws.close(code=1008)  # refused before accept: the handshake gets 403
         return

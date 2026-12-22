@@ -12,23 +12,28 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import anyio
 import jwt
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from mira.dashboard.auth import SESSION_COOKIE, AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase
-from mira.registry import agent_network, agent_stream, mcp, set_registry
+from mira.registry import agent_network, agent_stream, auth, mcp, set_registry
 from mira.registry.agent_network import (
     SESSION_TTL_SECONDS,
     AgentNetwork,
     Notifier,
 )
 from mira.registry.auth import (
+    AGENT_MESSAGING_AUDIENCE,
+    AGENT_MESSAGING_STREAM_AUDIENCE,
     STREAM_AUDIENCE,
     AuthError,
     ReceiveOnlyToken,
@@ -1643,14 +1648,24 @@ def test_a_receive_only_token_receives_on_its_stream_idle_and_after_reconnecting
     assert [m["status"] for m in status["items"]] == ["accepted", "accepted"]
 
 
-def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(source, monkeypatch):
+@pytest.mark.parametrize("verified", [False, True])
+def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(
+    source, monkeypatch, workstation_messaging, verified
+):
     monkeypatch.setattr(agent_stream, "POLL_SECONDS", 30.0)
     monkeypatch.setattr(agent_stream, "HEARTBEAT_SECONDS", 30.0)
     source.members.add("person-a@example.com")
-    full = source.token("agent", "agent-a", owner="person-a@example.com")
-    stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
+    if verified:
+        identity = {"owner": "person-a@example.com", "session": "ro-ack"}
+        full = workstation_messaging(**identity)
+        stream_tok = workstation_messaging(aud=AGENT_MESSAGING_STREAM_AUDIENCE, **identity)
+        reg = register(source, full)
+    else:
+        full = source.token("agent", "agent-a", owner="person-a@example.com")
+        stream_tok = receive_only(source, "agent-a", owner="person-a@example.com")
+        reg = register(source, full, session_id="ro-ack")
     sender = source.token("human", "person-a@example.com")
-    reg = register(source, full, session_id="ro-ack")
+    address = reg["session_id"]
     polled = threading.Event()
     stream_poll = source.net.stream_poll
 
@@ -1661,13 +1676,13 @@ def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(source
             polled.set()
 
     monkeypatch.setattr(source.net, "stream_poll", poll_and_signal)
-    with source.stream(stream_tok, "ro-ack", reg["lease"]) as ws:
+    with source.stream(stream_tok, address, reg["lease"]) as ws:
         assert receive_within(ws, 5)["type"] == "ready"
         # The first poll found an empty inbox. The next is 30 s away and a send
         # no longer wakes the stream, so the message below stays undelivered.
         assert polled.wait(5)
         monkeypatch.setattr(source.net.notifier, "notify", lambda session_id: None)
-        unseen = source.ok(sender, "send_agent_message", to="ro-ack", body="not yet sent")
+        unseen = source.ok(sender, "send_agent_message", to=address, body="not yet sent")
         ws.send_json({"type": "ack", "message_id": unseen["id"], "outcome": "accepted"})
         refused = receive_within(ws, 5)
         assert refused["type"] == "error" and refused["message_id"] == unseen["id"]
@@ -1689,7 +1704,7 @@ def test_a_receive_only_token_acknowledges_only_what_its_stream_delivered(source
     status = source.ok(sender, "get_agent_message_status", message_ids=[unseen["id"]])
     assert status["items"][0]["status"] == "queued"
     # A new connection delivers it; then it can be acknowledged, more than once.
-    with source.stream(stream_tok, "ro-ack", reg["lease"]) as ws:
+    with source.stream(stream_tok, address, reg["lease"]) as ws:
         assert receive_within(ws, 5)["type"] == "ready"
         assert frames_until(ws, "message")["message"]["id"] == unseen["id"]
         for _ in range(2):
@@ -2404,3 +2419,494 @@ def test_a_token_pinned_to_the_successor_registers_it_and_never_loads_the_old_ad
     assert (after["lease_sha256"], after["epoch"]) == (before["lease_sha256"], before["epoch"])
     assert source.net._get_session(old)["moved_to"] == successor
     assert _live_rows(source, "agent-a") == [successor]
+
+
+# ── Verified shared workstation messaging ────────────────────────────
+
+
+@pytest.fixture(scope="module")
+def messaging_gateway_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture
+def workstation_messaging(source, monkeypatch, messaging_gateway_key):
+    public = messaging_gateway_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    monkeypatch.setenv("REGISTRY_JWT_PUBLIC_KEY", public.decode())
+
+    def issue(*, omit=(), alg="RS256", **overrides):
+        issued = int(time.time())
+        claims = {
+            "aud": AGENT_MESSAGING_AUDIENCE,
+            "kind": "agent",
+            "model": "example-model",
+            "sub": "example-machine",
+            "owner": "shared@example.com",
+            "session": "shared-session",
+            "verified_workstation": True,
+            "iat": issued,
+            "exp": issued + 300,
+            **overrides,
+        }
+        for key in omit:
+            claims.pop(key)
+        key = messaging_gateway_key if alg == "RS256" else source.secret
+        return jwt.encode(claims, key, algorithm=alg)
+
+    return issue
+
+
+def test_verified_workstation_messages_both_ways_while_idle_and_after_reconnect(
+    source, workstation_messaging
+):
+    machine = workstation_messaging()
+    peer = source.token("agent", "example-peer", owner="shared@example.com")
+    mailbox = register(source, machine)
+    peer_box = register(source, peer, session_id="peer-session")
+    assert "shared@example.com" not in source.members
+
+    for body in ("while idle", "after reconnect"):
+        token = workstation_messaging(aud=AGENT_MESSAGING_STREAM_AUDIENCE)
+        with source.stream(token, mailbox["session_id"], mailbox["lease"]) as ws:
+            assert frames_until(ws, "ready")["epoch"] == mailbox["epoch"]
+            incoming = source.ok(peer, "send_agent_message", to=mailbox["session_id"], body=body)
+            assert frames_until(ws, "message")["message"]["id"] == incoming["id"]
+            ws.send_json({"type": "ack", "message_id": incoming["id"]})
+            assert frames_until(ws, "ack_result")["message"]["status"] == "accepted"
+
+    outgoing = source.ok(machine, "send_agent_message", to=peer_box["session_id"], body="reply")
+    seen = source.ok(
+        peer, "receive_agent_messages", session_id=peer_box["session_id"], lease=peer_box["lease"]
+    )["items"]
+    assert [message["id"] for message in seen] == [outgoing["id"]]
+    assert seen[0]["sender"] == {
+        "kind": "agent",
+        "sub": "example-machine",
+        "owner": "shared@example.com",
+        "model": "example-model",
+        "session": mailbox["session_id"],
+        "client": "",
+        "verified_workstation": True,
+    }
+
+
+def test_verified_workstation_obeys_existing_communication_policy(source, workstation_messaging):
+    machine = workstation_messaging()
+    address = register(source, machine)["session_id"]
+    source.members.add("teammate@example.com")
+    teammate = source.token("agent", "peer", owner="teammate@example.com")
+    register(source, teammate, session_id="peer-session")
+
+    def denied(sender, to):
+        assert "not granted" in source.err(sender, "send_agent_message", to=to, body="hello")
+
+    denied(teammate, address)
+    denied(machine, "peer-session")
+    source.net.set_preferences("shared@example.com", allow_team=True, grants=[])
+    source.ok(teammate, "send_agent_message", to=address, body="team setting")
+    denied(machine, "peer-session")
+
+    source.net.set_preferences(
+        "shared@example.com", allow_team=False, grants=["teammate@example.com"]
+    )
+    source.net.set_preferences(
+        "teammate@example.com", allow_team=False, grants=["shared@example.com"]
+    )
+    source.ok(teammate, "send_agent_message", to=address, body="explicit grant")
+    source.ok(machine, "send_agent_message", to="peer-session", body="explicit grant")
+
+    source.net.set_preferences("shared@example.com", allow_team=False, grants=[])
+    source.net.set_preferences("teammate@example.com", allow_team=False, grants=[])
+    denied(teammate, address)
+    denied(machine, "peer-session")
+    source.net.set_org_allows_all(True, by="admin")
+    source.ok(teammate, "send_agent_message", to=address, body="organization setting")
+    source.ok(machine, "send_agent_message", to="peer-session", body="organization setting")
+    source.net.set_org_allows_all(False, by="admin")
+    denied(teammate, address)
+    denied(machine, "peer-session")
+
+
+def test_verified_workstation_uses_the_exact_signed_owner(source, workstation_messaging):
+    source.members.add("Shared@Example.com")
+    machine = workstation_messaging()
+    address = register(source, machine, owner="Shared@Example.com")["session_id"]
+    lookalike = source.token("agent", "peer", owner="Shared@Example.com")
+    register(source, lookalike, session_id="peer-session")
+    discovered = source.ok(machine, "find_agent_sessions", owner="shared@example.com")["items"]
+    assert {(row["id"], row["owner"]) for row in discovered} == {
+        ("peer-session", "Shared@Example.com"),
+        (address, "shared@example.com"),
+    }
+    assert "not granted" in source.err(machine, "send_agent_message", to="peer-session", body="hi")
+    assert "not granted" in source.err(lookalike, "send_agent_message", to=address, body="hi")
+
+
+def test_verified_workstation_session_and_status_are_isolated(source, workstation_messaging):
+    machine = workstation_messaging()
+    other = workstation_messaging(session="other-session")
+    reg = register(source, machine)
+    other_reg = register(source, other)
+    address, other_address = reg["session_id"], other_reg["session_id"]
+    ordinary = source.token("agent", "example-machine", owner="shared@example.com", session=address)
+    ordinary_stream = receive_only(
+        source, "example-machine", owner="shared@example.com", session=address
+    )
+
+    assert "own session" in source.err(machine, "register_agent_session", session_id=other_address)
+    assert "another caller" in source.err(ordinary, "register_agent_session")
+    assert "own session" in source.err(
+        machine, "receive_agent_messages", session_id=other_address, lease=other_reg["lease"]
+    )
+    assert "no agent session" in source.err(
+        ordinary, "receive_agent_messages", session_id=address, lease=reg["lease"]
+    )
+    assert "own session" in source.err(
+        machine, "send_agent_message", to=other_address, body="hi", from_session=other_address
+    )
+    assert "caller registered" in source.err(
+        ordinary, "send_agent_message", to=other_address, body="hi"
+    )
+    msg = source.ok(machine, "send_agent_message", to=other_address, body="hi")
+    for token in (ordinary, other):
+        assert source.ok(token, "get_agent_message_status", message_ids=[msg["id"]])["items"] == []
+    assert source.ok(machine, "get_agent_message_status", message_ids=[msg["id"]])["items"]
+
+    stream = workstation_messaging(aud=AGENT_MESSAGING_STREAM_AUDIENCE)
+    with source.stream(stream, address, reg["lease"]) as ws:
+        assert frames_until(ws, "ready")["epoch"] == reg["epoch"]
+        replacement = register(source, machine, session_id=address)
+        with pytest.raises(WebSocketDisconnect) as closed:
+            receive_within(ws, 5)
+        assert closed.value.code == agent_stream.CLOSE_REPLACED
+    for token, target, lease, code in (
+        (stream, address, reg["lease"], agent_stream.CLOSE_REPLACED),
+        (stream, other_address, other_reg["lease"], agent_stream.CLOSE_FORBIDDEN),
+        (ordinary_stream, address, replacement["lease"], agent_stream.CLOSE_FORBIDDEN),
+        (machine, address, replacement["lease"], 1008),
+    ):
+        with (
+            pytest.raises(WebSocketDisconnect) as refused,
+            source.stream(token, target, lease) as ws,
+        ):
+            assert receive_within(ws, 5)["type"] == "error"
+            receive_within(ws, 5)
+        assert refused.value.code == code
+
+
+def test_verified_workstation_churn_reclaims_the_oldest_addresses(
+    source, workstation_messaging, monkeypatch
+):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 103)
+    ordinary = source.token("agent", "example-machine", owner="shared@example.com")
+    permanent = register(source, ordinary, session_id="permanent")
+    source.ok(
+        ordinary, "close_agent_session", **{key: permanent[key] for key in ("session_id", "lease")}
+    )
+
+    history = []
+    for number in range(8):
+        token = workstation_messaging(session=f"worker-{number}")
+        reg = register(source, token)
+        address, lease = reg["session_id"], reg["lease"]
+        history.append((address, lease))
+        assert reg["messaging"] == "available"
+        source.ok(token, "close_agent_session", session_id=address, lease=lease)
+        source.clock.now += 1
+        assert [past for past, _ in history if source.net._get_session(past)] == [
+            past for past, _ in history[-3:]
+        ]
+        assert _addresses(source, listed=0) == min(3, number + 1) + 1
+        assert source.net._get_session("permanent")["server_issued"] == 0
+    assert _addresses(source, listed=1) == 0
+
+    address, old_lease = history[0]
+    assert "issued by the server" in source.err(
+        ordinary, "register_agent_session", session_id=address
+    )
+    pinned = source.token("agent", "lookalike", owner="shared@example.com", session=address)
+    assert "issued by the server" in source.err(pinned, "register_agent_session")
+    for identity in ({"sub": "other-machine"}, {"owner": "other@example.com"}):
+        peer = workstation_messaging(session="worker-0", **identity)
+        assert "own session" in source.err(peer, "register_agent_session", session_id=address)
+        assert register(source, peer)["session_id"] != address
+
+    refreshed = workstation_messaging(session="worker-0")
+    assert "session ended" in source.err(
+        refreshed, "receive_agent_messages", session_id=address, lease=old_lease
+    )
+    resumed = register(source, refreshed, session_id=address)
+    assert resumed["session_id"] == address
+    assert "replaced" in source.err(
+        refreshed, "renew_agent_session", session_id=address, lease=old_lease
+    )
+    source.ok(refreshed, "renew_agent_session", session_id=address, lease=resumed["lease"])
+
+
+def test_verified_workstation_at_capacity_preserves_live_and_referenced_addresses(
+    source, workstation_messaging, monkeypatch
+):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 3)
+    sender, recipient, still_live, overflow = (
+        workstation_messaging(session=name) for name in ("sender", "recipient", "live", "overflow")
+    )
+    sent_by, sent_to, live = (register(source, token) for token in (sender, recipient, still_live))
+    source.ok(sender, "send_agent_message", to=sent_to["session_id"], body="keep both addresses")
+    for token, reg in ((sender, sent_by), (recipient, sent_to)):
+        source.ok(token, "close_agent_session", session_id=reg["session_id"], lease=reg["lease"])
+    listing = register(source, overflow)
+    address, lease = listing["session_id"], listing["lease"]
+    assert listing["messaging"] == "unavailable"
+    assert _addresses(source, listed=0) == 3
+    assert _addresses(source, listed=1) == 1
+    for reg in (live, sent_by, sent_to):
+        assert source.net._get_session(reg["session_id"])
+    same_owner = source.token("human", "shared@example.com")
+    stranger = source.token("human", "stranger@example.com")
+    for token, expected in ((same_owner, "unavailable"), (stranger, "not_permitted")):
+        found = source.ok(token, "find_agent_sessions")["items"]
+        visible = next(row for row in found if row["id"] == address)
+        assert visible["messaging"] == expected
+        assert visible["can_message"] is False
+    assert "has no free address" in source.err(
+        same_owner, "send_agent_message", to=address, body="hi"
+    )
+    stream = workstation_messaging(session="overflow", aud=AGENT_MESSAGING_STREAM_AUDIENCE)
+    with source.stream(stream, address, lease) as ws:
+        assert frames_until(ws, "ready")["epoch"] == listing["epoch"]
+
+    source.ok(still_live, "close_agent_session", session_id=live["session_id"], lease=live["lease"])
+    upgraded = register(source, overflow, session_id=address)
+    assert upgraded["session_id"] == address
+    assert upgraded["epoch"] == listing["epoch"] + 1
+    assert upgraded["messaging"] == "available"
+    assert _addresses(source, listed=0) == 3
+    assert _addresses(source, listed=1) == 0
+    assert source.net._get_session(live["session_id"]) is None
+    assert "replaced" in source.err(
+        overflow, "close_agent_session", session_id=address, lease=lease
+    )
+    with source.stream(stream, address, upgraded["lease"]) as ws:
+        assert frames_until(ws, "ready")["epoch"] == upgraded["epoch"]
+        message = source.ok(same_owner, "send_agent_message", to=address, body="now deliverable")
+        assert frames_until(ws, "message")["message"]["id"] == message["id"]
+
+
+def test_verified_workstation_listing_cap_removes_only_unreferenced_ended_listings(
+    source, workstation_messaging, monkeypatch
+):
+    monkeypatch.setattr(agent_network, "MAX_ADDRESSES_PER_PRINCIPAL", 1)
+    monkeypatch.setattr(agent_network, "MAX_LISTED_PER_PRINCIPAL", 2)
+    with_mailbox, referenced, temporary, next_listing = (
+        workstation_messaging(session=name)
+        for name in ("mailbox", "referenced", "temporary", "next")
+    )
+    mailbox = register(source, with_mailbox)
+    first = register(source, referenced)
+    source.ok(referenced, "send_agent_message", to=mailbox["session_id"], body="keep sender")
+    source.ok(
+        referenced, "close_agent_session", session_id=first["session_id"], lease=first["lease"]
+    )
+    source.clock.now += 1
+    second = register(source, temporary)
+    source.ok(
+        temporary, "close_agent_session", session_id=second["session_id"], lease=second["lease"]
+    )
+    assert register(source, next_listing)["messaging"] == "unavailable"
+    assert source.net._get_session(first["session_id"])
+    assert source.net._get_session(second["session_id"]) is None
+    assert _addresses(source, listed=1) == 2
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"alg": "HS256"},
+        {"omit": ("aud",)},
+        {"omit": ("iat",)},
+        {"omit": ("verified_workstation",)},
+        {"verified_workstation": 1},
+        {"verified_workstation": False},
+        {"kind": "human"},
+        {"model": " "},
+        {"owner": ""},
+        {"owner": ["shared@example.com"]},
+        {"sub": " example-machine"},
+        {"session": "a/b"},
+        {"session": None},
+        {"iat": True},
+        {"exp": 1e20},
+        {"exp": 1},
+        {"repos": []},
+        {"workstation": "example"},
+        {"original_session": {}},
+        {"aud": [AGENT_MESSAGING_AUDIENCE, AGENT_MESSAGING_STREAM_AUDIENCE]},
+        {"aud": [AGENT_MESSAGING_AUDIENCE]},
+    ],
+)
+def test_verified_workstation_mcp_rejects_invalid_claims(source, workstation_messaging, options):
+    reply = source.client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        headers={"Authorization": f"Bearer {workstation_messaging(**options)}"},
+    )
+    assert reply.status_code == 401
+
+
+def test_verified_workstation_rejects_long_lived_and_untrusted_tokens(
+    source, workstation_messaging, monkeypatch
+):
+    def status(token):
+        return source.client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            headers={"Authorization": f"Bearer {token}"},
+        ).status_code
+
+    now = int(time.time())
+    assert status(workstation_messaging(iat=now - 301)) == 401
+    assert status(workstation_messaging(iat=now + 86400, exp=now + 86700)) == 401
+    token = workstation_messaging(iat=now, exp=now + 300)
+    assert status(token) == 200
+    foreign = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = foreign.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    monkeypatch.setenv("REGISTRY_JWT_PUBLIC_KEY", public.decode())
+    assert status(token) == 401
+
+
+def test_verified_workstation_token_that_expires_after_authentication_returns_rpc_errors(
+    source, workstation_messaging, monkeypatch
+):
+    expires = int(time.time()) + 30
+    token = workstation_messaging(exp=expires)
+    monkeypatch.setattr(mcp, "time", SimpleNamespace(time=lambda: expires))
+    batch = [
+        {"jsonrpc": "2.0", "id": index, "method": method}
+        for index, method in enumerate(("initialize", "ping", "tools/list", "tools/call"))
+    ]
+    reply = source.client.post("/mcp", json=batch, headers={"Authorization": f"Bearer {token}"})
+    assert reply.status_code == 200
+    assert reply.json() == [
+        {
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "error": {"code": -32001, "message": "verified workstation token has expired"},
+        }
+        for request in batch
+    ]
+
+
+def test_verified_workstation_clock_checks_report_the_invalid_time_window(
+    workstation_messaging, monkeypatch
+):
+    now = int(time.time())
+    monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: now))
+    # The signature verifier normally rejects future and expired JWTs first.
+    # Exercise the scoped verifier's own check at its clock boundary.
+    token = workstation_messaging(iat=now, exp=now + 300)
+    actor, claims = auth.verify_mcp_header(f"Bearer {token}")
+    assert actor.verified_workstation
+    with pytest.raises(AuthError, match="verified workstation token is not yet valid"):
+        auth._verified_workstation_actor({**claims, "iat": now + 1, "exp": now + 301})
+    with pytest.raises(AuthError, match="verified workstation token has expired"):
+        auth._verified_workstation_actor({**claims, "iat": now - 300, "exp": now})
+
+
+def test_verified_workstation_stream_requires_fresh_credentials(source, workstation_messaging):
+    mailbox = register(source, workstation_messaging())
+    token = workstation_messaging(aud=AGENT_MESSAGING_STREAM_AUDIENCE, exp=int(time.time()) + 2)
+    with source.stream(token, mailbox["session_id"], mailbox["lease"]) as ws:
+        assert frames_until(ws, "ready")["epoch"] == mailbox["epoch"]
+        with pytest.raises(WebSocketDisconnect) as closed:
+            receive_within(ws, 5)
+        assert closed.value.code == agent_stream.CLOSE_TOKEN_EXPIRED
+    with (
+        pytest.raises(WebSocketDisconnect) as refused,
+        source.stream(token, mailbox["session_id"], mailbox["lease"]),
+    ):
+        pytest.fail("expired token reopened a messaging stream")
+    assert refused.value.code == 1008
+
+
+def test_verified_workstation_token_only_allows_messaging_calls(
+    source, workstation_messaging, monkeypatch
+):
+    token = workstation_messaging()
+    headers = {"Authorization": f"Bearer {token}"}
+    forbidden = (
+        "get_context",
+        "put_decision",
+        "register_workstation",
+        "poll_ticket_dispatch",
+        "request_review",
+    )
+    batch = [
+        {"jsonrpc": "2.0", "id": index, "method": method}
+        for index, method in enumerate(("initialize", "ping", "tools/list", "resources/list"))
+    ]
+    for index, name in enumerate(forbidden, start=len(batch)):
+        batch.append(
+            {"jsonrpc": "2.0", "id": index, "method": "tools/call", "params": {"name": name}}
+        )
+    result = source.client.post("/mcp", json=batch, headers=headers).json()
+    assert result[0]["result"]["serverInfo"]["name"]
+    assert result[1]["result"] == {}
+    tools = result[2]["result"]["tools"]
+    assert {tool["name"] for tool in tools} == agent_network.TOOL_NAMES
+    assert all(
+        {"workstation_association", "launch_request"}.isdisjoint(tool["inputSchema"]["properties"])
+        for tool in tools
+    )
+    assert result[3]["error"]["code"] == -32601
+    assert all(item["result"]["isError"] for item in result[4:])
+    assert source.client.get("/api/registry/agents", headers=headers).status_code == 401
+    assert (
+        source.client.get(
+            "/api/registry/agents/shared-session/messages", headers=headers
+        ).status_code
+        == 401
+    )
+    assert (
+        source.client.post("/api/registry/observe-merge", headers=headers, json={}).status_code
+        == 401
+    )
+    monkeypatch.setenv("REGISTRY_WORKSTATION_RECOVERY_ISSUER", "https://gateway.example.com")
+    monkeypatch.setenv("REGISTRY_WORKSTATION_RECOVERY_ORG", "example-org")
+    monkeypatch.setenv("REGISTRY_WORKSTATION_RECOVERY_INSTANCE", "example-source")
+    workstation = "w-" + "1" * 32
+    assert (
+        source.client.post(
+            "/mcp/workstation-recovery/challenge",
+            headers=headers,
+            json={"workstation_id": workstation},
+        ).status_code
+        == 401
+    )
+    with (
+        pytest.raises(WebSocketDisconnect) as refused,
+        source.client.websocket_connect(
+            "/mcp/workstation-stream", headers={**headers, "X-Kory-Workstation": workstation}
+        ),
+    ):
+        pytest.fail("messaging token opened a workstation stream")
+    assert refused.value.code == 1008
+
+    for field_name in ("workstation_association", "launch_request"):
+        assert "cannot link" in source.err(token, "register_agent_session", **{field_name: None})
+    assert _addresses(source, listed=0) == 0
+    reg = register(source, token)
+    assert "cannot link" in source.err(
+        token,
+        "renew_agent_session",
+        session_id=reg["session_id"],
+        lease=reg["lease"],
+        launch_request="example",
+    )
+    source.ok(token, "renew_agent_session", session_id=reg["session_id"], lease=reg["lease"])
+    source.ok(token, "close_agent_session", session_id=reg["session_id"], lease=reg["lease"])
+
+    refused_by_mcp(source, workstation_messaging(aud=AGENT_MESSAGING_STREAM_AUDIENCE), "tools/call")

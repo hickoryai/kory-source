@@ -121,6 +121,15 @@ commits, not fork-authored edits. After an upstream-sync PR lands, any
 remaining output is the intentional fork delta and must comply with the policy
 above.
 
+## Shared agent tooling (HAI-16293)
+
+New fork-owned files, with no upstream source edited: `.agents/`,
+`.claude/settings.json`, `.codex/hooks.json`,
+`scripts/install_shared_tooling.py`, `docs/shared-tooling.md`,
+`tests/test_shared_tooling.py` and the marked section of `AGENTS.md`.
+`.gitignore` lets `.claude/settings.json` through, `pyproject.toml` allows
+`print` in the hooks, and `ci.yml` gains the `shared-tooling` job.
+
 ## Review-without-post API (HAI-12286)
 
 `POST /api/reviews` runs the normal engine against one exact PR snapshot and
@@ -239,9 +248,10 @@ Jev starts off. In **Settings → Models**, an admin can verify a TypeSafe API
 key to enable Jev, replace it, or disable Jev and remove the key. Validation
 uses synthetic text. A failed validation leaves the previous setting intact.
 
-Enabling Jev sends MCP search queries or redacted proposals and up to 24
-eligible decision excerpts per request to TypeSafe. Review your data sharing
-requirements before enabling it. Search includes high-confidence decisions
+Enabling Jev sends MCP search queries, or the caller's `intent` sentence in
+place of the query, or redacted proposals, and up to 24 eligible decision
+excerpts per request to TypeSafe. Review your data sharing requirements
+before enabling it. Search includes high-confidence decisions
 outside the word matches. They alternate with the word matches, so the best
 word match stays first, and later pages reuse the first page's results.
 Replacing or removing the key invalidates cursors with Jev results.
@@ -254,11 +264,25 @@ judge decides them. If scoring fails, the original candidate order applies.
 Each call is recorded as ids, counts, scores and timings; see
 `docs/decision-search.md`.
 
-Keep the runtime index directory private and persistent. The server stores
-the key in an owner-only file at `$MIRA_INDEX_DIR/.jev-key` (default
-`/data/indexes/.jev-key`). Protect this volume and its backups as secrets.
-Replicas must share the directory to see the same setting, even when they
-share a database.
+Migration 032 stores the Jev key in the existing registry database. The
+service derives a wrapping key with HKDF-SHA256 and the fixed
+`kory-source/jev-settings/v1` context. It uses the first configured webhook
+secret in this order: `MIRA_WEBHOOK_SECRET`, `MIRA_FORGEJO_WEBHOOK_SECRET`,
+`MIRA_GITLAB_WEBHOOK_SECRET`. Use a high-entropy webhook secret and keep the
+same value across replicas and releases. Only service processes with that
+secret can unwrap the saved key. Database readers, writers and backups carry
+the authenticated ciphertext. Table writers can still erase or roll back data.
+
+Replicas sharing the database refresh their decrypted in-memory setting every
+15 seconds. A replica that saves an update uses it as soon as it commits.
+If the wrapping secret changes or the stored value fails authentication, Jev
+turns off and the admin sees a prompt to enter the key again. With no webhook
+secret configured, Jev stays off and the dashboard explains what to configure.
+
+At startup the server can import a readable legacy `$MIRA_INDEX_DIR/.jev-key`
+file if the database has no Jev setting and the service can encrypt it. It
+removes the file only after confirming a readable committed setting. A saved
+disable prevents a stale file from enabling Jev again.
 
 ## Upstream sync
 

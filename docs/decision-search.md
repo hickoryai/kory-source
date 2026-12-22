@@ -39,6 +39,15 @@ Full records do not repeat text either: a plain title or summary equal to
 the title or summary is left out, and a `wording.text` equal to the body,
 summary or title is replaced by `same_as` naming that field.
 
+## Intent
+
+`search_decisions` and `get_live_decisions` accept an optional `intent`: one
+sentence, up to 2,000 characters, on what the caller is about to do and why.
+When [Jev screening](../FORK.md#optional-jev-decision-screening) is on, a
+first-page search with a `query` is screened against the intent instead of
+the query. Only the first 2,000 characters are sent. Word ranking, filters and
+cursors never read it. With Jev off it is accepted and ignored.
+
 ## Ranking
 
 A word search ranks by relevance:
