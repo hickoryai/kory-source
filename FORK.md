@@ -254,11 +254,15 @@ judge decides them. If scoring fails, the original candidate order applies.
 Each call is recorded as ids, counts, scores and timings; see
 `docs/decision-search.md`.
 
-Keep the runtime index directory private and persistent. The server stores
-the key in an owner-only file at `$MIRA_INDEX_DIR/.jev-key` (default
-`/data/indexes/.jev-key`). Protect this volume and its backups as secrets.
-Replicas must share the directory to see the same setting, even when they
-share a database.
+Migration 032 adds private Jev settings to the existing registry database.
+Protect the database and its backups as secrets. Replicas sharing the database
+refresh their in-memory setting every 15 seconds. The replica that saves an
+update uses it as soon as the write commits.
+
+At startup the server can import a readable legacy `$MIRA_INDEX_DIR/.jev-key`
+file if the database has no Jev setting. It removes the file only after
+confirming the committed setting. A saved disable prevents a stale file from
+enabling Jev again.
 
 ## Upstream sync
 

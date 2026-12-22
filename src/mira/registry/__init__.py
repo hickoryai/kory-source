@@ -449,6 +449,9 @@ def install(app: Any) -> None:
     ``POST /api/registry/observe-merge`` (repo-scoped registry JWT), and the
     agent receive stream at ``/mcp/agent-stream`` (registry JWT and lease), and the
     workstation stream at ``/mcp/workstation-stream`` (registry JWT and secret)."""
+    from fastapi import APIRouter
+
+    from mira.registry import jev_settings
     from mira.registry.agent_stream import router as agent_stream_router
     from mira.registry.agents_api import router as agents_router
     from mira.registry.api import router
@@ -462,6 +465,7 @@ def install(app: Any) -> None:
     from mira.registry.workstation_recovery import router as workstation_recovery_router
     from mira.registry.workstation_stream import router as workstation_stream_router
 
+    app.include_router(APIRouter(lifespan=jev_settings.lifespan))
     app.include_router(token_router)
     app.include_router(merge_router)
     app.include_router(agents_router)

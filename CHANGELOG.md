@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Jev settings survive restarts and releases.** The registry database stores
+  the admin's setting, and replicas sharing that database pick up changes
+  every 15 seconds. Startup can import an existing local key file. Deployments
+  that used ephemeral storage need an admin to enter their key once after
+  the upgrade.
+
 ### Added
 
 - **Every Jev call is recorded, with what it changed.** Kory Source keeps each

@@ -504,7 +504,7 @@ def test_jev_promotes_public_paraphrase_and_restores_original_page(
     args = {"query": "Can I flatten vendor changes?", "limit": 1}
     original = ok(client, "search_decisions", args)
     assert not calls and not original["items"]
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     found = ok(client, "search_decisions", args)
     assert found["items"][0]["id"] == ids["merge"]
     assert found["items"][0]["url"] == f"{DASHBOARD}/decisions/{ids['merge']}"
@@ -512,7 +512,7 @@ def test_jev_promotes_public_paraphrase_and_restores_original_page(
     assert "Upstream merges use a merge commit" not in str(calls)
     assert calls[0]["state"] == args["query"]
     assert len(calls[0]["questions"]) <= jev.POOL_SIZE
-    jev.save("")
+    monkeypatch.setattr(jev, "key", lambda: "")
     assert ok(client, "search_decisions", args) == original
     assert len(calls) == 1
 
@@ -541,7 +541,7 @@ def test_jev_failure_retains_search_and_review(reg, client, monkeypatch, tmp_pat
         return httpx.Response(status, request=httpx.Request("POST", url), json={"answers": bad})
 
     monkeypatch.setattr(jev, "_post", post)
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     assert ok(client, "search_decisions", args) == original
     assert reg.conflict_candidates(obj, None) == baseline
     assert len(calls) == 2
@@ -564,17 +564,14 @@ def _jev_scores(calls, promote: str):
     return post
 
 
-def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(
-    reg, client, monkeypatch, tmp_path
-):
+def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(reg, client, monkeypatch):
     import base64
     from threading import BoundedSemaphore
 
     import httpx
 
-    from mira.registry import jev, mcp
+    from mira.registry import jev, jev_settings, mcp
 
-    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
     ids = corpus.seed(reg, fillers=0)
     args = {"query": "merge upstream commit", "limit": 1}
     lexical = ok(client, "search_decisions", args)
@@ -588,7 +585,16 @@ def test_jev_keeps_the_best_word_match_first_and_pages_without_rescoring(
         return _jev_scores(calls, "every audit passes")(url, **kwargs)
 
     monkeypatch.setattr(jev, "_post", score)
-    jev.save("example")
+    settings = jev_settings.Settings()
+    settings.save(reg.db, "example", 0)
+    monkeypatch.setattr(jev_settings, "settings", settings)
+    run = RegistryDB._run
+
+    def no_settings_queries(db, sql, params):
+        assert "registry_jev_settings" not in sql
+        return run(db, sql, params)
+
+    monkeypatch.setattr(RegistryDB, "_run", no_settings_queries)
     first = ok(client, "search_decisions", args)
     # A promoted record cannot push the best word match off the first page.
     assert first["items"][0]["id"] == lexical["items"][0]["id"]
@@ -621,7 +627,7 @@ def test_a_cursor_cannot_promote_a_record_outside_the_pool(reg, client, monkeypa
     corpus.seed(reg, fillers=0)
     calls: list = []
     monkeypatch.setattr(jev, "_post", _jev_scores(calls, "every audit passes"))
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     args = {"query": "merge upstream commit", "limit": 1}
     first = ok(client, "search_decisions", args)
     payload = json.loads(base64.urlsafe_b64decode(first["next_cursor"]))
@@ -651,7 +657,7 @@ def test_a_promoted_cursor_survives_unrelated_writes(reg, client, monkeypatch, t
     ids = corpus.seed(reg, fillers=0)
     calls: list = []
     monkeypatch.setattr(jev, "_post", _jev_scores(calls, "every audit passes"))
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     args = {"query": "merge upstream commit", "limit": 1}
     first = ok(client, "search_decisions", args)
     # Push the promoted record out of the top of the scored pool.

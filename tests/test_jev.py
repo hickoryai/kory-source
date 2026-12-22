@@ -1,5 +1,6 @@
 """Jev is opt-in. No real credentials or network calls."""
 
+from contextlib import closing
 from types import SimpleNamespace
 
 import httpx
@@ -8,12 +9,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from mira.dashboard.api import router
-from mira.registry import jev
+from mira.registry import jev, jev_settings
+from mira.registry.db import RegistryDB
 
 
 @pytest.fixture
-def provider(monkeypatch, tmp_path):
-    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+def provider(monkeypatch):
     calls = []
 
     def post(url, *, headers, json, timeout):
@@ -29,16 +30,29 @@ def provider(monkeypatch, tmp_path):
     return calls
 
 
-def test_admin_lifecycle(provider, caplog, tmp_path):
+@pytest.fixture
+def settings_db(monkeypatch, tmp_path):
+    with closing(RegistryDB(path=str(tmp_path / "registry.db"))) as db:
+        monkeypatch.setattr(jev_settings, "settings", jev_settings.Settings())
+        monkeypatch.setattr(jev_settings, "database", lambda: db)
+        yield db
+
+
+@pytest.fixture
+def admin_client():
     app = FastAPI()
     app.include_router(router)
 
     @app.middleware("http")
     async def admin(request, call_next):
-        request.state.user = SimpleNamespace(is_admin=True)
+        request.state.user = SimpleNamespace(is_admin=request.headers.get("test-role") == "admin")
         return await call_next(request)
 
-    client = TestClient(app)
+    return TestClient(app, headers={"test-role": "admin"})
+
+
+def test_admin_lifecycle(provider, settings_db, admin_client, caplog, tmp_path):
+    client = admin_client
     path = "/api/settings/jev"
 
     def enable(key):
@@ -50,18 +64,61 @@ def test_admin_lifecycle(provider, caplog, tmp_path):
     assert enable("first-key").json() == {"enabled": True}
     assert enable("invalid").status_code == 400
     assert jev.key() == "first-key"
-    with jev.settings_lock():
-        assert enable("overlapping").status_code == 409
-        assert client.put(path, json={"enabled": False}).status_code == 409
-    assert jev.key() == "first-key"
     assert enable("second-key").json() == {"enabled": True}
     assert jev.key() == "second-key"
-    assert (tmp_path / ".jev-key").stat().st_mode & 0o777 == 0o600
+    assert not (tmp_path / ".jev-key").exists()
     assert client.get(path).json() == {"enabled": True}
     assert "second-key" not in caplog.text
     assert client.put(path, json={"enabled": False}).json() == {"enabled": False}
     assert not jev.key()
     assert len(provider) == 4
+
+
+def test_jev_settings_require_an_admin(provider, settings_db, admin_client):
+    path = "/api/settings/jev"
+    headers = {"test-role": "member"}
+    assert admin_client.get(path, headers=headers).status_code == 403
+    assert admin_client.put(path, headers=headers, json={"enabled": False}).status_code == 403
+    assert not provider
+    assert jev_settings.revision(settings_db) == 0
+
+
+def test_rotation_loses_to_a_disable_committed_during_validation(
+    monkeypatch, settings_db, admin_client
+):
+    from mira.dashboard.routers import admin
+
+    jev_settings.settings.save(settings_db, "previous", 0)
+    other_instance = jev_settings.Settings()
+
+    async def validate(token):
+        other_instance.save(settings_db, "", 1)
+
+    monkeypatch.setattr(admin, "_validate_jev", validate)
+    response = admin_client.put("/api/settings/jev", json={"enabled": True, "api_key": "loser"})
+    assert response.status_code == 409
+    assert "loser" not in response.text
+    jev_settings.settings.refresh(settings_db)
+    assert not jev.key()
+    assert jev_settings.revision(settings_db) == 2
+
+
+def test_failed_admin_save_keeps_previous_setting(
+    provider, monkeypatch, settings_db, admin_client, caplog
+):
+    jev_settings.settings.save(settings_db, "previous", 0)
+
+    def fail(sql, params):
+        raise RuntimeError("Sensitive parameter: synthetic-new-key")
+
+    monkeypatch.setattr(settings_db, "execute_rowcount", fail)
+    response = admin_client.put(
+        "/api/settings/jev", json={"enabled": True, "api_key": "synthetic-new-key"}
+    )
+    assert response.status_code == 500
+    assert "synthetic-new-key" not in response.text + caplog.text
+    assert jev.key() == "previous"
+    assert jev_settings.revision(settings_db) == 1
 
 
 def _screen(ranked, pool, remainder=0, counted=()):

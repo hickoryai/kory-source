@@ -514,7 +514,7 @@ async def test_jev_flags_without_word_overlap_but_judge_decides(db, monkeypatch,
         return {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
 
     reg.judge = dismiss
-    jev.save("example")
+    monkeypatch.setattr(jev, "key", lambda: "example")
     result = await reg.put_object({**FIELDS, "title": title}, AGENT)
     oid = result["object"]["id"]
     assert not calls and not judge.calls
@@ -523,5 +523,5 @@ async def test_jev_flags_without_word_overlap_but_judge_decides(db, monkeypatch,
     assert calls and calls[0][0] == jev.CONFLICT
     assert judge.calls == [(oid, old_id)]
     assert not reg.relationships(oid, direction="out", type="conflicts_with")
-    jev.save("")
+    monkeypatch.setattr(jev, "key", lambda: "")
     assert reg.conflict_candidates(reg.get(oid), None) == ([], 0)

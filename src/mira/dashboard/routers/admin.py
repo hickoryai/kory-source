@@ -31,7 +31,7 @@ from mira.dashboard.api import (
     router,
 )
 from mira.index.store import IndexStore
-from mira.registry import jev
+from mira.registry import jev, jev_settings
 from mira.tracing import datadog
 
 
@@ -179,15 +179,18 @@ async def set_jev(request: Request) -> dict:
             raise HTTPException(400, "Enter a valid TypeSafe API key.")
         token = value.strip()
     try:
-        with jev.settings_lock():
-            if token:
-                await _validate_jev(token)
-            jev.save(token)
-    except BlockingIOError:
-        raise HTTPException(409, "Another Jev update is in progress.") from None
-    except OSError:
+        db = await asyncio.to_thread(jev_settings.database)
+        revision = await asyncio.to_thread(jev_settings.revision, db)
+        if token:
+            await _validate_jev(token)
+        await asyncio.to_thread(jev_settings.settings.save, db, token, revision)
+    except jev_settings.ConcurrentUpdate:
+        raise HTTPException(409, "Another Jev update completed. Reload and try again.") from None
+    except HTTPException:
+        raise
+    except Exception:
         raise HTTPException(
-            500, "Could not update Jev. Check runtime directory permissions."
+            500, "Could not update Jev settings in the registry database."
         ) from None
     return {"enabled": bool(token)}
 

@@ -2521,12 +2521,7 @@ class Registry:
                     reason = await self._judge_write_candidates(obj, candidates, judgments)
                     if reason == "timeout":
                         reason = late
-                if (
-                    not reason
-                    and can_queue
-                    and len(candidates) < MAX_CANDIDATES
-                    and await asyncio.to_thread(jev.key)
-                ):
+                if not reason and can_queue and len(candidates) < MAX_CANDIDATES and jev.key():
                     reason = QUEUED
         except TimeoutError:
             reason = late
