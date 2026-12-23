@@ -35,6 +35,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   turns off and Settings prompts the admin to enter the key again. Startup
   can import an existing local key file. Deployments that used ephemeral
   storage need an admin to enter their key once after the upgrade.
+- **The decision check asks again when a seat replies with no usable answer.**
+  One reply of plain narration, or one lookup with a wrong argument, used to
+  end the whole check, and a gate review then could not post. Kory Source now
+  asks again on the same session, at most twice per check, and the check still
+  fails if no answer comes. The request also states the tools and the answer
+  format before the diff, and sends the diff and registry results as many short
+  lines, so a seat that shows a long request in parts can read all of it.
+  Nothing is left out, and a gate review still requires the check.
+- **A gate review asks for its answer again when the reply is not usable.**
+  Since the change that let a gate move to another model, a gate reply with no
+  valid JSON was never sent back to the seat. When only one model was
+  available, the review ended without posting. Each model is now told why its
+  reply was rejected and asked once to resubmit before the gate moves on.
 - **The map import command prints a short report.** A large map made one report
   line too long for a log service to keep whole. The line now gives counts
   without the placed and skipped ticket lists, and lists kept jobs by id and

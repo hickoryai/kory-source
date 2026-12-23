@@ -843,7 +843,9 @@ async def test_missing_repository_skills_use_the_baseline(
     assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "checked")
     assert load_result(dump_result(result)) == result
     assert seat.transcript[0] == {"role": "system", "content": _load_package()[0]}
-    assert json.loads(seat.prompts[0])["repository_context"] == context
+    assert json.loads(seat.prompts[0])["repository_context"] == {
+        path: text.split("\n") for path, text in context.items()
+    }
     assert result.comments == []
 
 
@@ -973,8 +975,8 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     }
     assert _tool_names(seat.tools[0]).isdisjoint(_WRITE_TOOLS)
     assert json.loads(seat.prompts[0])["repository_context"] == {
-        INVESTIGATE_PATH: REVIEW_MODE,
-        DECISIONS_PATH: conflicting,
+        INVESTIGATE_PATH: REVIEW_MODE.split("\n"),
+        DECISIONS_PATH: conflicting.split("\n"),
     }
     assert conflicting not in seat.transcript[0]["content"]
     assert "new line that narrows" in seat.prompts[0]

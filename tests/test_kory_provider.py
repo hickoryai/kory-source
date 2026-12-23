@@ -1007,6 +1007,8 @@ async def test_gate_recovers_a_kept_turn_with_the_full_lookup_transcript():
                 if opened
                 else _call("submit_review", comments=[{"path": "consumer.py"}], summary="Draft."),
             }
+        if "exclude=claude*" not in body["prompt"]:
+            return {"actual_model": "claude/opus", "text": _PLAN}
         return {"actual_model": "codex/sol", "text": json.dumps(_REVIEW)}
 
     routing = review_routing("gate", "review-gate", set(), "")
@@ -1022,14 +1024,53 @@ async def test_gate_recovers_a_kept_turn_with_the_full_lookup_transcript():
         review_skill_line.reset(line_token)
         review_recovery_route.reset(recovery_token)
 
-    assert len(requests) == 4
+    assert len(requests) == 5
     assert requests[2]["close"]
-    fallback = requests[3]
+    resubmit, fallback = requests[3:]
+    assert "conversation_id" not in resubmit
+    assert "Your previous reply was rejected" in resubmit["prompt"]
+    assert "Draft." in resubmit["prompt"]
+    assert "RESULT-1 for read_file" in resubmit["prompt"]
     assert "conversation_id" not in fallback
     assert "prefer=sol|grok, exclude=claude*" in fallback["prompt"]
     assert "the diff" in fallback["prompt"]
     assert '"path": "consumer.py"' in fallback["prompt"]
     assert "RESULT-1 for read_file" in fallback["prompt"]
+
+
+@pytest.mark.parametrize("bad_replies", [1, 2, 3, 4])
+async def test_a_gate_with_one_available_model_is_asked_to_resubmit(bad_replies):
+    """The preferred models are down, so every route line reaches the same seat."""
+    from mira.auto_review.config import skill_line
+    from mira.auto_review.reviewer_routing import review_routing
+    from mira.exceptions import ReviewOutputExhausted
+    from mira.llm.kory import review_recovery_route, review_skill_line
+
+    prompts: list[str] = []
+
+    async def transport(request):
+        prompts.append(request["body"]["prompt"])
+        text = _PLAN if len(prompts) <= bad_replies else json.dumps(_REVIEW)
+        return {"actual_model": "grok/grok", "text": text}
+
+    routing = review_routing("gate", "review-gate", {"claude"}, "")
+    recovery_token = review_recovery_route.set(routing.gate_recovery_line)
+    line_token = review_skill_line.set(skill_line("gate", prefer=routing.preference))
+    try:
+        review = _provider(transport).review([{"role": "user", "content": "the diff"}])
+        if bad_replies < 4:
+            assert json.loads(await review) == _REVIEW
+        else:
+            with pytest.raises(ReviewOutputExhausted):
+                await review
+    finally:
+        review_skill_line.reset(line_token)
+        review_recovery_route.reset(recovery_token)
+
+    assert len(prompts) == min(bad_replies + 1, 4)
+    assert all("the diff" in prompt for prompt in prompts)
+    asked_again = ["Your previous reply was rejected" in prompt for prompt in prompts]
+    assert asked_again == [False, True, False, True][: len(prompts)]
 
 
 _SONNET_SELECTOR = "claude@fixture/sonnet"

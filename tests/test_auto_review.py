@@ -1432,22 +1432,24 @@ async def test_invalid_gate_review_recovers_on_the_same_head(
         initial = json.dumps(
             {"tool": "submit_review", "arguments": {"comments": None, "summary": "Incomplete."}}
         )
+    # Each route line is asked twice: the first reply, then one resubmission.
+    script = [
+        ("unknown" if outcome == "unknown" else "claude/opus", initial),
+        (
+            "codex/sol",
+            '{"comments": [], "summary": "Reviewed."}'
+            if not exhausted
+            else '{"comments": [{"path": "a.py"}], "summary": "Incomplete."}',
+        ),
+        (
+            "grok/grok",
+            "I will read the files."
+            if exhausted
+            else '{"comments": [], "summary": "Reviewed the new head."}',
+        ),
+    ]
     replies = iter(
-        [
-            ("unknown" if outcome == "unknown" else "claude/opus", initial),
-            (
-                "codex/sol",
-                '{"comments": [], "summary": "Reviewed."}'
-                if not exhausted
-                else '{"comments": [{"path": "a.py"}], "summary": "Incomplete."}',
-            ),
-            (
-                "grok/grok",
-                "I will read the files."
-                if exhausted
-                else '{"comments": [], "summary": "Reviewed the new head."}',
-            ),
-        ]
+        [reply for reply in script for _ in range(2)] if exhausted else [script[0], *script]
     )
     prompts: list[str] = []
 
@@ -1456,7 +1458,7 @@ async def test_invalid_gate_review_recovers_on_the_same_head(
         if body.get("close"):
             return {"state": "closed"}
         prompts.append(body["prompt"])
-        if len(prompts) == 2:
+        if len(prompts) == 3:
             enqueued, inserted = store.enqueue(
                 platform=job.platform,
                 owner=job.owner,
@@ -1502,27 +1504,30 @@ async def test_invalid_gate_review_recovers_on_the_same_head(
     )
 
     assert "prefer=opus|sol|grok" in prompts[0]
-    assert "prefer=sol|grok" in prompts[1]
+    assert "prefer=opus|sol|grok" in prompts[1]
+    assert "Your previous reply was rejected" in prompts[1]
+    assert "prefer=sol|grok" in prompts[2]
+    assert "Your previous reply was rejected" not in prompts[2]
     if outcome != "unknown":
-        assert "exclude=claude*" in prompts[1]
+        assert "exclude=claude*" in prompts[2]
     else:
-        assert "exclude=" not in prompts[1]
-    assert all(HEAD in prompt for prompt in prompts[:2])
+        assert "exclude=" not in prompts[2]
+    assert all(HEAD in prompt for prompt in prompts[:3])
     row = store.get(job.id)
     assert row is not None
     if outcome in {"posted", "empty", "agentic", "unknown"}:
-        assert len(prompts) == 2
+        assert len(prompts) == 3
         assert github.calls == [HEAD]
         assert row.state == "posted"
     elif exhausted:
-        assert len(prompts) == 3
-        assert "prefer=grok" in prompts[2]
+        assert len(prompts) == 6
+        assert "prefer=grok" in prompts[4]
         assert github.calls == []
         assert (row.state, row.error_code) == ("skipped", "review_output_invalid")
     else:
-        assert len(prompts) == 3
-        assert HEAD_NEXT in prompts[2]
-        assert "exclude=" not in prompts[2]
+        assert len(prompts) == 4
+        assert HEAD_NEXT in prompts[3]
+        assert "exclude=" not in prompts[3]
         assert github.calls == [HEAD_NEXT]
         assert row.state == "superseded"
 
