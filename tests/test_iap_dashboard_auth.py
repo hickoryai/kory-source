@@ -5,6 +5,7 @@ These tests sign assertions with local keys and never reach Google or IAP.
 
 from __future__ import annotations
 
+import secrets
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -33,6 +34,9 @@ CONFIG = {
 ENV = (*CONFIG, "AUTH_IAP_ALLOWED_DOMAINS", "AUTH_GOOGLE_CLIENT_ID")
 HEADER = iap_auth.ASSERTION_HEADER
 OMIT = object()
+ADMIN_PASSWORD = secrets.token_urlsafe(16)
+# The dashboard sends this on every request; another site cannot.
+FROM_DASHBOARD = {"X-Requested-With": "XMLHttpRequest"}
 
 
 @pytest.fixture(autouse=True)
@@ -43,7 +47,7 @@ def clean_auth_env(monkeypatch):
 
 @pytest.fixture
 def db(tmp_path):
-    return AppDatabase(str(tmp_path / "app.db"), admin_password="existing-password")
+    return AppDatabase(str(tmp_path / "app.db"), admin_password=ADMIN_PASSWORD)
 
 
 def make_client(db, base_path=""):
@@ -141,7 +145,7 @@ def me(client, token=None, **headers):
 
 def test_config_and_other_sign_ins_are_closed(iap_client):
     assert iap_client.get("/api/auth/config").json() == {"provider": "iap", "configured": True}
-    credentials = {"username": "admin", "password": "existing-password"}
+    credentials = {"username": "admin", "password": ADMIN_PASSWORD}
     assert iap_client.post("/api/auth/login", json=credentials).status_code == 404
     assert iap_client.post("/api/auth/google", json={"credential": "unused"}).status_code == 404
     assert iap_client.post("/api/auth/google/nonce").status_code == 404
@@ -188,6 +192,28 @@ def test_invalid_claims_are_refused(iap_client, signing_key, overrides):
     assert me(iap_client, assertion(signing_key, **overrides)).status_code == 401
 
 
+def test_small_clock_differences_are_accepted(iap_client, signing_key):
+    now = int(time.time())
+    assert me(iap_client, assertion(signing_key, iat=now + 10)).status_code == 200
+    assert me(iap_client, assertion(signing_key, exp=now - 5)).status_code == 200
+
+
+def test_cross_site_writes_are_refused(iap_client, db, signing_key):
+    signed = {HEADER: assertion(signing_key)}
+    assert me(iap_client, signed[HEADER]).status_code == 200
+    member = db.create_user("member@example.com", secrets.token_urlsafe(16))
+    path = f"/api/auth/users/{member.id}"
+    # IAP signs a request another site started, such as a form post.
+    for extra in ({}, {"Origin": "https://other.example.com"}, {"X-Requested-With": "other"}):
+        assert iap_client.delete(path, headers={**signed, **extra}).status_code == 403
+        assert iap_client.post("/api/auth/logout", headers={**signed, **extra}).status_code == 403
+    assert member.id in [user.id for user in db.list_users()]
+    # The header alone proves nothing without an assertion.
+    assert iap_client.delete(path, headers=FROM_DASHBOARD).status_code == 401
+    assert iap_client.delete(path, headers={**signed, **FROM_DASHBOARD}).status_code == 200
+    assert member.id not in [user.id for user in db.list_users()]
+
+
 def test_wrong_signatures_and_algorithms_are_refused(iap_client, signing_key, key_set):
     served, _ = key_set
     assert me(iap_client, assertion(ec_key())).status_code == 401
@@ -227,7 +253,7 @@ def test_keys_not_loaded_is_unavailable(db, signing_key, monkeypatch):
 
 
 def test_cookies_and_unsigned_headers_never_substitute(iap_client, db, signing_key):
-    admin = db.authenticate("admin", "existing-password")
+    admin = db.authenticate("admin", ADMIN_PASSWORD)
     assert admin is not None
     iap_client.cookies.set("mira_session", db.create_session(admin.id))
     assert me(iap_client).status_code == 401
@@ -323,7 +349,8 @@ def test_admin_list_changes_apply_on_the_next_request(iap_client, db, signing_ke
 
 
 def test_logout_returns_the_iap_sign_out_url(iap_client, signing_key):
-    response = iap_client.post("/api/auth/logout", headers={HEADER: assertion(signing_key)})
+    headers = {HEADER: assertion(signing_key), **FROM_DASHBOARD}
+    response = iap_client.post("/api/auth/logout", headers=headers)
     assert response.json() == {"ok": True, "redirect": "/?gcp-iap-mode=CLEAR_LOGIN_COOKIE"}
     assert iap_client.post("/api/auth/logout").status_code == 401
 
@@ -331,7 +358,7 @@ def test_logout_returns_the_iap_sign_out_url(iap_client, signing_key):
 def test_prefixed_iap_sign_in_and_sign_out(iap_client, db, signing_key, monkeypatch):
     monkeypatch.setenv("BASE_PATH", "/source")
     client = make_client(db, base_path="/source")
-    headers = {HEADER: assertion(signing_key)}
+    headers = {HEADER: assertion(signing_key), **FROM_DASHBOARD}
     assert client.get("/source/api/auth/me").status_code == 401
     assert client.get("/source/api/auth/me", headers=headers).json()["is_admin"] is True
     response = client.post("/source/api/auth/logout", headers=headers)
@@ -392,6 +419,21 @@ def test_iap_user_writes_at_most_once_per_interval(backend, tmp_path, monkeypatc
         assert later is not None and later.last_login_at > promoted.last_login_at
         assert len(writes) == 2
         assert db.iap_user("5005", "seen@example.com", False) is None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_returning_user_cannot_take_an_email_bound_to_another(backend, tmp_path):
+    with app_database(backend, str(tmp_path / "app.db")) as db:
+        owner = db.iap_user("6001", "owner@example.com", True)
+        member = db.iap_user("6002", "member@example.com", False)
+        assert owner is not None and member is not None
+        # Refused on both the cached read and the path that would write.
+        assert db.iap_user("6002", "owner@example.com", False) is None
+        assert db.iap_user("6002", "owner@example.com", True) is None
+        flags = {user.id: user.is_admin for user in db.list_users()}
+        assert flags[owner.id] is True and flags[member.id] is False
+        renamed = db.iap_user("6002", "renamed@example.com", False)
+        assert renamed is not None and renamed.id == member.id
 
 
 def test_sources_and_docs_are_organization_neutral():

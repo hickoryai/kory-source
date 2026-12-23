@@ -321,7 +321,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Google keeps its dashboard user. `AUTH_ADMIN_EMAILS` still grants admin.
   Session cookies and IAP's unsigned identity headers are never accepted in
   place of the assertion. When IAP's session expires the page reloads once
-  through IAP; a failed write is not sent again. Sign out ends only this
+  through IAP; a failed write is not sent again. Writes that another site
+  makes the browser send are refused. Sign out ends only this
   site's IAP session. Password stays the default, and health checks, MCP,
   webhooks and API tokens are unchanged. See "Identity-Aware Proxy" in
   `docs/sign-in.md`.

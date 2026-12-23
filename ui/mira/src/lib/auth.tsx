@@ -19,6 +19,9 @@ interface AuthContextType {
   logout: () => Promise<void>
 }
 
+// How long to wait before asking again whether an IAP user is signed in.
+const SESSION_RETRY_MS = 2_000
+
 const AuthContext = createContext<AuthContextType | null>(null)
 
 function applyTheme(theme: string) {
@@ -56,19 +59,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void loadAuthConfig().then((config) => setProvider(config.provider))
-    apiFetch("/api/auth/me")
-      .then((res) => {
-        if (res.ok) return res.json()
-        return null
-      })
-      .then((data) => {
-        if (data && data.id) {
-          setUser(data)
-          applyTheme(data.theme)
+    let active = true
+    let retry: number | undefined
+    const check = async () => {
+      const res = await apiFetch("/api/auth/me").catch(() => null)
+      if (active && (!res || res.status >= 500)) {
+        // Behind IAP a server that is still starting is not a refused sign-in.
+        // Keep this page and ask again, because the sign-in page only offers
+        // to end the IAP session.
+        const config = await loadAuthConfig()
+        if (active && config.provider === "iap" && config.configured) {
+          retry = window.setTimeout(() => void check(), SESSION_RETRY_MS)
+          return
         }
-      })
-      .catch(() => {})
-      .finally(() => setLoading(false))
+      }
+      const data = res?.ok ? await res.json().catch(() => null) : null
+      if (!active) return
+      if (data && data.id) {
+        setUser(data)
+        applyTheme(data.theme)
+      }
+      setLoading(false)
+    }
+    void check()
+    return () => {
+      active = false
+      window.clearTimeout(retry)
+    }
   }, [])
 
   const signIn = useCallback(async (route: string, body: object): Promise<string | null> => {
@@ -94,9 +111,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = async () => {
     const res = await apiFetch("/api/auth/logout", { method: "POST" }, { handle401: false })
-    // An expired IAP session cannot reach the server. Reloading would renew it
-    // and sign the person back in, so go straight to IAP's sign-out.
-    if (res.status === 401 && (await loadAuthConfig()).provider === "iap") {
+    // The IAP session outlives a failed sign-out, whether it expired, the
+    // account was refused or the server is starting. The next page load would
+    // sign the person back in, so go straight to IAP's sign-out.
+    if (!res.ok && (await loadAuthConfig()).provider === "iap") {
       leaveForIapSignOut()
       return
     }

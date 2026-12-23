@@ -34,6 +34,8 @@ _GOOGLE_SUBJECT = re.compile(r"accounts[.]google[.]com:([0-9]+)")
 # Backend service, App Engine and Cloud Run audiences all start this way.
 _AUDIENCE = re.compile(r"/projects/[0-9]+/[A-Za-z0-9._:/-]+")
 _EMAIL = re.compile(r"[^@\s:]+@[^@\s]+")
+# Google's allowance for clock differences when checking ``iat`` and ``exp``.
+_CLOCK_SKEW_SECONDS = 30
 
 _KEYS = GoogleKeys(functools.partial(_fetch_keys, _KEYS_ENDPOINT), name="iap-signing-keys")
 
@@ -81,6 +83,7 @@ class IapSettings:
             audience=self.audience,
             issuer=ISSUER,
             options={"require": ["iss", "aud", "exp", "iat", "sub", "email"]},
+            leeway=_CLOCK_SKEW_SECONDS,
         )
         subject = claims["sub"]
         match = _GOOGLE_SUBJECT.fullmatch(subject) if isinstance(subject, str) else None

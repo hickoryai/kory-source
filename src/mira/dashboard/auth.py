@@ -420,6 +420,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse(status_code=503, content={"error": "Sign-in is unavailable"})
         except (jwt.PyJWTError, ValueError, KeyError, TypeError):
             return JSONResponse(status_code=401, content={"error": "Invalid IAP assertion"})
+        # IAP signs any request that carries its cookie, including one another
+        # site started. Another site cannot send this header without a CORS
+        # preflight, and the dashboard sends it on every request.
+        if (
+            request.method not in ("GET", "HEAD")
+            and request.headers.get("x-requested-with") != "XMLHttpRequest"
+        ):
+            return JSONResponse(status_code=403, content={"error": "Cross-site request refused"})
         user = self.db.iap_user(subject, email, is_admin)
         if user is None:
             return JSONResponse(

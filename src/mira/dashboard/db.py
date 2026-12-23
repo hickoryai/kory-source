@@ -1003,10 +1003,14 @@ class AppDatabase:
         """Resolve an IAP-verified Google account on each request.
 
         IAP's Google account ID is the Google ``sub``, so it binds and resolves
-        exactly as :meth:`google_user` does. A returning account whose admin flag
-        is current and whose last sign-in was recorded within
-        ``IAP_SEEN_SECONDS`` is read without writing.
+        exactly as :meth:`google_user` does, except that a returning account
+        presenting an email bound to another Google account is also refused:
+        admin access follows the email. A returning account whose admin flag is
+        current and whose last sign-in was recorded within ``IAP_SEEN_SECONDS``
+        is read without writing.
         """
+        owner_sql = "SELECT google_sub FROM users WHERE username = ?"
+        owner = None
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             row = self._sqlite_conn.execute(
@@ -1014,6 +1018,8 @@ class AppDatabase:
                 "FROM users WHERE google_sub = ?",
                 (subject,),
             ).fetchone()
+            if row is not None and row[1] != email:
+                owner = self._sqlite_conn.execute(owner_sql, (email,)).fetchone()
         else:
             with self._pg_cursor() as cur:
                 cur.execute(
@@ -1022,6 +1028,11 @@ class AppDatabase:
                     (subject,),
                 )
                 row = cur.fetchone()
+                if row is not None and row[1] != email:
+                    cur.execute(owner_sql.replace("?", "%s"), (email,))
+                    owner = cur.fetchone()
+        if owner is not None and owner[0] not in (None, subject):
+            return None
         if (
             row is not None
             and bool(row[2]) == is_admin
