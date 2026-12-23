@@ -11,6 +11,7 @@ from mira.registry import Actor, agent_requirements, text_checks
 from mira.registry.access import DENIED, AccessContext
 from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import Event, Evidence
+from mira.registry.model import NotFound
 from mira.registry.service import Registry
 from mira.registry.text_checks import submit, work
 
@@ -708,124 +709,178 @@ async def test_a_stored_request_without_a_typed_mark_is_the_typists_alone(tree):
 # ── agent records cited as requirements ─────────────────────────────────
 
 
-async def test_flags_agent_records_cited_as_requirements(reg):
+def sentence_items(job):
+    return [item for item in job["pending_work"] if item["work_id"].endswith("_r")]
+
+
+def cite(item, *ids):
+    """Confirm these records, each quoting its whole sentence. Deny the others."""
+    return respond(
+        item,
+        {
+            key: {
+                record: {"requirement": True, "clause": row["text"]}
+                if record in ids
+                else {"requirement": False}
+                for record in row["records"]
+            }
+            for key, row in prompt(item)["sentences"].items()
+        },
+    )
+
+
+async def test_flags_the_agent_records_the_judge_confirms(reg):
     agents = await record(reg, author=AGENT, body="Use weekly snapshots.")
+    other = await record(reg, author=AGENT, body="Use one queue.")
     owners = await record(reg)
     private = await record(reg, author=AGENT, body="Private agent choice.")
     reg.db.execute("UPDATE registry_decisions SET corpus_id = 'example' WHERE id = ?", (private,))
     text = (
-        f"The owner requires weekly snapshots\n({agents}).\n\n"
-        f"The owner requires backups ({owners}).\n\nThe owner requires this ({private})."
+        f"See {agents}.\n\nThe owner requires weekly snapshots\n({agents}), unlike {other}.\n\n"
+        f"The owner requires backups ({owners}).\n\nThe owner requires this ({private}). "
+        "The owner requires that (dec_0123456789ab)."
     )
     job = start(reg, text=text)
-    [item] = job["pending_work"]
-    result = complete(reg, job, [compatible(item)])["decision_check"]
-    assert (result["checked"], result["contradictions"]) == (1, [])
+    compared, item = job["pending_work"]
+    sentence = f"The owner requires weekly snapshots ({agents}), unlike {other}."
+    # Only a sentence naming an agent's record this caller may read is sent.
+    assert prompt(item)["sentences"] == {
+        "s1": {"text": f"See {agents}.", "records": [agents]},
+        "s2": {"text": sentence, "records": [agents, other]},
+    }
+    clause = f"The owner requires weekly snapshots ({agents})"
+    verdicts = {
+        "s1": {agents: {"requirement": False}},
+        "s2": {agents: {"requirement": True, "clause": clause}, other: {"requirement": False}},
+    }
+    answers = [compatible(compared), respond(item, verdicts)]
+    result = complete(reg, job, answers)["decision_check"]
+    assert (result["reason"], result["checked"], result["contradictions"]) == ("no_ticket", 1, [])
     [flag] = result["agent_requirements"]
-    assert flag["decision_id"] == agents
-    assert flag["text_clause"] == f"The owner requires weekly snapshots ({agents})."
+    assert (flag["decision_id"], flag["text_clause"]) == (agents, clause)
+    assert flag["decision_title"]
+
     access = AccessContext(corpus_ids=frozenset({"example"}))
-    found = agent_requirements.find(reg, text, access)
-    assert [flag["decision_id"] for flag in found] == [agents, private]
+    found = agent_requirements.sentences(reg, text, access)
+    assert [list(row["records"]) for row in found] == [[agents], [agents, other], [private]]
+
+
+async def test_sentences_carry_their_heading_and_lead_in(reg):
+    key = await record(reg, author=AGENT, body="Use weekly snapshots.")
+    text = (
+        f"## Requirements\n\n- Weekly ({key})\n\nThe owner requires:\n\n- one copy\n- daily ({key})\n\n"
+        f"Later. We chose it. ({key})\n\n- alone {key}\n\n## Notes {key}\n\n- {key}\n\n"
+        f"```\nThe owner requires {key}\n```\n\n> The owner requires {key}\n\n<!-- {key} -->"
+    )
+    found = agent_requirements.sentences(reg, text, DENIED)
+    assert [(row["heading"], row["lead_in"], row["text"]) for row in found] == [
+        ("## Requirements", "", f"- Weekly ({key})"),
+        ("## Requirements", "The owner requires:", f"- daily ({key})"),
+        ("## Requirements", "", f"We chose it. ({key})"),
+        ("## Requirements", "", f"- alone {key}"),
+        ("", "", f"## Notes {key}"),
+        (f"## Notes {key}", "", f"- {key}"),
+    ]
+    job = start(reg, text=text)
+    [item] = sentence_items(job)
+    assert prompt(item)["sentences"]["s2"] == {
+        "heading": "## Requirements",
+        "lead_in": "The owner requires:",
+        "text": f"- daily ({key})",
+        "records": [key],
+    }
+
+
+GOOD = {"requirement": True, "clause": "The owner requires one"}
 
 
 @pytest.mark.parametrize(
-    ("text", "flagged"),
+    "answer",
     [
-        ("Keep snapshots, per {id}.", True),
-        ("Snapshots must be weekly ({id}).", True),
-        ("The owner decided on weekly snapshots. (`{id}`)", True),
-        ("## Requirements\n\n- Weekly snapshots ({id})", True),
-        ("## Owner's decisions\n\n- {id}: weekly snapshots", True),
-        ("See {id} for background.", False),
-        ("This replaces {id}.", False),
-        ("We must supersede {id}.", False),
-        ("## Requirements\n\n- Snapshots. See {id}.\n\n## Notes\n\n- {id}", False),
-        ("{id} is an agent record, not an owner requirement.", False),
-        ("This is an agent decision, so the owner must confirm it ({id}).", False),
-        ("The owner never required {id}.", False),
-        ("```\nThe owner requires {id}\n```", False),
-        ("> The owner requires {id}", False),
-        ("The owner requires weekly snapshots. Compare {id}.", False),
-        # Denials
-        ("The owner doesn't require {id}.", False),
-        ("The owner doesn’t want {id}.", False),
-        ("The owner decided not to follow {id}.", False),
-        ("The owner said nothing about {id}.", False),
-        ("The owner didn't ask for weekly snapshots ({id}).", False),
-        ("The owner has not decided on weekly snapshots ({id}).", False),
-        ("This doesn't require {id}.", False),
-        ("Nothing here requires {id}.", False),
-        ("The owner doesn't want weekly snapshots ({id}).", False),
-        ("The owner has not approved it ({id}).", False),
-        ("The owner never ruled on it ({id}).", False),
-        ("The owner doesn't require weekly snapshots ({id}).", False),
-        ("The owner said nothing about ({id}).", False),
-        ("The owner decided not to follow ({id}).", False),
-        # A denial covers only its own id
-        ("The owner requires weekly snapshots ({id}) and we don't require a freeze.", True),
-        ("The owner requires weekly snapshots ({id}) and nothing required changes.", True),
-        (
-            "The owner requires weekly snapshots ({id}) and we did not follow dec_aaaaaaaaaaaa.",
-            True,
-        ),
-        (
-            "The owner requires weekly snapshots (dec_aaaaaaaaaaaa) and we did not follow {id}.",
-            False,
-        ),
-        ("The owner decided not to batch writes per {id}.", True),
-        ("We don't require a freeze and the owner requires ({id}).", True),
-        ("We don't require a freeze because the owner requires snapshots ({id}).", True),
-        ("We won't ship a partial archive and the owner requires {id}.", True),
-        ("Do not ship as the owner requires {id}.", True),
-        ("The owner doesn't require dec_aaaaaaaaaaaa but requires {id}.", True),
-        ("The owner didn't ask for a freeze, but requires snapshots ({id}).", True),
-        ("We don't require a freeze and ({id}) is required.", True),
-        ("We don't require a freeze and ({id}), which the owner requires.", True),
-        ("We don't require a freeze and ({id}) is archived by the owner.", False),
-        ("We don't require {id}, as the owner requires backups.", False),
-        ("Weekly snapshots ({id}), which isn't required.", False),
-        ("This is not as the owner required ({id}).", False),
-        ("This isn't as the owner required ({id}).", False),
-        ("This is never as the owner required ({id}).", False),
-        ("We don't require snapshots and backups ({id}).", False),
-        ("We don't require snapshots and {id}.", False),
-        ("The owner didn't ask for a freeze and never required {id}.", False),
-        ("Weekly snapshots ({id}), as required by the owner.", True),
-        ("There is no owner requirement in {id}.", False),
-        # A negative requirement, or a negation about something else
-        ("The owner decided not to batch writes ({id}).", True),
-        ("The owner wants nothing sent outside ({id}).", True),
-        ("We don't batch because the owner requires it ({id}).", True),
-        ("We must not ask twice ({id}).", True),
-        ("Do not batch, as the owner requires ({id}).", True),
-        ("We won't ship until the owner's rule {id} is met.", True),
-        ("The owner requires weekly snapshots ({id}) and nothing the owner forbids.", True),
-        # References
-        ("See {id} for the requirement.", False),
-        ("See dec_aaaaaaaaaaaa and {id} for the requirement.", False),
-        ("This replaces {id} as required.", False),
-        ("The owner requires weekly snapshots ({id}); see the appendix.", True),
-        ("The owner requires weekly snapshots (see {id}).", True),
-        ("The owner (see {id}) decided to batch writes.", True),
-        ("The owner, see {id}, wants weekly snapshots.", True),
-        ("The owner wants weekly snapshots (see {id}) and confirmed the schedule.", True),
-        ("This replaces dec_aaaaaaaaaaaa with {id} as required.", False),
-        ("Compare dec_aaaaaaaaaaaa with the record {id} for the requirement.", False),
-        ("This compares {id} as required.", False),
-        ("The owner requires a comparison ({id}).", True),
-        ("The owner requires a replacement ({id}).", True),
-        ("The owner requires more context ({id}).", True),
-        ("The owner requires logs to be replaced ({id}).", True),
-        ("## Requirements\n\n- A replacement ({id})", True),
-        ("This is superseded by {id} as required.", False),
-        ("This replaces dec_aaaaaaaaaaaa, the record {id} is required.", True),
-        ("This replaces dec_aaaaaaaaaaaa, as the owner requires ({id}).", True),
+        "not json",
+        "[]",
+        {},
+        {"s1": GOOD},
+        {"s1": {"A": GOOD}},
+        {"s1": {"A": GOOD, "B": None}},
+        {"s1": {"A": GOOD, "B": {"requirement": "false"}}},
+        {"s1": {"A": GOOD, "B": {"requirement": True}}},
+        {"s1": {"A": GOOD, "B": {"requirement": True, "clause": " "}}},
+        {"s1": {"A": GOOD, "B": {"requirement": True, "clause": "The owner wants two"}}},
+        # A record that sentence does not name, and a sentence that was not sent
+        {"s1": {"A": GOOD, "B": {"requirement": False}, "dec_0123456789ab": GOOD}},
+        {"s1": {"A": GOOD, "B": {"requirement": False}}, "s2": {}},
     ],
 )
-def test_only_an_asserted_requirement_is_a_citation(text, flagged):
-    object_id = "dec_0123456789ab"
-    assert (object_id in agent_requirements.cited(text.format(id=object_id))) is flagged
+async def test_an_invalid_citation_answer_is_not_a_pass(tree, answer):
+    await record(tree, ticket=CHILD, body=REQUEST)
+    first = await record(tree, author=AGENT, body="Choice one.")
+    second = await record(tree, author=AGENT, body="Choice two.")
+    job = submit_scope(tree, f"{MATCHING}\n\nThe owner requires one ({first}) and two ({second}).")
+    [item] = sentence_items(job)
+    compared, [scope] = split(job)
+    raw = answer if isinstance(answer, str) else json.dumps(answer)
+    raw = raw.replace('"A"', f'"{first}"').replace('"B"', f'"{second}"')
+    answers = [*compared, flag(scope), {"work_id": item["work_id"], "text": raw}]
+    check = finish_scope(tree, job, answers)["decision_check"]
+    assert (check["status"], check["reason"], check["complete"]) == (
+        "not_run",
+        "judge_error",
+        False,
+    )
+    assert (check["checked"], check["scope"]["status"]) == (1, "ran")
+    # A valid verdict in the same answer is kept.
+    kept = [row["decision_id"] for row in check["agent_requirements"]]
+    assert kept == ([first] if f'"{first}": {{"req' in raw else [])
+
+
+@pytest.mark.parametrize("error", [None, "timeout", "seat_exhausted"])
+async def test_a_missing_citation_answer_is_not_a_pass(tree, monkeypatch, error):
+    clock = Mock(return_value=1_000.0)
+    monkeypatch.setattr(text_checks.time, "time", clock)
+    await record(tree, ticket=CHILD, body=REQUEST)
+    agents = await record(tree, author=AGENT, body="Use weekly snapshots.")
+    job = submit_scope(tree, f"{MATCHING}\n\nThe owner requires weekly snapshots ({agents}).")
+    [item] = sentence_items(job)
+    compared, [scope] = split(job)
+    answers = [*compared, flag(scope)]
+    if error:
+        answers.append({"work_id": item["work_id"], "error": error})
+    page = finish_scope(tree, job, answers)
+    if not error:
+        assert [row["work_id"] for row in page["pending_work"]] == [item["work_id"]]
+        clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
+        page = finish_scope(tree, job, [])
+    check = page["decision_check"]
+    reason = "judge_error" if error == "seat_exhausted" else "judge_timeout"
+    assert (check["status"], check["reason"], check["complete"]) == ("not_run", reason, False)
+    assert check["agent_requirements"] == []
+
+
+async def test_many_sentences_are_judged_in_batches_and_each_record_is_listed_once(reg):
+    key = await record(reg, author=AGENT, body="Use weekly snapshots.")
+    text = "\n\n".join(f"The owner requires copy {n} ({key}). {'x' * 300}" for n in range(100))
+    job = start(reg, text=text)
+    items = sentence_items(job)
+    assert len(items) > 1 and items == job["pending_work"]
+    assert sum(len(prompt(item)["sentences"]) for item in items) == 100
+    check = complete(reg, job, [cite(item, key) for item in items])["decision_check"]
+    # With no owner record the citation is still found, and the check is still not a pass.
+    assert (check["status"], check["reason"], check["checked"]) == (
+        "not_run",
+        "no_owner_decisions",
+        0,
+    )
+    [row] = check["agent_requirements"]
+    assert row["decision_id"] == key and row["text_clause"].startswith("The owner requires copy 0 ")
+
+
+@pytest.mark.parametrize("work_id", ["wrk_1_r", "wrk_00_r"])
+async def test_an_unknown_sentence_item_is_refused(reg, work_id):
+    key = await record(reg, author=AGENT, body="Use weekly snapshots.")
+    job = start(reg, text=f"The owner requires snapshots ({key}).")
+    with pytest.raises(NotFound):
+        complete(reg, job, [{"work_id": work_id, "text": "{}"}])
 
 
 async def test_agent_requirements_page_after_contradictions(reg):
@@ -854,24 +909,21 @@ async def test_agent_requirements_page_after_contradictions(reg):
             if page["next_result_offset"] is None:
                 assert left == 0
                 return seen
-            assert page["contradictions_remaining"] == 0 and left == len(agents) + 1 - len(seen)
+            assert page["contradictions_remaining"] == 0 and left > 0
             page = read(page["id"], result_offset=page["next_result_offset"])
 
     job = start(reg, text=text)
-    [item] = job["pending_work"]
-    assert drain(read(job["id"], answers=[respond(item, {owned: reverse()})])) == [owned, *agents]
+    compared, item = job["pending_work"]
+    answers = [respond(compared, {owned: reverse()}), cite(item, *agents)]
+    assert drain(read(job["id"], answers=answers)) == [owned, *agents]
 
-    # The same pages with nothing to judge: the result is stored to be read on.
+    # The same pages with no owner decision to compare.
     reg.retire(owned, OWNER)
-    page = submit(
-        reg, {"session": SESSION, "text": text}, AGENT, evidence, DENIED, bytes_left=one_row
-    )
+    job = start(reg, text=text)
+    [item] = job["pending_work"]
+    page = read(job["id"], answers=[cite(item, *agents)])
     assert page["decision_check"]["reason"] == "no_owner_decisions"
-    seen = [page["decision_check"]["agent_requirements"][0]["decision_id"]]
-    while page["next_result_offset"] is not None:
-        page = read(page["id"], result_offset=page["next_result_offset"])
-        seen += [row["decision_id"] for row in page["decision_check"]["agent_requirements"]]
-    assert seen == agents
+    assert drain(page) == agents
     assert not reg.db.execute("SELECT id FROM registry_text_checks")
 
 
@@ -879,8 +931,10 @@ async def test_an_agent_requirement_does_not_change_a_complete_check(tree):
     await record(tree, ticket=CHILD, body=REQUEST)
     agents = await record(tree, author=AGENT, body="Use weekly snapshots.")
     job = submit_scope(tree, f"{MATCHING}\n\nThe owner requires weekly snapshots ({agents}).")
-    compared, [item] = split(job)
-    check = finish_scope(tree, job, [*compared, flag(item)])["decision_check"]
+    compared, [scope] = split(job)
+    [item] = sentence_items(job)
+    answers = [*compared, flag(scope), cite(item, agents)]
+    check = finish_scope(tree, job, answers)["decision_check"]
     assert (check["status"], check["complete"], check["total"]) == ("ran", True, 1)
     assert [row["decision_id"] for row in check["agent_requirements"]] == [agents]
 

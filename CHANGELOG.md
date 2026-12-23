@@ -50,7 +50,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `check_text_decisions` adds `total` and `complete` next to `checked`.
   `complete` is true only when `status` is `ran`: every decision was compared and
   the scope comparison ran. New `agent_requirements` lists agent-authored records
-  the text cites as requirements. See `docs/source-questions.md`.
+  the text cites as requirements. The submitting agent judges each sentence that
+  names one, and a missing or invalid answer makes the check `not_run`. See `docs/source-questions.md`.
 - **One script installs shared agent hooks and rules in a repository.**
   `python3 scripts/install_shared_tooling.py --target <repository>` adds hooks
   for Claude Code, Codex, Grok, Antigravity (`agy`) and the kory CLI, and one
