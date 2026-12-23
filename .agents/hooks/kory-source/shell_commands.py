@@ -13,6 +13,8 @@ import re
 UNKNOWN = "\ufffc"
 _ASSIGN = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
 _KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "time"}
+_OPENS = {"if", "while", "until", "for", "case", "select", "{"}
+_CLOSES = {"fi", "done", "esac", "}"}
 _WRAPPERS = {"sudo", "env", "command", "nohup", "nice", "timeout", "exec", "builtin", "xargs"}
 _WRAPPER_VALUES = {
     "sudo": {"-u", "-g"},
@@ -36,6 +38,10 @@ class Command:
         self.words: list[str] = []
         self.writes: list[tuple[str, str]] = []  # (mode, path) of each output redirect
         self.stdin = ""
+        # The operators around it, the subshells it is in, and the one before the innermost.
+        self.before = self.after = self.outer = ""
+        self.group: tuple[int, ...] = ()
+        self.in_block = False  # In an if, a loop, a case, a function or braces.
 
 
 class _Reader:
@@ -44,11 +50,23 @@ class _Reader:
         self.done: list[Command] = []
         self.now = Command()
         self.heredocs: list[tuple[str, Command]] = []
+        self.group: tuple[int, ...] = ()
+        self.groups = self.blocks = 0
 
-    def end(self) -> None:
-        words = self.now.words
-        while words and words[0] in _KEYWORDS:
+    def enter(self) -> tuple[int, ...]:
+        self.groups += 1
+        return (*self.group, self.groups)
+
+    def end(self, operator: str = "") -> None:
+        words, last = self.now.words, self.now
+        empty = not words and not last.writes
+        while words:
+            self.blocks += words[0] in _OPENS
+            self.blocks -= words[0] in _CLOSES and self.blocks > 0
+            if words[0] not in _KEYWORDS:
+                break
             words.pop(0)
+        last.after, last.group, last.in_block = operator, self.group, self.blocks > 0
         while words and (found := _ASSIGN.fullmatch(words[0])):
             if len(words) == 1 or words[1:2] and _ASSIGN.fullmatch(words[1]):
                 self.names[found.group(1)] = found.group(2)
@@ -58,8 +76,16 @@ class _Reader:
                 if found := _ASSIGN.fullmatch(word):
                     self.names[found.group(1)] = found.group(2)
         if words or self.now.writes:
-            self.done.append(self.now)
+            self.done.append(last)
         self.now = Command()
+        # A line may break after an operator, which still joins the two commands.
+        self.now.before = last.before if empty and operator == "\n" else operator
+        self.now.outer = last.outer if empty else ""
+        if operator == "(":
+            self.group = self.enter()
+            self.now.outer = last.outer if last.before == "(" else last.before
+        elif operator == ")":
+            self.group = self.group[:-1]
 
     def skip_heredocs(self) -> None:
         """Called just after a newline: take the bodies of the heredocs before it."""
@@ -92,7 +118,11 @@ class _Reader:
                 inner, self.at = text[start + 2 : stop - 1], stop
             if inner.split("2>")[0].strip() == _ROOT_COMMAND:
                 return self.names.get("ROOT/", UNKNOWN)
-            self.done += parse(inner, self.names)
+            commands, group = parse(inner, self.names), self.enter()
+            for command in commands:
+                command.outer = command.outer if command.group else self.now.before
+                command.group = (*group, *command.group)
+            self.done += commands
             return UNKNOWN
         found = re.compile(r"\$(?:\{(\w+)[^}]*\}|(\w+))").match(text, start)
         if not found:
@@ -164,7 +194,7 @@ class _Reader:
             elif char == "\n":
                 self.at += 1
                 pending = self.heredocs
-                self.end()
+                self.end("\n")
                 self.heredocs = pending
                 self.skip_heredocs()
             elif text.startswith("\\\n", self.at):
@@ -175,8 +205,10 @@ class _Reader:
             elif char in "<>" or text.startswith("&>", self.at):
                 self.redirect()
             elif char in ";&|()":
-                self.at += 1
-                self.end()
+                found = re.compile(r"&&|\|\||\|&|.").match(text, self.at)
+                operator = found.group() if found else char
+                self.at += len(operator)
+                self.end(operator)
             else:
                 word = self.word()
                 if not (word.isdigit() and text[self.at : self.at + 1] in ("<", ">")):
@@ -304,10 +336,12 @@ class Run:
             return self.stdin_text()
         if not self.settled:
             raise Unreadable("the same command can change its file first")
-        if UNKNOWN in path or UNKNOWN in self.folder:
+        full = os.path.join(self.folder, os.path.expanduser(path))
+        if UNKNOWN in path:
             raise Unreadable("the name of its file is built by the shell")
+        if UNKNOWN in full:
+            raise Unreadable("the folder of its file is not certain: name its full path")
         try:
-            full = os.path.join(self.folder, os.path.expanduser(path))
             with open(full, encoding="utf-8") as file:
                 return file.read()
         except (OSError, ValueError) as exc:
@@ -321,20 +355,61 @@ class Run:
         return self.stdin
 
 
+class _Folders:
+    """The folder each command starts in, or UNKNOWN when a ``cd`` may not have run."""
+
+    def __init__(self, cwd: str):
+        # By subshell: its folder, whether this list of commands moved, and whether it might not.
+        self.known: dict[tuple[int, ...], tuple[str, bool, bool]] = {(): (cwd, False, False)}
+
+    def _step(self, group: tuple[int, ...], operator: str) -> None:
+        """Take the operator before a command into account."""
+        folder, moved, maybe = self.known[group]
+        if operator not in ("&&", "|", "|&"):
+            # Another list starts. "a && cd b" may not have moved, and "cd b && c &" did not.
+            folder = UNKNOWN if maybe or moved and operator == "&" else folder
+            moved = moved and operator == "||"
+            maybe = False
+        self.known[group] = (folder, moved, maybe)
+
+    def enter(self, command: Command) -> str:
+        group = command.group
+        if group in self.known:
+            self._step(group, command.before)
+        else:
+            around = next(
+                group[:size] for size in range(len(group), -1, -1) if group[:size] in self.known
+            )
+            self._step(around, command.outer)
+            self.known[group] = (self.known[around][0], False, False)
+        return self.known[group][0]
+
+    def move(self, command: Command, words: list[str]) -> None:
+        folder = self.known[command.group][0]
+        to = UNKNOWN if "-" in words[1:] else (_plain(words[1:]) or [os.path.expanduser("~")])[0]
+        pipe = ("|", "|&")
+        if command.in_block or command.before in ("||", *pipe) or command.after in ("&", *pipe):
+            to = UNKNOWN
+            folder = ""
+        maybe = command.before == "&&"
+        self.known[command.group] = (os.path.join(folder, to), True, maybe)
+
+
 def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
     """Every simple command of ``text`` in order, also inside ``bash -c`` and ``eval``."""
     marks = re.findall(r"(?<!<)<<(?!<)-?\s*(.)", text)
     quoted = bool(marks) and all(mark in "\\'\"" for mark in marks)
     found: list[Run] = []
-    folder, settled = cwd, True
+    folders, settled = _Folders(cwd), True
     for command in parse(text, {"HOME": os.path.expanduser("~"), "PWD": cwd}):
+        folder = folders.enter(command)
         settled = settled and all(path == "/dev/null" for _, path in command.writes)
         words = _unwrap(command.words)
         if not words:
             continue
         name = os.path.basename(words[0])
         if name in ("cd", "pushd"):
-            folder = os.path.join(folder, (_plain(words[1:]) or [os.path.expanduser("~")])[0])
+            folders.move(command, words)
         elif name in SHELLS | {"eval"} and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])

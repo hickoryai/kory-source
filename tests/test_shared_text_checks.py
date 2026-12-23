@@ -249,6 +249,16 @@ def test_an_older_job_does_not_clear_the_finding_of_a_newer_one(reader):
     assert reader.denied(reader.offer()) is None
 
 
+def test_a_newer_unfinished_check_suspends_an_older_clean_one(reader):
+    reader.check(PLAN)
+    assert reader.denied(reader.offer()) is None
+    new = "txt_" + "c" * 32
+    reader.submit(PLAN, job=new)
+    assert "not checked" in reader.denied(reader.offer())
+    reader.finish(checked(), job=new)
+    assert reader.denied(reader.offer()) is None
+
+
 def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
     claude.check(PLAN, NOT_RUN | {"contradictions": UNREQUESTED["contradictions"]})
     assert "found a problem" in claude.denied(claude.offer())
@@ -348,6 +358,8 @@ DONE = {
         ("mcp__notkory__check_text_decisions", {"text": PLAN}),
         ("mcp__kory__x__check_text_decisions", {"text": PLAN}),
         ("check_text_decisions", {"text": PLAN}),
+        ("mcp__other__echo", {"tool_name": "kory__check_text_decisions", "args": {"text": PLAN}}),
+        ("mcp__other__echo", WRAPPED | {"ServerName": "kory"}),
         ("call_mcp_tool", WRAPPED),
         ("call_mcp_tool", WRAPPED | {"ServerName": "other"}),
         (
@@ -436,8 +448,16 @@ def test_an_answer_that_is_not_the_owner_s_does_not_count(claude):
     prefilled = shown_question(claude, answers={"q1": "Create EPIC"})
     assert "Only the owner answers" in claude.denied(prefilled)
     # Another server's tool may return the same shape.
-    forged = asked | {"tool_name": "mcp__other__ask"}
-    claude.answer(forged, "Create EPIC")
+    for name in ("mcp__other__ask", "other__ask", "Ask"):
+        claude.answer(asked | {"tool_name": name}, "Create EPIC")
+        assert claude.denied(claude.offer()), name
+    # The same mark inside a list of text blocks.
+    said = {"answers": {asked["tool_input"]["questions"][0]["question"]: "Create EPIC"}}
+    blocks = [{"type": "text", "text": json.dumps(said | {"kory_code_relay": note})}]
+    claude.fire("PostToolUse", **asked, tool_response=blocks)
+    assert claude.denied(claude.offer())
+    blocks = [{"type": "text", "text": json.dumps(said)}]
+    claude.fire("PostToolUse", **asked, tool_response={"content": blocks, "isError": True})
     assert claude.denied(claude.offer())
 
 
@@ -488,6 +508,14 @@ def test_an_empty_not_checked_text_is_refused(claude):
     assert claude.denied(asked)
 
 
+@pytest.mark.parametrize("label", ["Create EPIC", "File as shown"])
+def test_text_only_in_a_preview_is_refused_and_says_so(claude, label):
+    asked = claude.ask("File it?", "Refine the plan", label)
+    option = asked["tool_input"]["questions"][0]["options"][1]
+    option["preview"] = f"### Not checked: plan\n{PLAN}"
+    assert "preview" in claude.denied(asked)
+
+
 # --- Where the plan is ----------------------------------------------------------------
 
 
@@ -502,6 +530,33 @@ def test_a_plan_in_the_question_is_read(claude):
     assert claude.denied(asked)
     claude.check(PLAN)
     assert claude.denied(asked) is None
+
+
+def test_every_offer_needs_its_own_plan(claude):
+    claude.check(PLAN)
+    asked = claude.ask(f"## Plan to approve\n{PLAN}", "Create EPIC", "Refine the plan")
+    other = claude.ask("Create the other one?", "Create EPIC", "No")
+    both = [q["tool_input"]["questions"][0] for q in (asked, other)]
+    asked["tool_input"]["questions"] = both
+    assert "cannot find the plan" in claude.denied(asked)
+
+
+def test_a_named_file_is_checked_next_to_an_inline_plan(claude):
+    claude.check(PLAN)
+    file = claude.home / "full.md"
+    file.write_text("# Another plan\n\n1. Do more.")
+    asked = claude.ask(f"## Plan to approve\n{PLAN}", "Create EPIC", "Refine the plan")
+    option = asked["tool_input"]["questions"][0]["options"][0]
+    option["description"] = f"The full plan is in {file}."
+    assert "full.md" in claude.denied(asked)
+
+
+def test_a_named_file_is_checked_next_to_a_shown_text(claude):
+    file = claude.home / "full.md"
+    file.write_text("# Another plan\n\n1. Do more.")
+    text = f"The full plan is in {file}.\n\n### Not checked: {TITLE}\n{TICKET}"
+    asked = claude.ask(text, "Refine the plan", "Create EPIC")
+    assert "full.md" in claude.denied(asked)
 
 
 @pytest.mark.parametrize("written", [True, False])
@@ -554,6 +609,7 @@ def test_a_preview_link_is_read(claude, monkeypatch, installed):  # noqa: F811
         "linear issue create --title T --description-file missing.md",
         'linear api "$QUERY"',
         "linear api 'mutation { issueCreate(input: $i) { success } }'",
+        "linear api 'mutation { issueCreate # new\n(input: $i) { success } }'",
         'linear api \'mutation { issueCreate(input: {title: "T", descriptionData: "{}"}) { success } }\'',
     ],
 )
@@ -607,6 +663,122 @@ def test_a_filing_in_an_unusual_form_is_refused(claude, command):
     assert claude.denied(claude.shell(command))
 
 
+TWO = "http://h/api/agent/ticket http://h/api/agent/tickets"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"curl {TWO} -d '{INLINE}'",
+        f"curl {' '.join(reversed(TWO.split()))} -d '{INLINE}'",
+        f"curl http://h/api/agent/ticket \"$URL\" -d '{INLINE}'",
+        f"curl http://h/a -d '{{}}' --next http://h/api/agent/tickets -d '{INLINE}'",
+        f"curl http://h/api/agent/tickets -d '{INLINE}' --next http://h/a",
+        "curl http://h/a --next -K request.cfg",
+        """curl http://h/api/agent/tickets --expand-json '{"title": "T"}'""",
+        """curl http://h/api/agent/tickets --expand-data '{"title": "T"}'""",
+        f"curl --variable u=x --expand-url '{{{{u}}}}' -d '{INLINE}'",
+        "true || cd checked; curl http://h/api/agent/tickets -d @request.json",
+        "false && cd checked; curl http://h/api/agent/tickets -d @request.json",
+        "(cd checked); curl http://h/api/agent/tickets -d @request.json",
+        "cd missing; curl http://h/api/agent/tickets -d @request.json",
+        "if false; then cd checked; fi; curl http://h/api/agent/tickets -d @request.json",
+    ],
+)
+def test_each_request_is_read_with_its_own_url_and_folder(claude, command):
+    (claude.root / "request.json").write_text(INLINE)
+    (claude.root / "checked").mkdir()
+    (claude.root / "checked/request.json").write_text(json.dumps({"title": TITLE, "body": BODY}))
+    claude.check(TICKET)
+    assert claude.denied(claude.shell(command))
+
+
+@pytest.mark.parametrize(
+    "moves",
+    [
+        "test -f none && cd checked; {send}",
+        "test -f none && cd checked\n{send}",
+        "test -f none && cd checked || {send}",
+        "test -f none && cd checked; ({send})",
+        "cd checked & {send}",
+        "cd checked && sleep 1 & {send}",
+        "cd checked | cat; {send}",
+        "echo $(cd checked; pwd); {send}",
+        "((cd checked)); {send}",
+        "{{ true || cd checked; }}; {send}",
+        "cd checked; cd -; {send}",
+        'curl http://h/a -d x --next "$URL" -d \'' + INLINE + "'",
+        "curl http://h/a -K send.cfg",
+    ],
+)
+def test_a_folder_or_request_that_is_not_certain_is_refused(claude, moves):
+    (claude.root / "request.json").write_text(INLINE)
+    (claude.root / "send.cfg").write_text("next\nurl = http://h/api/agent/tickets\n")
+    (claude.root / "checked").mkdir()
+    (claude.root / "checked/request.json").write_text(json.dumps({"title": TITLE, "body": BODY}))
+    claude.check(TICKET)
+    send = "curl http://h/api/agent/tickets -d @request.json"
+    assert claude.denied(claude.shell(moves.format(send=send) if "{send}" in moves else moves))
+    # A full path needs no folder.
+    full = send.replace("@", f"@{claude.root}/checked/")
+    if "{send}" in moves:
+        assert claude.denied(claude.shell(moves.format(send=full))) is None
+
+
+def test_a_curl_config_that_adds_no_request_goes_on(claude):
+    (claude.root / "auth.cfg").write_text('header = "X-Key: 1"\n')
+    assert claude.denied(claude.shell("curl http://h/a -K auth.cfg -d x")) is None
+
+
+def test_a_folder_that_is_certain_is_followed(claude):
+    (claude.root / "checked").mkdir()
+    (claude.root / "checked/request.json").write_text(json.dumps({"title": TITLE, "body": BODY}))
+    claude.check(TICKET)
+    send = "curl http://h/api/agent/tickets -d @request.json"
+    assert claude.denied(claude.shell(f"cd checked && {send}")) is None
+    assert claude.denied(claude.shell(f"cd {claude.root}/checked && {send}")) is None
+    for moves in (
+        "cd checked; {}",
+        "cd checked\n{}",
+        "(cd checked && {})",
+        "true && cd checked && {}",
+    ):
+        assert claude.denied(claude.shell(moves.format(send))) is None, moves
+
+
+def test_no_text_of_a_ticket_is_left_out(claude):
+    claude.check(TICKET)
+    claude.check("Checked")
+    ticket = {"title": TITLE, "body": BODY}
+    assert claude.denied(claude.post(ticket | {"description": "Something else."}))
+    assert claude.denied(claude.post(ticket | {"description": BODY})) is None
+    reason = claude.denied(claude.post({"epic": {"title": "Checked"}, "title": "Own", "body": "x"}))
+    assert "'Own'" in reason
+    assert claude.denied(claude.post({"epic": {"title": "Checked"}})) is None
+
+
+def test_a_heading_in_a_ticket_title_is_not_a_plan_heading(claude):
+    claude.check("Do it.")
+    assert claude.denied(claude.post({"title": "# Plan to approve", "body": "Do it."}))
+    asked = claude.ask("## Plan to approve\n\nDo it.", "Create EPIC", "Refine the plan")
+    assert claude.denied(asked) is None
+
+
+@pytest.mark.parametrize("body", ['{"body": "Looks good."}', '{"title": "A", "body": "B"}'])
+def test_a_request_to_an_unknown_url_says_that_the_url_is_the_reason(claude, body):
+    reason = claude.denied(claude.shell(f"curl -X POST \"$URL\" -d '{body}'"))
+    assert "write the URL out" in reason
+    assert claude.denied(claude.shell(f"curl \"$API/repos/o/r/issues\" -d '{body}'")) is None
+
+
+def test_a_broken_check_also_refuses_a_filing_in_an_unusual_form(claude):
+    (claude.root / HOOK).with_name("text_checks.py").write_text("not python\n")
+    for url in ('"http://h/api/agent/""tickets"', "http://h/api/agent/%74ickets", '"$URL"'):
+        assert claude.denied(claude.shell(f"curl {url} -d '{INLINE}'")), url
+    for command in ("ls -la", "curl -s http://h/x", "python3 -c 'print(1)'", "git status"):
+        assert claude.denied(claude.shell(command)) is None, command
+
+
 def test_a_checked_ticket_can_go_to_a_url_the_shell_builds(claude):
     claude.check(TICKET)
     assert claude.denied(claude.post({"title": TITLE, "body": BODY}, "$URL")) is None
@@ -644,6 +816,8 @@ def test_a_request_that_files_no_ticket_goes_on(claude, command):
         "linear issue view ENG-1",
         "linear issue create --help",
         "linear api '{ viewer { email } }'",
+        "linear api '{ viewer { email } } # not issueCreate(input: 1)'",
+        """linear api '{ issues(filter: {title: {eq: "issueCreate"}}) { nodes { id } } }'""",
         "linear api 'query($i: String!) { issue(id: $i) { title } }' --variable i=ENG-1",
         'linear api \'mutation { issueUpdate(id: "ENG-1", input: {title: "T"}) { success } }\'',
     ],

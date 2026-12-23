@@ -22,15 +22,27 @@ ROOT = HERE.parents[2]
 _SECONDS = 8
 # Calls that may offer or file a plan or ticket. Known here, so that a broken check still refuses.
 _FILES = re.compile(
-    r"create\s+epic|createEpic|/api/agent/ticket|issue(?:Batch)?Create|not checked:"
+    r"create\s+epic|createEpic|/api/agent/ticket|issue(?:Batch)?Create|not checked:|file as shown"
     r"|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
+)
+# A request whose URL or body only the shell or curl knows.
+_SENDS = re.compile(
+    r"\bcurl\b(?=.*[$`]).*\s(?:-\w*[dKFT]|--(?:data|json|config|form|upload|expand|next))", re.S
 )
 _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
 
 # No cache files in the repository.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
+
+
+def _may_file(command: str) -> bool:
+    """Whether ``command`` can be a filing, also with quotes or codes inside its words."""
+    from urllib.parse import unquote
+
+    plain = unquote(re.sub(r"['\"\\]", "", command))
+    return any(map(_FILES.search, (command, plain))) or bool(_SENDS.search(command))
 
 
 def _deny(client: str, reason: str) -> int:
@@ -104,7 +116,7 @@ def _refuse_unchecked(payload) -> str | None:  # noqa: ANN001 - payload loads la
     except (Exception, SystemExit) as exc:
         # Every command is read above, because a filing can be written in many ways. A broken
         # check must not stop all of them, so here only one that looks like a filing is refused.
-        if not _FILES.search(asked):
+        if not _may_file(asked):
             return None
         why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
         return (

@@ -170,7 +170,8 @@ A ticket's text is its title, a blank line, then its body. The hook reads the
 agent's own `check_text_decisions` and `complete_text_decision_check` calls. Any
 change to a text, apart from blank space around it, needs a new check. Only the
 check tools of the server named `kory` count, and only the newest check of a text
-speaks for it.
+speaks for it, also while that check is not finished. A verdict belongs to the text
+alone: the hook does not compare the ticket or the kind the check was given.
 
 | Verdict | When | Then |
 |---|---|---|
@@ -180,20 +181,23 @@ speaks for it.
 
 **Owner's pick.** For text that is not checked, the hook allows one structured
 question that shows every text in full in the question itself, each under its own line
-`### Not checked: plan` or `### Not checked: <ticket title>`. The owner's pick of
+`### Not checked: plan` or `### Not checked: <ticket title>`. Text in an option's
+`preview` does not count as shown. The owner's pick of
 `Create EPIC` or `File as shown` lets the agent file those exact texts. That
 option must be neither first nor recommended, because some clients answer for an
 absent owner with the first or the recommended option.
 
-**Where the plan is read.** First in the question under a `Plan to approve`
-heading, then in a Markdown file the question names, then in this turn's reply.
+**Where the plan is read.** In the question under a `Plan to approve` heading and in
+every Markdown file the question names, or else in this turn's reply. Each question
+that offers `Create EPIC` needs its own plan.
 Claude Code writes its reply to the transcript only after the hook ran, so there
 the plan must be in the question or in a file. A `?preview=` link needs
-`KORY_CODE_ROOT`. Every Markdown file the question names must have a clean check.
+`KORY_CODE_ROOT`. Every one of these texts must have a clean check.
 
 **Requests the hook cannot read are refused.** Write the request to a file, then
 send it in a separate command with `curl -d @<file>` or `--description-file`. A
-retry on the tickets route passes only when it carries no title and no body.
+retry on the tickets route passes only when it carries no title and no body. After a
+`cd` that may not run, such as one after `||`, name the file's full path.
 
 A `curl` whose URL only the shell knows, such as `"$URL"`, is read by its body. A
 body that looks like a ticket needs a clean check. A body that cannot be read is
@@ -220,6 +224,7 @@ It does not catch
 - a script file that files a ticket by itself, such as `python3 file.py`;
 - an inline script that hides the route or the call, such as one that builds the
   route from parts. Only common ways to send a request are recognised;
+- a shell variable that is set in a part of the command that does not run;
 - a file that another process changes between the hook's read and the command's
   read. The hook checks the content the file has when the hook runs;
 - a direct request to Linear's own API, or a Linear MCP tool;

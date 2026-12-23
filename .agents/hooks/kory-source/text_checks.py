@@ -31,6 +31,9 @@ _CHECK = r"(check_text_decisions|complete_text_decision_check)"
 # Any server can offer a tool of this name, so the name must say that it is Kory's.
 _KORY = r"(?:claude_ai_)?kory(?:[-_]source)?"
 _KORY_CHECK = re.compile(rf"(?:mcp__?)?{_KORY}__?{_CHECK}", re.I)
+# Only these client tools pass a call on to a server, and only these ask the owner.
+_WRAPPERS = {"call_mcp_tool", "use_tool"}
+_ASKERS = {"askuserquestion", "request_user_input", "ask_user_question", "ask_question"}
 _JOB = re.compile(r"txt_[0-9a-f]{8,64}")
 # Claude Code gives a hook only this message when a result is too large to show.
 _SAVED_TO = re.compile(r"[Oo]utput has been saved to (/[^\n]+?\.(?:txt|json))\.?(?:\n|$)")
@@ -76,7 +79,7 @@ HOW_TO_CHECK = (
 )
 HOW_TO_ASK = (
     "If the check cannot run or finish, show the owner every text in full in the text of one "
-    "structured question. Start each text with its own line, `### Not checked: plan` or "
+    "structured question, not in an option's `preview`. Start each text with its own line, `### Not checked: plan` or "
     "`### Not checked: <ticket title>`, and put nothing else after it. Offer `Create EPIC` or `File as shown` as an "
     "option that is neither first nor recommended. Only that pick by the owner lets you file, and "
     "only the texts shown."
@@ -139,6 +142,8 @@ def _check_call(payload: Payload) -> tuple[str, dict] | None:
     """The check tool this call used and what it was given, also through a wrapper tool."""
     if found := _KORY_CHECK.fullmatch(payload.tool):
         return found.group(1).lower(), payload.input
+    if payload.tool not in _WRAPPERS:
+        return None
     named = _get(payload.input, "toolname", "tool_name", "name")
     server = _get(payload.input, "servername", "server_name", "server")
     given = _loaded(_get(payload.input, "arguments", "args", "tool_input", "toolinput"))
@@ -225,8 +230,8 @@ def after_tool(payload: Payload) -> None:
         return
     if call := _check_call(payload):
         _note_check(payload, *call)
-    # A server's own tool can return anything, so only the client's question tool counts.
-    elif not payload.tool.startswith(("mcp__", "mcp_")) and (texts := _picked(payload)):
+    # Any other tool can return anything, so only the client's question tool counts.
+    elif payload.tool.lower() in _ASKERS and (texts := _picked(payload)):
         with _open(payload.session) as session:
             picked = session.setdefault("picked", [])
             picked += [key for key in map(digest, texts) if key not in picked]
@@ -260,9 +265,15 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             old = before.get("found", []) if before.get("job") == job else []
             found = [*old, *(row for row in found if row not in old)]
             checks[key] = {"verdict": verdict, "found": found, "job": job}
-        elif not before or (
+        elif (
+            not before
             # A clean page cannot clear a finding on another page of the same job.
-            verdict == "clean" and (before.get("verdict") != "failed" or before.get("job") != job)
+            or verdict == "clean"
+            and (before.get("verdict") != "failed" or before.get("job") != job)
+            # A new check takes the place of an older clean one before it has finished.
+            or tool == "check_text_decisions"
+            and before.get("verdict") == "clean"
+            and before.get("job") != job
         ):
             checks[key] = {"verdict": verdict, "job": job}
 
@@ -281,6 +292,7 @@ class Question:
         texts = [text for name in ("question", "prompt") for text in _strings(_get(data, name))]
         self.fields = [*texts, *_strings(_get(data, "header")), *_strings(self.options)]
         self.shown = [block for text in texts for block in _blocks(text)]
+        self.hidden = any(map(_blocks, _strings(self.options)))
 
     @property
     def names(self) -> list[str]:
@@ -338,16 +350,30 @@ def _answers(result: object, question: Question, only: bool) -> list[str]:
     return list(_strings(value))
 
 
+def _said_with(value: object, depth: int = 0) -> Iterator[str]:
+    """Every text of a result except the questions it repeats. An error counts as no owner."""
+    value = _loaded(value)
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        if depth > 8 or value.get("isError") or value.get("is_error"):
+            yield "not the owner"
+            return
+        for key, item in value.items():
+            if key != "questions":
+                yield from _said_with(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _said_with(item, depth + 1)
+
+
 def _picked(payload: Payload) -> list[str]:
     asked = [question for question in questions(payload) if question.shown]
     if not asked or payload.data.get("error"):
         return []
     result = _loaded(payload.result)
-    extra = (
-        {k: v for k, v in result.items() if k != "questions"} if isinstance(result, dict) else {}
-    )
     # The names of the answers repeat the question, which may quote anything.
-    if any(_NOT_OWNER.search(text) for text in _strings(extra)):
+    if any(_NOT_OWNER.search(text) for text in _said_with(result)):
         return []
     texts = []
     only = len(questions(payload)) == 1
@@ -441,17 +467,18 @@ def _reply(payload: Payload) -> str:
     return "\n\n".join(reversed(texts)) if seen else ""
 
 
-def _plans(payload: Payload, asked: list[Question]) -> list[tuple[str, str]]:
-    """The name and text of each plan an offer is about.
+def _plans(payload: Payload, question: Question) -> list[tuple[str, str]]:
+    """The name and text of each plan one offer is about.
 
-    It is in the question, in a file the question names, or in the reply.
+    It is in the question, in a file the question names, or in the reply. A file that only
+    the text of a plan names is not a plan.
     """
-    fields = [field for q in asked for field in q.fields if not _blocks(field)]
-    if inline := [plan for field in fields if (plan := _headed(field))]:
-        return [("the plan", plan) for plan in inline]
+    fields = [_SHOWN.split(field, maxsplit=1)[0] for field in question.fields]
+    inline = [("the plan", plan) for field in fields if (plan := _headed(field))]
+    fields = [_PLAN.split(field, maxsplit=1)[0] for field in fields]
     folder = payload.cwd or os.getcwd()
-    if files := _named_files(fields, folder):
-        return files
+    if found := inline + _named_files(fields, folder):
+        return found
     reply = _reply(payload)
     if _PREVIEW.search(reply):
         return _named_files([reply], folder)
@@ -466,7 +493,10 @@ def _entries(body: dict) -> list[tuple[str, str]]:
     def one(data: object) -> tuple[str, str]:
         if not isinstance(data, dict):
             raise Unreadable("a ticket in it is not an object")
-        words = data.get("body") or data.get("description")
+        words, more = data.get("body"), data.get("description")
+        if words and more and words != more:
+            raise Unreadable("a ticket in it has a body and a different description")
+        words = words or more
         text = ticket_text(data.get("title"), words)
         return str(data["title"]).strip(), text
 
@@ -475,8 +505,8 @@ def _entries(body: dict) -> list[tuple[str, str]]:
         raise Unreadable("its children are not a list")
     epic = [one(body["epic"])] if isinstance(body.get("epic"), dict) else []
     own = ("title", "body", "description")
-    if children is None or any(body.get(key) for key in own):
-        epic += [] if epic and children is None else [one(body)]
+    if children is None and not epic or any(body.get(key) for key in own):
+        epic.append(one(body))
     return epic + [one(child) for child in children or []]
 
 
@@ -528,7 +558,8 @@ def _sent(run: Run, name: str, value: str) -> str:
 def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[tuple[str, str]]:
     """What ``curl`` files when only the shell knows its URL: nothing, unless its body could."""
     why = "its URL is built by the shell"
-    if config or len(data) > 1 and any(name == "--json" for name, _ in data):
+    split = "--next" in run.words or any(name == "--json" for name, _ in data)
+    if config or len(data) > 1 and split:
         raise Unreadable(why)
     # curl joins several values with "&". An encoded one is never JSON.
     raw = "&".join(_sent(run, n, v) if n != "--data-urlencode" else "=" for n, v in data)
@@ -540,12 +571,27 @@ def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[tuple[s
         return []  # The ticket routes take only JSON.
     if not isinstance(body, dict) or not any(body.get(word) for word in _TICKET_WORDS):
         return []
-    return _request(raw, "tickets")
+    try:
+        return _request(raw, "tickets")
+    except Unreadable as exc:
+        raise Unreadable(
+            f"{why} and its body can be a ticket, but {exc}. If it files none, write the URL out"
+        ) from None
+
+
+def _config_sends(run: Run, path: str) -> bool:
+    """Whether a config file of ``curl`` adds a request or a body, as far as it can be read."""
+    try:
+        text = run.file(path)
+    except Unreadable:
+        return False
+    return bool(re.search(r"^\s*-*(?:url|next|json|data|expand)|https?://", text, re.M))
 
 
 def _curl(run: Run) -> list[tuple[str, str]]:
     """What one ``curl`` posts to a ticket route."""
     urls, data, method, unread, config = [], [], "", False, False
+    configs = []
     args = iter(run.words[1:])
     for arg in args:
         if arg.startswith("--"):
@@ -558,9 +604,11 @@ def _curl(run: Run) -> list[tuple[str, str]]:
                     method = value
                 else:
                     data.append((name, value))
-            elif name.startswith(("--form", "--config", "--upload-file")):
+            elif name.startswith(("--form", "--config", "--upload-file", "--expand-")):
                 unread, config = True, config or not name.startswith("--form")
                 value = value if given else next(args, "")
+                urls += [UNKNOWN] if name == "--expand-url" else []
+                configs += [value] if name == "--config" else []
             elif not given and _CURL_LONG.fullmatch(name):
                 next(args, "")
         elif arg.startswith("-") and len(arg) > 1:
@@ -573,14 +621,17 @@ def _curl(run: Run) -> list[tuple[str, str]]:
                         method = value
                     unread = unread or letter in "FKT"
                     config = config or letter in "KT"
+                    configs += [value] if letter == "K" else []
                     break
         else:
             urls.append(arg)
-    if not urls and config:
-        raise Unreadable("its URL is in a file")
+    later = configs and "--next" in run.words
+    if config and not urls or later or any(_config_sends(run, path) for path in configs):
+        raise Unreadable("its URL or body is in a config file")
     found = [_route(url) for url in urls]
     routes = [route for route, _ in found if route]
-    if not routes and not any(maybe for _, maybe in found):
+    maybe = any(maybe for _, maybe in found)
+    if not routes and not maybe:
         return []
     if not data and not unread and method.upper() in ("", "GET", "HEAD"):
         return []
@@ -588,12 +639,15 @@ def _curl(run: Run) -> list[tuple[str, str]]:
         return _hidden(run, data, config)
     if unread or len(data) != 1 or data[0][0] == "--data-urlencode":
         raise Unreadable("its body is not one JSON value")
-    return _request(_sent(run, *data[0]), routes[0])
+    # curl sends the one body to every URL.
+    if maybe and "tickets" not in routes:
+        return _hidden(run, data, config)
+    return _request(_sent(run, *data[0]), "tickets" if "tickets" in routes else "ticket")
 
 
 _GQL = re.compile(
-    r'\s*(?:"""(?P<block>(?:\\"""|[\s\S])*?)"""|(?P<text>"(?:\\.|[^"\\\n])*")|\$(?P<var>\w+)'
-    r"|(?P<mark>[{}\[\]():])|(?P<word>[^\s,{}\[\]():\"]+)),?"
+    r'\s*(?:(?P<note>#[^\n\r]*)|"""(?P<block>(?:\\"""|[\s\S])*?)"""|(?P<text>"(?:\\.|[^"\\\n])*")|\$(?P<var>\w+)'
+    r"|(?P<mark>[{}\[\]():])|(?P<word>[^\s,{}\[\]():\"#]+)),?"
 )
 
 
@@ -646,14 +700,20 @@ def _linear_api(run: Run, words: list[str]) -> list[tuple[str, str]]:
         elif not arg.startswith("-") and (not query or "{" in arg):
             query = arg
     query = query or run.stdin_text()
-    if UNKNOWN in query and not _MUTATION.search(query):
+    # A comment or a string that names the mutation calls nothing.
+    read = [
+        (str(token.lastgroup), str(token.group(str(token.lastgroup))))
+        for token in _GQL.finditer(query)
+        if token.lastgroup != "note"
+    ]
+    calls = [
+        at for at, (kind, word) in enumerate(read) if kind == "word" and _MUTATION.search(word)
+    ]
+    if UNKNOWN in query and not calls:
         raise Unreadable("its query is built by the shell")
     found = []
-    for call in _MUTATION.finditer(query):
-        tokens = [
-            (str(token.lastgroup), str(token.group(str(token.lastgroup))))
-            for token in _GQL.finditer(query, call.end())
-        ]
+    for at in calls:
+        tokens = read[at + 1 :]
         if tokens[:1] != [("mark", "(")]:
             continue  # The name of the operation, not the call.
         given = _graphql(tokens, names)
@@ -666,7 +726,7 @@ def _linear_api(run: Run, words: list[str]) -> list[tuple[str, str]]:
                 raise Unreadable("the mutation's title and description cannot be read")
             text = ticket_text(issue.get("title"), issue.get("description"))
             found.append((str(issue["title"]).strip(), text))
-    if _MUTATION.search(query) and not found:
+    if calls and not found:
         raise Unreadable("the mutation cannot be read")
     return found
 
@@ -760,7 +820,9 @@ def _refusal(action: str, open_texts: list[tuple[str, str, dict]], client: str) 
     return "\n".join(lines)
 
 
-def _open_texts(payload: Payload, texts: list[tuple[str, str]], picks: bool) -> list:
+def _open_texts(
+    payload: Payload, texts: list[tuple[str, str]], picks: bool, plan: bool = True
+) -> list:
     """The texts that may not go on, each with its last check."""
     if not payload.session:
         return [(name, text, {}) for name, text in texts]
@@ -768,11 +830,12 @@ def _open_texts(payload: Payload, texts: list[tuple[str, str]], picks: bool) -> 
         checks, picked = session.get("checks", {}), session.get("picked", [])
     found = []
     for name, text in texts:
-        known = [checks.get(digest(form), {}) for form in _forms(text)]
+        forms = _forms(text) if plan else [text]  # A ticket's title is part of its text.
+        known = [checks.get(digest(form), {}) for form in forms]
         bad = next((check for check in known if check.get("verdict") == "failed"), None)
         if bad is None and any(check.get("verdict") == "clean" for check in known):
             continue
-        if bad is None and picks and any(digest(form) in picked for form in _forms(text)):
+        if bad is None and picks and any(digest(form) in picked for form in forms):
             continue
         found.append((name, text, bad or {}))
     return found
@@ -781,7 +844,7 @@ def _open_texts(payload: Payload, texts: list[tuple[str, str]], picks: bool) -> 
 def _check_questions(payload: Payload) -> str | None:
     asked = questions(payload)
     offering = [question for question in asked if question.offers(_OFFER)]
-    showing = [question for question in asked if question.shown]
+    showing = [q for q in asked if q.shown or q.offers(_FILE)]
     if not offering and not showing:
         return None
     if _get(payload.input, "answers"):
@@ -793,20 +856,29 @@ def _check_questions(payload: Payload) -> str | None:
         shown = [block for question in showing for block in question.shown]
         if bad := [row for row in _open_texts(payload, shown, False) if row[2]]:
             return _refusal(action, bad, payload.client)
-        if not all(q.pick_is_deliberate and all(t for _, t in q.shown) for q in showing):
+        if not all(
+            q.pick_is_deliberate and q.shown and all(text for _, text in q.shown) for q in showing
+        ):
             return f"{action} is refused. {HOW_TO_ASK}"
-    if not offering:
-        return None
+    for question in offering:
+        if reason := _check_offer(payload, question, action):
+            return reason
+    return None
+
+
+def _check_offer(payload: Payload, question: Question, action: str) -> str | None:
+    """Each offer needs a checked plan of its own."""
     try:
-        plans = _plans(payload, asked)
+        plans = _plans(payload, question)
     except Unreadable as exc:
         return f"{action} is refused: {exc}."
-    shown = [block for question in offering for block in question.shown]
+    shown = question.shown
     if not plans and not any(name.casefold() == "plan" for name, _ in shown):
         return (
             f"{action} is refused, because the hook cannot find the plan it is about. Put the plan "
             "in a Markdown file and name the file's full path in the question, or put the plan in "
             f"the question under the heading `## Plan to approve`. {HOW_TO_CHECK}"
+            + (f" {HOW_TO_ASK}" if question.hidden else "")
         )
     keys = {digest(text) for _, text in shown}
     plans = [row for row in plans if not keys & set(map(digest, _forms(row[1])))]
@@ -829,7 +901,10 @@ def refuse(payload: Payload, cwd: str) -> str | None:
             "`curl -d @<file>` or `linear issue create --title <title> --description-file <file>`. "
             f"{HOW_TO_CHECK}"
         )
-    if left := _open_texts(payload, texts, True):
+    if left := _open_texts(payload, texts, True, plan=False):
         rows = [(f"ticket {name!r}", text, check) for name, text, check in left]
-        return _refusal("This ticket filing", rows, payload.client)
+        reason = _refusal("This ticket filing", rows, payload.client)
+        if "curl" in command and re.search(r"[$`]", command):
+            reason += "\nIf the request files no ticket, write the URL out in full."
+        return reason
     return None
