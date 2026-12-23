@@ -168,7 +168,9 @@ in the same session:
 
 A ticket's text is its title, a blank line, then its body. The hook reads the
 agent's own `check_text_decisions` and `complete_text_decision_check` calls. Any
-change to a text, apart from blank space around it, needs a new check.
+change to a text, apart from blank space around it, needs a new check. Only the
+check tools of the server named `kory` count, and only the newest check of a text
+speaks for it.
 
 | Verdict | When | Then |
 |---|---|---|
@@ -177,7 +179,7 @@ change to a text, apart from blank space around it, needs a new check.
 | Not checked | everything else, such as `not_run`, a timeout, an error or a missing tool | only the owner can let it through |
 
 **Owner's pick.** For text that is not checked, the hook allows one structured
-question that shows every text in full, each under its own line
+question that shows every text in full in the question itself, each under its own line
 `### Not checked: plan` or `### Not checked: <ticket title>`. The owner's pick of
 `Create EPIC` or `File as shown` lets the agent file those exact texts. That
 option must be neither first nor recommended, because some clients answer for an
@@ -193,22 +195,33 @@ the plan must be in the question or in a file. A `?preview=` link needs
 send it in a separate command with `curl -d @<file>` or `--description-file`. A
 retry on the tickets route passes only when it carries no title and no body.
 
-**Errors.** If this check breaks or takes too long, it refuses the action it was
-looking at and names the error. Every other shared hook lets the agent go on.
+A `curl` whose URL only the shell knows, such as `"$URL"`, is read by its body. A
+body that looks like a ticket needs a clean check. A body that cannot be read is
+refused, so write the URL out. Any other body goes on.
+
+**Errors.** If this hook breaks or takes too long, it refuses the offer or filing it
+was looking at and names the error. Every other shared hook lets the agent go on.
+If only the Kory Source check fails, such as an error, a timeout or a missing tool,
+the owner's question above always stays open.
 
 | Client | Reads the check | Reads the owner's pick |
 |---|---|---|
 | Claude Code 2.1.354 | yes, also a result it saved to a file because of its size | yes |
 | Codex 0.179.0 | yes | read from its documented answer format |
 | Grok 1.0.116, Antigravity (`agy`) 1.5.28 | tested with fixtures only | tested with fixtures only |
-| kory CLI 1.55.0 | no, it sends its hooks no tool result | no |
+| kory CLI 1.55.0 | only from build `7b3c716` on; older builds send their hooks no tool result | no |
 
-The kory CLI's own agent can therefore not file a plan or ticket. An agent CLI
-that it runs has its own hooks and is not affected.
+On an older build, the kory CLI's own agent cannot file a plan or ticket. On a newer
+one it can file text with a clean check, but not text that needs the owner's pick.
+An agent CLI that it runs has its own hooks and is not affected.
 
 It does not catch
 
 - a script file that files a ticket by itself, such as `python3 file.py`;
+- an inline script that hides the route or the call, such as one that builds the
+  route from parts. Only common ways to send a request are recognised;
+- a file that another process changes between the hook's read and the command's
+  read. The hook checks the content the file has when the hook runs;
 - a direct request to Linear's own API, or a Linear MCP tool;
 - a check made through the command line, such as `kory mcp-call`. That text
   counts as not checked.

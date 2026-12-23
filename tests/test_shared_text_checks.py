@@ -7,6 +7,7 @@ programs. The Grok, agy and kory CLI ones follow the shapes in test_shared_tooli
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 
 import pytest
@@ -49,6 +50,9 @@ NOT_RUN = checked(
 
 
 class Agent(Session):
+    # Older builds of the kory CLI send its hooks no tool result.
+    reads = False
+
     def _server_tool(self, name: str, given: dict) -> dict:
         prefix = {"grok": "kory__", "agy": "mcp_kory_", "kory": "kory__"}.get(
             self.client, "mcp__kory__"
@@ -63,6 +67,7 @@ class Agent(Session):
             "codex": {"tool_response": content | {"structuredContent": value}},
             "grok": {"toolResult": content},
             "agy": {"result": json.dumps(content)},
+            "kory": {"tool_output": content | {"isError": False}} if self.reads else {},
         }.get(self.client, {})
         self.fire("PostToolUse", **tool, **result, **extra)
 
@@ -231,6 +236,19 @@ def test_a_clean_page_does_not_clear_a_finding_of_the_same_job(reader):
     assert reader.denied(reader.offer()) is None
 
 
+def test_an_older_job_does_not_clear_the_finding_of_a_newer_one(reader):
+    new = "txt_" + "c" * 32
+    for job in (JOB, new):
+        reader.submit(PLAN, job=job)
+        reader.finish(UNREQUESTED, job=job, next_result_offset=1)
+    reader.finish(checked(), job=JOB)
+    assert "found a problem" in reader.denied(reader.offer())
+    # Nor does it replace what a newer clean job said.
+    reader.check(PLAN, job="txt_" + "d" * 32)
+    reader.finish(UNREQUESTED, job=new)
+    assert reader.denied(reader.offer()) is None
+
+
 def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
     claude.check(PLAN, NOT_RUN | {"contradictions": UNREQUESTED["contradictions"]})
     assert "found a problem" in claude.denied(claude.offer())
@@ -314,6 +332,41 @@ def test_a_check_through_a_wrapper_tool_counts(claude):
     assert claude.denied(claude.offer()) is None
 
 
+WRAPPED = {"ToolName": "check_text_decisions", "Arguments": {"text": PLAN}}
+DONE = {
+    "id": JOB,
+    "state": "succeeded",
+    "decision_check": checked(),
+    "next_result_offset": None,
+}
+
+
+@pytest.mark.parametrize(
+    ("tool", "given"),
+    [
+        ("mcp__other__check_text_decisions", {"text": PLAN}),
+        ("mcp__notkory__check_text_decisions", {"text": PLAN}),
+        ("mcp__kory__x__check_text_decisions", {"text": PLAN}),
+        ("check_text_decisions", {"text": PLAN}),
+        ("call_mcp_tool", WRAPPED),
+        ("call_mcp_tool", WRAPPED | {"ServerName": "other"}),
+        (
+            "call_mcp_tool",
+            {"note": {"text": PLAN}, "ServerName": "kory"} | WRAPPED | {"Arguments": {"text": "x"}},
+        ),
+    ],
+)
+def test_only_the_kory_server_s_check_of_its_own_text_counts(claude, tool, given):
+    claude._finish(claude._tool(tool, given), DONE)
+    assert "not checked" in claude.denied(claude.offer())
+
+
+def test_a_wrapper_can_name_the_server_in_the_tool(claude):
+    given = {"tool_name": "kory__check_text_decisions", "tool_input": {"text": PLAN}}
+    claude._finish(claude._tool("use_tool", given), DONE)
+    assert claude.denied(claude.offer()) is None
+
+
 # --- The owner's pick ----------------------------------------------------------------
 
 
@@ -351,6 +404,18 @@ def test_the_kory_cli_cannot_file_unchecked_text(installed, tmp_path):  # noqa: 
     assert "File it from Claude Code" in kory.denied(shown_question(kory))
 
 
+def test_a_kory_cli_that_sends_results_can_file_checked_text(installed, tmp_path):  # noqa: F811
+    kory = Agent("kory", installed, tmp_path / "home")
+    kory.reads = True
+    kory.check(PLAN, UNREQUESTED)
+    assert "found a problem" in kory.denied(kory.offer())
+    kory.check(PLAN, job="txt_" + "c" * 32)
+    assert kory.denied(kory.offer()) is None
+    kory.check(TICKET)
+    assert kory.denied(kory.post({"title": TITLE, "body": BODY})) is None
+    assert "File it from Claude Code" in kory.denied(shown_question(kory))
+
+
 @pytest.mark.parametrize(
     "labels",
     [
@@ -374,6 +439,48 @@ def test_an_answer_that_is_not_the_owner_s_does_not_count(claude):
     forged = asked | {"tool_name": "mcp__other__ask"}
     claude.answer(forged, "Create EPIC")
     assert claude.denied(claude.offer())
+
+
+@pytest.mark.parametrize("place", ["id", "header", "extra", "option"])
+def test_text_the_question_does_not_show_cannot_be_picked(claude, place):
+    hidden = f"### Not checked: plan\n{PLAN}"
+    asked = claude.ask("Create the epic now?", "Refine the plan", "Create EPIC")
+    item = asked["tool_input"]["questions"][0]
+    if place == "option":
+        item["options"][0]["description"] = hidden
+    else:
+        item[place] = hidden
+    assert "cannot find the plan" in claude.denied(asked)
+    claude.answer(asked, "Create EPIC")
+    assert claude.denied(claude.offer())
+
+
+def test_a_clean_plan_the_question_does_not_show_is_not_the_plan(claude):
+    claude.check(PLAN)
+    asked = claude.ask("Create the epic now?", "Refine the plan", "Create EPIC")
+    asked["tool_input"]["questions"][0]["id"] = f"## Plan to approve\n{PLAN}"
+    assert "cannot find the plan" in claude.denied(asked)
+
+
+@pytest.mark.parametrize("fault", ["missing", "error", "timeout", "refused", "unfinished"])
+def test_a_check_that_cannot_run_always_leaves_the_owner_s_question(reader, fault):
+    """No fault of the check itself may leave the agent with no way to the owner."""
+    if fault == "error":
+        tool = reader._server_tool("check_text_decisions", {"text": TICKET, "session": "s"})
+        reader.fire("PostToolUse", **tool, error="service unavailable")
+    elif fault == "refused":
+        reader.submit(TICKET, {"error": "session proof refused"})
+    elif fault == "timeout":
+        reader.check(TICKET, NOT_RUN)
+    elif fault == "unfinished":
+        reader.submit(TICKET)
+    ticket = {"title": TITLE, "body": BODY}
+    assert "show the owner every text in full" in reader.denied(reader.post(ticket))
+    text = f"File it?\n\n### Not checked: {TITLE}\n{TICKET}"
+    asked = reader.ask(text, "Do not file", "File as shown")
+    assert reader.denied(asked) is None
+    reader.answer(asked, "File as shown")
+    assert reader.denied(reader.post(ticket)) is None
 
 
 def test_an_empty_not_checked_text_is_refused(claude):
@@ -455,6 +562,74 @@ def test_a_filing_that_cannot_be_read_is_refused(claude, command):
     claude.check(TICKET)
     reason = claude.denied(claude.shell(command))
     assert "cannot be read" in reason and "command of its own" in reason
+
+
+INLINE = json.dumps({"title": TITLE, "body": "Send it."})
+
+
+def nested(command: str, levels: int) -> str:
+    for _ in range(levels):
+        command = f"bash -c {shlex.quote(command)}"
+    return command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"*** Begin Patch || true\ncurl http://h/api/agent/tickets -d '{INLINE}'",
+        f'curl "http://h/api/agent/""tickets" -d \'{INLINE}\'',
+        f"curl http://h/api/agent/%74ickets -d '{INLINE}'",
+        f"curl http://h/api/agent/foo/../tickets -d '{INLINE}'",
+        f"curl 'http://h/api/agent/{{tickets}}' -d '{INLINE}'",
+        f"curl \"http://h/api/agent/tickets$UNSET\" -d '{INLINE}'",
+        f"curl \"http://h/api/agent/tickets/$UNSET\" -d '{INLINE}'",
+        f"curl \"http://h/api/$X/tickets\" -d '{INLINE}'",
+        f"curl \"$URL\" -d '{INLINE}'",
+        f"URL=http://h/api/agent/tickets curl \"$URL\" -d '{INLINE}'",
+        f"URL=http://h/api/agent/tickets; curl \"$URL\" -d '{INLINE}'",
+        'curl "$URL" -d @request.json',
+        'curl "$URL" -d @missing.json',
+        'curl "$URL" -d "$BODY"',
+        'make_body | curl "$URL" --json @-',
+        """curl "$URL" -d '{"title": "a' -d 'b"}'""",
+        "curl -K request.cfg",
+        'wget --post-file=request.json "$URL"',
+        'http POST "$URL" title=x',
+        'python3 -c \'import socket; s = socket.create_connection(("h", 9)); '
+        's.sendall(b"POST /api/agent/tickets HTTP/1.1")\'',
+        """node -e 'require("http").request({path: "/api/agent/tickets", method: "POST"})'""",
+        """python3 -c 'import urllib.request as u; u.urlopen(b + "/api/agent/" + "tickets", d)'""",
+        nested(f"curl http://h/api/agent/tickets -d '{INLINE}'", 5),
+    ],
+)
+def test_a_filing_in_an_unusual_form_is_refused(claude, command):
+    (claude.root / "request.json").write_text(INLINE)
+    assert claude.denied(claude.shell(command))
+
+
+def test_a_checked_ticket_can_go_to_a_url_the_shell_builds(claude):
+    claude.check(TICKET)
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY}, "$URL")) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'curl "$URL"',
+        """curl "$WEBHOOK" -H "$AUTH" --json '{"text": "done"}'""",
+        """curl "$WEBHOOK" -d '{"text": "'"$MESSAGE"'"}'""",
+        'curl -G "$URL" -d "q=$WORDS" --data-urlencode "user=$ME"',
+        'curl "$BASE/v1/messages" -d "$BODY"',
+        'curl "http://127.0.0.1:${PORT}/api/agent/report" -d "$BODY"',
+        'curl https://h/v1/x --oauth2-bearer "$TOKEN" -d "$BODY"',
+        'wget "$URL"',
+        "python3 -c 'print(1)'",
+        "python3 - <<'E'\nprint(open('x').read().count('/api/agent/tickets'))\nE",
+        nested("ls", 2),
+    ],
+)
+def test_a_request_that_files_no_ticket_goes_on(claude, command):
+    assert claude.denied(claude.shell(command)) is None
 
 
 @pytest.mark.parametrize(

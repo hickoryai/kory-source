@@ -20,7 +20,7 @@ _WRAPPER_VALUES = {
     "timeout": {"-s", "-k"},
     "xargs": {"-I", "-n", "-P", "-L", "-d"},
 }
-_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 _INTERPRETER = re.compile(r"(?:python|pypy|node|deno|bun|ruby|perl|php|uv)[\d.]*")
 _REMOVERS = {"rm", "rmdir", "unlink", "shred", "trash"}
 _COPIERS = {"cp", "install", "ln", "rsync"}
@@ -277,7 +277,7 @@ def scripts(text: str, depth: int = 0) -> list[str]:
         name = os.path.basename(words[0]) if words else ""
         if _INTERPRETER.fullmatch(name):
             found.append("\n".join([*words, command.stdin]))
-        elif name in _SHELLS and depth < 4:
+        elif name in SHELLS and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
             found += scripts(script, depth + 1)
@@ -335,7 +335,7 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
         name = os.path.basename(words[0])
         if name in ("cd", "pushd"):
             folder = os.path.join(folder, (_plain(words[1:]) or [os.path.expanduser("~")])[0])
-        elif name in _SHELLS | {"eval"} and depth < 4:
+        elif name in SHELLS | {"eval"} and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
             inner = runs(" ".join(words[1:]) if name == "eval" else script, folder, depth + 1)
@@ -370,7 +370,7 @@ def operations(text: str, cwd: str, root: str | None = None, depth: int = 0) -> 
             folder = os.path.join(folder, (_plain(words[1:]) or [names["HOME"]])[0])
         elif name == "eval" and depth < 4:
             found += operations(" ".join(words[1:]), folder, root, depth + 1)
-        elif name in _SHELLS and depth < 4:
+        elif name in SHELLS and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
             found += operations(script, folder, root, depth + 1)

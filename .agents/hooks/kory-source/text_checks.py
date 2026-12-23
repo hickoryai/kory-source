@@ -20,12 +20,17 @@ import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from posixpath import normpath
+from urllib.parse import unquote
 
 from payload import Payload
 from saved_rules import _open
-from shell_commands import UNKNOWN, Run, Unreadable, runs, scripts
+from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, runs, scripts
 
-_CHECK = re.compile(r"(?:^|[^A-Za-z])(check_text_decisions|complete_text_decision_check)$")
+_CHECK = r"(check_text_decisions|complete_text_decision_check)"
+# Any server can offer a tool of this name, so the name must say that it is Kory's.
+_KORY = r"(?:claude_ai_)?kory(?:[-_]source)?"
+_KORY_CHECK = re.compile(rf"(?:mcp__?)?{_KORY}__?{_CHECK}", re.I)
 _JOB = re.compile(r"txt_[0-9a-f]{8,64}")
 # Claude Code gives a hook only this message when a result is too large to show.
 _SAVED_TO = re.compile(r"[Oo]utput has been saved to (/[^\n]+?\.(?:txt|json))\.?(?:\n|$)")
@@ -37,11 +42,15 @@ _PREVIEW = re.compile(r"\?preview=([\w-]+)/(\w[\w.-]*\.md)\b")
 _PLAN_FILE = re.compile(r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)\b")
 # A relay can answer for an owner who is away, and says so.
 _NOT_OWNER = re.compile(r"\bunattended\b|\bnot the owner\b", re.I)
-_ROUTE = re.compile(r"/api/agent/(tickets?)/?(?:[?#].*)?$")
+_ROUTE = re.compile(r"/api/agent/(tickets?)$")
 _MUTATION = re.compile(r"\bissue(?:Batch)?Create\b")
 _SENDS = re.compile(
     r"urlopen|requests\.|httpx\.|http\.client|fetch\(|subprocess|os\.system|exec\w*\(|spawn\w*\("
+    r"|\bsocket\b|\.request\(|aiohttp|urllib3|axios|XMLHttpRequest|Net::HTTP|LWP|HTTP::Tiny"
+    r"|require\(['\"](?:node:)?(?:net|https?|undici)['\"]\)"
 )
+# Two strings next to each other, or joined with a plus.
+_JOINED = re.compile(r"""(['"])\s*\+?\s*[bfru]{0,2}\1""")
 _IN_SCRIPT = re.compile(
     r"/api/agent/tickets\b|createEpic|linear['\",\s]+(?:issue|i)['\",\s]+create\b"
     r"|linear['\",\s]+api\b.*\bissue(?:Batch)?Create\b",
@@ -52,8 +61,12 @@ _FINDINGS = 10
 _CURL_VALUES = set("AbcCdDeEFhHKmoPQrtTuUwxXyYz")
 _CURL_LONG = re.compile(
     r"--(?:header|user|user-agent|max-time|connect-timeout|output|write-out|cookie|cookie-jar|"
-    r"retry|retry-delay|retry-max-time|referer|proxy|cacert|cert|key|resolve|unix-socket)"
+    r"retry|retry-delay|retry-max-time|referer|proxy|cacert|cert|key|resolve|unix-socket|"
+    r"oauth2-bearer|proxy-user|proxy-header|aws-sigv4|capath|cert-type|key-type|pass|ciphers|"
+    r"interface|limit-rate|max-redirs|max-filesize|netrc-file|output-dir|dump-header|range|"
+    r"etag-save|etag-compare|trace|trace-ascii|stderr|connect-to|noproxy|proto|variable)"
 )
+_TICKET_WORDS = ("createEpic", "title", "body", "description", "children", "epic")
 
 HOW_TO_CHECK = (
     "Call the Kory Source `check_text_decisions` tool with the exact text, `ticket` set to the "
@@ -62,9 +75,9 @@ HOW_TO_CHECK = (
     "change to the text needs a new check."
 )
 HOW_TO_ASK = (
-    "If the check cannot run or finish, show the owner every text in full in one structured "
-    "question. Start each text with its own line, `### Not checked: plan` or `### Not checked: "
-    "<ticket title>`, and put nothing else after it. Offer `Create EPIC` or `File as shown` as an "
+    "If the check cannot run or finish, show the owner every text in full in the text of one "
+    "structured question. Start each text with its own line, `### Not checked: plan` or "
+    "`### Not checked: <ticket title>`, and put nothing else after it. Offer `Create EPIC` or `File as shown` as an "
     "option that is neither first nor recommended. Only that pick by the owner lets you file, and "
     "only the texts shown."
 )
@@ -124,14 +137,18 @@ def _loaded(value: object) -> object:
 # --- What did the check say? ---------------------------------------------------
 def _check_call(payload: Payload) -> tuple[str, dict] | None:
     """The check tool this call used and what it was given, also through a wrapper tool."""
-    if found := _CHECK.search(payload.tool):
-        return found.group(1), payload.input
+    if found := _KORY_CHECK.fullmatch(payload.tool):
+        return found.group(1).lower(), payload.input
     named = _get(payload.input, "toolname", "tool_name", "name")
-    if isinstance(named, str) and (found := _CHECK.search(named)):
-        for value in map(_loaded, payload.input.values()):
-            if isinstance(value, dict) and {"text", "job_id"} & set(value):
-                return found.group(1), value
-    return None
+    server = _get(payload.input, "servername", "server_name", "server")
+    given = _loaded(_get(payload.input, "arguments", "args", "tool_input", "toolinput"))
+    if not isinstance(named, str) or not isinstance(given, dict):
+        return None
+    found = _KORY_CHECK.fullmatch(named)
+    if server is not None:
+        ours = isinstance(server, str) and re.fullmatch(_KORY, server, re.I)
+        found = (found or re.fullmatch(_CHECK, named)) if ours else None
+    return (found.group(1).lower(), given) if found else None
 
 
 def _saved_result(payload: Payload, message: str) -> object:
@@ -229,6 +246,9 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
                 return
             key = digest(text)
             if job:
+                # Only the newest job speaks for a text. A late page of an older one is dropped.
+                for old_job in [name for name, of in jobs.items() if of == key and name != job]:
+                    del jobs[old_job]
                 jobs[job] = key
         elif job and job == given.get("job_id") and job in jobs:
             key = jobs[job]
@@ -257,8 +277,10 @@ class Question:
         for option in self.options:
             label = option if isinstance(option, str) else _get(option, "label", "title", "value")
             self.labels.append(label if isinstance(label, str) else "")
-        self.fields = list(_strings(data))
-        self.shown = [block for field in self.fields for block in _blocks(field)]
+        # An owner sees these. Any other key, such as an id, can hold text nobody was shown.
+        texts = [text for name in ("question", "prompt") for text in _strings(_get(data, name))]
+        self.fields = [*texts, *_strings(_get(data, "header")), *_strings(self.options)]
+        self.shown = [block for text in texts for block in _blocks(text)]
 
     @property
     def names(self) -> list[str]:
@@ -478,9 +500,52 @@ def _request(raw: str, route: str) -> list[tuple[str, str]]:
     return _entries(body)
 
 
+def _route(url: str) -> tuple[str, bool]:
+    """The ticket route ``url`` names, or "", and whether the shell could still make it one."""
+    url = re.sub(r"\{[^{}]*\}", UNKNOWN, url)  # curl fills in {a,b} itself.
+    scheme, mark, rest = url.partition("://")
+    host, slash, path = (rest if mark else scheme).partition("/")
+    path = unquote(re.split(r"[?#]", slash + path)[0])
+    path = re.sub(r"\[[^\[\]]*\]", UNKNOWN, path)
+    path = normpath(path) if path else ""
+    if found := _ROUTE.search(path):
+        return found.group(1), False
+    whole = (UNKNOWN if UNKNOWN in host else "") + path
+    if UNKNOWN not in whole:
+        return "", False
+    pattern = ".*".join(map(re.escape, whole.split(UNKNOWN)))
+    ends = ("/api/agent/ticket", "/api/agent/tickets", "/api/agent/tickets/")
+    return "", any(re.fullmatch(pattern, end) for end in ends)
+
+
+def _sent(run: Run, name: str, value: str) -> str:
+    """What one data option of ``curl`` sends."""
+    if not value.startswith("@") or name == "--data-raw":
+        return value
+    return run.stdin_text() if value == "@-" else run.file(value[1:])
+
+
+def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[tuple[str, str]]:
+    """What ``curl`` files when only the shell knows its URL: nothing, unless its body could."""
+    why = "its URL is built by the shell"
+    if config or len(data) > 1 and any(name == "--json" for name, _ in data):
+        raise Unreadable(why)
+    # curl joins several values with "&". An encoded one is never JSON.
+    raw = "&".join(_sent(run, n, v) if n != "--data-urlencode" else "=" for n, v in data)
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        if raw.lstrip().startswith(("{", UNKNOWN)) and UNKNOWN in raw:
+            raise Unreadable(f"{why}, and so is its body") from None
+        return []  # The ticket routes take only JSON.
+    if not isinstance(body, dict) or not any(body.get(word) for word in _TICKET_WORDS):
+        return []
+    return _request(raw, "tickets")
+
+
 def _curl(run: Run) -> list[tuple[str, str]]:
     """What one ``curl`` posts to a ticket route."""
-    urls, data, method, unread = [], [], "", False
+    urls, data, method, unread, config = [], [], "", False, False
     args = iter(run.words[1:])
     for arg in args:
         if arg.startswith("--"):
@@ -494,7 +559,7 @@ def _curl(run: Run) -> list[tuple[str, str]]:
                 else:
                     data.append((name, value))
             elif name.startswith(("--form", "--config", "--upload-file")):
-                unread = True
+                unread, config = True, config or not name.startswith("--form")
                 value = value if given else next(args, "")
             elif not given and _CURL_LONG.fullmatch(name):
                 next(args, "")
@@ -507,28 +572,23 @@ def _curl(run: Run) -> list[tuple[str, str]]:
                     elif letter == "X":
                         method = value
                     unread = unread or letter in "FKT"
+                    config = config or letter in "KT"
                     break
         else:
             urls.append(arg)
-    routes = [found.group(1) for url in urls if (found := _ROUTE.search(url))]
-    hidden = not routes and any(url.endswith(UNKNOWN) for url in urls)
-    if not routes and not hidden:
+    if not urls and config:
+        raise Unreadable("its URL is in a file")
+    found = [_route(url) for url in urls]
+    routes = [route for route, _ in found if route]
+    if not routes and not any(maybe for _, maybe in found):
         return []
     if not data and not unread and method.upper() in ("", "GET", "HEAD"):
         return []
-    try:
-        if unread or len(data) != 1 or data[0][0] == "--data-urlencode":
-            raise Unreadable("its body is not one JSON value")
-        name, value = data[0]
-        if value.startswith("@") and name != "--data-raw":
-            value = run.stdin_text() if value == "@-" else run.file(value[1:])
-        if hidden and "createEpic" not in value:
-            return []
-        return _request(value, routes[0] if routes else "ticket")
-    except Unreadable:
-        if hidden:
-            return []  # Nothing says that this request files a ticket.
-        raise
+    if not routes:
+        return _hidden(run, data, config)
+    if unread or len(data) != 1 or data[0][0] == "--data-urlencode":
+        raise Unreadable("its body is not one JSON value")
+    return _request(_sent(run, *data[0]), routes[0])
 
 
 _GQL = re.compile(
@@ -645,13 +705,15 @@ def filings(command: str, cwd: str) -> list[tuple[str, str]]:
                 if words[at] == "api":
                     found += _linear_api(run, words[at + 1 :])
                     break
-        elif name in _SEND_CLIENTS and any(
-            route.group(1) == "tickets" or "createEpic" in command
-            for route in map(_ROUTE.search, words)
-            if route
-        ):
-            raise Unreadable(f"`{name}` is not read here: use `curl`")
-    if any(_SENDS.search(s) and _IN_SCRIPT.search(s) for s in scripts(command)):
+        elif name in _SEND_CLIENTS:
+            sends = any(re.match(r"--(?:post|body|method|raw)|POST$", word) for word in words)
+            for route, maybe in map(_route, words):
+                if route == "tickets" or route and "createEpic" in command or maybe and sends:
+                    raise Unreadable(f"`{name}` is not read here: use `curl`")
+        elif name in SHELLS | {"eval"}:
+            raise Unreadable("it runs too many shells inside each other")
+    texts = (_JOINED.sub("", unquote(script)) for script in scripts(command))
+    if any(_SENDS.search(text) and _IN_SCRIPT.search(text) for text in texts):
         raise Unreadable("a script sends it: use `curl` or `linear issue create` directly")
     return found
 
@@ -763,7 +825,7 @@ def refuse(payload: Payload, cwd: str) -> str | None:
     except Unreadable as exc:
         return (
             f"This ticket filing is refused, because its text cannot be read: {exc}. Write the "
-            "request to a file first. Then send that file in a command of its own, with "
+            "request to a file first, and its URL in full. Then send that file in a command of its own, with "
             "`curl -d @<file>` or `linear issue create --title <title> --description-file <file>`. "
             f"{HOW_TO_CHECK}"
         )

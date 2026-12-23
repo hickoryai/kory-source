@@ -93,15 +93,19 @@ def _refuse_unchecked(payload) -> str | None:  # noqa: ANN001 - payload loads la
     asked = payload.command
     if asked is None:
         asked = json.dumps(payload.input)
-        if not _ASKS.search(asked):
+        if not _ASKS.search(asked) or not _FILES.search(asked):
             return None
-    if asked.startswith("*** Begin Patch") or not _FILES.search(asked):
-        return None
+    elif "patch" in payload.tool.lower() and asked.startswith("*** Begin Patch"):
+        return None  # A patch tool runs no command. A shell runs what follows such a line.
     try:
         import text_checks
 
         return text_checks.refuse(payload, str(ROOT))
     except (Exception, SystemExit) as exc:
+        # Every command is read above, because a filing can be written in many ways. A broken
+        # check must not stop all of them, so here only one that looks like a filing is refused.
+        if not _FILES.search(asked):
+            return None
         why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
         return (
             f"The Kory Source check of plans and tickets broke: {why}. This text therefore counts "
