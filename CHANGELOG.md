@@ -12,6 +12,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `get_review_status` takes a repository and up to 100 pull requests. It
   returns each one's state, reviewer roles, start time, attempt, reason, next
   step, and Blocker and Warning counts.
+- **Shared files update jobs.** When the shared hooks, skills and rules change, ticket
+  dispatch gives each enabled repository that is behind one ticket and one
+  assignment, and closes the ticket if no pull request was needed. It needs a
+  Linear key that may create and update issues, and ticket dispatch not stopped.
+  `KORY_SOURCE_SHARED_TOOLING_SOURCE=off` stops it. See `docs/ticket-dispatch.md`.
+- **The review queue can be measured from the logs.** Once a minute the server
+  writes one `review_queue` JSON line with the waiting and running reviews, the
+  oldest review's age, and the model calls no worker has picked up. Each
+  finished review writes one `review_finished` line with its role, outcome and
+  times. See `docs/review-queue-metrics.md`.
 
 ### Changed
 
@@ -28,6 +38,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The judge of a ticket or plan check reads exact wording and can always
+  rule.** `check_text_decisions` used to hide some decisions from its judge,
+  give it 60 seconds between answers, and end on one malformed answer or a large
+  request. Its prompts now carry every decision's exact stored words, and the
+  result still quotes them only to the person who typed them. No clock runs
+  while the judge works. A faulty answer comes back with its fault, up to three
+  times, and its valid parts are kept. A good answer replaces a reported failure
+  while the check is running. Each reply holds one
+  task of at most 16,000 bytes, so no coding tool cuts it. Identical decisions
+  are judged once. A new `reasons` list names everything that left a check
+  incomplete. `wording_unavailable`, `request_too_large`, `no_judge` and the
+  `timeout_seconds` field are gone.
 - **A waiting automatic review no longer starts on a commit that is already
   final.** When every posted review of the commit is 5/5, the waiting review is
   skipped with `final_review_posted`, and Activity shows the pull request as

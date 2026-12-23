@@ -996,6 +996,72 @@ async def test_citation_requires_checked_explanation(
     assert refusal == ("" if accepted else "The decision rules gave no judgment for this head.")
 
 
+async def test_citation_judge_can_continue_a_decision_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    explain = AsyncMock(
+        return_value={
+            "revision_bound": True,
+            "pr": {"head_sha": HEAD, "base_sha": BASE},
+        }
+    )
+    monkeypatch.setattr("mira.registry.questions.QuestionService.explain_pr_decisions", explain)
+    registry = _Registry(_record())
+    ids = [f"dec_{index:012x}" for index in range(20)] + [DECISION]
+    search = MagicMock(return_value=([_record(id=oid, body=STATEMENT) for oid in ids], False))
+    monkeypatch.setattr(registry, "search_page", search, raising=False)
+    monkeypatch.setattr("mira.registry.review_decisions.present", lambda db, payload: payload)
+
+    class PagingSeat(_Seat):
+        async def complete_agentic(self, messages, tools):
+            last_message = messages[-1]
+            args = {"query": "column order"}
+            if last_message.get("tool_call_id") == "page-1":
+                first = json.loads(last_message["content"])
+                assert [row["id"] for row in first["items"]] == ids[:20]
+                assert first["has_more"]
+                assert all("body" not in row for row in first["items"])
+                args["cursor"] = first["next_cursor"]
+                call_id = "page-2"
+            elif last_message.get("tool_call_id") == "explain":
+                schema = next(
+                    tool["function"]
+                    for tool in tools
+                    if tool["function"]["name"] == "search_decisions"
+                )
+                assert "cursor" in schema["parameters"]["properties"]
+                call_id = "page-1"
+            else:
+                if last_message.get("tool_call_id") == "page-2":
+                    second = json.loads(last_message["content"])
+                    assert [row["id"] for row in second["items"]] == [DECISION]
+                    assert not second["has_more"]
+                return await super().complete_agentic(messages, tools)
+            return {
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "function": {"name": "search_decisions", "arguments": json.dumps(args)},
+                    }
+                ]
+            }
+
+    refusal = await rd.judge_citation(
+        PagingSeat([_approved()]),
+        registry,
+        _GitHub(),
+        repo=f"{OWNER}/{REPO}",
+        pr_number=NUMBER,
+        base=BASE,
+        head=HEAD,
+        finding={},
+        decision_id=DECISION,
+        reason="The owner ruled on this order.",
+    )
+    assert refusal == ""
+    assert search.call_count == 2
+
+
 async def test_a_citation_answer_with_no_room_in_the_request_is_not_sent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -29,7 +29,9 @@ from contextlib import closing, contextmanager
 from dataclasses import astuple, dataclass
 from typing import Any, Literal, NamedTuple
 
+from mira.auto_review import queue_metrics
 from mira.auto_review.diagnostics import validated_failure_reason
+from mira.auto_review.queue_metrics import QueueSnapshot
 from mira.dashboard.db import AppDatabase
 from mira.tracing import datadog
 
@@ -269,6 +271,8 @@ LATE_ANSWER_GRACE_SECONDS = 10.0
 # Polls that name no worker share this identity.
 LEGACY_WORKER = "legacy"
 _CLAIM_ATTEMPTS = 8
+# The ``auto_review_publication_locks`` row that names this minute's log writer.
+_QUEUE_MINUTE_KEY = "review-queue-minute"
 # The relay refuses a larger request body, so a larger call can never run.
 MAX_SEAT_BODY_BYTES = 8 * 1024 * 1024
 PROMPT_TOO_LARGE_CODE = "prompt_too_large"
@@ -1098,6 +1102,7 @@ class AutoReviewStore:
                 waiting.head_sha,
                 waiting.role,
             )
+            self._log_finished((waiting.id,))
         return skipped
 
     def claim_next(
@@ -1391,31 +1396,127 @@ class AutoReviewStore:
             "ON auto_review_requests (state, created_at)"
         )
 
-    def _skip_interrupted(self, cur: Any, extra_where: str, params: tuple, now: float) -> int:
-        cur.execute(
-            "UPDATE auto_review_requests SET state = 'skipped', posted_review_id = '', "
-            "error_code = ?, error_message = ?, interrupt_count = interrupt_count + 1, "
-            "lease_owner = '', lease_expires_at = 0, finished_at = ?, updated_at = ? "
+    def _skip_interrupted(
+        self, cur: Any, extra_where: str, params: tuple, now: float
+    ) -> tuple[str, ...]:
+        """Skip running heads at the interruption cap. Returns the ids to log as finished."""
+        where = (
             "WHERE state = 'running' AND posted_review_id IN ('', 'pending') "
-            "AND interrupt_count + 1 >= ? " + extra_where,
-            (
-                INTERRUPT_CAP_CODE,
-                INTERRUPT_CAP_MESSAGE,
-                now,
-                now,
-                MAX_INTERRUPTIONS,
-                *params,
-            ),
+            "AND interrupt_count + 1 >= ? " + extra_where
         )
-        skipped = int(cur.rowcount)
-        if skipped:
+        cur.execute(
+            f"SELECT id FROM auto_review_requests {where}",  # noqa: S608
+            (MAX_INTERRUPTIONS, *params),
+        )
+        ids = []
+        for (request_id,) in cur.fetchall():
+            # The same condition again, so a second instance skips no row twice.
+            cur.execute(
+                "UPDATE auto_review_requests SET state = 'skipped', posted_review_id = '', "  # noqa: S608
+                "error_code = ?, error_message = ?, interrupt_count = interrupt_count + 1, "
+                "lease_owner = '', lease_expires_at = 0, finished_at = ?, updated_at = ? "
+                f"{where} AND id = ?",
+                (
+                    INTERRUPT_CAP_CODE,
+                    INTERRUPT_CAP_MESSAGE,
+                    now,
+                    now,
+                    MAX_INTERRUPTIONS,
+                    *params,
+                    request_id,
+                ),
+            )
+            if cur.rowcount == 1:
+                ids.append(str(request_id))
+        if ids:
             logger.warning(
                 "auto review: skipped %d head(s) after %d interruptions (%s)",
-                skipped,
+                len(ids),
                 MAX_INTERRUPTIONS,
                 INTERRUPT_CAP_CODE,
             )
-        return skipped
+        return tuple(ids)
+
+    def _log_finished(self, request_ids: tuple[str, ...]) -> None:
+        """Write one ``review_finished`` line per row that just became posted or skipped.
+
+        Call it after the change is committed. A failure here never reaches the caller.
+        """
+        try:
+            for request_id in request_ids:
+                with self._cursor() as cur:
+                    cur.execute(
+                        "SELECT role, state, created_at, started_at, finished_at "  # noqa: S608
+                        f"FROM {_REQUEST_HISTORY} AS history WHERE id = ?",
+                        (request_id,),
+                    )
+                    row = cur.fetchone()
+                if row:
+                    role, state, created, started, finished = row
+                    queue_metrics.review_finished(
+                        role=str(role),
+                        outcome=str(state),
+                        queued_at=float(created),
+                        started_at=float(started),
+                        finished_at=float(finished),
+                    )
+        except Exception:
+            logger.debug("review_finished line skipped", exc_info=True)
+
+    def claim_queue_minute(self, holder: str, now: float) -> bool:
+        """True for the one instance that logs the review line this clock minute.
+
+        The row's ``expires_at`` is the start of the next minute and only moves
+        forward, so instances with slightly different clocks still take turns.
+        """
+        next_minute = (now // 60 + 1) * 60
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_publication_locks SET holder = ?, expires_at = ? "
+                "WHERE lock_key = ? AND expires_at <= ?",
+                (holder, next_minute, _QUEUE_MINUTE_KEY, now),
+            )
+            if cur.rowcount == 1:
+                return True
+            cur.execute(
+                "INSERT INTO auto_review_publication_locks (lock_key, holder, expires_at) "
+                "VALUES (?, ?, ?) ON CONFLICT (lock_key) DO NOTHING",
+                (_QUEUE_MINUTE_KEY, holder, next_minute),
+            )
+            return cur.rowcount == 1
+
+    def queue_snapshot(self, now: float) -> QueueSnapshot:
+        """The review line right now: unfinished reviews and calls no worker holds.
+
+        A review's age counts from ``created_at``, which a retry or a restart
+        never changes. Both reads start from the unfinished reviews through
+        ``auto_review_requests_state_idx``, so their cost follows the line's
+        length and not the stored history.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT state, COUNT(*), MIN(created_at) FROM auto_review_requests "
+                "WHERE state IN ('queued', 'running') GROUP BY state"
+            )
+            reviews = {str(state): (int(n), float(first)) for state, n, first in cur.fetchall()}
+            # The calls ``claim_work`` could hand out, without the conversation
+            # closes, which are not model calls.
+            cur.execute(
+                "SELECT COUNT(*), MIN(w.created_at) FROM auto_review_requests r "
+                "JOIN auto_review_work w ON w.request_id = r.id "
+                "WHERE r.state = 'running' AND w.state = 'pending' AND w.close = 0 "
+                "AND w.deadline_at >= ? AND (w.claim_owner = '' OR w.claim_expires_at < ?)",
+                (now, now),
+            )
+            calls, first_call = cur.fetchone()
+        first_review = min((first for _, first in reviews.values()), default=now)
+        return QueueSnapshot(
+            queued_reviews=reviews.get("queued", (0, now))[0],
+            running_reviews=reviews.get("running", (0, now))[0],
+            oldest_review_age_seconds=max(0.0, now - first_review),
+            waiting_calls=int(calls),
+            oldest_call_wait_seconds=max(0.0, now - float(first_call)) if calls else 0.0,
+        )
 
     def requeue_unposted(self, request_id: str, *, lease_owner: str | None = None) -> bool:
         """Put one interrupted running head back on the queue.
@@ -1427,7 +1528,7 @@ class AutoReviewStore:
         """
         now = time.time()
         with self._cursor() as cur:
-            self._skip_interrupted(
+            skipped = self._skip_interrupted(
                 cur,
                 "AND posted_review_id = '' AND id = ? AND lease_owner = COALESCE(?, lease_owner)",
                 (request_id, lease_owner),
@@ -1441,7 +1542,9 @@ class AutoReviewStore:
                 "AND interrupt_count + 1 < ? AND lease_owner = COALESCE(?, lease_owner)",
                 (now, request_id, MAX_INTERRUPTIONS, lease_owner),
             )
-            return cur.rowcount == 1
+            requeued = cur.rowcount == 1
+        self._log_finished(skipped)
+        return requeued
 
     def interrupt_expired(self, now: float | None = None, *, grace_seconds: float = 0) -> int:
         """Requeue running heads whose lease lapsed and that have not posted.
@@ -1455,7 +1558,7 @@ class AutoReviewStore:
         now = time.time() if now is None else now
         cutoff = now - max(0.0, grace_seconds)
         with self._cursor() as cur:
-            self._skip_interrupted(cur, "AND lease_expires_at < ?", (cutoff,), now)
+            skipped = self._skip_interrupted(cur, "AND lease_expires_at < ?", (cutoff,), now)
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'queued', "
                 "verify_pending_post = CASE WHEN posted_review_id = 'pending' "
@@ -1466,7 +1569,9 @@ class AutoReviewStore:
                 "AND interrupt_count + 1 < ? AND lease_expires_at < ?",
                 (now, MAX_INTERRUPTIONS, cutoff),
             )
-            return cur.rowcount
+            requeued = int(cur.rowcount)
+        self._log_finished(skipped)
+        return requeued
 
     def advance(self, request_id: str, head_sha: str) -> AutoReviewRequest | None:
         """Atomically transfer the active lease to an already-enqueued newer head."""
@@ -1729,7 +1834,10 @@ class AutoReviewStore:
                     lease_owner,
                 ),
             )
-            return cur.rowcount == 1
+            posted = cur.rowcount == 1
+        if posted:
+            self._log_finished((request_id,))
+        return posted
 
     def mark_skipped(
         self,
@@ -1751,7 +1859,10 @@ class AutoReviewStore:
                 "AND lease_owner = COALESCE(?, lease_owner) AND (? = 0 OR posted_review_id = '')",
                 (code, message[:1000], now, now, request_id, lease_owner, int(unposted_only)),
             )
-            return cur.rowcount == 1
+            skipped = cur.rowcount == 1
+        if skipped:
+            self._log_finished((request_id,))
+        return skipped
 
     def defer_post(
         self,

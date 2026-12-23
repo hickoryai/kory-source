@@ -186,6 +186,29 @@ def owned_digest(value: object) -> str:
     return digest(json.dumps(value, sort_keys=True).encode())
 
 
+def source_digest(root: Path, copy: list, entries: dict) -> str:
+    """The version of the originals in ``root``: every shared file and every entry.
+
+    The installer records it before it leaves out any entry for one repository, so it is
+    the same in every repository installed from the same originals.
+    """
+    return owned_digest(
+        {
+            "entries": {p: [kind, owned_digest(ours)] for p, (kind, ours) in entries.items()},
+            "files": {p: file_digest(root / p) for p in copy},
+        }
+    )
+
+
+def recorded_source(text: str) -> str | None:
+    """The version in an ``installed.json`` text, or None when it records none."""
+    try:
+        source = load_json(text).get("source")
+    except ValueError:
+        return None
+    return source if isinstance(source, str) else None
+
+
 def lock_record(root: Path) -> dict:
     """What the installer recorded here. An unreadable or missing record counts as none."""
     try:

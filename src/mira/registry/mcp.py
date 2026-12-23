@@ -15,10 +15,8 @@ this server is the final gate for wrapped and direct calls alike.
 from __future__ import annotations
 
 import asyncio
-import base64
 import functools
 import hashlib
-import hmac
 import json
 import logging
 import time
@@ -75,6 +73,8 @@ from mira.registry.pair_comparisons import (
     get_pair_comparisons,
     save_pair_comparison,
 )
+from mira.registry.search_cursor import decode_cursor as _decode_cursor
+from mira.registry.search_cursor import encode_cursor as _encode_cursor
 from mira.registry.service import compact_work
 from mira.registry.wording import present, viewer_for_actor
 from mira.tracing import datadog
@@ -254,8 +254,10 @@ TOOLS = [
         "agent_requirements lists agent-authored records the text cites as requirements, as the "
         "submitting client judged from each sentence that names one. "
         "Requires verified session evidence. Returns a requester job "
-        "whose pending_work the submitting client completes on its seats. Submit answers "
-        "to receive more work when pending_work_remaining is nonzero. If item_fragment is "
+        "whose pending_work the submitting client completes on its seats, one task per reply. "
+        "Answer each with complete_text_decision_check until state is succeeded; no clock runs "
+        "while you judge. Prompts carry people's exact words: quote them only in answers, and "
+        "name a decision by its ID anywhere else. If item_fragment is "
         "present, collect its JSON text using fragment_offset before answering.",
         {
             "text": _STR,
@@ -268,7 +270,10 @@ TOOLS = [
     _tool(
         "complete_text_decision_check",
         "Read a ticket or plan check and optionally submit one or more judge answers. "
-        "Requires the submitting registry caller and verified session. Pass next_result_offset "
+        "Requires the submitting registry caller and verified session. A task with fault is one "
+        "whose last answer was not accepted: read the fault and answer it again. Report error "
+        "only when you cannot judge. A later answer replaces it only while state is running, and an "
+        "error on the last open task ends the check. Pass next_result_offset "
         "as result_offset to read the next page of contradictions and agent_requirements. "
         "If item_fragment has "
         "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
@@ -619,63 +624,6 @@ def _work_search(reg: Any, args: dict, access: Any, *, statuses: Any) -> dict:
         match="any",
     )
     return {"items": [compact_work(item) for item in items], "has_more": has_more}
-
-
-def _cursor_mac(payload: dict) -> str:
-    token = jev.key()
-    if not token:
-        raise RegistryError("decision search results changed; restart without a cursor")
-    message = b"jev-search-v1\0" + json.dumps(payload, sort_keys=True).encode()
-    return hmac.digest(token.encode(), message, "sha256").hex()
-
-
-def _decode_cursor(cursor: Any, filters_hash: str) -> tuple[int, str | None, list[str] | None]:
-    """The offset, view hash and Jev-promoted ids of a cursor (all None-ish without one)."""
-    if cursor is None:
-        return 0, None, None
-    if not isinstance(cursor, str) or len(cursor) > 1024:
-        raise RegistryError("invalid decision search cursor")
-    try:
-        payload = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
-    except ValueError as exc:
-        raise RegistryError("invalid decision search cursor") from exc
-    if not isinstance(payload, dict) or not (
-        {"offset", "filters", "view"}
-        <= set(payload)
-        <= {"offset", "filters", "view", "promoted", "mac"}
-    ):
-        raise RegistryError("invalid decision search cursor")
-    mac = payload.pop("mac", None)
-    if ("promoted" in payload or mac is not None) and (
-        not isinstance(mac, str)
-        or not mac.isascii()
-        or not hmac.compare_digest(mac, _cursor_mac(payload))
-    ):
-        raise RegistryError("invalid decision search cursor; restart without a cursor")
-    promoted = payload.get("promoted", [])
-    if (
-        not isinstance(promoted, list)
-        or len(promoted) > jev.MAX_PROMOTED
-        or not all(isinstance(oid, str) and 0 < len(oid) <= 64 for oid in promoted)
-    ):
-        raise RegistryError("invalid decision search cursor")
-    offset = payload["offset"]
-    if type(offset) is not int or not 0 < offset < 2**63:
-        raise RegistryError("invalid decision search cursor")
-    if payload["filters"] != filters_hash:
-        raise RegistryError("decision search cursor does not match the search filters")
-    view = payload["view"]
-    if not isinstance(view, str) or len(view) != 64:
-        raise RegistryError("invalid decision search cursor")
-    return offset, view, promoted
-
-
-def _encode_cursor(offset: int, filters_hash: str, view: str, promoted: list[str]) -> str:
-    payload: dict[str, Any] = {"offset": offset, "filters": filters_hash, "view": view}
-    if promoted:
-        payload["promoted"] = promoted
-        payload["mac"] = _cursor_mac(payload)
-    return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
 
 
 @dataclass

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+from itertools import product
 from unittest.mock import Mock
 
 import pytest
 
-from mira.registry import Actor, agent_requirements, text_checks
+from mira.registry import Actor, agent_requirements, text_checks, wording
 from mira.registry.access import DENIED, AccessContext
 from mira.registry.db import RegistryDB
-from mira.registry.decision_evidence import Event, Evidence
+from mira.registry.decision_evidence import Evidence
 from mira.registry.model import NotFound
 from mira.registry.service import Registry
 from mira.registry.text_checks import submit, work
@@ -71,16 +72,32 @@ def reverse(new=PLAN, existing=RULE):
     }
 
 
+def bounded(limit=1_000_000):
+    """The room the MCP endpoint reports: both copies of the reply count."""
+    return lambda payload: limit - 2 * len(json.dumps(payload))
+
+
+def insist(reg, job, answers, finish=complete):
+    """Answer, and give the same answer each time a task comes back. Returns the last page."""
+    page = finish(reg, job, answers)
+    for _ in range(text_checks.MAX_RETRIES):
+        assert page["state"] == "running"
+        [returned] = [item for item in page["pending_work"] if item.get("fault")]
+        assert "Answer again" in returned["fault"]
+        page = finish(reg, job, [a for a in answers if a["work_id"] == returned["work_id"]])
+    return page
+
+
 async def test_filters_live_owner_decisions_and_respects_access(reg, monkeypatch):
     expected = await record(reg, author=Actor("human", "REGISTRY-ACTOR:Pat@example.com"))
     await record(reg, author=OTHER)
     await record(reg, author=AGENT)
-    elsewhere = await record(reg, "unrelated-session")
+    elsewhere = await record(reg, "unrelated-session", body="Encrypt backups.")
     retired = await record(reg)
     superseded = await record(reg)
     reg.retire(retired, OWNER)
     assert reg.supersede(expected, superseded, OWNER)["applied"]
-    private = await record(reg)
+    private = await record(reg, body="Archive backups.")
     reg.db.execute("UPDATE registry_decisions SET corpus_id = ? WHERE id = ?", ("example", private))
 
     execute = reg.db.execute
@@ -129,7 +146,7 @@ async def test_preserves_long_links_authors_and_quotes_and_blanks_inventions(reg
 
 
 async def test_checks_all_thirty_decisions_including_the_oldest(reg):
-    decisions = [await record(reg) for _ in range(30)]
+    decisions = [await record(reg, body=RULE + " x" * 400 + f" {n}") for n in range(30)]
     oldest = decisions[0]
     job = start(reg)
     seen = []
@@ -175,10 +192,17 @@ async def test_checks_contradiction_after_twenty_thousand_characters(reg):
 
 async def test_missing_batch_verdict_preserves_findings_but_is_incomplete(reg):
     good = await record(reg)
-    await record(reg)
+    missed = await record(reg, body="Encrypt backups.")
     job = start(reg)
     [item] = job["pending_work"]
-    result = complete(reg, job, [respond(item, {good: reverse()})])["decision_check"]
+    answer = respond(item, {good: reverse()})
+    page = complete(reg, job, [answer])
+    [returned] = page["pending_work"]
+    assert (returned["work_id"], returned["prompt"]) == (item["work_id"], item["prompt"])
+    assert f"{missed}: no verdict" in returned["fault"] and good not in returned["fault"]
+    page = complete(reg, job, [answer])
+    page = complete(reg, job, [answer])
+    result = complete(reg, job, [answer])["decision_check"]
     assert (result["status"], result["reason"], result["checked"]) == ("not_run", "judge_error", 1)
     assert (result["total"], result["complete"]) == (2, False)
     assert [hit["decision_id"] for hit in result["contradictions"]] == [good]
@@ -208,63 +232,155 @@ def compatible(item):
     return respond(item, {key: {"relation": "none"} for key in prompt(item)["decisions"]})
 
 
-async def test_text_check_can_run_across_multiple_inactivity_windows(reg, clock):
-    decisions = [await record(reg) for _ in range(12)]
+async def test_no_clock_runs_while_the_judge_works(reg, clock):
+    decisions = [await record(reg, body=f"{RULE} {n}") for n in range(12)]
     job = start(reg)
-    initial_time = clock.return_value
     work_items = job["pending_work"]
     assert len(work_items) > 2
+    assert all("timeout_seconds" not in item for item in work_items)
     for item in work_items:
-        clock.return_value += 30
+        # Polling counts as a call, and each call keeps the job.
+        clock.return_value += text_checks.JOB_SECONDS - 1
+        assert complete(reg, job, [])["state"] == "running"
+        clock.return_value += text_checks.JOB_SECONDS - 1
         job = complete(reg, job, [compatible(item)])
-        assert all(
-            pending["timeout_seconds"] == text_checks.WORK_TIMEOUT_SECONDS
-            for pending in job["pending_work"]
-        )
-    assert clock.return_value - initial_time > text_checks.WORK_TIMEOUT_SECONDS
-    assert job["decision_check"]["reason"] == "no_ticket"
-    assert job["decision_check"]["checked"] == len(decisions)
+    check = job["decision_check"]
+    assert (check["reasons"], check["checked"]) == (["no_ticket"], len(decisions))
     assert not reg.db.execute("SELECT id FROM registry_text_checks")
     assert not reg.db.execute("SELECT work_id FROM registry_text_check_answers")
 
 
-async def test_duplicate_answer_and_poll_do_not_extend_inactivity_window(reg, clock):
-    for _ in range(4):
-        await record(reg)
-    job = start(reg)
-    first, second, *_ = job["pending_work"]
-    clock.return_value += 30
-    job = complete(reg, job, [compatible(first)])
-    clock.return_value += 50
-    job = complete(reg, job, [compatible(first)])
-    assert job["pending_work"][0]["timeout_seconds"] == 10
-    clock.return_value += 9
-    job = complete(reg, job, [])
-    assert job["pending_work"][0]["timeout_seconds"] == 1
-    clock.return_value += 1
-    done = complete(reg, job, [])
-    assert done["decision_check"]["status"] == "not_run"
-    assert done["decision_check"]["reason"] == "judge_timeout"
-    with pytest.raises(text_checks.NotFound, match="no such text check"):
-        complete(reg, job, [compatible(second)])
-
-
-async def test_next_submission_removes_abandoned_jobs_and_answers(reg, clock):
-    for _ in range(4):
-        await record(reg)
+async def test_an_abandoned_check_is_deleted_and_never_reported_as_judged(reg, clock):
+    for n in range(4):
+        await record(reg, body=f"{RULE} {n}")
     abandoned = start(reg)
     [first, *_] = abandoned["pending_work"]
     assert complete(reg, abandoned, [compatible(first)])["state"] == "running"
-    clock.return_value += 30
+    clock.return_value += text_checks.JOB_SECONDS // 2
     active = start(reg)
-
-    clock.return_value += 30
+    clock.return_value += text_checks.JOB_SECONDS // 2
+    with pytest.raises(NotFound, match="no such text check"):
+        complete(reg, abandoned, [])
     new = start(reg)
     assert {i for (i,) in reg.db.execute("SELECT id FROM registry_text_checks")} == {
         active["id"],
         new["id"],
     }
     assert not reg.db.execute("SELECT work_id FROM registry_text_check_answers")
+
+
+async def test_a_good_answer_replaces_a_failure_and_nothing_replaces_a_good_answer(reg, clock):
+    ids = [await record(reg, body=f"{RULE} {n}") for n in range(4)]
+    job = start(reg)
+    first, *rest = job["pending_work"]
+    page = complete(reg, job, [{"work_id": first["work_id"], "error": "seat_exhausted"}])
+    assert first["work_id"] not in [item["work_id"] for item in page["pending_work"]]
+    complete(reg, job, [compatible(first)])
+    ignored = [
+        {"work_id": first["work_id"], "error": "timeout"},
+        {"work_id": first["work_id"], "text": "not json"},
+    ]
+    assert complete(reg, job, ignored)["state"] == "running"
+    check = complete(reg, job, [compatible(item) for item in rest])["decision_check"]
+    assert (check["reasons"], check["checked"]) == (["no_ticket"], len(ids))
+
+
+async def test_a_check_ends_unchecked_when_every_task_left_is_a_reported_failure(reg, clock):
+    """An outage is still reported, so the owner reads the full text (dec_758f0c9f75d1)."""
+    ids = [await record(reg, body=f"{RULE} {n}") for n in range(4)]
+    job = start(reg)
+    first, second, *rest = job["pending_work"]
+    answers = [
+        {"work_id": first["work_id"], "error": "workstation_outage"},
+        {"work_id": second["work_id"], "error": "timeout"},
+        *map(compatible, rest),
+    ]
+    check = complete(reg, job, answers)["decision_check"]
+    assert (check["status"], check["complete"]) == ("not_run", False)
+    assert check["checked"] < len(ids) == check["total"]
+    # Every reason is listed. ``reason`` alone would hide the others.
+    assert check["reasons"] == ["judge_error", "judge_timeout", "no_ticket"]
+    assert check["reason"] == "judge_error"
+
+
+async def test_a_returned_task_keeps_its_valid_verdicts_and_takes_the_correction(reg):
+    wrong = await record(reg)
+    right = await record(reg, body="Encrypt backups.")
+    job = start(reg)
+    [item] = job["pending_work"]
+    bad = {wrong: {"relation": "contradicts"}, right: reverse(PLAN, "Encrypt backups.")}
+    [returned] = complete(reg, job, [respond(item, bad)])["pending_work"]
+    assert f"{wrong}: judge returned unknown relation" in returned["fault"]
+    check = complete(reg, job, [respond(item, {wrong: reverse()})])["decision_check"]
+    assert (check["reasons"], check["checked"]) == (["no_ticket"], 2)
+    assert {hit["decision_id"] for hit in check["contradictions"]} == {wrong, right}
+
+
+async def test_repeated_wording_is_judged_once_and_every_decision_gets_the_verdict(reg):
+    first = await record(reg)
+    other = await record(reg, body="Encrypt backups.")
+    repeats = [await record(reg) for _ in range(3)]
+    [item] = start(reg)["pending_work"]
+    decisions = prompt(item)["decisions"]
+    assert list(decisions) == [first, other]
+    # ``record`` stores the same words as title and body.
+    assert decisions[first].count(RULE) == 1
+    job = start(reg)
+    answer = respond(item, {first: reverse(), other: {"relation": "none"}})
+    check = complete(reg, job, [answer])["decision_check"]
+    assert (check["checked"], check["total"]) == (5, 5)
+    assert [hit["decision_id"] for hit in check["contradictions"]] == [first, *repeats]
+
+
+async def test_five_hundred_decisions_reach_a_ruling_one_small_reply_at_a_time(tree, monkeypatch):
+    """The failed run in HAI-16380: 507 decisions, a 1,000-character plan and a slow judge."""
+    clock = Mock(return_value=1_000.0)
+    monkeypatch.setattr(text_checks, "time", Mock(time=clock))
+    typed = [
+        f"Rule {n}: keep each backup for {n} days, and say so. " + "word " * 40 for n in range(507)
+    ]
+    ids = [await record(tree, ticket=CHILD if n < 200 else "", body=b) for n, b in enumerate(typed)]
+    # Imported records with no known typist were the ones that hid their words.
+    tree.db.execute("UPDATE registry_decisions SET wording_source = '', typed_by = ''")
+    text = (PLAN + " ") * 30
+    args = {"session": FRESH.session, "text": text, "ticket": CHILD}
+    room = bounded()
+    page = submit(tree, args, AGENT, FRESH, READS, bytes_left=room)
+    seen: dict[str, str] = {}
+    calls = 1
+
+    def call(**more):
+        nonlocal calls
+        calls += 1
+        clock.return_value += 600
+        args = {"job_id": page["id"], **more}
+        return work(tree, args, AGENT, FRESH, READS, bytes_left=room)
+
+    while page["state"] == "running":
+        assert len(json.dumps(page, separators=(",", ":"))) <= text_checks._REPLY_BYTES
+        if "item_fragment" in page:
+            pieces = [page["item_fragment"]]
+            while pieces[-1]["next_offset"] is not None:
+                page = call(fragment_offset=pieces[-1]["next_offset"])
+                pieces.append(page["item_fragment"])
+            item = json.loads("".join(piece["text"] for piece in pieces))
+        else:
+            [item] = page["pending_work"]
+        shown = prompt(item)
+        if "request" in shown:
+            # The whole request is sent, whatever its size.
+            assert set(shown["request"]) == set(ids[:200])
+            page = call(answers=[flag(item)])
+        else:
+            assert shown["text"] == text
+            seen |= shown["decisions"]
+            page = call(answers=[compatible(item)])
+    check = page["decision_check"]
+    assert (check["status"], check["reasons"]) == ("ran", [])
+    assert (check["checked"], check["total"], check["complete"]) == (507, 507, True)
+    assert all(typed[n].strip() in seen[key] for n, key in enumerate(ids))
+    assert "hidden" not in json.dumps(seen)
+    assert calls < 40
 
 
 # ── work the owner did not ask for ───────────────────────────────────────
@@ -511,22 +627,6 @@ async def test_an_unknown_ticket_or_unreadable_parent_is_not_a_pass(tree):
     assert check["scope"]["tickets"] == [CHILD, EPIC]
 
 
-async def test_a_request_too_large_to_judge_whole_is_not_cut(tree, monkeypatch):
-    await record(tree, body=REQUEST, ticket=CHILD)
-    monkeypatch.setattr(text_checks, "_REQUEST_BYTES", 10)
-    assert unscoped(tree)["scope"] == not_run("request_too_large", CHILD, EPIC)
-
-
-async def test_an_unanswered_check_keeps_the_scope_reason(tree, clock):
-    await record(tree, ticket=OTHER_TICKET)
-    job = submit_scope(tree, EXTRAS[0])
-    clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
-    check = finish_scope(tree, job, [])["decision_check"]
-    assert check["reason"] == "no_judge"
-    assert (check["checked"], check["total"], check["complete"]) == (0, 1, False)
-    assert check["scope"] == not_run("no_owner_request", CHILD, EPIC)
-
-
 @pytest.mark.parametrize("confidence", [0, 1, 0.5])
 async def test_a_whole_number_confidence_is_accepted(tree, confidence):
     asked = await record(tree, ticket=CHILD, body=REQUEST)
@@ -554,7 +654,7 @@ async def test_an_unquoted_addition_is_dropped_and_the_check_is_incomplete(tree,
     compared, [item] = split(job)
     good = addition(EXTRAS[1], source=asked)
     answer = flag(item, good, {**addition(EXTRAS[0], source=asked), **bad})
-    check = finish_scope(tree, job, [*compared, answer])["decision_check"]
+    check = insist(tree, job, [*compared, answer], finish_scope)["decision_check"]
     assert (check["status"], check["reason"]) == ("not_run", "judge_error")
     assert check["scope"] == not_run("judge_error", CHILD, EPIC)
     assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[1]]
@@ -568,17 +668,79 @@ async def test_an_unreadable_scope_answer_is_not_a_pass(tree, text):
     job = submit_scope(tree, MATCHING)
     compared, [item] = split(job)
     answer = {"work_id": item["work_id"], "text": text}
-    check = finish_scope(tree, job, [*compared, answer])["decision_check"]
+    check = insist(tree, job, [*compared, answer], finish_scope)["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("not_run", "not_run")
 
 
-async def test_a_missing_scope_answer_keeps_the_decision_findings(tree, clock):
+async def test_a_returned_scope_answer_can_be_corrected(tree):
+    asked = await record(tree, ticket=CHILD, body=REQUEST)
+    job = submit_scope(tree, "\n".join(EXTRAS))
+    compared, [item] = split(job)
+    inexact = addition(EXTRAS[0], "Compare the results.", source=asked)
+    [returned] = finish_scope(tree, job, [*compared, flag(item, inexact)])["pending_work"]
+    assert "addition 1: request_clause is not an exact quote of its entry" in returned["fault"]
+    answer = flag(item, addition(EXTRAS[0], source=asked))
+    check = finish_scope(tree, job, [answer])["decision_check"]
+    assert (check["status"], check["reasons"]) == ("ran", [])
+    assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[0]]
+
+
+async def test_a_scope_correction_keeps_the_additions_already_accepted(tree):
+    asked = await record(tree, ticket=CHILD, body=REQUEST)
+    job = submit_scope(tree, "\n".join(EXTRAS))
+    compared, [item] = split(job)
+    good = addition(EXTRAS[1], source=asked)
+    inexact = addition(EXTRAS[0], "Compare the results.", source=asked)
+    finish_scope(tree, job, [*compared, flag(item, good, inexact)])
+    # The correction holds only the rejected addition.
+    answer = flag(item, addition(EXTRAS[0], source=asked))
+    check = finish_scope(tree, job, [answer])["decision_check"]
+    assert (check["status"], check["reasons"]) == ("ran", [])
+    assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[1], EXTRAS[0]]
+
+
+async def test_a_citation_correction_keeps_the_sentences_already_accepted(tree):
+    await record(tree, ticket=CHILD, body=REQUEST)
+    ids = [await record(tree, author=AGENT, body=f"Choice {n}.") for n in range(2)]
+    late = await record(tree, author=AGENT, body="Choice 2.")
+    text = f"The owner requires this ({ids[0]}, {late}).\n\nThe owner requires this ({ids[1]})."
+    job = submit_scope(tree, f"{MATCHING}\n\n{text}")
+    [item] = sentence_items(job)
+    compared, [scope] = split(job)
+    whole = json.loads(cite(item, *ids)["text"])
+    first, second = whole
+    page = finish_scope(tree, job, [*compared, flag(scope), respond(item, {first: whole[first]})])
+    [returned] = page["pending_work"]
+    assert f"{second}: it needs" in returned["fault"] and f"{first}:" not in returned["fault"]
+    # A faulty repeat of an accepted sentence does not reopen it, and its new citation counts.
+    inexact = {
+        ids[0]: {"requirement": True, "clause": "Not in the sentence."},
+        late: {"requirement": True, "clause": "The owner requires this"},
+    }
+    answer = respond(item, {first: inexact, second: whole[second]})
+    check = finish_scope(tree, job, [answer])["decision_check"]
+    assert (check["status"], check["reasons"]) == ("ran", [])
+    assert [row["decision_id"] for row in check["agent_requirements"]] == [ids[0], late, ids[1]]
+
+
+async def test_a_failure_on_the_last_open_task_ends_the_check(reg):
+    await record(reg)
+    job = start(reg)
+    [item] = job["pending_work"]
+    page = complete(reg, job, [{"work_id": item["work_id"], "error": "timeout"}])
+    assert page["decision_check"]["status"] == "not_run"
+    with pytest.raises(NotFound):
+        complete(reg, job, [compatible(item)])
+
+
+async def test_a_failed_scope_answer_keeps_the_decision_findings(tree):
     decision = await record(tree, ticket=CHILD)
     job = submit_scope(tree, PLAN)
     compare = next(item for item in job["pending_work"] if "decisions" in prompt(item))
+    _, [scope] = split(job)
     finish_scope(tree, job, [respond(compare, {decision: reverse()})])
-    clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
-    check = finish_scope(tree, job, [])["decision_check"]
+    failed = {"work_id": scope["work_id"], "error": "timeout"}
+    check = finish_scope(tree, job, [failed])["decision_check"]
     assert (check["status"], check["reason"], check["checked"]) == ("not_run", "judge_timeout", 1)
     assert (check["total"], check["complete"]) == (1, False)
     assert check["scope"] == not_run("judge_timeout", CHILD, EPIC)
@@ -606,66 +768,65 @@ async def test_every_part_of_a_long_text_is_compared_with_the_whole_request(tree
     assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[0]]
 
 
-async def test_a_caller_that_is_not_the_typist_never_gets_the_typed_words(tree):
-    """A credential that names no person compares the public wording, or says it cannot."""
+def read_in_fragments(reg, job, answers, *, actor, later):
+    """Finish a check whose finding fits no reply, then read the rest as ``later``."""
+
+    def call(actor, **args):
+        return work(
+            reg,
+            {"job_id": job["id"], **args},
+            actor,
+            FRESH,
+            READS,
+            bytes_left=lambda payload: 700 - len(json.dumps(payload)),
+        )
+
+    page = call(actor, answers=answers)
+    assert page["item_fragment"]["next_offset"] is not None
+    return finish_scope(reg, job, [], actor=later)["decision_check"]["contradictions"]
+
+
+async def test_the_judge_reads_exact_words_and_only_their_typist_is_quoted_them(tree):
+    """dec_f96be3e93103: the judge gets the exact wording, whoever typed it and whatever its token."""
     nobody = Actor("agent", AGENT.sub, "example-model")
     asked = await record(tree, ticket=CHILD, body=REQUEST)
-    unworded = submit_scope(tree, EXTRAS[0], actor=nobody)["decision_check"]
-    assert (unworded["status"], unworded["reason"]) == ("not_run", "wording_unavailable")
-    assert (unworded["checked"], unworded["total"]) == (0, 1)
+    tree.db.execute("UPDATE registry_decisions SET plain_title = 'Measure the helper'")
 
-    public = "The owner wants the ranking helper measured inside the service."
-    tree.db.execute(
-        "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
-        ("Measure the ranking helper", public, asked),
-    )
-    # Messages in the evidence are not records, so they never reach a prompt.
-    evidence = Evidence("session-new", OWNER.sub, (Event("session-parent", "event-0", REQUEST),))
-    job = submit_scope(tree, EXTRAS[0], actor=nobody, evidence=evidence)
-    _, [item] = split(job)
-    assert list(prompt(item)["request"]) == [asked]
-    assert public in item["prompt"]
-    [(stored,)] = tree.db.execute("SELECT payload FROM registry_text_checks")
-    for shown in (json.dumps(job), stored):
-        assert REQUEST not in shown and ASKED not in shown
+    def finding(actor):
+        job = submit_scope(tree, EXTRAS[0], actor=actor)
+        compared, [item] = split(job)
+        assert REQUEST in prompt(item)["request"][asked]["text"]
+        assert REQUEST in job["pending_work"][0]["prompt"]
+        assert "Quote them only in this answer" in " ".join(item["prompt"].split())
+        answers = [*compared, flag(item, addition(EXTRAS[0], source=asked))]
+        check = finish_scope(tree, job, answers, actor=actor)["decision_check"]
+        assert (check["status"], check["checked"], check["reasons"]) == ("ran", 1, [])
+        [hit] = check["contradictions"]
+        assert (hit["decision_id"], hit["text_clause"]) == (asked, EXTRAS[0])
+        return hit
 
-    # One record without public wording may hold the request, so scope is not judged.
-    await record(tree, ticket=CHILD)
-    job = submit_scope(tree, EXTRAS[0], actor=nobody)
-    compared, scope = split(job)
-    assert scope == []
-    check = finish_scope(tree, job, compared, actor=nobody)["decision_check"]
-    assert (check["status"], check["reason"], check["checked"]) == (
-        "not_run",
-        "wording_unavailable",
-        1,
-    )
-    assert (check["total"], check["complete"]) == (2, False)
-    assert check["scope"] == not_run("wording_unavailable", CHILD, EPIC)
+    assert finding(AGENT)["decision_clause"] == ASKED
+    hidden = finding(nobody)
+    assert hidden["decision_clause"] == wording.HIDDEN
+    assert hidden["decision_title"] == "Measure the helper"
 
-    # The typist's own job is closed to that credential, while it runs and when it is done.
-    mine = submit_scope(tree, EXTRAS[0])
-    with pytest.raises(text_checks.NotFound, match="no such text check"):
-        finish_scope(tree, mine, [], actor=nobody)
-    compared, [item] = split(mine)
-    page = work(
-        tree,
-        {
-            "job_id": mine["id"],
-            "answers": [*compared, flag(item, addition(EXTRAS[0], source=asked))],
-        },
-        AGENT,
-        FRESH,
-        READS,
-        # Too small for the finding, so the finished job stays open for its next fragment.
-        bytes_left=lambda payload: 500 - len(json.dumps(payload)),
-    )
-    assert page["state"] == "succeeded"
-    assert page["item_fragment"]["next_offset"] is not None
-    with pytest.raises(text_checks.NotFound, match="no such text check"):
-        finish_scope(tree, mine, [], actor=nobody)
-    [hit] = finish_scope(tree, mine, [])["decision_check"]["contradictions"]
-    assert hit["decision_clause"] == ASKED
+    # Another person typed it, or nobody knows who did: judged in full, quoted to neither.
+    for typist in (OTHER.sub, ""):
+        tree.db.execute("UPDATE registry_decisions SET typed_by = ?", (typist,))
+        assert finding(AGENT)["decision_clause"] == wording.HIDDEN
+
+
+async def test_a_later_result_page_quotes_the_typist_alone(tree):
+    nobody = Actor("agent", AGENT.sub, "example-model")
+    asked = await record(tree, ticket=CHILD, body=REQUEST)
+    # Whoever finished the check, each reader gets what that reader may read.
+    for actor, later in product((AGENT, nobody), repeat=2):
+        job = submit_scope(tree, EXTRAS[0])
+        compared, [item] = split(job)
+        answers = [*compared, flag(item, addition(EXTRAS[0], source=asked))]
+        [hit] = read_in_fragments(tree, job, answers, actor=actor, later=later)
+        assert hit["decision_clause"] == (ASKED if later is AGENT else wording.HIDDEN)
+        assert (REQUEST in json.dumps(hit)) == (later is AGENT)
 
 
 def edit_payload(reg, change):
@@ -686,24 +847,14 @@ async def test_a_stored_request_without_dates_still_pages(tree):
     assert entry[0] == asked and entry[1]["date"] == "" and REQUEST in entry[1]["text"]
 
 
-async def test_a_stored_request_without_a_typed_mark_is_the_typists_alone(tree):
-    asked = await record(tree, body=REQUEST, ticket=CHILD)
-    nobody = Actor("agent", AGENT.sub, "example-model")
+async def test_a_record_an_earlier_release_never_sent_is_not_counted_as_checked(tree):
+    await record(tree, body=REQUEST, ticket=CHILD)
     job = submit_scope(tree, MATCHING)
-    edit_payload(tree, lambda payload: payload.pop("typed"))
-    with pytest.raises(text_checks.NotFound, match="no such text check"):
-        finish_scope(tree, job, [], actor=nobody)
-    assert finish_scope(tree, job, [])["state"] == "running"
-
-    # A job marked as public wording stays open to the caller that started it.
-    tree.db.execute("DELETE FROM registry_text_checks")
-    tree.db.execute(
-        "UPDATE registry_decisions SET plain_title = 'Measure it', plain_summary = 'Measure it.' "
-        "WHERE id = ?",
-        (asked,),
-    )
-    public = submit_scope(tree, MATCHING, actor=nobody)
-    assert finish_scope(tree, public, [], actor=nobody)["state"] == "running"
+    edit_payload(tree, lambda payload: payload["decisions"].update(dec_0123456789ab=["", ""]))
+    compared, [item] = split(job)
+    check = finish_scope(tree, job, [*compared, flag(item)])["decision_check"]
+    assert (check["status"], check["reasons"]) == ("not_run", ["judge_error"])
+    assert (check["checked"], check["total"]) == (1, 2)
 
 
 # ── agent records cited as requirements ─────────────────────────────────
@@ -822,7 +973,7 @@ async def test_an_invalid_citation_answer_is_not_a_pass(tree, answer):
     raw = answer if isinstance(answer, str) else json.dumps(answer)
     raw = raw.replace('"A"', f'"{first}"').replace('"B"', f'"{second}"')
     answers = [*compared, flag(scope), {"work_id": item["work_id"], "text": raw}]
-    check = finish_scope(tree, job, answers)["decision_check"]
+    check = insist(tree, job, answers, finish_scope)["decision_check"]
     assert (check["status"], check["reason"], check["complete"]) == (
         "not_run",
         "judge_error",
@@ -834,24 +985,17 @@ async def test_an_invalid_citation_answer_is_not_a_pass(tree, answer):
     assert kept == ([first] if f'"{first}": {{"req' in raw else [])
 
 
-@pytest.mark.parametrize("error", [None, "timeout", "seat_exhausted"])
-async def test_a_missing_citation_answer_is_not_a_pass(tree, monkeypatch, error):
-    clock = Mock(return_value=1_000.0)
-    monkeypatch.setattr(text_checks.time, "time", clock)
+@pytest.mark.parametrize("error", ["timeout", "seat_exhausted"])
+async def test_a_failed_citation_answer_is_not_a_pass(tree, error):
     await record(tree, ticket=CHILD, body=REQUEST)
     agents = await record(tree, author=AGENT, body="Use weekly snapshots.")
     job = submit_scope(tree, f"{MATCHING}\n\nThe owner requires weekly snapshots ({agents}).")
     [item] = sentence_items(job)
     compared, [scope] = split(job)
-    answers = [*compared, flag(scope)]
-    if error:
-        answers.append({"work_id": item["work_id"], "error": error})
-    page = finish_scope(tree, job, answers)
-    if not error:
-        assert [row["work_id"] for row in page["pending_work"]] == [item["work_id"]]
-        clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
-        page = finish_scope(tree, job, [])
-    check = page["decision_check"]
+    page = finish_scope(tree, job, [*compared, flag(scope)])
+    assert [row["work_id"] for row in page["pending_work"]] == [item["work_id"]]
+    failed = {"work_id": item["work_id"], "error": error}
+    check = finish_scope(tree, job, [failed])["decision_check"]
     reason = "judge_error" if error == "seat_exhausted" else "judge_timeout"
     assert (check["status"], check["reason"], check["complete"]) == ("not_run", reason, False)
     assert check["agent_requirements"] == []

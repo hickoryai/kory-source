@@ -14,6 +14,7 @@ raise.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -28,10 +29,11 @@ from pathlib import Path
 from typing import Any
 
 from mira.models import DecisionReviewReceipt, ReviewComment, ReviewResult, Severity
-from mira.registry import get_registry, mcp_limits
+from mira.registry import compact_results, get_registry, mcp_limits
 from mira.registry.access import AccessDenied, reviewer_context
 from mira.registry.guidance import PACKAGE_REVISION, review_instructions
-from mira.registry.model import NotFound
+from mira.registry.model import NotFound, RegistryError
+from mira.registry.search_cursor import decode_cursor, encode_cursor
 from mira.registry.wording import NOBODY, present
 
 logger = logging.getLogger(__name__)
@@ -42,6 +44,7 @@ MAX_STEPS = 40
 MAX_REASKS = 2
 # Kept free in each request for the tool list, the output rules and short errors.
 _TURN_HEADROOM_BYTES = 256 * 1024
+_SEARCH_PAGE_SIZE = 20
 
 INVESTIGATE_PATH = ".claude/skills/investigate/SKILL.md"
 DECISIONS_PATH = ".claude/skills/review-pr/references/decisions.md"
@@ -99,8 +102,10 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
             "description": (
                 "Search by concept, file path, or symbol (and optionally words). A word "
                 "query matches any word and ranks by how many words match, then by "
-                "confidence. Proposals are included and flagged unless status is set. "
-                "Every match is returned, so has_more is always false."
+                "confidence. Returns up to 20 short rows. When has_more is true, pass "
+                "next_cursor as cursor with the same search filters to see the next page. "
+                "If results change, restart without a cursor. Use get_decision_chain "
+                "with a result's id to read the full record."
             ),
             "parameters": {
                 "type": "object",
@@ -110,7 +115,7 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
                     "repo": {"type": "string"},
                     "path": {"type": "string"},
                     "symbol": {"type": "string"},
-                    "status": {"type": "array", "items": {"type": "string"}},
+                    "cursor": {"type": "string"},
                 },
                 "required": [],
             },
@@ -121,7 +126,8 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
         "function": {
             "name": "get_decision_chain",
             "description": (
-                "The supersession chain through an object, oldest first, retired ones included."
+                "Full records in the supersession chain through an id, oldest first, "
+                "including retired records."
             ),
             "parameters": {
                 "type": "object",
@@ -523,6 +529,8 @@ class _DecisionReads:
             payload = {"error": "UnknownTool"}
         # The seat's answer is posted on the PR: it reads only what anyone may.
         shown = present(self.registry.db, json.loads(json.dumps(payload, default=str)))
+        if name == "search_decisions" and "items" in shown:
+            shown = compact_results.search_items(shown)
         return _json_lines(shown)
 
     async def _explain(self, args: dict[str, Any]) -> tuple[Any, bool]:
@@ -565,19 +573,35 @@ class _DecisionReads:
         return answer, True
 
     def _search(self, args: dict[str, Any]) -> dict[str, Any]:
-        items, has_more = self.registry.search_page(
-            str(args.get("query") or ""),
-            concept=args.get("concept") or None,
-            repo=args.get("repo") or None,
-            path=args.get("path") or None,
-            symbol=args.get("symbol") or None,
-            # A human statement counts whatever its record's status.
-            statuses=None,
-            access=self.access,
-            match="any",
-            viewer=NOBODY,
+        filters = {key: args.get(key) or None for key in ("concept", "repo", "path", "symbol")}
+        filters["query"] = str(args.get("query") or "")
+        filters_hash = hashlib.sha256(
+            json.dumps(["review-decision-search", filters], sort_keys=True).encode()
+        ).hexdigest()
+        try:
+            offset, expected_view, _ = decode_cursor(args.get("cursor"), filters_hash)
+        except RegistryError as exc:
+            return {"error": f"{exc}. Restart the search without a cursor."}
+
+        # Keep the review's existing search order. The cursor describes the same
+        # ordered set that this page is sliced from, even if other writes occur.
+        items, _ = self.registry.search_page(
+            **filters, statuses=None, access=self.access, match="any", viewer=NOBODY
         )
-        return {"items": items, "has_more": has_more}
+        end = offset + _SEARCH_PAGE_SIZE
+        has_more = end < len(items)
+        view = (
+            hashlib.sha256(json.dumps([item["id"] for item in items]).encode()).hexdigest()
+            if has_more or expected_view is not None
+            else ""
+        )
+        if expected_view is not None and (expected_view != view or offset >= len(items)):
+            return {"error": "Decision search results changed. Restart without a cursor."}
+        return {
+            "items": items[offset:end],
+            "has_more": has_more,
+            "next_cursor": encode_cursor(end, filters_hash, view, []) if has_more else None,
+        }
 
     def _chain(self, args: dict[str, Any]) -> Any:
         decision_id = args.get("id")

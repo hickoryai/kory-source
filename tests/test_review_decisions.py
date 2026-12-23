@@ -1194,6 +1194,81 @@ async def test_the_pass_does_not_call_put_decision(monkeypatch: pytest.MonkeyPat
     assert seat.ended == [seat.message_ids[0]]
 
 
+async def test_decision_search_pages_and_reads_whole_records_by_id(tmp_path) -> None:
+    registry = Registry(RegistryDB(path=str(tmp_path / "decisions.sqlite")))
+    body = "Full decision text. " * 1_500
+    ids = [f"dec_{index:02x}" for index in range(41)]
+    for index, decision_id in enumerate(ids):
+        registry.db.execute(
+            "INSERT INTO registry_decisions "
+            "(id, title, summary, body, repo, status, wording_source, confidence, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'recorded', 'bot_steering', 1, ?)",
+            (
+                decision_id,
+                f"Folder policy {index}",
+                "Details " * 100,
+                body,
+                "acme/demo",
+                50 - index,
+            ),
+        )
+    reads = _DecisionReads(registry, _snapshot())
+    filters = {"query": "folder unmatched", "repo": "acme/demo", "limit": 1_000}
+
+    first = json.loads(await reads.execute("search_decisions", filters))
+    assert first["has_more"] is True
+    assert len(first["items"]) == 20
+    assert "body" not in first["items"][0]
+    assert first["items"][0]["summary"].endswith("…")
+    assert len(first["items"][0]["summary"]) <= 160
+
+    second = json.loads(
+        await reads.execute("search_decisions", {**filters, "cursor": first["next_cursor"]})
+    )
+    assert second["has_more"] is True
+    assert len(second["items"]) == 20
+    last = json.loads(
+        await reads.execute("search_decisions", {**filters, "cursor": second["next_cursor"]})
+    )
+    assert last["has_more"] is False
+    assert last["next_cursor"] is None
+    assert [row["id"] for row in first["items"] + second["items"] + last["items"]] == ids
+
+    chain = json.loads(await reads.execute("get_decision_chain", {"id": second["items"][0]["id"]}))
+    assert chain[0]["body"] == body
+    assert not reads.failure
+
+
+async def test_decision_search_cursor_errors_allow_restart() -> None:
+    registry = _registry()
+    matches = [{"id": f"dec_{index}"} for index in range(21)]
+    registry.search_page.return_value = (matches, False)
+    reads = _DecisionReads(registry, _snapshot())
+    first = json.loads(await reads.execute("search_decisions", {"query": "folders"}))
+
+    for args, message in (
+        ({"query": "folders", "cursor": "bad cursor"}, "invalid decision search cursor"),
+        (
+            {"query": "policies", "cursor": first["next_cursor"]},
+            "does not match the search filters",
+        ),
+    ):
+        answer = json.loads(await reads.execute("search_decisions", args))
+        assert message in answer["error"]
+        assert "without a cursor" in answer["error"]
+
+    matches[0], matches[-1] = matches[-1], matches[0]
+    stale = json.loads(
+        await reads.execute(
+            "search_decisions", {"query": "folders", "cursor": first["next_cursor"]}
+        )
+    )
+    assert stale == {"error": "Decision search results changed. Restart without a cursor."}
+    restarted = json.loads(await reads.execute("search_decisions", {"query": "folders"}))
+    assert restarted["items"][0]["id"] == matches[0]["id"]
+    assert not reads.failure
+
+
 async def test_step_cap_posts_the_unchecked_line(monkeypatch: pytest.MonkeyPatch) -> None:
     registry = _registry()
     _patch_registry(monkeypatch, registry)
@@ -1405,10 +1480,10 @@ async def test_a_large_batch_of_lookups_reaches_a_verdict_within_the_request_lim
     monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
     monkeypatch.setattr("mira.auto_review.runner.WORK_POLL_SECONDS", 0.01)
     registry = _registry()
-    registry.search_page.side_effect = lambda query, **_kwargs: (
-        [{"id": query, "body": "x" * 900_000}],
-        False,
-    )
+    # Search rows are short. A full record can still be close to the limit per answer.
+    registry.chain.side_effect = lambda decision_id, _access: [
+        {"id": decision_id, "body": "x" * 900_000}
+    ]
     _patch_registry(monkeypatch, registry)
     store = AutoReviewStore(AppDatabase(url="", admin_password="admin"))
     row, _ = store.enqueue(
@@ -1422,15 +1497,15 @@ async def test_a_large_batch_of_lookups_reaches_a_verdict_within_the_request_lim
         title="Narrow a right",
     )
     assert store.claim_next("executor", lease_seconds=60, deadline_seconds=60) is not None
-    searches = [
-        {"tool": "search_decisions", "arguments": {"query": f"topic-{index}"}}
+    chains = [
+        {"tool": "get_decision_chain", "arguments": {"id": f"spec_{index:012x}"}}
         for index in range(12)
     ]
     required = [
         {"tool": "explain_pr_decisions", "arguments": {}},
         {"tool": "get_context", "arguments": {}},
     ]
-    lookups = [*searches, *required] if required_last else [*required, *searches]
+    lookups = [*chains, *required] if required_last else [*required, *chains]
     worker = _SeatWorker(store, list(lookups))
     engine = build_trial_engine(MagicMock(), seat_transport(store, row.id))
     result = ReviewResult(summary="s")

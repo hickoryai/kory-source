@@ -132,6 +132,12 @@ section of `AGENTS.md`. `.gitignore` lets `.claude/settings.json` and
 `.claude/skills/` through, `pyproject.toml` allows `print` in the hooks and
 skills, and `ci.yml` gains the `shared-tooling` and `shared-skills-macos` jobs.
 
+Update jobs (HAI-16295) add `src/mira/registry/shared_tooling_jobs.py`,
+migration 033 and `tests/test_shared_tooling_jobs.py`. `pyproject.toml`, the
+`Dockerfile` and `.dockerignore` pack `install_state.py` and the `toml_reader.py` it
+imports into the wheel, and `scripts/audit_public_image.py` accepts those two
+exact paths.
+
 ## Review-without-post API (HAI-12286)
 
 `POST /api/reviews` runs the normal engine against one exact PR snapshot and
@@ -452,9 +458,11 @@ Fork-owned, with no upstream drift:
 - **`src/mira/registry/linear.py`** is the read-only Linear client, the
   inventory, and the resumable importer.
   - The client uses its own key, `LINEAR_SYNC_API_KEY`, so it is never counted
-    as an agent Linear call. It refuses GraphQL mutations. The one write,
-    `LinearIssueWriter` (HAI-15569), is a person's edit of a ticket's title and
-    description on the Work page; see "Work page speed, markdown and editing".
+    as an agent Linear call. It refuses GraphQL mutations. There are two
+    writes. `LinearIssueWriter` (HAI-15569) is a person's edit of a ticket's
+    title and description on the Work page; see "Work page speed, markdown and
+    editing". `LinearIssueCreator` (HAI-16295) creates the ticket of a shared
+    files update job, with its own key.
   - Commands: `python -m mira.registry.linear inventory` and
     `python -m mira.registry.linear import [--apply]`. Both cover every team in
     the workspace and every state, archived and trashed included. `--team KEY`

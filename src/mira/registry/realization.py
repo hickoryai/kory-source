@@ -70,7 +70,11 @@ def observe_github(event: str, payload: dict[str, Any], registry: Any = None) ->
             if payload.get("deleted") or not ref.startswith("refs/heads/") or not repo:
                 return []
             _sync_agent_rules(registry, repo, ref, payload)
-            return registry.on_push(repo, ref.removeprefix("refs/heads/"))
+            changed = registry.on_push(repo, ref.removeprefix("refs/heads/"))
+            from mira.registry.shared_tooling_jobs import on_push as request_shared_updates
+
+            request_shared_updates(payload)
+            return changed
         if event == "pull_request" and payload.get("action") in _PR_ACTIONS:
             pr = payload.get("pull_request") or {}
             head = pr.get("head") or {}

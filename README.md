@@ -349,6 +349,9 @@ at a time, and a newer push replaces the queued head behind it.
 `KORY_SOURCE_AUTO_REVIEW_CONCURRENCY` and `KORY_SOURCE_AUTO_REVIEW_CALL_CONCURRENCY`
 are no longer read.
 
+The server logs the length and age of the review queue once a minute, and one
+line per finished review. See `docs/review-queue-metrics.md`.
+
 Run one service process and one or more seat workers. A worker polls with
 `POST /api/auto-review/work`, sending its in-flight work IDs in the JSON body
 (`{"exclude": [...], "import_capacity": 0|1}`), so the list has no length limit.
