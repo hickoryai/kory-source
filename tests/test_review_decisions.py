@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import shutil
 import threading
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,9 +20,11 @@ from mira.auto_review.poster import (
     render_secondary_review,
 )
 from mira.auto_review.result_codec import dump_result, load_result
-from mira.auto_review.runner import build_trial_engine
+from mira.auto_review.runner import build_trial_engine, seat_transport
+from mira.auto_review.store import MAX_SEAT_BODY_BYTES, AutoReviewStore, encoded_bytes
 from mira.core.engine import ReviewEngine
 from mira.core.review_finish import finish_review
+from mira.dashboard.db import AppDatabase
 from mira.exceptions import ProviderError
 from mira.models import DecisionReviewReceipt, ReviewComment, ReviewResult, Severity
 from mira.registry import review_decisions
@@ -1334,6 +1339,163 @@ async def test_a_check_whose_evidence_was_refused_stays_unchecked(
     result, _reader = await _run({}, seat)
     _assert_unchecked(result, seat, "missing_registry_evidence", called=True)
     assert result.required_check_incomplete
+
+
+class _SeatWorker:
+    """Answers the calls a real provider parks in a real store, like a seat worker.
+
+    It asks every lookup in one list, asks again for any answer that was not
+    sent, and submits once it has read them all.
+    """
+
+    def __init__(self, store: AutoReviewStore, lookups: list[dict[str, Any]]) -> None:
+        self.store = store
+        self.waiting = lookups
+        self.sizes: list[int] = []
+        self.lists: list[int] = []
+        self.asked = 0
+        self.by_id: dict[str, dict[str, Any]] = {}
+        self.read: list[dict[str, Any]] = []
+
+    def reply(self, prompt: str) -> str:
+        results = re.findall(r"tool result for `(\w+)`\n(.*)", prompt)
+        for call_id, first_line in results:
+            lookup = self.by_id.pop(call_id)
+            (self.waiting if first_line.startswith('{"error"') else self.read).append(lookup)
+        if not self.waiting:
+            return json.dumps({"tool": "submit_decisions", "arguments": review([])})
+        calls, self.waiting = self.waiting, []
+        self.lists.append(len(calls))
+        for lookup in calls:
+            self.asked += 1
+            self.by_id[f"router_call_{self.asked}"] = lookup
+        return json.dumps({"calls": calls})
+
+    async def run(self) -> None:
+        opened: set[str] = set()
+        while True:
+            work = await asyncio.to_thread(self.store.claim_work, "seat")
+            if work is None:
+                await asyncio.sleep(0.01)
+                continue
+            text = ""
+            if not work.is_close:
+                self.sizes.append(encoded_bytes(work.seat_body()))
+                text = self.reply(work.prompt)
+            assert self.store.answer_work(
+                work.id,
+                text=text,
+                actual_model="synthetic-model",
+                conversation={
+                    "id": work.conversation_id,
+                    "opened": work.conversation_id not in opened,
+                },
+                worker="seat",
+            )
+            opened.add(work.conversation_id)
+
+
+@pytest.mark.usefixtures("frozen_registry_evidence")
+@pytest.mark.parametrize("required_last", [False, True])
+async def test_a_large_batch_of_lookups_reaches_a_verdict_within_the_request_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required_last: bool
+) -> None:
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
+    monkeypatch.setattr("mira.auto_review.runner.WORK_POLL_SECONDS", 0.01)
+    registry = _registry()
+    registry.search_page.side_effect = lambda query, **_kwargs: (
+        [{"id": query, "body": "x" * 900_000}],
+        False,
+    )
+    _patch_registry(monkeypatch, registry)
+    store = AutoReviewStore(AppDatabase(url="", admin_password="admin"))
+    row, _ = store.enqueue(
+        platform="github",
+        owner="acme",
+        repo="demo",
+        pr_number=12,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=42,
+        title="Narrow a right",
+    )
+    assert store.claim_next("executor", lease_seconds=60, deadline_seconds=60) is not None
+    searches = [
+        {"tool": "search_decisions", "arguments": {"query": f"topic-{index}"}}
+        for index in range(12)
+    ]
+    required = [
+        {"tool": "explain_pr_decisions", "arguments": {}},
+        {"tool": "get_context", "arguments": {}},
+    ]
+    lookups = [*searches, *required] if required_last else [*required, *searches]
+    worker = _SeatWorker(store, list(lookups))
+    engine = build_trial_engine(MagicMock(), seat_transport(store, row.id))
+    result = ReviewResult(summary="s")
+
+    answering = asyncio.create_task(worker.run())
+    try:
+        await attach_review_decisions(engine, _Reader({}), _snapshot(), DIFF, result)
+    finally:
+        answering.cancel()
+
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "checked", "")
+    assert not result.required_check_incomplete
+    # Nothing was dropped: every lookup was read, some of them on a second ask.
+    assert sorted(map(str, worker.read)) == sorted(map(str, lookups))
+    assert len(worker.lists) == 2 and worker.lists[1] < len(lookups)
+    assert len(worker.sizes) == 3
+    assert MAX_SEAT_BODY_BYTES / 2 < max(worker.sizes) <= MAX_SEAT_BODY_BYTES
+
+
+@pytest.mark.parametrize(
+    ("tool", "flag"),
+    [("get_context", "context_read"), ("explain_pr_decisions", "explanation_checked")],
+)
+async def test_an_answer_with_no_room_is_not_sent_and_is_not_evidence(
+    frozen_registry_evidence: AsyncMock, tool: str, flag: str
+) -> None:
+    del frozen_registry_evidence
+    reads = _DecisionReads(_registry(), _snapshot(), frozen_base=BASE)
+    reads.room = 1
+    answer = json.loads(await reads.execute(tool, {}))
+    assert "does not count as read" in answer["error"]
+    assert not getattr(reads, flag)
+    assert not reads.failure
+
+    reads.room = 10_000
+    assert "error" not in json.loads(await reads.execute(tool, {}))
+    assert getattr(reads, flag)
+
+
+async def test_room_is_measured_in_the_encoded_form_of_the_request() -> None:
+    registry = _registry()
+    registry.chain.return_value = ['"\n' * 1_000 + "é" * 1_000]
+    reads = _DecisionReads(registry, _snapshot())
+    args = {"id": "reg_human"}
+    answer = await reads.execute("get_decision_chain", args)
+    encoded = encoded_bytes(answer)
+    assert encoded > len(answer.encode()) + 4_000
+
+    reads.room = encoded - 1
+    assert "error" in json.loads(await reads.execute("get_decision_chain", args))
+    reads.room = encoded
+    assert await reads.execute("get_decision_chain", args) == answer
+
+
+@pytest.mark.usefixtures("frozen_registry_evidence")
+async def test_submitting_without_a_deferred_required_lookup_stays_unchecked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = _registry()
+    registry.context_for_paths.return_value = {"items": ["x" * 20_000]}
+    _patch_registry(monkeypatch, registry)
+    monkeypatch.setattr("mira.auto_review.store.MAX_SEAT_BODY_BYTES", 256 * 1024 + 10_000)
+    seat = _Seat([_lookups(), _submit(review([]))])
+    result, _reader = await _run({}, seat)
+    _assert_unchecked(result, seat, "missing_registry_evidence", called=True)
 
 
 async def test_explain_without_a_head_returns_only_an_error(

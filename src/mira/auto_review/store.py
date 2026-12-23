@@ -273,6 +273,13 @@ _CLAIM_ATTEMPTS = 8
 MAX_SEAT_BODY_BYTES = 8 * 1024 * 1024
 PROMPT_TOO_LARGE_CODE = "prompt_too_large"
 
+
+def encoded_bytes(value: Any) -> int:
+    """Size of ``value`` in the encoding the poll reply and the relay request use."""
+    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return len(encoded.encode("utf-8", "surrogatepass"))
+
+
 _REQUEST_COLUMNS = (
     "id, platform, owner, repo, pr_number, head_sha, base_sha, title, installation_id, "
     "state, posted_review_id, error_code, error_message, lease_owner, lease_expires_at, "
@@ -425,9 +432,7 @@ class AutoReviewWork:
 
     def oversized(self) -> bool:
         """True when the relay would refuse this body. Logs the refusal."""
-        # The same encoding the poll reply and the worker's relay request use.
-        encoded = json.dumps(self.seat_body(), ensure_ascii=False, separators=(",", ":"))
-        size = len(encoded.encode("utf-8", "surrogatepass"))
+        size = encoded_bytes(self.seat_body())
         if size <= MAX_SEAT_BODY_BYTES:
             return False
         logger.warning(

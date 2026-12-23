@@ -40,6 +40,8 @@ UNCHECKED = "Decisions were not checked."
 MAX_STEPS = 40
 # Unusable replies asked again in one pass. Each one also uses a step.
 MAX_REASKS = 2
+# Kept free in each request for the tool list, the output rules and short errors.
+_TURN_HEADROOM_BYTES = 256 * 1024
 
 INVESTIGATE_PATH = ".claude/skills/investigate/SKILL.md"
 DECISIONS_PATH = ".claude/skills/review-pr/references/decisions.md"
@@ -440,6 +442,13 @@ def _prompt(context: dict[str, str], snapshot: Any, diff_text: str) -> str:
     return json.dumps(facts, ensure_ascii=False, indent=2)
 
 
+_DEFERRED = (
+    "Not sent: the answers to this list of lookups are too large for one request. "
+    "This lookup does not count as read. Ask for it again in your next reply, before "
+    "the final answer, with fewer lookups in the list."
+)
+
+
 class _DecisionReads:
     """The four review-mode reads. Write tools are not implemented."""
 
@@ -462,8 +471,12 @@ class _DecisionReads:
         self.context_read = False
         self.explanation_checked = False
         self.failure = ""
+        # Encoded bytes of answers the next request can still carry. None is no limit.
+        self.room: int | None = None
 
     async def execute(self, name: str, args: dict[str, Any]) -> str:
+        from mira.auto_review.store import encoded_bytes
+
         try:
             if name == "explain_pr_decisions":
                 payload, checked = await self._explain(args)
@@ -480,6 +493,11 @@ class _DecisionReads:
                     "decision check read refused tool=%s bytes=%d limit=%d", name, size, limit
                 )
                 return json.dumps({"error": mcp_limits.oversize_text(name, size, limit)})
+            if self.room is not None and encoded_bytes(answer) > self.room:
+                logger.info(
+                    "decision check read deferred tool=%s bytes=%d room=%d", name, size, self.room
+                )
+                return json.dumps({"error": _DEFERRED})
             if checked and name == "explain_pr_decisions":
                 self.explanation_checked = True
             elif checked:
@@ -589,12 +607,21 @@ class _DecisionReads:
         )
 
 
+def _turn_room(turn: dict[str, Any]) -> int:
+    """Encoded bytes left for lookup answers in the request that follows ``turn``."""
+    from mira.auto_review import store
+
+    return store.MAX_SEAT_BODY_BYTES - _TURN_HEADROOM_BYTES - store.encoded_bytes(turn)
+
+
 async def _ask(
     llm: Any,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     reads: _DecisionReads,
 ) -> dict[str, Any]:
+    from mira.auto_review.store import encoded_bytes
+
     reasks = 0
     try:
         for _step in range(MAX_STEPS):
@@ -613,13 +640,13 @@ async def _ask(
                 if not isinstance(payload, dict):
                     raise _Unchecked("invalid_submission")
                 return payload
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": message.get("content") or "",
-                    "tool_calls": calls,
-                }
-            )
+            turn = {
+                "role": "assistant",
+                "content": message.get("content") or "",
+                "tool_calls": calls,
+            }
+            messages.append(turn)
+            reads.room = _turn_room(turn)
             for call in calls:
                 function = call.get("function") or {}
                 parsed = _parse_json(function.get("arguments"))
@@ -627,13 +654,13 @@ async def _ask(
                     str(function.get("name") or ""),
                     parsed if isinstance(parsed, dict) else {},
                 )
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.get("id") or "",
-                        "content": content,
-                    }
-                )
+                answer = {
+                    "role": "tool",
+                    "tool_call_id": call.get("id") or "",
+                    "content": content,
+                }
+                messages.append(answer)
+                reads.room -= encoded_bytes(answer)
         raise _Unchecked("step_cap")
     finally:
         end = getattr(llm, "end_agentic", None)

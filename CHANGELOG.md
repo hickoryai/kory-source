@@ -48,6 +48,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that asks for a narrower query, and does not count as evidence. The log names
   each lookup's tool and size. A timed-out model call reports how long it
   waited, not the configured limit.
+- **Many large lookups no longer end a decision check.** Each lookup answer had
+  a size limit, but one request could carry more of them than the 8 MiB request
+  limit, so the check ended with `prompt_too_large` and the review was queued
+  again. Kory Source now sends the answers that fit and tells the seat to ask
+  for the others again. An answer that was not sent does not count as evidence,
+  and no answer is cut short.
 - **The decision check asks again when a seat replies with no usable answer.**
   One reply of plain narration, or one lookup with a wrong argument, used to
   end the whole check, and a gate review then could not post. Kory Source now
