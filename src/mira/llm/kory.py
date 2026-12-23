@@ -35,13 +35,15 @@ Public interface for later callers (indexing relink, reviews, the benchmark):
   ``opened: true`` on the first turn and ``false`` after. A later turn that
   comes back ``opened: true`` (or without the field) ran without the
   transcript: it is discarded and logged as ``lost_context`` with
-  ``session: "reopened_lost"``. That step and every later one of the
-  transcript then run as one-shot calls carrying the whole transcript, logged
-  with ``session: "unkept_after_loss"``. The relay keeps a bounded number of
-  sessions and drops the oldest idle one to open another, so reopening a lost
-  session would push out another live review, which would do the same in turn.
-  A transcript gets one kept reopen in total; a second seat-busy or outage
-  failure on its kept turns raises.
+  ``session: "reopened_lost"``.
+  A transcript gets one kept reopen in total, whatever ended its session: the
+  whole transcript once under a fresh id, then only new messages again. If the
+  reopened session is lost too, that step and every later one run as one-shot
+  calls carrying the whole transcript, logged with
+  ``session: "unkept_after_loss"``. The relay keeps a bounded number of
+  sessions and drops the oldest idle one to open another, so reopening after
+  every loss would let live reviews push each other out without end. A second
+  seat-busy or outage failure on kept turns raises.
   ``probe_conversations`` checks the relay supports it without using a seat.
 * ``supports_tool_calling`` (native tool calling) and ``supports_temperature``
   are false. Ensemble sampling stays off.
@@ -170,16 +172,17 @@ _DECISION_SUBMIT = "submit_decisions"
 _tracing_ready = False
 _monotonic = time.monotonic  # tests replace it
 # The session (id, "new" | "kept" | "unkept") the current completion runs on.
-# "unkept" is a transcript whose kept session was lost: its id is not sent.
+# "unkept" is a transcript that also lost its reopened session: its id is not sent.
 _conversation: ContextVar[tuple[str, str] | None] = ContextVar(
     "mira_kory_conversation", default=None
 )
 # A kept turn that failed with one of these reopens once, with the full transcript.
-# A lost context does not: it continues without a kept session.
+# A lost context after that continues without a kept session.
 _REOPEN_CODES = frozenset(
     {
         _STATE_CODE["seat_exhausted"],
         _STATE_CODE["workstation_outage"],
+        _STATE_CODE["lost_context"],
     }
 )
 _CLOSE_TIMEOUT_SECONDS = 30
@@ -197,7 +200,7 @@ class _Conversation:
     last_reply: float
     actual_model: str = ""
     reopened: bool = False  # already this transcript's one reopen
-    kept: bool = True  # False once the relay lost it: each step sends everything
+    kept: bool = True  # False once its reopen was lost too: each step sends everything
 
 
 class RouterTransportError(Exception):
@@ -1076,8 +1079,8 @@ class KoryProvider:
                 raw, usage, actual = await self._in_conversation(conv, "kept", prompt)
             except LLMError as exc:
                 await self._close(conv)
-                if exc.code == _STATE_CODE["lost_context"]:
-                    logger.info("kept router session lost; continuing without one")
+                if exc.code == _STATE_CODE["lost_context"] and conv.reopened:
+                    logger.info("reopened router session lost; continuing without one")
                     conv.kept = False
                     self._conversations.append(conv)
                     return await self._unkept_turn(conv, messages, specs)
@@ -1111,7 +1114,7 @@ class KoryProvider:
     async def _unkept_turn(
         self, conv: _Conversation, messages: list, specs: dict[str, dict]
     ) -> tuple[str, dict[str, Any] | None, str, str]:
-        """One step of a transcript whose session was lost: all of it, one-shot."""
+        """One step of a transcript whose reopened session was lost: all of it, one-shot."""
         prompt = self._agentic_prompt(messages, specs)
         try:
             raw, usage, actual = await self._in_conversation(conv, "unkept", prompt)

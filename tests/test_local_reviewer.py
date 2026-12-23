@@ -676,7 +676,7 @@ async def test_idle_and_cap_stop_kept_processes(stub_router: Path) -> None:
 async def test_reviews_finish_when_more_arrive_than_the_seat_keeps(
     stub_router: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Sustained arrivals past the cap: a review loses its session at most once.
+    """Sustained arrivals past the cap: a review opens at most two kept sessions.
 
     One review arrives per round and every live review takes one turn per round,
     so more are live than the seat keeps. Two callers stop without closing.
@@ -747,7 +747,9 @@ async def test_reviews_finish_when_more_arrive_than_the_seat_keeps(
         }
         losses = Counter(c["attribution"] for c in calls if c["state"] == "lost_context")
         assert losses, "the seat was never short of kept sessions"
-        assert max(losses.values()) == 1
+        opened = Counter(c["attribution"] for c in calls if c.get("conversation") == "new")
+        # One reopen each, so evictions stop. Some reviews also lost that one.
+        assert max(losses.values()) == max(opened.values()) == 2
         assert most_open == cap
         await asyncio.sleep(1.5)
         assert seat.open_conversations == 0  # abandoned sessions are reclaimed too

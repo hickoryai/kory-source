@@ -50,13 +50,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are judged once. A new `reasons` list names everything that left a check
   incomplete. `wording_unavailable`, `request_too_large`, `no_judge` and the
   `timeout_seconds` field are gone.
-- **A review that loses its kept model session now finishes.** When more
-  reviews were live than the relay keeps sessions for, each lost session was
-  reopened, which pushed out another live review. A review that lost its
-  session twice failed, and its decision check ended as `model_failure`. Now
-  the reply from a lost session is still discarded, and that review sends its
-  whole transcript with each remaining step instead of opening another kept
-  session. Call logs mark those steps `unkept_after_loss`.
+- **A review that loses its kept model session twice now finishes.** When more
+  reviews were live than the relay keeps sessions for, a review could lose its
+  session, reopen it once, and lose it again. It then failed, and its decision
+  check ended as `model_failure`. The first loss still reopens one kept session
+  with the whole transcript. After a second loss, the review sends its whole
+  transcript with each remaining step and opens no more kept sessions. The
+  reply from a lost session is still discarded. Call logs mark those steps
+  `unkept_after_loss`.
 - **A waiting automatic review no longer starts on a commit that is already
   final.** When every posted review of the commit is 5/5, the waiting review is
   skipped with `final_review_posted`, and Activity shows the pull request as
