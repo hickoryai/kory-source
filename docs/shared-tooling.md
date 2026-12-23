@@ -173,6 +173,9 @@ check tools of the server named `kory` count, and only the newest check of a tex
 speaks for it, also while that check is not finished. A verdict belongs to the text
 alone: the hook does not compare the ticket or the kind the check was given.
 
+A check call that fails or returns no job says nothing about the text. An earlier clean
+check of that exact text still counts, so a short outage cannot cancel it.
+
 | Verdict | When | Then |
 |---|---|---|
 | Clean | `status=ran`, `complete=true`, more than zero decisions compared, all of them, the scope comparison ran, and no finding | the action goes on |

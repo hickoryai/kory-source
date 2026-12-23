@@ -259,6 +259,13 @@ def test_a_newer_unfinished_check_suspends_an_older_clean_one(reader):
     assert reader.denied(reader.offer()) is None
 
 
+def test_a_check_call_with_no_job_leaves_an_earlier_clean_check(reader):
+    reader.check(PLAN)
+    tool = reader._server_tool("check_text_decisions", {"text": PLAN, "session": "s"})
+    reader._finish(tool, {"error": "unavailable"})
+    assert reader.denied(reader.offer()) is None
+
+
 def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
     claude.check(PLAN, NOT_RUN | {"contradictions": UNREQUESTED["contradictions"]})
     assert "found a problem" in claude.denied(claude.offer())
