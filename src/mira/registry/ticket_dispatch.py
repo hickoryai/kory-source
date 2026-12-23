@@ -12,7 +12,15 @@ from typing import TYPE_CHECKING, Literal
 
 from mira.registry.agent_network import MessagingUnavailable, claimed_owner, resolve_person
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
+from mira.registry.repo_rules.mirror import RulesReadError
 from mira.registry.repository_scope import record_visible
+from mira.registry.shared_tooling_jobs import (
+    RECHECK_SECONDS,
+    SharedToolingJobs,
+    installed_version,
+    named_source,
+    source_version,
+)
 from mira.registry.ticket_evidence import EvidenceUnavailable, TicketEvidence, pr_number, pr_url
 from mira.registry.workstations import StartRefused
 
@@ -45,6 +53,9 @@ ProgressState = Literal[
 REPORT_FRESH_SECONDS = 90
 STALL_SECONDS = 300
 WAKE_GRACE_SECONDS = 180
+# States a session with no pull request may report once its work is over.
+NO_PR_STATES = ("stopped", "pr_missing", "session_idle")
+NOTHING_CHANGED = "The install changed nothing, but the repository is not current"
 COLUMNS = (
     "id",
     "organization",
@@ -123,13 +134,18 @@ class DispatchConfig:
 
 class TicketDispatch:
     def __init__(
-        self, net: AgentNetwork, config: DispatchConfig, evidence: TicketEvidence | None = None
+        self,
+        net: AgentNetwork,
+        config: DispatchConfig,
+        evidence: TicketEvidence | None = None,
+        jobs: SharedToolingJobs | None = None,
     ) -> None:
         self.net = net
         self.db = net.db
         self.boxes = net.workstations
         self.config = config
         self.evidence = evidence if evidence is not None else TicketEvidence()
+        self.jobs = jobs if jobs is not None else SharedToolingJobs(net.db, net.clock)
 
     def _rows(self, where: str, params: tuple = ()) -> list[dict]:
         # Every WHERE/ORDER fragment is a constant at its call site.
@@ -378,9 +394,14 @@ class TicketDispatch:
         return rows[0] if rows else None
 
     def _issue(self, repo: str, issue_id: str) -> dict | None:
-        return self.evidence.issue(
+        issue = self.evidence.issue(
             issue_id, self.config.organization, self.config.repositories[repo]
         )
+        if issue and self.jobs.owns_ticket(repo, issue_id):
+            # Kory Source created this ticket for a job, so it needs no label.
+            # Evidence already answers None once it is closed or in another team.
+            return {**issue, "eligible": True}
+        return issue
 
     def intake(self, repository: str, issue_id: str, *, legacy_started: bool) -> dict:
         repository = repository.lower()
@@ -411,27 +432,111 @@ class TicketDispatch:
                 number = number or pr_number(repository, existing_pr)
             hold = bool(legacy_started or session or number)
             session, number = self._hold_link(session, number)
-            now = self.net.clock()
-            row = {
-                "id": uuid.uuid4().hex,
-                "organization": self.config.organization,
-                "repository": repository,
-                "issue_id": issue_id,
-                "ticket": issue["identifier"],
-                "ticket_url": issue["url"],
-                "status": "held" if hold else "queued",
-                "session_id": session,
-                "pr_number": number,
-                "stall_reason": "Existing ticket work" if hold else "",
-                "created_at": now,
-                "updated_at": now,
-            }
-            self.db.execute(
-                f"INSERT INTO registry_ticket_assignments ({', '.join(row)}) "  # noqa: S608
-                f"VALUES ({', '.join('?' for _ in row)})",
-                tuple(row.values()),
+            return self.view(
+                self._insert(
+                    repository,
+                    issue,
+                    status="held" if hold else "queued",
+                    session_id=session,
+                    pr_number=number,
+                    stall_reason="Existing ticket work" if hold else "",
+                )
             )
-            return self.view(self._get(row["id"]))
+
+    def _insert(self, repository: str, issue: dict, **fields: object) -> dict:
+        now = self.net.clock()
+        row = {
+            "id": uuid.uuid4().hex,
+            "organization": self.config.organization,
+            "repository": repository,
+            "issue_id": issue["id"],
+            "ticket": issue["identifier"],
+            "ticket_url": issue["url"],
+            **fields,
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.db.execute(
+            f"INSERT INTO registry_ticket_assignments ({', '.join(row)}) "  # noqa: S608
+            f"VALUES ({', '.join('?' for _ in row)})",
+            tuple(row.values()),
+        )
+        return self._get(str(row["id"]))
+
+    def request_shared_updates(self, source: str) -> None:
+        """Give each enabled repository that is behind ``source`` one update job."""
+        if not self.enabled():
+            return
+        version = source_version(self.jobs.reader, source)
+        if not version:
+            logger.warning("The shared files source does not hold the originals")
+            return
+        for repository in self.config.repositories:
+            if repository == source.lower() or not self._repo_allowed(repository):
+                continue
+            try:
+                installed = installed_version(self.jobs.reader, repository)
+            except RulesReadError as exc:
+                logger.warning("Shared files of %s not read: %s", repository, exc)
+                continue
+            if not installed:
+                continue
+            with self.net._locked():
+                if not self.enabled():
+                    return
+                self.jobs.request(repository, version, source, current=installed == version)
+        self.create_job_tickets()
+
+    def scan_shared_updates(self) -> None:
+        """Find a change whose push was lost or came while dispatch was stopped."""
+        if source := named_source(self.config.repositories):
+            try:
+                self.request_shared_updates(source)
+            except RulesReadError as exc:
+                logger.warning("Shared files source %s not read: %s", source, exc)
+
+    def close_job_tickets(self) -> None:
+        """Close the ticket of each job that ended without a pull request."""
+        for job in self.jobs.needing_close():
+            if not self.enabled() or not self._repo_allowed(job["repository"]):
+                continue
+            try:
+                self.jobs.close_ticket(job, self.config.organization)
+                done: dict = {"ticket_closed": 1}
+            except EvidenceUnavailable:
+                done = {"checked_at": self.net.clock()}
+            with self.net._locked():
+                self.jobs.update(job, **done)
+
+    def create_job_tickets(self) -> None:
+        """Create the ticket and the queued assignment of each job that has none."""
+        for job in self.jobs.needing_ticket():
+            repository = job["repository"]
+            if not self.enabled() or not self._repo_allowed(repository):
+                continue
+            issue = None
+            try:
+                finished = self.jobs.finished_state(job)
+                if not finished:
+                    issue = self.jobs.create_ticket(
+                        job, self.config.organization, self.config.repositories[repository]
+                    )
+            except EvidenceUnavailable:
+                with self.net._locked():
+                    self.jobs.update(job, checked_at=self.net.clock())
+                continue
+            with self.net._locked():
+                current = self.jobs.get(job["id"])
+                if not current or current["state"] != "needs_ticket":
+                    continue
+                if issue:
+                    # Intake may have saved the ticket while its creation was retried.
+                    row = self._saved(repository, issue["id"]) or self._insert(
+                        repository, issue, status="queued"
+                    )
+                    self.jobs.update(job, state="ticketed", assignment_id=row["id"])
+                elif current["version"] == job["version"]:
+                    self.jobs.close(job, finished)
 
     def _eligible_grant(self, workstation_id: str, row: dict) -> tuple[str, str] | None:
         repo = row["repository"]
@@ -446,6 +551,8 @@ class TicketDispatch:
 
     def candidate(self, row: dict) -> tuple[str, str, str] | None:
         """Find the first suitable configured registration. Claim rechecks under lock."""
+        if self.jobs.blocked(row["id"]):
+            return None
         for workstation_id in self.config.candidates:
             if not (grant := self._eligible_grant(workstation_id, row)):
                 continue
@@ -540,6 +647,8 @@ class TicketDispatch:
             if row["status"] not in ("queued", "released"):
                 return self._claim_retry(row, workstation_id, owner)
             self._claim_candidate(row, workstation_id, owner)
+            job = self.jobs.for_assignment(assignment_id)
+        finished = self.jobs.finished_state(job) if job else ""
         issue = self._issue(row["repository"], row["issue_id"])
         pr = self.evidence.existing_pr(row["repository"], issue) if issue else ""
         with self.net._locked():
@@ -548,6 +657,11 @@ class TicketDispatch:
             if row["status"] not in ("queued", "released"):
                 return self._claim_retry(row, workstation_id, owner)
             candidate = self._claim_candidate(row, workstation_id, owner)
+            if job != self.jobs.for_assignment(assignment_id):
+                raise StartRefused("unavailable", "The shared files changed; poll again", 409)
+            if job and finished:
+                self.jobs.close(job, finished)
+                return {**self.view(self._get(assignment_id)), "launch_allowed": False}
             repo = row["repository"]
             session, number = self._assignment_local_work(row, issue)
             if not session:
@@ -687,7 +801,7 @@ class TicketDispatch:
                 already_started = (
                     outcome == "started"
                     and row["session_id"] == session_id
-                    and row["status"] in ("started", "stalled", "shipped")
+                    and (row["status"] in ("started", "stalled") or self._finished(row))
                 )
                 already_unstarted = outcome == "not_started" and row["status"] in (
                     "released",
@@ -733,6 +847,13 @@ class TicketDispatch:
             )
             return self.view(row)
 
+    def _finished(self, row: dict) -> bool:
+        """Shipped, or an update job whose started session had nothing to change."""
+        if row["status"] != "held" or not row["progress_state"]:
+            return row["status"] == "shipped"
+        job = self.jobs.for_assignment(row["id"])
+        return job is not None and job["state"] == "current"
+
     def _matches_session(self, row: dict, session: dict, issue: dict | None = None) -> bool:
         owner = resolve_person(claimed_owner(session), self.net.members())
         tickets = {row["ticket"].lower(), row["issue_id"], row["ticket_url"].lower()}
@@ -776,7 +897,7 @@ class TicketDispatch:
                 verified_pr = self._belongs_to_ticket(row, number, pull)
         with self.net._locked():
             row = self._claim(assignment_id, workstation_id, claim_id, identity)
-            if row["status"] == "shipped":
+            if self._finished(row):
                 return self.view(row)
             if row["status"] not in ("started", "stalled"):
                 raise StartRefused("not_started", "A start receipt is required", 409)
@@ -807,7 +928,11 @@ class TicketDispatch:
                 changes.update(
                     progress=progress, progress_at=now, status="started", stall_reason=""
                 )
-            elif row["status"] == "stalled" and state not in ACTIONABLE:
+            elif (
+                row["status"] == "stalled"
+                and state not in ACTIONABLE
+                and not (row["stall_reason"] == NOTHING_CHANGED and state == row["progress_state"])
+            ):
                 changes.update(status="started", stall_reason="")
             return self.view(self._update(row, **changes))
 
@@ -843,9 +968,48 @@ class TicketDispatch:
                 self._reconcile(row)
             except EvidenceUnavailable:
                 logger.warning("Ticket dispatch could not verify GitHub evidence for %s", row["id"])
+        self.create_job_tickets()
+        self.close_job_tickets()
+
+    def _settle_job(self, row: dict) -> bool:
+        """Settle an update job whose session opened no pull request."""
+        if row["pr_number"] or row["progress_state"] not in NO_PR_STATES:
+            return False
+        if row["organization"] != self.config.organization or not self._repo_allowed(
+            row["repository"]
+        ):
+            return False
+        job = self.jobs.for_assignment(row["id"])
+        if not job or self.net.clock() - job["checked_at"] < RECHECK_SECONDS:
+            return False
+        ticket = {"identifier": row["ticket"], "url": row["ticket_url"], "pr": ""}
+        try:
+            if self.evidence.existing_pr(row["repository"], ticket):
+                return False
+            finished = self.jobs.finished_state(job)
+        except EvidenceUnavailable:
+            with self.net._locked():
+                self.jobs.update(job, checked_at=self.net.clock())
+            raise
+        with self.net._locked():
+            current = self._get(row["id"])
+            fields = ("status", "session_id", "progress", "progress_state", "pr_number")
+            if any(current[field] != row[field] for field in fields):
+                return True
+            self.jobs.update(job, checked_at=self.net.clock())
+            if finished == "current":
+                self.jobs.close(job, finished)
+                self._update(current, status="held", stall_reason="")
+                return True
+            if row["progress_state"] == "stopped":
+                self._update(current, status="stalled", stall_reason=NOTHING_CHANGED)
+                return True
+        return False
 
     def _reconcile(self, row: dict) -> None:
         repo, number, state = row["repository"], row["pr_number"], row["progress_state"]
+        if self._settle_job(row):
+            return
         if state != "shipped" and not self._wake_eligible(row):
             return
         if row["organization"] != self.config.organization or not self._repo_allowed(repo):

@@ -12,6 +12,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `get_review_status` takes a repository and up to 100 pull requests. It
   returns each one's state, reviewer roles, start time, attempt, reason, next
   step, and Blocker and Warning counts.
+- **Shared files update jobs.** When the shared hooks, skills and rules change, ticket
+  dispatch gives each enabled repository that is behind one ticket and one
+  assignment, and closes the ticket if no pull request was needed. It needs a
+  Linear key that may create and update issues, and ticket dispatch not stopped.
+  `KORY_SOURCE_SHARED_TOOLING_SOURCE=off` stops it. See `docs/ticket-dispatch.md`.
 
 ### Changed
 

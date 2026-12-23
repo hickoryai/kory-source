@@ -27,6 +27,10 @@ Commit the result. The script
 This repository holds the originals, at the paths they are installed to. There
 is no second copy, so the script changes nothing here. CI checks that.
 
+After the first install, a Kory Source deployment can keep a repository current
+with one ticket and one pull request per change. See "Shared files update jobs"
+in [ticket-dispatch.md](ticket-dispatch.md).
+
 To share another file, add its path to `copy` in `files.json`. A path may be a
 relative link to a listed file or its folder. Every file of a shared skill must
 be listed, and it must hold nothing about one organization.

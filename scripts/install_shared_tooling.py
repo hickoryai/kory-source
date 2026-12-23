@@ -170,6 +170,7 @@ def install(target: Path) -> list[str]:
         raise InstallError(f"{target} holds the originals; run its own copy of this script")
     old_lock = _read(_inside(target, state.LOCK))
     old = state.lock_record(target)
+    source = state.source_digest(SOURCE, copy, entries)
     address = entries[state.MCP_FILE][1]["url"]
     for path, (kind, _) in list(entries.items()):
         text = _read(_inside(target, path)) or ""
@@ -205,6 +206,7 @@ def install(target: Path) -> list[str]:
         "entries": {p: [kind, state.owned_digest(ours)] for p, (kind, ours) in entries.items()},
         "files": {p: state.file_digest(SOURCE / p) for p in copy},
         "mcp_url": address,
+        "source": source,
     }
     lock_text = json.dumps(lock, indent=2, sort_keys=True) + "\n"
     if lock_text != old_lock:

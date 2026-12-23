@@ -9,6 +9,10 @@
 src/*
 !src/mira/
 !src/mira/**
+# BuildKit admits these two files although their folders stay excluded. CI builds
+# the image from this context and audits it.
+!.agents/hooks/kory-source/install_state.py
+!.agents/hooks/kory-source/toml_reader.py
 !ui/
 ui/*
 !ui/mira/

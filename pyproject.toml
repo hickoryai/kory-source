@@ -83,6 +83,12 @@ Changelog = "https://github.com/miracodeai/mira/blob/main/CHANGELOG.md"
 [tool.hatch.build.targets.wheel]
 packages = ["src/mira"]
 
+# The shared-file version is built with the install script's own module and the
+# one it imports. This packs the originals, so the source tree has no second copy.
+[tool.hatch.build.targets.wheel.force-include]
+".agents/hooks/kory-source/install_state.py" = "mira/registry/shared_install/install_state.py"
+".agents/hooks/kory-source/toml_reader.py" = "mira/registry/shared_install/toml_reader.py"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
