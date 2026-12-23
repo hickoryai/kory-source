@@ -7,10 +7,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from mira.registry import Actor, text_checks
+from mira.registry import Actor, agent_requirements, text_checks
 from mira.registry.access import DENIED, AccessContext
 from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import Event, Evidence
+from mira.registry.model import NotFound
 from mira.registry.service import Registry
 from mira.registry.text_checks import submit, work
 
@@ -145,7 +146,9 @@ async def test_checks_all_thirty_decisions_including_the_oldest(reg):
     assert seen == decisions
     assert len(answers) < len(decisions)
     result = complete(reg, job, answers)["decision_check"]
-    assert (result["reason"], result["checked"]) == ("no_ticket", 30)
+    assert (result["reason"], result["checked"], result["total"]) == ("no_ticket", 30, 30)
+    # Every decision was compared, but scope was not, so the check is not complete.
+    assert (result["status"], result["complete"]) == ("not_run", False)
     assert [hit["decision_id"] for hit in result["contradictions"]] == [oldest]
 
 
@@ -177,6 +180,7 @@ async def test_missing_batch_verdict_preserves_findings_but_is_incomplete(reg):
     [item] = job["pending_work"]
     result = complete(reg, job, [respond(item, {good: reverse()})])["decision_check"]
     assert (result["status"], result["reason"], result["checked"]) == ("not_run", "judge_error", 1)
+    assert (result["total"], result["complete"]) == (2, False)
     assert [hit["decision_id"] for hit in result["contradictions"]] == [good]
 
 
@@ -187,6 +191,7 @@ def test_reports_empty_scope(reg):
         "no_owner_decisions",
         0,
     )
+    assert (result["total"], result["complete"]) == (0, False)
     assert result["scope"] == not_run("no_owner_decisions")
 
 
@@ -368,6 +373,7 @@ async def test_replay_flags_each_unrequested_deliverable_from_a_fresh_session(tr
     additions = [addition(extra, source=asked) for extra in EXTRAS]
     check = finish_scope(tree, job, [*compared, flag(item, *additions)])["decision_check"]
     assert (check["status"], check["checked"]) == ("ran", 1)
+    assert (check["total"], check["complete"]) == (1, True)
     assert check["scope"] == {"status": "ran", "reason": "", "tickets": [CHILD, EPIC]}
     assert [
         (hit["decision_id"], hit["relation"], hit["text_clause"], hit["decision_clause"])
@@ -451,6 +457,7 @@ async def test_no_ticket_is_not_a_pass(tree, ticket):
     await record(tree, body=REQUEST, ticket=CHILD)
     check = unscoped(tree, ticket=ticket)
     assert (check["status"], check["reason"], check["checked"]) == ("not_run", "no_ticket", 1)
+    assert (check["total"], check["complete"]) == (1, False)
     assert check["scope"] == not_run("no_ticket")
 
 
@@ -516,6 +523,7 @@ async def test_an_unanswered_check_keeps_the_scope_reason(tree, clock):
     clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
     check = finish_scope(tree, job, [])["decision_check"]
     assert check["reason"] == "no_judge"
+    assert (check["checked"], check["total"], check["complete"]) == (0, 1, False)
     assert check["scope"] == not_run("no_owner_request", CHILD, EPIC)
 
 
@@ -572,6 +580,7 @@ async def test_a_missing_scope_answer_keeps_the_decision_findings(tree, clock):
     clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
     check = finish_scope(tree, job, [])["decision_check"]
     assert (check["status"], check["reason"], check["checked"]) == ("not_run", "judge_timeout", 1)
+    assert (check["total"], check["complete"]) == (1, False)
     assert check["scope"] == not_run("judge_timeout", CHILD, EPIC)
     assert [hit["relation"] for hit in check["contradictions"]] == ["reverses"]
 
@@ -603,6 +612,7 @@ async def test_a_caller_that_is_not_the_typist_never_gets_the_typed_words(tree):
     asked = await record(tree, ticket=CHILD, body=REQUEST)
     unworded = submit_scope(tree, EXTRAS[0], actor=nobody)["decision_check"]
     assert (unworded["status"], unworded["reason"]) == ("not_run", "wording_unavailable")
+    assert (unworded["checked"], unworded["total"]) == (0, 1)
 
     public = "The owner wants the ranking helper measured inside the service."
     tree.db.execute(
@@ -630,6 +640,7 @@ async def test_a_caller_that_is_not_the_typist_never_gets_the_typed_words(tree):
         "wording_unavailable",
         1,
     )
+    assert (check["total"], check["complete"]) == (2, False)
     assert check["scope"] == not_run("wording_unavailable", CHILD, EPIC)
 
     # The typist's own job is closed to that credential, while it runs and when it is done.
@@ -693,3 +704,245 @@ async def test_a_stored_request_without_a_typed_mark_is_the_typists_alone(tree):
     )
     public = submit_scope(tree, MATCHING, actor=nobody)
     assert finish_scope(tree, public, [], actor=nobody)["state"] == "running"
+
+
+# ── agent records cited as requirements ─────────────────────────────────
+
+
+def sentence_items(job):
+    return [item for item in job["pending_work"] if item["work_id"].endswith("_r")]
+
+
+def cite(item, *ids):
+    """Confirm these records, each quoting its whole sentence. Deny the others."""
+    return respond(
+        item,
+        {
+            key: {
+                record: {"requirement": True, "clause": row["text"]}
+                if record in ids
+                else {"requirement": False}
+                for record in row["records"]
+            }
+            for key, row in prompt(item)["sentences"].items()
+        },
+    )
+
+
+async def test_flags_the_agent_records_the_judge_confirms(reg):
+    agents = await record(reg, author=AGENT, body="Use weekly snapshots.")
+    other = await record(reg, author=AGENT, body="Use one queue.")
+    owners = await record(reg)
+    private = await record(reg, author=AGENT, body="Private agent choice.")
+    reg.db.execute("UPDATE registry_decisions SET corpus_id = 'example' WHERE id = ?", (private,))
+    text = (
+        f"See {agents}.\n\nThe owner requires weekly snapshots\n({agents}), unlike {other}.\n\n"
+        f"The owner requires backups ({owners}).\n\nThe owner requires this ({private}). "
+        "The owner requires that (dec_0123456789ab)."
+    )
+    job = start(reg, text=text)
+    compared, item = job["pending_work"]
+    sentence = f"The owner requires weekly snapshots ({agents}), unlike {other}."
+    # Only a sentence naming an agent's record this caller may read is sent.
+    assert prompt(item)["sentences"] == {
+        "s1": {"text": f"See {agents}.", "records": [agents]},
+        "s2": {"text": sentence, "records": [agents, other]},
+    }
+    clause = f"The owner requires weekly snapshots ({agents})"
+    verdicts = {
+        "s1": {agents: {"requirement": False}},
+        "s2": {agents: {"requirement": True, "clause": clause}, other: {"requirement": False}},
+    }
+    answers = [compatible(compared), respond(item, verdicts)]
+    result = complete(reg, job, answers)["decision_check"]
+    assert (result["reason"], result["checked"], result["contradictions"]) == ("no_ticket", 1, [])
+    [flag] = result["agent_requirements"]
+    assert (flag["decision_id"], flag["text_clause"]) == (agents, clause)
+    assert flag["decision_title"]
+
+    access = AccessContext(corpus_ids=frozenset({"example"}))
+    found = agent_requirements.sentences(reg, text, access)
+    assert [list(row["records"]) for row in found] == [[agents], [agents, other], [private]]
+
+
+async def test_sentences_carry_their_heading_and_lead_in(reg):
+    key = await record(reg, author=AGENT, body="Use weekly snapshots.")
+    text = (
+        f"## Requirements\n\n- Weekly ({key})\n\nThe owner requires:\n\n- one copy\n- daily ({key})\n\n"
+        f"Later. We chose it. ({key})\n\n- alone {key}\n\n## Notes {key}\n\n- {key}\n\n"
+        f"```\nThe owner requires {key}\n```\n\n> The owner requires {key}\n\n<!-- {key} -->"
+    )
+    found = agent_requirements.sentences(reg, text, DENIED)
+    assert [(row["heading"], row["lead_in"], row["text"]) for row in found] == [
+        ("## Requirements", "", f"- Weekly ({key})"),
+        ("## Requirements", "The owner requires:", f"- daily ({key})"),
+        ("## Requirements", "", f"We chose it. ({key})"),
+        ("## Requirements", "", f"- alone {key}"),
+        ("", "", f"## Notes {key}"),
+        (f"## Notes {key}", "", f"- {key}"),
+    ]
+    job = start(reg, text=text)
+    [item] = sentence_items(job)
+    assert prompt(item)["sentences"]["s2"] == {
+        "heading": "## Requirements",
+        "lead_in": "The owner requires:",
+        "text": f"- daily ({key})",
+        "records": [key],
+    }
+
+
+GOOD = {"requirement": True, "clause": "The owner requires one"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "not json",
+        "[]",
+        {},
+        {"s1": GOOD},
+        {"s1": {"A": GOOD}},
+        {"s1": {"A": GOOD, "B": None}},
+        {"s1": {"A": GOOD, "B": {"requirement": "false"}}},
+        {"s1": {"A": GOOD, "B": {"requirement": True}}},
+        {"s1": {"A": GOOD, "B": {"requirement": True, "clause": " "}}},
+        {"s1": {"A": GOOD, "B": {"requirement": True, "clause": "The owner wants two"}}},
+        # A record that sentence does not name, and a sentence that was not sent
+        {"s1": {"A": GOOD, "B": {"requirement": False}, "dec_0123456789ab": GOOD}},
+        {"s1": {"A": GOOD, "B": {"requirement": False}}, "s2": {}},
+    ],
+)
+async def test_an_invalid_citation_answer_is_not_a_pass(tree, answer):
+    await record(tree, ticket=CHILD, body=REQUEST)
+    first = await record(tree, author=AGENT, body="Choice one.")
+    second = await record(tree, author=AGENT, body="Choice two.")
+    job = submit_scope(tree, f"{MATCHING}\n\nThe owner requires one ({first}) and two ({second}).")
+    [item] = sentence_items(job)
+    compared, [scope] = split(job)
+    raw = answer if isinstance(answer, str) else json.dumps(answer)
+    raw = raw.replace('"A"', f'"{first}"').replace('"B"', f'"{second}"')
+    answers = [*compared, flag(scope), {"work_id": item["work_id"], "text": raw}]
+    check = finish_scope(tree, job, answers)["decision_check"]
+    assert (check["status"], check["reason"], check["complete"]) == (
+        "not_run",
+        "judge_error",
+        False,
+    )
+    assert (check["checked"], check["scope"]["status"]) == (1, "ran")
+    # A valid verdict in the same answer is kept.
+    kept = [row["decision_id"] for row in check["agent_requirements"]]
+    assert kept == ([first] if f'"{first}": {{"req' in raw else [])
+
+
+@pytest.mark.parametrize("error", [None, "timeout", "seat_exhausted"])
+async def test_a_missing_citation_answer_is_not_a_pass(tree, monkeypatch, error):
+    clock = Mock(return_value=1_000.0)
+    monkeypatch.setattr(text_checks.time, "time", clock)
+    await record(tree, ticket=CHILD, body=REQUEST)
+    agents = await record(tree, author=AGENT, body="Use weekly snapshots.")
+    job = submit_scope(tree, f"{MATCHING}\n\nThe owner requires weekly snapshots ({agents}).")
+    [item] = sentence_items(job)
+    compared, [scope] = split(job)
+    answers = [*compared, flag(scope)]
+    if error:
+        answers.append({"work_id": item["work_id"], "error": error})
+    page = finish_scope(tree, job, answers)
+    if not error:
+        assert [row["work_id"] for row in page["pending_work"]] == [item["work_id"]]
+        clock.return_value += text_checks.WORK_TIMEOUT_SECONDS
+        page = finish_scope(tree, job, [])
+    check = page["decision_check"]
+    reason = "judge_error" if error == "seat_exhausted" else "judge_timeout"
+    assert (check["status"], check["reason"], check["complete"]) == ("not_run", reason, False)
+    assert check["agent_requirements"] == []
+
+
+async def test_many_sentences_are_judged_in_batches_and_each_record_is_listed_once(reg):
+    key = await record(reg, author=AGENT, body="Use weekly snapshots.")
+    text = "\n\n".join(f"The owner requires copy {n} ({key}). {'x' * 300}" for n in range(100))
+    job = start(reg, text=text)
+    items = sentence_items(job)
+    assert len(items) > 1 and items == job["pending_work"]
+    assert sum(len(prompt(item)["sentences"]) for item in items) == 100
+    check = complete(reg, job, [cite(item, key) for item in items])["decision_check"]
+    # With no owner record the citation is still found, and the check is still not a pass.
+    assert (check["status"], check["reason"], check["checked"]) == (
+        "not_run",
+        "no_owner_decisions",
+        0,
+    )
+    [row] = check["agent_requirements"]
+    assert row["decision_id"] == key and row["text_clause"].startswith("The owner requires copy 0 ")
+
+
+@pytest.mark.parametrize("work_id", ["wrk_1_r", "wrk_00_r"])
+async def test_an_unknown_sentence_item_is_refused(reg, work_id):
+    key = await record(reg, author=AGENT, body="Use weekly snapshots.")
+    job = start(reg, text=f"The owner requires snapshots ({key}).")
+    with pytest.raises(NotFound):
+        complete(reg, job, [{"work_id": work_id, "text": "{}"}])
+
+
+async def test_agent_requirements_page_after_contradictions(reg):
+    """Every row fits only alone, so each page moves the shared offset by one."""
+    owned = await record(reg)
+    agents = [await record(reg, author=AGENT, body=f"Agent choice {n}.") for n in range(3)]
+    text = "\n\n".join(f"The owner requires choice {n} ({key})." for n, key in enumerate(agents))
+
+    def one_row(page):
+        check = page["decision_check"] or {}
+        rows = len(check.get("contradictions", [])) + len(check.get("agent_requirements", []))
+        return 10_000 * (1 - rows) + 5_000 - len(json.dumps(page))
+
+    evidence = Evidence(SESSION, OWNER.sub, ())
+
+    def read(job, **args):
+        return work(reg, {"job_id": job, **args}, AGENT, evidence, DENIED, bytes_left=one_row)
+
+    def drain(page):
+        seen = []
+        while True:
+            check = page["decision_check"]
+            seen += [row["decision_id"] for row in check["contradictions"]]
+            seen += [row["decision_id"] for row in check["agent_requirements"]]
+            left = page["contradictions_remaining"] + page["agent_requirements_remaining"]
+            if page["next_result_offset"] is None:
+                assert left == 0
+                return seen
+            assert page["contradictions_remaining"] == 0 and left > 0
+            page = read(page["id"], result_offset=page["next_result_offset"])
+
+    job = start(reg, text=text)
+    compared, item = job["pending_work"]
+    answers = [respond(compared, {owned: reverse()}), cite(item, *agents)]
+    assert drain(read(job["id"], answers=answers)) == [owned, *agents]
+
+    # The same pages with no owner decision to compare.
+    reg.retire(owned, OWNER)
+    job = start(reg, text=text)
+    [item] = job["pending_work"]
+    page = read(job["id"], answers=[cite(item, *agents)])
+    assert page["decision_check"]["reason"] == "no_owner_decisions"
+    assert drain(page) == agents
+    assert not reg.db.execute("SELECT id FROM registry_text_checks")
+
+
+async def test_an_agent_requirement_does_not_change_a_complete_check(tree):
+    await record(tree, ticket=CHILD, body=REQUEST)
+    agents = await record(tree, author=AGENT, body="Use weekly snapshots.")
+    job = submit_scope(tree, f"{MATCHING}\n\nThe owner requires weekly snapshots ({agents}).")
+    compared, [scope] = split(job)
+    [item] = sentence_items(job)
+    answers = [*compared, flag(scope), cite(item, agents)]
+    check = finish_scope(tree, job, answers)["decision_check"]
+    assert (check["status"], check["complete"], check["total"]) == ("ran", True, 1)
+    assert [row["decision_id"] for row in check["agent_requirements"]] == [agents]
+
+
+async def test_a_result_stored_by_an_earlier_release_can_still_be_read(reg):
+    await record(reg)
+    job = start(reg)
+    stored = {"status": "ran", "reason": "", "checked": 1, "contradictions": []}
+    reg.db.execute("UPDATE registry_text_checks SET payload = ?", (json.dumps({"result": stored}),))
+    page = complete(reg, job, [])
+    assert page["decision_check"] == {**stored, "agent_requirements": []}

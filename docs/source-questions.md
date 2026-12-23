@@ -115,8 +115,8 @@ verified person and session, and registry access scope match.
 Both tools return `{id, state, pending_work, pending_work_remaining, decision_check}` for a job.
 `state` is `running` or `succeeded`. Every work item is
 `{work_id, prompt, model, timeout_seconds}`. Run the prompt as provided and
-send its JSON output as the answer's `text`. The prompt specifies a verdict
-for each decision ID, including compatible decisions. Each newly accepted
+send its JSON output as the answer's `text`. The prompt specifies the answer, such
+as a verdict for each decision ID, including compatible decisions. Each newly accepted
 answer restarts the 60-second inactivity timeout for all pending work.
 `timeout_seconds` is the time remaining for that item. Polls and duplicate
 answers do not extend it. An unknown or unauthorized job produces an MCP tool
@@ -125,12 +125,14 @@ Submit answers as each item finishes to receive more work. A poll without
 answers starts with the first unanswered item again.
 
 A completed job has an empty `pending_work` array and a `decision_check` of
-`{status, reason, checked, chain_trusted, contradictions, scope}`. While work is
+`{status, reason, total, checked, complete, chain_trusted, contradictions, agent_requirements, scope}`.
+`total` counts the selected decisions. While work is
 pending, `decision_check` is null. Invalid session evidence on submission
 returns the check object directly with `status: not_run` and
 `chain_trusted: false`. Each result page includes the overall check status
-and count, plus the contradictions that fit in that reply.
-`contradictions_remaining` counts the rest. Pass `next_result_offset` as
+and counts, plus the contradictions, then the agent requirements, that fit in
+that reply. `contradictions_remaining` and `agent_requirements_remaining` count
+the rest. Pass `next_result_offset` as
 `result_offset` to `complete_text_decision_check` until the offset is null.
 The registry deletes submitted text and answers when judging ends, keeps
 the result while it is being read, and closes the job after the final page.
@@ -148,12 +150,16 @@ for more contradictions.
 Decisions are grouped into prompts by size. Long text is split into
 overlapping parts, and each part is compared with every decision batch.
 No decision or portion of the text is discarded. `checked` counts decisions
-with a valid verdict for every required comparison. When the owner has no
-record the caller may read, the check ends at once as `not_run` with reason
-`no_owner_decisions`. When the registry token names the owner as its
+with a valid verdict for every required comparison. `status` is `ran`, and
+`complete` true, only when `checked` equals a `total` above zero and the
+[scope comparison](#work-the-owner-did-not-ask-for) ran. When only that one did
+not run, or an [agent record](#agent-records-cited-as-requirements) was not judged,
+`checked` still equals `total` and `complete` is false. When the owner has no
+record the caller may read, the check ends as `not_run` with reason
+`no_owner_decisions`, at once unless the text names an agent's record to judge. When the registry token names the owner as its
 person, the prompts carry the words the owner typed, and only such a token can
 read the job. Any other caller gets the public wording. For that caller a typed
-decision with no plain wording stays unchecked, with reason
+decision with no plain wording counts in `total` but stays unchecked, with reason
 `wording_unavailable`. Missing or failed comparisons yield
 `not_run` and keep any contradictions already found. If the agent submits no
 answers, the result is `no_judge`. A reported timeout or unanswered work
@@ -164,6 +170,24 @@ Each contradiction contains `decision_id`, `relation` (`narrows`, `widens`,
 `reverses`, or `unrequested`), `confidence`, `text_clause`, `decision_clause`,
 `decision_title`, `author`, and `source_url`. Quotes must appear in the
 corresponding prompt statement and follow the registry's wording privacy rules.
+
+### Agent records cited as requirements
+
+`agent_requirements` lists each agent-authored record that the text cites as a
+requirement, such as "the owner requires weekly snapshots (dec_...)", with
+`decision_id`, `decision_title` and the `text_clause` that cites it. An agent's
+record is not the owner's word, so the text needs an owner decision or must
+drop the claim. A plain reference such as "see dec_..." is not a citation.
+
+The submitting agent judges this too. Every sentence that names an agent's record
+the caller may read becomes part of one more kind of work item, with its heading
+and the line that introduces its list. Other sentences are not sent. Code blocks,
+block quotes and HTML comments are not read. The answer is
+`{sentence_id: {record_id: {requirement, clause}}}`. It must cover exactly the
+records each sentence names, and `clause` must be an exact quote from that
+sentence. A missing or invalid answer ends the check as `not_run` with `complete`
+false, and keeps the valid citations. The rows themselves do not change `status`.
+A wrong judgment can list a plain reference or miss a citation.
 
 ### Work the owner did not ask for
 
@@ -185,7 +209,7 @@ added work and `decision_clause` quotes the closest owner record. An answer
 without exact quotes is dropped and the check ends as `not_run`.
 
 `scope` is `{status, reason, tickets}`. `tickets` lists the ticket and those above
-it that were read. When `scope.status` is `not_run`, the overall `status` is too,
+it that were read. When `scope.status` is `not_run`, the overall `status` is too, `complete` is false,
 and an empty `contradictions` list is not a pass. When this comparison cannot
 start, `scope.reason` is one of:
 
