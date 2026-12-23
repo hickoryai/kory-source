@@ -11,6 +11,11 @@ Several workers may poll one service. Each names itself in the
 ``X-Kory-Source-Worker`` header, and the first to claim a call runs it. The
 service refuses a late answer from any other worker.
 
+Review calls run on the relay's machine, one router process each, so this
+worker runs only as many as that machine's memory holds (see
+``mira.auto_review.capacity``). The rest wait in the service's queue. Set
+``KORY_SOURCE_WORKER_REVIEW_LIMIT`` to choose the number.
+
 The service can also run this loop itself (``start_local_reviewer``) when the
 host holds a router configuration with at least one account. It then answers
 review calls and history-import batches through ``mira.auto_review.local_seat``
@@ -29,6 +34,7 @@ from typing import Any
 
 import httpx
 
+from mira.auto_review.capacity import ReviewPlaces, review_limit
 from mira.auto_review.config import (
     ENV_FLAG,
     ENV_SOURCE_URL,
@@ -120,6 +126,13 @@ def relay_completer(http: httpx.AsyncClient, relay: str) -> Completer:
     return complete
 
 
+def _relay_places() -> ReviewPlaces:
+    """Places for the relay path. The relay's idle setting has the same name here."""
+    from mira.auto_review.local_seat import conversation_idle_seconds
+
+    return ReviewPlaces(review_limit(), conversation_idle_seconds(os.environ))
+
+
 class _Outages:
     """Counts outage answers in a row for a worker that may pause."""
 
@@ -155,7 +168,8 @@ async def run_worker(
 
     Returns 0 immediately when the flag is unset, so a supervisor can leave
     the process installed before enablement. ``complete`` replaces the relay
-    for a host that answers calls itself. ``imports=False`` leaves history
+    for a host that answers calls itself, and only the relay path limits how
+    many review calls run at once. ``imports=False`` leaves history
     import work to another worker. ``pause_on_outage`` makes this worker stop
     claiming for a minute after repeated outages.
     """
@@ -174,10 +188,19 @@ async def run_worker(
     worker = worker or new_worker_id()
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=httpx.Timeout(CALL_TIMEOUT, connect=10.0))
+    places: ReviewPlaces | None = None
     if complete is None:
         relay = _relay_url()
         complete = relay_completer(http, relay)
-        logger.info("seat worker %s polling %s via %s on %s", worker, source, relay, worker_host())
+        places = _relay_places()
+        logger.info(
+            "seat worker %s polling %s via %s on %s review_limit=%d",
+            worker,
+            source,
+            relay,
+            worker_host(),
+            places.limit,
+        )
     else:
         logger.info("seat worker %s polling %s with a local router", worker, source)
     outages = _Outages() if pause_on_outage else None
@@ -190,6 +213,8 @@ async def run_worker(
                     if task.done():
                         del active[work_id]
                         import_ids.discard(work_id)
+                        if places is not None:
+                            places.finish(work_id)
                         try:
                             task.result()
                         except Exception:
@@ -200,14 +225,16 @@ async def run_worker(
                 if paused and not active:
                     await asyncio.sleep(POLL_SECONDS)
                     continue
-                # Review calls have no concurrency cap. The exclusion list rides
-                # in the body, so its length is not bounded by a URL.
+                # The exclusion list rides in the body, so its length is not
+                # bounded by a URL.
                 poll: dict[str, Any] = {
                     "exclude": list(active),
                     "import_capacity": 0 if import_ids or not imports else 1,
                 }
                 if paused:
                     poll["claim"] = False
+                if places is not None:
+                    poll.update(places.poll_fields())
                 response = await http.post(
                     f"{source}/api/auto-review/work",
                     headers=_source_headers(worker),
@@ -220,6 +247,8 @@ async def run_worker(
                     if work_id not in active:
                         if item.get("kind") == "corpus_import":
                             import_ids.add(work_id)
+                        if places is not None:
+                            places.start(item)
                         logger.info(
                             "auto review work received request=%s work=%s queue_wait_seconds=%.3f active=%d",
                             item.get("request_id"),
@@ -228,9 +257,11 @@ async def run_worker(
                             len(active) + 1,
                         )
                         active[work_id] = asyncio.create_task(
-                            _process_item(http, source, complete, item, worker, outages)
+                            _process_item(http, source, complete, item, worker, outages, places)
                         )
                         continue
+                elif places is not None:
+                    places.nothing_offered()
                 if active:
                     await asyncio.wait(
                         active.values(),
@@ -254,6 +285,7 @@ async def run_worker(
 
 # Close calls are short. Completions use the row's own timeout plus slack.
 CALL_TIMEOUT = 1860.0
+CLOSE_TIMEOUT = 60.0
 
 
 async def _process_item(
@@ -263,6 +295,7 @@ async def _process_item(
     item: dict[str, Any],
     worker: str = "",
     outages: _Outages | None = None,
+    places: ReviewPlaces | None = None,
 ) -> None:
     started = time.monotonic()
     kind = "corpus_import" if item.get("kind") == "corpus_import" else "review_call"
@@ -273,7 +306,7 @@ async def _process_item(
     try:
         # Its own trace: the poll that received the item has already ended.
         with datadog.span("mira.seat.work", tags=tags, detached=True) as work_span:
-            error = await _complete_item(http, source, complete, item, worker)
+            error = await _complete_item(http, source, complete, item, worker, places)
             datadog.set_tags(work_span, {"mira.outcome": error or "ok"})
         if outages is not None:
             outages.note(error)
@@ -293,8 +326,39 @@ async def _complete_item(
     complete: Completer,
     item: dict[str, Any],
     worker: str = "",
+    places: ReviewPlaces | None = None,
 ) -> str:
     """Run one call and answer it. Returns the error code sent, or ""."""
+    body = item.get("body") or {}
+    conversation = str(body.get("conversation_id") or "")
+    if places is None:
+        error, answer = await _run_item(complete, item)
+        await _answer(http, source, item["work_id"], answer, worker)
+        return error
+    dropped = True
+    try:
+        error, answer = await _run_item(complete, item)
+        # A transport failure means no relay reply arrived.
+        dropped = str(answer.get("failure_reason") or "").startswith("transport_")
+    finally:
+        places.finish(item["work_id"], dropped=dropped)
+        if body.get("close"):
+            places.close(conversation)
+    accepted = await _answer(http, source, item["work_id"], answer, worker)
+    if not accepted and conversation and not body.get("close"):
+        # The review ended during this turn, so the service sends no close.
+        # Stop the process now instead of leaving it until the relay's idle limit.
+        try:
+            await complete({"conversation_id": conversation, "close": True}, CLOSE_TIMEOUT)
+        except httpx.HTTPError as exc:
+            logger.warning("could not close an ended conversation: %s", type(exc).__name__)
+        else:
+            places.close(conversation)
+    return error
+
+
+async def _run_item(complete: Completer, item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Run one call. Returns its error code, or "", and the answer to send."""
     body = item.get("body") or {}
     timeout = float(item.get("timeout_seconds") or 30) + 30
     is_import = item.get("kind") == "corpus_import" or item["work_id"].startswith("iw_")
@@ -304,8 +368,7 @@ async def _complete_item(
         failure = {"error": "timeout", "actual_model": "unknown"}
         if not is_import:
             failure["failure_reason"] = "transport_timeout"
-        await _answer(http, source, item["work_id"], failure, worker)
-        return "timeout"
+        return "timeout", failure
     except httpx.TransportError as exc:
         failure = {"error": "workstation_outage", "actual_model": "unknown"}
         if is_import:
@@ -316,8 +379,7 @@ async def _complete_item(
             failure["failure_reason"] = "transport_protocol"
         else:
             failure["failure_reason"] = "transport_error"
-        await _answer(http, source, item["work_id"], failure, worker)
-        return "workstation_outage"
+        return "workstation_outage", failure
     if status_code >= 400:
         state = payload.get("state")
         kind = state if isinstance(state, str) else ""
@@ -342,40 +404,26 @@ async def _complete_item(
         elif 400 <= status_code <= 599:
             suffix = f":{kind}" if kind in RELAY_FAILURE_STATES else ""
             failure["failure_reason"] = f"http_{status_code}{suffix}"
-        await _answer(http, source, item["work_id"], failure, worker)
-        return error
+        return error, failure
     if body.get("close"):
-        await _answer(
-            http,
-            source,
-            item["work_id"],
-            {
-                "state": str(payload.get("state") or "closed"),
-                "conversation_id": str(
-                    payload.get("conversation_id") or body.get("conversation_id") or ""
-                ),
-            },
-            worker,
-        )
-        return ""
-    await _answer(
-        http,
-        source,
-        item["work_id"],
-        {
-            "text": str(payload.get("text") or ""),
-            "actual_model": str(payload.get("actual_model") or "unknown"),
-            "conversation": payload.get("conversation"),
-            **resolution_fields(payload),
-        },
-        worker,
-    )
-    return ""
+        return "", {
+            "state": str(payload.get("state") or "closed"),
+            "conversation_id": str(
+                payload.get("conversation_id") or body.get("conversation_id") or ""
+            ),
+        }
+    return "", {
+        "text": str(payload.get("text") or ""),
+        "actual_model": str(payload.get("actual_model") or "unknown"),
+        "conversation": payload.get("conversation"),
+        **resolution_fields(payload),
+    }
 
 
 async def _answer(
     http: httpx.AsyncClient, source: str, work_id: str, body: dict[str, Any], worker: str = ""
-) -> None:
+) -> bool:
+    """Send one answer. False when the service no longer waits for it."""
     response = await http.post(
         f"{source}/api/auto-review/work/{work_id}",
         headers=_source_headers(worker),
@@ -383,8 +431,9 @@ async def _answer(
     )
     if response.status_code == 409:
         logger.info("work %s was already answered", work_id)
-        return
+        return False
     response.raise_for_status()
+    return True
 
 
 _local_task: asyncio.Task[int] | None = None

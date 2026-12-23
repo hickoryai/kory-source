@@ -58,6 +58,36 @@ the stored records cannot confirm the number.
 `mira.auto_review.status.review_statuses` holds this rule. Use it for every
 display of a review state. It also accepts a named older commit.
 
+## How many review calls run at once
+
+Each review call runs its own router process on the machine that holds the
+relay. The seat worker (`python -m mira.auto_review.worker`) takes only as many
+as that machine's memory holds. The rest wait in the queue and keep their age.
+
+- **The limit.** One call for each 2 GiB of physical memory, rounded down, and
+  at least one. A router process peaks below 1 GiB, so about half the memory
+  stays free. The worker logs `review_limit` when it starts.
+- **Set it yourself.** Set `KORY_SOURCE_WORKER_REVIEW_LIMIT` to a positive
+  integer in the worker's environment and restart it. Do this when the relay
+  runs on another machine, or when more than one worker uses the same relay.
+- **What counts.** A one-off call counts while it runs. A kept conversation
+  counts once, from its first turn until it closes, because its process stays.
+  If no close arrives, it stops counting after
+  `KORY_COMPLETION_CONVERSATION_IDLE_SECONDS` (600 by default). If you change
+  that value for the relay, set the same value for the worker.
+- **At the limit.** The worker keeps polling, so it keeps the calls it runs. It
+  still takes closes and the next turns of its open conversations. Standalone
+  decision judgments and history imports neither count nor wait.
+- **Logs.** The worker writes one line when calls start to wait for a place and
+  one when none is waiting any more, with the counts.
+
+A wait counts toward a review call's own deadline, 30 minutes from when it was
+queued. The router inside the service does not use this limit.
+
+Upgrade the service before the workers. An older service rejects the new poll
+fields with a 422, so a newer worker gets no work from it. An older worker
+works with a newer service and has no limit.
+
 ## Diagnosing a skipped automatic review
 
 A skip with code `final_review_posted` is not a failure. The commit earned a

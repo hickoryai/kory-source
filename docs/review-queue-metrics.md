@@ -36,6 +36,9 @@ must change with them.
 - A call whose worker stopped polling counts as waiting again. A call past its
   deadline, a request to close a conversation, and a call that belongs to no
   review are left out.
+- A worker at its machine's limit leaves new calls in the queue. They count as
+  waiting, with their own creation time, until a worker takes them. See
+  [How many review calls run at once](review-pipeline.md#how-many-review-calls-run-at-once).
 - A failed read drops that minute's line. If no instance runs, there is no
   line at all, so an alert on these numbers also needs a no-data alert.
 
