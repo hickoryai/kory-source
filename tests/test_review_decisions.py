@@ -1564,9 +1564,10 @@ async def test_a_large_batch_of_lookups_reaches_a_verdict_within_the_request_lim
         # The answers together are larger than any request.
         pytest.param(900_000, 0, 3, False, id="too-large-lost-after-deferral"),
         pytest.param(900_000, 900_000, 3, False, id="too-large-required-deferred"),
-        # The first replay fits. The check finishes only if later steps do not
-        # also resend the whole transcript, which is the provider's choice.
-        pytest.param(900_000, 0, 2, None, id="too-large-lost-with-deferral"),
+        # The replay fits, because the deferred answers are not in it yet. The
+        # next step must send only those, not the whole transcript again.
+        pytest.param(900_000, 0, 2, True, id="too-large-lost-with-deferral"),
+        pytest.param(900_000, 900_000, 2, True, id="too-large-required-lost-with-deferral"),
     ],
 )
 async def test_a_lost_session_replays_its_transcript_or_stays_unchecked(
@@ -1575,7 +1576,7 @@ async def test_a_lost_session_replays_its_transcript_or_stays_unchecked(
     record_bytes: int,
     context_bytes: int,
     lose_at: int,
-    finishes: bool | None,
+    finishes: bool,
 ) -> None:
     result, worker, work = await _run_large_batch(
         tmp_path,
@@ -1589,13 +1590,13 @@ async def test_a_lost_session_replays_its_transcript_or_stays_unchecked(
     if context_bytes:
         assert "get_context" in worker.not_sent
     refused = [item for item in work if item.error_code]
-    checked = result.decision_review.outcome == "checked"
-    assert checked is (not refused)
-    if finishes is not None:
-        assert checked is finishes
-    if checked:
+    if finishes:
+        assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "checked", "")
+        assert not refused
         # The session that gave the verdict was sent every answer.
-        assert len(worker.held) == len(worker.lookups) == 14
+        held = [lookup["tool"] for lookup in worker.held.values()]
+        assert len(held) == len(worker.lookups) == 14
+        assert {"explain_pr_decisions", "get_context"} <= set(held)
         assert not result.required_check_incomplete
         assert len(worker.sizes) == 4
         return
