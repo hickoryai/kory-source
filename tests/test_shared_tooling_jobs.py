@@ -458,7 +458,15 @@ async def test_the_loop_checks_on_its_interval_and_at_once_after_a_stop(monkeypa
             scans.append(state["now"])
 
     late = stj.SCAN_SECONDS
-    STEPS = [(0.0, False), (30.0, True), (60.0, True), (30.0 + late, True), (0.0, False)]
+    STEPS = [
+        (0.0, False),
+        (30.0, True),
+        (60.0, True),
+        (90.0, False),
+        (120.0, True),  # Resumed long before the interval has passed.
+        (119.0 + late, True),
+        (120.0 + late, True),
+    ]
     config = SimpleNamespace(organization="o", repositories={"a/b": "t"})
     monkeypatch.setattr(ticket_api, "TicketDispatch", Service)
     monkeypatch.setattr(ticket_api, "TicketEvidence", nullcontext)
@@ -477,7 +485,7 @@ async def test_the_loop_checks_on_its_interval_and_at_once_after_a_stop(monkeypa
     monkeypatch.setattr(ticket_api, "asyncio", SimpleNamespace(to_thread=real, sleep=sleep))
     with pytest.raises(asyncio.CancelledError):
         await ticket_api.run_ticket_reconciliation()
-    assert scans == [30.0, 30.0 + late]
+    assert scans == [30.0, 120.0, 120.0 + late]
 
 
 @pytest.mark.parametrize("fault", ["installed", "no_script"])

@@ -204,8 +204,9 @@ async def run_ticket_reconciliation(interval: float = 30) -> None:
             with TicketEvidence() as evidence:
                 service = TicketDispatch(get_network(), config, evidence)
                 service.reconcile()
-                # While stopped the time does not count, so a restart checks at once.
-                if service.enabled() and time.monotonic() - scanned >= SCAN_SECONDS:
+                if not service.enabled():
+                    scanned = float("-inf")  # The first pass after a stop checks at once.
+                elif time.monotonic() - scanned >= SCAN_SECONDS:
                     scanned = time.monotonic()
                     service.scan_shared_updates()
 
