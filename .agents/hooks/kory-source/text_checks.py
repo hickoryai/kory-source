@@ -240,7 +240,10 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             old = before.get("found", []) if before.get("job") == job else []
             found = [*old, *(row for row in found if row not in old)]
             checks[key] = {"verdict": verdict, "found": found, "job": job}
-        elif verdict == "clean" or not before:
+        elif not before or (
+            # A clean page cannot clear a finding on another page of the same job.
+            verdict == "clean" and (before.get("verdict") != "failed" or before.get("job") != job)
+        ):
             checks[key] = {"verdict": verdict, "job": job}
 
 

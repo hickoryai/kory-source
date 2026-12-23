@@ -66,19 +66,19 @@ class Agent(Session):
         }.get(self.client, {})
         self.fire("PostToolUse", **tool, **result, **extra)
 
-    def submit(self, text: str, value: dict | None = None) -> None:
-        running = {"id": JOB, "state": "running", "pending_work": [], "decision_check": None}
+    def submit(self, text: str, value: dict | None = None, job: str = JOB) -> None:
+        running = {"id": job, "state": "running", "pending_work": [], "decision_check": None}
         tool = self._server_tool("check_text_decisions", {"text": text, "session": "s"})
         self._finish(tool, value or running)
 
-    def finish(self, check: dict, **page) -> None:
-        tool = self._server_tool("complete_text_decision_check", {"job_id": JOB, "answers": []})
-        value = {"id": JOB, "state": "succeeded", "decision_check": check}
+    def finish(self, check: dict, job: str = JOB, **page) -> None:
+        tool = self._server_tool("complete_text_decision_check", {"job_id": job, "answers": []})
+        value = {"id": job, "state": "succeeded", "decision_check": check}
         self._finish(tool, value | {"next_result_offset": None} | page)
 
-    def check(self, text: str, check: dict | None = None, **page) -> None:
-        self.submit(text)
-        self.finish(check or checked(), **page)
+    def check(self, text: str, check: dict | None = None, job: str = JOB, **page) -> None:
+        self.submit(text, job=job)
+        self.finish(check or checked(), job, **page)
 
     def ask(self, question: str, *labels: str, **more) -> dict:
         name = {
@@ -219,6 +219,18 @@ def test_a_ticket_that_cites_only_an_agent_record_is_refused(reader):
     assert "cites the agent record dec_abcdefabcdef as a requirement" in reason
 
 
+def test_a_clean_page_does_not_clear_a_finding_of_the_same_job(reader):
+    reader.submit(PLAN)
+    reader.finish(UNREQUESTED, next_result_offset=1)
+    reader.finish(checked())
+    assert "found a problem" in reader.denied(reader.offer())
+    new = "txt_" + "c" * 32
+    reader.submit(PLAN, job=new)
+    assert "found a problem" in reader.denied(reader.offer())
+    reader.finish(checked(), job=new)
+    assert reader.denied(reader.offer()) is None
+
+
 def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
     claude.check(PLAN, NOT_RUN | {"contradictions": UNREQUESTED["contradictions"]})
     assert "found a problem" in claude.denied(claude.offer())
@@ -226,7 +238,7 @@ def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
     assert "found a problem" in claude.denied(claude.offer())
     shown = claude.ask(f"### Not checked: plan\n{PLAN}", "Refine the plan", "Create EPIC")
     assert "found a problem" in claude.denied(shown)
-    claude.check(PLAN)
+    claude.check(PLAN, job="txt_" + "c" * 32)
     assert claude.denied(claude.offer()) is None
 
 
