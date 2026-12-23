@@ -315,14 +315,6 @@ class ReviewPool:
         self, request_id: str, repository: str, author: str, models: Sequence[str]
     ) -> Choice | None:
         """The box for a review that no live worker has. None when it must wait."""
-        job, now = self._job(request_id), self.service.clock()
-
-        def skipped(box: Box) -> bool:
-            # Until its next reading. One that sends no readings waits as long
-            # as a reading would have lasted.
-            at = self._handbacks.get((job, box.id))
-            return at is not None and at >= box.read_at and now - at < READING_FRESH_SECONDS
-
         return choose(
             (
                 box
@@ -330,10 +322,33 @@ class ReviewPool:
                 if box.id in self._open
                 and (box.dedicated or box.connected)
                 and may_review(box, repository, author)
-                and not skipped(box)
+                and not self._skipped(request_id, box)
             ),
             models,
         )
+
+    def _skipped(self, request_id: str, box: Box) -> bool:
+        """Whether the box handed this review back and has no newer reading.
+
+        One that sends no readings is skipped as long as a reading would last.
+        """
+        at = self._handbacks.get((self._job(request_id), box.id))
+        return (
+            at is not None
+            and at >= box.read_at
+            and self.service.clock() - at < READING_FRESH_SECONDS
+        )
+
+    def waits_for_room(self, request_id: str, models: Sequence[str]) -> bool:
+        """Whether room is all this dedicated box lacks for a review nobody can take.
+
+        A personal box never says so: its poll does not show that the dedicated
+        pool is up.
+        """
+        box = self._boxes.get(self.workstation_id)
+        if box is None or not box.dedicated:
+            return False
+        return self._skipped(request_id, box) or choose([box], models) is None
 
     def chosen_model(self, models: Sequence[str]) -> str:
         """The first choice this box has room for now, for a review it already has."""

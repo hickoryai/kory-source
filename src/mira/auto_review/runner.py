@@ -15,6 +15,7 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
 
@@ -51,6 +52,7 @@ from mira.auto_review.store import (
     PROVIDER_ERROR_CODE,
     RETRYABLE_SKIP_CODES,
     REVIEW_OUTPUT_INVALID_CODE,
+    WORK_LEASE_SECONDS,
     AutoReviewRequest,
     AutoReviewStore,
     AutoReviewWork,
@@ -80,6 +82,34 @@ RESOLUTION_SWEEP_SECONDS = 60.0
 POST_RETRY_MAX_ATTEMPTS = 5
 POST_RETRY_TIMEOUT_SECONDS = 60.0
 POST_RETRY_BACKOFF_SECONDS = 2.0
+
+
+class ReviewBudget:
+    """One review's time limit, which does not run while it waits for room."""
+
+    def __init__(self, seconds: float) -> None:
+        self._timeout = asyncio.timeout(seconds)
+        self._credited = 0.0
+
+    async def __aenter__(self) -> ReviewBudget:
+        await self._timeout.__aenter__()
+        self._token = _review_budget.set(self)
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        _review_budget.reset(self._token)
+        await self._timeout.__aexit__(*exc)
+
+    def waited(self, since: float) -> None:
+        """Give back the loop time from ``since`` to now, once for parallel calls."""
+        now = asyncio.get_running_loop().time()
+        start, self._credited = max(since, self._credited), now
+        when = self._timeout.when()
+        if when is not None and start < now and not self._timeout.expired():
+            self._timeout.reschedule(when + now - start)
+
+
+_review_budget: ContextVar[ReviewBudget | None] = ContextVar("mira_review_budget", default=None)
 
 ReaderFactory = Callable[[str, str, int], Awaitable[SnapshotReader]]
 _executor: AutoReviewExecutor | None = None
@@ -191,6 +221,8 @@ def seat_transport(
                 await asyncio.to_thread(store.expire_work, work_id)
             raise
         started = time.monotonic()
+        budget, loop = _review_budget.get(), asyncio.get_running_loop()
+        deadline, moved_at = 0.0, loop.time()
         try:
             while True:
                 if request_id:
@@ -220,6 +252,13 @@ def seat_transport(
                         kind=work.error_code or "router_failed",
                         body={"actual_model": work.actual_model},
                     )
+                if work.deadline_at > deadline:
+                    # The pool moves the deadline at each poll while the call waits
+                    # for room. One long step is a hand-back: that time was used.
+                    now = loop.time()
+                    if deadline and budget is not None:
+                        budget.waited(max(moved_at, now - WORK_LEASE_SECONDS))
+                    deadline, moved_at = work.deadline_at, now
                 if time.time() > work.deadline_at and await asyncio.to_thread(
                     store.time_out_work, work_id
                 ):
@@ -949,12 +988,10 @@ class AutoReviewExecutor:
             ) as run_span:
                 waited = datadog.record_wait("mira.review.queue_wait", job.created_at)
                 datadog.set_tags(run_span, {"mira.queue_wait_ms": waited})
-                await asyncio.wait_for(
-                    execute_request(
+                async with ReviewBudget(DEADLINE_SECONDS):
+                    await execute_request(
                         self.store, job, self.reader_factory, on_request_changed=request_changed
-                    ),
-                    timeout=DEADLINE_SECONDS,
-                )
+                    )
         except TimeoutError:
             self.store.mark_skipped(
                 job.id,

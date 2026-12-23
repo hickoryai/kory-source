@@ -2177,20 +2177,29 @@ class AutoReviewStore:
                 # queued never eats into the model turn. A takeover after the
                 # admission window keeps the deadline it has, which bounds
                 # every call at twice its timeout.
+                # A review call whose deadline was moved waited for room or was
+                # handed back. It gets its full time too, unless this claim
+                # takes it over from a worker that had it. The deadline is set
+                # first: MySQL reads columns assigned earlier as already changed.
                 cur.execute(
-                    "UPDATE auto_review_work SET claim_owner = ?, claim_expires_at = ?, "
+                    "UPDATE auto_review_work SET "
                     "deadline_at = CASE WHEN request_id = '' "
                     "AND created_at + timeout_seconds >= ? "
                     "AND deadline_at < ? + timeout_seconds "
-                    "THEN ? + timeout_seconds ELSE deadline_at END "
+                    "THEN ? + timeout_seconds "
+                    "WHEN request_id <> '' AND claim_owner = '' "
+                    "AND deadline_at > created_at + timeout_seconds "
+                    "THEN ? + timeout_seconds ELSE deadline_at END, "
+                    "claim_owner = ?, claim_expires_at = ? "
                     "WHERE id = ? AND state = 'pending' "
                     "AND (claim_owner = '' OR claim_owner = ? OR claim_expires_at < ?)",
                     (
+                        current,
+                        current,
+                        current,
+                        current,
                         worker,
                         current + lease_seconds,
-                        current,
-                        current,
-                        current,
                         work.id,
                         worker,
                         current,
@@ -2251,6 +2260,7 @@ class AutoReviewStore:
         pool.load(open_workstations)
         here: dict[str, bool] = {}
         barred: set[str] = set()
+        waiting: list[str] = []
         for work_id, request_id, close, model, prompt, platform, owner, repo, author, mine in calls:
             repository = f"{owner}/{repo}" if platform == "github" else ""
             if not request_id:
@@ -2266,11 +2276,24 @@ class AutoReviewStore:
                 if not pool.personal:
                     here[work_id] = False
             else:
-                choice = pool.place(
-                    request_id, repository, author or "", prompt_models(prompt or "", model)
-                )
-                if choice is not None and choice.box.id == pool.workstation_id:
+                models = prompt_models(prompt or "", model)
+                choice = pool.place(request_id, repository, author or "", models)
+                if choice is None:
+                    if pool.waits_for_room(request_id, models):
+                        waiting.append(work_id)
+                elif choice.box.id == pool.workstation_id:
                     here[work_id] = True
+        if waiting:
+            # The dedicated pool is up and only room is missing, so the wait is
+            # no outage. Without these polls the call times out as before.
+            with self._cursor() as cur:
+                cur.execute(
+                    "UPDATE auto_review_work SET deadline_at = ? + timeout_seconds "  # noqa: S608
+                    "WHERE state = 'pending' AND claim_owner = '' AND id IN ("
+                    + ",".join("?" for _ in waiting)
+                    + ")",
+                    (current, *waiting),
+                )
         if barred:
             # This box may no longer run these reviews, so another one gets them.
             with self._cursor() as cur:

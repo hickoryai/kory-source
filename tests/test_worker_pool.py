@@ -5,7 +5,9 @@ Every workstation, account and number here is synthetic.
 
 from __future__ import annotations
 
+import asyncio
 import threading
+import time
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -13,11 +15,13 @@ from types import SimpleNamespace
 import pytest
 
 import mira.auto_review.store as store_module
+from mira.auto_review import runner
 from mira.auto_review.reviewer_routing import prompt_models
 from mira.auto_review.routes import router as review_router
 from mira.auto_review.store import MAX_INTERRUPTIONS, AutoReviewStore
 from mira.dashboard.auth import ASSOCIATION_HEADER
 from mira.dashboard.db import AppDatabase
+from mira.llm.kory import RouterTransportError
 from mira.registry import worker_pool as pool
 from mira.registry import workstation_pool as wp
 from mira.registry.agent_network import AgentNetwork
@@ -666,3 +670,115 @@ def test_two_boxes_racing_for_one_review_make_one_claim(kind, sure, tmp_path, mo
         for db in apps:
             if db._pg_conn is not None:
                 db._pg_conn.close()
+
+
+# ── waiting for room ────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def waiting(fleet, monkeypatch):
+    """Run one real seat call on the test clock while ``step`` plays the boxes."""
+    monkeypatch.setattr(runner, "time", SimpleNamespace(time=fleet.clock, monotonic=time.monotonic))
+    monkeypatch.setattr(runner, "WORK_POLL_SECONDS", 0.01)
+    review, first = queue_review(fleet.store)
+    fleet.store.expire_work(first)
+    body = {"prompt": LINE, "model": "", "timeout_seconds": 1800}
+
+    def run(step, *, budget=20.0):
+        async def main():
+            async with runner.ReviewBudget(budget):
+                seat = asyncio.create_task(
+                    runner.seat_transport(fleet.store, review)({"body": body})
+                )
+                try:
+                    while not await asyncio.to_thread(call_of):
+                        await asyncio.sleep(0.01)
+                    await step(call_of()[0], seat)
+                    return await seat
+                finally:
+                    seat.cancel()
+
+        def call_of():
+            return [w.id for w in fleet.store.work_for_request(review) if w.id != first]
+
+        return asyncio.run(main())
+
+    return SimpleNamespace(run=run, review=review)
+
+
+@pytest.mark.parametrize("winner", ["dee", "ann"])
+def test_a_review_waits_until_a_box_has_room(fleet, waiting, winner):
+    boxes = {name: join(fleet.net, name, used=100) for name in ("dee", "ann")}
+    fleet.dedicate(boxes["dee"])
+
+    async def step(work, seat):
+        begun = asyncio.get_running_loop().time()
+        # 9000 seconds is five timeouts, and the wait outlasts the review's limit.
+        for _ in range(9):
+            fleet.clock.now += 1000
+            for name in boxes:
+                boxes[name] = read(fleet.net, boxes[name], 100)
+                assert await asyncio.to_thread(fleet.poll, boxes[name]) is None
+            await asyncio.sleep(0.1)
+            assert not seat.done()
+        assert asyncio.get_running_loop().time() - begun > 0.6
+        fleet.clock.now += 20
+        boxes[winner] = read(fleet.net, boxes[winner], 0)
+        offer = await asyncio.to_thread(fleet.poll, boxes[winner])
+        assert offer["work_id"] == work
+        assert fleet.store.get_work(work).deadline_at == fleet.clock.now + 1800
+        # Once claimed, polling does not move it again.
+        fleet.clock.now += 20
+        await asyncio.to_thread(fleet.poll, boxes[winner], exclude=[work])
+        assert fleet.store.get_work(work).deadline_at == fleet.clock.now - 20 + 1800
+        answer = await asyncio.to_thread(fleet.post, boxes[winner], work, ANSWER)
+        assert answer.status_code == 200
+
+    assert waiting.run(step, budget=0.6)["text"] == "done"
+    row = fleet.store.get(waiting.review)
+    assert (row.state, row.seat_retry_count, row.interrupt_count) == ("running", 0, 0)
+
+
+@pytest.mark.parametrize("polls", ["nobody", "personal", "full-machine"])
+def test_a_call_still_times_out_when_the_dedicated_pool_is_down(fleet, waiting, polls):
+    dee = join(fleet.net, "dee", used=0)
+    ann = join(fleet.net, "ann", used=100)
+    fleet.dedicate(dee)
+
+    async def step(work, seat):
+        nonlocal dee, ann
+        for _ in range(3):
+            fleet.clock.now += 601
+            if polls == "personal":
+                ann = read(fleet.net, ann, 100)
+                assert await asyncio.to_thread(fleet.poll, ann) is None
+            elif polls == "full-machine":
+                dee = read(fleet.net, dee, 0)
+                assert await asyncio.to_thread(fleet.poll, dee, new_reviews=False) is None
+
+    with pytest.raises(RouterTransportError) as failed:
+        waiting.run(step)
+    assert failed.value.kind == "timeout"
+
+
+def test_the_review_limit_still_runs_while_nobody_polls(waiting):
+    async def step(work, seat):
+        await seat
+
+    with pytest.raises(TimeoutError):
+        waiting.run(step, budget=0.3)
+
+
+def test_a_call_a_lost_box_had_keeps_its_deadline(fleet):
+    dee, ann = join(fleet.net, "dee", used=100), join(fleet.net, "ann", used=0)
+    fleet.dedicate(dee)
+    _, work = queue_review(fleet.store)
+    due = fleet.store.get_work(work).deadline_at
+    assert fleet.poll(ann)["work_id"] == work
+    fleet.clock.now += 60
+    read(fleet.net, dee, 100)
+    assert fleet.poll(dee) is None
+    assert fleet.store.get_work(work).deadline_at == due
+    read(fleet.net, dee, 0)
+    assert fleet.poll(dee)["work_id"] == work
+    assert fleet.store.get_work(work).deadline_at == due

@@ -55,9 +55,16 @@ A review's workstation is chosen at its first call. Later calls stay there while
 it keeps polling. Only a workstation that asked for a new review in the last 30
 seconds is a candidate, so nothing waits for a silent or full machine.
 
-A waiting call keeps its own deadline, 30 minutes from when it was queued. If no
-workstation gets room by then, the call fails as a timeout, and the review is
-retried as after any other outage.
+A review waits as long as it takes for a workstation to get room. While a dedicated
+workstation keeps polling and only room is missing, the wait uses none of the
+call's 30 minutes, the review's retries or its 3-hour limit. The call gets its
+full time when a workstation claims it.
+
+If no dedicated worker polls, the pool is down: the call times out 30 minutes
+after the last such poll, and the review is retried as after any other outage. A
+personal workstation that polls does not change that. A wait for a place on a
+[machine that is full](review-pipeline.md#how-many-review-calls-run-at-once)
+still counts toward the 30 minutes.
 
 If the registry database cannot be read, the shared-token workers take the
 oldest call, as they do without the pool.
