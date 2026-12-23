@@ -35,6 +35,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   turns off and Settings prompts the admin to enter the key again. Startup
   can import an existing local key file. Deployments that used ephemeral
   storage need an admin to enter their key once after the upgrade.
+- **One oversized model call no longer blocks the review queue.** A call over
+  8 MiB, the relay's request limit, fails at once with `prompt_too_large` and
+  the next call is handed out. A decision check lookup over
+  `MIRA_MCP_MAX_RESPONSE_BYTES` (default 1,000,000 bytes) now returns an error
+  that asks for a narrower query, and does not count as evidence. The log names
+  each lookup's tool and size. A timed-out model call reports how long it
+  waited, not the configured limit.
 - **The decision check asks again when a seat replies with no usable answer.**
   One reply of plain narration, or one lookup with a wrong argument, used to
   end the whole check, and a gate review then could not post. Kory Source now

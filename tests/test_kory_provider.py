@@ -252,6 +252,35 @@ async def test_timeout_and_model_mismatch_are_not_retried():
     assert calls["n"] == 1
 
 
+async def test_timeout_message_reports_the_real_wait(monkeypatch):
+    clock = {"now": 100.0}
+    monkeypatch.setattr("mira.llm.kory._monotonic", lambda: clock["now"])
+
+    async def timeout(_request):
+        clock["now"] += 1800.4
+        raise RouterTransportError("timed out", kind="timeout")
+
+    provider = _provider(timeout)
+    assert provider.config.kory_timeout_seconds != 1800
+    with pytest.raises(NonRetriableLLMError, match="timed out after 1800s"):
+        await provider.complete([{"role": "user", "content": "review"}], json_mode=False)
+
+
+async def test_an_oversized_prompt_is_not_retried():
+    calls = {"n": 0}
+
+    async def refuse(_request):
+        calls["n"] += 1
+        raise RouterTransportError("too large", kind="prompt_too_large")
+
+    provider = _provider(refuse)
+    with pytest.raises(NonRetriableLLMError) as raised:
+        await provider.complete([{"role": "user", "content": "review"}], json_mode=False)
+    assert raised.value.code == "kory_prompt_too_large"
+    assert "size limit" in str(raised.value)
+    assert calls["n"] == 1
+
+
 async def test_complete_agentic_without_tools_does_not_call_the_relay():
     async def transport(_request):
         raise AssertionError("relay called")

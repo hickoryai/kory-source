@@ -1289,6 +1289,53 @@ async def test_invalid_tool_arguments_allow_a_retry(frozen_registry_evidence: As
     assert not reads.failure
 
 
+@pytest.mark.parametrize(
+    ("tool", "flag"),
+    [("get_context", "context_read"), ("explain_pr_decisions", "explanation_checked")],
+)
+async def test_an_oversized_answer_is_refused_and_is_not_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    frozen_registry_evidence: AsyncMock,
+    tool: str,
+    flag: str,
+) -> None:
+    registry = _registry()
+    padding = "é" * 1_000  # 2,000 bytes
+    registry.context_for_paths.return_value = {"items": [padding]}
+    frozen_registry_evidence.return_value = {
+        **frozen_registry_evidence.return_value,
+        "findings": [padding],
+    }
+    reads = _DecisionReads(registry, _snapshot(), frozen_base=BASE)
+    caplog.set_level("INFO", logger="mira.registry.review_decisions")
+
+    monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", "1500")
+    answer = json.loads(await reads.execute(tool, {}))
+    assert "Narrow the query" in answer["error"]
+    assert not getattr(reads, flag)
+    assert not reads.failure
+    assert f"decision check read refused tool={tool}" in caplog.text
+
+    # The same read counts once its answer fits.
+    monkeypatch.delenv("MIRA_MCP_MAX_RESPONSE_BYTES")
+    assert "error" not in json.loads(await reads.execute(tool, {}))
+    assert getattr(reads, flag)
+
+
+async def test_a_check_whose_evidence_was_refused_stays_unchecked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = _registry()
+    registry.context_for_paths.return_value = {"items": ["x" * 20_000]}
+    _patch_registry(monkeypatch, registry)
+    monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", "10000")
+    seat = _Seat([_lookups(), _submit(review([]))])
+    result, _reader = await _run({}, seat)
+    _assert_unchecked(result, seat, "missing_registry_evidence", called=True)
+    assert result.required_check_incomplete
+
+
 async def test_explain_without_a_head_returns_only_an_error(
     frozen_registry_evidence: AsyncMock,
 ) -> None:
