@@ -711,7 +711,9 @@ async def test_a_citation_correction_keeps_the_sentences_already_accepted(tree):
     page = finish_scope(tree, job, [*compared, flag(scope), respond(item, {first: whole[first]})])
     [returned] = page["pending_work"]
     assert f"{second}: it needs" in returned["fault"] and f"{first}:" not in returned["fault"]
-    answer = respond(item, {second: whole[second]})
+    # A faulty repeat of an accepted sentence does not reopen it.
+    inexact = {ids[0]: {"requirement": True, "clause": "Not in the sentence."}}
+    answer = respond(item, {first: inexact, second: whole[second]})
     check = finish_scope(tree, job, [answer])["decision_check"]
     assert (check["status"], check["reasons"]) == ("ran", [])
     assert [row["decision_id"] for row in check["agent_requirements"]] == ids

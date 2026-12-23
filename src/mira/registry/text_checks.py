@@ -462,7 +462,10 @@ def _citations(raw: str, before: dict, *, batch: dict[str, dict]) -> dict:
         for key in batch.keys() & answer.keys():
             found = agent_requirements.verdict(json.dumps({key: answer[key]}), {key: batch[key]})
             if not found["complete"]:
-                found["cited"] = found["cited"] or sentences.get(key, {}).get("cited", [])
+                earlier = sentences.get(key, {})
+                if earlier.get("complete"):
+                    continue
+                found["cited"] = found["cited"] or earlier.get("cited", [])
             sentences[key] = found
         problems = [
             f"{key}: it needs an object with exactly its record IDs, and each clause must be an "
