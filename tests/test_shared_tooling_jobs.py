@@ -305,6 +305,21 @@ def test_a_link_where_a_file_is_read_is_never_followed(tmp_path, path):
         stj.source_version(reader, SOURCE)
 
 
+def test_a_listed_path_below_a_copied_link_is_never_read(tmp_path):
+    (tmp_path / "secret").write_text("outside")
+    listing = ".agents/hooks/kory-source/files.json"
+    listed = json.loads(originals()[listing])
+    listed["copy"] += ["outside", "outside/secret"]
+    reader = Reader()
+    reader.repos[SOURCE] = {
+        **originals(),
+        listing: json.dumps(listed),
+        "outside": Link(str(tmp_path)),
+    }
+    with pytest.raises(RulesReadError, match="incomplete"):
+        stj.source_version(reader, SOURCE)
+
+
 # ── the trigger ────────────────────────────────────────────────────────
 
 
@@ -700,6 +715,30 @@ def test_nothing_changed_and_not_current_is_stalled_until_it_is(world):
     world.net.clock.now += stj.RECHECK_SECONDS
     world.service.reconcile()
     assert world.assignment(job)["status"] == "held"
+
+
+def test_an_ordinary_stall_clears_when_the_same_state_is_reported_again(world):
+    [job] = world.push()
+    claim = world.begin(job)
+    world.report(claim, "working")
+    world.service._update(world.assignment(job), status="stalled", stall_reason="No progress")
+    assert world.report(claim, "working", sequence=2)["status"] == "started"
+    assert world.assignment(job)["stall_reason"] == ""
+
+
+def test_a_settle_that_cannot_read_the_repository_backs_off(world):
+    [job] = world.push()
+    claim = world.begin(job)
+    world.report(claim, "stopped")
+    world.reader.broken.add(REPO)
+    world.reader.reads.clear()
+    world.service.reconcile()
+    world.service.reconcile()
+    assert world.reader.reads == [REPO]
+    assert world.assignment(job)["status"] == "started"
+    world.net.clock.now += stj.RECHECK_SECONDS
+    world.service.reconcile()
+    assert world.reader.reads == [REPO, REPO]
 
 
 def test_an_open_pull_request_is_never_settled_as_unchanged(world):

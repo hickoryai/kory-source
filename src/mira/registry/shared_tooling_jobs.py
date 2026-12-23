@@ -116,6 +116,9 @@ def source_version(reader: Reader, repository: str) -> str:
             return ""
         try:
             copy, merged = state.shared_files(root)
+            # A missing path could otherwise be read through a copied link above it.
+            if any(path not in tree for path in [*copy, *merged]):
+                raise ValueError("a listed file is missing")
             for path in merged:
                 fetch(path)
             for path in copy:
@@ -125,10 +128,8 @@ def source_version(reader: Reader, repository: str) -> str:
                 path: (kind, state.owned(kind, (root / path).read_bytes().decode()))
                 for path, kind in merged.items()
             }
-            if any(value is None for _, value in entries.values()) or any(
-                state.file_digest(root / path) is None for path in copy
-            ):
-                raise ValueError("a listed file is missing")
+            if any(value is None for _, value in entries.values()):
+                raise ValueError("a listed entry is missing")
             return state.source_digest(root, copy, entries)
         except (OSError, ValueError) as exc:
             raise RulesReadError(f"the shared files are incomplete ({type(exc).__name__})") from exc

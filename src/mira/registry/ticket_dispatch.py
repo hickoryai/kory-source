@@ -909,7 +909,7 @@ class TicketDispatch:
             elif (
                 row["status"] == "stalled"
                 and state not in ACTIONABLE
-                and state != row["progress_state"]
+                and not (row["stall_reason"] == NOTHING_CHANGED and state == row["progress_state"])
             ):
                 changes.update(status="started", stall_reason="")
             return self.view(self._update(row, **changes))
@@ -960,9 +960,14 @@ class TicketDispatch:
         if not job or self.net.clock() - job["checked_at"] < RECHECK_SECONDS:
             return False
         ticket = {"identifier": row["ticket"], "url": row["ticket_url"], "pr": ""}
-        if self.evidence.existing_pr(row["repository"], ticket):
-            return False
-        finished = self.jobs.finished_state(job)
+        try:
+            if self.evidence.existing_pr(row["repository"], ticket):
+                return False
+            finished = self.jobs.finished_state(job)
+        except EvidenceUnavailable:
+            with self.net._locked():
+                self.jobs.update(job, checked_at=self.net.clock())
+            raise
         with self.net._locked():
             current = self._get(row["id"])
             fields = ("status", "session_id", "progress", "progress_state", "pr_number")
