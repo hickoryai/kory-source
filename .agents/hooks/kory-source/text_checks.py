@@ -555,10 +555,15 @@ def _sent(run: Run, name: str, value: str) -> str:
     return run.stdin_text() if value == "@-" else run.file(value[1:])
 
 
+def _several(run: Run) -> bool:
+    """Whether one ``curl`` makes separate requests: ``--next``, or ``-:`` for short."""
+    return any(re.fullmatch(r"--next|-\w*:", word) for word in run.words)
+
+
 def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[tuple[str, str]]:
     """What ``curl`` files when only the shell knows its URL: nothing, unless its body could."""
     why = "its URL is built by the shell"
-    split = "--next" in run.words or any(name == "--json" for name, _ in data)
+    split = _several(run) or any(name == "--json" for name, _ in data)
     if config or len(data) > 1 and split:
         raise Unreadable(why)
     # curl joins several values with "&". An encoded one is never JSON.
@@ -580,12 +585,13 @@ def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[tuple[s
 
 
 def _config_sends(run: Run, path: str) -> bool:
-    """Whether a config file of ``curl`` adds a request or a body, as far as it can be read."""
+    """Whether a config file of ``curl`` adds a request, a body or another config file."""
     try:
         text = run.file(path)
-    except Unreadable:
-        return False
-    return bool(re.search(r"^\s*-*(?:url|next|json|data|expand)|https?://", text, re.M))
+    except Unreadable as exc:
+        raise Unreadable(f"its config file can add a request, and {exc}") from None
+    adds = r"^\s*(?:-*(?:url|next|json|data|expand|config)|-\w*[K:])|https?://"
+    return bool(re.search(adds, text, re.M))
 
 
 def _curl(run: Run) -> list[tuple[str, str]]:
@@ -625,7 +631,7 @@ def _curl(run: Run) -> list[tuple[str, str]]:
                     break
         else:
             urls.append(arg)
-    later = configs and "--next" in run.words
+    later = configs and _several(run)
     if config and not urls or later or any(_config_sends(run, path) for path in configs):
         raise Unreadable("its URL or body is in a config file")
     found = [_route(url) for url in urls]

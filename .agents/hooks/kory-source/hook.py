@@ -28,7 +28,9 @@ _FILES = re.compile(
 )
 # A request whose URL or body only the shell or curl knows.
 _SENDS = re.compile(
-    r"\bcurl\b(?=.*[$`]).*\s(?:-\w*[dKFT]|--(?:data|json|config|form|upload|expand|next))", re.S
+    r"\bcurl\b(?:(?=.*[$`]).*\s(?:-\w*[dFT]|--(?:data|json|form|upload|expand|next))"
+    r"|.*\s(?:-\w*K|--config))",
+    re.S,
 )
 _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
 

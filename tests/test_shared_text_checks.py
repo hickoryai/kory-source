@@ -675,6 +675,7 @@ TWO = "http://h/api/agent/ticket http://h/api/agent/tickets"
         f"curl http://h/a -d '{{}}' --next http://h/api/agent/tickets -d '{INLINE}'",
         f"curl http://h/api/agent/tickets -d '{INLINE}' --next http://h/a",
         "curl http://h/a --next -K request.cfg",
+        "curl http://h/a -: -K request.cfg",
         """curl http://h/api/agent/tickets --expand-json '{"title": "T"}'""",
         """curl http://h/api/agent/tickets --expand-data '{"title": "T"}'""",
         f"curl --variable u=x --expand-url '{{{{u}}}}' -d '{INLINE}'",
@@ -707,13 +708,28 @@ def test_each_request_is_read_with_its_own_url_and_folder(claude, command):
         "((cd checked)); {send}",
         "{{ true || cd checked; }}; {send}",
         "cd checked; cd -; {send}",
+        "pushd checked; popd; {send}",
+        "pushd checked; pushd; {send}",
+        "pushd checked; pushd +1; {send}",
+        "cd checked && {{ true; true; }} & {send}",
+        "cd checked && {{ true; (true); true; }} & {send}",
+        "cd checked && {{ true; echo $(true); true; }} & {send}",
+        "cd checked && if true; then true; fi & {send}",
         'curl http://h/a -d x --next "$URL" -d \'' + INLINE + "'",
+        'curl http://h/a -d x -: "$URL" -d \'' + INLINE + "'",
+        'curl http://h/a -d x -s: "$URL" -d \'' + INLINE + "'",
         "curl http://h/a -K send.cfg",
+        "curl http://h/a -K more.cfg",
+        "curl http://h/a -K none.cfg",
+        'curl http://h/a -K "$CFG"',
+        "printf 'next' > auth.cfg; curl http://h/a -K auth.cfg",
     ],
 )
 def test_a_folder_or_request_that_is_not_certain_is_refused(claude, moves):
     (claude.root / "request.json").write_text(INLINE)
     (claude.root / "send.cfg").write_text("next\nurl = http://h/api/agent/tickets\n")
+    (claude.root / "more.cfg").write_text('config = "send.cfg"\n')
+    (claude.root / "auth.cfg").write_text('header = "X-Key: 1"\n')
     (claude.root / "checked").mkdir()
     (claude.root / "checked/request.json").write_text(json.dumps({"title": TITLE, "body": BODY}))
     claude.check(TICKET)
@@ -742,6 +758,9 @@ def test_a_folder_that_is_certain_is_followed(claude):
         "cd checked\n{}",
         "(cd checked && {})",
         "true && cd checked && {}",
+        "pushd checked; {}",
+        "cd checked && {{ true; true; }}; {}",
+        "cd checked; {{ true; true; }} & {}",
     ):
         assert claude.denied(claude.shell(moves.format(send))) is None, moves
 
@@ -775,6 +794,8 @@ def test_a_broken_check_also_refuses_a_filing_in_an_unusual_form(claude):
     (claude.root / HOOK).with_name("text_checks.py").write_text("not python\n")
     for url in ('"http://h/api/agent/""tickets"', "http://h/api/agent/%74ickets", '"$URL"'):
         assert claude.denied(claude.shell(f"curl {url} -d '{INLINE}'")), url
+    for command in ("curl -K send.cfg", "curl -sK send.cfg", "curl --config send.cfg"):
+        assert claude.denied(claude.shell(command)), command
     for command in ("ls -la", "curl -s http://h/x", "python3 -c 'print(1)'", "git status"):
         assert claude.denied(claude.shell(command)) is None, command
 

@@ -42,6 +42,7 @@ class Command:
         self.before = self.after = self.outer = ""
         self.group: tuple[int, ...] = ()
         self.in_block = False  # In an if, a loop, a case, a function or braces.
+        self.depth = 0  # How many such blocks the operator before it is in.
 
 
 class _Reader:
@@ -80,6 +81,7 @@ class _Reader:
         self.now = Command()
         # A line may break after an operator, which still joins the two commands.
         self.now.before = last.before if empty and operator == "\n" else operator
+        self.now.depth = last.depth if empty and operator == "\n" else self.blocks
         self.now.outer = last.outer if empty else ""
         if operator == "(":
             self.group = self.enter()
@@ -121,6 +123,7 @@ class _Reader:
             commands, group = parse(inner, self.names), self.enter()
             for command in commands:
                 command.outer = command.outer if command.group else self.now.before
+                command.depth += self.now.depth
                 command.group = (*group, *command.group)
             self.done += commands
             return UNKNOWN
@@ -319,7 +322,8 @@ def scripts(text: str, depth: int = 0) -> list[str]:
 # These change no file, so a file read after them is the one on disk now.
 _READERS = {
     *("cd", "pushd", "echo", "printf", "export", "set", "test", "[", "true", ":", "cat", "jq"),
-    *("ls", "head", "tail", "wc", "sleep", "pwd", "date", "grep", "linear"),
+    *("ls", "head", "tail", "wc", "sleep", "pwd", "date", "grep", "linear", "popd"),
+    *_CLOSES,
 }
 
 
@@ -362,31 +366,35 @@ class _Folders:
         # By subshell: its folder, whether this list of commands moved, and whether it might not.
         self.known: dict[tuple[int, ...], tuple[str, bool, bool]] = {(): (cwd, False, False)}
 
-    def _step(self, group: tuple[int, ...], operator: str) -> None:
+    def _step(self, group: tuple[int, ...], operator: str, depth: int) -> None:
         """Take the operator before a command into account."""
         folder, moved, maybe = self.known[group]
         if operator not in ("&&", "|", "|&"):
             # Another list starts. "a && cd b" may not have moved, and "cd b && c &" did not.
             folder = UNKNOWN if maybe or moved and operator == "&" else folder
-            moved = moved and operator == "||"
+            # Inside a block, the list around the block goes on.
+            moved = moved and (operator == "||" or depth > 0)
             maybe = False
         self.known[group] = (folder, moved, maybe)
 
     def enter(self, command: Command) -> str:
         group = command.group
         if group in self.known:
-            self._step(group, command.before)
+            self._step(group, command.before, command.depth)
         else:
             around = next(
                 group[:size] for size in range(len(group), -1, -1) if group[:size] in self.known
             )
-            self._step(around, command.outer)
+            self._step(around, command.outer, command.depth)
             self.known[group] = (self.known[around][0], False, False)
         return self.known[group][0]
 
     def move(self, command: Command, words: list[str]) -> None:
         folder = self.known[command.group][0]
-        to = UNKNOWN if "-" in words[1:] else (_plain(words[1:]) or [os.path.expanduser("~")])[0]
+        name, to = os.path.basename(words[0]), "".join(_plain(words[1:])[:1])
+        if name == "popd" or name == "pushd" and (not to or to[0] == "+" or "-n" in words):
+            to = UNKNOWN  # The shell's own list of folders decides.
+        to = UNKNOWN if "-" in words[1:] else to or os.path.expanduser("~")
         pipe = ("|", "|&")
         if command.in_block or command.before in ("||", *pipe) or command.after in ("&", *pipe):
             to = UNKNOWN
@@ -408,7 +416,7 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
         if not words:
             continue
         name = os.path.basename(words[0])
-        if name in ("cd", "pushd"):
+        if name in ("cd", "pushd", "popd"):
             folders.move(command, words)
         elif name in SHELLS | {"eval"} and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
