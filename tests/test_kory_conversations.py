@@ -321,7 +321,7 @@ async def test_a_kept_turn_on_a_reopened_session_is_discarded_and_resent_whole()
     assert "THE-DIFF" not in lost["prompt"]
     assert resent["conversation_id"] != first["conversation_id"]
     assert "THE-DIFF" in resent["prompt"] and "RESULT-1" in resent["prompt"]
-    assert first["conversation_id"] in relay.closes
+    assert relay.closes == [first["conversation_id"], resent["conversation_id"]]
     entries = [(e["state"], e.get("conversation"), e.get("session")) for e in provider.call_log]
     assert entries == [
         ("ok", "new", None),
@@ -330,29 +330,241 @@ async def test_a_kept_turn_on_a_reopened_session_is_discarded_and_resent_whole()
     ]
 
 
-async def test_lost_context_reopens_only_once():
+async def test_after_a_second_loss_every_later_step_sends_the_whole_transcript_unkept():
     relay = _Relay(
         [
             _batch(_call("read_file", path="a.py")),
+            _batch(_call("read_file", path="b.py")),  # lost: discarded
+            _batch(_call("read_file", path="b.py")),  # the one kept reopen
+            _batch(_call("read_file", path="c.py")),  # lost again: discarded
+            _batch(_call("read_file", path="c.py")),
+            _batch(_call("read_file", path="d.py")),
             _call("submit_review", **_REVIEW),
+        ]
+    )
+    relay.forget_before = {2, 4}
+    provider = _provider(relay)
+    executor = _Executor()
+    assert json.loads(await _loop(provider, executor=executor)) == _REVIEW
+    assert len(executor.calls) == 4  # the discarded replies' lookups never ran
+    first, _lost, reopened, _lost_again, *unkept = relay.prompts
+    assert len(unkept) == 3 and all("conversation_id" not in p for p in unkept)
+    for count, body in enumerate(unkept, 2):
+        assert "SYSTEM-RULES" in body["prompt"] and "THE-DIFF" in body["prompt"]
+        assert all(f"RESULT-{n}" in body["prompt"] for n in range(1, count + 1))
+    # Two kept sessions in total, each closed once.
+    assert relay.closes == [first["conversation_id"], reopened["conversation_id"]]
+    assert [(e.get("conversation"), e.get("session")) for e in provider.call_log] == [
+        ("new", None),
+        ("kept", "reopened_lost"),
+        ("new", None),
+        ("kept", "reopened_lost"),
+        *[(None, "unkept_after_loss")] * 3,
+    ]
+    assert provider._conversations == []
+
+
+@pytest.mark.parametrize(
+    ("limit", "finishes"),
+    [
+        pytest.param(250_000, True, id="replay-fits-once"),
+        pytest.param(140_000, False, id="replay-never-fits"),
+    ],
+)
+async def test_one_loss_resends_a_large_transcript_only_once(limit, finishes):
+    """The whole transcript fits at the loss but not after the next answers."""
+
+    class _LargeAnswers(_Executor):
+        async def execute(self, name: str, args: dict) -> str:
+            return await super().execute(name, args) + "x" * 100_000
+
+    relay = _Relay(
+        [
+            _batch(_call("read_file", path="a.py")),
+            _batch(_call("read_file", path="b.py")),  # lost: discarded
+            _batch(_call("read_file", path="b.py")),
+            _batch(_call("read_file", path="c.py")),
             _call("submit_review", **_REVIEW),
         ]
     )
     relay.forget_before = {2}
+    refused = []
+
+    async def limited(request):
+        size = len(request["body"].get("prompt", ""))
+        if size > limit:
+            refused.append(size)
+            raise RouterTransportError(
+                "too large", kind="prompt_too_large", body={"state": "prompt_too_large"}
+            )
+        return await relay(request)
+
     provider = _provider(relay)
+    provider._transport = provider._base_transport = limited
+    messages = [*_SYSTEM, {"role": "user", "content": "y" * 60_000}]
+    reply = await _loop(provider, messages, _LargeAnswers())
+    assert provider._conversations == []
+    if finishes:
+        assert json.loads(reply) == _REVIEW and refused == []
+        # Together the answers are larger than one request may be.
+        assert sum(len(p["prompt"]) for p in relay.prompts[2:]) > limit
+    else:
+        assert reply == "" and len(refused) == 1  # refused once, no other reopen
+        assert provider.call_log[-1]["state"] == "prompt_too_large"
+        assert len(relay.prompts) == 2
 
-    original = relay.__call__
 
-    async def reopened_reports_kept(request):
-        payload = await original(request)
-        if len(relay.prompts) == 3 and "conversation" in payload:
-            payload["conversation"]["opened"] = False  # a fresh id that claims to be kept
+async def test_a_loss_after_a_busy_reopen_also_finishes_unkept():
+    busy = RouterTransportError("busy", kind="seat_exhausted", body={"state": "seat_exhausted"})
+    relay = _Relay(
+        [
+            _batch(_call("read_file", path="a.py")),
+            busy,
+            _batch(_call("read_file", path="b.py")),  # the one kept reopen
+            _call("submit_review", **_REVIEW),  # lost: discarded
+            _call("submit_review", comments=[], summary="whole"),
+        ]
+    )
+    relay.forget_before = {4}
+    provider = _provider(relay)
+    assert json.loads(await _loop(provider))["summary"] == "whole"
+    assert "conversation_id" not in relay.prompts[4]
+    assert provider._conversations == []
+
+
+async def test_a_second_busy_failure_still_raises():
+    busy = RouterTransportError("busy", kind="seat_exhausted", body={"state": "seat_exhausted"})
+    relay = _Relay(
+        [
+            _batch(_call("read_file", path="a.py")),
+            busy,
+            _batch(_call("read_file", path="b.py")),
+            busy,
+        ]
+    )
+    provider = _provider(relay)
+    assert await _loop(provider) == ""
+    assert len(relay.prompts) == 4
+    assert provider._conversations == []
+
+
+async def test_an_unkept_step_has_bounded_retries():
+    busy = RouterTransportError("busy", kind="seat_exhausted", body={"state": "seat_exhausted"})
+    relay = _Relay(
+        [
+            *[_batch(_call("read_file", path="a.py"))] * 3,
+            _call("submit_review", **_REVIEW),  # the reopened session is lost too
+            *[busy] * 3,
+        ]
+    )
+    relay.forget_before = {2, 4}
+    provider = _provider(relay)  # kory_max_retries=2
+    assert await _loop(provider) == ""
+    assert len(relay.prompts) == 7
+    last = provider.call_log[-1]
+    assert (last["state"], last["attempts"]) == ("seat_exhausted", 3)
+    assert last["session"] == "unkept_after_loss"
+    assert provider._conversations == []
+
+
+@pytest.mark.parametrize("later_step", [False, True])
+async def test_a_failed_unkept_step_forgets_the_transcript(later_step):
+    from mira.exceptions import LLMError
+    from mira.llm.agentic_tools import AGENTIC_TOOLS
+
+    timeout = RouterTransportError("timed out", kind="timeout", body={"state": "timeout"})
+    lookup = _batch(_call("read_file", path="a.py"))
+    relay = _Relay([*[lookup] * (5 if later_step else 4), timeout])
+    relay.forget_before = {2, 4}
+    provider = _provider(relay)
+    messages = [dict(m) for m in _SYSTEM]
+    for _ in range(3 if later_step else 2):
+        await provider.complete_agentic(messages, list(AGENTIC_TOOLS))
+        messages.append({"role": "user", "content": "RESULT"})
+    # Called directly: no loop closes the transcript afterwards.
+    with pytest.raises(LLMError):
+        await provider.complete_agentic(messages, list(AGENTIC_TOOLS))
+    assert provider._conversations == []
+    assert relay.closes == [relay.prompts[n]["conversation_id"] for n in (0, 2)]
+
+
+async def test_an_unkept_decision_pass_still_asks_again_after_a_rejected_reply():
+    from mira.llm.agentic_tools import AGENTIC_TOOLS
+
+    submit = {
+        "type": "function",
+        "function": {"name": "submit_decisions", "parameters": {"type": "object"}},
+    }
+    relay = _Relay(
+        [
+            _batch(_call("read_file", path="a.py")),
+            _call("submit_decisions"),  # lost: discarded
+            _batch(_call("read_file", path="b.py")),  # the one kept reopen
+            _call("submit_decisions"),  # lost again: discarded
+            "I will look at the decisions next.",
+            _call("submit_decisions"),
+        ]
+    )
+    relay.forget_before = {2, 4}
+    provider = _provider(relay)
+    messages = [dict(m) for m in _SYSTEM]
+    tools = [*AGENTIC_TOOLS, submit]
+    for result in ("RESULT-1", "RESULT-2"):
+        step = await provider.complete_agentic(messages, tools)
+        messages += [
+            {"role": "assistant", "content": "", "tool_calls": step["tool_calls"]},
+            {"role": "tool", "tool_call_id": step["tool_calls"][0]["id"], "content": result},
+        ]
+    step = await provider.complete_agentic(messages, tools)
+    assert step["tool_calls"] == [] and "was rejected" in step["rejected"]
+    messages.append({"role": "user", "content": step["rejected"]})
+    step = await provider.complete_agentic(messages, tools)
+    assert [c["function"]["name"] for c in step["tool_calls"]] == ["submit_decisions"]
+    again = relay.prompts[5]
+    assert "conversation_id" not in again
+    assert "THE-DIFF" in again["prompt"] and "RESULT-1" in again["prompt"]
+    assert "RESULT-2" in again["prompt"]
+    assert "was rejected" in again["prompt"]
+    assert provider._conversations == []
+
+
+async def test_an_unkept_step_from_another_model_is_refused():
+    relay = _Relay(
+        [*[_batch(_call("read_file", path="a.py"))] * 3, _call("submit_review", **_REVIEW)]
+    )
+    relay.forget_before = {2, 4}
+
+    async def transport(request):
+        if request["body"].get("close") or len(relay.prompts) < 4:
+            return await relay(request)
+        relay.prompts.append(request["body"])
+        return {"text": _call("submit_review", **_REVIEW), "actual_model": "claude@y/fable"}
+
+    config = LLMConfig(provider="kory", model="grok@x/grok-4.7", kory_conversations=True)
+    provider = KoryProvider(
+        config, transport=transport, sleep=_no_sleep, relay=False, allow_model_fallback=True
+    )
+    assert await _loop(provider) == ""
+    # A transcript that began on the pinned model never asks for a substitute.
+    assert "allow_model_fallback" not in relay.prompts[4]
+    assert provider.call_log[-1]["state"] == "model_mismatch"
+    assert len(relay.prompts) == 5
+
+
+async def test_a_new_session_that_claims_to_be_kept_fails():
+    relay = _Relay([_call("submit_review", **_REVIEW)])
+
+    async def claims_kept(request):
+        payload = await relay(request)
+        if "conversation" in payload:
+            payload["conversation"]["opened"] = False
         return payload
 
-    provider._transport = reopened_reports_kept
+    provider = _provider(relay)
+    provider._transport = provider._base_transport = claims_kept
     assert await _loop(provider) == ""
-    assert len(relay.prompts) == 3
-    assert [e["state"] for e in provider.call_log] == ["ok", "lost_context", "lost_context"]
+    assert [e["state"] for e in provider.call_log] == ["lost_context"]
+    assert len(relay.prompts) == 1
     assert provider._conversations == []
 
 
@@ -395,26 +607,3 @@ async def test_check_conversation_needs_opened_then_kept():
         await provider.check_conversation("ping")
     assert getattr(raised.value, "code", "") == "kory_lost_context"
     assert forgetful.closes == [forgetful.prompts[0]["conversation_id"]]
-
-
-async def test_a_transcript_gets_one_reopen_in_total():
-    relay = _Relay(
-        [
-            _batch(_call("read_file", path="a.py")),
-            _batch(_call("read_file", path="b.py")),  # lost: discarded
-            _batch(_call("read_file", path="b.py")),  # the one reopen, whole transcript
-            _call("submit_review", **_REVIEW),  # lost again: no second reopen
-        ]
-    )
-    relay.forget_before = {2, 4}
-    provider = _provider(relay)
-    executor = _Executor()
-    assert await _loop(provider, executor=executor) == ""
-    assert len(relay.prompts) == 4 and len(executor.calls) == 2
-    assert [(e["state"], e.get("conversation")) for e in provider.call_log] == [
-        ("ok", "new"),
-        ("lost_context", "kept"),
-        ("ok", "new"),
-        ("lost_context", "kept"),
-    ]
-    assert provider._conversations == []
