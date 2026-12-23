@@ -1,4 +1,4 @@
-import { ChevronRight, Plus, Ticket, X } from "lucide-react"
+import { ChevronRight, Plus, Settings, Ticket, X } from "lucide-react"
 import {
   type ReactNode,
   useCallback,
@@ -57,6 +57,7 @@ import {
   groupOwnerValues,
   isMine,
   loadPrefs,
+  matchesStatus,
   ownerLabel,
   ownerValue,
   requestErrorText,
@@ -70,7 +71,9 @@ import {
   ticketRepositories,
   type AgentsPrefs,
   type Group,
+  type StatusFilter,
 } from "./agents-model"
+import { PoolDialog } from "./agents-pool"
 
 // The directory is live: it refreshes on this interval, so tickets, PRs,
 // sessions that end and workstations that stop checking in show up without a
@@ -95,6 +98,11 @@ interface FilterOption {
   value: string
   label: string
 }
+
+const STATUS_OPTIONS: FilterOption[] = [
+  { value: "online", label: "Online" },
+  { value: "inactive", label: "Inactive" },
+]
 
 // Long addresses wrap after "@" rather than mid-word in narrow columns.
 function Breakable({ text }: { text: string }) {
@@ -137,11 +145,13 @@ function useInterval(fn: () => void, ms: number) {
 
 function FilterSelect({
   label,
+  all = `All ${label.toLowerCase()}s`,
   value,
   options,
   onChange,
 }: {
   label: string
+  all?: string
   value: string
   options: FilterOption[]
   onChange: (value: string) => void
@@ -158,7 +168,7 @@ function FilterSelect({
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value={ALL}>All {label.toLowerCase()}s</SelectItem>
+          <SelectItem value={ALL}>{all}</SelectItem>
           {options.map((o) => (
             <SelectItem key={o.value} value={o.value}>
               {o.label}
@@ -898,6 +908,7 @@ function WorkstationGroup({
   onToggle,
   onStart,
   onTickets,
+  onManage,
   onPick,
 }: {
   group: Group
@@ -912,6 +923,7 @@ function WorkstationGroup({
   onToggle: () => void
   onStart: () => void
   onTickets: () => void
+  onManage: () => void
   onPick: (id: string) => void
 }) {
   const panelId = useId()
@@ -1009,6 +1021,19 @@ function WorkstationGroup({
         >
           <Plus />
         </Button>
+        {w?.can_manage && (
+          <Button
+            type="button"
+            variant="outline"
+            size="icon"
+            aria-label={`Accounts and reserve on ${group.name}`}
+            title="Accounts and reserve"
+            onClick={onManage}
+            className="shrink-0"
+          >
+            <Settings />
+          </Button>
+        )}
         {execution && (
           <Button
             type="button"
@@ -1122,6 +1147,8 @@ export function AgentsPage() {
     Record<string, { value: TicketExecution; at: number }>
   >({})
   const changes = useRef(0)
+  // The workstation whose accounts and reserve are open.
+  const [poolFor, setPoolFor] = useState<string | null>(null)
 
   const load = useCallback(() => {
     const at = changes.current
@@ -1450,6 +1477,7 @@ export function AgentsPage() {
         (s) => s.id === revealed || owner === ALL || ownerValue(s) === owner
       )
       const matches =
+        matchesStatus(group, prefs.status) &&
         (box === ALL || group.key === box) &&
         (owner === ALL || groupOwnerValues(group).has(owner))
       return { group, visible, show: matches || holdsRevealed }
@@ -1479,6 +1507,10 @@ export function AgentsPage() {
   const dialogWorkstation = workstations.find((w) => w.id === dialogFor)
   const ticketWorkstation = workstations.find(
     (w) => w.id === ticketsFor && w.ticket_execution
+  )
+  // It closes if the viewer loses the right to manage the workstation.
+  const poolWorkstation = workstations.find(
+    (w) => w.id === poolFor && w.can_manage
   )
   const registered = groups.filter((g) => g.workstation).length
   const waiting =
@@ -1512,6 +1544,13 @@ export function AgentsPage() {
           options={boxes}
           onChange={(v) => changeFilter({ box: v })}
         />
+        <FilterSelect
+          label="Status"
+          all="All"
+          value={prefs.status}
+          options={STATUS_OPTIONS}
+          onChange={(v) => changeFilter({ status: v as StatusFilter })}
+        />
       </div>
       {error && (
         <p className="text-sm text-destructive">
@@ -1524,11 +1563,27 @@ export function AgentsPage() {
         </p>
       )}
       {data && shown.length === 0 && (
-        <p className="rounded-lg border px-4 py-4 text-sm text-muted-foreground">
-          {groups.length
-            ? "No workstations or agents match these filters."
-            : "No workstations are registered and no agents are live right now."}
-        </p>
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border px-4 py-4 text-sm text-muted-foreground">
+          <p>
+            {!groups.length
+              ? "No workstations are registered and no agents are live right now."
+              : prefs.status === ALL
+                ? "No workstations or agents match these filters."
+                : owner === ALL && box === ALL
+                  ? `No workstations are ${prefs.status}.`
+                  : `No ${prefs.status} workstations match these filters.`}
+          </p>
+          {groups.length > 0 && prefs.status !== ALL && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => changeFilter({ status: ALL })}
+            >
+              Show all statuses
+            </Button>
+          )}
+        </div>
       )}
       <div className="space-y-3">
         {shown.map(({ group, visible }) => {
@@ -1563,6 +1618,11 @@ export function AgentsPage() {
                 if (!id) return
                 startOpener.current = focused()
                 setTicketsFor(id)
+              }}
+              onManage={() => {
+                if (!id) return
+                startOpener.current = focused()
+                setPoolFor(id)
               }}
               onPick={pick}
             />
@@ -1621,6 +1681,14 @@ export function AgentsPage() {
             setTicketErrors((e) => without(e, ticketsFor))
             setTicketsFor(null)
           }}
+          onCloseAutoFocus={returnToStartOpener}
+        />
+      )}
+      {poolWorkstation && (
+        <PoolDialog
+          key={poolWorkstation.id}
+          workstation={poolWorkstation}
+          onClose={() => setPoolFor(null)}
           onCloseAutoFocus={returnToStartOpener}
         />
       )}

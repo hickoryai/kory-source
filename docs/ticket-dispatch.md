@@ -36,6 +36,11 @@ check in with repository availability and checkout capacity. Pending starts and
 active assignments count against the dispatch capacity, even while the worker
 is recovering a session.
 
+A workstation can also report how much of its coding accounts' plans is used, and
+its owner can set a personal reserve. See
+[Worker pool headroom](worker-pool-headroom.md). Dispatch does not use either
+yet.
+
 ## Stopping dispatch
 
 Any one of these stops dispatch, and it runs again only when all are clear:

@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Agents page status filter, accounts and personal reserve.** The page opens on
+  online workstations; choose Inactive or All to see the rest. The gear on a
+  workstation, for its owner and administrators, shows how much of each coding
+  account is used and sets the owner's personal reserve (50% until changed). A
+  workstation reports its accounts in its check-in (migration 035).
+  `KORY_SOURCE_DEDICATED_WORKSTATIONS` names pools that have no reserve. See
+  `docs/worker-pool-headroom.md`.
 - **Agents can see where a review stands.** The read-only MCP tool
   `get_review_status` takes a repository and up to 100 pull requests. It
   returns each one's state, reviewer roles, start time, attempt, reason, next

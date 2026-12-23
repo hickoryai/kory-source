@@ -322,6 +322,7 @@ These need a dashboard session. The caller is the signed-in person.
 | `GET /api/registry/agents` | The live directory with `can_message`, plus `workstations` (every registered workstation), `is_admin` and `now` (the server's clock). |
 | `POST /api/registry/workstations/{id}/starts` | Ask a workstation to start a session: `{repository, message, request_id}`. Owner or administrator only. |
 | `POST /api/registry/workstations/{id}/starts/dismiss-missing` | Resolve a missing start with `{request_id}`. Returns the signed-in requester’s existing start or records the unused key as expired. |
+| `GET /api/registry/workstations/{id}/pool`, `PUT /api/registry/workstations/{id}/reserve` | A workstation's account headroom and personal reserve. Owner or administrator only. See [Worker pool headroom](worker-pool-headroom.md). |
 | `GET /api/registry/workstation-starts/{id}` | One start request, for its requester or an administrator. Use `client:{request_id}` in place of the server ID to recover a lost POST reply using the signed-in requester’s own key. |
 | `GET /api/registry/agents/{id}` | One session, with the caller's messages to it and their status. |
 | `POST /api/registry/agents/{id}/messages` | Send as the signed-in person: `{body, mode, message_id?}`. |
@@ -415,7 +416,7 @@ Server frames:
 | Frame | When |
 |-------|------|
 | `{"type": "ready", "workstation_id", "connection_id", "checkin_interval_seconds", "inactive_after_seconds", "association", "awaiting_outcome"}` | Once, first. `awaiting_outcome` lists start requests this workstation claimed and has not reported on. |
-| `{"type": "checkin_result", "association", "checkin_interval_seconds", "inactive_after_seconds"}` | Answer to `checkin`. |
+| `{"type": "checkin_result", "association", "checkin_interval_seconds", "inactive_after_seconds", "headroom"?}` | Answer to `checkin`. `headroom` says whether a report in it was stored. |
 | `{"type": "start_request", "request": {"id", "repository", "requested_by", "expires_at"}}` | A request is waiting on this connection. It does not carry the message. |
 | `{"type": "claim_result", "request_id", "ok": true, "request": {"id", "repository", "message", "requested_by"}}` | The claim was accepted. Start the session now. |
 | `{"type": "claim_result", "request_id", "ok": false, "code", "error"}` | The claim was refused. Start nothing. `code` is `forbidden`, `expired`, `unknown_request`, or the request's status. |
@@ -427,7 +428,7 @@ Client frames:
 
 | Frame | Meaning |
 |-------|---------|
-| `{"type": "checkin", "repositories"?, "capacity"?}` | Send at once after `ready`, then every 20 seconds. Each field that is present replaces what Source holds. |
+| `{"type": "checkin", "repositories"?, "capacity"?, "headroom"?}` | Send at once after `ready`, then every 20 seconds. Each field that is present replaces what Source holds. |
 | `{"type": "claim", "request_id"}` | Before starting a session. Repeating it on the same connection returns the same request. |
 | `{"type": "outcome", "request_id", "outcome", "session_id"?, "code"?, "reason"?}` | After the attempt. |
 | `{"type": "ping"}` | Optional. |
@@ -439,7 +440,8 @@ that the workstation maps to a checkout itself, never a path or a command.
 `available` defaults to true; `reason` says why a repository is not
 available. `capacity` is `{"free", "total"}` session slots. A new connection
 starts with nothing advertised, so a start is refused until its first
-check-in.
+check-in. `headroom` is the optional account report in
+[Worker pool headroom](worker-pool-headroom.md).
 
 | Close code | Meaning | Client action |
 |------------|---------|---------------|

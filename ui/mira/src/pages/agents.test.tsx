@@ -24,12 +24,15 @@ import {
   type AgentSession,
   type StartRequest,
   type Workstation,
+  type WorkstationPool,
 } from "@/lib/api/agents"
 
 import { AgentsPage, PendingStartsProvider } from "./agents"
 import {
   buildGroups,
+  parseReserve,
   prReference,
+  readingTime,
   startBlockedReason,
   ticketRepositories,
 } from "./agents-model"
@@ -88,6 +91,8 @@ function workstation(fields: Partial<Workstation>): Workstation {
       },
     ],
     capacity: { free: 1, total: 2 },
+    can_manage: true,
+    dedicated: false,
     ...fields,
   }
 }
@@ -161,6 +166,12 @@ function page(path = "/agents") {
   )
 }
 
+const PREFS = "kory-source.agents.v1"
+
+function showAllStatuses() {
+  window.localStorage.setItem(PREFS, JSON.stringify({ status: "__all__" }))
+}
+
 function group(name: RegExp | string) {
   return screen.getByRole("region", { name })
 }
@@ -221,6 +232,7 @@ describe("grouping", () => {
 
 describe("AgentsPage", () => {
   it("lists every workstation, opens only the viewer's own, and keeps their choices", async () => {
+    showAllStatuses()
     vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
       directory({
         workstations: [MINE, THEIRS, EMPTY_INACTIVE],
@@ -309,6 +321,7 @@ describe("AgentsPage", () => {
   })
 
   it("explains why + is off for other viewers, offline boxes and unverified groups", async () => {
+    showAllStatuses()
     vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
       directory({
         workstations: [MINE, THEIRS, EMPTY_INACTIVE],
@@ -1447,5 +1460,267 @@ describe("ticket dispatcher", () => {
     expect(
       within(dialog).queryByRole("region", { name: "Ticket assignment" })
     ).toBeNull()
+  })
+})
+
+describe("status filter", () => {
+  const names = () =>
+    screen.queryAllByRole("region").map((r) => r.getAttribute("data-group"))
+
+  function mixed() {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        workstations: [MINE, EMPTY_INACTIVE],
+        items: [
+          // A live session on an inactive box does not make the box online.
+          session({ id: "s-idle", workstation_id: EMPTY_INACTIVE.id }),
+          session({ id: "s-old", workstation: "laptop" }),
+          session({ id: "s-lost" }),
+        ],
+      })
+    )
+  }
+
+  async function choose(option: string) {
+    const trigger = screen.getByRole("combobox", { name: "Status" })
+    fireEvent.keyDown(trigger, { key: "ArrowDown" })
+    fireEvent.click(await screen.findByRole("option", { name: option }))
+  }
+
+  beforeEach(() => {
+    window.HTMLElement.prototype.scrollIntoView ??= () => {}
+  })
+
+  it("opens on Online with unverified groups, and remembers another choice", async () => {
+    mixed()
+    // Choices saved before the filter existed have no status.
+    window.localStorage.setItem(PREFS, JSON.stringify({ owner: "__all__" }))
+    const first = page()
+    await screen.findByRole("region", { name: "Workstation devbox" })
+    expect(names()).toEqual(["ws:w-mine", "box:laptop", "unknown-box"])
+
+    await choose("Inactive")
+    expect(names()).toEqual(["ws:w-idle"])
+    first.unmount()
+    page()
+    await screen.findByRole("region", { name: "Workstation sleeper" })
+    expect(names()).toEqual(["ws:w-idle"])
+
+    await choose("All")
+    expect(names()).toHaveLength(4)
+  })
+
+  it("names the filter that hides everything and offers all statuses", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [EMPTY_INACTIVE] })
+    )
+    page()
+    await screen.findByText("No workstations are online.")
+    fireEvent.click(screen.getByRole("button", { name: "Show all statuses" }))
+    expect(names()).toEqual(["ws:w-idle"])
+  })
+})
+
+describe("accounts and reserve", () => {
+  const ACCOUNT = {
+    provider: "claude",
+    id: "acct-1",
+    label: "Main",
+    plan: "Max",
+    signed_in: true,
+    models: ["example-model-1"],
+    reserve: { session: 10, weekly: 70 },
+    windows: [
+      {
+        id: "session",
+        label: "Session",
+        percent: 42.5,
+        window_minutes: 300,
+        resets_at: NOW + 2 * 3600,
+        scope: null,
+        reserve_kind: "session" as const,
+      },
+      {
+        id: "weekly",
+        label: "Weekly",
+        percent: 85,
+        window_minutes: 10080,
+        resets_at: NOW - 600,
+        scope: null,
+        reserve_kind: "weekly" as const,
+      },
+      {
+        id: "member",
+        label: "Spend limit",
+        percent: 5,
+        window_minutes: null,
+        resets_at: null,
+        scope: null,
+        reserve_kind: null,
+      },
+    ],
+  }
+  function pool(fields: Partial<WorkstationPool>): WorkstationPool {
+    return {
+      workstation_id: "w-mine",
+      dedicated: false,
+      reserve_percent: 50,
+      report: {
+        version: 1,
+        read_at: NOW - 240,
+        received_at: NOW - 5,
+        overall: {
+          session: { percent: 33, estimated: true },
+          week: { percent: 61, estimated: false },
+        },
+        accounts: [ACCOUNT],
+      },
+      now: NOW,
+      ...fields,
+    }
+  }
+
+  async function openPool(value: WorkstationPool) {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE] })
+    )
+    vi.spyOn(agentsApi, "getWorkstationPool").mockResolvedValue(value)
+    page()
+    const gear = await screen.findByRole("button", {
+      name: "Accounts and reserve on devbox",
+    })
+    gear.focus()
+    fireEvent.click(gear)
+    return { gear, dialog: await screen.findByRole("dialog") }
+  }
+  const hatches = (el: HTMLElement) =>
+    within(el)
+      .queryAllByRole("img")
+      .map((i) => i.getAttribute("aria-label"))
+
+  it("shows the gear only where the viewer may manage the workstation", async () => {
+    showAllStatuses()
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        workstations: [MINE, { ...THEIRS, can_manage: false }],
+        items: [session({ id: "s-old", workstation: "laptop" })],
+      })
+    )
+    page()
+    await screen.findByRole("region", { name: "Workstation laptop" })
+    expect(
+      screen
+        .getAllByRole("button", { name: /^Accounts and reserve on/ })
+        .map((b) => b.getAttribute("aria-label"))
+    ).toEqual(["Accounts and reserve on devbox"])
+  })
+
+  it("shows the totals as sent and hatches the larger reserve per account", async () => {
+    const { gear, dialog } = await openPool(pool({}))
+    const overall = await within(dialog).findByRole("region", {
+      name: "Overall usage",
+    })
+    expect(overall.textContent).toContain("Session≈33%")
+    expect(overall.textContent).toContain("Week61%")
+    expect(hatches(overall)).toEqual([
+      "Reserve: last 50% kept unused",
+      "Reserve: last 50% kept unused",
+    ])
+    const account = within(dialog).getByRole("region", {
+      name: "Claude (Main)",
+    })
+    expect(account.textContent).toContain("Max")
+    expect(account.textContent).toContain("Signed in")
+    expect(account.textContent).toContain("42.5% · resets in 2 h")
+    expect(account.textContent).toContain("Weekly · stale")
+    // Personal 50 over the account's 10; the account's 70 over 50; none on spend.
+    expect(hatches(account)).toEqual([
+      "Reserve: last 50% kept unused",
+      "Reserve: last 70% kept unused",
+    ])
+    expect(dialog.textContent).toContain("Read 4 min ago")
+    fireEvent.keyDown(dialog, { key: "Escape" })
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(document.activeElement).toBe(gear)
+  })
+
+  it("saves a whole number from 0 to 100 and keeps a refused draft", async () => {
+    const { dialog } = await openPool(pool({}))
+    const put = vi
+      .spyOn(agentsApi, "setWorkstationReserve")
+      .mockRejectedValueOnce(new Error("API error 500: broken"))
+      .mockResolvedValueOnce(pool({ reserve_percent: 20 }))
+    const input = (await within(dialog).findByLabelText(
+      "Personal reserve (%)"
+    )) as HTMLInputElement
+    const button = within(dialog).getByRole("button", { name: "Save" })
+    expect(input.value).toBe("50")
+    expect(button).toHaveProperty("disabled", true)
+    for (const bad of ["101", "-1", "2.5", ""]) {
+      fireEvent.change(input, { target: { value: bad } })
+      expect(button).toHaveProperty("disabled", true)
+      expect(dialog.textContent).toContain("Enter a whole number from 0 to 100")
+    }
+    fireEvent.change(input, { target: { value: "20" } })
+    fireEvent.click(button)
+    await within(dialog).findByRole("alert")
+    expect(input.value).toBe("20")
+    fireEvent.click(button)
+    await within(dialog).findByText("Saved")
+    expect(put.mock.calls).toEqual([
+      ["w-mine", 20],
+      ["w-mine", 20],
+    ])
+    expect(hatches(dialog)[0]).toBe("Reserve: last 20% kept unused")
+  })
+
+  it("gives a dedicated pool no reserve field and only the accounts' own hatch", async () => {
+    const { dialog } = await openPool(
+      pool({ dedicated: true, reserve_percent: null })
+    )
+    await within(dialog).findByText("Dedicated pool, no reserve")
+    expect(within(dialog).queryByLabelText("Personal reserve (%)")).toBeNull()
+    expect(hatches(dialog)).toEqual([
+      "Reserve: last 10% kept unused",
+      "Reserve: last 70% kept unused",
+    ])
+  })
+
+  it("says when a workstation has reported nothing, or cannot be read", async () => {
+    const { dialog } = await openPool(pool({ report: null }))
+    await within(dialog).findByText(
+      "This workstation has not reported its accounts."
+    )
+    expect(within(dialog).getByLabelText("Personal reserve (%)")).toBeTruthy()
+    cleanup()
+    vi.restoreAllMocks()
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({ workstations: [MINE] })
+    )
+    vi.spyOn(agentsApi, "getWorkstationPool").mockRejectedValue(
+      new Error('API error 403: {"detail":"no"}')
+    )
+    page()
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Accounts and reserve on devbox",
+      })
+    )
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Only the workstation's owner and Source admins"
+    )
+  })
+
+  it("never dates a reading after it arrived, and parses only whole percents", () => {
+    const report = pool({}).report!
+    expect(readingTime({ ...report, read_at: NOW + 900 })).toBe(NOW - 5)
+    expect(["0", "100", " 7 ", "1e1", "101", ""].map(parseReserve)).toEqual([
+      0,
+      100,
+      7,
+      null,
+      null,
+      null,
+    ])
   })
 })
