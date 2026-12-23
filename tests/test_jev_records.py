@@ -9,7 +9,7 @@ import time
 import httpx
 import pytest
 
-from mira.registry import jev, jev_records, jev_report
+from mira.registry import jev, jev_records, jev_report, search_rank, search_words
 from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
 from mira.registry.service import Registry
@@ -104,14 +104,16 @@ def test_a_search_records_both_answers_and_returns_the_promoted_ids(
         "registry_jev_calls",
         *("mode", "outcome", "flagged", "promoted", "word_count", "word_ids"),
         *("jev_only_ids", "jev_only_scores", "pool_size", "latency_ms", "search_ms"),
+        "after_first_ms",
     )
     assert len(found) == 3  # A later page asks Jev nothing.
-    mode, outcome, flagged, promoted, count, words, only, scores, pool, latency, total = found[0]
+    mode, outcome, flagged, promoted, count, words, only, scores, pool = found[0][:9]
+    latency, total, after_first = found[0][9:]
     assert (mode, outcome, flagged, promoted) == ("search", "ok", 1, 1)
     assert json.loads(words) == [row["id"] for row in code_only["items"]]
     assert count == len(code_only["items"])
     assert json.loads(only) == [ids["release"]] and json.loads(scores) == [0.99]
-    assert pool and 0 <= latency <= total
+    assert pool and 0 <= latency <= after_first <= total
 
 
 def test_a_word_match_that_jev_also_flags_is_not_jev_only(reg, client, monkeypatch):  # noqa: F811
@@ -123,6 +125,82 @@ def test_a_word_match_that_jev_also_flags_is_not_jev_only(reg, client, monkeypat
     assert len(promoted) == jev.MAX_PROMOTED
     assert set(json.loads(only)) == set(promoted) - set(json.loads(words))
     assert set(promoted) & set(json.loads(words))
+
+
+def _every_page(client, name: str, args: dict) -> list[dict]:  # noqa: F811
+    pages = [ok(client, name, args)]
+    while pages[-1]["next_cursor"]:
+        pages.append(ok(client, name, {**args, "cursor": pages[-1]["next_cursor"]}))
+    return pages
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+@pytest.mark.parametrize("promote", [PROMOTE, "", "flags nothing"])
+@pytest.mark.parametrize(
+    ("name", "extra"),
+    [
+        ("search_decisions", {}),
+        ("search_decisions", {"detail": "full"}),
+        ("get_live_decisions", {}),
+    ],
+)
+def test_ranking_once_answers_the_same_as_ranking_again(
+    reg,  # noqa: F811
+    client,  # noqa: F811
+    monkeypatch,
+    name,
+    extra,
+    promote,
+    indexed,
+):
+    corpus.seed(reg, fillers=0)
+    assert search_words.ready(reg.db)
+    if not indexed:
+        monkeypatch.setattr(search_words, "ready", lambda db: False)
+    monkeypatch.setattr(jev, "_post", _jev_scores([], promote))
+    monkeypatch.setattr(jev, "key", lambda: "example")
+    ranked: list[int] = []
+    rank = search_rank.rank
+    monkeypatch.setattr(search_rank, "rank", lambda *a: ranked.append(1) or rank(*a))
+    page = Registry.decision_search_page
+
+    def rank_again(self, *args, **kwargs):
+        return page(self, *args, **{**kwargs, "ranked": None})
+
+    args = {"query": QUERY, "limit": 1, **extra}
+    with monkeypatch.context() as before:
+        before.setattr(Registry, "decision_search_page", rank_again)
+        expected = _every_page(client, name, args)
+    # Two for the first page and one for each later page.
+    assert len(expected) > 1 and len(ranked) == len(expected) + 1
+    ranked.clear()
+    assert _every_page(client, name, args) == expected
+    assert len(ranked) == len(expected)
+    assert ("jev_promoted" in expected[0]) == (promote != "flags nothing")
+
+
+def test_a_row_that_leaves_the_scope_while_jev_scores_is_not_returned(
+    reg,  # noqa: F811
+    client,  # noqa: F811
+    monkeypatch,
+):
+    ids = corpus.seed(reg, fillers=0)
+    score = _jev_scores([], PROMOTE)
+    assert ids["merge"] in {
+        row["id"] for row in ok(client, "search_decisions", {"query": QUERY})["items"]
+    }
+
+    def post(url, **kwargs):
+        reg.db.execute(
+            "UPDATE registry_decisions SET status = 'superseded' WHERE id = ?", (ids["merge"],)
+        )
+        return score(url, **kwargs)
+
+    monkeypatch.setattr(jev, "_post", post)
+    monkeypatch.setattr(jev, "key", lambda: "example")
+    answer = ok(client, "search_decisions", {"query": QUERY})
+    assert answer["jev_promoted"] == [ids["release"]]
+    assert ids["merge"] not in {row["id"] for row in answer["items"]}
 
 
 def test_a_trimmed_page_keeps_the_promoted_ids(reg, client, monkeypatch):  # noqa: F811
@@ -157,6 +235,12 @@ def test_answers_are_unchanged_with_jev_off_or_unreachable(
         ("get_live_decisions", {"ids": [ids["merge"]]}),
         ("get_decision_chain", {"id": ids["merge"]}),
         ("get_context", {"repo": "example/widget", "paths": ["a.py"]}),
+        ("ask_source_question", {"question": "Who may merge upstream commits?"}),
+        ("list_missing_plain_summaries", {}),
+        ("session_conflicts", {"session": "example"}),
+        ("conflict_prompt_counts", {}),
+        ("check_text_decisions", {"text": "Merge upstream commits.", "session": "example"}),
+        ("explain_pr_decisions", {"repo": "example/widget", "pr_number": 1}),
     ]
     # The recorder is absent: this is the answer without this feature.
     with monkeypatch.context() as bare:
@@ -178,7 +262,7 @@ def test_answers_are_unchanged_with_jev_off_or_unreachable(
     assert bool(rows(reg, "registry_jev_reads", "id")) == (state != "off")
 
 
-async def test_a_write_answers_the_same_with_the_recorder_failing(monkeypatch, tmp_path):
+async def test_a_write_answers_the_same_with_the_recorder_or_jev_failing(monkeypatch, tmp_path):
     async def write(name: str) -> dict:
         db = RegistryDB(path=str(tmp_path / name))
         reg, _, old_id = await _registry(db)  # noqa: F811
@@ -196,8 +280,16 @@ async def test_a_write_answers_the_same_with_the_recorder_failing(monkeypatch, t
     def broken(*args):
         raise RuntimeError("example")
 
-    monkeypatch.setattr(jev_records, "_insert", broken)
-    assert await write("b.db") == recorded
+    with monkeypatch.context() as failing:
+        failing.setattr(jev_records, "_insert", broken)
+        assert await write("b.db") == recorded
+
+    # With Jev on, a write queues a later recheck. Its own verdicts stay the same.
+    monkeypatch.setattr(jev, "_post", _failing("timeout"))
+    monkeypatch.setattr(jev, "key", lambda: "example")
+    queued = await write("c.db")
+    assert queued.pop("conflict_check_reason") == "queued"
+    assert queued == {**recorded, "conflict_check": "pending"}
     assert "found_by" not in json.dumps(recorded)
 
 
@@ -316,8 +408,10 @@ def test_the_report_joins_reads_and_rulings(tmp_path):
         jev_records._insert(reg, f"registry_{table}", row)
 
     both = {"word_ids": '["a", "b"]', "jev_only_ids": '["j"]'}
-    add("jev_calls", **_call(**both, search_ms=900, latency_ms=300))
-    add("jev_calls", **_call(outcome="timeout", reader="r2", search_ms=2500, latency_ms=1500))
+    add("jev_calls", **_call(**both, search_ms=900, latency_ms=300, after_first_ms=400))
+    add("jev_calls", **_call(outcome="timeout", reader="r2", search_ms=6400, latency_ms=1500))
+    # 5.1 s in all, 4.8 s without Jev: inside the deadline.
+    add("jev_calls", **_call(reader="r3", search_ms=5100, latency_ms=300, after_first_ms=2000))
     add("jev_calls", **_call(mode="conflict", outcome="busy"))
     add("jev_calls", **_call(created_at=10.0, outcome="error"))  # Before the window.
     for reader, ids, at in (
@@ -360,7 +454,14 @@ def test_the_report_joins_reads_and_rulings(tmp_path):
 
     out = jev_report.report(db, since=500.0, follow_up_seconds=1800)
     assert out["follow_ups"] == {"reads": 2, "jev_only_reads": 1, "jev_only_share": 0.5}
-    assert out["calls"]["search"]["outcomes"] == {"ok": 1, "timeout": 1}
+    assert out["calls"]["search"]["outcomes"] == {"ok": 2, "timeout": 1}
+    search = out["calls"]["search"]
+    # The row with no after_first_ms is left out, not counted as zero.
+    assert (search["after_first_ms_p50"], search["after_first_ms_p95"]) == (400, 2000)
+    assert search["at_deadline"] == 0
+    add("jev_calls", **_call(reader="r4", search_ms=5300, latency_ms=300))
+    again = jev_report.report(db, since=500.0, follow_up_seconds=1800)
+    assert again["calls"]["search"]["at_deadline"] == 1
     assert out["conflicts"]["by_source"]["word"]["confirmed"] == 1
     assert out["conflicts"]["jev_only"] == {
         "judge_turns": 4,
@@ -373,8 +474,8 @@ def test_the_report_joins_reads_and_rulings(tmp_path):
         "follow_up_reads_naming_a_jev_only_row": 0.5,
         "confirmed_contradictions_jev_only_over_code_only": 1.0,
         "compatible_judge_turn_rate_jev_only_over_code_only": 0.5,
-        "search_p95_seconds": 2.5,
-        "timeout_plus_busy_rate": 0.6667,
+        "search_p95_seconds": 6.4,
+        "timeout_plus_busy_rate": 0.5,
     }
     empty = jev_report.report(db, since=1e12, follow_up_seconds=1800)
     assert all(m["value"] is None for m in empty["measures"].values())

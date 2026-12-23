@@ -17,6 +17,7 @@ import time
 from collections import Counter, defaultdict
 from typing import Any
 
+from mira.registry.db import SEARCH_SECONDS
 from mira.tracing import datadog
 
 # An owner's answer to an open conflict. Either one confirms it was real.
@@ -35,8 +36,8 @@ def _percentile(values: list[float], share: float) -> float | None:
 
 def _calls(db: Any, since: float) -> dict:
     rows = db.execute(
-        "SELECT mode, outcome, latency_ms, search_ms, pool_size, flagged, promoted, jev_only_ids "
-        "FROM registry_jev_calls WHERE created_at >= ?",
+        "SELECT mode, outcome, latency_ms, search_ms, pool_size, flagged, promoted, jev_only_ids, "
+        "after_first_ms FROM registry_jev_calls WHERE created_at >= ?",
         (since,),
     )
     out: dict[str, Any] = {}
@@ -53,7 +54,14 @@ def _calls(db: Any, since: float) -> dict:
             "promoted": sum(r[6] for r in mine),
             "jev_only": sum(len(json.loads(r[7])) for r in mine),
         }
-    out["search"]["search_ms_p95"] = _percentile([r[3] for r in rows if r[0] == "search"], 0.95)
+    searches = [r for r in rows if r[0] == "search"]
+    out["search"]["search_ms_p95"] = _percentile([r[3] for r in searches], 0.95)
+    # Rows written before this timing existed have none.
+    after = [r[8] for r in searches if r[8] is not None]
+    out["search"]["after_first_ms_p50"] = _percentile(after, 0.5)
+    out["search"]["after_first_ms_p95"] = _percentile(after, 0.95)
+    # The deadline does not count the time spent on Jev.
+    out["search"]["at_deadline"] = sum(r[3] - r[2] >= SEARCH_SECONDS * 1000 for r in searches)
     return out
 
 

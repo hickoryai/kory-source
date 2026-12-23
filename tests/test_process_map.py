@@ -593,6 +593,7 @@ def test_migrations_apply_on_a_database_already_at_026(tmp_path):
             "map_imports",
         ):
             conn.execute(f"DROP TABLE {table}")
+        conn.execute("ALTER TABLE registry_jev_calls DROP COLUMN after_first_ms")
     db = RegistryDB(path=str(path))
     assert db.execute("SELECT COUNT(*) FROM map_maps") == [(0,)]
     assert db.execute("SELECT MAX(version) FROM registry_schema_migrations")[0][0] >= 28
