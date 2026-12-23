@@ -1113,7 +1113,11 @@ class KoryProvider:
     ) -> tuple[str, dict[str, Any] | None, str, str]:
         """One step of a transcript whose session was lost: all of it, one-shot."""
         prompt = self._agentic_prompt(messages, specs)
-        raw, usage, actual = await self._in_conversation(conv, "unkept", prompt)
+        try:
+            raw, usage, actual = await self._in_conversation(conv, "unkept", prompt)
+        except BaseException:
+            await self._close(conv)
+            raise
         conv.sent = _snapshot(messages)
         return raw, usage, actual, prompt
 

@@ -409,6 +409,27 @@ async def test_an_unkept_step_has_bounded_retries():
     assert provider._conversations == []
 
 
+@pytest.mark.parametrize("later_step", [False, True])
+async def test_a_failed_unkept_step_forgets_the_transcript(later_step):
+    from mira.exceptions import LLMError
+    from mira.llm.agentic_tools import AGENTIC_TOOLS
+
+    timeout = RouterTransportError("timed out", kind="timeout", body={"state": "timeout"})
+    lookup = _batch(_call("read_file", path="a.py"))
+    relay = _Relay([lookup, lookup, *([lookup] if later_step else []), timeout])
+    relay.forget_before = {2}
+    provider = _provider(relay)
+    messages = [dict(m) for m in _SYSTEM]
+    for _ in range(2 if later_step else 1):
+        await provider.complete_agentic(messages, list(AGENTIC_TOOLS))
+        messages.append({"role": "user", "content": "RESULT"})
+    # Called directly: no loop closes the transcript afterwards.
+    with pytest.raises(LLMError):
+        await provider.complete_agentic(messages, list(AGENTIC_TOOLS))
+    assert provider._conversations == []
+    assert relay.closes == [relay.prompts[0]["conversation_id"]]
+
+
 async def test_an_unkept_decision_pass_still_asks_again_after_a_rejected_reply():
     from mira.llm.agentic_tools import AGENTIC_TOOLS
 
