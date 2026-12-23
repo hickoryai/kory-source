@@ -42,8 +42,10 @@ Public interface for later callers (indexing relink, reviews, the benchmark):
   calls carrying the whole transcript, logged with
   ``session: "unkept_after_loss"``. The relay keeps a bounded number of
   sessions and drops the oldest idle one to open another, so reopening after
-  every loss would let live reviews push each other out without end. A second
-  seat-busy or outage failure on kept turns raises.
+  every loss would let live reviews push each other out without end. An idle
+  pause neither uses that reopen nor gives it back: once it is used, a session
+  lost after the pause also goes on as one-shot calls. A second seat-busy or
+  outage failure on kept turns raises, unless an idle pause came between.
   ``probe_conversations`` checks the relay supports it without using a seat.
 * ``supports_tool_calling`` (native tool calling) and ``supports_temperature``
   are false. Ensemble sampling stays off.
@@ -200,6 +202,7 @@ class _Conversation:
     last_reply: float
     actual_model: str = ""
     reopened: bool = False  # already this transcript's one reopen
+    reopen_used: bool = False  # the transcript used its reopen before an idle pause
     kept: bool = True  # False once its reopen was lost too: each step sends everything
 
 
@@ -1050,7 +1053,7 @@ class KoryProvider:
         return "\n".join(parts + _required_output(specs))
 
     def _kept(self, messages: list, specs: dict[str, dict]) -> _Conversation | None:
-        """The session this transcript continues, if it can be continued."""
+        """The session this transcript continues, if any. It may have been idle too long."""
         owner, attribution = id(messages), attribution_key.get()
         for conv in self._conversations:
             if conv.owner == owner and conv.attribution == attribution:
@@ -1058,28 +1061,29 @@ class KoryProvider:
                 extends = len(messages) > sent and _snapshot(messages[:sent]) == conv.sent
                 if not conv.kept:
                     return conv if extends else None
-                fresh = _monotonic() - conv.last_reply < (
-                    self.config.kory_conversation_idle_seconds
-                )
-                if fresh and extends and conv.tools == tuple(specs):
-                    return conv
-                return None
+                return conv if extends and conv.tools == tuple(specs) else None
         return None
 
     async def _conversation_turn(
         self, messages: list, specs: dict[str, dict]
     ) -> tuple[str, dict[str, Any] | None, str, str]:
         conv = self._kept(messages, specs)
-        reopen = False
+        reopen = reopen_used = False
         if conv is not None and not conv.kept:
             return await self._unkept_turn(conv, messages, specs)
+        if conv is not None and (
+            _monotonic() - conv.last_reply >= self.config.kory_conversation_idle_seconds
+        ):
+            # Idle too long: closed and replaced below. A used reopen stays used.
+            reopen_used = conv.reopened or conv.reopen_used
+            conv = None
         if conv is not None:
             prompt = self._agentic_delta_prompt(messages, len(conv.sent), specs)
             try:
                 raw, usage, actual = await self._in_conversation(conv, "kept", prompt)
             except LLMError as exc:
                 await self._close(conv)
-                if exc.code == _STATE_CODE["lost_context"] and conv.reopened:
+                if exc.code == _STATE_CODE["lost_context"] and (conv.reopened or conv.reopen_used):
                     logger.info("reopened router session lost; continuing without one")
                     conv.kept = False
                     self._conversations.append(conv)
@@ -1100,6 +1104,7 @@ class KoryProvider:
             sent=[],
             last_reply=0.0,
             reopened=reopen,
+            reopen_used=reopen_used,
         )
         self._conversations.append(conv)
         prompt = self._agentic_prompt(messages, specs)

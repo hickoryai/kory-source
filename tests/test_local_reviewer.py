@@ -690,7 +690,8 @@ async def test_reviews_finish_when_more_arrive_than_the_seat_keeps(
         {"function": {"name": name, "parameters": {"type": "object"}}}
         for name in ("read_file", "submit_decisions")
     ]
-    seat = LocalSeat(idle_seconds=1.0, cap=cap)
+    # Long, so only the cap ends a session here, however slow the machine is.
+    seat = LocalSeat(idle_seconds=600.0, cap=cap)
     taken = [0] * reviews
     most_open = 0
 
@@ -751,8 +752,11 @@ async def test_reviews_finish_when_more_arrive_than_the_seat_keeps(
         # One reopen each, so evictions stop. Some reviews also lost that one.
         assert max(losses.values()) == max(opened.values()) == 2
         assert most_open == cap
-        await asyncio.sleep(1.5)
-        assert seat.open_conversations == 0  # abandoned sessions are reclaimed too
+        # An abandoned session that nothing evicts is reclaimed once it is idle.
+        seat._idle_seconds = 0.2
+        await seat.complete({"prompt": "left open", "conversation_id": "left-open"}, 30)
+        assert seat.open_conversations == 1
+        await _wait_for(lambda: seat.open_conversations == 0)
     finally:
         call_observer.reset(observer)
         await seat.close_all()

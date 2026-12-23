@@ -72,7 +72,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the whole transcript. After a second loss, the review sends its whole
   transcript with each remaining step and opens no more kept sessions. The
   reply from a lost session is still discarded. Call logs mark those steps
-  `unkept_after_loss`.
+  `unkept_after_loss`. A long pause between steps no longer resets that count.
 - **A waiting automatic review no longer starts on a commit that is already
   final.** When every posted review of the commit is 5/5, the waiting review is
   skipped with `final_review_posted`, and Activity shows the pull request as

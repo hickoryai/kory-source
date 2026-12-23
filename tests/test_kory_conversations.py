@@ -176,6 +176,49 @@ async def test_an_idle_session_is_not_reused(monkeypatch):
     assert relay.closes[0] == first["conversation_id"]
 
 
+@pytest.mark.parametrize("failure", ["lost", "busy"])
+async def test_an_idle_pause_does_not_give_back_a_used_reopen(monkeypatch, failure):
+    import mira.llm.kory as kory_module
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(kory_module, "_monotonic", lambda: clock["now"])
+    executor = _Executor()
+
+    async def pause_on_the_second_lookup(name: str, args: dict) -> str:
+        if len(executor.calls) == 1:
+            clock["now"] += 541
+        return await _Executor.execute(executor, name, args)
+
+    executor.execute = pause_on_the_second_lookup  # type: ignore[method-assign]
+    lookups = [_batch(_call("read_file", path=f"{n}.py")) for n in range(5)]
+    busy = RouterTransportError("busy", kind="seat_exhausted", body={"state": "seat_exhausted"})
+    relay = _Relay(
+        [
+            lookups[0],
+            lookups[1],  # lost: discarded
+            lookups[1],  # the one kept reopen, then the pause
+            lookups[2],  # a new kept session
+            lookups[3] if failure == "lost" else busy,
+            lookups[3],
+            _call("submit_review", **_REVIEW),
+        ]
+    )
+    relay.forget_before = {2, 5} if failure == "lost" else {2}
+    provider = _provider(relay)
+    assert json.loads(await _loop(provider, executor=executor)) == _REVIEW
+    ids = [body.get("conversation_id") for body in relay.prompts]
+    assert ids[0] == ids[1] and ids[3] == ids[4]
+    assert len({ids[0], ids[2], ids[3]}) == 3  # the pause still opens a kept session
+    if failure == "lost":
+        assert ids[5:] == [None, None]  # no fourth kept session
+    else:
+        # A busy seat after the pause still reopens once, as it does without a loss.
+        assert ids[5] == ids[6] and ids[5] not in {None, *ids[:5]}
+    assert "THE-DIFF" in relay.prompts[5]["prompt"]
+    assert sorted(relay.closes) == sorted({i for i in ids if i})
+    assert provider._conversations == []
+
+
 async def test_each_transcript_has_its_own_session():
     relay = _Relay(
         [
