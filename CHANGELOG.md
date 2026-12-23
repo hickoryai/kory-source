@@ -50,6 +50,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are judged once. A new `reasons` list names everything that left a check
   incomplete. `wording_unavailable`, `request_too_large`, `no_judge` and the
   `timeout_seconds` field are gone.
+- **Decision searches with common words answer sooner.** When a query's words
+  matched most of the decisions, the search read every match's row, and
+  hid people's words in up to 200 records to return five. It now counts
+  matches in the word index alone and starts with a small batch. The
+  results, their order and paging are unchanged. On PostgreSQL 16 with 76,169
+  synthetic decisions that all match, 13- and 16-word searches reached the
+  three-second statement limit before and take about 1.3 seconds or less now.
 - **A waiting automatic review no longer starts on a commit that is already
   final.** When every posted review of the commit is 5/5, the waiting review is
   skipped with `final_review_posted`, and Activity shows the pull request as

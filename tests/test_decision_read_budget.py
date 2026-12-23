@@ -14,9 +14,11 @@ from contextlib import ExitStack
 
 import pytest
 
-from mira.registry import Actor, mcp, mcp_limits, search_words, set_registry
+from mira.registry import Actor, mcp, mcp_limits, search_rank, search_words, set_registry
+from mira.registry import service as registry_service
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
+from mira.registry.wording import Viewer
 from tests import decision_search_corpus as corpus
 from tests import registry_policy as rp
 from tests.server_db import BACKENDS, fresh_database
@@ -157,6 +159,190 @@ def test_the_registry_jobs_index_rows_written_without_the_index(backend, tmp_pat
         assert ids["release"] in _search("zebra")
         assert search_words.catch_up(reg.db)["indexed"] == 1
         assert ids["release"] in _search("zebra")
+
+
+VIEWERS = {
+    "everything": None,
+    "nobody": Viewer(frozenset()),
+    "typist": Viewer(frozenset({corpus.PERSON})),
+    "someone else": Viewer(frozenset({"other@example.com"})),
+}
+
+
+def _expected(reg: Registry, terms: list[str], viewer: Viewer | None, cap: int) -> list[tuple]:
+    """The best candidates, worked out from each decision's stored text."""
+    found = []
+    for rid, *texts, source, typist, confidence, created in reg.db.execute(
+        "SELECT id, title, summary, body, plain_title, plain_summary, wording_source, typed_by, "
+        "confidence, created_at FROM registry_decisions"
+    ):
+        if viewer and source == "hand_typed" and typist not in viewer.identities:
+            texts[:3] = ["", "", ""]
+        places = {
+            word: max(ranks)
+            for word, ranks in search_words.word_parts(*texts).items()
+            if any(word.startswith(term) for term in terms)
+        }
+        hits = sum(any(word.startswith(term) for word in places) for term in terms)
+        if hits:
+            titles = sorted(word for word, rank in places.items() if rank == 2)
+            found.append((-hits, -confidence, -created, rid, sorted(places), titles))
+    return [(row[3], -row[0], row[4], row[5]) for row in sorted(found)[:cap]]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("terms", ["short", "more than one integer's bits"])
+def test_candidates_are_exactly_the_best_readable_matches(backend, terms, tmp_path):
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+        ids = corpus.seed(reg, fillers=250)
+        # Stale, unindexed and hand-typed decisions, and words a stem matches twice.
+        reg.db.execute(
+            "UPDATE registry_decisions SET plain_title = ?, updated_at = updated_at + 1 "
+            "WHERE id = ?",
+            ("Release releases released audit", ids["merge"]),
+        )
+        for table in (search_words.WORDS, search_words.DOCS):
+            reg.db.execute(f"DELETE FROM {table} WHERE object_id = ?", (ids["gate"],))
+        reg.db.execute(
+            "UPDATE registry_decisions SET wording_source = 'hand_typed', typed_by = ? "
+            "WHERE title LIKE ?",
+            (corpus.PERSON, "%1"),
+        )
+        wanted = search_rank.query_terms(
+            "release audit page owner history imports authorized never commit"
+        )
+        if terms != "short":
+            wanted += [f"absent{n}" for n in range(search_words._MAX_BITS)]
+        for name, viewer in VIEWERS.items():
+            readable, params = registry_service._search_words_readable(viewer)
+            # A small cap leaves most matches unread.
+            for cap in (1, 7, 60, 1000):
+                got = search_words.candidates(reg.db, wanted, "1=1", [], readable, params, cap)
+                assert [
+                    (r["id"], r["hits"], sorted(r["words"]), sorted(r["title_words"])) for r in got
+                ] == _expected(reg, wanted, viewer, cap), (name, cap)
+
+
+def test_matches_in_readable_decisions_come_from_the_word_index_alone(tmp_path, monkeypatch):
+    """Reading each match's row took most of a search that matched most decisions."""
+    with ExitStack() as stack:
+        reg = _registry(stack, "sqlite", tmp_path)
+        corpus.seed(reg, fillers=50)
+        plans = []
+        execute = reg.db.execute
+
+        def explained(sql, params=()):
+            if "GROUP BY m.object_id" in sql:
+                plans.append([row[3] for row in execute("EXPLAIN QUERY PLAN " + sql, params)])
+            return execute(sql, params)
+
+        monkeypatch.setattr(reg.db, "execute", explained)
+        readable, params = registry_service._search_words_readable(VIEWERS["nobody"])
+        search_words.candidates(reg.db, ["page", "owner"], "1=1", [], readable, params, 10)
+        [plan] = plans
+        reads = [step for step in plan if search_words.WORDS in step]
+        assert reads and all("COVERING INDEX" in step for step in reads), plan
+        assert not any(search_words.DOCS in step for step in plan), plan
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(("ahead", "chunk"), [(2, 1), (2, 500), (10, 4)])
+def test_hidden_words_near_the_top_never_push_out_a_readable_match(
+    backend, ahead, chunk, tmp_path, monkeypatch
+):
+    """Decisions with hidden wording that seem to match best come first and must not crowd it."""
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+        with reg.db.transaction():
+            for n in range(20):
+                row = reg._blank("decision", HUMAN if n < 12 else AGENT)
+                row.update(
+                    title="Quokka zeppelin lantern" if n < 12 else "Quokka zeppelin",
+                    plain_title="Private quokka" if n % 2 else "Private",
+                    wording_source="hand_typed" if n < 12 else "bot_steering",
+                    typed_by=corpus.PERSON if n < 12 else "",
+                )
+                reg._write(row, insert=True)
+        reads = []
+        read = search_words._top_matches
+        monkeypatch.setattr(
+            search_words, "_top_matches", lambda *a: reads.append(a[-1]) or read(*a)
+        )
+        monkeypatch.setattr(search_words, "_READ_AHEAD", ahead)
+        monkeypatch.setattr(search_words, "_CHUNK", chunk)
+        terms, caps = ["quokka", "zeppelin", "lantern"], (3, 5, 9, 50)
+        for name, viewer in VIEWERS.items():
+            readable, params = registry_service._search_words_readable(viewer)
+            for cap in caps:
+                got = search_words.candidates(reg.db, terms, "1=1", [], readable, params, cap)
+                assert [(r["id"], r["hits"]) for r in got] == [
+                    r[:2] for r in _expected(reg, terms, viewer, cap)
+                ], (name, cap)
+        # With no room to read ahead, the first read cannot settle the cut.
+        widened = {n for n in reads if n not in caps and n / ahead not in caps}
+        assert bool(widened) is (ahead == 2)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("hidden", [0, 12, 30, 230])
+def test_pages_are_the_same_whatever_the_first_batch_holds(backend, hidden, tmp_path, monkeypatch):
+    """Matches whose words are hidden from the reader fill part or all of the first batches."""
+    typed = "quokka zeppelin lantern orchard violet harbour"
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+
+        def write(actor, **fields):
+            row = reg._blank("decision", actor)
+            row.update(fields)
+            return reg._write(row, insert=True)["id"]
+
+        with reg.db.transaction():
+            write(
+                HUMAN,
+                title=typed,
+                plain_title="A private note",
+                wording_source="hand_typed",
+                typed_by=corpus.PERSON,
+                authority_tier="explicit_human",
+            )
+            # Two words in the title rank these copies of a person's words first.
+            for n in range(hidden):
+                write(AGENT, title=typed, plain_title=f"Copy {n}", wording_source="bot_steering")
+            shown = [
+                write(AGENT, title=f"Quokka zeppelin {n}", wording_source="bot_steering")
+                for n in range(43)
+            ]
+
+        def pages(limit):
+            out, cursor = [], None
+            while True:
+                args = {"query": "quokka zeppelin", "limit": limit, "cursor": cursor}
+                page = asyncio.run(mcp.call_tool("search_decisions", args, AGENT))
+                out.append([row["id"] for row in page["items"]])
+                cursor = page["next_cursor"]
+                assert page["has_more"] is (cursor is not None)
+                if cursor is None:
+                    return out
+
+        loaded = []
+        select = Registry._select
+
+        def counted(self, *args, **kwargs):
+            rows = select(self, *args, **kwargs)
+            loaded.append(len(rows))
+            return rows
+
+        monkeypatch.setattr(Registry, "_select", counted)
+        whole = [row for page in pages(200) for row in page]
+        assert sorted(whole) == sorted(shown)
+        for limit in (1, 5, 20):
+            loaded.clear()
+            got = pages(limit)
+            assert [row for page in got for row in page] == whole
+            assert all(len(page) == limit for page in got[:-1])
+            if not hidden:
+                assert max(loaded) <= 2 * limit + 10
 
 
 def test_word_ranges_hold_exactly_the_words_with_that_prefix():

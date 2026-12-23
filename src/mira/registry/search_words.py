@@ -52,6 +52,14 @@ MAX_WORD = 48
 # The top of a stem's word range: higher than any word that starts with it.
 _TOP = "z" * MAX_WORD
 _WORD = re.compile(r"[a-z0-9]+")
+# ``readable`` for a caller that may read every decision's original wording.
+EVERYTHING = "1 = 1"
+# Stems that fit the bits of a signed 64-bit integer.
+_MAX_BITS = 62
+# Times the wanted matches read at first, to find that many readable ones, and
+# how many of those are checked at a time.
+_READ_AHEAD = 10
+_CHUNK = 500
 # Decisions reindexed per statement batch, and index rows per INSERT.
 _BATCH = 100
 _ROWS_PER_INSERT = 400
@@ -241,32 +249,83 @@ def candidates(
     """
     if not terms:
         return []
-    branches: list[str] = []
-    branch_params: list[Any] = []
-    for i, term in enumerate(terms):
-        low, high = word_range(term)
-        branches.append(
-            f"SELECT object_id, {i} AS term, original, plain FROM {WORDS} "  # noqa: S608
-            "WHERE word >= ? AND word <= ?"
+    # Usually every decision's index rows are current. Knowing that first saves
+    # testing it on each match, and reading the current text of those that are not.
+    stale = bool(
+        db.execute(
+            f"SELECT 1 FROM registry_decisions WHERE ({where}) "  # noqa: S608
+            f"AND NOT EXISTS ({_CURRENT_DOC}) LIMIT 1",
+            params,
         )
-        branch_params.extend((low, high))
-    union = " UNION ALL ".join(branches)
-    # The readable test reads the joined decision row; an unreadable original
-    # match counts only where the plain wording has the word too.
-    top = db.execute(
-        "SELECT m.object_id, COUNT(DISTINCT m.term) AS hits "
-        f"FROM ({union}) m JOIN registry_decisions ON registry_decisions.id = m.object_id "  # noqa: S608
-        f"WHERE (m.plain > 0 OR (m.original > 0 AND ({readable}))) AND ({where}) "
-        f"AND EXISTS ({_CURRENT_DOC}) "
-        "GROUP BY m.object_id ORDER BY hits DESC, MAX(registry_decisions.confidence) DESC, "
-        "MAX(registry_decisions.created_at) DESC, m.object_id LIMIT ?",
-        [*branch_params, *readable_params, *params, cap],
     )
-    hits = dict(top)
-    ids = list(hits)
+    test = (readable, readable_params)
+    top, found = _best_matches(db, terms, test, (where, params, stale), cap)
+    hits = {row[0]: row[1] for row in top}
+    found.update(_details(db, [i for i in hits if i not in found], terms, test))
+    for object_id, count in hits.items():
+        found[object_id]["hits"] = count
+    # The index and the current text are disjoint and read in the same snapshot.
+    # Apply the candidate cap across both so stale postings cannot crowd out
+    # stronger current matches or influence the final rank.
+    dirty = _unindexed_matches(db, terms, where, params, readable, readable_params) if stale else ()
+    return nsmallest(
+        cap,
+        (*(found[i] for i in hits), *nsmallest(cap, dirty, key=_candidate_order)),
+        key=_candidate_order,
+    )
+
+
+def _best_matches(
+    db: Any, terms: Sequence[str], test: tuple, scope: tuple, cap: int
+) -> tuple[list[tuple], dict[str, dict]]:
+    """The best ``cap`` matches, and the details read on the way.
+
+    Every index row is in the original or the plain wording, so any match in a
+    readable decision counts, and the word index alone finds it. Reading each
+    row to check would take most of a search: a common word matches most
+    decisions. Counted the same way, a decision with hidden wording gets at
+    least its true count. So walk the matches in that order, count the hidden
+    ones exactly, and stop when no later one can still be among the best.
+    """
+    ranges = [word_range(term) for term in terms]
+    details: dict[str, dict] = {}
+    best: list[tuple] = []
+    done, limit = 0, cap if test[0] == EVERYTHING else _READ_AHEAD * cap
+    while True:
+        rows = _top_matches(db, terms, test, scope, limit)
+        while done < len(rows):
+            if len(best) == cap and _match_order(best[-1]) <= _match_order(rows[done]):
+                return best, details
+            chunk = rows[done : done + _CHUNK]
+            done += len(chunk)
+            hidden = [row[0] for row in chunk if not row[4]]
+            details.update(_details(db, hidden, terms, test, hidden=True))
+            for row in chunk:
+                count = row[1]
+                if not row[4]:
+                    words = details[row[0]]["words"]
+                    count = sum(any(low <= word <= high for word in words) for low, high in ranges)
+                if count:
+                    best.append((row[0], count, *row[2:]))
+            best = nsmallest(cap, best, key=_match_order)
+        settled = len(best) == cap and _match_order(best[-1]) <= _match_order(rows[-1])
+        if len(rows) < limit or settled:
+            return best, details
+        limit *= _READ_AHEAD
+
+
+def _details(
+    db: Any, ids: Sequence[str], terms: Sequence[str], test: tuple, *, hidden: bool = False
+) -> dict[str, dict]:
+    """Each decision's tie-break fields and its readable words that match a stem.
+
+    ``hidden`` says the viewer may read only the plain wording of all of them.
+    """
+    readable, readable_params = test
     found: dict[str, dict] = {}
     ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in terms)
     range_params = [v for term in terms for v in word_range(term)]
+    plain_only = " AND plain > 0" if hidden else ""
     for start in range(0, len(ids), 500):
         batch = ids[start : start + 500]
         marks = _marks(len(batch))
@@ -281,13 +340,12 @@ def candidates(
                 "person": a_kind == "human" and tier == "explicit_human",
                 "confidence": float(confidence or 0),
                 "created_at": float(created_at or 0),
-                "hits": hits[rid],
                 "title_words": [],
                 "words": [],
             }
         for object_id, word, original, plain in db.execute(
             f"SELECT object_id, word, original, plain FROM {WORDS} "  # noqa: S608
-            f"WHERE object_id IN ({marks}) AND ({ranges})",
+            f"WHERE object_id IN ({marks}) AND ({ranges}){plain_only}",
             [*batch, *range_params],
         ):
             row = found.get(object_id)
@@ -299,14 +357,56 @@ def candidates(
                 row["words"].append(word)
             if original == 2 or plain == 2:
                 row["title_words"].append(word)
-    # The index and the fallback are disjoint and read in the same snapshot.
-    # Apply the candidate cap across both so stale postings cannot crowd out
-    # stronger current matches or influence the final rank.
-    dirty = _unindexed_matches(db, terms, where, params, readable, readable_params)
-    return nsmallest(
-        cap,
-        (*found.values(), *nsmallest(cap, dirty, key=_candidate_order)),
-        key=_candidate_order,
+    return found
+
+
+def _match_order(row: tuple) -> tuple:
+    return (-row[1], -row[2], -row[3], row[0])
+
+
+def _top_matches(
+    db: Any, terms: Sequence[str], test: tuple, scope: tuple, limit: int
+) -> list[tuple]:
+    """``(id, stems matched, confidence, created_at, readable)`` of the best matches.
+
+    A word counts wherever the decision has it, readable or not.
+    """
+    readable, readable_params = test
+    where, params, stale = scope
+    # One bit per stem: a server can add those up per decision in parallel and
+    # without a sort, which COUNT(DISTINCT) needs. SQLite has no BIT_OR.
+    bits = db.server and len(terms) <= _MAX_BITS
+    union = " UNION ALL ".join(
+        f"SELECT object_id, {1 << i if bits else i} AS term FROM {WORDS} "  # noqa: S608
+        "WHERE word >= ? AND word <= ?"
+        for i in range(len(terms))
+    )
+    matched = "BIT_OR(m.term)" if bits else "COUNT(DISTINCT m.term)"
+    hits = " + ".join(f"((g.matched >> {i}) & 1)" for i in range(len(terms)))
+    current = ""
+    if stale:
+        # After the grouping: inside it, planners take the updated_at match for
+        # a rare one and pick a plan for a few rows.
+        current = (
+            f"WHERE EXISTS (SELECT 1 FROM {DOCS} s WHERE s.object_id = g.object_id "
+            "AND s.updated_at = g.updated_at) "
+        )
+    return db.execute(
+        f"SELECT g.object_id, {hits if bits else 'g.matched'} AS hits, g.confidence, "  # noqa: S608
+        f"g.created_at, g.may_read FROM (SELECT m.object_id, {matched} AS matched, "
+        f"MAX(CASE WHEN {readable} THEN 1 ELSE 0 END) AS may_read, "
+        "MAX(registry_decisions.confidence) AS confidence, "
+        "MAX(registry_decisions.created_at) AS created_at, "
+        "MAX(registry_decisions.updated_at) AS updated_at "
+        f"FROM ({union}) m JOIN registry_decisions ON registry_decisions.id = m.object_id "
+        f"WHERE ({where}) GROUP BY m.object_id) g {current}"
+        "ORDER BY hits DESC, g.confidence DESC, g.created_at DESC, g.object_id LIMIT ?",
+        [
+            *readable_params,
+            *(v for term in terms for v in word_range(term)),
+            *params,
+            limit,
+        ],
     )
 
 
