@@ -86,6 +86,13 @@ async def request_review(
         logger.exception("Could not request review of %s#%s", repository, number)
         raise RequestError("Could not request the review. Please try again.") from exc
     if created:
+        await asyncio.to_thread(
+            executor.store.record_pull,
+            ("github", owner, repo, number),
+            url=pull.url,
+            author=pull.author,
+            avatar_url=pull.author_avatar_url,
+        )
         executor.wake()
     return {"request_id": row.id, "status": row.state, "head_sha": row.head_sha, "created": created}
 

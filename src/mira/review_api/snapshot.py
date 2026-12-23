@@ -64,6 +64,7 @@ class PullMeta:
     url: str
     author: str
     changed_files: int
+    author_avatar_url: str = ""
 
 
 @dataclass
@@ -151,6 +152,7 @@ class SnapshotReader:
             url=data.get("html_url") or "",
             author=user.get("login") or "",
             changed_files=int(data.get("changed_files") or 0),
+            author_avatar_url=user.get("avatar_url") or "",
         )
 
     async def freeze(self, meta: PullMeta) -> FrozenSnapshot:

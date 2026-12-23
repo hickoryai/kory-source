@@ -211,6 +211,9 @@ export interface ActivityQueuePRModel {
   last_queued_at: number
   wait_rounds: number
   avg_wait_ms: number | null
+  pr_url: string
+  author_username: string
+  author_avatar_url: string
   latest_review: ActivityEventModel | null
 }
 

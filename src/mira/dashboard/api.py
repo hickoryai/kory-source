@@ -292,6 +292,9 @@ class ActivityQueuePRModel(BaseModel):
     last_queued_at: float
     wait_rounds: int
     avg_wait_ms: float | None
+    pr_url: str = ""
+    author_username: str = ""
+    author_avatar_url: str = ""
     latest_review: ActivityEventModel | None = None
 
 

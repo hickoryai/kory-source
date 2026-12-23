@@ -256,6 +256,9 @@ def list_activity(
             last_queued_at=summary.last_queued_at,
             wait_rounds=summary.wait_rounds,
             avg_wait_ms=summary.avg_wait_ms,
+            pr_url=summary.pr_url,
+            author_username=summary.author,
+            author_avatar_url=summary.author_avatar_url,
             # Keep identity for a live PR outside the capped event feed.
             latest_review=latest_matching.get((p, o, r, n))
             if (p, o, r, n) not in completed_keys

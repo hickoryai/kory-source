@@ -27,12 +27,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (migration 033). `jev_report` prints that time's p50 and p95, and how many
   searches reached the deadline.
 - **Review and wait times read in whole minutes.** Activity, its detail panel
-  and the Dashboard's Avg Review Time card show `54m` instead of `3268.8s`.
+  and the Dashboard's review and wait times show `54m` instead of `3268.8s`.
   Anything under one minute shows `<1m`. Activity opens sorted by Last Queued
   At, newest first.
+- **Activity has a status filter.** Show only In-Flight, Waiting or Completed
+  pull requests.
 
 ### Fixed
 
+- **A pull request on its first review shows its author and link.** Activity
+  took both from a finished review, so they were blank until one posted. They
+  are now saved when a review is queued, and again when it is picked up, which
+  fills in requests queued by an earlier version.
 - **A waiting automatic review no longer starts on a commit that is already
   final.** When every posted review of the commit is 5/5, the waiting review is
   skipped with `final_review_posted`, and Activity shows the pull request as

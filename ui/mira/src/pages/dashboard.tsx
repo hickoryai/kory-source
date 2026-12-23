@@ -148,7 +148,7 @@ export function DashboardPage() {
                   {queue ? queue.in_flight : "—"} being reviewed
                 </div>
                 <div className="text-muted-foreground">
-                  {formatWait(queue?.avg_wait_ms_24h)} avg review wait time
+                  {formatMinutes(queue?.avg_wait_ms_24h)} avg review wait time
                 </div>
               </>
             )}
@@ -515,19 +515,6 @@ function CategoryBarChart({ categories }: { categories: Record<string, number> }
       </BarChart>
     </ChartContainer>
   )
-}
-
-// Mean wait of review rounds started in the last 24h, or an em dash when
-// there were no samples.
-function formatWait(ms: number | null | undefined): string {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return "—"
-  const seconds = Math.round(ms / 1000)
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.round(seconds / 60)
-  if (minutes < 60) return `${minutes}m`
-  const hours = Math.floor(minutes / 60)
-  const rest = minutes % 60
-  return rest ? `${hours}h ${rest}m` : `${hours}h`
 }
 
 function SecurityAlertsCard({

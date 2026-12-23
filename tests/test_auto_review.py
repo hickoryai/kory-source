@@ -2785,6 +2785,69 @@ async def test_posted_four_of_five_head_still_queues_its_gate(
     assert rows == {"opinion": "posted", "gate": "queued"}
 
 
+def _pull_details(store: AutoReviewStore) -> tuple[str, str, str]:
+    key = ("github", "hickoryai", "hickory-ai", 7)
+    row = store.queue_activity([key])[key]
+    return row.pr_url, row.author, row.author_avatar_url
+
+
+async def test_webhook_records_who_opened_the_pull_request(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable(monkeypatch, db)
+    payload = _payload()
+    payload["pull_request"]["html_url"] = "https://git.example/7"
+    payload["pull_request"]["user"]["avatar_url"] = "https://a/7"
+
+    await _dispatch(db, payload, monkeypatch)
+
+    assert _pull_details(_store(db)) == ("https://git.example/7", "octocat", "https://a/7")
+
+
+async def test_pickup_fills_in_details_a_queued_request_lacks(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(db)
+    job = _running(store)
+    assert _pull_details(store) == ("", "", "")
+
+    await _execute(store, job, monkeypatch, _FlakyProvider([]))
+
+    meta = _frozen(HEAD).meta
+    assert _pull_details(store) == (meta.url, meta.author, meta.author_avatar_url)
+    assert meta.url and meta.author
+
+
+def test_pull_details_keep_known_values(db: AppDatabase) -> None:
+    store = _store(db)
+    _running(store)
+    key = ("github", "hickoryai", "hickory-ai", 7)
+    store.record_pull(key, url="https://git.example/7", author="old", avatar_url="https://a/1")
+    store.record_pull(key, url="https://git.example/8", author="new", avatar_url="https://a/2")
+    assert _pull_details(store) == ("https://git.example/8", "new", "https://a/2")
+
+    # GitHub sends no user for a deleted account.
+    store.record_pull(key, url="https://git.example/9", author="", avatar_url="")
+
+    assert _pull_details(store) == ("https://git.example/9", "new", "https://a/2")
+
+
+async def test_failing_to_save_pull_details_does_not_stop_the_review(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = _store(db)
+    job = _running(store)
+    save = store.record_pull
+    monkeypatch.setattr(  # The columns are NOT NULL, so the database refuses this.
+        store, "record_pull", lambda key, **_: save(key, url="u", author=None, avatar_url=None)
+    )
+
+    await _execute(store, job, monkeypatch, _FlakyProvider([]))
+
+    assert store.get(job.id).state == "posted"
+    assert "pull request details not saved" in caplog.text
+
+
 def _wait_for_retry(store: AutoReviewStore, role: str = "gate") -> AutoReviewRequest:
     """A review of HEAD whose first attempt failed and is back in the queue."""
     job = _running(store, role=role)

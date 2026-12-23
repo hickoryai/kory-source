@@ -94,7 +94,7 @@ function statCards() {
 
 describe("DashboardPage stat cards", () => {
   it("shows exactly three cards in order with review queue stats", async () => {
-    mockQueue(Promise.resolve({ awaiting: 7, in_flight: 2, avg_wait_ms_24h: 95_000 }))
+    mockQueue(Promise.resolve({ awaiting: 7, in_flight: 2, avg_wait_ms_24h: 5_700_000 }))
     renderDashboard()
 
     await screen.findByText("2 being reviewed")
@@ -103,7 +103,7 @@ describe("DashboardPage stat cards", () => {
     expect(cards).toHaveLength(3)
     expect(within(cards[0]).getByText("PRs Awaiting Review")).toBeTruthy()
     expect(within(cards[0]).getByText("7")).toBeTruthy()
-    expect(within(cards[0]).getByText("2m avg review wait time")).toBeTruthy()
+    expect(within(cards[0]).getByText("95m avg review wait time")).toBeTruthy()
     expect(within(cards[1]).getByText("Avg Review Time")).toBeTruthy()
     expect(within(cards[1]).getByText("54m")).toBeTruthy()
     expect(within(cards[2]).getByText("Security Alerts")).toBeTruthy()

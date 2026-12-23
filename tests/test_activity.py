@@ -190,6 +190,24 @@ def test_queue_only_prs_are_filtered_before_the_completed_limit(patched_db: AppD
     assert not core.list_activity(repo="acme/disabled").queue_prs
 
 
+def test_first_review_shows_the_author_and_link(patched_db: AppDatabase):
+    queue = AutoReviewStore(patched_db)
+    _round(queue, 3, "running", 100, 104, repo="external")
+    key = ("github", "acme", "external", 3)
+    queue.record_pull(key, url="https://git.example/3", author="first", avatar_url="")
+    queue.record_pull(key, url="https://git.example/3", author="dev", avatar_url="https://a/1")
+    queue.record_pull(key, url="", author="", avatar_url="")  # Nothing known: keep the row.
+
+    (pr,) = core.list_activity().queue_prs
+
+    assert (pr.status, pr.pr_url, pr.author_username, pr.author_avatar_url) == (
+        "In-Flight",
+        "https://git.example/3",
+        "dev",
+        "https://a/1",
+    )
+
+
 def test_active_pr_can_match_review_categories_beyond_the_completed_limit(patched_db: AppDatabase):
     _seed(patched_db)
     _round(AutoReviewStore(patched_db), 1, "queued", 400)
