@@ -1,11 +1,14 @@
 """Update jobs for the shared hooks, skills and rules, from the push event to the closed seat."""
 
+import asyncio
 import gzip
 import json
 import os
 import subprocess
 import sys
 import tomllib
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -79,6 +82,7 @@ class Linear:
 
     def __init__(self):
         self.tickets: dict[str, dict] = {}
+        self.finished: list[tuple[str, bool]] = []
         self.broken = False
 
     def create(self, issue_id, **fields):
@@ -91,6 +95,11 @@ class Linear:
             "identifier": f"EX-{number}",
             "url": f"https://linear.app/example/issue/EX-{number}",
         }
+
+    def finish(self, issue_id, *, organization, completed):
+        if self.broken:
+            raise lin.LinearError("no answer")
+        self.finished.append((issue_id, completed))
 
 
 class JobEvidence(Evidence):
@@ -377,10 +386,98 @@ def test_other_pushes_create_no_job(world, hooked, event):
     assert world.jobs() == [] and world.reader.reads == []
 
 
-def test_no_named_source_trusts_no_push(world, hooked, monkeypatch):
-    monkeypatch.delenv(stj.SOURCE_ENV)
+@pytest.mark.parametrize("setting", ["off", "0", "False", "no"])
+def test_the_setting_can_stop_the_updates(world, hooked, monkeypatch, setting):
+    monkeypatch.setenv(stj.SOURCE_ENV, setting)
     hooked(push_event())
+    world.service.scan_shared_updates()
+    assert world.jobs() == [] and world.reader.reads == []
+
+
+@pytest.mark.parametrize("setting", [None, ""])
+def test_with_nothing_set_the_source_is_the_owners_kory_source(world, hooked, monkeypatch, setting):
+    monkeypatch.delenv(stj.SOURCE_ENV)
+    if setting is not None:
+        monkeypatch.setenv(stj.SOURCE_ENV, setting)
+    for name in ("example/Kory-Source", "impostor/kory-source"):
+        world.reader.repos[name] = originals()
+    hooked(push_event())  # Another name.
+    hooked(push_event("impostor/kory-source"))  # Another owner.
+    assert world.jobs() == [] and world.reader.reads == []
+    hooked(push_event("example/Kory-Source"))
+    [job] = world.jobs()
+    assert (job["repository"], job["source_repository"]) == (REPO, "example/Kory-Source")
+
+
+def test_repositories_of_two_owners_need_the_setting(monkeypatch):
+    monkeypatch.delenv(stj.SOURCE_ENV, raising=False)
+    assert stj.named_source(["a/one", "A/two"]) == "a/kory-source"
+    assert stj.named_source(["a/one", "b/two"]) == stj.named_source([]) == ""
+    monkeypatch.setenv(stj.SOURCE_ENV, "B/Shared")
+    assert stj.named_source(["a/one", "b/two"]) == "b/shared"
+
+
+# ── the regular check ──────────────────────────────────────────────────
+
+
+def test_the_regular_check_finds_a_lost_push_once(world, monkeypatch):
+    monkeypatch.setenv(stj.SOURCE_ENV, SOURCE)
+    world.reader.repos[SOURCE.lower()] = world.reader.repos[SOURCE]
+    world.service.scan_shared_updates()
+    [job] = world.jobs()
+    world.service.scan_shared_updates()
+    world.begin(job)
+    world.service.scan_shared_updates()
+    assert [row["id"] for row in world.push()] == [job["id"]]
+    assert len(world.linear.tickets) == 1
+
+
+def test_a_source_that_cannot_be_read_does_not_break_the_loop(world, monkeypatch):
+    monkeypatch.setenv(stj.SOURCE_ENV, SOURCE)
+    world.reader.broken.add(SOURCE.lower())
+    world.service.scan_shared_updates()
     assert world.jobs() == []
+
+
+async def test_the_loop_checks_on_its_interval_and_at_once_after_a_stop(monkeypatch):
+    ticks = iter(range(100))
+    state = {"now": 0.0, "enabled": False}
+    scans = []
+
+    class Service:
+        def __init__(self, *_):
+            pass
+
+        def reconcile(self):
+            state["now"], state["enabled"] = STEPS[next(ticks)]
+
+        def enabled(self):
+            return state["enabled"]
+
+        def scan_shared_updates(self):
+            scans.append(state["now"])
+
+    late = stj.SCAN_SECONDS
+    STEPS = [(0.0, False), (30.0, True), (60.0, True), (30.0 + late, True), (0.0, False)]
+    config = SimpleNamespace(organization="o", repositories={"a/b": "t"})
+    monkeypatch.setattr(ticket_api, "TicketDispatch", Service)
+    monkeypatch.setattr(ticket_api, "TicketEvidence", nullcontext)
+    monkeypatch.setattr(ticket_api, "get_network", lambda: None)
+    monkeypatch.setattr(ticket_api.DispatchConfig, "from_env", lambda: config)
+    monkeypatch.setattr(ticket_api, "time", SimpleNamespace(monotonic=lambda: state["now"]))
+    slept = 0
+
+    async def sleep(_):
+        nonlocal slept
+        slept += 1
+        if slept == len(STEPS):
+            raise asyncio.CancelledError
+
+    real = asyncio.to_thread
+    monkeypatch.setattr(ticket_api, "asyncio", SimpleNamespace(to_thread=real, sleep=sleep))
+    with pytest.raises(asyncio.CancelledError):
+        await ticket_api.run_ticket_reconciliation()
+    assert scans == [30.0, 30.0 + late]
 
 
 @pytest.mark.parametrize("fault", ["installed", "no_script"])
@@ -547,7 +644,8 @@ def test_a_version_that_returns_after_its_job_ended_gets_a_new_job(world):
     world.push()
     world.reader.repos[REPO][LOCK] = "newer"
     version = world.change(original)
-    [job] = world.push()
+    ended, job = world.push()
+    assert ended["id"] == first["id"] and ended["state"] == "current"
     assert job["version"] == version and job["issue_id"] != first["issue_id"]
     assert world.offers() == [job["assignment_id"]]
 
@@ -560,6 +658,51 @@ def test_a_repository_that_became_current_closes_its_waiting_job(world):
 
 
 # ── the ticket ─────────────────────────────────────────────────────────
+
+
+def test_a_job_that_ends_without_a_pull_request_closes_its_ticket_once(world):
+    [job] = world.push()
+    claim = world.begin(job)
+    world.install()
+    world.report(claim, "stopped")
+    world.linear.broken = True
+    world.service.reconcile()
+    assert world.jobs()[0]["state"] == "current" and world.linear.finished == []
+    world.linear.broken = False
+    world.service.reconcile()
+    assert world.linear.finished == []  # It waits after a failure.
+    world.net.clock.now += stj.RECHECK_SECONDS
+    world.service.reconcile()
+    world.service.reconcile()
+    assert world.linear.finished == [(job["issue_id"], True)]
+
+
+def test_a_dropped_job_cancels_its_ticket_even_when_its_version_returns(world):
+    guard = ".agents/hooks/kory-source/guard.py"
+    original = world.reader.repos[SOURCE][guard]
+    [first] = world.push()
+    world.begin(first)
+    world.change("# second\n")
+    second = world.push()[1]
+    world.change(original)
+    world.push()  # Drops the second job.
+    world.change("# second\n")
+    third = world.push()[-1]  # The version returns before the ticket was closed.
+    assert third["version"] and third["issue_id"] != second["issue_id"]
+    world.service.reconcile()
+    assert world.linear.finished == [(second["issue_id"], False)]
+
+
+def test_a_stopped_dispatcher_closes_no_ticket(world):
+    [job] = world.push()
+    world.install()
+    world.push()
+    world.service.switch(True)
+    world.service.reconcile()
+    assert world.linear.finished == []
+    world.service.switch(False)
+    world.service.reconcile()
+    assert world.linear.finished == [(job["issue_id"], True)]
 
 
 def test_no_create_key_saves_the_job_and_launches_nothing(world, monkeypatch):
@@ -762,6 +905,7 @@ class LinearServer:
     def __init__(self, organization=ORGANIZATION):
         self.organization = organization
         self.issue = None
+        self.state = "unstarted"
         self.lose_answer = False
         self.sent: list[dict] = []
 
@@ -778,13 +922,23 @@ class LinearServer:
             if self.lose_answer:
                 raise httpx.ReadTimeout("timed out", request=request)
             data = {"issueCreate": {"success": True, "issue": self.issue}}
+        elif body["query"] == lin.ISSUE_CLOSE:
+            self.state = body["variables"]["input"]["stateId"]
+            data = {"issueUpdate": {"success": True, "issue": {"id": body["variables"]["id"]}}}
         elif body["query"] == lin.KEY_ORGANIZATION_QUERY:
             data = {"organization": {"id": self.organization}}
         elif self.issue is None:
             error = {"message": "Entity not found: Issue"}
             return httpx.Response(200, json={"errors": [error]})
         else:
-            data = {"organization": {"id": self.organization}, "issue": self.issue}
+            kinds = [("backlog", 0), ("completed", 3), ("completed", 2), ("canceled", 4)]
+            nodes = [{"id": f"{k}-{at}", "type": k, "position": at} for k, at in kinds]
+            issue = {
+                **self.issue,
+                "state": {"type": self.state.split("-")[0]},
+                "team": {"states": {"nodes": nodes}},
+            }
+            data = {"organization": {"id": self.organization}, "issue": issue}
         return httpx.Response(200, json={"data": data})
 
     def creator(self):
@@ -815,6 +969,26 @@ def test_a_key_of_another_organization_is_refused(exists):
     assert server.writes == []
 
 
+@pytest.mark.parametrize("completed, state", [(True, "completed-2"), (False, "canceled-4")])
+def test_a_ticket_is_closed_once_in_the_first_matching_state(completed, state):
+    server = LinearServer()
+    server.creator().finish(ISSUE, organization=ORGANIZATION, completed=completed)
+    assert server.state == "unstarted"  # No such ticket: nothing to close.
+    server.creator().create(ISSUE, **FIELDS)
+    for _ in range(2):
+        server.creator().finish(ISSUE, organization=ORGANIZATION, completed=completed)
+    assert server.state == state
+    assert [body["query"] for body in server.sent].count(lin.ISSUE_CLOSE) == 1
+
+
+def test_a_key_of_another_organization_closes_nothing():
+    server = LinearServer(organization="another")
+    server.issue = {"id": ISSUE}
+    with pytest.raises(lin.LinearError, match="another organization"):
+        server.creator().finish(ISSUE, organization=ORGANIZATION, completed=True)
+    assert server.state == "unstarted"
+
+
 def test_the_documents_validate_against_linear_schema():
     graphql = pytest.importorskip("graphql")
     from graphql.execution.values import get_variable_values
@@ -824,10 +998,13 @@ def test_the_documents_validate_against_linear_schema():
         schema = graphql.build_schema(fh.read())
     server = LinearServer()
     server.creator().create(ISSUE, **FIELDS)
+    server.creator().finish(ISSUE, organization=ORGANIZATION, completed=True)
     assert [body["query"] for body in server.sent] == [
         lin.CREATED_ISSUE_QUERY,
         lin.KEY_ORGANIZATION_QUERY,
         lin.ISSUE_CREATE,
+        lin.ISSUE_TO_CLOSE_QUERY,
+        lin.ISSUE_CLOSE,
     ]
     for body in server.sent:
         document = graphql.parse(body["query"])

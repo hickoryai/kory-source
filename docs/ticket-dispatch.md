@@ -24,8 +24,8 @@ Supply these settings at runtime.
 | `KORY_SOURCE_TICKET_INTAKE_TOKEN` | Dedicated bearer secret for the trusted intake runner. |
 | `KORY_SOURCE_TICKET_GITHUB_TOKEN` | Read-only GitHub token with access to pull requests in the configured repositories. |
 | `LINEAR_SYNC_API_KEY` | Read-only Linear credential. |
-| `KORY_SOURCE_SHARED_TOOLING_SOURCE` | The one GitHub `owner/name` that holds the shared files. See "Shared files update jobs". |
-| `KORY_SOURCE_TICKET_LINEAR_CREATE_KEY` | Linear credential that may read and create issues in the mapped teams. Only shared files update jobs use it. |
+| `KORY_SOURCE_SHARED_TOOLING_SOURCE` | Optional. The one GitHub `owner/name` that holds the shared files. Unset, it is the repository named `kory-source` of the owner of the enabled repositories. `off` stops the updates. See "Shared files update jobs". |
+| `KORY_SOURCE_TICKET_LINEAR_CREATE_KEY` | Linear credential that may read, create and update issues in the mapped teams. Only shared files update jobs use it. |
 | `KORY_SOURCE_AUTO_REVIEW_TOKEN` | Existing review worker bearer. |
 
 The owner authorizes ticket execution by repository on the workstation's Agents
@@ -111,11 +111,17 @@ enabled repository that is behind one update job. A job is a Linear ticket that
 Source creates and a normal queued assignment. Offers, claims, launch policy,
 receipts, progress and ship checks are the same as for any ticket.
 
-**Trigger.** A signed push event for the default branch of the repository named
-by `KORY_SOURCE_SHARED_TOOLING_SOURCE`. A push from any other repository creates
-no job, even if that repository holds the install script. The named repository
-must also hold the script and no `installed.json`. While the setting is empty,
-no push is trusted and no job is made.
+**Source.** One repository. With nothing set it is `kory-source` under the owner
+of the repositories in `KORY_SOURCE_TICKET_REPOSITORIES`. If those have more than
+one owner, name it in `KORY_SOURCE_SHARED_TOOLING_SOURCE`; until then no job is
+made. The setting also replaces the default, and `off` stops the updates. No other
+repository creates a job, even if it holds the install script. The source must
+hold the script and no `installed.json`.
+
+**Trigger.** A signed push event for the source's default branch. Source also
+compares the versions every 15 minutes, and right after dispatch starts again. So
+a push that was lost, or came while dispatch was stopped, is picked up by itself.
+A change that already has a job gets no second one.
 
 **Version.** A digest of every shared file and entry in the originals, computed
 by the install script's own `install_state.py`. The script records it as `source`
@@ -152,18 +158,17 @@ and on each enabled repository. Without the create credential a job is saved as
 `needs_ticket` and nothing launches. A failed creation is tried again after five
 minutes under the same issue ID, so a lost answer makes no second ticket.
 
+**End.** A merged pull request ends the ticket as usual. Source closes the ticket
+of a job that ended without one: as completed when the repository is current, else
+as canceled. A failure is tried again after five minutes.
+
 **Limits.**
 
-- The dispatcher switch and the administrator pause decide. A push that arrives
-  while dispatch is stopped creates no job.
-- A lost push event is not retried and nothing polls for one. The next push to
-  the source creates the missing jobs, and the check at claim time closes a job
-  whose repository is already current.
+- The dispatcher switch and the administrator pause decide. While dispatch is
+  stopped no job is created and no ticket is closed.
 - The deployed image versions files with the `install_state.py` it was built
   with. If a push changes how that file computes the version, jobs can be wrong
   until the next release.
-- Source does not close Linear tickets. A person closes the ticket of a job that
-  ended without a pull request.
 
 ## MCP handoff
 

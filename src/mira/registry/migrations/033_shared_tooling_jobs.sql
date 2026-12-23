@@ -3,6 +3,7 @@
 -- `state` is needs_ticket, ticketed, current, not_installed or superseded. Once
 -- ticketed, the linked ticket assignment holds the progress. `issue_id` is
 -- chosen before the ticket is created, so a retry finds the same ticket.
+-- `ticket_closed` is 1 once the ticket of an ended job is closed in Linear.
 CREATE TABLE IF NOT EXISTS registry_shared_tooling_jobs (
     id TEXT PRIMARY KEY,
     repository TEXT NOT NULL,
@@ -12,6 +13,7 @@ CREATE TABLE IF NOT EXISTS registry_shared_tooling_jobs (
     issue_id TEXT NOT NULL,
     assignment_id TEXT NOT NULL DEFAULT '',
     checked_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    ticket_closed INTEGER NOT NULL DEFAULT 0,
     created_at DOUBLE PRECISION NOT NULL,
     updated_at DOUBLE PRECISION NOT NULL,
     UNIQUE (repository, version)

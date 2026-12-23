@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import logging
 import os
+import time
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from mira.registry.agent_network import get_network
 from mira.registry.agents_api import _call, _user
+from mira.registry.shared_tooling_jobs import SCAN_SECONDS
 from mira.registry.ticket_dispatch import REPOSITORY, DispatchConfig, ProgressState, TicketDispatch
 from mira.registry.ticket_evidence import EvidenceUnavailable, TicketEvidence
 from mira.review_api.tokens import transport_allowed
@@ -193,11 +195,19 @@ def pause(body: Pause, request: Request) -> dict:
 
 
 async def run_ticket_reconciliation(interval: float = 30) -> None:
+    scanned = float("-inf")
+
     def reconcile() -> None:
+        nonlocal scanned
         config = DispatchConfig.from_env()
         if config.organization and config.repositories:
             with TicketEvidence() as evidence:
-                TicketDispatch(get_network(), config, evidence).reconcile()
+                service = TicketDispatch(get_network(), config, evidence)
+                service.reconcile()
+                # While stopped the time does not count, so a restart checks at once.
+                if service.enabled() and time.monotonic() - scanned >= SCAN_SECONDS:
+                    scanned = time.monotonic()
+                    service.scan_shared_updates()
 
     while True:
         try:

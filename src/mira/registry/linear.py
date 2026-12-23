@@ -581,13 +581,28 @@ mutation JobIssueCreate($input: IssueCreateInput!) {
   issueCreate(input: $input) { success issue { id identifier url } }
 }
 """
+ISSUE_TO_CLOSE_QUERY = """
+query IssueToClose($id: String!) {
+  organization { id }
+  issue(id: $id) {
+    id
+    state { type }
+    team { states(first: 100) { nodes { id type position } } }
+  }
+}
+"""
+ISSUE_CLOSE = """
+mutation JobIssueClose($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) { success issue { id } }
+}
+"""
 
 
 class LinearIssueCreator:
-    """Creates one ticket under an id the caller chose beforehand.
+    """Creates and closes one ticket under an id the caller chose beforehand.
 
     Only ``mira.registry.shared_tooling_jobs`` uses it, with a key that may
-    create issues. The write is sent once per call. A lost answer is safe: the
+    create and update issues. The write is sent once per call. A lost answer is safe: the
     next call finds the ticket by its id and creates no second one.
     """
 
@@ -618,9 +633,9 @@ class LinearIssueCreator:
         if self._owns_http:
             self._http.close()
 
-    def _existing(self, issue_id: str, organization: str) -> dict | None:
+    def _existing(self, query: str, issue_id: str, organization: str) -> dict | None:
         try:
-            data = self._reader.query(CREATED_ISSUE_QUERY, {"id": issue_id})
+            data = self._reader.query(query, {"id": issue_id})
         except LinearGraphQLError as exc:
             if not _not_found(exc):
                 raise
@@ -629,11 +644,40 @@ class LinearIssueCreator:
             raise LinearError("the Linear key belongs to another organization")
         return data.get("issue")
 
+    def _write(self, query: str, variables: dict, field: str) -> dict:
+        resp = self._http.post(
+            self._endpoint,
+            headers=self._headers,
+            json={"query": query, "variables": variables},
+            timeout=EDIT_TIMEOUT_SECONDS,
+        )
+        if resp.status_code != 200:
+            raise LinearError(f"Linear refused the ticket: HTTP {resp.status_code}")
+        body = resp.json()
+        if body.get("errors"):
+            raise LinearGraphQLError("Linear refused the ticket", body["errors"])
+        payload = (body.get("data") or {}).get(field) or {}
+        return (payload.get("issue") or {}) if payload.get("success") else {}
+
+    def finish(self, issue_id: str, *, organization: str, completed: bool) -> None:
+        """Close the ticket. One that is missing or already closed is left alone."""
+        issue = self._existing(ISSUE_TO_CLOSE_QUERY, issue_id, organization)
+        if not issue or issue["state"]["type"] in ("completed", "canceled", "duplicate"):
+            return
+        kind = "completed" if completed else "canceled"
+        states = [node for node in issue["team"]["states"]["nodes"] if node["type"] == kind]
+        if not states:
+            raise LinearError(f"the team has no {kind} state")
+        state = min(states, key=lambda node: node["position"])
+        fields = {"id": issue_id, "input": {"stateId": state["id"]}}
+        if self._write(ISSUE_CLOSE, fields, "issueUpdate").get("id") != issue_id:
+            raise LinearError("Linear did not close the ticket")
+
     def create(
         self, issue_id: str, *, organization: str, team_id: str, title: str, description: str
     ) -> dict:
         """``{"id", "identifier", "url"}`` of the ticket with this id."""
-        issue = self._existing(issue_id, organization)
+        issue = self._existing(CREATED_ISSUE_QUERY, issue_id, organization)
         if issue is None:
             fields = {
                 "id": issue_id,
@@ -641,19 +685,7 @@ class LinearIssueCreator:
                 "title": title,
                 "description": description,
             }
-            resp = self._http.post(
-                self._endpoint,
-                headers=self._headers,
-                json={"query": ISSUE_CREATE, "variables": {"input": fields}},
-                timeout=EDIT_TIMEOUT_SECONDS,
-            )
-            if resp.status_code != 200:
-                raise LinearError(f"Linear refused the ticket: HTTP {resp.status_code}")
-            body = resp.json()
-            if body.get("errors"):
-                raise LinearGraphQLError("Linear refused the ticket", body["errors"])
-            payload = (body.get("data") or {}).get("issueCreate") or {}
-            issue = payload.get("issue") if payload.get("success") else None
+            issue = self._write(ISSUE_CREATE, {"input": fields}, "issueCreate")
         if not issue or issue.get("id") != issue_id:
             raise LinearError("Linear did not return the ticket")
         return {key: issue[key] for key in ("id", "identifier", "url")}

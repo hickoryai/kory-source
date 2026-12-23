@@ -18,6 +18,7 @@ from mira.registry.shared_tooling_jobs import (
     RECHECK_SECONDS,
     SharedToolingJobs,
     installed_version,
+    named_source,
     source_version,
 )
 from mira.registry.ticket_evidence import EvidenceUnavailable, TicketEvidence, pr_number, pr_url
@@ -486,6 +487,27 @@ class TicketDispatch:
                 self.jobs.request(repository, version, source, current=installed == version)
         self.create_job_tickets()
 
+    def scan_shared_updates(self) -> None:
+        """Find a change whose push was lost or came while dispatch was stopped."""
+        if source := named_source(self.config.repositories):
+            try:
+                self.request_shared_updates(source)
+            except RulesReadError as exc:
+                logger.warning("Shared files source %s not read: %s", source, exc)
+
+    def close_job_tickets(self) -> None:
+        """Close the ticket of each job that ended without a pull request."""
+        for job in self.jobs.needing_close():
+            if not self.enabled() or not self._repo_allowed(job["repository"]):
+                continue
+            try:
+                self.jobs.close_ticket(job, self.config.organization)
+                done: dict = {"ticket_closed": 1}
+            except EvidenceUnavailable:
+                done = {"checked_at": self.net.clock()}
+            with self.net._locked():
+                self.jobs.update(job, **done)
+
     def create_job_tickets(self) -> None:
         """Create the ticket and the queued assignment of each job that has none."""
         for job in self.jobs.needing_ticket():
@@ -947,6 +969,7 @@ class TicketDispatch:
             except EvidenceUnavailable:
                 logger.warning("Ticket dispatch could not verify GitHub evidence for %s", row["id"])
         self.create_job_tickets()
+        self.close_job_tickets()
 
     def _settle_job(self, row: dict) -> bool:
         """Settle an update job whose session opened no pull request."""

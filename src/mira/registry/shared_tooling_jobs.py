@@ -1,7 +1,8 @@
 """One update job per repository when the shared hooks, skills and rules change.
 
-A push to the default branch of the one repository named by
-``KORY_SOURCE_SHARED_TOOLING_SOURCE`` starts it (``on_push``). The version is the
+A push to the default branch of the one source repository (``named_source``)
+starts it (``on_push``). A regular check in the ticket reconciliation loop finds a
+change whose push was lost or came while dispatch was stopped. The version is the
 digest of all the originals that the install script records as ``source`` in
 ``installed.json``, computed by the script's own ``install_state.py``. Each
 repository in the ticket dispatch allowlist whose ``installed.json`` records
@@ -21,7 +22,8 @@ import os
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 from types import ModuleType
@@ -36,6 +38,11 @@ from mira.registry.ticket_evidence import LINEAR_ENDPOINT_ENV, EvidenceUnavailab
 logger = logging.getLogger(__name__)
 
 SOURCE_ENV = "KORY_SOURCE_SHARED_TOOLING_SOURCE"
+# The source has this name, under the owner of the enabled repositories, unless
+# the setting names another repository. These settings stop the updates.
+SOURCE_NAME = "kory-source"
+SOURCE_OFF = ("off", "0", "false", "no")
+SCAN_SECONDS = 900
 CREATE_KEY_ENV = "KORY_SOURCE_TICKET_LINEAR_CREATE_KEY"
 # A failed ticket creation, and a session that opened no pull request, are
 # looked at again at most this often.
@@ -53,6 +60,7 @@ COLUMNS = (
     "issue_id",
     "assignment_id",
     "checked_at",
+    "ticket_closed",
     "created_at",
     "updated_at",
 )
@@ -88,6 +96,15 @@ def install_state() -> ModuleType:
     finally:
         sys.path.remove(str(folder))
     return module
+
+
+def named_source(repositories: Iterable[str]) -> str:
+    """The one repository whose pushes count, or "" when updates are off or it is unclear."""
+    setting = os.environ.get(SOURCE_ENV, "").strip().lower()
+    if setting:
+        return "" if setting in SOURCE_OFF else setting
+    owners = {repository.split("/")[0].lower() for repository in repositories}
+    return f"{owners.pop()}/{SOURCE_NAME}" if len(owners) == 1 else ""
 
 
 def source_version(reader: Reader, repository: str) -> str:
@@ -212,8 +229,11 @@ class SharedToolingJobs:
         return False
 
     def close(self, job: dict, state: str) -> None:
-        """End a job nobody has started, or whose session has nothing left to do."""
-        self.update(job, state=state)
+        """End a job nobody has started, or whose session has nothing left to do.
+
+        Its ticket is closed by the next reconciliation (``needing_close``).
+        """
+        self.update(job, state=state, checked_at=0)
         self.db.execute(
             "UPDATE registry_ticket_assignments SET status = 'held', stall_reason = ?, "
             "updated_at = ? WHERE id = ? AND status IN ('queued', 'released')",
@@ -245,7 +265,8 @@ class SharedToolingJobs:
             return
         if same:
             # The source moved away from this version and came back to it.
-            self.db.execute("DELETE FROM registry_shared_tooling_jobs WHERE id = ?", (same["id"],))
+            # Its row stays until its ticket is closed, and gives up the version.
+            self.update(same, version=f"{version}#{same['id']}")
         if waiting:
             self.update(waiting[0], version=version, source_repository=source, created_at=now)
             for job in waiting[1:]:
@@ -290,42 +311,66 @@ class SharedToolingJobs:
             (self.clock() - RECHECK_SECONDS,),
         )
 
-    def create_ticket(self, job: dict, organization: str, team_id: str) -> dict:
-        """The job's Linear ticket, created on the first call that reaches Linear."""
-        names = {"source": job["source_repository"], "repository": job["repository"]}
-        creator = self._linear or LinearIssueCreator(
+    def needing_close(self) -> list[dict]:
+        """Ended jobs whose ticket may still be open. A lost answer can hide a created one."""
+        if not (self._linear or os.environ.get(CREATE_KEY_ENV)):
+            return []
+        return self._rows(
+            "state IN ('current', 'not_installed', 'superseded') AND ticket_closed = 0 "
+            "AND checked_at <= ? ORDER BY created_at, id",
+            (self.clock() - RECHECK_SECONDS,),
+        )
+
+    @contextmanager
+    def _writer(self, action: str) -> Iterator[LinearIssueCreator]:
+        writer = self._linear or LinearIssueCreator(
             os.environ.get(CREATE_KEY_ENV, ""),
             endpoint=os.environ.get(LINEAR_ENDPOINT_ENV, "") or DEFAULT_ENDPOINT,
         )
         try:
-            return creator.create(
+            yield writer
+        except (LinearError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Shared files ticket was not %s: %s", action, type(exc).__name__)
+            raise EvidenceUnavailable(f"The ticket was not {action}") from None
+        finally:
+            if writer is not self._linear:
+                writer.close()
+
+    def create_ticket(self, job: dict, organization: str, team_id: str) -> dict:
+        """The job's Linear ticket, created on the first call that reaches Linear."""
+        names = {"source": job["source_repository"], "repository": job["repository"]}
+        with self._writer("created") as linear:
+            return linear.create(
                 job["issue_id"],
                 organization=organization,
                 team_id=team_id,
                 title=TITLE.format(**names),
                 description=BODY.format(**names),
             )
-        except (LinearError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            logger.warning("Shared files ticket was not created: %s", type(exc).__name__)
-            raise EvidenceUnavailable("Linear did not create the ticket") from None
-        finally:
-            if creator is not self._linear:
-                creator.close()
+
+    def close_ticket(self, job: dict, organization: str) -> None:
+        """Completed when the repository is current, else canceled."""
+        with self._writer("closed") as linear:
+            linear.finish(
+                job["issue_id"], organization=organization, completed=job["state"] == "current"
+            )
 
 
 def on_push(payload: Mapping[str, Any]) -> None:
     """A verified push event. Only a default-branch push to the named source counts."""
     try:
-        source = os.environ.get(SOURCE_ENV, "").strip()
         repository = payload.get("repository") or {}
         name = str(repository.get("full_name") or "")
         branch = str(repository.get("default_branch") or "")
-        if not source or name.lower() != source.lower():
-            return
+        wanted = os.environ.get(SOURCE_ENV, "").strip().lower() or SOURCE_NAME
+        if name.lower().rpartition("/")[2] != wanted.rpartition("/")[2]:
+            return  # Most pushes. The full name is compared below.
         if not branch or payload.get("ref") != f"refs/heads/{branch}" or payload.get("deleted"):
             return
         from mira.registry.ticket_api import dispatcher
 
-        dispatcher().request_shared_updates(name)
+        service = dispatcher()
+        if name.lower() == named_source(service.config.repositories):
+            service.request_shared_updates(name)
     except Exception as exc:
         logger.warning("Shared files update skipped: %s", type(exc).__name__)
