@@ -22,6 +22,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oldest review's age, and the model calls no worker has picked up. Each
   finished review writes one `review_finished` line with its role, outcome and
   times. See `docs/review-queue-metrics.md`.
+- **A shared hook holds unchecked plans and tickets.** An agent cannot offer
+  `Create EPIC` or file a ticket until Kory Source checked that exact text and
+  found nothing. If the check cannot finish, only the owner's pick on a question
+  that shows the full text lets it through. See `docs/shared-tooling.md`.
 
 ### Changed
 

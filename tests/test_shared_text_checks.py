@@ -1,0 +1,516 @@
+"""The plan and ticket check of the shared hooks, for every client's payloads.
+
+The Claude Code and Codex check results follow payloads captured from the real
+programs. The Grok, agy and kory CLI ones follow the shapes in test_shared_tooling.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tests.test_shared_tooling import HOOK, Session, installed, installer, repo  # noqa: F401
+
+JOB = "txt_" + "a" * 32
+PLAN = "# Two reports\n\n1. Add the weekly report.\n2. Add the monthly report."
+TITLE, BODY = "Add the weekly report", "Send it on Monday.\n\nUse `$TOTAL` as is."
+TICKET = f"{TITLE}\n\n{BODY}"
+READS = ("claude", "codex", "grok", "agy")
+CLIENTS = (*READS, "kory")
+TICKETS = "http://127.0.0.1:${PORT}/api/agent/tickets"
+EPIC = "http://127.0.0.1:${PORT}/api/agent/ticket"
+
+
+def checked(**changes) -> dict:
+    check = {
+        "status": "ran",
+        "reason": "",
+        "total": 3,
+        "checked": 3,
+        "complete": True,
+        "chain_trusted": True,
+        "contradictions": [],
+        "agent_requirements": [],
+        "scope": {"status": "ran", "reason": "", "tickets": ["ENG-1"]},
+    }
+    return check | changes
+
+
+def finding(relation: str, clause: str) -> dict:
+    return {"decision_id": "dec_0123456789ab", "relation": relation, "text_clause": clause}
+
+
+UNREQUESTED = checked(contradictions=[finding("unrequested", "Add the monthly report.")])
+NOT_RUN = checked(
+    status="not_run", reason="judge_timeout", checked=0, complete=False, scope={"status": "not_run"}
+)
+
+
+class Agent(Session):
+    def _server_tool(self, name: str, given: dict) -> dict:
+        prefix = {"grok": "kory__", "agy": "mcp_kory_", "kory": "kory__"}.get(
+            self.client, "mcp__kory__"
+        )
+        return self._tool(prefix + name, given)
+
+    def _finish(self, tool: dict, value: dict, **extra) -> None:
+        text = json.dumps(value)
+        content = {"content": [{"type": "text", "text": text}]}
+        result: dict = {
+            "claude": {"tool_response": text},
+            "codex": {"tool_response": content | {"structuredContent": value}},
+            "grok": {"toolResult": content},
+            "agy": {"result": json.dumps(content)},
+        }.get(self.client, {})
+        self.fire("PostToolUse", **tool, **result, **extra)
+
+    def submit(self, text: str, value: dict | None = None) -> None:
+        running = {"id": JOB, "state": "running", "pending_work": [], "decision_check": None}
+        tool = self._server_tool("check_text_decisions", {"text": text, "session": "s"})
+        self._finish(tool, value or running)
+
+    def finish(self, check: dict, **page) -> None:
+        tool = self._server_tool("complete_text_decision_check", {"job_id": JOB, "answers": []})
+        value = {"id": JOB, "state": "succeeded", "decision_check": check}
+        self._finish(tool, value | {"next_result_offset": None} | page)
+
+    def check(self, text: str, check: dict | None = None, **page) -> None:
+        self.submit(text)
+        self.finish(check or checked(), **page)
+
+    def ask(self, question: str, *labels: str, **more) -> dict:
+        name = {
+            "claude": "AskUserQuestion",
+            "codex": "request_user_input",
+            "grok": "ask_user_question",
+            "agy": "ask_question",
+        }.get(self.client, "ask_user")
+        options = [{"label": label, "description": "d"} for label in labels]
+        item = {"id": "q1", "header": "Plan", "question": question, "options": options}
+        return self._tool(name, {"questions": [item], **more})
+
+    def answer(self, tool: dict, label: str, **more) -> None:
+        given = tool.get("tool_input") or tool.get("toolInput") or tool["toolCall"]["args"]
+        question = given["questions"][0]
+        value: dict = {"answers": {question["question"]: label}, "questions": [question]}
+        if self.client == "codex":
+            value = {"answers": {"q1": {"answers": [label]}}}
+        key = {"grok": "toolResult", "agy": "result", "claude": "tool_response"}
+        value |= more
+        result = value if self.client == "claude" else json.dumps(value)
+        if self.client != "kory":
+            self.fire("PostToolUse", **tool, **{key.get(self.client, "tool_response"): result})
+
+    def offer(self, plan: str = PLAN) -> dict:
+        file = self.home / "plan.md"
+        file.write_text(plan)
+        return self.ask(f"Build it? The plan is in {file}.", "Create EPIC", "Refine the plan")
+
+    def post(self, body: object, url: str = TICKETS) -> dict:
+        file = self.home / "request.json"
+        file.write_text(json.dumps(body))
+        return self.shell(f'curl -s -X POST "{url}" -H "X-Agent: $ID" -d @{file}')
+
+
+@pytest.fixture(params=CLIENTS)
+def agent(request, installed, tmp_path):  # noqa: F811
+    return Agent(request.param, installed, tmp_path / "home")
+
+
+@pytest.fixture(params=READS)
+def reader(request, installed, tmp_path):  # noqa: F811
+    return Agent(request.param, installed, tmp_path / "home")
+
+
+@pytest.fixture
+def claude(installed, tmp_path):  # noqa: F811
+    return Agent("claude", installed, tmp_path / "home")
+
+
+def filing_calls(agent: Agent) -> dict[str, dict]:
+    """The same ticket, sent every way the hook covers."""
+    body = agent.home / "body.md"
+    body.write_text(BODY)
+    child = {"title": TITLE, "body": BODY}
+    query = 'mutation($d: String) { issueCreate(input: {teamId: "t", title: "%s", description: $d}) { success } }'
+    names = json.dumps({"d": BODY})
+    batch = "mutation($i: X!) { issueBatchCreate(input: $i) { success } }"
+    return {
+        "single": agent.post(child),
+        "cli": agent.shell(f"linear issue create --title '{TITLE}' --description-file {body}"),
+        "short": agent.shell(f"linear issue create -t '{TITLE}' -d '{BODY}' --team ENG"),
+        "nested": agent.shell(
+            f"bash -c \"linear issue create -t '{TITLE}' --description-file {body}\""
+        ),
+        "api": agent.shell(f"linear api '{query % TITLE}' --variables-json '{names}'"),
+        "api batch": agent.shell(
+            f"linear api '{batch}' --variables-json '{json.dumps({'i': {'issues': [{'title': TITLE, 'description': BODY}]}})}'"
+        ),
+        "inline": agent.shell(f"curl \"{TICKETS}\" --json '{json.dumps(child)}'"),
+        "heredoc": agent.shell(f"curl \"{TICKETS}\" -d @- <<'EOF'\n{json.dumps(child)}\nEOF"),
+    }
+
+
+# --- The four actions, in every client ------------------------------------------
+
+
+def test_unchecked_text_is_refused_in_every_client(agent):
+    reason = agent.denied(agent.offer())
+    assert "not checked" in reason and "check_text_decisions" in reason
+    epic = {"createEpic": {"title": "Reports", "description": "Both.", "children": []}}
+    assert "'Reports'" in agent.denied(agent.post(epic, EPIC))
+    for name, call in filing_calls(agent).items():
+        assert f"'{TITLE}'" in (agent.denied(call) or ""), name
+
+
+def test_a_clean_check_lets_the_exact_text_through_with_no_question(reader):
+    reader.check(PLAN)
+    assert reader.denied(reader.offer()) is None
+    assert reader.denied(reader.offer(PLAN + "\n3. Add a yearly report."))
+    reader.check(TICKET)
+    for name, call in filing_calls(reader).items():
+        assert reader.denied(call) is None, name
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY + " And Friday."}))
+
+
+def test_another_session_s_check_does_not_count(reader, installed, tmp_path):  # noqa: F811
+    reader.check(TICKET)
+    fresh = Agent(reader.client, installed, tmp_path / "home", "s-2")
+    assert fresh.denied(fresh.post({"title": TITLE, "body": BODY}))
+
+
+def test_every_ticket_of_a_batch_needs_its_own_check(reader):
+    children = [{"title": TITLE, "body": BODY}, {"title": "Second", "description": "More."}]
+    reader.check(TICKET)
+    reason = reader.denied(reader.post({"parentId": "ENG-1", "children": children}))
+    assert "'Second'" in reason and f"'{TITLE}'" not in reason
+    reader.check("Second\n\nMore.")
+    assert reader.denied(reader.post({"parentId": "ENG-1", "children": children})) is None
+    epic = {"createEpic": {"title": "Reports", "description": "Both.", "children": children}}
+    assert "'Reports'" in reader.denied(reader.post(epic, EPIC))
+    reader.check("Reports\n\nBoth.")
+    assert reader.denied(reader.post(epic, EPIC)) is None
+
+
+# --- Findings --------------------------------------------------------------------
+
+
+def test_replays_the_incident_in_a_fresh_session(reader):
+    """An addition the owner did not ask for, found in a session that never saw the prompt."""
+    reader.check(PLAN, UNREQUESTED)
+    reason = reader.denied(reader.offer())
+    assert '"Add the monthly report." is work that the owner\'s request dec_0123456789ab' in reason
+    assert "names both sides" in reason and "Not checked: plan" not in reason
+
+
+@pytest.mark.parametrize("relation", ["narrows", "widens", "reverses"])
+def test_a_contradiction_is_refused(reader, relation):
+    reader.check(TICKET, checked(contradictions=[finding(relation, "Send it on Monday.")]))
+    reason = reader.denied(reader.post({"title": TITLE, "body": BODY}))
+    assert f'"Send it on Monday." {relation} the decision dec_0123456789ab' in reason
+
+
+def test_a_ticket_that_cites_only_an_agent_record_is_refused(reader):
+    cited = {"decision_id": "dec_abcdefabcdef", "text_clause": "Send it on Monday."}
+    reader.check(TICKET, checked(agent_requirements=[cited]))
+    reason = reader.denied(reader.post({"title": TITLE, "body": BODY}))
+    assert "cites the agent record dec_abcdefabcdef as a requirement" in reason
+
+
+def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
+    claude.check(PLAN, NOT_RUN | {"contradictions": UNREQUESTED["contradictions"]})
+    assert "found a problem" in claude.denied(claude.offer())
+    claude.check(PLAN, NOT_RUN)
+    assert "found a problem" in claude.denied(claude.offer())
+    shown = claude.ask(f"### Not checked: plan\n{PLAN}", "Refine the plan", "Create EPIC")
+    assert "found a problem" in claude.denied(shown)
+    claude.check(PLAN)
+    assert claude.denied(claude.offer()) is None
+
+
+@pytest.mark.parametrize(
+    ("check", "page"),
+    [
+        (NOT_RUN, {}),
+        (checked(total=0, checked=0), {}),
+        (checked(checked=2), {}),
+        (checked(complete=False), {}),
+        ({k: v for k, v in checked().items() if k != "complete"}, {}),
+        ({k: v for k, v in checked().items() if k != "agent_requirements"}, {}),
+        (checked(chain_trusted=False), {}),
+        (checked(scope={"status": "not_run", "reason": "no_ticket"}), {}),
+        (checked(), {"next_result_offset": 2}),
+        (checked(), {"contradictions_remaining": 1}),
+        (checked(), {"agent_requirements_remaining": 1}),
+        (checked(), {"item_fragment": {"text": "{"}}),
+        (checked(), {"state": "running"}),
+        (checked(), {"id": "txt_" + "b" * 32}),
+    ],
+)
+def test_anything_short_of_a_finished_check_is_not_a_pass(claude, check, page):
+    claude.check(PLAN, check, **page)
+    assert claude.denied(claude.offer())
+
+
+def test_an_error_or_an_unfinished_job_is_not_a_pass(reader):
+    reader.submit(PLAN)
+    assert "not checked" in reader.denied(reader.offer())
+    tool = reader._server_tool("check_text_decisions", {"text": PLAN, "session": "s"})
+    key = {"grok": "toolResult", "agy": "result"}.get(reader.client, "tool_response")
+    failed = {
+        "isError": True,
+        "content": [{"type": "text", "text": json.dumps({"decision_check": checked()})}],
+    }
+    reader.fire("PostToolUse", **tool, **{key: failed})
+    assert "not checked" in reader.denied(reader.offer())
+
+
+def test_claude_reads_a_result_that_was_saved_to_a_file(claude):
+    """Captured: a result over the limit reaches the hook only as this message."""
+    transcript = claude.home / "s-1.jsonl"
+    saved = claude.home / "s-1/tool-results/mcp-kory-check.txt"
+    saved.parent.mkdir(parents=True)
+    message = "Error: result (165,504 characters) exceeds maximum allowed tokens. Output has been saved to {}.\nFormat: JSON"
+    tool = claude._server_tool("check_text_decisions", {"text": PLAN, "session": "s"})
+    outside = claude.home / "own.txt"
+    for file in (outside, saved):
+        file.write_text(json.dumps({"id": JOB, "state": "running", "decision_check": None}))
+        claude.fire(
+            "PostToolUse",
+            **tool,
+            tool_response=message.format(file),
+            transcript_path=str(transcript),
+        )
+        claude.finish(checked())
+        # A file the agent wrote somewhere else is not the client's result.
+        assert (claude.denied(claude.offer()) is None) == (file == saved)
+
+
+def test_a_check_through_a_wrapper_tool_counts(claude):
+    given = {"ServerName": "kory", "ToolName": "check_text_decisions", "Arguments": {"text": PLAN}}
+    value = {
+        "id": JOB,
+        "state": "succeeded",
+        "decision_check": checked(),
+        "next_result_offset": None,
+    }
+    claude.fire(
+        "PostToolUse", **claude._tool("call_mcp_tool", given), tool_response=json.dumps(value)
+    )
+    assert claude.denied(claude.offer()) is None
+
+
+# --- The owner's pick ----------------------------------------------------------------
+
+
+def shown_question(agent: Agent, *labels: str, **more) -> dict:
+    text = f"The check timed out.\n\n### Not checked: plan\n{PLAN}\n\n### Not checked: {TITLE}\n{TICKET}"
+    return agent.ask(text, *(labels or ("Refine the plan", "Create EPIC")), **more)
+
+
+def test_the_owner_s_pick_lets_only_the_shown_texts_through(reader):
+    asked = shown_question(reader)
+    assert reader.denied(asked) is None
+    ticket = {"title": TITLE, "body": BODY}
+    assert reader.denied(reader.post(ticket))  # asking is not an answer
+    reader.answer(asked, "Refine the plan")
+    assert reader.denied(reader.post(ticket))
+    reader.answer(asked, "Create EPIC")
+    assert reader.denied(reader.post(ticket)) is None
+    assert reader.denied(reader.offer()) is None
+    assert reader.denied(reader.post(ticket | {"body": "Send it on Friday."}))
+
+
+def test_one_ticket_can_be_filed_as_shown(reader):
+    asked = reader.ask(
+        f"File it?\n\n### Not checked: {TITLE}\n{TICKET}", "Do not file", "File as shown"
+    )
+    assert reader.denied(asked) is None
+    reader.answer(asked, "File as shown")
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None
+
+
+def test_the_kory_cli_cannot_file_unchecked_text(installed, tmp_path):  # noqa: F811
+    kory = Agent("kory", installed, tmp_path / "home")
+    kory.check(PLAN)
+    assert "File it from Claude Code" in kory.denied(kory.offer())
+    assert "File it from Claude Code" in kory.denied(shown_question(kory))
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ("Create EPIC", "Refine the plan"),
+        ("Refine the plan", "Create EPIC (Recommended)"),
+        ("Yes", "No"),
+    ],
+)
+def test_an_option_a_client_could_pick_by_itself_is_refused(claude, labels):
+    assert "neither first nor recommended" in claude.denied(shown_question(claude, *labels))
+
+
+def test_an_answer_that_is_not_the_owner_s_does_not_count(claude):
+    asked = shown_question(claude)
+    note = "Answered by the relay, unattended. It is not the owner's choice."
+    claude.answer(asked, "Create EPIC", kory_code_relay=note)
+    assert claude.denied(claude.offer())
+    prefilled = shown_question(claude, answers={"q1": "Create EPIC"})
+    assert "Only the owner answers" in claude.denied(prefilled)
+    # Another server's tool may return the same shape.
+    forged = asked | {"tool_name": "mcp__other__ask"}
+    claude.answer(forged, "Create EPIC")
+    assert claude.denied(claude.offer())
+
+
+def test_an_empty_not_checked_text_is_refused(claude):
+    asked = claude.ask("### Not checked: plan\n\n", "Refine the plan", "Create EPIC")
+    assert claude.denied(asked)
+
+
+# --- Where the plan is ----------------------------------------------------------------
+
+
+def test_an_offer_with_no_plan_to_be_found_is_refused(agent):
+    asked = agent.ask("Build it?", "Create EPIC", "Refine the plan")
+    assert "cannot find the plan" in agent.denied(asked)
+
+
+def test_a_plan_in_the_question_is_read(claude):
+    text = f"Build it?\n\n## Plan to approve\n{PLAN}"
+    asked = claude.ask(text, "Create EPIC", "Refine the plan")
+    assert claude.denied(asked)
+    claude.check(PLAN)
+    assert claude.denied(asked) is None
+
+
+@pytest.mark.parametrize("written", [True, False])
+def test_a_reply_counts_only_when_the_transcript_holds_this_call(claude, written):
+    """Captured: Claude Code runs the hook before it writes the message with the call."""
+    transcript = claude.home / "t.jsonl"
+
+    def line(role: str, *content: dict) -> str:
+        return json.dumps({"type": role, "message": {"role": role, "content": list(content)}})
+
+    lines = [
+        line("user", {"type": "text", "text": "Plan it."}),
+        line("assistant", {"type": "text", "text": f"## Plan to approve\n\n{PLAN}"}),
+        line("user", {"type": "tool_result", "content": "ok"}),
+    ]
+    if written:
+        lines.append(line("assistant", {"type": "tool_use", "id": "toolu_1", "name": "x"}))
+    transcript.write_text("\n".join(lines))
+    claude.check(PLAN)
+    asked = claude.ask("Build it?", "Create EPIC", "Refine the plan")
+    reason = claude.denied(asked | {"transcript_path": str(transcript), "tool_use_id": "toolu_1"})
+    assert (reason is None) == written
+
+
+def test_a_preview_link_is_read(claude, monkeypatch, installed):  # noqa: F811
+    asked = claude.ask("See ?preview=s-1/plan.md", "Create EPIC", "Refine the plan")
+    assert "full path" in claude.denied(asked)
+
+
+# --- Reading shell commands ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'curl "$URL/api/agent/tickets" -d "$BODY"',
+        "curl http://h/api/agent/tickets -d \"$(jq -n '{title: 1}')\"",
+        "jq -n '{}' | curl http://h/api/agent/tickets -d @-",
+        "curl -X POST http://h/api/agent/tickets",
+        "curl http://h/api/agent/tickets -F title=x",
+        "curl http://h/api/agent/tickets -d title=x",
+        "curl http://h/api/agent/tickets -d @missing.json",
+        'curl http://h/api/agent/tickets -d \'{"title": "T", "body": "\'"$B"\'"}\'',
+        "python3 make.py; curl http://h/api/agent/tickets -d @request.json",
+        "echo '{}' > request.json && curl http://h/api/agent/tickets -d @request.json",
+        "wget --post-file=request.json http://h/api/agent/tickets",
+        "python3 - <<'E'\nimport urllib.request as u\nu.urlopen('http://h/api/agent/tickets', b'{}')\nE",
+        'linear issue create --title "$T"',
+        "linear issue create",
+        "linear issue create --title T --description-file missing.md",
+        'linear api "$QUERY"',
+        "linear api 'mutation { issueCreate(input: $i) { success } }'",
+        'linear api \'mutation { issueCreate(input: {title: "T", descriptionData: "{}"}) { success } }\'',
+    ],
+)
+def test_a_filing_that_cannot_be_read_is_refused(claude, command):
+    (claude.root / "request.json").write_text(json.dumps({"title": TITLE, "body": BODY}))
+    claude.check(TICKET)
+    reason = claude.denied(claude.shell(command))
+    assert "cannot be read" in reason and "command of its own" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -rn createEpic src",
+        "git commit -m 'Describe linear issue create and /api/agent/tickets'",
+        "cat > notes.md <<'E'\ncurl http://h/api/agent/tickets -d @x\nlinear issue create\nE",
+        "curl -s http://h/api/agent/tickets",
+        'curl -s http://h/api/agent/ticket -d "{\\"ticket\\": \\"$T\\"}"',
+        'curl http://h/api/agent/report -d "$BODY" # not /api/agent/tickets',
+        "linear issue view ENG-1",
+        "linear issue create --help",
+        "linear api '{ viewer { email } }'",
+        "linear api 'query($i: String!) { issue(id: $i) { title } }' --variable i=ENG-1",
+        'linear api \'mutation { issueUpdate(id: "ENG-1", input: {title: "T"}) { success } }\'',
+    ],
+)
+def test_other_commands_go_on(claude, command):
+    assert claude.denied(claude.shell(command)) is None
+
+
+def test_a_retry_passes_only_without_text(claude):
+    assert claude.denied(claude.post({"retry": "k1", "cardPick": "p1"})) is None
+    for text in ({"title": TITLE}, {"body": BODY}, {"children": [{"title": TITLE}]}):
+        assert claude.denied(claude.post({"retry": "k1", **text})), text
+    claude.check(TICKET)
+    assert claude.denied(claude.post({"retry": "k1", "title": TITLE, "body": BODY})) is None
+
+
+def test_other_questions_go_on(agent):
+    assert agent.denied(agent.ask("Which color?", "Red", "Blue")) is None
+
+
+# --- Errors ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fault", ["raise RuntimeError('boom')", "import time; time.sleep(60)", "not python"]
+)
+def test_a_broken_check_refuses_only_the_gated_actions(agent, fault):
+    calls = [agent.offer(), *filing_calls(agent).values()]
+    hook = agent.root / HOOK
+    hook.write_text(hook.read_text().replace("_SECONDS = 8", "_SECONDS = 1"))
+    (hook.parent / "text_checks.py").write_text(fault + "\n")
+    for call in calls[:3]:
+        reason = agent.denied(call)
+        assert "broke" in reason and ("too long" in reason) == ("sleep" in fault)
+    assert agent.denied(agent.shell("ls")) is None
+    assert agent.denied(agent.write("notes.md", "Create EPIC, linear issue create")) is None
+    assert agent.denied(agent.ask("Which color?", "Red", "Blue")) is None
+
+
+def test_a_fault_in_another_check_does_not_open_the_gate(claude):
+    call = claude.post({"title": TITLE, "body": BODY})
+    for name in ("guard.py", "saved_rules.py"):
+        (claude.root / HOOK).parent.joinpath(name).write_text("not python\n")
+        assert claude.denied(call)
+
+
+def test_state_that_cannot_be_kept_refuses(claude):
+    (claude.home / ".local").write_text("not a folder")
+    assert "broke" in claude.denied(claude.offer())
+
+
+def test_the_state_holds_no_text(claude):
+    claude.check(PLAN, UNREQUESTED)
+    claude.answer(shown_question(claude), "Create EPIC")
+    state = "".join(p.read_text() for p in Path(claude.home, ".local").rglob("*.json"))
+    assert "dec_0123456789ab" in state
+    assert "report" not in state and "Monday" not in state

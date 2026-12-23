@@ -154,6 +154,69 @@ the command runs directly, such as `./save.sh`, is not seen.
 Session state is kept in `~/.local/state/kory-source-hooks/`. It holds file
 paths, hashes and times, never memory or reply text.
 
+## Plan and ticket check
+
+Four actions are refused until every text in them has a clean Kory Source check
+in the same session:
+
+| Action | Text that is checked |
+|---|---|
+| a structured question that offers `Create EPIC` | the plan |
+| a `createEpic` request | the epic and every child |
+| a request to the agent tickets route, `/api/agent/tickets` | every ticket |
+| `linear issue create`, or `linear api` with `issueCreate` or `issueBatchCreate` | every ticket |
+
+A ticket's text is its title, a blank line, then its body. The hook reads the
+agent's own `check_text_decisions` and `complete_text_decision_check` calls. Any
+change to a text, apart from blank space around it, needs a new check.
+
+| Verdict | When | Then |
+|---|---|---|
+| Clean | `status=ran`, `complete=true`, more than zero decisions compared, all of them, the scope comparison ran, and no finding | the action goes on |
+| Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the agent fixes the text and checks it again, or asks the owner with both sides named |
+| Not checked | everything else, such as `not_run`, a timeout, an error or a missing tool | only the owner can let it through |
+
+**Owner's pick.** For text that is not checked, the hook allows one structured
+question that shows every text in full, each under its own line
+`### Not checked: plan` or `### Not checked: <ticket title>`. The owner's pick of
+`Create EPIC` or `File as shown` lets the agent file those exact texts. That
+option must be neither first nor recommended, because some clients answer for an
+absent owner with the first or the recommended option.
+
+**Where the plan is read.** First in the question under a `Plan to approve`
+heading, then in a Markdown file the question names, then in this turn's reply.
+Claude Code writes its reply to the transcript only after the hook ran, so there
+the plan must be in the question or in a file. A `?preview=` link needs
+`KORY_CODE_ROOT`. Every Markdown file the question names must have a clean check.
+
+**Requests the hook cannot read are refused.** Write the request to a file, then
+send it in a separate command with `curl -d @<file>` or `--description-file`. A
+retry on the tickets route passes only when it carries no title and no body.
+
+**Errors.** If this check breaks or takes too long, it refuses the action it was
+looking at and names the error. Every other shared hook lets the agent go on.
+
+| Client | Reads the check | Reads the owner's pick |
+|---|---|---|
+| Claude Code 2.1.354 | yes, also a result it saved to a file because of its size | yes |
+| Codex 0.179.0 | yes | read from its documented answer format |
+| Grok 1.0.116, Antigravity (`agy`) 1.5.28 | tested with fixtures only | tested with fixtures only |
+| kory CLI 1.55.0 | no, it sends its hooks no tool result | no |
+
+The kory CLI's own agent can therefore not file a plan or ticket. An agent CLI
+that it runs has its own hooks and is not affected.
+
+It does not catch
+
+- a script file that files a ticket by itself, such as `python3 file.py`;
+- a direct request to Linear's own API, or a Linear MCP tool;
+- a check made through the command line, such as `kory mcp-call`. That text
+  counts as not checked.
+
+A clean verdict shows that the client reported a clean check of that text. It is
+not a signature. The hook makes no network call. Its state holds hashes, job ids,
+verdicts and decision ids, never plan or ticket text.
+
 ## Guard
 
 In an installed repository, an agent cannot edit or delete the installed files,
@@ -188,5 +251,5 @@ Some clients run a repository's hooks only after the person trusts them:
 - **Codex**: trust the project, then approve its hooks.
 - **Grok**: run `/hooks-trust`, or start it with `--trust`.
 
-Until then those hooks do not run, and nothing reports it. Any error inside a
-hook lets the agent go on.
+Until then those hooks do not run, and nothing reports it. An error inside a
+hook lets the agent go on, except in the plan and ticket check.

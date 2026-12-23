@@ -27,6 +27,10 @@ _COPIERS = {"cp", "install", "ln", "rsync"}
 _ROOT_COMMAND = "git rev-parse --show-toplevel"
 
 
+class Unreadable(Exception):
+    """A text cannot be read before the shell runs the command."""
+
+
 class Command:
     def __init__(self) -> None:
         self.words: list[str] = []
@@ -277,6 +281,71 @@ def scripts(text: str, depth: int = 0) -> list[str]:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
             found += scripts(script, depth + 1)
+    return found
+
+
+# These change no file, so a file read after them is the one on disk now.
+_READERS = {
+    *("cd", "pushd", "echo", "printf", "export", "set", "test", "[", "true", ":", "cat", "jq"),
+    *("ls", "head", "tail", "wc", "sleep", "pwd", "date", "grep", "linear"),
+}
+
+
+class Run:
+    """One simple command, with what is known about its input before the shell runs."""
+
+    def __init__(self, words: list[str], stdin: str, folder: str, settled: bool, quoted: bool):
+        self.words, self.stdin, self.folder = words, stdin, folder
+        self.settled, self.quoted = settled, quoted
+
+    def file(self, path: str) -> str:
+        """The text of ``path`` as this command will read it."""
+        if path == "-":
+            return self.stdin_text()
+        if not self.settled:
+            raise Unreadable("the same command can change its file first")
+        if UNKNOWN in path or UNKNOWN in self.folder:
+            raise Unreadable("the name of its file is built by the shell")
+        try:
+            full = os.path.join(self.folder, os.path.expanduser(path))
+            with open(full, encoding="utf-8") as file:
+                return file.read()
+        except (OSError, ValueError) as exc:
+            raise Unreadable(f"the file {path} cannot be read ({type(exc).__name__})") from None
+
+    def stdin_text(self) -> str:
+        # The shell fills in a heredoc only when its mark has no quotes.
+        filled = UNKNOWN in self.stdin or not self.quoted and re.search(r"[$`]", self.stdin)
+        if not self.stdin or filled:
+            raise Unreadable("its input comes from another command or is built by the shell")
+        return self.stdin
+
+
+def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
+    """Every simple command of ``text`` in order, also inside ``bash -c`` and ``eval``."""
+    marks = re.findall(r"(?<!<)<<(?!<)-?\s*(.)", text)
+    quoted = bool(marks) and all(mark in "\\'\"" for mark in marks)
+    found: list[Run] = []
+    folder, settled = cwd, True
+    for command in parse(text, {"HOME": os.path.expanduser("~"), "PWD": cwd}):
+        settled = settled and all(path == "/dev/null" for _, path in command.writes)
+        words = _unwrap(command.words)
+        if not words:
+            continue
+        name = os.path.basename(words[0])
+        if name in ("cd", "pushd"):
+            folder = os.path.join(folder, (_plain(words[1:]) or [os.path.expanduser("~")])[0])
+        elif name in _SHELLS | {"eval"} and depth < 4:
+            flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
+            script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
+            inner = runs(" ".join(words[1:]) if name == "eval" else script, folder, depth + 1)
+            for run in inner:
+                run.settled = run.settled and settled
+            found += inner
+        else:
+            found.append(Run(words, command.stdin, folder, settled, quoted))
+        writes = name == "curl" and any(re.match(r"-[a-zA-Z]*[oO]|--(?:out|rem)", w) for w in words)
+        settled = settled and (name in _READERS or name == "curl" and not writes)
     return found
 
 
