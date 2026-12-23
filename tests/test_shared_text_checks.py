@@ -579,6 +579,9 @@ def test_a_reply_counts_only_when_the_transcript_holds_this_call(claude, written
     asked = claude.ask("Build it?", "Create EPIC", "Refine the plan")
     reason = claude.denied(asked | {"transcript_path": str(transcript), "tool_use_id": "toolu_1"})
     assert (reason is None) == written
+    # One reply cannot say which of two offers its plan is for.
+    asked["tool_input"]["questions"] *= 2
+    assert claude.denied(asked | {"transcript_path": str(transcript), "tool_use_id": "toolu_1"})
 
 
 def test_a_preview_link_is_read(claude, monkeypatch, installed):  # noqa: F811
@@ -663,6 +666,7 @@ def test_a_filing_in_an_unusual_form_is_refused(claude, command):
     assert claude.denied(claude.shell(command))
 
 
+EXPANDS = f"curl --variable u=x --expand-url '{{{{u}}}}' -d '{INLINE}'"
 TWO = "http://h/api/agent/ticket http://h/api/agent/tickets"
 
 
@@ -678,7 +682,7 @@ TWO = "http://h/api/agent/ticket http://h/api/agent/tickets"
         "curl http://h/a -: -K request.cfg",
         """curl http://h/api/agent/tickets --expand-json '{"title": "T"}'""",
         """curl http://h/api/agent/tickets --expand-data '{"title": "T"}'""",
-        f"curl --variable u=x --expand-url '{{{{u}}}}' -d '{INLINE}'",
+        EXPANDS,
         "true || cd checked; curl http://h/api/agent/tickets -d @request.json",
         "false && cd checked; curl http://h/api/agent/tickets -d @request.json",
         "(cd checked); curl http://h/api/agent/tickets -d @request.json",
@@ -709,6 +713,8 @@ def test_each_request_is_read_with_its_own_url_and_folder(claude, command):
         "{{ true || cd checked; }}; {send}",
         "cd checked; cd -; {send}",
         "pushd checked; popd; {send}",
+        "cd checked checked; {send}",
+        "cd -Z checked; {send}",
         "pushd checked; pushd; {send}",
         "pushd checked; pushd +1; {send}",
         "cd checked && {{ true; true; }} & {send}",
@@ -759,6 +765,7 @@ def test_a_folder_that_is_certain_is_followed(claude):
         "(cd checked && {})",
         "true && cd checked && {}",
         "pushd checked; {}",
+        "cd -P -- checked; {}",
         "cd checked && {{ true; true; }}; {}",
         "cd checked; {{ true; true; }} & {}",
     ):
@@ -794,7 +801,7 @@ def test_a_broken_check_also_refuses_a_filing_in_an_unusual_form(claude):
     (claude.root / HOOK).with_name("text_checks.py").write_text("not python\n")
     for url in ('"http://h/api/agent/""tickets"', "http://h/api/agent/%74ickets", '"$URL"'):
         assert claude.denied(claude.shell(f"curl {url} -d '{INLINE}'")), url
-    for command in ("curl -K send.cfg", "curl -sK send.cfg", "curl --config send.cfg"):
+    for command in ("curl -K send.cfg", "curl -sK send.cfg", "curl --config send.cfg", EXPANDS):
         assert claude.denied(claude.shell(command)), command
     for command in ("ls -la", "curl -s http://h/x", "python3 -c 'print(1)'", "git status"):
         assert claude.denied(claude.shell(command)) is None, command

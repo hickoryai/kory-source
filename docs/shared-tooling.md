@@ -191,7 +191,8 @@ absent owner with the first or the recommended option.
 every Markdown file the question names, or else in this turn's reply. Each question
 that offers `Create EPIC` needs its own plan.
 Claude Code writes its reply to the transcript only after the hook ran, so there
-the plan must be in the question or in a file. A `?preview=` link needs
+the plan must be in the question or in a file. A plan that is only in the reply
+counts for one offer, not for two in the same call. A `?preview=` link needs
 `KORY_CODE_ROOT`. Every one of these texts must have a clean check.
 
 **Requests the hook cannot read are refused.** Write the request to a file, then

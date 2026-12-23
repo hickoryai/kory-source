@@ -467,10 +467,11 @@ def _reply(payload: Payload) -> str:
     return "\n\n".join(reversed(texts)) if seen else ""
 
 
-def _plans(payload: Payload, question: Question) -> list[tuple[str, str]]:
+def _plans(payload: Payload, question: Question, only: bool) -> list[tuple[str, str]]:
     """The name and text of each plan one offer is about.
 
-    It is in the question, in a file the question names, or in the reply. A file that only
+    It is in the question, in a file the question names, or in the reply when this is
+    the ``only`` offer. A reply does not say which of two offers it is for. A file that only
     the text of a plan names is not a plan.
     """
     fields = [_SHOWN.split(field, maxsplit=1)[0] for field in question.fields]
@@ -479,7 +480,7 @@ def _plans(payload: Payload, question: Question) -> list[tuple[str, str]]:
     folder = payload.cwd or os.getcwd()
     if found := inline + _named_files(fields, folder):
         return found
-    reply = _reply(payload)
+    reply = _reply(payload) if only else ""
     if _PREVIEW.search(reply):
         return _named_files([reply], folder)
     plan = _headed(reply)
@@ -867,15 +868,15 @@ def _check_questions(payload: Payload) -> str | None:
         ):
             return f"{action} is refused. {HOW_TO_ASK}"
     for question in offering:
-        if reason := _check_offer(payload, question, action):
+        if reason := _check_offer(payload, question, action, len(offering) == 1):
             return reason
     return None
 
 
-def _check_offer(payload: Payload, question: Question, action: str) -> str | None:
+def _check_offer(payload: Payload, question: Question, action: str, only: bool) -> str | None:
     """Each offer needs a checked plan of its own."""
     try:
-        plans = _plans(payload, question)
+        plans = _plans(payload, question, only)
     except Unreadable as exc:
         return f"{action} is refused: {exc}."
     shown = question.shown

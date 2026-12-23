@@ -391,10 +391,14 @@ class _Folders:
 
     def move(self, command: Command, words: list[str]) -> None:
         folder = self.known[command.group][0]
-        name, to = os.path.basename(words[0]), "".join(_plain(words[1:])[:1])
+        name, plain = os.path.basename(words[0]), _plain(words[1:])
+        to = "".join(plain[:1])
         if name == "popd" or name == "pushd" and (not to or to[0] == "+" or "-n" in words):
             to = UNKNOWN  # The shell's own list of folders decides.
-        to = UNKNOWN if "-" in words[1:] else to or os.path.expanduser("~")
+        # The shell refuses two folders or an unknown option, and stays where it is.
+        flags = words[1 : words.index("--") if "--" in words else None]
+        wrong = [w for w in flags if w[:1] == "-" and not re.fullmatch(r"-[LPe@]+", w)]
+        to = UNKNOWN if wrong or len(plain) > 1 else to or os.path.expanduser("~")
         pipe = ("|", "|&")
         if command.in_block or command.before in ("||", *pipe) or command.after in ("&", *pipe):
             to = UNKNOWN
