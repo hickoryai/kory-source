@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -27,8 +28,11 @@ from mira.auto_review.local_seat import LocalSeat
 from mira.auto_review.routes import WORKER_HEADER
 from mira.auto_review.routes import router as auto_review_router
 from mira.auto_review.store import LEGACY_WORKER, WORK_LEASE_SECONDS, AutoReviewStore
+from mira.config import LLMConfig
 from mira.dashboard.auth import AuthMiddleware
 from mira.dashboard.db import AppDatabase
+from mira.exceptions import LLMError
+from mira.llm.kory import KoryProvider, attribution_key, call_observer
 from mira.registry import set_registry
 from mira.registry.db import RegistryDB
 from mira.registry.decision_llm import EXTRACTOR
@@ -666,6 +670,89 @@ async def test_idle_and_cap_stop_kept_processes(stub_router: Path) -> None:
         await asyncio.sleep(0.6)
         assert seat.open_conversations == 0
     finally:
+        await seat.close_all()
+
+
+async def test_reviews_finish_when_more_arrive_than_the_seat_keeps(
+    stub_router: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sustained arrivals past the cap: a review loses its session at most once.
+
+    One review arrives per round and every live review takes one turn per round,
+    so more are live than the seat keeps. Two callers stop without closing.
+    """
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
+    reviews, turns, cap, abandoned = 14, 6, 3, {0, 1}
+    lookup = json.dumps({"calls": [{"tool": "read_file", "arguments": {"path": "a.py"}}]})
+    submission = json.dumps({"tool": "submit_decisions", "arguments": {}})
+    tools = [
+        {"function": {"name": name, "parameters": {"type": "object"}}}
+        for name in ("read_file", "submit_decisions")
+    ]
+    seat = LocalSeat(idle_seconds=1.0, cap=cap)
+    taken = [0] * reviews
+    most_open = 0
+
+    def provider(index: int) -> KoryProvider:
+        async def transport(request: dict) -> dict:
+            nonlocal most_open
+            body = request["body"]
+            status, payload = await seat.complete(body, 30)
+            most_open = max(most_open, seat.open_conversations)
+            assert status == 200, payload
+            if not body.get("close"):
+                payload["text"] = submission if taken[index] == turns - 1 else lookup
+            return payload
+
+        config = LLMConfig(
+            provider="kory", model="auto", kory_conversations=True, kory_max_retries=0
+        )
+        return KoryProvider(config, transport=transport, relay=False)
+
+    llms = [provider(index) for index in range(reviews)]
+    transcripts: list[list[dict]] = [
+        [{"role": "user", "content": f"diff {index}"}] for index in range(reviews)
+    ]
+    calls: list[dict] = []
+    outcomes: dict[int, str] = {}
+    observer = call_observer.set(calls.append)
+    try:
+        for round_number in range(reviews + turns):
+            for index in range(min(reviews, round_number + 1)):
+                if index in outcomes:
+                    continue
+                if index in abandoned and taken[index] == 2:
+                    outcomes[index] = "abandoned"
+                    continue
+                key = attribution_key.set(str(index))
+                try:
+                    step = await llms[index].complete_agentic(transcripts[index], tools)
+                except LLMError as exc:
+                    outcomes[index] = str(exc.code)
+                    continue
+                finally:
+                    attribution_key.reset(key)
+                taken[index] += 1
+                asked = step["tool_calls"]
+                if asked[0]["function"]["name"] == "submit_decisions":
+                    outcomes[index] = "submitted"
+                    continue
+                transcripts[index] += [
+                    {"role": "assistant", "content": "", "tool_calls": asked},
+                    {"role": "tool", "tool_call_id": asked[0]["id"], "content": "RESULT"},
+                ]
+        assert outcomes == {
+            index: "abandoned" if index in abandoned else "submitted" for index in range(reviews)
+        }
+        losses = Counter(c["attribution"] for c in calls if c["state"] == "lost_context")
+        assert losses, "the seat was never short of kept sessions"
+        assert max(losses.values()) == 1
+        assert most_open == cap
+        await asyncio.sleep(1.5)
+        assert seat.open_conversations == 0  # abandoned sessions are reclaimed too
+    finally:
+        call_observer.reset(observer)
         await seat.close_all()
 
 

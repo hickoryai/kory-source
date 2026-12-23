@@ -34,9 +34,14 @@ Public interface for later callers (indexing relink, reviews, the benchmark):
   Every reply on a conversation must carry ``conversation: {id, opened}``:
   ``opened: true`` on the first turn and ``false`` after. A later turn that
   comes back ``opened: true`` (or without the field) ran without the
-  transcript: it is discarded, logged as ``lost_context`` with
-  ``session: "reopened_lost"``, and reopened under a fresh id. A transcript
-  gets one reopen in total; a second failure on its kept turns raises.
+  transcript: it is discarded and logged as ``lost_context`` with
+  ``session: "reopened_lost"``. That step and every later one of the
+  transcript then run as one-shot calls carrying the whole transcript, logged
+  with ``session: "unkept_after_loss"``. The relay keeps a bounded number of
+  sessions and drops the oldest idle one to open another, so reopening a lost
+  session would push out another live review, which would do the same in turn.
+  A transcript gets one kept reopen in total; a second seat-busy or outage
+  failure on its kept turns raises.
   ``probe_conversations`` checks the relay supports it without using a seat.
 * ``supports_tool_calling`` (native tool calling) and ``supports_temperature``
   are false. Ensemble sampling stays off.
@@ -164,16 +169,17 @@ _REJECTED_QUOTE_CHARS = 1_500
 _DECISION_SUBMIT = "submit_decisions"
 _tracing_ready = False
 _monotonic = time.monotonic  # tests replace it
-# The kept relay session (id, "new" | "kept") the current completion runs on.
+# The session (id, "new" | "kept" | "unkept") the current completion runs on.
+# "unkept" is a transcript whose kept session was lost: its id is not sent.
 _conversation: ContextVar[tuple[str, str] | None] = ContextVar(
     "mira_kory_conversation", default=None
 )
 # A kept turn that failed with one of these reopens once, with the full transcript.
+# A lost context does not: it continues without a kept session.
 _REOPEN_CODES = frozenset(
     {
         _STATE_CODE["seat_exhausted"],
         _STATE_CODE["workstation_outage"],
-        _STATE_CODE["lost_context"],
     }
 )
 _CLOSE_TIMEOUT_SECONDS = 30
@@ -181,7 +187,7 @@ _CLOSE_TIMEOUT_SECONDS = 30
 
 @dataclass
 class _Conversation:
-    """One kept relay session carrying one agentic transcript."""
+    """One agentic transcript and the relay session that keeps it, if any."""
 
     id: str
     owner: int  # id() of the caller's transcript list
@@ -191,6 +197,7 @@ class _Conversation:
     last_reply: float
     actual_model: str = ""
     reopened: bool = False  # already this transcript's one reopen
+    kept: bool = True  # False once the relay lost it: each step sends everything
 
 
 class RouterTransportError(Exception):
@@ -410,7 +417,9 @@ class KoryProvider:
         if _turn.get():
             entry["turn"] = _turn.get()
         conversation = _conversation.get()
-        if conversation is not None:
+        if conversation is not None and conversation[1] == "unkept":
+            session = session or "unkept_after_loss"
+        elif conversation is not None:
             entry["conversation"] = conversation[1]
         if session:
             entry["session"] = session
@@ -593,7 +602,9 @@ class KoryProvider:
         }
         conversation = _conversation.get()
         if conversation is not None:
-            body["conversation_id"] = conversation[0]
+            # An unkept step names no session, and stays on its transcript's model.
+            if conversation[1] != "unkept":
+                body["conversation_id"] = conversation[0]
         elif self._allow_model_fallback:
             body["allow_model_fallback"] = True
             if self._use_unpinned_model:
@@ -662,7 +673,7 @@ class KoryProvider:
                     attempts=attempts,
                     wall_s=wall(),
                 )
-            if conversation is not None:
+            if conversation is not None and conversation[1] != "unkept":
                 lost = _lost_context(payload, conversation)
                 if lost:
                     # The reply came from a session without this transcript: never use it.
@@ -1036,15 +1047,17 @@ class KoryProvider:
         return "\n".join(parts + _required_output(specs))
 
     def _kept(self, messages: list, specs: dict[str, dict]) -> _Conversation | None:
-        """The open session this transcript continues, if it can be continued."""
+        """The session this transcript continues, if it can be continued."""
         owner, attribution = id(messages), attribution_key.get()
         for conv in self._conversations:
             if conv.owner == owner and conv.attribution == attribution:
+                sent = len(conv.sent)
+                extends = len(messages) > sent and _snapshot(messages[:sent]) == conv.sent
+                if not conv.kept:
+                    return conv if extends else None
                 fresh = _monotonic() - conv.last_reply < (
                     self.config.kory_conversation_idle_seconds
                 )
-                sent = len(conv.sent)
-                extends = len(messages) > sent and _snapshot(messages[:sent]) == conv.sent
                 if fresh and extends and conv.tools == tuple(specs):
                     return conv
                 return None
@@ -1055,12 +1068,19 @@ class KoryProvider:
     ) -> tuple[str, dict[str, Any] | None, str, str]:
         conv = self._kept(messages, specs)
         reopen = False
+        if conv is not None and not conv.kept:
+            return await self._unkept_turn(conv, messages, specs)
         if conv is not None:
             prompt = self._agentic_delta_prompt(messages, len(conv.sent), specs)
             try:
                 raw, usage, actual = await self._in_conversation(conv, "kept", prompt)
             except LLMError as exc:
                 await self._close(conv)
+                if exc.code == _STATE_CODE["lost_context"]:
+                    logger.info("kept router session lost; continuing without one")
+                    conv.kept = False
+                    self._conversations.append(conv)
+                    return await self._unkept_turn(conv, messages, specs)
                 if exc.code not in _REOPEN_CODES or conv.reopened:
                     raise
                 reopen = True
@@ -1086,6 +1106,15 @@ class KoryProvider:
             await self._close(conv)
             raise
         conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
+        return raw, usage, actual, prompt
+
+    async def _unkept_turn(
+        self, conv: _Conversation, messages: list, specs: dict[str, dict]
+    ) -> tuple[str, dict[str, Any] | None, str, str]:
+        """One step of a transcript whose session was lost: all of it, one-shot."""
+        prompt = self._agentic_prompt(messages, specs)
+        raw, usage, actual = await self._in_conversation(conv, "unkept", prompt)
+        conv.sent = _snapshot(messages)
         return raw, usage, actual, prompt
 
     async def _in_conversation(
@@ -1155,6 +1184,8 @@ class KoryProvider:
     async def _close(self, conv: _Conversation) -> None:
         if conv in self._conversations:
             self._conversations.remove(conv)
+        if not conv.kept:
+            return  # its session was closed when it was lost
         try:
             await self._base_transport(self._close_request(conv.id))
         except Exception as exc:  # the relay also closes it on idle
