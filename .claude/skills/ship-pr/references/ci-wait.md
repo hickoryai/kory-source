@@ -57,7 +57,7 @@ says why on stderr. `complete` does not mean "no findings".
 | `FEEDBACK complete … head=<sha> bar=kory` | Required CI passed and this head meets the review bar | Read the findings of that sha again. Pin the merge to it |
 | `FEEDBACK complete … bar=outage-waiver` | Required CI passed, the outage was confirmed, and the PR comment that records the skip is posted | Read findings with `--outage --report`. Pin the merge to that sha |
 | `FEEDBACK outage-draft …` | A confirmed outage on a draft | Mark it ready and start with `--ship` again |
-| `FEEDBACK waiting-for-kory …` | CI passed. 30 minutes after the head commit there is still no gate review | Post one comment for that head, then start again. Do not merge |
+| `FEEDBACK waiting-for-kory …` | CI passed. 30 minutes after the head commit there is still no gate review | Request the review with `request_review` or a PR comment that says only `@kory-source re-review`. Post one separate comment for that head, then start again. Never push to get a review. Do not merge |
 | `FEEDBACK none … budget exhausted` | Nothing to act on yet | Start again with the same ack |
 | `FEEDBACK sha-changed …` | The head moved during a poll or since the last one | Read the new head, then start again |
 | `FEEDBACK merged …` | The PR merged | Stop |

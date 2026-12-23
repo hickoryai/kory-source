@@ -538,7 +538,9 @@ def test_a_clean_gate_review_and_green_ci_complete_the_wait(shell, ship):
 
 def test_the_branch_s_own_gate_does_not_judge_it(shell, ship):
     """The branch holds a helper that always passes. The merge base holds the real one."""
-    assert ship.wait(shell).startswith("FEEDBACK waiting-for-kory ")
+    line = ship.wait(shell)
+    assert line.startswith("FEEDBACK waiting-for-kory ")
+    assert "only `@kory-source re-review`; never push to get one." in line
     ship.state["reviews"] = [ship.review(sha="2" * 40), ship.review(role="opinion")]
     assert "kory_head=absent" in ship.wait(shell)
 
@@ -665,6 +667,25 @@ def test_the_head_clock_holds_the_missing_review_note(shell, ship):
     now = datetime.now(timezone.utc) - timedelta(minutes=5)  # noqa: UP017
     ship.state["committed"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     assert ship.wait(shell).startswith("FEEDBACK none ")
+
+
+def test_a_review_is_requested_and_never_pushed_for():
+    pages = [SHIP / "SKILL.md", SKILLS / "finalize-pr/SKILL.md"]
+    pages += [SHIP / "references/kory-source-gate.md", SHIP / "references/ci-wait.md"]
+    for page in pages:
+        text = " ".join(page.read_text().split())
+        assert "`request_review`" in text and "only `@kory-source re-review`" in text, page
+        assert "Never push to get a review" in text, page
+    wrong = re.compile(
+        r"push(es)? (is|are) (the|kory's|a) re-?review"
+        r"|push(es)? (re-?reviews|re-?enqueues|triggers (a )?re-?review)"
+        r"|(do not|don't|never) (@-?mention|ping) @?kory\b",
+        re.IGNORECASE,
+    )
+    for name in (n for n in _listed() if (ROOT / n).is_file()):
+        # Line wraps, comment marks and quotes can split a phrase.
+        text = re.sub(r"[\s#*\"`]+", " ", (ROOT / name).read_text())
+        assert not wrong.search(text), name
 
 
 def test_the_wait_examples_leave_the_waiver_out():

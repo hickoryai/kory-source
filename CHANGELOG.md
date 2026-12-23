@@ -56,6 +56,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   closed without a merge. Before, a closed one could print `complete`. The
   author self-review recorder refuses a text with two markers, even when only
   one section is finished. The waiter examples no longer pass `--ship`.
+- **The shared skills say how to request a review.** Use the `request_review`
+  tool or a comment that says only `@kory-source re-review`. They used to rely
+  on a push for that. A push only to get a review is now ruled out.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.

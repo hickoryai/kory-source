@@ -296,7 +296,7 @@ while :; do
   if [ "$remaining" -le 0 ] || { [ "$MAX_POLLS" -gt 0 ] && [ "$polls" -ge "$MAX_POLLS" ]; }; then
     # The 30 minutes have passed and the gate review is still absent.
     if [ "$kory_head" = absent ] && [ "$kory_wait" = done ]; then
-      note="Kory has not reviewed this head. The ship keeps waiting and does not merge."
+      note="Kory has not reviewed this head. The ship keeps waiting and does not merge. Request the review with request_review or a PR comment that says only \`@kory-source re-review\`; never push to get one."
       if [ "$ci" = success ]; then
         echo "FEEDBACK waiting-for-kory $state — $note Call again to keep waiting."
       else
