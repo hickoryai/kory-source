@@ -1184,9 +1184,24 @@ def _approve_in_words_only_the_message_holds(world) -> None:
     )
 
 
-def test_only_an_owner_messages_text_is_read(any_world):
+def test_only_an_owner_messages_text_is_read(any_world, monkeypatch):
     large = _source_text(any_world, "note", "note-1", "synthetic words " * 60_000)
-    found = wording.Store(any_world["reg"].db).revisions([large, any_world["owner_words"]])
+    db = any_world["reg"].db
+    execute, sent = db.execute, []
+
+    def recording(sql, params=()):
+        rows = list(execute(sql, params))
+        if "FROM registry_source_revisions" in sql:
+            sent.extend(rows)
+        return rows
+
+    monkeypatch.setattr(db, "execute", recording)
+    found = wording.Store(db).revisions([large, any_world["owner_words"]])
+    # What the database sent, before any Python could blank it.
+    by_id = {row[0]: row for row in sent}
+    assert set(by_id) == {large, any_world["owner_words"]}
+    assert not any("synthetic words" in str(value) for value in by_id[large])
+    assert any(TYPED in str(value) for value in by_id[any_world["owner_words"]])
     assert found[any_world["owner_words"]]["original_text"] == f"Yes. {TYPED}"
     assert found[large]["original_text"] == ""
     assert (found[large]["source_type"], found[large]["source_id"]) == ("note", "note-1")
@@ -1200,6 +1215,44 @@ def test_an_approving_messages_words_stay_hidden_from_everyone_else(any_world):
     assert APPROVED not in json.dumps(seen) and HIDDEN in seen["body"]
     [own] = present(reg.db, [reg.get(any_world["bot"])], Viewer(frozenset({TYPIST})))
     assert APPROVED in own["body"]
+
+
+def _revisions_reading_every_text(store, evidence_ids) -> dict[str, dict]:
+    """``Store.revisions`` as it was before HAI-16096, with its own queries.
+
+    It shares no query with the current one, so a row or a field that the current
+    query loses shows up as a different answer.
+    """
+    wanted = sorted({e for e in evidence_ids if e})
+    if not wanted:
+        return {}
+    marks = ", ".join("?" for _ in wanted)
+    out = {
+        eid: {
+            "source_system": system,
+            "source_type": kind,
+            "source_id": source_id,
+            "source_labels": wording._labels(labels),
+            "original_text": text or "",
+            "corpus_id": corpus,
+            "human_author": None,
+        }
+        for eid, system, kind, source_id, labels, text, corpus in store.db.execute(
+            "SELECT evidence_id, source_system, source_type, source_id, source_labels, "
+            "original_text, corpus_id FROM registry_source_revisions "
+            f"WHERE evidence_id IN ({marks})",
+            wanted,
+        )
+    }
+    for eid, kind, normalized, original in store.db.execute(
+        "SELECT evidence_id, actor_kind, normalized_identity, original_identity "
+        "FROM registry_attributions WHERE role IN ('decision_author', 'source_account') "
+        f"AND evidence_id IN ({marks})",
+        wanted,
+    ):
+        if kind == "human" and eid in out and out[eid]["human_author"] is None:
+            out[eid]["human_author"] = wording.identity(normalized or original)
+    return out
 
 
 def test_decision_tools_answer_the_same_as_when_every_text_was_read(any_world, monkeypatch):
@@ -1228,18 +1281,6 @@ def test_decision_tools_answer_the_same_as_when_every_text_was_read(any_world, m
         assert not any(answer["isError"] for answer in out)
         return out
 
-    lean = wording.Store.revisions
-
-    def every_text(store, evidence_ids):
-        found = lean(store, evidence_ids)
-        for evidence_id, revision in found.items():
-            [(text,)] = store.db.execute(
-                "SELECT original_text FROM registry_source_revisions WHERE evidence_id = ?",
-                (evidence_id,),
-            )
-            revision["original_text"] = text or ""
-        return found
-
     now = answers()
-    monkeypatch.setattr(wording.Store, "revisions", every_text)
+    monkeypatch.setattr(wording.Store, "revisions", _revisions_reading_every_text)
     assert now == answers()
