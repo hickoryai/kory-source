@@ -110,7 +110,9 @@ verified person and session, and registry access scope match.
   array of `{work_id, text}` completions or
   `{work_id, error}` failures. The accepted failure values are
   `timeout`, `seat_exhausted`, `workstation_outage`, and `model_mismatch`.
-  Nothing replaces an accepted answer. An accepted answer replaces a failure.
+  Nothing replaces an accepted answer. An accepted answer replaces a
+  failure only while `state` is `running`. A failure on the last open task ends
+  the check in that call.
 
 Both tools return `{id, state, pending_work, pending_work_remaining, decision_check}` for a job.
 `state` is `running` or `succeeded`. Every work item is
@@ -127,8 +129,8 @@ The judge can always rule:
 - No clock runs while it works. Every call keeps the job, and a job is deleted
   two hours after its last call.
 - An answer that does not rule on its whole task comes back with `fault`, which
-  says exactly what was wrong. Its valid verdicts are kept, so a correction may
-  hold only the rest. After three returns the task counts as failed.
+  says exactly what was wrong. Its valid verdicts, additions and citations are
+  kept, so a correction may hold only the rest. After three returns the task counts as failed.
 - The check ends when every task has an answer or a failure. A reported failure
   is an outage: the check ends `not_run`, and the owner reads the full text.
 - No request or text is too large. One reply is at most 16,000 bytes, so that

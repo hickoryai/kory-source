@@ -34,7 +34,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   request. Its prompts now carry every decision's exact stored words, and the
   result still quotes them only to the person who typed them. No clock runs
   while the judge works. A faulty answer comes back with its fault, up to three
-  times, and a good answer replaces a reported failure. Each reply holds one
+  times, and its valid parts are kept. A good answer replaces a reported failure
+  while the check is running. Each reply holds one
   task of at most 16,000 bytes, so no coding tool cuts it. Identical decisions
   are judged once. A new `reasons` list names everything that left a check
   incomplete. `wording_unavailable`, `request_too_large`, `no_judge` and the

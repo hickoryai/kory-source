@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from itertools import product
 from unittest.mock import Mock
 
 import pytest
@@ -684,6 +685,48 @@ async def test_a_returned_scope_answer_can_be_corrected(tree):
     assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[0]]
 
 
+async def test_a_scope_correction_keeps_the_additions_already_accepted(tree):
+    asked = await record(tree, ticket=CHILD, body=REQUEST)
+    job = submit_scope(tree, "\n".join(EXTRAS))
+    compared, [item] = split(job)
+    good = addition(EXTRAS[1], source=asked)
+    inexact = addition(EXTRAS[0], "Compare the results.", source=asked)
+    finish_scope(tree, job, [*compared, flag(item, good, inexact)])
+    # The correction holds only the rejected addition.
+    answer = flag(item, addition(EXTRAS[0], source=asked))
+    check = finish_scope(tree, job, [answer])["decision_check"]
+    assert (check["status"], check["reasons"]) == ("ran", [])
+    assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[1], EXTRAS[0]]
+
+
+async def test_a_citation_correction_keeps_the_sentences_already_accepted(tree):
+    await record(tree, ticket=CHILD, body=REQUEST)
+    ids = [await record(tree, author=AGENT, body=f"Choice {n}.") for n in range(2)]
+    text = "\n\n".join(f"The owner requires this ({key})." for key in ids)
+    job = submit_scope(tree, f"{MATCHING}\n\n{text}")
+    [item] = sentence_items(job)
+    compared, [scope] = split(job)
+    whole = json.loads(cite(item, *ids)["text"])
+    first, second = whole
+    page = finish_scope(tree, job, [*compared, flag(scope), respond(item, {first: whole[first]})])
+    [returned] = page["pending_work"]
+    assert f"{second}: it needs" in returned["fault"] and f"{first}:" not in returned["fault"]
+    answer = respond(item, {second: whole[second]})
+    check = finish_scope(tree, job, [answer])["decision_check"]
+    assert (check["status"], check["reasons"]) == ("ran", [])
+    assert [row["decision_id"] for row in check["agent_requirements"]] == ids
+
+
+async def test_a_failure_on_the_last_open_task_ends_the_check(reg):
+    await record(reg)
+    job = start(reg)
+    [item] = job["pending_work"]
+    page = complete(reg, job, [{"work_id": item["work_id"], "error": "timeout"}])
+    assert page["decision_check"]["status"] == "not_run"
+    with pytest.raises(NotFound):
+        complete(reg, job, [compatible(item)])
+
+
 async def test_a_failed_scope_answer_keeps_the_decision_findings(tree):
     decision = await record(tree, ticket=CHILD)
     job = submit_scope(tree, PLAN)
@@ -770,12 +813,13 @@ async def test_the_judge_reads_exact_words_and_only_their_typist_is_quoted_them(
 async def test_a_later_result_page_quotes_the_typist_alone(tree):
     nobody = Actor("agent", AGENT.sub, "example-model")
     asked = await record(tree, ticket=CHILD, body=REQUEST)
-    for later, clause in ((AGENT, ASKED), (nobody, wording.HIDDEN)):
+    # Whoever finished the check, each reader gets what that reader may read.
+    for actor, later in product((AGENT, nobody), repeat=2):
         job = submit_scope(tree, EXTRAS[0])
         compared, [item] = split(job)
         answers = [*compared, flag(item, addition(EXTRAS[0], source=asked))]
-        [hit] = read_in_fragments(tree, job, answers, actor=AGENT, later=later)
-        assert hit["decision_clause"] == clause
+        [hit] = read_in_fragments(tree, job, answers, actor=actor, later=later)
+        assert hit["decision_clause"] == (ASKED if later is AGENT else wording.HIDDEN)
         assert (REQUEST in json.dumps(hit)) == (later is AGENT)
 
 

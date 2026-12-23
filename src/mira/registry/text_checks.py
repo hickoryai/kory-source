@@ -410,7 +410,10 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
 
 
 def _scope_verdict(raw: str, before: dict, *, part: str, request: list[dict]) -> dict:
-    """The additions quoted exactly on both sides. ``complete`` is false if any was not."""
+    """The additions quoted exactly on both sides, added to those of earlier answers.
+
+    ``complete`` is false if any addition of this answer was not.
+    """
     try:
         answer = json.loads(raw)
     except ValueError:
@@ -423,7 +426,11 @@ def _scope_verdict(raw: str, before: dict, *, part: str, request: list[dict]) ->
             **_fault(['the answer is not a JSON object with a list "additions"']),
         }
     entries = {entry["id"]: entry["text"] for entry in request}
-    additions = []
+
+    def key(row: dict) -> tuple:
+        return row["text_clause"], row["request_id"], row["request_clause"]
+
+    additions = {key(row): row for row in before.get("additions", [])}
     problems = []
     for number, row in enumerate(rows, 1):
         try:
@@ -439,19 +446,40 @@ def _scope_verdict(raw: str, before: dict, *, part: str, request: list[dict]) ->
         elif found.request_clause not in entries[found.request_id]:
             problems.append(f"addition {number}: request_clause is not an exact quote of its entry")
         else:
-            additions.append(found.model_dump())
-    return {"additions": additions, "complete": not problems, **_fault(problems)}
+            addition = found.model_dump()
+            additions[key(addition)] = addition
+    return {"additions": list(additions.values()), "complete": not problems, **_fault(problems)}
 
 
 def _citations(raw: str, before: dict, *, batch: dict[str, dict]) -> dict:
-    found = agent_requirements.verdict(raw, batch)
-    if found["complete"]:
-        return found
-    problem = (
-        "every sentence ID needs an object with exactly its record IDs, and each clause must be "
-        "an exact quote of its sentence"
-    )
-    return {**found, "cited": found["cited"] or before.get("cited", []), **_fault([problem])}
+    """Each sentence's citations, added to those of the task's earlier answers."""
+    try:
+        answer = json.loads(raw)
+    except ValueError:
+        answer = None
+    sentences = dict(before.get("sentences", {}))
+    if isinstance(answer, dict):
+        for key in batch.keys() & answer.keys():
+            found = agent_requirements.verdict(json.dumps({key: answer[key]}), {key: batch[key]})
+            if not found["complete"]:
+                found["cited"] = found["cited"] or sentences.get(key, {}).get("cited", [])
+            sentences[key] = found
+        problems = [
+            f"{key}: it needs an object with exactly its record IDs, and each clause must be an "
+            "exact quote of the sentence"
+            for key in batch
+            if not sentences.get(key, {}).get("complete")
+        ]
+        problems += [f"{key[:40]}: no such sentence ID" for key in answer.keys() - batch.keys()]
+    else:
+        problems = ["the answer is not a JSON object"]
+    cited = [pair for key in batch for pair in sentences.get(key, {}).get("cited", [])]
+    return {
+        "sentences": sentences,
+        "cited": cited,
+        "complete": not problems,
+        **_fault(problems),
+    }
 
 
 def _open(answer: dict | None) -> bool:
@@ -507,25 +535,30 @@ def _prepare_answer(
     return work_id, answer
 
 
-def _for_reader(reg: Registry, result: dict, typed: bool) -> dict:
-    """A stored result for a later page. Its quotes were made for the typist's own token.
+def _for_reader(reg: Registry, result: dict, actor: Actor) -> dict:
+    """A result as this caller may read it. The stored one holds the judge's exact quotes.
 
-    The same caller can come back with a token that names no owner. That one
-    gets what anyone may read.
+    The same caller can come back with a token that names another owner, or none.
     """
-    if typed:
-        return result
-    hits = result["contradictions"]
-    titles = wording.public_titles(reg.db, {hit["decision_id"] for hit in hits})
+    hits = [
+        {
+            "existing_id": hit["decision_id"],
+            # Wording presentation resolves the title by ID for this viewer.
+            "existing_title": "",
+            "existing_clause": hit["decision_clause"],
+        }
+        for hit in result["contradictions"]
+    ]
+    shown = wording.present(reg.db, hits, wording.viewer_for_actor(actor))
     return {
         **result,
         "contradictions": [
             {
                 **hit,
-                "decision_clause": wording.HIDDEN if hit["decision_clause"] else "",
-                "decision_title": titles.get(hit["decision_id"], ""),
+                "decision_clause": row["existing_clause"],
+                "decision_title": row["existing_title"],
             }
-            for hit in hits
+            for hit, row in zip(result["contradictions"], shown, strict=True)
         ],
     }
 
@@ -570,7 +603,7 @@ def work(
         if "result" in payload:
             page = _result_page(
                 job_id,
-                _for_reader(reg, payload["result"], wording.viewer_for_actor(actor).typed(person)),
+                _for_reader(reg, payload["result"], actor),
                 result_offset,
                 bytes_left,
                 fragment_offset,
@@ -602,8 +635,8 @@ def work(
                 (job_id, work_id, json.dumps(answer)),
             )
         if not _open_count(payload, answers):
-            result = _result(reg, actor, payload, answers)
-            page = _result_page(job_id, result, 0, bytes_left)
+            result = _result(reg, payload, answers)
+            page = _result_page(job_id, _for_reader(reg, result, actor), 0, bytes_left)
             if page["next_result_offset"] is None:
                 _delete_jobs(reg, [job_id])
             else:
@@ -845,7 +878,6 @@ def _unrequested(payload: dict, answers: dict) -> tuple[list[dict], set[str]]:
                 (found["text_clause"], found["request_id"], found["request_clause"]),
                 {
                     "existing_id": entry["id"],
-                    "existing_title": "",
                     "existing_clause": found["request_clause"],
                     "relation": "unrequested",
                     "confidence": found["confidence"],
@@ -857,7 +889,8 @@ def _unrequested(payload: dict, answers: dict) -> tuple[list[dict], set[str]]:
     return list(hits.values()), reasons
 
 
-def _result(reg: Registry, actor: Actor, payload: dict, answers: dict) -> dict:
+def _result(reg: Registry, payload: dict, answers: dict) -> dict:
+    """The finished check with the judge's exact quotes. Only ``_for_reader`` shows it."""
     metadata = payload["decisions"]
     # A record that repeats another's words shares its verdict.
     same = payload.get("same", {})
@@ -892,8 +925,6 @@ def _result(reg: Registry, actor: Actor, payload: dict, answers: dict) -> dict:
                 hits.append(
                     {
                         "existing_id": existing_id,
-                        # Wording presentation resolves the title by ID for this viewer.
-                        "existing_title": "",
                         "existing_clause": verdict["existing_clause"],
                         "relation": verdict["relation"],
                         "confidence": verdict["confidence"],
@@ -930,10 +961,10 @@ def _result(reg: Registry, actor: Actor, payload: dict, answers: dict) -> dict:
             "confidence": hit["confidence"],
             "text_clause": hit["text_clause"],
             "decision_clause": hit["existing_clause"],
-            "decision_title": hit["existing_title"],
+            "decision_title": "",
             "author": hit["author"],
             "source_url": hit["source_url"],
         }
-        for hit in wording.present(reg.db, [*hits, *additions], wording.viewer_for_actor(actor))
+        for hit in [*hits, *additions]
     ]
     return result
