@@ -50,6 +50,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A new tab opens the current dashboard after a release.** The page shell now
+  carries `Cache-Control: no-cache`, so a browser asks the server before it
+  reuses a saved copy. A tab that is already open still needs a reload.
 - **The judge of a ticket or plan check reads exact wording and can always
   rule.** `check_text_decisions` used to hide some decisions from its judge,
   give it 60 seconds between answers, and end on one malformed answer or a large
