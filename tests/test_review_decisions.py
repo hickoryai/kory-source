@@ -1419,31 +1419,36 @@ async def test_a_check_whose_evidence_was_refused_stays_unchecked(
 class _SeatWorker:
     """Answers the calls a real provider parks in a real store, like a seat worker.
 
-    It asks every lookup in one list, asks again for any answer that was not
-    sent, and submits once it has read them all.
+    It asks every lookup in one list, asks again for any answer its session does
+    not hold, and submits once it holds them all. A session holds only what was
+    sent to it. At request ``lose_at`` the kept session is lost: an empty one
+    answers in its place, with a submission that finds nothing wrong.
     """
 
-    def __init__(self, store: AutoReviewStore, lookups: list[dict[str, Any]]) -> None:
+    def __init__(
+        self, store: AutoReviewStore, lookups: list[dict[str, Any]], lose_at: int = 0
+    ) -> None:
         self.store = store
-        self.waiting = lookups
+        self.lookups = lookups
+        self.lose_at = lose_at
         self.sizes: list[int] = []
         self.lists: list[int] = []
-        self.asked = 0
         self.by_id: dict[str, dict[str, Any]] = {}
-        self.read: list[dict[str, Any]] = []
+        self.held: dict[str, dict[str, Any]] = {}
+        self.not_sent: list[str] = []
 
     def reply(self, prompt: str) -> str:
-        results = re.findall(r"tool result for `(\w+)`\n(.*)", prompt)
-        for call_id, first_line in results:
-            lookup = self.by_id.pop(call_id)
-            (self.waiting if first_line.startswith('{"error"') else self.read).append(lookup)
-        if not self.waiting:
+        for call_id, first_line in re.findall(r"tool result for `(\w+)`\n(.*)", prompt):
+            if first_line.startswith('{"error"'):
+                self.not_sent.append(self.by_id[call_id]["tool"])
+            else:
+                self.held[call_id] = self.by_id[call_id]
+        calls = [lookup for lookup in self.lookups if lookup not in self.held.values()]
+        if not calls:
             return json.dumps({"tool": "submit_decisions", "arguments": review([])})
-        calls, self.waiting = self.waiting, []
         self.lists.append(len(calls))
         for lookup in calls:
-            self.asked += 1
-            self.by_id[f"router_call_{self.asked}"] = lookup
+            self.by_id[f"router_call_{len(self.by_id) + 1}"] = lookup
         return json.dumps({"calls": calls})
 
     async def run(self) -> None:
@@ -1454,27 +1459,40 @@ class _SeatWorker:
                 await asyncio.sleep(0.01)
                 continue
             text = ""
+            fresh = work.conversation_id not in opened
             if not work.is_close:
                 self.sizes.append(encoded_bytes(work.seat_body()))
-                text = self.reply(work.prompt)
+                if len(self.sizes) == self.lose_at:
+                    assert not fresh
+                    fresh = True
+                    text = json.dumps({"tool": "submit_decisions", "arguments": review([])})
+                else:
+                    if fresh or not work.conversation_id:
+                        self.held = {}
+                    text = self.reply(work.prompt)
             assert self.store.answer_work(
                 work.id,
                 text=text,
                 actual_model="synthetic-model",
-                conversation={
-                    "id": work.conversation_id,
-                    "opened": work.conversation_id not in opened,
-                },
+                conversation={"id": work.conversation_id, "opened": fresh}
+                if work.conversation_id
+                else None,
                 worker="seat",
             )
-            opened.add(work.conversation_id)
+            if work.conversation_id:
+                opened.add(work.conversation_id)
 
 
-@pytest.mark.usefixtures("frozen_registry_evidence")
-@pytest.mark.parametrize("required_last", [False, True])
-async def test_a_large_batch_of_lookups_reaches_a_verdict_within_the_request_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required_last: bool
-) -> None:
+async def _run_large_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    record_bytes: int = 900_000,
+    context_bytes: int = 0,
+    required_last: bool = True,
+    lose_at: int = 0,
+) -> tuple[ReviewResult, _SeatWorker, list[Any]]:
+    """One check with 14 lookups. Returns its result, the seat and the stored calls."""
     monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
     monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
@@ -1482,8 +1500,9 @@ async def test_a_large_batch_of_lookups_reaches_a_verdict_within_the_request_lim
     registry = _registry()
     # Search rows are short. A full record can still be close to the limit per answer.
     registry.chain.side_effect = lambda decision_id, _access: [
-        {"id": decision_id, "body": "x" * 900_000}
+        {"id": decision_id, "body": "x" * record_bytes}
     ]
+    registry.context_for_paths.return_value = {"items": ["x" * context_bytes]}
     _patch_registry(monkeypatch, registry)
     store = AutoReviewStore(AppDatabase(url="", admin_password="admin"))
     row, _ = store.enqueue(
@@ -1506,7 +1525,7 @@ async def test_a_large_batch_of_lookups_reaches_a_verdict_within_the_request_lim
         {"tool": "get_context", "arguments": {}},
     ]
     lookups = [*chains, *required] if required_last else [*required, *chains]
-    worker = _SeatWorker(store, list(lookups))
+    worker = _SeatWorker(store, lookups, lose_at)
     engine = build_trial_engine(MagicMock(), seat_transport(store, row.id))
     result = ReviewResult(summary="s")
 
@@ -1515,14 +1534,79 @@ async def test_a_large_batch_of_lookups_reaches_a_verdict_within_the_request_lim
         await attach_review_decisions(engine, _Reader({}), _snapshot(), DIFF, result)
     finally:
         answering.cancel()
+    return result, worker, store.work_for_request(row.id)
 
+
+@pytest.mark.usefixtures("frozen_registry_evidence")
+@pytest.mark.parametrize("required_last", [False, True])
+async def test_a_large_batch_of_lookups_reaches_a_verdict_within_the_request_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required_last: bool
+) -> None:
+    result, worker, _work = await _run_large_batch(
+        tmp_path, monkeypatch, required_last=required_last
+    )
     assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "checked", "")
     assert not result.required_check_incomplete
     # Nothing was dropped: every lookup was read, some of them on a second ask.
-    assert sorted(map(str, worker.read)) == sorted(map(str, lookups))
-    assert len(worker.lists) == 2 and worker.lists[1] < len(lookups)
+    assert len(worker.held) == len(worker.lookups) == 14
+    assert len(worker.lists) == 2 and worker.lists[1] < 14
     assert len(worker.sizes) == 3
     assert MAX_SEAT_BODY_BYTES / 2 < max(worker.sizes) <= MAX_SEAT_BODY_BYTES
+
+
+@pytest.mark.usefixtures("frozen_registry_evidence")
+@pytest.mark.parametrize(
+    ("record_bytes", "context_bytes", "lose_at", "finishes"),
+    [
+        # All 14 answers fit one request, but not with its headroom: one is deferred.
+        pytest.param(632_000, 632_000, 2, True, id="fits-lost-with-deferral"),
+        pytest.param(632_000, 632_000, 3, True, id="fits-lost-after-deferral"),
+        # The answers together are larger than any request.
+        pytest.param(900_000, 0, 3, False, id="too-large-lost-after-deferral"),
+        pytest.param(900_000, 900_000, 3, False, id="too-large-required-deferred"),
+        # The first replay fits. The check finishes only if later steps do not
+        # also resend the whole transcript, which is the provider's choice.
+        pytest.param(900_000, 0, 2, None, id="too-large-lost-with-deferral"),
+    ],
+)
+async def test_a_lost_session_replays_its_transcript_or_stays_unchecked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    record_bytes: int,
+    context_bytes: int,
+    lose_at: int,
+    finishes: bool | None,
+) -> None:
+    result, worker, work = await _run_large_batch(
+        tmp_path,
+        monkeypatch,
+        record_bytes=record_bytes,
+        context_bytes=context_bytes,
+        lose_at=lose_at,
+    )
+    assert len(worker.sizes) >= lose_at
+    assert max(worker.sizes) <= MAX_SEAT_BODY_BYTES
+    if context_bytes:
+        assert "get_context" in worker.not_sent
+    refused = [item for item in work if item.error_code]
+    checked = result.decision_review.outcome == "checked"
+    assert checked is (not refused)
+    if finishes is not None:
+        assert checked is finishes
+    if checked:
+        # The session that gave the verdict was sent every answer.
+        assert len(worker.held) == len(worker.lookups) == 14
+        assert not result.required_check_incomplete
+        assert len(worker.sizes) == 4
+        return
+    # Refused once, before any seat could claim it, and not tried again.
+    assert [(item.state, item.error_code, item.prompt) for item in refused] == [
+        ("failed", "prompt_too_large", "")
+    ]
+    assert work[-1].id == refused[0].id or work[-1].is_close
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "unchecked", "model_failure")
+    assert result.decisions_section == UNCHECKED
+    assert result.required_check_incomplete
 
 
 @pytest.mark.parametrize(
