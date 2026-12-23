@@ -8,14 +8,6 @@ CREATE TABLE IF NOT EXISTS registry_pool_starts (
 );
 CREATE INDEX IF NOT EXISTS registry_pool_starts_workstation
     ON registry_pool_starts (workstation_id, started_at);
--- A review a workstation gave back because none of its accounts had room. That
--- workstation is not chosen for the review again until it has a newer reading.
-CREATE TABLE IF NOT EXISTS registry_pool_handbacks (
-    job TEXT NOT NULL,
-    workstation_id TEXT NOT NULL,
-    handed_back_at DOUBLE PRECISION NOT NULL,
-    PRIMARY KEY (job, workstation_id)
-);
 -- The GitHub login an administrator saved for a dashboard account. It keeps a
 -- pull request's review off its author's own workstation.
 CREATE TABLE IF NOT EXISTS registry_github_logins (

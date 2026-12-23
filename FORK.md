@@ -865,7 +865,7 @@ The contract is in `docs/worker-pool.md`. One upstream file is edited.
 
 - `src/mira/registry/worker_pool.py` (new): the choice, the rules for personal
   workstations and the saved GitHub logins;
-- `src/mira/registry/migrations/036_worker_pool.sql` (new): three additive tables
+- `src/mira/registry/migrations/036_worker_pool.sql` (new): two additive tables
   and one column;
 - `src/mira/auto_review/store.py`, `routes.py`, `runner.py` and
   `reviewer_routing.py`: claims by workstation, the hand-back route, the saved

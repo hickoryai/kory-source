@@ -52,7 +52,6 @@ from mira.auto_review.store import (
     PROVIDER_ERROR_CODE,
     RETRYABLE_SKIP_CODES,
     REVIEW_OUTPUT_INVALID_CODE,
-    WORK_LEASE_SECONDS,
     AutoReviewRequest,
     AutoReviewStore,
     AutoReviewWork,
@@ -89,24 +88,37 @@ class ReviewBudget:
 
     def __init__(self, seconds: float) -> None:
         self._timeout = asyncio.timeout(seconds)
-        self._credited = 0.0
+        self._running = False
+        # The calls that wait for room now, and the time left when the first began.
+        self._holds = 0
+        self._left = 0.0
 
     async def __aenter__(self) -> ReviewBudget:
         await self._timeout.__aenter__()
         self._token = _review_budget.set(self)
+        self._running = True
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
+        self._running = False
         _review_budget.reset(self._token)
         await self._timeout.__aexit__(*exc)
 
-    def waited(self, since: float) -> None:
-        """Give back the loop time from ``since`` to now, once for parallel calls."""
-        now = asyncio.get_running_loop().time()
-        start, self._credited = max(since, self._credited), now
+    def hold(self) -> None:
+        """Stop the limit. Parallel calls each hold it, and the last release restarts it."""
+        self._holds += 1
         when = self._timeout.when()
-        if when is not None and start < now and not self._timeout.expired():
-            self._timeout.reschedule(when + now - start)
+        if self._holds == 1 and when is not None and self._adjustable():
+            self._left = when - asyncio.get_running_loop().time()
+            self._timeout.reschedule(None)
+
+    def release(self) -> None:
+        self._holds -= 1
+        if self._holds == 0 and self._timeout.when() is None and self._adjustable():
+            self._timeout.reschedule(asyncio.get_running_loop().time() + self._left)
+
+    def _adjustable(self) -> bool:
+        return self._running and not self._timeout.expired()
 
 
 _review_budget: ContextVar[ReviewBudget | None] = ContextVar("mira_review_budget", default=None)
@@ -221,8 +233,7 @@ def seat_transport(
                 await asyncio.to_thread(store.expire_work, work_id)
             raise
         started = time.monotonic()
-        budget, loop = _review_budget.get(), asyncio.get_running_loop()
-        deadline, moved_at = 0.0, loop.time()
+        budget, holding = _review_budget.get(), False
         try:
             while True:
                 if request_id:
@@ -252,13 +263,15 @@ def seat_transport(
                         kind=work.error_code or "router_failed",
                         body={"actual_model": work.actual_model},
                     )
-                if work.deadline_at > deadline:
-                    # The pool moves the deadline at each poll while the call waits
-                    # for room. One long step is a hand-back: that time was used.
-                    now = loop.time()
-                    if deadline and budget is not None:
-                        budget.waited(max(moved_at, now - WORK_LEASE_SECONDS))
-                    deadline, moved_at = work.deadline_at, now
+                waiting = work.room_wait_until > time.time()
+                if budget is not None and waiting != holding:
+                    # Set at each dedicated poll while only room is missing, and
+                    # cleared by the claim. It lapses when those polls stop.
+                    holding = waiting
+                    if waiting:
+                        budget.hold()
+                    else:
+                        budget.release()
                 if time.time() > work.deadline_at and await asyncio.to_thread(
                     store.time_out_work, work_id
                 ):
@@ -272,6 +285,8 @@ def seat_transport(
                 await asyncio.to_thread(store.expire_work, work_id)
             raise
         finally:
+            if budget is not None and holding:
+                budget.release()
             logger.info(
                 "auto review seat call request=%s work=%s close=%s seconds=%.3f",
                 request_id,

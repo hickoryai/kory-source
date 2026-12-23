@@ -190,6 +190,12 @@ async def post_replay_legacy_gate(request: Request) -> JSONResponse:
     return JSONResponse({"request_id": replacement}, status_code=202)
 
 
+class HandBackBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str = Field(default="", max_length=80)
+
+
 class PollBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -230,7 +236,9 @@ async def poll_work(request: Request) -> Response:
 def _poll_work(body: PollBody, worker: SeatWorker) -> Response:
     exclude = tuple(body.exclude)
     if not body.claim:
-        _store().claim_work(worker.id, exclude, claim=False)
+        # A personal workstation keeps only the calls it may still run.
+        pool = worker.pool() if worker.personal else None
+        _store().claim_work(worker.id, exclude, claim=False, pool=pool)
         return Response(status_code=204)
     held = None if body.new_reviews else tuple(body.conversations)
     return _next_work(exclude, body.import_capacity, worker, held)
@@ -278,27 +286,25 @@ def _next_work(
         "queue_wait_seconds": max(0, time.time() - work.created_at),
     }
     if worker.box and pool is not None:
+        offer["claim_id"] = work.claim_id
         models = () if work.is_close else prompt_models(work.prompt, work.model)
         offer["pool"] = pool.terms(pool.chosen_model(models))
     return JSONResponse(offer)
 
 
 @router.post("/work/{work_id}/hand-back")
-def hand_back_work(work_id: str, request: Request) -> JSONResponse:
+def hand_back_work(work_id: str, body: HandBackBody, request: Request) -> JSONResponse:
     """Return a review call to the queue because no account here has room.
 
-    Only the workstation that holds the call can return it. The pool then skips
+    Only the claim that holds the call can return it. The pool then skips
     that workstation for this review until it has a newer reading.
     """
     worker = _worker(request)
     if worker is None or not worker.box:
         return _error(401, "workstation_required", "A workstation association is required.")
-    pool = worker.pool()
-    request_id = _store().hand_back_work(work_id, worker.id)
+    request_id = _store().hand_back_work(work_id, worker.id, body.claim_id, worker.box)
     if not request_id:
         return _error(409, "work_not_held", "This workstation does not hold this review call.")
-    if pool is not None:
-        pool.handed_back(request_id)
     logger.info("auto review call handed back request=%s work=%s", request_id, work_id)
     return JSONResponse({"work_id": work_id, "state": "queued"})
 
@@ -313,6 +319,12 @@ def _answer_target(work_id: str) -> tuple[AutoReviewStore, Any, AutoReviewWork |
     store = _store()
     imports = _import_store() if work_id.startswith("iw_") else None
     return store, imports, store.get_work(work_id) if imports is None else None
+
+
+def _may_answer(seat: SeatWorker, work: AutoReviewWork) -> bool:
+    """Whether a personal workstation may still run the review. If not, its call is released."""
+    pool = seat.pool()
+    return pool is not None and not _store().release_barred(seat.id, pool, (work.id,))
 
 
 def _record_import_answer(imports: Any, work_id: str, payload: dict[str, Any]) -> tuple[bool, str]:
@@ -349,6 +361,10 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
         return _error(422, "invalid_request", "Body must be JSON.")
     if not isinstance(raw, dict):
         return _error(422, "invalid_request", "Body must be a JSON object.")
+    if work is not None and seat.personal and not await asyncio.to_thread(_may_answer, seat, work):
+        return _error(409, "work_not_held", "This workstation may no longer run this review.")
+    # A workstation answers for one claim, so a late result of an earlier one is refused.
+    claim_id = str(raw.get("claim_id") or "") if claimed_only else None
     import_state = ""
     if "error" in raw:
         code = str(raw.get("error") or "")
@@ -370,7 +386,7 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
                 error_code=code,
                 failure_reason=raw.get("failure_reason"),
                 worker=worker,
-                claimed_only=claimed_only,
+                claim_id=claim_id,
             )
         content: dict[str, Any] = {"work_id": work_id, "state": "failed", "error": code}
     elif work is not None and (work.is_close or raw.get("state") == "closed"):
@@ -379,7 +395,7 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
             work_id,
             state=str(raw.get("state") or "closed"),
             worker=worker,
-            claimed_only=claimed_only,
+            claim_id=claim_id,
         )
         content = {"work_id": work_id, "state": "answered"}
     else:
@@ -417,7 +433,7 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
                 conversation=conversation,
                 resolution=resolution,
                 worker=worker,
-                claimed_only=claimed_only,
+                claim_id=claim_id,
             )
         content = {"work_id": work_id, "state": "answered"}
     if not accepted:

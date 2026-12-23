@@ -60,6 +60,9 @@ workstation keeps polling and only room is missing, the wait uses none of the
 call's 30 minutes, the review's retries or its 3-hour limit. The call gets its
 full time when a workstation claims it.
 
+A call waits this way only if a workstation that may run it has a signed-in account
+for one of its models. Otherwise it keeps its 30 minutes and times out.
+
 If no dedicated worker polls, the pool is down: the call times out 30 minutes
 after the last such poll, and the review is retried as after any other outage. A
 personal workstation that polls does not change that. A wait for a place on a
@@ -132,6 +135,7 @@ for others. `200` is a claimed call:
 ```json
 {
   "work_id": "aw_2",
+  "claim_id": "ac_1",
   "request_id": "ar_1",
   "close": false,
   "body": {"prompt": "…", "model": "auto", "priority": "review", "timeout_seconds": 1800},
@@ -146,6 +150,9 @@ for others. `200` is a claimed call:
   }
 }
 ```
+
+Keep `claim_id` and send it with the answer or the hand-back. Every claim gets a
+new one, also when the same workstation takes a call again.
 
 `body` is the relay request, unchanged. Run it under these terms:
 
@@ -162,27 +169,32 @@ Poll at least every 30 seconds with the call in `exclude`; every 2 seconds is
 normal. After 30 seconds without a poll, another worker may take the call. A
 call left out of `exclude` is offered to the same workstation again.
 
+A renewal does not keep a call the workstation may no longer run, for example
+because it stopped listing the repository. Source releases that call, and an
+answer to it gets `409`.
+
 ### 3. Answer
 
-`POST /api/auto-review/work/{work_id}` with `text` and `actual_model`, or with
-`error`, as a shared-token worker sends it. `409` means the call was taken over,
-finished, or never claimed by this workstation. Drop the result.
+`POST /api/auto-review/work/{work_id}` with `claim_id`, and `text` and
+`actual_model`, or `error`, as a shared-token worker sends them. `409` means that
+claim no longer holds the call. Drop the result.
 
 ### 4. Hand back
 
-`POST /api/auto-review/work/{work_id}/hand-back` with `{}`.
+`POST /api/auto-review/work/{work_id}/hand-back` with `{"claim_id": "ac_1"}`.
 
 Use it when every account that could run the call is at its reserve. The reply is
-`{"work_id": "aw_2", "state": "queued"}`, and `409` if this workstation does not
-hold the call. Then stop working on it.
+`{"work_id": "aw_2", "state": "queued"}`, and `409` if that claim no longer holds
+the call or its time ran out. Then stop working on it.
 
 The call goes back to the queue with its full time, and the review is open to
 every workstation. It is not a failure or an interruption, so it uses none of the
 review's retries. This workstation is skipped for the review until it sends a
-newer reading.
+newer reading. After ten hand-backs a call keeps the time it has left.
 
-A new workstation cannot continue a kept conversation. The review opens a new one
-with the whole transcript.
+A new workstation cannot continue a kept conversation. Source does not offer it
+that turn. The review opens a new conversation with the whole transcript, which
+uses no retry.
 
 ## Shared-token workers
 

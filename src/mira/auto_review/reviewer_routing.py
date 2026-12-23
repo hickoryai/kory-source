@@ -57,6 +57,14 @@ def prompt_models(prompt: str, model: str) -> tuple[str, ...]:
     return ()
 
 
+def router_line_cut(head: str) -> bool:
+    """Whether the start of a prompt ends inside its router line."""
+    head = head.lstrip()
+    return (head.startswith("[router:") or "[router:".startswith(head)) and not re.search(
+        r"[\]\n]", head
+    )
+
+
 def companies(text: str) -> set[str]:
     return {company for company, pattern in _COMPANY_TOKENS.items() if pattern.search(text)}
 

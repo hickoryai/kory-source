@@ -6,6 +6,7 @@ Every workstation, account and number here is synthetic.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 import time
 from contextlib import closing, nullcontext
@@ -21,6 +22,7 @@ from mira.auto_review.routes import router as review_router
 from mira.auto_review.store import MAX_INTERRUPTIONS, AutoReviewStore
 from mira.dashboard.auth import ASSOCIATION_HEADER
 from mira.dashboard.db import AppDatabase
+from mira.llm import kory
 from mira.llm.kory import RouterTransportError
 from mira.registry import worker_pool as pool
 from mira.registry import workstation_pool as wp
@@ -277,12 +279,23 @@ def fleet(source, monkeypatch):  # noqa: F811
             return {ASSOCIATION_HEADER: who["token"]}
         return {"Authorization": f"Bearer {TOKEN}", "X-Kory-Source-Worker": who}
 
+    claims = {}
+
     def poll(who, **body):
         answer = source.client.post("/api/auto-review/work", headers=headers(who), json=body)
         assert answer.status_code in (200, 204), answer.text
-        return answer.json() if answer.status_code == 200 else None
+        if answer.status_code == 204:
+            return None
+        offer = answer.json()
+        if isinstance(who, dict):
+            claims[who["id"], offer["work_id"]] = offer["claim_id"]
+        return offer
 
     def post(who, path, body):
+        if isinstance(who, dict):
+            # A box sends the newest claim it was given, unless the test names one.
+            held = claims.get((who["id"], path.split("/")[0]), "")
+            body = {"claim_id": held, **body}
         return source.client.post(f"/api/auto-review/work/{path}", headers=headers(who), json=body)
 
     return SimpleNamespace(
@@ -428,11 +441,14 @@ def test_a_box_gets_reviews_only_for_repositories_it_lists(fleet):
     assert fleet.poll(ann) is None
     read(fleet.net, ann, 0)
     assert fleet.poll(ann)["work_id"] == work
-    # It stops listing the repository while the review runs: another worker goes on.
+    # It stops listing the repository while the review runs: another worker goes
+    # on, with the call that was running too.
     second = call(fleet.store, review)
     read(fleet.net, ann, 0, repo="example/other")
     assert fleet.poll(ann, exclude=[work]) is None
-    assert fleet.poll("w1")["work_id"] == second
+    one = fleet.poll("w1")["work_id"]
+    other = fleet.poll("w1", exclude=[one])["work_id"]
+    assert {one, other} == {work, second}
 
 
 @pytest.mark.parametrize("why", ["old", "offline", "none", "reserve"])
@@ -555,6 +571,175 @@ def test_a_handed_back_review_moves_on_and_is_not_an_interruption(fleet):
     assert fleet.poll(ben)["work_id"] == work
 
 
+def test_only_the_current_claim_can_answer_or_hand_back(fleet):
+    ann = join(fleet.net, "ann", used=0)
+    _, work = queue_review(fleet.store)
+    first = fleet.poll(ann)["claim_id"]
+    fleet.clock.now += 1
+    assert fleet.post(ann, f"{work}/hand-back", {}).status_code == 200
+    fleet.clock.now += 1
+    read(fleet.net, ann, 0)
+    second = fleet.poll(ann)["claim_id"]
+    assert second != first
+    for stale in (first, ""):
+        for path, body in ((work, ANSWER), (work, {"error": "timeout"}), (f"{work}/hand-back", {})):
+            assert fleet.post(ann, path, {**body, "claim_id": stale}).status_code == 409
+    assert fleet.store.get_work(work).state == "pending"
+    assert fleet.post(ann, work, ANSWER).status_code == 200
+
+
+@pytest.mark.parametrize("late", ["lease", "deadline"])
+def test_a_late_hand_back_changes_nothing(fleet, late):
+    ann = join(fleet.net, "ann", used=0)
+    _, work = queue_review(fleet.store)
+    due = fleet.store.get_work(work).deadline_at
+    assert fleet.poll(ann)["work_id"] == work
+    if late == "lease":
+        fleet.clock.now += store_module.WORK_LEASE_SECONDS + 1
+    else:
+        fleet.clock.now = due - 1
+        ann = read(fleet.net, ann, 0)
+        fleet.poll(ann, exclude=[work])
+        fleet.clock.now += 2
+    assert fleet.post(ann, f"{work}/hand-back", {}).status_code == 409
+    assert fleet.store.get_work(work).deadline_at == due
+
+
+def test_handing_back_cannot_keep_a_call_open_for_ever(fleet, monkeypatch):
+    monkeypatch.setattr(store_module, "MAX_FULL_HAND_BACKS", 2)
+    ann = join(fleet.net, "ann", used=0)
+    _, work = queue_review(fleet.store)
+    dues = []
+    for _ in range(5):
+        fleet.clock.now += 1
+        read(fleet.net, ann, 0)
+        assert fleet.poll(ann)["work_id"] == work
+        fleet.clock.now += 1
+        assert fleet.post(ann, f"{work}/hand-back", {}).status_code == 200
+        dues.append(fleet.store.get_work(work).deadline_at)
+    # The claim after the last full hand-back still gets its full time.
+    assert dues[0] < dues[1] < dues[2] == dues[3] == dues[4]
+
+
+@pytest.mark.parametrize("why", ["hand-back", "lease"])
+def test_a_kept_conversation_that_moves_starts_again(fleet, why):
+    ann = join(fleet.net, "ann", used=0)
+    review, first = queue_review(fleet.store)
+    fleet.store.expire_work(first)
+    opened = call(fleet.store, review, conversation_id="talk")
+    assert fleet.poll(ann)["work_id"] == opened
+    assert fleet.post(ann, opened, ANSWER).status_code == 200
+    # Its next turn runs on the same box as usual.
+    second = call(fleet.store, review, conversation_id="talk")
+    assert fleet.poll(ann)["work_id"] == second
+    if why == "hand-back":
+        fleet.clock.now += 1
+        assert fleet.post(ann, f"{second}/hand-back", {}).status_code == 200
+    else:
+        fleet.clock.now += store_module.WORK_LEASE_SECONDS + 1
+    # Another worker never sees that turn. The review opens a new conversation
+    # with the whole transcript, and that one is offered.
+    assert fleet.poll("w1") is None
+    moved = fleet.store.get_work(second)
+    assert (moved.state, moved.error_code) == ("failed", "lost_context")
+    assert kory._STATE_CODE[moved.error_code] in kory._REOPEN_CODES
+    fresh = call(fleet.store, review, conversation_id="talk-2")
+    assert fleet.poll("w1")["work_id"] == fresh
+    row = fleet.store.get(review)
+    assert (row.state, row.interrupt_count, row.seat_retry_count) == ("running", 0, 0)
+
+
+@pytest.mark.parametrize("operation", ["renew", "answer"])
+def test_a_box_that_loses_the_repository_loses_the_call(fleet, operation):
+    ann = join(fleet.net, "ann", used=0)
+    _, work = queue_review(fleet.store)
+    assert fleet.poll(ann)["work_id"] == work
+    read(fleet.net, ann, 0, repo="example/other")
+    if operation == "renew":
+        assert fleet.poll(ann, exclude=[work], claim=False) is None
+    else:
+        assert fleet.post(ann, work, ANSWER).status_code == 409
+    # Another worker gets it at once, without waiting for the lease.
+    assert fleet.poll("w1")["work_id"] == work
+
+
+def test_a_renewal_only_box_is_not_waited_for(fleet):
+    ann, ben = join(fleet.net, "ann", used=0), join(fleet.net, "ben", used=40)
+    fleet.poll(ann)
+    _, work = queue_review(fleet.store)
+    assert fleet.poll(ben) is None
+    assert fleet.poll(ann, claim=False) is None
+    assert fleet.poll(ben)["work_id"] == work
+
+
+def test_a_dedicated_box_still_works_when_the_pool_cannot_be_read(fleet, monkeypatch):
+    dee = join(fleet.net, "dee", used=0)
+    fleet.dedicate(dee)
+    _, work = queue_review(fleet.store)
+
+    def broken(*_args):
+        raise RuntimeError("registry unavailable")
+
+    monkeypatch.setattr(pool, "load_boxes", broken)
+    offer = fleet.poll(dee)
+    assert offer["work_id"] == work
+    assert (offer["pool"]["dedicated"], offer["pool"]["reserve_percent"]) == (True, 0)
+    assert fleet.post(dee, work, ANSWER).status_code == 200
+
+
+def test_the_choice_and_the_offer_read_the_whole_router_line(fleet):
+    ann, ben = join(fleet.net, "ann", used=40), join(fleet.net, "ben", used=45)
+    # Ben has more room overall, and none on the model the review names.
+    frame = {
+        "headroom": {
+            "version": 1,
+            "read_at": fleet.net.clock(),
+            "overall": {"session": {"percent": 0}, "week": {"percent": 0}},
+            "accounts": [account(window(99))],
+        }
+    }
+    fleet.clock.now += 1
+    frame["headroom"]["read_at"] = fleet.clock.now
+    fleet.net.workstations.checkin(ben["id"], ben["connection"], frame)
+    fleet.poll(ann)
+    fleet.poll(ben)
+    line = f"[router: note={'x' * 1500}, prefer=opus|sol]\nreview this"
+    _, work = queue_review(fleet.store, prompt=line)
+    assert fleet.poll(ben) is None
+    offer = fleet.poll(ann)
+    assert (offer["work_id"], offer["pool"]["model"]) == (work, "opus")
+
+
+def test_a_long_queue_needs_no_more_parameters(fleet):
+    works = []
+    for number in range(1, 61):
+        fleet.clock.now += 1
+        works.append(queue_review(fleet.store, number)[1])
+    fleet.db._sqlite_conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 40)
+    assert fleet.poll("w1")["work_id"] == works[0]
+    assert fleet.poll("w1", exclude=works[:1])["work_id"] == works[1]
+
+
+def test_a_reading_from_a_fast_clock_does_not_stay_new(fleet):
+    ann = join(fleet.net, "ann")
+    frame = {
+        "headroom": {
+            "version": 1,
+            "read_at": fleet.clock.now + 9000,
+            "overall": {"session": {"percent": 0}, "week": {"percent": 0}},
+            "accounts": [account(window(0))],
+        }
+    }
+    seen = []
+    for wait in (0, 60, pool.READING_FRESH_SECONDS):
+        fleet.clock.now += wait
+        fleet.net.workstations.checkin(ann["id"], ann["connection"], frame)
+        (loaded,) = pool.load_boxes(fleet.net.workstations, [ann["id"]])
+        seen.append((loaded.report is not None, loaded.read_at))
+    assert seen[0][0] and seen[0] == seen[1]
+    assert not seen[2][0]
+
+
 @pytest.mark.parametrize("token", ["", "wsa1.w-x.1.bad", "x" * 300])
 def test_a_box_needs_its_own_live_token(fleet, token):
     ann = join(fleet.net, "ann", used=0)
@@ -583,6 +768,7 @@ def test_only_an_administrator_saves_a_github_login(fleet):
 
     assert fleet.client.get(url, headers=ann).status_code == put(ann, "ann", "x") == 403
     assert (put(boss, "nobody", "x"), put(boss, "dee", "not a login")) == (404, 400)
+    assert (put(boss, "nobody", ""), put(boss, "dee", "")) == (404, 200)
     assert (put(boss, "dee", "@Dee-GH"), put(boss, "ann", "")) == (200, 200)
     assert fleet.client.get(url, headers=boss).json() == {
         "logins": {"ben": "ben-gh", "dee": "Dee-GH"}
@@ -658,14 +844,16 @@ def test_two_boxes_racing_for_one_review_make_one_claim(kind, sure, tmp_path, mo
                     "SELECT workstation_id FROM registry_pool_starts WHERE job = ?",
                     (f"review:{review}",),
                 ) == [(boxes[winner]["id"],)]
-                worker, view = (
-                    f"workstation/{winner}",
-                    pool.ReviewPool(nets[winner].workstations, boxes[winner]["id"]),
-                )
-                assert stores[winner].hand_back_work(work, f"workstation/{1 - winner}") == ""
-                assert stores[winner].hand_back_work(work, worker) == review
-                view.handed_back(review)
-                view.handed_back(review)
+                worker = f"workstation/{winner}"
+                claimed, box_id = results[winner].claim_id, boxes[winner]["id"]
+                back = stores[winner].hand_back_work
+                assert back(work, f"workstation/{1 - winner}", claimed, box_id) == ""
+                assert back(work, worker, "ac_other", box_id) == ""
+                assert back(work, worker, claimed, box_id) == review
+                assert back(work, worker, claimed, box_id) == ""
+                # The box that gave it up does not get it again from old numbers.
+                if not sure:
+                    assert claim(winner) is None
                 stores[0].mark_skipped(review, "test", "cleared before the next round")
         for db in apps:
             if db._pg_conn is not None:
@@ -719,9 +907,9 @@ def test_a_review_waits_until_a_box_has_room(fleet, waiting, winner):
             for name in boxes:
                 boxes[name] = read(fleet.net, boxes[name], 100)
                 assert await asyncio.to_thread(fleet.poll, boxes[name]) is None
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.4)
             assert not seat.done()
-        assert asyncio.get_running_loop().time() - begun > 0.6
+        assert asyncio.get_running_loop().time() - begun > 3
         fleet.clock.now += 20
         boxes[winner] = read(fleet.net, boxes[winner], 0)
         offer = await asyncio.to_thread(fleet.poll, boxes[winner])
@@ -734,7 +922,7 @@ def test_a_review_waits_until_a_box_has_room(fleet, waiting, winner):
         answer = await asyncio.to_thread(fleet.post, boxes[winner], work, ANSWER)
         assert answer.status_code == 200
 
-    assert waiting.run(step, budget=0.6)["text"] == "done"
+    assert waiting.run(step, budget=3)["text"] == "done"
     row = fleet.store.get(waiting.review)
     assert (row.state, row.seat_retry_count, row.interrupt_count) == ("running", 0, 0)
 
@@ -759,6 +947,54 @@ def test_a_call_still_times_out_when_the_dedicated_pool_is_down(fleet, waiting, 
     with pytest.raises(RouterTransportError) as failed:
         waiting.run(step)
     assert failed.value.kind == "timeout"
+
+
+def test_the_review_limit_stops_between_polls_and_starts_again_after_the_last(fleet, waiting):
+    dee = join(fleet.net, "dee", used=100)
+    fleet.dedicate(dee)
+
+    async def step(work, seat):
+        assert await asyncio.to_thread(fleet.poll, dee) is None
+        # One poll holds the limit for longer than all the time that is left.
+        await asyncio.sleep(1.2)
+        assert not seat.done()
+        fleet.clock.now += store_module.WORK_LEASE_SECONDS + 1
+        await seat
+
+    with pytest.raises(TimeoutError):
+        waiting.run(step, budget=0.8)
+
+
+def test_parallel_calls_hold_the_review_limit_once():
+    async def main():
+        async with runner.ReviewBudget(0.4) as budget:
+            budget.hold()
+            budget.hold()
+            await asyncio.sleep(0.5)
+            budget.release()
+            await asyncio.sleep(0.1)
+            budget.release()
+            await asyncio.sleep(5)
+
+    begun = time.monotonic()
+    with pytest.raises(TimeoutError):
+        asyncio.run(main())
+    assert 0.9 < time.monotonic() - begun < 4
+
+
+def test_a_call_for_a_model_no_box_serves_does_not_wait_for_room(fleet):
+    dee = join(fleet.net, "dee", used=100)
+    fleet.dedicate(dee)
+    _, served = queue_review(fleet.store, 1)
+    _, unserved = queue_review(
+        fleet.store, 2, prompt="[router: skill=review-pr, prefer=grok]\nreview this"
+    )
+    due = fleet.store.get_work(unserved).deadline_at
+    fleet.clock.now += 60
+    read(fleet.net, dee, 100)
+    assert fleet.poll(dee) is None
+    assert fleet.store.get_work(served).deadline_at == fleet.clock.now + 1800
+    assert fleet.store.get_work(unserved).deadline_at == due
 
 
 def test_the_review_limit_still_runs_while_nobody_polls(waiting):

@@ -203,7 +203,14 @@ def parse_report(value: Any) -> dict:
 
 
 def store_report(service: Workstations, workstation_id: str, report: dict, now: float) -> None:
-    """Under the lock: replace the workstation's last report. Keeps its reserve."""
+    """Under the lock: replace the workstation's last report. Keeps its reserve.
+
+    The same reading sent again keeps the time it first arrived, so a
+    workstation whose clock runs ahead cannot make old numbers look new.
+    """
+    _, saved, first_received_at = _saved(service, workstation_id)
+    if saved and json.loads(saved)["read_at"] == report["read_at"]:
+        now = first_received_at
     service.db.execute(
         "INSERT INTO registry_workstation_pools "
         "(workstation_id, reserve_percent, report_json, read_at, received_at) "

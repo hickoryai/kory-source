@@ -141,6 +141,22 @@ def room(box: Box, model: str = AUTO) -> float | None:
     return found - BURST_POINTS * box.started
 
 
+def _could_get_room(box: Box, models: Sequence[str]) -> bool:
+    """Whether the box can run one of ``models`` once its accounts have room.
+
+    A box whose accounts serve none of them never will, however long a job waits.
+    """
+    if box.report is None:
+        return box.dedicated
+    if box.reserve >= 100:
+        return False
+    return not models or any(
+        account["signed_in"] and any(_serves(served, model) for served in account["models"])
+        for account in box.report["accounts"]
+        for model in models
+    )
+
+
 def choose(boxes: Iterable[Box], models: Sequence[str] = ()) -> Choice | None:
     """The box with the most room on the first model that any box has room for.
 
@@ -243,11 +259,9 @@ def record_start(service: Workstations, job: str, workstation_id: str) -> None:
         "started_at = excluded.started_at",
         (job, workstation_id, now),
     )
-    for statement in (
-        "DELETE FROM registry_pool_starts WHERE started_at < ?",
-        "DELETE FROM registry_pool_handbacks WHERE handed_back_at < ?",
-    ):
-        service.db.execute(statement, (now - STARTS_KEPT_SECONDS,))
+    service.db.execute(
+        "DELETE FROM registry_pool_starts WHERE started_at < ?", (now - STARTS_KEPT_SECONDS,)
+    )
 
 
 # ── reviews ─────────────────────────────────────────────────────────────
@@ -288,23 +302,28 @@ class ReviewPool:
             workstation_id != UNNAMED
             and workstation_id not in workstation_pool.dedicated_workstations()
         )
+        self._open: set[str] = set()
+        self._boxes: dict[str, Box] = {}
+        self._handbacks: dict[tuple[str, str], float] = {}
 
     @staticmethod
     def _job(request_id: str) -> str:
         return f"review:{request_id}"
 
-    def load(self, open_workstations: Collection[str]) -> None:
-        """Read the boxes that asked for review work a moment ago, and this one."""
+    def load(
+        self,
+        open_workstations: Collection[str] = (),
+        handbacks: Iterable[tuple[str, str, float]] = (),
+    ) -> None:
+        """Read the boxes that asked for review work a moment ago, and this one.
+
+        ``handbacks`` are the review store's recent (review, workstation, time) rows.
+        """
         self._open = set(open_workstations)
         self._boxes = {
             box.id: box for box in load_boxes(self.service, {*self._open, self.workstation_id})
         }
-        self._handbacks = {
-            (job, box): float(at)
-            for job, box, at in self.service.db.execute(
-                "SELECT job, workstation_id, handed_back_at FROM registry_pool_handbacks"
-            )
-        }
+        self._handbacks = {(review, box): float(at) for review, box, at in handbacks}
 
     def may_continue(self, repository: str, author: str) -> bool:
         """Whether this box may still run a review it already has."""
@@ -318,37 +337,48 @@ class ReviewPool:
         return choose(
             (
                 box
-                for box in self._boxes.values()
-                if box.id in self._open
-                and (box.dedicated or box.connected)
-                and may_review(box, repository, author)
-                and not self._skipped(request_id, box)
+                for box in self._allowed(repository, author)
+                if not self._skipped(request_id, box)
             ),
             models,
         )
+
+    def _allowed(self, repository: str, author: str) -> list[Box]:
+        """The boxes asking for reviews that may run this one. Room is separate."""
+        return [
+            box
+            for box in self._boxes.values()
+            if box.id in self._open
+            and (box.dedicated or box.connected)
+            and may_review(box, repository, author)
+        ]
 
     def _skipped(self, request_id: str, box: Box) -> bool:
         """Whether the box handed this review back and has no newer reading.
 
         One that sends no readings is skipped as long as a reading would last.
         """
-        at = self._handbacks.get((self._job(request_id), box.id))
-        return (
-            at is not None
-            and at >= box.read_at
-            and self.service.clock() - at < READING_FRESH_SECONDS
-        )
+        at = self._handbacks.get((request_id, box.id))
+        return at is not None and at >= self._skip_floor(box)
 
-    def waits_for_room(self, request_id: str, models: Sequence[str]) -> bool:
-        """Whether room is all this dedicated box lacks for a review nobody can take.
+    def _skip_floor(self, box: Box | None) -> float:
+        return max(box.read_at if box else 0, self.service.clock() - READING_FRESH_SECONDS)
 
-        A personal box never says so: its poll does not show that the dedicated
-        pool is up.
+    def skip_since(self) -> float:
+        """This box does not get a review it handed back at this time or later."""
+        return self._skip_floor(self._boxes.get(self.workstation_id))
+
+    def waits_for_room(self, repository: str, author: str, models: Sequence[str]) -> bool:
+        """Whether room is all that is missing for a review nobody can take now.
+
+        Only a dedicated box that takes new reviews says so. A personal box's
+        poll does not show that the dedicated pool is up. Some box that may run
+        the review must serve one of its models.
         """
         box = self._boxes.get(self.workstation_id)
-        if box is None or not box.dedicated:
+        if box is None or not box.dedicated or box.id not in self._open:
             return False
-        return self._skipped(request_id, box) or choose([box], models) is None
+        return any(_could_get_room(other, models) for other in self._allowed(repository, author))
 
     def chosen_model(self, models: Sequence[str]) -> str:
         """The first choice this box has room for now, for a review it already has."""
@@ -366,18 +396,14 @@ class ReviewPool:
         except Exception:
             logger.warning("could not count a review for the worker pool", exc_info=True)
 
-    def handed_back(self, request_id: str) -> None:
-        with self.service.net._locked():
-            self.service.db.execute(
-                "INSERT INTO registry_pool_handbacks (job, workstation_id, handed_back_at) "
-                "VALUES (?, ?, ?) ON CONFLICT (job, workstation_id) DO UPDATE SET "
-                "handed_back_at = excluded.handed_back_at",
-                (self._job(request_id), self.workstation_id, self.service.clock()),
-            )
-
     def terms(self, model: str) -> dict[str, Any]:
         """What the box must obey while it runs the review."""
-        box = self._boxes[self.workstation_id]
+        box = self._boxes.get(self.workstation_id)
+        if box is None:
+            if self.personal:
+                raise NotFound("unknown workstation")
+            # The registry could not be read. A dedicated box has no reserve.
+            box = Box(self.workstation_id, dedicated=True)
         terms: dict[str, Any] = {
             "workstation_id": box.id,
             "dedicated": box.dedicated,
@@ -402,9 +428,11 @@ def set_github_login(service: Workstations, person: str, login: str, *, by: str)
     if login and not _GITHUB_LOGIN.fullmatch(login):
         raise RegistryError("not a GitHub login")
     with service.net._locked():
+        # A login left by a removed account can still be cleared.
+        known = person in service.net.members()
+        if not known and (login or person not in github_logins(service)):
+            raise NotFound("unknown dashboard account")
         if login:
-            if person not in service.net.members():
-                raise NotFound("unknown dashboard account")
             service.db.execute(
                 "INSERT INTO registry_github_logins (person, github_login, set_by, set_at) "
                 "VALUES (?, ?, ?, ?) ON CONFLICT (person) DO UPDATE SET "
