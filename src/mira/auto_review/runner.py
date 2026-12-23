@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
 
+from mira.auto_review import queue_metrics
 from mira.auto_review.activity import changed_lines
 from mira.auto_review.author_self_review import (
     load_author_self_review,
@@ -825,6 +826,7 @@ class AutoReviewExecutor:
         self._tasks: set[asyncio.Task[None]] = set()
         self._stopping = False
         self._next_sweep = 0.0
+        self._logged_minute = 0
 
     async def start(self) -> None:
         interrupted = await asyncio.to_thread(
@@ -850,6 +852,7 @@ class AutoReviewExecutor:
 
     async def _loop(self) -> None:
         while not self._stopping:
+            await self._log_queue()
             try:
                 await asyncio.to_thread(
                     self.store.interrupt_expired, grace_seconds=ROLLOUT_GRACE_SECONDS
@@ -872,6 +875,22 @@ class AutoReviewExecutor:
             except Exception:
                 logger.exception("auto review executor poll failed")
             await self._wait()
+
+    async def _log_queue(self) -> None:
+        """Write this minute's ``review_queue`` line unless another instance has.
+
+        A failed claim or read drops the line and never stops the loop.
+        """
+        now = time.time()
+        minute = int(now // 60)
+        if minute == self._logged_minute:
+            return
+        self._logged_minute = minute
+        try:
+            if await asyncio.to_thread(self.store.claim_queue_minute, self.worker_id, now):
+                queue_metrics.review_queue(await asyncio.to_thread(self.store.queue_snapshot, now))
+        except Exception:
+            logger.warning("review_queue line skipped", exc_info=True)
 
     async def _publish_resolutions(self) -> None:
         """Retry accepted decision resolutions not yet on GitHub, at most once a minute."""

@@ -17,6 +17,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   assignment, and closes the ticket if no pull request was needed. It needs a
   Linear key that may create and update issues, and ticket dispatch not stopped.
   `KORY_SOURCE_SHARED_TOOLING_SOURCE=off` stops it. See `docs/ticket-dispatch.md`.
+- **The review queue can be measured from the logs.** Once a minute the server
+  writes one `review_queue` JSON line with the waiting and running reviews, the
+  oldest review's age, and the model calls no worker has picked up. Each
+  finished review writes one `review_finished` line with its role, outcome and
+  times. See `docs/review-queue-metrics.md`.
 
 ### Changed
 
