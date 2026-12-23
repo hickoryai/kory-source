@@ -37,6 +37,7 @@ from mira.registry.wording import (
     viewer_for_actor,
     viewer_for_user,
 )
+from tests.server_db import BACKENDS, fresh_database
 
 REPO = "example/widget"
 SECRET = "test-secret-of-adequate-length-123"
@@ -61,7 +62,29 @@ class Clock:
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     monkeypatch.setenv("REGISTRY_JWT_SECRET", SECRET)
-    reg = Registry(RegistryDB(path=str(tmp_path / "r.db")), judge=None, clock=Clock())
+    yield _build_world(RegistryDB(path=str(tmp_path / "r.db")))
+    set_registry(None)
+
+
+@pytest.fixture(params=BACKENDS)
+def any_world(request, tmp_path, monkeypatch):
+    """``world`` on SQLite and on each configured database server."""
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", SECRET)
+    if request.param == "sqlite":
+        yield _build_world(RegistryDB(path=str(tmp_path / "r.db")))
+        set_registry(None)
+        return
+    with fresh_database(request.param) as url:
+        db = RegistryDB(url=url)
+        try:
+            yield _build_world(db)
+        finally:
+            set_registry(None)
+            db.close()
+
+
+def _build_world(db: RegistryDB) -> dict:
+    reg = Registry(db, judge=None, clock=Clock())
     set_registry(reg)
 
     def put(fields: dict, actor: Actor) -> dict:
@@ -118,14 +141,13 @@ def world(tmp_path, monkeypatch):
     asyncio.run(reg.put_work({"ticket": "ABC-1", "title": "Ship the cycle", "repo": REPO}, PERSON))
     reg.link_work("abc-1", hand["id"], "records", PERSON)
     reg.link_work("abc-1", bot["id"], "records", PERSON)
-    yield {
+    return {
         "reg": reg,
         "hand": hand["id"],
         "spare": spare["id"],
         "bot": bot["id"],
         "owner_words": owner_words,
     }
-    set_registry(None)
 
 
 def leaks(value) -> bool:
@@ -1128,3 +1150,96 @@ def test_an_index_update_never_lets_a_reader_see_private_words_mid_change(world)
     assert "saffron gateway" in scrub(
         bot_text, index=hand_index(reg.db, Viewer(frozenset({TYPIST})))
     )
+
+
+# ── which source text is read (HAI-16096) ───────────────────────────────
+
+# Said only in an owner message, so nothing but that message's text can hide it.
+APPROVED = "amber ridge signal cadence"
+
+
+def _source_text(world, kind: str, source_id: str, text: str) -> str:
+    evidence_id, _ = ProvenanceStore(world["reg"]).record_revision(
+        SourceRevision("registry", kind, source_id, text, source_labels={"subject": TYPIST}),
+        corpus=("", ""),
+    )
+    return evidence_id
+
+
+def _approve_in_words_only_the_message_holds(world) -> None:
+    reg = world["reg"]
+    message = _source_text(world, "owner_message", "sess-1#8", f"Use the {APPROVED}")
+    ProvenanceStore(reg).add_decision_version(
+        world["bot"],
+        revision=51,
+        claim_text="Approved.",
+        corpus_id="",
+        authority_tier="explicit_human",
+        authority_reasons=["owner approved"],
+        approval_evidence=[message],
+    )
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ? WHERE id = ?",
+        (f"We will use the {APPROVED} for the release cycle.", world["bot"]),
+    )
+
+
+def test_only_an_owner_messages_text_is_read(any_world):
+    large = _source_text(any_world, "note", "note-1", "synthetic words " * 60_000)
+    found = wording.Store(any_world["reg"].db).revisions([large, any_world["owner_words"]])
+    assert found[any_world["owner_words"]]["original_text"] == f"Yes. {TYPED}"
+    assert found[large]["original_text"] == ""
+    assert (found[large]["source_type"], found[large]["source_id"]) == ("note", "note-1")
+    assert found[large]["source_labels"] == {"subject": TYPIST}
+
+
+def test_an_approving_messages_words_stay_hidden_from_everyone_else(any_world):
+    _approve_in_words_only_the_message_holds(any_world)
+    reg = any_world["reg"]
+    [seen] = present(reg.db, [reg.get(any_world["bot"])], Viewer(frozenset({OTHER})))
+    assert APPROVED not in json.dumps(seen) and HIDDEN in seen["body"]
+    [own] = present(reg.db, [reg.get(any_world["bot"])], Viewer(frozenset({TYPIST})))
+    assert APPROVED in own["body"]
+
+
+def test_decision_tools_answer_the_same_as_when_every_text_was_read(any_world, monkeypatch):
+    _approve_in_words_only_the_message_holds(any_world)
+    reg = any_world["reg"]
+    _, client = _client(reg)
+    ids = [any_world["hand"], any_world["bot"], any_world["spare"]]
+
+    def answers() -> list[dict]:
+        reg.clock.now = Clock.now + 10_000
+        out, most_pages = [], 0
+        for tok in (_token(OTHER), _token(TYPIST)):
+            out.append(_tool(client, tok, "get_live_decisions", {"ids": ids}))
+            out.append(_tool(client, tok, "get_live_decisions", {"query": "release"}))
+            args = {"query": "release cycle", "limit": 1, "detail": "full"}
+            pages = 0
+            while pages < 10:
+                pages += 1
+                out.append(_tool(client, tok, "search_decisions", args))
+                cursor = out[-1]["structuredContent"].get("next_cursor")
+                if not cursor:
+                    break
+                args = {**args, "cursor": cursor}
+            most_pages = max(most_pages, pages)
+        assert most_pages > 1
+        assert not any(answer["isError"] for answer in out)
+        return out
+
+    lean = wording.Store.revisions
+
+    def every_text(store, evidence_ids):
+        found = lean(store, evidence_ids)
+        for evidence_id, revision in found.items():
+            [(text,)] = store.db.execute(
+                "SELECT original_text FROM registry_source_revisions WHERE evidence_id = ?",
+                (evidence_id,),
+            )
+            revision["original_text"] = text or ""
+        return found
+
+    now = answers()
+    monkeypatch.setattr(wording.Store, "revisions", every_text)
+    assert now == answers()
