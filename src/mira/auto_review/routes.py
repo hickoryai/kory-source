@@ -1,6 +1,8 @@
 """Admin pause switch and the seat worker's poll/answer routes.
 
-The seat worker authenticates with ``KORY_SOURCE_AUTO_REVIEW_TOKEN``.
+A seat worker authenticates with ``KORY_SOURCE_AUTO_REVIEW_TOKEN``, which makes
+it part of the dedicated pool, or with its workstation's association token. The
+worker pool decides which worker gets a review (``docs/worker-pool.md``).
 An admin session pauses the path without a deploy. Neither route turns the
 env flag on.
 """
@@ -13,15 +15,21 @@ import logging
 import os
 import re
 import time
-from typing import Annotated, Any, Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mira.auto_review.config import ENV_TOKEN, set_paused, switch_view
+from mira.auto_review.reviewer_routing import prompt_models
 from mira.auto_review.store import AutoReviewStore, AutoReviewWork
+from mira.dashboard.auth import ASSOCIATION_HEADER
 from mira.llm.kory_model import resolution_fields
+
+if TYPE_CHECKING:
+    from mira.registry.worker_pool import ReviewPool
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +45,52 @@ _WORKER_ID = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
 def worker_id(request: Request) -> str:
     raw = request.headers.get(WORKER_HEADER, "").strip()
     return raw if _WORKER_ID.fullmatch(raw) else ""
+
+
+@dataclass(frozen=True)
+class SeatWorker:
+    """Who polls or answers, from its credential."""
+
+    id: str
+    # The workstation that authenticated with its own token, or "".
+    box: str = ""
+    # A token sent beside the shared one. It can only name a dedicated box.
+    association: str = ""
+
+    def pool(self) -> ReviewPool | None:
+        """The pool's view for this worker. None without a registry. Reads the database."""
+        from mira.registry import get_registry
+        from mira.registry.agent_network import get_network
+        from mira.registry.worker_pool import UNNAMED, ReviewPool
+        from mira.registry.workstation_pool import dedicated_workstations
+
+        if get_registry(create=False) is None:
+            return None
+        boxes = get_network().workstations
+        workstation = self.box
+        if not workstation and 0 < len(self.association) < 256:
+            try:
+                named = boxes.verified_workstation(self.association)
+            except Exception:
+                logger.warning("could not read a workstation association", exc_info=True)
+                named = ""
+            workstation = named if named in dedicated_workstations() else UNNAMED
+        return ReviewPool(boxes, workstation)
+
+    @property
+    def personal(self) -> bool:
+        from mira.registry.workstation_pool import dedicated_workstations
+
+        return bool(self.box) and self.box not in dedicated_workstations()
+
+
+def _worker(request: Request) -> SeatWorker | None:
+    if box := getattr(request.state, "review_workstation", ""):
+        # The slash keeps this apart from every name a shared-token worker can send.
+        return SeatWorker(f"workstation/{box}", box)
+    if not getattr(request.state, "auto_review_worker", False):
+        return None
+    return SeatWorker(worker_id(request), association=request.headers.get(ASSOCIATION_HEADER, ""))
 
 
 class PauseBody(BaseModel):
@@ -158,7 +212,8 @@ async def poll_work(request: Request) -> Response:
     length cap, because the service does not cap a worker's calls. A worker
     with its own limit says when it is full.
     """
-    if not getattr(request.state, "auto_review_worker", False):
+    worker = _worker(request)
+    if worker is None:
         return _error(401, "worker_token_required", "The seat worker token is required.")
     try:
         body = PollBody.model_validate(await request.json())
@@ -169,13 +224,13 @@ async def poll_work(request: Request) -> Response:
             "Body must be {exclude: [...], import_capacity, claim, new_reviews, "
             "conversations: [...]}.",
         )
-    return await asyncio.to_thread(_poll_work, body, worker_id(request))
+    return await asyncio.to_thread(_poll_work, body, worker)
 
 
-def _poll_work(body: PollBody, worker: str) -> Response:
+def _poll_work(body: PollBody, worker: SeatWorker) -> Response:
     exclude = tuple(body.exclude)
     if not body.claim:
-        _store().claim_work(worker, exclude, claim=False)
+        _store().claim_work(worker.id, exclude, claim=False)
         return Response(status_code=204)
     held = None if body.new_reviews else tuple(body.conversations)
     return _next_work(exclude, body.import_capacity, worker, held)
@@ -188,26 +243,25 @@ def poll_work_query(
     import_capacity: Annotated[int, Query(ge=0, le=1)] = 0,
 ) -> Response:
     """Query form for a worker that predates the body form."""
-    if not getattr(request.state, "auto_review_worker", False):
+    worker = _worker(request)
+    if worker is None:
         return _error(401, "worker_token_required", "The seat worker token is required.")
-    return _next_work(tuple(exclude or ()), import_capacity, worker_id(request))
+    return _next_work(tuple(exclude or ()), import_capacity, worker)
 
 
 def _next_work(
     exclude: tuple[str, ...],
     import_capacity: int,
-    worker: str = "",
+    worker: SeatWorker,
     held: tuple[str, ...] | None = None,
 ) -> Response:
     # Review work this worker is not already running still comes first.
     # In-flight review rows stay pending until answered, so the worker's own
     # ids are excluded. The claim keeps a call another worker took out of
     # this answer, and renews this worker's claims on the excluded ids.
-    if held is None:
-        work = _store().claim_work(worker, exclude)
-    else:
-        work = _store().claim_work(worker, exclude, only_conversations=held)
-    if work is None and import_capacity:
+    pool = worker.pool()
+    work = _store().claim_work(worker.id, exclude, only_conversations=held, pool=pool)
+    if work is None and import_capacity and not worker.personal:
         # Workers that omit import_capacity never receive an import envelope.
         imports = _import_store()
         item = imports.claim() if imports is not None else None
@@ -215,16 +269,38 @@ def _next_work(
             return JSONResponse(item)
     if work is None:
         return Response(status_code=204)
-    return JSONResponse(
-        {
-            "work_id": work.id,
-            "request_id": work.request_id,
-            "close": work.is_close,
-            "body": work.seat_body(),
-            "timeout_seconds": work.timeout_seconds,
-            "queue_wait_seconds": max(0, time.time() - work.created_at),
-        }
-    )
+    offer: dict[str, Any] = {
+        "work_id": work.id,
+        "request_id": work.request_id,
+        "close": work.is_close,
+        "body": work.seat_body(),
+        "timeout_seconds": work.timeout_seconds,
+        "queue_wait_seconds": max(0, time.time() - work.created_at),
+    }
+    if worker.box and pool is not None:
+        models = () if work.is_close else prompt_models(work.prompt, work.model)
+        offer["pool"] = pool.terms(pool.chosen_model(models))
+    return JSONResponse(offer)
+
+
+@router.post("/work/{work_id}/hand-back")
+def hand_back_work(work_id: str, request: Request) -> JSONResponse:
+    """Return a review call to the queue because no account here has room.
+
+    Only the workstation that holds the call can return it. The pool then skips
+    that workstation for this review until it has a newer reading.
+    """
+    worker = _worker(request)
+    if worker is None or not worker.box:
+        return _error(401, "workstation_required", "A workstation association is required.")
+    pool = worker.pool()
+    request_id = _store().hand_back_work(work_id, worker.id)
+    if not request_id:
+        return _error(409, "work_not_held", "This workstation does not hold this review call.")
+    if pool is not None:
+        pool.handed_back(request_id)
+    logger.info("auto review call handed back request=%s work=%s", request_id, work_id)
+    return JSONResponse({"work_id": work_id, "state": "queued"})
 
 
 def _answer_target(work_id: str) -> tuple[AutoReviewStore, Any, AutoReviewWork | None]:
@@ -257,9 +333,12 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
     runs, the handler stops waiting but the thread still commits or rolls
     back the transaction it opened and releases its lock.
     """
-    if not getattr(request.state, "auto_review_worker", False):
+    seat = _worker(request)
+    if seat is None:
         return _error(401, "worker_token_required", "The seat worker token is required.")
-    worker = worker_id(request)
+    if seat.personal and work_id.startswith("iw_"):
+        return _error(404, "work_not_found", "No such work item.")
+    worker, claimed_only = seat.id, bool(seat.box)
     store, imports, work = await asyncio.to_thread(_answer_target, work_id)
     is_import = imports is not None
     if work is None and not is_import:
@@ -291,11 +370,16 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
                 error_code=code,
                 failure_reason=raw.get("failure_reason"),
                 worker=worker,
+                claimed_only=claimed_only,
             )
         content: dict[str, Any] = {"work_id": work_id, "state": "failed", "error": code}
     elif work is not None and (work.is_close or raw.get("state") == "closed"):
         accepted = await asyncio.to_thread(
-            store.answer_work, work_id, state=str(raw.get("state") or "closed"), worker=worker
+            store.answer_work,
+            work_id,
+            state=str(raw.get("state") or "closed"),
+            worker=worker,
+            claimed_only=claimed_only,
         )
         content = {"work_id": work_id, "state": "answered"}
     else:
@@ -333,6 +417,7 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
                 conversation=conversation,
                 resolution=resolution,
                 worker=worker,
+                claimed_only=claimed_only,
             )
         content = {"work_id": work_id, "state": "answered"}
     if not accepted:

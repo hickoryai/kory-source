@@ -27,13 +27,17 @@ import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import astuple, dataclass
-from typing import Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from mira.auto_review import queue_metrics
 from mira.auto_review.diagnostics import validated_failure_reason
 from mira.auto_review.queue_metrics import QueueSnapshot
+from mira.auto_review.reviewer_routing import prompt_models
 from mira.dashboard.db import AppDatabase
 from mira.tracing import datadog
+
+if TYPE_CHECKING:
+    from mira.registry.worker_pool import ReviewPool
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +225,10 @@ CREATE TABLE IF NOT EXISTS auto_review_seat_owners (
     request_id TEXT PRIMARY KEY,
     worker TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auto_review_authors (
+    request_id TEXT PRIMARY KEY,
+    author TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS auto_review_dispositions (
     id TEXT PRIMARY KEY,
     owner TEXT NOT NULL,
@@ -271,6 +279,8 @@ LATE_ANSWER_GRACE_SECONDS = 10.0
 # Polls that name no worker share this identity.
 LEGACY_WORKER = "legacy"
 _CLAIM_ATTEMPTS = 8
+# The start of a prompt, which holds the router line with the model choices.
+_PROMPT_HEAD = 1000
 # The ``auto_review_publication_locks`` row that names this minute's log writer.
 _QUEUE_MINUTE_KEY = "review-queue-minute"
 # The relay refuses a larger request body, so a larger call can never run.
@@ -496,6 +506,7 @@ class AutoReviewStore:
                 "ON auto_review_requests (started_at)"
             )
             self._ensure_work_columns(cur)
+            self._ensure_worker_columns(cur)
 
     def repository_allows(self, request: AutoReviewRequest) -> bool:
         from mira.core.repository_control import RepositoryKey, repository_work_allowed
@@ -1185,6 +1196,23 @@ class AutoReviewStore:
             cur.execute(
                 "ALTER TABLE auto_review_work ADD COLUMN IF NOT EXISTS " + column  # noqa: S608
             )
+
+    def _ensure_worker_columns(self, cur: Any) -> None:
+        """Say which workstation a worker runs on and when it last had room."""
+        columns = (
+            ("workstation", "workstation TEXT NOT NULL DEFAULT ''"),
+            ("open_at", "open_at DOUBLE PRECISION NOT NULL DEFAULT 0"),
+        )
+        names: set[str] = set()
+        exists = "IF NOT EXISTS "
+        if self._db._backend == "sqlite":
+            cur.execute("PRAGMA table_info(auto_review_workers)")
+            names, exists = {row[1] for row in cur.fetchall()}, ""
+        for name, column in columns:
+            if name not in names:
+                cur.execute(
+                    f"ALTER TABLE auto_review_workers ADD COLUMN {exists}{column}"  # noqa: S608
+                )
 
     def _ensure_interrupt_count(self, cur: Any) -> None:
         """Add the interruption counter on a database created before it existed."""
@@ -2017,6 +2045,7 @@ class AutoReviewStore:
         now: float | None = None,
         claim: bool = True,
         only_conversations: tuple[str, ...] | None = None,
+        pool: ReviewPool | None = None,
     ) -> AutoReviewWork | None:
         """Claim the oldest seat call this worker may run, or return None.
 
@@ -2036,6 +2065,11 @@ class AutoReviewStore:
         review process. It is offered closes, standalone calls and the next
         turns of those conversations. Every other call stays unclaimed.
 
+        ``pool`` applies the worker pool's rules: a review that no live worker
+        has goes to the workstation the pool chooses, so this worker may be
+        offered nothing while calls wait. Without it, whoever asks first gets
+        the call.
+
         A call too large for the relay fails here, and the next one is offered.
         """
         worker = worker or LEGACY_WORKER
@@ -2053,14 +2087,21 @@ class AutoReviewStore:
             # Only a claiming poll keeps head affinity. A paused worker that
             # only renews its calls in flight lets its heads open after a lease.
             if claim:
+                # The pool chooses only workers that would take a new review now.
+                open_at = current if only_conversations is None else 0
+                workstation = pool.workstation_id if pool else ""
                 cur.execute(
-                    "UPDATE auto_review_workers SET seen_at = ? WHERE id = ?", (current, worker)
+                    "UPDATE auto_review_workers SET seen_at = ?, workstation = ?, open_at = ? "
+                    "WHERE id = ?",
+                    (current, workstation, open_at, worker),
                 )
                 if cur.rowcount != 1:
                     cur.execute(
-                        "INSERT INTO auto_review_workers (id, seen_at) VALUES (?, ?) "
-                        "ON CONFLICT (id) DO UPDATE SET seen_at = excluded.seen_at",
-                        (worker, current),
+                        "INSERT INTO auto_review_workers (id, seen_at, workstation, open_at) "
+                        "VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
+                        "seen_at = excluded.seen_at, workstation = excluded.workstation, "
+                        "open_at = excluded.open_at",
+                        (worker, current, workstation, open_at),
                     )
             if exclude:
                 cur.execute(
@@ -2070,6 +2111,23 @@ class AutoReviewStore:
                     + ")",
                     (current + lease_seconds, worker, *exclude),
                 )
+        placed: dict[str, bool] = {}
+        if claim and pool is not None:
+            # Read between the two transactions: the pool reads the registry,
+            # which must never wait on this store's connection.
+            try:
+                placed = self._placed_here(worker, pool, current, lease_seconds, exclude)
+            except Exception:
+                if pool.personal:
+                    raise
+                # A registry outage must not stop the dedicated pool's reviews.
+                logger.warning("worker pool unavailable; offering the oldest call", exc_info=True)
+                pool = None
+            else:
+                if not placed:
+                    return None
+                exclusions += "AND id IN (" + ",".join("?" for _ in placed) + ") "
+        with self._cursor() as cur:
             skipped: list[str] = []
             # Failed oversized calls leave the queue, so they use no attempt.
             while claim and len(skipped) < _CLAIM_ATTEMPTS:
@@ -2092,6 +2150,7 @@ class AutoReviewStore:
                         current - lease_seconds,
                         *exclude,
                         *held,
+                        *placed,
                         *skipped,
                     ),
                 )
@@ -2146,8 +2205,115 @@ class AutoReviewStore:
                         "ON CONFLICT (request_id) DO UPDATE SET worker = excluded.worker",
                         (work.request_id, worker),
                     )
-                return work
-        return None
+                break
+            else:
+                return None
+        if pool is not None and placed[work.id]:
+            pool.started(work.request_id)
+        return work
+
+    def _placed_here(
+        self,
+        worker: str,
+        pool: ReviewPool,
+        current: float,
+        lease_seconds: float,
+        exclude: tuple[str, ...],
+    ) -> dict[str, bool]:
+        """The waiting calls the pool gives this worker, and which start a review here."""
+        alive = current - lease_seconds
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT auto_review_work.id, auto_review_work.request_id, "  # noqa: S608
+                "auto_review_work.close, auto_review_work.model, "
+                f"SUBSTR(auto_review_work.prompt, 1, {_PROMPT_HEAD}), "
+                "q.platform, q.owner, q.repo, a.author, w.id "
+                "FROM auto_review_work "
+                "LEFT JOIN auto_review_requests q ON q.id = auto_review_work.request_id "
+                "LEFT JOIN auto_review_authors a ON a.request_id = auto_review_work.request_id "
+                "LEFT JOIN auto_review_seat_owners o ON o.request_id = auto_review_work.request_id "
+                "LEFT JOIN auto_review_workers w ON w.id = o.worker AND w.seen_at >= ? "
+                "WHERE auto_review_work.state = 'pending' AND auto_review_work.deadline_at >= ? "
+                "AND (auto_review_work.claim_owner = '' OR auto_review_work.claim_owner = ? "
+                "OR auto_review_work.claim_expires_at < ?) "
+                "AND (w.id IS NULL OR w.id = ?) "
+                f"AND {_WORK_ACTIVE.replace('(request_id', '(auto_review_work.request_id')}"
+                "ORDER BY auto_review_work.created_at, auto_review_work.id",
+                (alive, current, worker, current, worker),
+            )
+            calls = [row for row in cur.fetchall() if row[0] not in exclude]
+            if not calls:
+                return {}
+            cur.execute(
+                "SELECT DISTINCT workstation FROM auto_review_workers WHERE open_at >= ?", (alive,)
+            )
+            open_workstations = {str(row[0]) for row in cur.fetchall()}
+        pool.load(open_workstations)
+        here: dict[str, bool] = {}
+        barred: set[str] = set()
+        for work_id, request_id, close, model, prompt, platform, owner, repo, author, mine in calls:
+            repository = f"{owner}/{repo}" if platform == "github" else ""
+            if not request_id:
+                if not pool.personal:
+                    here[work_id] = False
+            elif mine is not None:
+                if pool.may_continue(repository, author or ""):
+                    here[work_id] = False
+                else:
+                    barred.add(request_id)
+            elif close:
+                # Its worker is gone, and the conversation with it.
+                if not pool.personal:
+                    here[work_id] = False
+            else:
+                choice = pool.place(
+                    request_id, repository, author or "", prompt_models(prompt or "", model)
+                )
+                if choice is not None and choice.box.id == pool.workstation_id:
+                    here[work_id] = True
+        if barred:
+            # This box may no longer run these reviews, so another one gets them.
+            with self._cursor() as cur:
+                for request_id in barred:
+                    cur.execute(
+                        "DELETE FROM auto_review_seat_owners WHERE request_id = ? AND worker = ?",
+                        (request_id, worker),
+                    )
+        return here
+
+    def set_author(self, request_id: str, author: str) -> None:
+        """Save who opened the pull request, which its author's own box may not review."""
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO auto_review_authors (request_id, author) VALUES (?, ?) "
+                "ON CONFLICT (request_id) DO UPDATE SET author = excluded.author",
+                (request_id, author),
+            )
+
+    def hand_back_work(self, work_id: str, worker: str, *, now: float | None = None) -> str:
+        """Put a review call this worker holds back in the queue. Returns its review id.
+
+        The call gets its full time again, and the review is open to any worker.
+        It counts as neither a failure nor an interruption. "" means this
+        worker does not hold a waiting call by that id.
+        """
+        current = time.time() if now is None else now
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_work SET claim_owner = '', claim_expires_at = 0, "
+                "deadline_at = ? + timeout_seconds WHERE id = ? AND state = 'pending' "
+                f"AND claim_owner = ? AND request_id <> '' AND close = 0 AND {_WORK_ACTIVE}",
+                (current, work_id, worker),
+            )
+            if cur.rowcount != 1:
+                return ""
+            cur.execute("SELECT request_id FROM auto_review_work WHERE id = ?", (work_id,))
+            request_id = str(cur.fetchone()[0])
+            cur.execute(
+                "DELETE FROM auto_review_seat_owners WHERE request_id = ? AND worker = ?",
+                (request_id, worker),
+            )
+        return request_id
 
     def work_claim(self, work_id: str) -> tuple[str, float] | None:
         """The call's claim owner and lease end, for logs and tests."""
@@ -2171,6 +2337,7 @@ class AutoReviewStore:
         resolution: dict[str, Any] | None = None,
         state: str = "",
         worker: str = "",
+        claimed_only: bool = False,
     ) -> bool:
         """Record one answer if the item is still pending and in time.
 
@@ -2179,6 +2346,7 @@ class AutoReviewStore:
         from the worker that holds the claim. A worker whose lease lapsed and
         was taken over is refused, and so is a second answer to the same call.
         A failed call releases its head, so the retry can go to any worker.
+        ``claimed_only`` also refuses an answer to a call nobody has claimed.
         """
         worker = worker or LEGACY_WORKER
         new_state = "failed" if error_code else "answered"
@@ -2194,7 +2362,7 @@ class AutoReviewStore:
                 "UPDATE auto_review_work SET state = ?, text = ?, actual_model = ?, "
                 "error_code = ?, conversation_json = ?, failure_reason = ?, model_resolution_json = ? "
                 "WHERE id = ? AND state = 'pending' "
-                "AND deadline_at >= ? AND (claim_owner = '' OR claim_owner = ?) "
+                "AND deadline_at >= ? AND ((claim_owner = '' AND ? = 0) OR claim_owner = ?) "
                 f"AND {_WORK_ACTIVE}",
                 (
                     new_state,
@@ -2206,6 +2374,7 @@ class AutoReviewStore:
                     json.dumps(resolution) if resolution else "",
                     work_id,
                     now_ok,
+                    int(claimed_only),
                     worker,
                 ),
             )

@@ -18,9 +18,10 @@ Supply these settings at runtime.
 | `KORY_SOURCE_TICKET_ENABLED` | Older opt-in switch, no longer needed. If it is set to anything other than `1`, including an empty value, dispatch stays stopped. `1` does not override the kill switch or an administrator pause. |
 | `KORY_SOURCE_TICKET_LINEAR_ORGANIZATION` | Stable Linear organization ID verified by the read-only Linear request. |
 | `KORY_SOURCE_TICKET_REPOSITORIES` | JSON object mapping each GitHub `owner/name` to its allowed Linear team ID. Defaults to an empty object. |
-| `KORY_SOURCE_TICKET_WORKSTATIONS` | Comma-separated verified workstation registration IDs, in preference order. Supply exactly one for the pilot. Defaults to an empty list. |
-| `KORY_SOURCE_TICKET_SEATS` | Maximum active ticket assignments per workstation. Defaults to one. |
-| `KORY_SOURCE_TICKET_REVIEW_RESERVE` | Number of advertised free slots held back from tickets for review work. Defaults to one. |
+| `KORY_SOURCE_TICKET_WORKSTATIONS` | Comma-separated verified workstation registration IDs, in preference order. Used only while `KORY_SOURCE_DEDICATED_WORKSTATIONS` is unset. Defaults to an empty list. |
+| `KORY_SOURCE_DEDICATED_WORKSTATIONS` | Comma-separated registration IDs of the dedicated pool. Setting it turns on [the worker pool](#which-workstation-gets-a-ticket) for tickets. |
+| `KORY_SOURCE_TICKET_SEATS` | Maximum active ticket assignments per workstation while no dedicated pool is set. Defaults to one. |
+| `KORY_SOURCE_TICKET_REVIEW_RESERVE` | Number of advertised free slots held back from tickets for review work. It does not apply to a dedicated workstation. Defaults to one. |
 | `KORY_SOURCE_TICKET_INTAKE_TOKEN` | Dedicated bearer secret for the trusted intake runner. |
 | `KORY_SOURCE_TICKET_GITHUB_TOKEN` | Read-only GitHub token with access to pull requests in the configured repositories. |
 | `LINEAR_SYNC_API_KEY` | Read-only Linear credential. |
@@ -38,8 +39,27 @@ is recovering a session.
 
 A workstation can also report how much of its coding accounts' plans is used, and
 its owner can set a personal reserve. See
-[Worker pool headroom](worker-pool-headroom.md). Dispatch does not use either
-yet.
+[Worker pool headroom](worker-pool-headroom.md).
+
+## Which workstation gets a ticket
+
+**With `KORY_SOURCE_DEDICATED_WORKSTATIONS` set**, a ticket goes to the
+workstation with the most overall room, by the rules in
+[Worker pool](worker-pool.md). Every registered workstation can take tickets
+once its owner turns on Ticket execution, so the switch is on each one and
+`KORY_SOURCE_TICKET_WORKSTATIONS` is not used.
+
+- A dedicated workstation takes one ticket for each free checkout it reports. A
+  ticket counts until a check-in after its session started.
+- A personal workstation takes one ticket at a time, and none while its room is
+  zero or its reading is missing or old. It keeps
+  `KORY_SOURCE_TICKET_REVIEW_RESERVE` slots free.
+- Room is checked when a ticket is claimed. A running ticket finishes, even if its
+  workstation passes the reserve.
+
+**Without it**, a ticket goes to the first workstation in
+`KORY_SOURCE_TICKET_WORKSTATIONS` with a free seat, and account reports are not
+read.
 
 ## Stopping dispatch
 

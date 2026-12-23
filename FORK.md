@@ -858,6 +858,25 @@ upstream file is edited.
   `ui/mira/src/lib/api/agents.ts`;
 - `tests/test_workstation_pool.py` (new) and `ui/mira/src/pages/agents.test.tsx`.
 
+### One worker pool (HAI-16422)
+
+Reviews and dispatched tickets go to the workstation with the most account room.
+The contract is in `docs/worker-pool.md`. One upstream file is edited.
+
+- `src/mira/registry/worker_pool.py` (new): the choice, the rules for personal
+  workstations and the saved GitHub logins;
+- `src/mira/registry/migrations/036_worker_pool.sql` (new): three additive tables
+  and one column;
+- `src/mira/auto_review/store.py`, `routes.py`, `runner.py` and
+  `reviewer_routing.py`: claims by workstation, the hand-back route, the saved
+  pull request author and the model choices;
+- `src/mira/registry/ticket_dispatch.py`, `ticket_api.py` and `agents_api.py`:
+  dispatch through the pool and the login routes;
+- `src/mira/dashboard/auth.py` (upstream): a workstation token opens the review
+  work routes;
+- `tests/test_worker_pool.py` (new), `tests/test_ticket_dispatch.py`,
+  `tests/test_auto_review.py` and `tests/test_registry_migrations.py`.
+
 ## Decision wording privacy (HAI-15390)
 
 A decision's hand-typed wording reaches only the person who typed it. Each

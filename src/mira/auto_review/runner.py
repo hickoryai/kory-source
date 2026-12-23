@@ -365,6 +365,7 @@ async def execute_request(
             if live is None or live.head_sha == req.head_sha:
                 fetch_started = time.monotonic()
                 snapshot = await capture(reader, req)
+                await asyncio.to_thread(store.set_author, req.id, snapshot.meta.author)
         except Exception as exc:
             if not (
                 current.seat_retry_count or current.verify_pending_post or current.retry_result_json
