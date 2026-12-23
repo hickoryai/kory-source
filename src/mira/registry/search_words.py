@@ -229,6 +229,21 @@ def catch_up(db: Any, *, budget_seconds: float = 20.0, now: float | None = None)
     return {"indexed": indexed, "pending": more, "total": int(total[0][0]) if total else 0}
 
 
+def scope_counts(db: Any, where: str, params: Sequence[Any]) -> tuple[int, bool]:
+    """How many decisions are in scope, and whether any has no current index rows.
+
+    One read answers both. Asked alone, with a LIMIT, whether a stale row exists
+    makes PostgreSQL look each decision up in turn, and usually there is none.
+    """
+    [(total, current)] = db.execute(
+        "SELECT COUNT(*), COUNT(s.object_id) FROM "  # noqa: S608
+        f"(SELECT id, updated_at FROM registry_decisions WHERE {where}) d "
+        f"LEFT JOIN {DOCS} s ON s.object_id = d.id AND s.updated_at = d.updated_at",
+        params,
+    )
+    return int(total), int(current) < int(total)
+
+
 def candidates(
     db: Any,
     terms: Sequence[str],
@@ -237,27 +252,22 @@ def candidates(
     readable: str,
     readable_params: Sequence[Any],
     cap: int,
+    *,
+    stale: bool,
 ) -> list[dict]:
     """The best-matching decisions in scope, with the words that matched.
 
     ``where`` is the search's scope over ``registry_decisions`` with no word
     predicate. ``readable`` is true for a row whose original wording the viewer
     may read. The decisions that match the most query stems in text the viewer
-    may read come first, up to ``cap``. Each comes back as a dict with ``id``,
+    may read come first, up to ``cap``. ``stale`` is from ``scope_counts``, read
+    in the same snapshot: usually every decision's index rows are current, and
+    knowing that saves testing it on each match. Each comes back as a dict with ``id``,
     ``words`` (readable words that match a stem), ``title_words`` (those in a
     title), ``person``, ``confidence`` and ``created_at``.
     """
     if not terms:
         return []
-    # Usually every decision's index rows are current. Knowing that first saves
-    # testing it on each match, and reading the current text of those that are not.
-    stale = bool(
-        db.execute(
-            f"SELECT 1 FROM registry_decisions WHERE ({where}) "  # noqa: S608
-            f"AND NOT EXISTS ({_CURRENT_DOC}) LIMIT 1",
-            params,
-        )
-    )
     test = (readable, readable_params)
     top, found = _best_matches(db, terms, test, (where, params, stale), cap)
     hits = {row[0]: row[1] for row in top}

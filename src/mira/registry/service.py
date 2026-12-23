@@ -5114,8 +5114,17 @@ class Registry:
         """
         readable, readable_params = _search_words_readable(viewer)
         timer = _search_words.Timer()
+        total, stale = _search_words.scope_counts(self.db, where, params)
+        timer.mark("count")
         found = _search_words.candidates(
-            self.db, terms, where, params, readable, readable_params, _search_rank.CANDIDATE_CAP
+            self.db,
+            terms,
+            where,
+            params,
+            readable,
+            readable_params,
+            _search_rank.CANDIDATE_CAP,
+            stale=stale,
         )
         timer.mark("candidates")
         rows = [
@@ -5129,12 +5138,6 @@ class Registry:
             )
             for row in found
         ]
-        counted = self.db.execute(
-            f"SELECT COUNT(*) FROM registry_decisions WHERE {where}",  # noqa: S608
-            params,
-        )
-        timer.mark("count")
-        total = int(counted[0][0]) if counted else len(rows)
         ranked = _search_rank.rank(rows, terms, total)
         timer.mark("rank")
         timer.log(terms=len(terms), candidates=len(rows), ranked=len(ranked), total=total)

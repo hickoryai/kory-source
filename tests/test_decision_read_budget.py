@@ -169,6 +169,41 @@ VIEWERS = {
 }
 
 
+def _candidates(reg: Registry, terms: list[str], readable: str, params: list, cap: int):
+    _, stale = search_words.scope_counts(reg.db, "1=1", [])
+    return search_words.candidates(reg.db, terms, "1=1", [], readable, params, cap, stale=stale)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("cause", ["changed", "never indexed"])
+def test_one_read_counts_the_scope_and_finds_a_stale_row_in_it(
+    backend, cause, tmp_path, monkeypatch
+):
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+        row_id = corpus.seed(reg, fillers=50)["gate"]
+        total = reg.db.execute("SELECT COUNT(*) FROM registry_decisions")[0][0]
+        assert search_words.scope_counts(reg.db, "1=1", []) == (total, False)
+        assert search_words.scope_counts(reg.db, "1=0", []) == (0, False)
+        if cause == "changed":
+            reg.db.execute(
+                "UPDATE registry_decisions SET updated_at = updated_at + 1 WHERE id = ?", (row_id,)
+            )
+        else:
+            reg.db.execute(f"DELETE FROM {search_words.DOCS} WHERE object_id = ?", (row_id,))
+        assert search_words.scope_counts(reg.db, "1=1", []) == (total, True)
+        assert search_words.scope_counts(reg.db, "id = ?", [row_id]) == (1, True)
+        # A stale row outside the scope does not slow a search that cannot return it.
+        assert search_words.scope_counts(reg.db, "id <> ?", [row_id]) == (total - 1, False)
+        # A search reads its scope's freshness and size once.
+        counts, read = [], search_words.scope_counts
+        monkeypatch.setattr(
+            search_words, "scope_counts", lambda *a: counts.append(read(*a)) or counts[-1]
+        )
+        assert _search("release audit")
+        assert len(counts) == 1 and counts[0][1]
+
+
 def _expected(reg: Registry, terms: list[str], viewer: Viewer | None, cap: int) -> list[tuple]:
     """The best candidates, worked out from each decision's stored text."""
     found = []
@@ -218,7 +253,7 @@ def test_candidates_are_exactly_the_best_readable_matches(backend, terms, tmp_pa
             readable, params = registry_service._search_words_readable(viewer)
             # A small cap leaves most matches unread.
             for cap in (1, 7, 60, 1000):
-                got = search_words.candidates(reg.db, wanted, "1=1", [], readable, params, cap)
+                got = _candidates(reg, wanted, readable, params, cap)
                 assert [
                     (r["id"], r["hits"], sorted(r["words"]), sorted(r["title_words"])) for r in got
                 ] == _expected(reg, wanted, viewer, cap), (name, cap)
@@ -239,7 +274,7 @@ def test_matches_in_readable_decisions_come_from_the_word_index_alone(tmp_path, 
 
         monkeypatch.setattr(reg.db, "execute", explained)
         readable, params = registry_service._search_words_readable(VIEWERS["nobody"])
-        search_words.candidates(reg.db, ["page", "owner"], "1=1", [], readable, params, 10)
+        _candidates(reg, ["page", "owner"], readable, params, 10)
         [plan] = plans
         reads = [step for step in plan if search_words.WORDS in step]
         assert reads and all("COVERING INDEX" in step for step in reads), plan
@@ -275,7 +310,7 @@ def test_hidden_words_near_the_top_never_push_out_a_readable_match(
         for name, viewer in VIEWERS.items():
             readable, params = registry_service._search_words_readable(viewer)
             for cap in caps:
-                got = search_words.candidates(reg.db, terms, "1=1", [], readable, params, cap)
+                got = _candidates(reg, terms, readable, params, cap)
                 assert [(r["id"], r["hits"]) for r in got] == [
                     r[:2] for r in _expected(reg, terms, viewer, cap)
                 ], (name, cap)
@@ -372,9 +407,7 @@ def test_unindexed_candidates_use_the_same_word_range_as_postings(tmp_path):
         def candidates():
             return [
                 (candidate["id"], candidate["hits"], candidate["title_words"])
-                for candidate in search_words.candidates(
-                    reg.db, [token + "extra"], "1=1", [], "1=1", [], 10
-                )
+                for candidate in _candidates(reg, [token + "extra"], "1=1", [], 10)
             ]
 
         expected = [(row["id"], 1, [token])]
