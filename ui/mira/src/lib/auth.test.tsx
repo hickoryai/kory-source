@@ -9,16 +9,17 @@ function SignOut() {
   return user ? <button onClick={() => void logout()}>Sign out</button> : <p>signed out</p>
 }
 
-function serve(logout: unknown, logoutStatus = 200) {
+function serve(logout: unknown, logoutStatus: number | "offline" = 200, provider = "iap") {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string) => {
       const body = url.endsWith("/api/auth/me")
         ? { id: 1, username: "member@example.com", is_admin: false, theme: "dark" }
         : url.endsWith("/api/auth/config")
-          ? { provider: "iap", configured: true }
+          ? { provider, configured: true }
           : logout
       const status = url.endsWith("/api/auth/logout") ? logoutStatus : 200
+      if (status === "offline") throw new TypeError("Failed to fetch")
       return new Response(JSON.stringify(body), { status })
     }),
   )
@@ -44,7 +45,7 @@ it("signs out of IAP through IAP's own sign-out URL", async () => {
   )
 })
 
-it.each([401, 403, 503])("ends IAP's session when the sign-out request fails with %s", async (status) => {
+it.each([401, 403, 503, "offline"] as const)("ends IAP's session when the sign-out request fails with %s", async (status) => {
   const reload = vi.spyOn(navigation, "reload").mockImplementation(() => {})
   serve({}, status)
   render(<AuthProvider><SignOut /></AuthProvider>)
@@ -53,6 +54,24 @@ it.each([401, 403, 503])("ends IAP's session when the sign-out request fails wit
     expect(navigation.assign).toHaveBeenCalledWith("/?gcp-iap-mode=CLEAR_LOGIN_COOKIE"),
   )
   expect(reload).not.toHaveBeenCalled()
+})
+
+it("stays signed in when a password sign-out gets no answer", async () => {
+  serve({}, "offline", "password")
+  render(<AuthProvider><SignOut /></AuthProvider>)
+  const button = await screen.findByText("Sign out")
+  await act(async () => void fireEvent.click(button))
+  expect(screen.getByText("Sign out")).toBeTruthy()
+  expect(navigation.assign).not.toHaveBeenCalled()
+})
+
+it("signs in when the browser refuses to store the theme", async () => {
+  serve({})
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("denied", "SecurityError")
+  })
+  render(<AuthProvider><Session /></AuthProvider>)
+  expect(await screen.findByText("signed in iap")).toBeTruthy()
 })
 
 it.each(["/\t/other.example.com", "/\n/other.example.com", "//other.example.com/", "https://other.example.com/", "/\\other.example.com"])(
@@ -86,8 +105,8 @@ function serveSession(provider: string, steps: (number | "offline")[], configure
 }
 
 function Session() {
-  const { user, loading } = useAuth()
-  return <p>{loading ? "loading" : user ? "signed in" : "signed out"}</p>
+  const { user, loading, provider } = useAuth()
+  return <p>{loading ? "loading" : user ? `signed in ${provider}` : "signed out"}</p>
 }
 
 it("waits for a starting server behind IAP instead of treating it as signed out", async () => {
@@ -100,9 +119,39 @@ it("waits for a starting server behind IAP instead of treating it as signed out"
     await act(() => vi.advanceTimersByTimeAsync(2_000))
     expect(screen.getByText("loading")).toBeTruthy()
     await act(() => vi.advanceTimersByTimeAsync(2_000))
-    expect(screen.getByText("signed in")).toBeTruthy()
+    expect(screen.getByText("signed in iap")).toBeTruthy()
     expect(checks).toHaveBeenCalledTimes(3)
     expect(navigation.assign).not.toHaveBeenCalled()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it.each([
+  [503, "/api/auth/"],
+  ["offline", "/api/auth/"],
+  [503, "/api/auth/config"],
+] as const)("recovers from an outage: %s on %s", async (down, route) => {
+  vi.useFakeTimers()
+  try {
+    serve({})
+    const answer = globalThis.fetch
+    let outage = true
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (!outage || !url.includes(route)) return answer(url)
+        if (down === "offline") throw new TypeError("Failed to fetch")
+        return new Response("{}", { status: down })
+      }),
+    )
+    render(<AuthProvider><Session /></AuthProvider>)
+    await act(() => vi.advanceTimersByTimeAsync(5_000))
+    const waiting = route === "/api/auth/" ? "loading" : "signed in unavailable"
+    expect(screen.getByText(waiting)).toBeTruthy()
+    outage = false
+    await act(() => vi.advanceTimersByTimeAsync(2_000))
+    expect(screen.getByText("signed in iap")).toBeTruthy()
   } finally {
     vi.useRealTimers()
   }

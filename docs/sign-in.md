@@ -121,7 +121,9 @@ dashboard user. Otherwise accounts are bound as for Google sign-in: the first
 request binds the Google account to the dashboard user whose username is the
 email, creating it if needed, and a different Google account that presents the
 same email is refused, even if that account already has a dashboard user of its
-own. Identities from other sources, such as Identity
+own. If a Google account's address changes, its dashboard user keeps both the
+old and the new address, and neither passes to another Google account until an
+admin deletes that dashboard user. Identities from other sources, such as Identity
 Platform, are refused.
 
 Admin access follows `AUTH_ADMIN_EMAILS` on every request. Kory Source records
@@ -135,14 +137,15 @@ that `401` it reloads the current page once, which takes the browser through
 IAP's sign-in and back. The failed request is not sent again. If requests still
 fail within a minute, the dashboard stops reloading and says the sign-in could
 not be confirmed. "Try again" there ends this site's IAP session, so the person
-can choose another Google account. While the server is starting and cannot
-confirm sign-ins yet, the page waits and asks again.
+can choose another Google account. While the server cannot be reached or is
+still starting, the page waits and asks again.
 
 Sign out sends the browser to `/?gcp-iap-mode=CLEAR_LOGIN_COOKIE` under the
 configured base path. That ends only this site's IAP session; the Google
 account and other sites stay signed in, and Google shows its account picker
 on the next visit. It does the same when the sign-out request
-fails, for example because the IAP session has already expired.
+fails, for example because the IAP session has already expired or the server
+does not answer.
 
 Health checks, MCP, webhooks, review API tokens and the auto-review worker
 keep their own authentication. If IAP fronts those paths too, configure IAP so

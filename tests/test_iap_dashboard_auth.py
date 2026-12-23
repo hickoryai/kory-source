@@ -406,7 +406,9 @@ def test_iap_user_writes_at_most_once_per_interval(backend, tmp_path, monkeypatc
         assert first is not None and first.last_login_at > 0
         writes = []
         original = db.google_user
-        monkeypatch.setattr(db, "google_user", lambda *a: writes.append(a) or original(*a))
+        monkeypatch.setattr(
+            db, "google_user", lambda *a, **k: writes.append(a) or original(*a, **k)
+        )
         again = db.iap_user("4004", "seen@example.com", False)
         assert again is not None and again.id == first.id and writes == []
         promoted = db.iap_user("4004", "seen@example.com", True)
@@ -434,6 +436,43 @@ def test_returning_user_cannot_take_an_email_bound_to_another(backend, tmp_path)
         assert flags[owner.id] is True and flags[member.id] is False
         renamed = db.iap_user("6002", "renamed@example.com", False)
         assert renamed is not None and renamed.id == member.id
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_renamed_account_keeps_both_emails(backend, tmp_path):
+    with app_database(backend, str(tmp_path / "app.db")) as db:
+        # An account from before IAP, then renamed while its sign-in is recent.
+        google = db.google_user("7001", "old@example.com", False)
+        assert google is not None
+        for email in ("old@example.com", "new@example.com", "old@example.com"):
+            user = db.iap_user("7001", email, False)
+            assert user is not None and user.id == google.id
+        # Neither address passes to another account, new or returning.
+        member = db.iap_user("7002", "member@example.com", False)
+        assert member is not None
+        for subject in ("7002", "7003"):
+            for email in ("old@example.com", "new@example.com"):
+                assert db.iap_user(subject, email, True) is None
+        assert "new@example.com" not in {user.username for user in db.list_users()}
+        assert {user.id: user.is_admin for user in db.list_users()}[member.id] is False
+        # Deleting the user releases its addresses.
+        db.delete_user(google.id)
+        assert db.iap_user("7003", "new@example.com", False) is not None
+
+
+def test_email_claimed_by_a_concurrent_request_is_refused(db):
+    first = db.iap_user("8001", "first@example.com", False)
+    second = db.iap_user("8002", "second@example.com", False)
+    assert first is not None and second is not None
+    # The first account's claim lands after the second's ownership check.
+    db._sqlite_conn.execute(
+        "CREATE TRIGGER race BEFORE INSERT ON google_emails "
+        f"WHEN NEW.user_id = {second.id} BEGIN "
+        f"INSERT INTO google_emails VALUES (NEW.email, {first.id}); END"
+    )
+    assert db.iap_user("8002", "shared@example.com", True) is None
+    assert {user.id: user.is_admin for user in db.list_users()}[second.id] is False
+    assert db.iap_user("8001", "shared@example.com", False) is not None
 
 
 def test_sources_and_docs_are_organization_neutral():

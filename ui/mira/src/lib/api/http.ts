@@ -14,7 +14,8 @@ export type AuthConfig = {
   google_login_url?: string
 }
 
-const UNAVAILABLE: AuthConfig = { provider: "unavailable", configured: false }
+/** What `loadAuthConfig` returns, by identity, when no answer could be fetched. */
+export const CONFIG_NOT_FETCHED: AuthConfig = { provider: "unavailable", configured: false }
 let authConfig: Promise<AuthConfig> | null = null
 
 /** The deployment's sign-in settings, fetched once per page load. */
@@ -36,7 +37,7 @@ export function loadAuthConfig(): Promise<AuthConfig> {
       if (authConfig === pending) authConfig = null
     })
   }
-  return authConfig.catch(() => UNAVAILABLE)
+  return authConfig.catch(() => CONFIG_NOT_FETCHED)
 }
 
 /** Start over as a newly loaded page does. For tests. */

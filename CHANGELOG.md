@@ -322,10 +322,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Session cookies and IAP's unsigned identity headers are never accepted in
   place of the assertion. When IAP's session expires the page reloads once
   through IAP; a failed write is not sent again. Writes that another site
-  makes the browser send are refused. Sign out ends only this
-  site's IAP session. Password stays the default, and health checks, MCP,
-  webhooks and API tokens are unchanged. See "Identity-Aware Proxy" in
-  `docs/sign-in.md`.
+  makes the browser send are refused. A Google account keeps every address it
+  has signed in with, so a reassigned address never passes to another account.
+  Sign out ends only this site's IAP session. Password stays the default, and
+  health checks, MCP, webhooks and API tokens are unchanged. See
+  "Identity-Aware Proxy" in `docs/sign-in.md`.
 
 - **Every request writes a route timing line.** The server prints one JSON
   line to stdout per HTTP request (`event` `route_timing`, with `route` as the

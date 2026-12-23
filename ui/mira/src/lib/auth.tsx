@@ -1,6 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react"
 
-import { apiFetch, leaveForIapSignOut, loadAuthConfig, type AuthConfig } from "@/lib/api/http"
+import {
+  apiFetch,
+  CONFIG_NOT_FETCHED,
+  leaveForIapSignOut,
+  loadAuthConfig,
+  type AuthConfig,
+} from "@/lib/api/http"
 
 export interface AuthUser {
   id: number
@@ -19,14 +25,18 @@ interface AuthContextType {
   logout: () => Promise<void>
 }
 
-// How long to wait before asking again whether an IAP user is signed in.
+// How long to wait before asking a server that did not answer again.
 const SESSION_RETRY_MS = 2_000
 
 const AuthContext = createContext<AuthContextType | null>(null)
 
 function applyTheme(theme: string) {
   // Sync with the ThemeProvider by setting localStorage + class
-  localStorage.setItem("theme", theme)
+  try {
+    localStorage.setItem("theme", theme)
+  } catch {
+    // Storage can be blocked or full. The theme still applies to this page.
+  }
   const root = document.documentElement
   root.classList.remove("light", "dark")
   root.classList.add(theme)
@@ -58,17 +68,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [provider, setProvider] = useState<AuthConfig["provider"] | null>(null)
 
   useEffect(() => {
-    void loadAuthConfig().then((config) => setProvider(config.provider))
     let active = true
     let retry: number | undefined
+    let providerRetry: number | undefined
+    const loadProvider = async () => {
+      const config = await loadAuthConfig()
+      if (!active) return
+      setProvider(config.provider)
+      if (config === CONFIG_NOT_FETCHED) {
+        providerRetry = window.setTimeout(() => void loadProvider(), SESSION_RETRY_MS)
+      }
+    }
     const check = async () => {
       const res = await apiFetch("/api/auth/me").catch(() => null)
       if (active && (!res || res.status >= 500)) {
         // Behind IAP a server that is still starting is not a refused sign-in.
         // Keep this page and ask again, because the sign-in page only offers
-        // to end the IAP session.
+        // to end the IAP session. Ask again too when the sign-in settings
+        // cannot be fetched either, since this may be IAP.
         const config = await loadAuthConfig()
-        if (active && config.provider === "iap" && config.configured) {
+        const iap = config.provider === "iap" && config.configured
+        if (active && (iap || config === CONFIG_NOT_FETCHED)) {
           retry = window.setTimeout(() => void check(), SESSION_RETRY_MS)
           return
         }
@@ -81,10 +101,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setLoading(false)
     }
+    void loadProvider()
     void check()
     return () => {
       active = false
       window.clearTimeout(retry)
+      window.clearTimeout(providerRetry)
     }
   }, [])
 
@@ -110,14 +132,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   const logout = async () => {
-    const res = await apiFetch("/api/auth/logout", { method: "POST" }, { handle401: false })
+    const res = await apiFetch("/api/auth/logout", { method: "POST" }, { handle401: false }).catch(
+      () => null,
+    )
     // The IAP session outlives a failed sign-out, whether it expired, the
-    // account was refused or the server is starting. The next page load would
-    // sign the person back in, so go straight to IAP's sign-out.
-    if (!res.ok && (await loadAuthConfig()).provider === "iap") {
+    // account was refused or the server did not answer. The next page load
+    // would sign the person back in, so go straight to IAP's sign-out.
+    if (!res?.ok && (provider === "iap" || (await loadAuthConfig()).provider === "iap")) {
       leaveForIapSignOut()
       return
     }
+    // Without an answer the session may still be open, so stay signed in.
+    if (!res) return
     const data: unknown = await res.json().catch(() => null)
     const redirect = (data as { redirect?: unknown } | null)?.redirect
     // Behind IAP only IAP can end the session: it clears this site's IAP
