@@ -688,6 +688,45 @@ def test_a_review_is_requested_and_never_pushed_for():
         assert not wrong.search(text), name
 
 
+def test_the_gate_read_example_reports_only_the_pinned_head(shell, tmp_path):
+    page = (SHIP / "references/kory-source-gate.md").read_text()
+    example = page.split("## Read it")[1].split("```bash\n")[1].split("```")[0]
+    for name, value in (
+        ("<full sha>", "a" * 40),
+        ("<owner/repo>", REPO),
+        ("<n>", "7"),
+        ("<support>", "support"),
+    ):
+        assert name in example
+        example = example.replace(name, value)
+    # Each head read takes the next line of `heads`. An empty line is a failed read.
+    stubs = """
+gh() {
+  case "$1 $2" in
+    "pr view") sed -n 1p heads; sed 1d heads > rest; mv rest heads ;;
+    *) echo "[]" ;;
+  esac
+}
+python3() { echo "report $3"; }
+"""
+    pinned, moved, stop = "a" * 40, "b" * 40, "No report: the head moved or a read failed."
+    for heads, said in (
+        ([pinned, pinned], f"report {pinned}"),
+        ([pinned, moved], stop),
+        ([pinned, ""], stop),
+        ([moved, moved], stop),
+    ):
+        (tmp_path / "heads").write_text("\n".join(heads) + "\n")
+        done = subprocess.run(
+            [shell, "-c", stubs + example],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+            env=_env(tmp_path),
+        )
+        assert done.stdout.strip() == said, (heads, done.stderr)
+
+
 def test_the_wait_examples_leave_the_waiver_out():
     """finalize-pr links to this page, and only an authorized ship may pass --ship."""
     page = (SHIP / "references/ci-wait.md").read_text()
