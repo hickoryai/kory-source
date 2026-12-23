@@ -97,9 +97,12 @@ def source_version(reader: Reader, repository: str) -> str:
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
 
-        def fetch(path: str) -> None:
+        def fetch(path: str, *, copied: bool = False) -> None:
             if (entry := tree.get(path)) is None or (root / path).exists():
                 return
+            if entry.mode == "120000" and not copied:
+                # Reading it would follow the link out of this folder.
+                raise RulesReadError(f"{path} must be a file, not a link")
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             text = reader.blob(repository, entry.sha)
             if entry.mode == "120000":
@@ -113,8 +116,11 @@ def source_version(reader: Reader, repository: str) -> str:
             return ""
         try:
             copy, merged = state.shared_files(root)
-            for path in [*copy, *merged]:
+            for path in merged:
                 fetch(path)
+            for path in copy:
+                # Only the target of a copied link is hashed; the link is never followed.
+                fetch(path, copied=True)
             entries = {
                 path: (kind, state.owned(kind, (root / path).read_bytes().decode()))
                 for path, kind in merged.items()
@@ -192,17 +198,17 @@ class SharedToolingJobs:
         return rows[0][0] if rows else ""
 
     def blocked(self, assignment_id: str) -> bool:
-        """Whether another job is being worked on in this assignment's repository."""
+        """Whether another job in the repository is running, or is newer and waiting."""
         job = self.for_assignment(assignment_id)
         if job is None:
             return False
-        return any(
-            other["id"] != job["id"] and self._assignment_status(other) in LIVE
-            for other in self._rows(
-                "repository = ? AND assignment_id <> ''",
-                (job["repository"],),
-            )
-        )
+        for other in self._rows("repository = ? AND assignment_id <> ''", (job["repository"],)):
+            if other["id"] == job["id"]:
+                continue
+            status = self._assignment_status(other)
+            if status in LIVE or (status in WAITING and other["created_at"] > job["created_at"]):
+                return True
+        return False
 
     def close(self, job: dict, state: str) -> None:
         """End a job nobody has started, or whose session has nothing left to do."""
@@ -241,6 +247,8 @@ class SharedToolingJobs:
             self.db.execute("DELETE FROM registry_shared_tooling_jobs WHERE id = ?", (same["id"],))
         if waiting:
             self.update(waiting[0], version=version, source_repository=source, created_at=now)
+            for job in waiting[1:]:
+                self.close(job, "superseded")
             return
         row = {
             "id": uuid.uuid4().hex,

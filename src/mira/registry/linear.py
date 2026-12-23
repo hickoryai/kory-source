@@ -574,6 +574,8 @@ query CreatedIssue($id: String!) {
   issue(id: $id) { id identifier url }
 }
 """
+# An unknown issue fails the whole query above, so it does not name the organization.
+KEY_ORGANIZATION_QUERY = "query KeyOrganization { organization { id } }"
 ISSUE_CREATE = """
 mutation JobIssueCreate($input: IssueCreateInput!) {
   issueCreate(input: $input) { success issue { id identifier url } }
@@ -620,9 +622,9 @@ class LinearIssueCreator:
         try:
             data = self._reader.query(CREATED_ISSUE_QUERY, {"id": issue_id})
         except LinearGraphQLError as exc:
-            if _not_found(exc):
-                return None
-            raise
+            if not _not_found(exc):
+                raise
+            data = self._reader.query(KEY_ORGANIZATION_QUERY, {})
         if (data.get("organization") or {}).get("id") != organization:
             raise LinearError("the Linear key belongs to another organization")
         return data.get("issue")

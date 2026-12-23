@@ -295,6 +295,16 @@ def test_incomplete_originals_have_no_version():
         stj.source_version(reader, SOURCE)
 
 
+@pytest.mark.parametrize("path", [".agents/hooks/kory-source/files.json", ".mcp.json", SCRIPT])
+def test_a_link_where_a_file_is_read_is_never_followed(tmp_path, path):
+    outside = tmp_path / "outside"
+    outside.write_text(originals()[path])
+    reader = Reader()
+    reader.repos[SOURCE] = {**originals(), path: Link(str(outside))}
+    with pytest.raises(RulesReadError, match="not a link"):
+        stj.source_version(reader, SOURCE)
+
+
 # ── the trigger ────────────────────────────────────────────────────────
 
 
@@ -494,6 +504,23 @@ def test_a_released_job_beside_a_running_one_keeps_its_ticket(world, target):
     assert world.offers() == [first["assignment_id"]]
     assert world.claim(kept)["launch_allowed"]
     assert {job["id"] for job in world.push()} == set(jobs)
+
+
+def test_only_the_newest_waiting_job_is_offered_and_a_third_version_closes_the_other(world):
+    [first] = world.push()
+    claim = world.claim(first)
+    world.change("# second\n")
+    _, second = world.push()
+    release(world, claim)
+    assert world.assignment(first)["status"] == "released"
+    assert world.offers() == [second["assignment_id"]]
+
+    version = world.change("# third\n")
+    jobs = {job["id"]: job for job in world.push()}
+    assert jobs[first["id"]]["state"] == "superseded"
+    assert jobs[second["id"]]["version"] == version
+    assert world.assignment(first)["status"] == "held"
+    assert world.offers() == [second["assignment_id"]]
 
 
 def test_a_version_that_returns_after_its_job_ended_gets_a_new_job(world):
@@ -712,6 +739,8 @@ class LinearServer:
             if self.lose_answer:
                 raise httpx.ReadTimeout("timed out", request=request)
             data = {"issueCreate": {"success": True, "issue": self.issue}}
+        elif body["query"] == lin.KEY_ORGANIZATION_QUERY:
+            data = {"organization": {"id": self.organization}}
         elif self.issue is None:
             error = {"message": "Entity not found: Issue"}
             return httpx.Response(200, json={"errors": [error]})
@@ -737,9 +766,11 @@ def test_a_lost_answer_never_makes_a_second_ticket():
     assert len(server.writes) == 1
 
 
-def test_a_key_of_another_organization_is_refused():
+@pytest.mark.parametrize("exists", [True, False])
+def test_a_key_of_another_organization_is_refused(exists):
     server = LinearServer(organization="another")
-    server.issue = {"id": ISSUE, "identifier": "EX-9", "url": "https://linear.app/x"}
+    if exists:
+        server.issue = {"id": ISSUE, "identifier": "EX-9", "url": "https://linear.app/x"}
     with pytest.raises(lin.LinearError, match="another organization"):
         server.creator().create(ISSUE, **FIELDS)
     assert server.writes == []
@@ -754,11 +785,15 @@ def test_the_documents_validate_against_linear_schema():
         schema = graphql.build_schema(fh.read())
     server = LinearServer()
     server.creator().create(ISSUE, **FIELDS)
-    assert [body["query"] for body in server.sent] == [lin.CREATED_ISSUE_QUERY, lin.ISSUE_CREATE]
+    assert [body["query"] for body in server.sent] == [
+        lin.CREATED_ISSUE_QUERY,
+        lin.KEY_ORGANIZATION_QUERY,
+        lin.ISSUE_CREATE,
+    ]
     for body in server.sent:
         document = graphql.parse(body["query"])
         assert graphql.validate(schema, document) == []
-        definitions = document.definitions[0].variable_definitions
+        definitions = document.definitions[0].variable_definitions or ()
         coerced = get_variable_values(schema, definitions, body["variables"])
         assert not isinstance(coerced, list), coerced
 
