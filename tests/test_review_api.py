@@ -2088,7 +2088,7 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
     decision = _record_text_decision(text_registry, session="unrelated-session")
     unworded = _record_text_decision(text_registry, plain=False)
     evidence = _text_evidence()
-    # This token names no owner, so it reads only what anyone may read.
+    # This token names no owner. Its judge reads the exact words, and its result hides them.
     tok = _text_token(evidence, owner="")
     with _client() as client:
         changed = {**evidence, "events": []}
@@ -2104,11 +2104,9 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
         [item] = created["pending_work"]
         prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
         assert (prompt["kind"], prompt["text"]) == (kind, _SUBMITTED_TEXT)
-        # A typed record with no plain wording is counted, never sent.
+        # Both records hold the same words, so they are sent and judged once.
         assert list(prompt["decisions"]) == [decision]
-        assert unworded not in item["prompt"]
-        assert _TEXT_SUMMARY in prompt["decisions"][decision]
-        assert _TEXT_RULE not in item["prompt"]
+        assert _TEXT_RULE in prompt["decisions"][decision]
         assert client.get(f"/api/reviews/{job}", headers=_auth(tok)).status_code == 401
         assert (
             client.post(
@@ -2119,27 +2117,28 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
             == 401
         )
         assert client.get(f"/api/reviews/{job}", headers=_auth()).status_code == 404
-        done = _work_text(client, tok, evidence, job, [_answer_text(item, decision)])[
-            "structuredContent"
-        ]
-        # The owner's own agent compares the typed words of both.
-        [own] = _submit_text(client, _text_token(evidence), evidence, kind)["pending_work"]
-        typed = json.loads(own["prompt"].split("\n\n", 1)[1])["decisions"]
-        assert set(typed) == {decision, unworded}
-        assert all(_TEXT_RULE in statement for statement in typed.values())
+        answer = _answer_text(item, decision, clause=_TEXT_RULE)
+        done = _work_text(client, tok, evidence, job, [answer])["structuredContent"]
+        # The owner's own agent reads the same tasks, and is quoted the words.
+        own_token = _text_token(evidence)
+        own = _submit_text(client, own_token, evidence, kind)
+        assert own["pending_work"][0]["prompt"] == item["prompt"]
+        own = _work_text(client, own_token, evidence, own["id"], [answer])["structuredContent"]
+        quoted = own["decision_check"]["contradictions"]
+        assert [hit["decision_clause"] for hit in quoted] == [_TEXT_RULE] * 2
     assert done["state"] == "succeeded"
     assert done["pending_work"] == []
     check = done["decision_check"]
     assert (check["status"], check["reason"]) == ("not_run", "no_ticket")
-    # The record with no plain wording is counted as not compared.
-    assert (check["checked"], check["total"], check["complete"]) == (1, 2, False)
+    assert (check["checked"], check["total"], check["complete"]) == (2, 2, False)
     assert check["scope"] == {"status": "not_run", "reason": "no_ticket", "tickets": []}
-    [hit] = check["contradictions"]
-    assert hit["decision_id"] == decision
-    assert hit["decision_title"] == "Backup retention"
-    assert hit["text_clause"] == _SUBMITTED_TEXT
+    hits = check["contradictions"]
+    assert [hit["decision_id"] for hit in hits] == [decision, unworded]
+    assert hits[0]["decision_title"] == "Backup retention"
+    assert {hit["text_clause"] for hit in hits} == {_SUBMITTED_TEXT}
     # A clause of a typed record stays hidden from a caller that is not its typist.
-    assert hit["decision_clause"] == HIDDEN
+    assert {hit["decision_clause"] for hit in hits} == {HIDDEN}
+    assert _TEXT_RULE not in json.dumps(done)
     _assert_no_side_effects(env)
 
 
@@ -2158,7 +2157,14 @@ def test_unrequested_work_is_reported_in_a_session_with_no_messages(env, text_re
     readers = manifest(readers=[{"namespace": "registry-jwt", "id": "caller-one"}])
     with policy(readers), _client() as client:
         created = _submit_text(client, tok, evidence, ticket="ENG-1")
-        compare, scope = created["pending_work"]
+        # One task per reply, so that no coding tool cuts it.
+        [compare] = created["pending_work"]
+        assert created["pending_work_remaining"] == 1
+        decisions = json.loads(compare["prompt"].split("\n\n", 1)[1])["decisions"]
+        compatible = json.dumps({key: {"relation": "none"} for key in decisions})
+        answer = {"work_id": compare["work_id"], "text": compatible}
+        page = _work_text(client, tok, evidence, created["id"], [answer])["structuredContent"]
+        [scope] = page["pending_work"]
         request = json.loads(scope["prompt"].split("\n\n", 1)[1])["request"]
         assert list(request) == [decision]
         assert _TEXT_RULE in request[decision]["text"]
@@ -2168,12 +2174,7 @@ def test_unrequested_work_is_reported_in_a_session_with_no_messages(env, text_re
         ):
             refused = _work_text(client, other, evidence, created["id"])
             assert refused["isError"] and _TEXT_RULE not in json.dumps(refused)
-        decisions = json.loads(compare["prompt"].split("\n\n", 1)[1])["decisions"]
         answers = [
-            {
-                "work_id": compare["work_id"],
-                "text": json.dumps({key: {"relation": "none"} for key in decisions}),
-            },
             {
                 "work_id": scope["work_id"],
                 "text": json.dumps(
@@ -2268,14 +2269,7 @@ def test_reissued_text_token_can_complete_its_session_job(env, text_registry):
         assert finished["decision_check"]["checked"] == 1
 
 
-@pytest.mark.parametrize("client_reports_timeout", [False, True])
-def test_text_check_timeout(env, text_registry, monkeypatch, client_reports_timeout):
-    from unittest.mock import Mock
-
-    from mira.registry import text_checks
-
-    clock = Mock(return_value=1_000)
-    monkeypatch.setattr(text_checks, "time", Mock(time=clock))
+def test_a_reported_judge_failure_ends_the_check_unchecked(env, text_registry):
     _record_text_decision(text_registry)
     evidence = _text_evidence()
     tok = _text_token(evidence)
@@ -2283,27 +2277,16 @@ def test_text_check_timeout(env, text_registry, monkeypatch, client_reports_time
         created = _submit_text(client, tok, evidence)
         job = created["id"]
         [item] = created["pending_work"]
-        if client_reports_timeout:
-            answers = [
-                {"work_id": pending["work_id"], "error": "timeout"}
-                for pending in created["pending_work"]
-            ]
-        else:
-            clock.return_value += text_checks.WORK_TIMEOUT_SECONDS + 1
-            answers = []
-        done = _work_text(client, tok, evidence, job, answers)["structuredContent"]
+        failed = [{"work_id": item["work_id"], "error": "timeout"}]
+        done = _work_text(client, tok, evidence, job, failed)["structuredContent"]
         late = _work_text(client, tok, evidence, job, [_answer_text(item, "dec_late")])
         assert late["isError"]
-        assert not text_registry.db.execute(
-            "SELECT id FROM registry_text_checks WHERE id = ?", (job,)
-        )
-        assert not text_registry.db.execute(
-            "SELECT work_id FROM registry_text_check_answers WHERE job_id = ?", (job,)
-        )
+    assert not text_registry.db.execute("SELECT id FROM registry_text_checks")
+    assert not text_registry.db.execute("SELECT work_id FROM registry_text_check_answers")
     assert done["state"] == "succeeded"
     check = done["decision_check"]
     assert (check["status"], check["checked"]) == ("not_run", 0)
-    assert check["reason"] == ("judge_timeout" if client_reports_timeout else "no_judge")
+    assert (check["reason"], check["reasons"]) == ("judge_timeout", ["judge_timeout", "no_ticket"])
 
 
 def test_text_checks_work_without_the_review_executor(env, text_registry, monkeypatch):
