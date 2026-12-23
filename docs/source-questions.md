@@ -110,22 +110,35 @@ verified person and session, and registry access scope match.
   array of `{work_id, text}` completions or
   `{work_id, error}` failures. The accepted failure values are
   `timeout`, `seat_exhausted`, `workstation_outage`, and `model_mismatch`.
-  Failed or duplicate submissions cannot replace an answer already recorded.
+  Nothing replaces an accepted answer. An accepted answer replaces a failure.
 
 Both tools return `{id, state, pending_work, pending_work_remaining, decision_check}` for a job.
 `state` is `running` or `succeeded`. Every work item is
-`{work_id, prompt, model, timeout_seconds}`. Run the prompt as provided and
+`{work_id, prompt, model, fault?}`. Run the prompt as provided and
 send its JSON output as the answer's `text`. The prompt specifies the answer, such
-as a verdict for each decision ID, including compatible decisions. Each newly accepted
-answer restarts the 60-second inactivity timeout for all pending work.
-`timeout_seconds` is the time remaining for that item. Polls and duplicate
-answers do not extend it. An unknown or unauthorized job produces an MCP tool
-error. `pending_work_remaining` counts work items outside the current reply.
-Submit answers as each item finishes to receive more work. A poll without
-answers starts with the first unanswered item again.
+as a verdict for each decision ID, including compatible decisions. A reply holds one
+work item, and `pending_work_remaining` counts the others. Submit its answer to
+receive the next one, until `state` is `succeeded`. A poll without answers
+returns the current item again. An unknown or unauthorized job produces an MCP
+tool error.
+
+The judge can always rule:
+
+- No clock runs while it works. Every call keeps the job, and a job is deleted
+  two hours after its last call.
+- An answer that does not rule on its whole task comes back with `fault`, which
+  says exactly what was wrong. Its valid verdicts are kept, so a correction may
+  hold only the rest. After three returns the task counts as failed.
+- The check ends when every task has an answer or a failure. A reported failure
+  is an outage: the check ends `not_run`, and the owner reads the full text.
+- No request or text is too large. One reply is at most 16,000 bytes, so that
+  every coding tool shows it whole, and a larger item arrives in fragments.
+- Decisions with identical wording are sent once, and the verdict counts for
+  each of them.
 
 A completed job has an empty `pending_work` array and a `decision_check` of
-`{status, reason, total, checked, complete, chain_trusted, contradictions, agent_requirements, scope}`.
+`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, scope}`.
+`reasons` lists everything that left the check incomplete, and `reason` is the first of them.
 `total` counts the selected decisions. While work is
 pending, `decision_check` is null. Invalid session evidence on submission
 returns the check object directly with `status: not_run` and
@@ -136,14 +149,13 @@ the rest. Pass `next_result_offset` as
 `result_offset` to `complete_text_decision_check` until the offset is null.
 The registry deletes submitted text and answers when judging ends, keeps
 the result while it is being read, and closes the job after the final page.
-The next valid submission prunes jobs left idle past their timeout.
+The next valid submission prunes jobs left idle for two hours.
 
 If a single work item or contradiction cannot fit, the page includes
 `item_fragment` with a piece of the item's JSON in `text`. Call the completion
 tool with `fragment_offset` set to the fragment's `next_offset` and keep
 the same `result_offset` for fragments of a contradiction. When
-`next_offset` is null, concatenate the pieces and decode the item. For
-judge work, the fragment carries `timeout_seconds` separately. Answer the
+`next_offset` is null, concatenate the pieces and decode the item. Answer the
 decoded work item or follow the final fragment page's `next_result_offset`
 for more contradictions.
 
@@ -156,15 +168,17 @@ with a valid verdict for every required comparison. `status` is `ran`, and
 not run, or an [agent record](#agent-records-cited-as-requirements) was not judged,
 `checked` still equals `total` and `complete` is false. When the owner has no
 record the caller may read, the check ends as `not_run` with reason
-`no_owner_decisions`, at once unless the text names an agent's record to judge. When the registry token names the owner as its
-person, the prompts carry the words the owner typed, and only such a token can
-read the job. Any other caller gets the public wording. For that caller a typed
-decision with no plain wording counts in `total` but stays unchecked, with reason
-`wording_unavailable`. Missing or failed comparisons yield
-`not_run` and keep any contradictions already found. If the agent submits no
-answers, the result is `no_judge`. A reported timeout or unanswered work
-after a partial submission yields `judge_timeout`, when there is no other
-judge error.
+`no_owner_decisions`, at once unless the text names an agent's record to judge.
+Failed comparisons yield `not_run` and keep any contradictions already found. The
+reason is `judge_timeout` for a reported timeout and `judge_error` for any other failure.
+
+The prompts carry each decision's exact stored words, whoever typed them and
+whether or not that is known. Only the verified caller, person and session that
+started the job can read them. The result quotes a decision's exact words in
+`decision_clause` only to the person who typed it, as the registry token names
+them. Anyone else gets a hidden mark with the decision's ID and plain title. The
+judge is the caller's own agent, so the prompts tell it to quote the words only
+in its answers. The server cannot enforce that.
 
 Each contradiction contains `decision_id`, `relation` (`narrows`, `widens`,
 `reverses`, or `unrequested`), `confidence`, `text_clause`, `decision_clause`,
@@ -185,8 +199,8 @@ and the line that introduces its list. Other sentences are not sent. Code blocks
 block quotes and HTML comments are not read. The answer is
 `{sentence_id: {record_id: {requirement, clause}}}`. It must cover exactly the
 records each sentence names, and `clause` must be an exact quote from that
-sentence. A missing or invalid answer ends the check as `not_run` with `complete`
-false, and keeps the valid citations. The rows themselves do not change `status`.
+sentence. An invalid answer is sent back to the judge. If it is never corrected, the
+check ends as `not_run` with `complete` false, and keeps the valid citations. The rows themselves do not change `status`.
 A wrong judgment can list a plain reference or miss a citation.
 
 ### Work the owner did not ask for
@@ -205,8 +219,9 @@ and answers `{"additions": [{text_clause, request_id, request_clause, confidence
 Each record carries its date, so work the owner has since cancelled counts as
 unrequested, and `decision_clause` then quotes the cancellation. Each addition is
 returned in `contradictions` with relation `unrequested`: `text_clause` quotes the
-added work and `decision_clause` quotes the closest owner record. An answer
-without exact quotes is dropped and the check ends as `not_run`.
+added work and `decision_clause` quotes the closest owner record. An addition
+without exact quotes is sent back to the judge. If it is never corrected, it is
+dropped and the check ends as `not_run`.
 
 `scope` is `{status, reason, tickets}`. `tickets` lists the ticket and those above
 it that were read. When `scope.status` is `not_run`, the overall `status` is too, `complete` is false,
@@ -222,8 +237,6 @@ start, `scope.reason` is one of:
   missing, so a missing blocker or related ticket gives this reason too. So do a
   refused link and a parent the caller cannot read.
 - `no_owner_request`: the owner has no record on those tickets.
-- `wording_unavailable`: the caller cannot read one of those records in any wording.
-- `request_too_large`: those records do not fit in one work item (200,000 bytes).
 
 The comparison with recorded decisions still runs in each case.
 
