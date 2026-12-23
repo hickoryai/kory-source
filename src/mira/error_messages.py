@@ -165,6 +165,10 @@ LLM_ERROR_MESSAGES: dict[str, ErrorMessage] = {
         full="Router reply ran without the conversation's earlier turns: {detail}",
         safe="Router reply ran without the conversation's earlier turns",
     ),
+    "kory_prompt_too_large": ErrorMessage(
+        full="The model call is over the relay's size limit, so it was not sent",
+        safe="The model call is over the relay's size limit, so it was not sent",
+    ),
     "seat_provider_unconfigured": ErrorMessage(
         full="No requester seat for this call: {detail}",
         safe="No requester seat is attached to this call",

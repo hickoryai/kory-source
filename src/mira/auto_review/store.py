@@ -26,7 +26,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from typing import Any, Literal, NamedTuple
 
 from mira.auto_review.diagnostics import validated_failure_reason
@@ -269,6 +269,9 @@ LATE_ANSWER_GRACE_SECONDS = 10.0
 # Polls that name no worker share this identity.
 LEGACY_WORKER = "legacy"
 _CLAIM_ATTEMPTS = 8
+# The relay refuses a larger request body, so a larger call can never run.
+MAX_SEAT_BODY_BYTES = 8 * 1024 * 1024
+PROMPT_TOO_LARGE_CODE = "prompt_too_large"
 
 _REQUEST_COLUMNS = (
     "id, platform, owner, repo, pr_number, head_sha, base_sha, title, installation_id, "
@@ -419,6 +422,22 @@ class AutoReviewWork:
         if self.conversation_id:
             body["conversation_id"] = self.conversation_id
         return body
+
+    def oversized(self) -> bool:
+        """True when the relay would refuse this body. Logs the refusal."""
+        # The same encoding the poll reply and the worker's relay request use.
+        encoded = json.dumps(self.seat_body(), ensure_ascii=False, separators=(",", ":"))
+        size = len(encoded.encode("utf-8", "surrogatepass"))
+        if size <= MAX_SEAT_BODY_BYTES:
+            return False
+        logger.warning(
+            "auto review seat call refused request=%s work=%s bytes=%d limit=%d",
+            self.request_id,
+            self.id,
+            size,
+            MAX_SEAT_BODY_BYTES,
+        )
+        return True
 
     def conversation(self) -> dict[str, Any] | None:
         if not self.conversation_json:
@@ -1774,8 +1793,30 @@ class AutoReviewStore:
         close: bool = False,
         priority: str = "review",
     ) -> str:
+        """Queue one seat call. A body the relay would refuse is stored as failed."""
         work_id = "aw_" + uuid.uuid4().hex
         now = time.time()
+        work = AutoReviewWork(
+            id=work_id,
+            request_id=request_id,
+            state="pending",
+            prompt=prompt,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            conversation_id=conversation_id,
+            close=1 if close else 0,
+            priority=priority or "review",
+            created_at=now,
+            deadline_at=now + timeout_seconds,
+            text="",
+            actual_model="",
+            error_code="",
+            conversation_json="",
+            failure_reason="",
+            model_resolution_json="",
+        )
+        if work.oversized():
+            work.state, work.prompt, work.error_code = "failed", "", PROMPT_TOO_LARGE_CODE
         with self._cursor() as cur:
             if not request_id:
                 cur.execute(
@@ -1785,19 +1826,8 @@ class AutoReviewStore:
                 )
             cur.execute(
                 f"INSERT INTO auto_review_work ({_WORK_COLUMNS}) VALUES "
-                "(?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', '', '')",
-                (
-                    work_id,
-                    request_id,
-                    prompt,
-                    model,
-                    timeout_seconds,
-                    conversation_id,
-                    1 if close else 0,
-                    priority or "review",
-                    now,
-                    now + timeout_seconds,
-                ),
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                astuple(work),
             )
         return work_id
 
@@ -1889,6 +1919,8 @@ class AutoReviewStore:
         in that worker's router process. Once it has not polled for one lease
         the head is open to any worker. ``claim=False`` only renews the leases
         in ``exclude``; it does not count as polling for head affinity.
+
+        A call too large for the relay fails here, and the next one is offered.
         """
         worker = worker or LEGACY_WORKER
         current = time.time() if now is None else now
@@ -1917,7 +1949,8 @@ class AutoReviewStore:
                     (current + lease_seconds, worker, *exclude),
                 )
             skipped: list[str] = []
-            for _attempt in range(_CLAIM_ATTEMPTS if claim else 0):
+            # Failed oversized calls leave the queue, so they use no attempt.
+            while claim and len(skipped) < _CLAIM_ATTEMPTS:
                 skip = ""
                 if skipped:
                     skip = "AND id NOT IN (" + ",".join("?" for _ in skipped) + ") "
@@ -1943,6 +1976,16 @@ class AutoReviewStore:
                 if row is None:
                     return None
                 work = AutoReviewWork(*row)
+                if work.oversized():
+                    # Queued by a release without the size check in ``create_work``.
+                    cur.execute(
+                        "UPDATE auto_review_work SET state = 'failed', prompt = '', "
+                        "error_code = ? WHERE id = ? AND state = 'pending'",
+                        (PROMPT_TOO_LARGE_CODE, work.id),
+                    )
+                    if cur.rowcount != 1:
+                        skipped.append(work.id)
+                    continue
                 # The conditional write is the claim. A racing worker's write
                 # changes no row, and that worker moves to the next call.
                 # A standalone call (a conflict judgment) must be claimed inside

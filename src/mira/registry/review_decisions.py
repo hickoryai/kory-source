@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from mira.models import DecisionReviewReceipt, ReviewComment, ReviewResult, Severity
-from mira.registry import get_registry
+from mira.registry import get_registry, mcp_limits
 from mira.registry.access import AccessDenied, reviewer_context
 from mira.registry.guidance import PACKAGE_REVISION, review_instructions
 from mira.registry.model import NotFound
@@ -466,9 +466,23 @@ class _DecisionReads:
     async def execute(self, name: str, args: dict[str, Any]) -> str:
         try:
             if name == "explain_pr_decisions":
-                return _json_lines(await self._explain(args))
-            answer = await asyncio.to_thread(self._execute_sync, name, args)
-            if name == "get_context" and self._context_repo(args) == self.repo:
+                payload, checked = await self._explain(args)
+                answer = _json_lines(payload)
+            else:
+                answer = await asyncio.to_thread(self._execute_sync, name, args)
+                checked = name == "get_context" and self._context_repo(args) == self.repo
+            size = len(answer.encode("utf-8", "surrogatepass"))
+            limit = mcp_limits.max_response_bytes()
+            logger.info("decision check read tool=%s bytes=%d", name, size)
+            if size > limit:
+                # The seat never sees this answer, so it counts as no evidence.
+                logger.warning(
+                    "decision check read refused tool=%s bytes=%d limit=%d", name, size, limit
+                )
+                return json.dumps({"error": mcp_limits.oversize_text(name, size, limit)})
+            if checked and name == "explain_pr_decisions":
+                self.explanation_checked = True
+            elif checked:
                 self.context_read = True
             return answer
         except NotFound:
@@ -493,19 +507,20 @@ class _DecisionReads:
         shown = present(self.registry.db, json.loads(json.dumps(payload, default=str)))
         return _json_lines(shown)
 
-    async def _explain(self, args: dict[str, Any]) -> Any:
+    async def _explain(self, args: dict[str, Any]) -> tuple[Any, bool]:
+        """The answer, and whether it is the evidence the check requires."""
         from mira.registry.questions import QuestionService
 
         repo = self._context_repo(args)
         try:
             number = int(args.get("pr_number") or self.pr_number)
         except (TypeError, ValueError, OverflowError):
-            return {"error": "InvalidPullRequestNumber"}
+            return {"error": "InvalidPullRequestNumber"}, False
         expected_head = str(args.get("expected_head_sha") or self.head)
         if self.base is not None and (
             repo != self.repo or number != self.pr_number or expected_head != self.head
         ):
-            return {"error": "ExpectedFrozenPullRequest"}
+            return {"error": "ExpectedFrozenPullRequest"}, False
         service = QuestionService(
             self.registry, present_answer=lambda reader, payload: present(reader.db, payload)
         )
@@ -515,23 +530,21 @@ class _DecisionReads:
             )
         except AccessDenied:
             # Corpus access is optional when the reviewer has scoped context.
-            self.explanation_checked = True
-            return {"error": "AccessDenied"}
+            return {"error": "AccessDenied"}, True
         if self.base is None:
-            return answer
+            return answer, False
         pr = answer.get("pr") or {}
         if not pr.get("head_sha"):
             self.failure = "missing_frozen_evidence"
-            return {"error": "MissingFrozenEvidence"}
+            return {"error": "MissingFrozenEvidence"}, False
         if (
             answer.get("revision_bound") is not True
             or pr.get("head_sha") != self.head
             or pr.get("base_sha") != self.base
         ):
             self.failure = "wrong_evidence_revision"
-            return {"error": "WrongEvidenceRevision"}
-        self.explanation_checked = True
-        return answer
+            return {"error": "WrongEvidenceRevision"}, False
+        return answer, True
 
     def _search(self, args: dict[str, Any]) -> dict[str, Any]:
         items, has_more = self.registry.search_page(

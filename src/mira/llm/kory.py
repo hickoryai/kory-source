@@ -137,6 +137,7 @@ _STATE_CODE = {
     "timeout": "kory_timeout",
     "bad_response": "kory_bad_response",
     "lost_context": "kory_lost_context",
+    "prompt_too_large": "kory_prompt_too_large",
 }
 _STATUS_KIND = {
     429: "seat_exhausted",
@@ -549,7 +550,7 @@ class KoryProvider:
             detail=detail[:500],
             requested=requested,
             actual=actual,
-            seconds=self.config.kory_timeout_seconds,
+            seconds=self.config.kory_timeout_seconds if wall_s is None else round(wall_s),
         )
 
     async def _http_transport(self, request: dict[str, Any]) -> dict[str, Any]:
