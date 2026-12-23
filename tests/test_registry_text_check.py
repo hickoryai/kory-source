@@ -702,7 +702,8 @@ async def test_a_scope_correction_keeps_the_additions_already_accepted(tree):
 async def test_a_citation_correction_keeps_the_sentences_already_accepted(tree):
     await record(tree, ticket=CHILD, body=REQUEST)
     ids = [await record(tree, author=AGENT, body=f"Choice {n}.") for n in range(2)]
-    text = "\n\n".join(f"The owner requires this ({key})." for key in ids)
+    late = await record(tree, author=AGENT, body="Choice 2.")
+    text = f"The owner requires this ({ids[0]}, {late}).\n\nThe owner requires this ({ids[1]})."
     job = submit_scope(tree, f"{MATCHING}\n\n{text}")
     [item] = sentence_items(job)
     compared, [scope] = split(job)
@@ -711,12 +712,15 @@ async def test_a_citation_correction_keeps_the_sentences_already_accepted(tree):
     page = finish_scope(tree, job, [*compared, flag(scope), respond(item, {first: whole[first]})])
     [returned] = page["pending_work"]
     assert f"{second}: it needs" in returned["fault"] and f"{first}:" not in returned["fault"]
-    # A faulty repeat of an accepted sentence does not reopen it.
-    inexact = {ids[0]: {"requirement": True, "clause": "Not in the sentence."}}
+    # A faulty repeat of an accepted sentence does not reopen it, and its new citation counts.
+    inexact = {
+        ids[0]: {"requirement": True, "clause": "Not in the sentence."},
+        late: {"requirement": True, "clause": "The owner requires this"},
+    }
     answer = respond(item, {first: inexact, second: whole[second]})
     check = finish_scope(tree, job, [answer])["decision_check"]
     assert (check["status"], check["reasons"]) == ("ran", [])
-    assert [row["decision_id"] for row in check["agent_requirements"]] == ids
+    assert [row["decision_id"] for row in check["agent_requirements"]] == [ids[0], late, ids[1]]
 
 
 async def test_a_failure_on_the_last_open_task_ends_the_check(reg):

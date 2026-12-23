@@ -462,10 +462,11 @@ def _citations(raw: str, before: dict, *, batch: dict[str, dict]) -> dict:
         for key in batch.keys() & answer.keys():
             found = agent_requirements.verdict(json.dumps({key: answer[key]}), {key: batch[key]})
             if not found["complete"]:
-                earlier = sentences.get(key, {})
-                if earlier.get("complete"):
-                    continue
-                found["cited"] = found["cited"] or earlier.get("cited", [])
+                # A faulty answer adds its valid citations. It never takes one back.
+                earlier = sentences.get(key, {"cited": [], "complete": False})
+                known = {object_id for object_id, _ in earlier["cited"]}
+                new = [pair for pair in found["cited"] if pair[0] not in known]
+                found = {"cited": earlier["cited"] + new, "complete": earlier["complete"]}
             sentences[key] = found
         problems = [
             f"{key}: it needs an object with exactly its record IDs, and each clause must be an "
