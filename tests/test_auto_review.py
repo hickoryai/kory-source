@@ -2213,8 +2213,9 @@ async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
     monkeypatch.setenv("KORY_SOURCE_URL", "https://source.test")
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "test-secret")
-    # An old cap setting is ignored. Review calls have no concurrency cap.
+    # An old cap setting is ignored. Calls below the machine's limit all run.
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_CALL_CONCURRENCY", "2")
+    monkeypatch.setenv("KORY_SOURCE_WORKER_REVIEW_LIMIT", "30")
     monkeypatch.setattr("mira.auto_review.worker.POLL_SECONDS", 0.01)
     pending = [f"call-{number}" for number in range(30)]
     calls = []
@@ -2232,7 +2233,13 @@ async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
             if item is None:
                 return Response(204)
             return Response(
-                200, json={"work_id": item, "body": {"prompt": item}, "timeout_seconds": 30}
+                200,
+                json={
+                    "work_id": item,
+                    "request_id": "review",
+                    "body": {"prompt": item},
+                    "timeout_seconds": 30,
+                },
             )
         if request.url.path == "/api/agent/llm-complete":
             key = json.loads(request.content)["prompt"]

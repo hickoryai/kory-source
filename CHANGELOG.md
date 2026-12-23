@@ -25,6 +25,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A seat worker runs only the review calls its machine has memory for.** The
+  worker that uses a relay takes one call for each 2 GiB of memory, and the
+  others wait in the queue. Set `KORY_SOURCE_WORKER_REVIEW_LIMIT` to choose the
+  number. Upgrade the service before its workers: an older service rejects a
+  newer worker's polls. See `docs/review-pipeline.md`.
 - **A search with Jev on ranks the word matches once.** It used to rank them
   again after Jev answered. The answer is the same, except that a decision
   written while Jev is scoring is not ranked until the next search. Each

@@ -50,7 +50,7 @@ import re
 import shutil
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -251,6 +251,15 @@ def _bounded(raw: str | None, fallback: int, limit: int) -> int:
     if not re.fullmatch(r"[1-9][0-9]*", text):
         return fallback
     return min(int(text), limit)
+
+
+def conversation_idle_seconds(settings: Mapping[str, str]) -> int:
+    """How long an unused conversation keeps its process, here and in the relay."""
+    return _bounded(
+        settings.get(ENV_CONVERSATION_IDLE),
+        CONVERSATION_IDLE_SECONDS,
+        _CONVERSATION_IDLE_LIMIT_SECONDS,
+    )
 
 
 def completion_model(value: Any) -> str:
@@ -583,13 +592,7 @@ class LocalSeat:
         ):
             self._env[ENV_CREDENTIAL_REFRESH] = "off"
         self._idle_seconds = (
-            idle_seconds
-            if idle_seconds is not None
-            else _bounded(
-                settings.get(ENV_CONVERSATION_IDLE),
-                CONVERSATION_IDLE_SECONDS,
-                _CONVERSATION_IDLE_LIMIT_SECONDS,
-            )
+            idle_seconds if idle_seconds is not None else conversation_idle_seconds(settings)
         )
         self._cap = cap or _bounded(
             settings.get(ENV_CONVERSATION_CAP), CONVERSATION_CAP, _CONVERSATION_CAP_LIMIT

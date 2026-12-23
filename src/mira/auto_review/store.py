@@ -2016,6 +2016,7 @@ class AutoReviewStore:
         lease_seconds: float = WORK_LEASE_SECONDS,
         now: float | None = None,
         claim: bool = True,
+        only_conversations: tuple[str, ...] | None = None,
     ) -> AutoReviewWork | None:
         """Claim the oldest seat call this worker may run, or return None.
 
@@ -2031,6 +2032,10 @@ class AutoReviewStore:
         the head is open to any worker. ``claim=False`` only renews the leases
         in ``exclude``; it does not count as polling for head affinity.
 
+        ``only_conversations`` is set by a worker with no room for another
+        review process. It is offered closes, standalone calls and the next
+        turns of those conversations. Every other call stays unclaimed.
+
         A call too large for the relay fails here, and the next one is offered.
         """
         worker = worker or LEGACY_WORKER
@@ -2038,6 +2043,12 @@ class AutoReviewStore:
         exclusions = ""
         if exclude:
             exclusions = "AND id NOT IN (" + ",".join("?" for _ in exclude) + ") "
+        held = only_conversations or ()
+        if only_conversations is not None:
+            exclusions += "AND (request_id = '' OR close = 1"
+            if held:
+                exclusions += " OR conversation_id IN (" + ",".join("?" for _ in held) + ")"
+            exclusions += ") "
         with self._cursor() as cur:
             # Only a claiming poll keeps head affinity. A paused worker that
             # only renews its calls in flight lets its heads open after a lease.
@@ -2080,6 +2091,7 @@ class AutoReviewStore:
                         worker,
                         current - lease_seconds,
                         *exclude,
+                        *held,
                         *skipped,
                     ),
                 )
