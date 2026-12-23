@@ -91,13 +91,24 @@ def _call_row(call: jev.Call, only: list[str], promoted: int) -> dict[str, Any]:
 
 
 def search(
-    reg: Any, actor: Actor, call: jev.Call, word_ids: list[str], picks: list[str], started: float
+    reg: Any,
+    actor: Actor,
+    call: jev.Call,
+    word_ids: list[str],
+    picks: list[str],
+    started: float,
+    first_done: float,
 ) -> None:
-    """One search that reached Jev. ``started`` is its monotonic start time."""
-    words = set(word_ids)
+    """One search that reached Jev.
+
+    ``started`` and ``first_done`` are the monotonic times at which the search
+    began and its first read ended.
+    """
+    words, now = set(word_ids), time.monotonic()
     row = {
         **_call_row(call, [oid for oid in picks if oid not in words], len(picks)),
-        "search_ms": (time.monotonic() - started) * 1000,
+        "search_ms": (now - started) * 1000,
+        "after_first_ms": (now - first_done) * 1000,
         "word_count": len(word_ids),
         "word_ids": json.dumps(word_ids[:MAX_IDS]),
         "reader": _reader_key(actor),

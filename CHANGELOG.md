@@ -15,6 +15,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A search with Jev on ranks the word matches once.** It used to rank them
+  again after Jev answered. The answer is the same, except that a decision
+  written while Jev is scoring is not ranked until the next search. Each
+  recorded search also keeps the time from its first read to the answer
+  (migration 033). `jev_report` prints that time's p50 and p95, and how many
+  searches reached the deadline.
 - **Review and wait times read in whole minutes.** Activity, its detail panel
   and the Dashboard's Avg Review Time card show `54m` instead of `3268.8s`.
   Anything under one minute shows `<1m`. Activity opens sorted by Last Queued

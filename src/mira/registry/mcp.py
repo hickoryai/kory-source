@@ -725,6 +725,7 @@ def _decision_search(
     *,
     grouped: bool,
     picks: list[str] | None = None,
+    ranked: list[str] | None = None,
 ) -> dict | _DecisionPage | jev.SearchPool:
     if grouped and (ids := args.get("ids")) is not None:
         if not isinstance(ids, list) or not all(isinstance(record_id, str) for record_id in ids):
@@ -781,9 +782,10 @@ def _decision_search(
         ).encode()
     ).hexdigest()
     offset, expected_view, promoted = _decode_cursor(args.get("cursor"), filters_hash)
-    ranked = reg.decision_search_page(
+    found = reg.decision_search_page(
         **filters,
         promoted=promoted if expected_view is not None else picks,
+        ranked=ranked,
         limit=limit,
         offset=offset,
         access=access,
@@ -791,9 +793,9 @@ def _decision_search(
         expected_view=expected_view,
         grouped=grouped,
     )
-    if isinstance(ranked, jev.SearchPool):
-        return ranked
-    result, next_offset, view, offsets, promoted = ranked
+    if isinstance(found, jev.SearchPool):
+        return found
+    result, next_offset, view, offsets, promoted = found
     if promoted:
         result["jev_promoted"] = promoted
     result["next_cursor"] = (
@@ -875,6 +877,7 @@ async def _bounded_decision_search(
     deadline = began + SEARCH_SECONDS
     token = ""
     picks: list[str] | None = None
+    word_ids: list[str] | None = None
 
     def read() -> _DecisionPage | jev.SearchPool:
         nonlocal token
@@ -882,7 +885,13 @@ async def _bounded_decision_search(
             token = jev.key()
         with reg.decision_search_reader(deadline) as reader:
             page = _decision_search(
-                reader, args, actor, access, grouped=grouped, picks=picks if token else []
+                reader,
+                args,
+                actor,
+                access,
+                grouped=grouped,
+                picks=picks if token else [],
+                ranked=word_ids,
             )
             if isinstance(page, jev.SearchPool):
                 return page
@@ -928,7 +937,7 @@ async def _bounded_decision_search(
         try:
             page = await load()
         finally:
-            jev_records.search(reg, actor, call, word_ids, picks, began)
+            jev_records.search(reg, actor, call, word_ids, picks, began, started)
     assert isinstance(page, _DecisionPage)
     return page
 
