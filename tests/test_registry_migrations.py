@@ -158,6 +158,7 @@ def _undo_016(conn: Any) -> None:
 
     conn.execute("ALTER TABLE map_work_links DROP COLUMN on_behalf_of")
     conn.execute("ALTER TABLE map_raci DROP COLUMN letters")
+    conn.execute("ALTER TABLE registry_jev_calls DROP COLUMN after_first_ms")
 
     for table in _TABLES_016:
         conn.execute(f"DROP TABLE IF EXISTS {table}")

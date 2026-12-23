@@ -2131,7 +2131,8 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
     assert done["pending_work"] == []
     check = done["decision_check"]
     assert (check["status"], check["reason"]) == ("not_run", "no_ticket")
-    assert check["checked"] == 1
+    # The record with no plain wording is counted as not compared.
+    assert (check["checked"], check["total"], check["complete"]) == (1, 2, False)
     assert check["scope"] == {"status": "not_run", "reason": "no_ticket", "tickets": []}
     [hit] = check["contradictions"]
     assert hit["decision_id"] == decision
@@ -2192,6 +2193,7 @@ def test_unrequested_work_is_reported_in_a_session_with_no_messages(env, text_re
         done = _work_text(client, tok, evidence, created["id"], answers)["structuredContent"]
     check = done["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
+    assert (check["checked"], check["total"], check["complete"]) == (1, 1, True)
     [hit] = check["contradictions"]
     assert (hit["relation"], hit["decision_clause"]) == ("unrequested", _TEXT_RULE)
     assert hit["decision_id"] == decision

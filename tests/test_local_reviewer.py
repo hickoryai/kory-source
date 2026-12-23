@@ -128,6 +128,45 @@ def _headers(name: str = "") -> dict[str, str]:
 # ── the claim ───────────────────────────────────────────────────────
 
 
+def test_an_oversized_call_fails_at_once_and_the_next_is_handed_out(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mira.auto_review.store.MAX_SEAT_BODY_BYTES", 1_000)
+    store = AutoReviewStore(db)
+    job = _running(store)
+    # Each quote is two bytes once encoded, so the prompt alone would fit.
+    large = _work(store, job.id, '"' * 600)
+    small = _work(store, job.id)
+
+    failed = store.get_work(large)
+    assert failed is not None
+    assert (failed.state, failed.error_code, failed.prompt) == ("failed", "prompt_too_large", "")
+    claimed = store.claim_work("workstation")
+    assert claimed is not None and claimed.id == small
+
+
+def test_oversized_calls_already_queued_do_not_block_the_queue(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = AutoReviewStore(db)
+    job = _running(store)
+    # More of them than one poll's claim attempts.
+    large = [_work(store, job.id, "x" * 2_000) for _ in range(10)]
+    small = _work(store, job.id)
+    monkeypatch.setattr("mira.auto_review.store.MAX_SEAT_BODY_BYTES", 1_000)
+
+    # A renewal-only poll takes nothing, so it fails nothing.
+    assert store.claim_work("workstation", claim=False) is None
+    assert store.get_work(large[0]).state == "pending"
+
+    claimed = store.claim_work("workstation")
+    assert claimed is not None and claimed.id == small
+    for work_id in large:
+        failed = store.get_work(work_id)
+        assert (failed.state, failed.error_code) == ("failed", "prompt_too_large")
+        assert failed.prompt == ""
+
+
 def test_first_worker_to_claim_a_call_keeps_it(db: AppDatabase) -> None:
     store = AutoReviewStore(db)
     job = _running(store)

@@ -20,6 +20,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A search with Jev on ranks the word matches once.** It used to rank them
+  again after Jev answered. The answer is the same, except that a decision
+  written while Jev is scoring is not ranked until the next search. Each
+  recorded search also keeps the time from its first read to the answer
+  (migration 033). `jev_report` prints that time's p50 and p95, and how many
+  searches reached the deadline.
 - **Review and wait times read in whole minutes.** Activity, its detail panel
   and the Dashboard's Avg Review Time card show `54m` instead of `3268.8s`.
   Anything under one minute shows `<1m`. Activity opens sorted by Last Queued
@@ -40,6 +46,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   turns off and Settings prompts the admin to enter the key again. Startup
   can import an existing local key file. Deployments that used ephemeral
   storage need an admin to enter their key once after the upgrade.
+- **One oversized model call no longer blocks the review queue.** A call over
+  8 MiB, the relay's request limit, fails at once with `prompt_too_large` and
+  the next call is handed out. A decision check lookup over
+  `MIRA_MCP_MAX_RESPONSE_BYTES` (default 1,000,000 bytes) now returns an error
+  that asks for a narrower query, and does not count as evidence. The log names
+  each lookup's tool and size. A timed-out model call reports how long it
+  waited, not the configured limit.
 - **The decision check asks again when a seat replies with no usable answer.**
   One reply of plain narration, or one lookup with a wrong argument, used to
   end the whole check, and a gate review then could not post. Kory Source now
@@ -71,6 +84,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   now compares every live record of the owner that the caller may read, from any
   session, so it works in a new session. With no owner record it answers
   `not_run` instead of `ran`. No migration. See `docs/source-questions.md`.
+- **Ticket and plan checks say how many decisions they compared.**
+  `check_text_decisions` adds `total` and `complete` next to `checked`.
+  `complete` is true only when `status` is `ran`: every decision was compared and
+  the scope comparison ran. New `agent_requirements` lists agent-authored records
+  the text cites as requirements. The submitting agent judges each sentence that
+  names one, and a missing or invalid answer makes the check `not_run`. See `docs/source-questions.md`.
 - **One script installs shared agent hooks and rules in a repository.**
   `python3 scripts/install_shared_tooling.py --target <repository>` adds hooks
   for Claude Code, Codex, Grok, Antigravity (`agy`) and the kory CLI, and one

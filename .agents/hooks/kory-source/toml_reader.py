@@ -93,11 +93,22 @@ class _Reader:
         if not self.take(token):
             raise self.fail(f"expected {token}")
 
+    def unescape(self, string: re.Match) -> str:
+        def replace(escape: re.Match) -> str:
+            try:
+                return _unescape(escape)
+            except TomlError as error:
+                # In a multi-line string this is the line of the escape, not of the quotes.
+                self.at = string.start(1) + escape.start()
+                raise self.fail(str(error)) from None
+
+        return _ESCAPE.sub(replace, string.group(1))
+
     def string(self, multiline: bool = True) -> str | None:
         for pattern, escapes in _STRINGS if multiline else _STRINGS[2:]:
             if found := pattern.match(self.text, self.at):
+                body = self.unescape(found) if escapes else found.group(1)
                 self.at = found.end()
-                body = _ESCAPE.sub(_unescape, found.group(1)) if escapes else found.group(1)
                 return body + found.group(2)
         return None
 

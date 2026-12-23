@@ -4918,6 +4918,7 @@ class Registry:
         expected_view: str | None,
         grouped: bool,
         promoted: list[str] | None = None,
+        ranked: list[str] | None = None,
         tickets: Iterable[str] | None = None,
         session: str | None = None,
     ) -> tuple[dict, int | None, str, list[int], list[str]] | jev.SearchPool:
@@ -4927,9 +4928,10 @@ class Registry:
         are dropped and a record must match enough of the rest.
 
         With Jev enabled, the first read returns public excerpts for scoring.
-        A second read interleaves the picks with the word matches. Later
-        pages pass the returned ``promoted`` ids back, so Jev never reorders a
-        search part way through.
+        A second read interleaves the picks with the word matches. It passes
+        the first read's word matches back as ``ranked``, so they are ranked
+        once. Later pages pass the returned ``promoted`` ids back, so Jev never
+        reorders a search part way through.
         """
         if self.db.search_deadline is None:
             with self.decision_search_reader(time.monotonic() + SEARCH_SECONDS) as reader:
@@ -4947,6 +4949,7 @@ class Registry:
                     expected_view=expected_view,
                     grouped=grouped,
                     promoted=promoted,
+                    ranked=ranked,
                     tickets=tickets,
                     session=session,
                 )
@@ -4976,7 +4979,10 @@ class Registry:
             if built is not None:
                 where, params, order, order_params, _ = built
                 # Compute the cursor's ordered IDs from a coherent snapshot.
-                if indexed:
+                if ranked is not None:
+                    # Rows are still loaded through the scope below.
+                    candidates = list(ranked)
+                elif indexed:
                     candidates = self._indexed_ranked_ids(terms, where, params, viewer)
                 elif terms:
                     candidates = self._ranked_ids(

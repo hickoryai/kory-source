@@ -153,7 +153,7 @@ The service also records what each Jev call did:
 
 | Table | One row for | Holds |
 |---|---|---|
-| `registry_jev_calls` | each Jev call | mode, outcome, latency, pool size, flagged and promoted counts, the word-match ids (up to 200, with the full count), and the ids and scores only Jev added |
+| `registry_jev_calls` | each Jev call | mode, outcome, latency, whole search time, time from the end of the first read to the answer, pool size, flagged and promoted counts, the word-match ids (up to 200, with the full count), and the ids and scores only Jev added |
 | `registry_jev_reads` | each read by id while Jev is on | the decision ids read |
 | `registry_conflict_judgments` | each conflict judge verdict, with Jev on or off | the two ids, the verdict, and how the candidate was found: `anchor`, `concept`, `word`, `org_rule` or `jev` |
 
@@ -163,7 +163,11 @@ reads. One background thread writes the records, so no answer waits for them.
 If the queue is full or a write fails, the record is dropped and logged.
 
 `python -m mira.registry.jev_report [--days 14] [--follow-up-minutes 30]`
-prints the totals as JSON. A follow-up is a read by id that names a row of the
+prints the totals as JSON. `after_first_ms` is the Jev call plus the second
+read, which reuses the first read's word ranking. `at_deadline` counts the
+searches that used the whole search deadline, not counting time spent on Jev. A
+search that times out in its first read never reaches Jev and is not recorded.
+A follow-up is a read by id that names a row of the
 same caller's search within the window. A contradiction is confirmed when a
 person answered the conflict with keep or supersede. Callers that share one
 identity and name no session count as one caller.

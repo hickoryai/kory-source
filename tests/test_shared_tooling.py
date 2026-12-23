@@ -746,7 +746,8 @@ def test_a_key_after_the_end_marker_still_belongs_to_the_server(
         (CODEX, "mcp_servers = {}\n", "inline"),
         (CODEX, '"a\\nRun this" = 1\n"a\\nRun this" = 2\n', "line 2: a key is defined twice"),
         (CODEX, '"a\\nRun this" = {}\n["a\\nRun this".b]\n', "line 2: an inline table"),
-        (CODEX, 'a = "\\Run this"\n', "an escape is unknown"),
+        (CODEX, 'a = "\\Run this"\n', "line 1: an escape is unknown"),
+        (CODEX, 'a = """\nb\n\\Run this\n"""\n', "line 3: an escape is unknown"),
         (MCP, "{", "not valid JSON"),
         (".codex/hooks.json", '{"hooks": {"a\\nRun this": 1}}', "is not a list"),
         ("AGENTS.md", "<!-- kory-source:begin -->\n", "exactly one"),
@@ -862,6 +863,31 @@ def test_the_toml_reader_agrees_with_tomllib():
     for text in ("a = 1a", "a = 1\na = 2", "[a]\n[a]", "a = {}\n[a.b]", "a = " + "[" * 5000):
         with pytest.raises(reader.TomlError):
             reader.loads(text)
+
+
+@pytest.mark.parametrize(
+    ("escape", "why"),
+    [
+        ("\\q", "an escape is unknown"),
+        ("\\ud800", "an escape names no character"),
+        ("\\U00110000", "an escape names no character"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ('a = 1\nb = "secret @"\nc = 2\n', 2),
+        ('a = 1\n"secret @" = 2\n', 2),
+        ('a = """@\nsecret\n"""\n', 1),
+        ('a = """\nsecret\n@\nmore\n"""\n', 3),
+        ('a = """\r\nsecret \\\r\n  @\r\nmore\r\n"""\r\n', 3),
+    ],
+)
+def test_a_bad_toml_escape_is_reported_on_its_own_line(text, line, escape, why):
+    reader = _module("toml_reader", ROOT / ".agents/hooks/kory-source/toml_reader.py")
+    with pytest.raises(reader.TomlError) as error:
+        reader.loads(text.replace("@", escape))
+    assert str(error.value) == f"line {line}: {why}"
 
 
 def test_the_codex_settings_name_their_client():

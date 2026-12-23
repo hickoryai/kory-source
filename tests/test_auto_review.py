@@ -1571,6 +1571,18 @@ async def test_execute_advances_running_head_and_skips_paused_or_writes(
     assert store.get(blocked.id).error_code == "write_blocked"
 
 
+async def test_an_oversized_seat_call_is_refused_without_waiting(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mira.auto_review.store.MAX_SEAT_BODY_BYTES", 1_000)
+    store = _store(db)
+    job = _running(store)
+    call = seat_transport(store, job.id)({"body": {"prompt": "x" * 2_000, "timeout_seconds": 1800}})
+    with pytest.raises(RouterTransportError) as caught:
+        await asyncio.wait_for(call, timeout=3)
+    assert caught.value.kind == "prompt_too_large"
+
+
 async def test_seat_transport_round_trip(db: AppDatabase) -> None:
     store = _store(db)
     job = _running(store)
