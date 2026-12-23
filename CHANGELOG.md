@@ -50,6 +50,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The shared pull request waiter notices a push between two polls and a closed
+  pull request.** `wait-for-pr-feedback.sh` now ends with `sha-changed` when the
+  head differs from the last poll, and with `closed` when the pull request was
+  closed without a merge. Before, a closed one could print `complete`. The
+  author self-review recorder refuses a text with two markers, even when only
+  one section is finished. The waiter examples no longer pass `--ship`.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.

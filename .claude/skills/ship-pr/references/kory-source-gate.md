@@ -89,17 +89,23 @@ batch, post one PR-level summary that starts with `🤖`.
 
 ## Read it
 
-`<support>` is explained in `repository.md`.
+`<support>` is explained in `repository.md`. `SHA` is the `head=` value of the
+`complete` verdict. Do not fill it from a new read of the head: a later push would replace
+the commit the verdict judged. For a verdict with only a short `sha=`, use the full sha
+that starts with it.
 
 ```bash
-SHA=$(gh pr view <n> --json headRefOid -q .headRefOid)
+SHA=<full sha from head=>
+LIVE=$(gh pr view <n> --repo <owner/repo> --json headRefOid -q .headRefOid)
+[ "$LIVE" = "$SHA" ] &&
 gh api --paginate "repos/<owner/repo>/pulls/<n>/reviews" > reviews.json &&
 gh api --paginate "repos/<owner/repo>/pulls/<n>/comments" > comments.json &&
 gh api "repos/<owner/repo>/commits/$SHA" > commit.json &&
 python3 <support>/kory_head_review.py --report "$SHA" reviews.json comments.json commit.json
 ```
 
-A failed `gh api` is an unreadable read, even when it wrote a first page. Pass
+No output from the head comparison means the head moved or was not readable. Start the
+waiter again. A failed `gh api` is an unreadable read, even when it wrote a first page. Pass
 `--incomplete` to look at what arrived. A Blocker there counts. Nothing there proves the
 review clean. The first line is:
 

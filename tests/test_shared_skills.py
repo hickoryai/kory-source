@@ -518,6 +518,14 @@ def test_a_merged_pull_request_ends_the_wait(shell, ship):
     assert ship.wait(shell) == "FEEDBACK merged pr=7"
 
 
+def test_a_closed_pull_request_never_completes(shell, ship):
+    ship.state["reviews"] = [ship.review()]
+    closed = f"CLOSED {ship.head} false"
+    for heads in ([closed], [f"OPEN {ship.head} false", closed]):
+        ship.state["heads"] = heads
+        assert ship.wait(shell) == "FEEDBACK closed pr=7"
+
+
 def test_a_clean_gate_review_and_green_ci_complete_the_wait(shell, ship):
     ship.state["reviews"] = [ship.review()]
     for args in (("7",), ("--ship", "7")):
@@ -598,6 +606,16 @@ def test_a_push_during_the_poll_discards_it(shell, ship):
     assert ship.wait(shell).startswith("FEEDBACK sha-changed ")
 
 
+def test_a_push_between_polls_is_reported(shell, ship):
+    ship.state["checks"] = [{"bucket": "pending"}]
+    first, second = f"OPEN {ship.head} false", f"OPEN {'3' * 40} false"
+    changed = f"FEEDBACK sha-changed old={ship.head[:9]} new=333333333 "
+    # The second case has one unreadable poll between the two heads.
+    for heads, polls in (([first, first, second], 2), ([first, first, "", second], 3)):
+        ship.state["heads"] = heads
+        assert ship.wait(shell, polls=polls).startswith(changed)
+
+
 @pytest.mark.parametrize(
     ("change", "what"),
     [
@@ -649,6 +667,13 @@ def test_the_head_clock_holds_the_missing_review_note(shell, ship):
     assert ship.wait(shell).startswith("FEEDBACK none ")
 
 
+def test_the_wait_examples_leave_the_waiver_out():
+    """finalize-pr links to this page, and only an authorized ship may pass --ship."""
+    page = (SHIP / "references/ci-wait.md").read_text()
+    assert '- `args`: `["<pr>"]`' in page
+    assert "\n.claude/skills/ship-pr/scripts/wait-for-pr-feedback.sh <pr>\n" in page
+
+
 # --- review-pr ----------------------------------------------------------------
 
 
@@ -681,6 +706,8 @@ def test_the_author_pass_is_recorded_for_this_commit_only(laptop):
         section.replace("Role: self-review", "Role: gate"),
         section.replace("🤖 ", ""),
         section + section,
+        section.split("No findings.")[0] + section,
+        section + section.split("\n---\n")[0],
     ):
         assert _record(laptop.repo, bad).returncode == 1
         assert not record.exists()

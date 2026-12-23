@@ -7,7 +7,8 @@ reports a finding. Start it again while the verdict says `budget exhausted`.
 ## Start it
 
 Run it from the repository checkout. Arguments: `<pr>`, or `<pr> <ack>` after you
-read an event. A ship puts `--ship` first, which allows the confirmed-outage waiver.
+read an event. The examples below show the plain wait. Only an authorized ship puts
+`--ship` before `<pr>`, which allows the confirmed-outage waiver.
 
 ### Kory Code or the kory CLI
 
@@ -15,7 +16,7 @@ Use the router's `background_start`, not the client's own background shell:
 
 - `command`: `<ship-pr>/scripts/wait-for-pr-feedback.sh`, a program and not a shell
   string
-- `args`: `["--ship", "<pr>"]`
+- `args`: `["<pr>"]`
 - `cwd`: the checkout
 - `wake_on_exit`: leave it out. The default resumes you.
 
@@ -28,7 +29,7 @@ Claude Code has no `background_start`. Use the Bash tool with
 script path itself:
 
 ```
-.claude/skills/ship-pr/scripts/wait-for-pr-feedback.sh --ship <pr>
+.claude/skills/ship-pr/scripts/wait-for-pr-feedback.sh <pr>
 ```
 
 - Do not put `bash` in front. A repository hook that checks PR comments can then read
@@ -58,8 +59,9 @@ says why on stderr. `complete` does not mean "no findings".
 | `FEEDBACK outage-draft …` | A confirmed outage on a draft | Mark it ready and start with `--ship` again |
 | `FEEDBACK waiting-for-kory …` | CI passed. 30 minutes after the head commit there is still no gate review | Post one comment for that head, then start again. Do not merge |
 | `FEEDBACK none … budget exhausted` | Nothing to act on yet | Start again with the same ack |
-| `FEEDBACK sha-changed …` | The head moved during the poll | Read the new head, then start again |
+| `FEEDBACK sha-changed …` | The head moved during a poll or since the last one | Read the new head, then start again |
 | `FEEDBACK merged …` | The PR merged | Stop |
+| `FEEDBACK closed …` | The PR was closed without a merge | Stop and report it. Do not reopen it |
 | `FEEDBACK error probe-broken …` | The same read failed three polls in a row | Read it the way the line says. It is not "zero findings". Do not ship |
 | `FEEDBACK error outage-comment-failed …` | The record of the skipped review was not posted | Start again before you merge |
 | `FEEDBACK error bad-since …` | The ack is not a UTC time | Pass the verdict's `ack=` as it was |

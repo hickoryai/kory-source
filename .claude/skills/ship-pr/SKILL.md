@@ -132,6 +132,7 @@ something to read.
 | `waiting-for-kory` | Post one comment for that head. Start the waiter again. |
 | `outage-draft` | Mark the PR ready. Start the waiter again. |
 | `sha-changed` | Read the new head, then start again. |
+| `closed` | Stop and report it. Do not reopen the PR. |
 | `none` | Start the waiter again. |
 | `complete` | Apply step 4. |
 

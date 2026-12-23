@@ -130,6 +130,14 @@ required_ci() {
   esac
 }
 
+# $1: a pr_head answer. A merged or closed PR has nothing left to wait for.
+stop_if_ended() {
+  case "$1" in
+    MERGED\ *) echo "FEEDBACK merged pr=$PR"; exit 0 ;;
+    CLOSED\ *) echo "FEEDBACK closed pr=$PR"; exit 0 ;;
+  esac
+}
+
 sha_changed() {
   echo "FEEDBACK sha-changed old=${1:0:9} new=${2:0:9} — re-baseline, then wait again"
   exit 0
@@ -157,18 +165,17 @@ polls=0
 while :; do
   polls=$((polls + 1))
   before="$(pr_head)"
-  case "$before" in MERGED\ *) echo "FEEDBACK merged pr=$PR"; exit 0 ;; esac
+  stop_if_ended "$before"
   now_full="$(printf '%s' "$before" | cut -d' ' -f2)"
   draft="${before##* }"
 
   head_ok=0 ci="" commit_rc=1 pull_rc=1 reviews_rc=1
   confirmed_outage=0
   if [ -n "$now_full" ]; then
+    # `full` keeps the last readable head, so a push between polls shows here.
+    [ -z "$full" ] || [ "$now_full" = "$full" ] || sha_changed "$full" "$now_full"
     full="$now_full"
-    if [ -n "$outage_head" ]; then
-      [ "$outage_head" = "$full" ] || sha_changed "$outage_head" "$full"
-      confirmed_outage=1
-    fi
+    [ -z "$outage_head" ] || confirmed_outage=1
     ci="$(required_ci)"
     commit_rc=0 pull_rc=0 reviews_rc=0
     gh api "repos/$REPO/commits/$full" >"$reads/commit" 2>/dev/null || commit_rc=$?
@@ -178,7 +185,7 @@ while :; do
     # Discard the poll. An empty re-read cannot prove the head is unchanged, so
     # it is a miss, not a push.
     after="$(pr_head)"
-    case "$after" in MERGED\ *) echo "FEEDBACK merged pr=$PR"; exit 0 ;; esac
+    stop_if_ended "$after"
     after_full="$(printf '%s' "$after" | cut -d' ' -f2)"
     if [ -n "$after_full" ]; then
       [ "$after_full" = "$full" ] || sha_changed "$full" "$after_full"
