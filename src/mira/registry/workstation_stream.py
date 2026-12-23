@@ -27,8 +27,9 @@ is accepted, the server sends JSON frames:
   "pong"}`` and ``{"type": "error", "error", "request_id"?}`` in answer to a
   client frame.
 
-The client sends ``{"type": "checkin", "repositories"?, "capacity"?}`` at once
-and then every ``checkin_interval_seconds``; ``{"type": "claim",
+The client sends ``{"type": "checkin", "repositories"?, "capacity"?,
+"headroom"?}`` at once and then every ``checkin_interval_seconds``
+(``headroom`` is in ``docs/worker-pool-headroom.md``); ``{"type": "claim",
 "request_id"}`` before it starts a session; ``{"type": "outcome",
 "request_id", "outcome": "started" | "partial" | "failed", "session_id"?,
 "code"?, "reason"?}`` afterwards; and may send ``{"type": "ping"}``.

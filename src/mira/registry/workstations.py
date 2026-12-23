@@ -46,6 +46,7 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from mira.registry import workstation_pool
 from mira.registry.model import Actor, Forbidden, RegistryError
 
 if TYPE_CHECKING:
@@ -570,7 +571,11 @@ class Workstations:
         return row
 
     def checkin(self, workstation_id: str, connection_id: str, frame: dict) -> dict:
-        """One check-in. Stamps this server's clock; replaces what the frame carries."""
+        """One check-in. Stamps this server's clock; replaces what the frame carries.
+
+        A ``headroom`` report that does not validate is refused in the reply,
+        and the last good one is kept. The check-in still counts.
+        """
         changes: dict[str, Any] = {}
         if "repositories" in frame:
             changes["repositories_json"] = json.dumps(
@@ -578,6 +583,14 @@ class Workstations:
             )
         if "capacity" in frame:
             changes["capacity_free"], changes["capacity_total"] = parse_capacity(frame["capacity"])
+        report: dict | None = None
+        reply: dict[str, Any] = {}
+        if "headroom" in frame:
+            try:
+                report = workstation_pool.parse_report(frame["headroom"])
+                reply["headroom"] = {"accepted": True}
+            except workstation_pool.ReportRefused as exc:
+                reply["headroom"] = {"accepted": False, "error": str(exc)}
         with self.net._locked():
             row = self._current(workstation_id, connection_id)
             now = self.clock()
@@ -587,7 +600,10 @@ class Workstations:
                 "WHERE id = ? AND connection_id = ?",
                 (*changes.values(), workstation_id, connection_id),
             )
+            if report is not None:
+                workstation_pool.store_report(self, workstation_id, report, now)
         return {
+            **reply,
             "association": self.association(row, now),
             "checkin_interval_seconds": CHECKIN_INTERVAL_SECONDS,
             "inactive_after_seconds": INACTIVE_AFTER_SECONDS,
@@ -686,9 +702,11 @@ class Workstations:
 
         ``viewer`` is a signed-in dashboard username. What a workstation
         advertises (repositories, capacity) is shown only to someone who may
-        start a session on it.
+        start a session on it. ``can_manage`` says who may open its accounts
+        and reserve (``workstation_pool.py``); neither is in this list.
         """
         self.expire_stale()
+        dedicated = workstation_pool.dedicated_workstations()
         members = self.net.members()
         now = self.clock()
         items = []
@@ -712,6 +730,8 @@ class Workstations:
                     "start_blocked": "" if may and connected else "offline" if may else "not_owner",
                     "repositories": json.loads(row["repositories_json"]) if may else [],
                     "capacity": {"free": free, "total": total} if may and free >= 0 else None,
+                    "can_manage": may,
+                    "dedicated": row["id"] in dedicated,
                 }
             )
         return items

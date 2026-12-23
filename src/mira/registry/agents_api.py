@@ -7,6 +7,8 @@ composer goes through the same recipient policy as an MCP send.
 The directory also lists every registered workstation. Starting a session on
 one needs the signed-in person to be its owner or a dashboard administrator;
 the right to message an agent gives no right to start one (``workstations.py``).
+The same two may read a workstation's account headroom and set its personal
+reserve (``workstation_pool.py``).
 
 Every member reads and edits only their own communication preferences. Only a
 dashboard administrator can change the organization override, and the
@@ -18,8 +20,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
+from mira.registry import workstation_pool
 from mira.registry.agent_network import MAX_BODY, MODES, get_network
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.workstations import StartRefused
@@ -52,6 +55,10 @@ class PersonalBody(BaseModel):
 
 class OrganizationBody(BaseModel):
     allow_all: bool
+
+
+class ReserveBody(BaseModel):
+    percent: StrictInt
 
 
 class TicketExecutionBody(BaseModel):
@@ -139,6 +146,33 @@ def ticket_execution(workstation_id: str, body: TicketExecutionBody, request: Re
         user.username,
         is_admin=bool(user.is_admin),
         enabled=body.enabled,
+    )
+
+
+@router.get("/workstations/{workstation_id}/pool")
+def workstation_accounts(workstation_id: str, request: Request) -> dict:
+    """A workstation's reserve and last headroom report. Owner or administrator only."""
+    user = _user(request)
+    return _call(
+        workstation_pool.pool,
+        get_network().workstations,
+        user.username,
+        is_admin=bool(user.is_admin),
+        workstation_id=workstation_id,
+    )
+
+
+@router.put("/workstations/{workstation_id}/reserve")
+def set_workstation_reserve(workstation_id: str, body: ReserveBody, request: Request) -> dict:
+    """Set the personal reserve. Owner or administrator only."""
+    user = _user(request)
+    return _call(
+        workstation_pool.set_reserve,
+        get_network().workstations,
+        user.username,
+        is_admin=bool(user.is_admin),
+        workstation_id=workstation_id,
+        percent=body.percent,
     )
 
 

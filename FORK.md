@@ -842,6 +842,22 @@ migration, and dashboard pages. No upstream file is edited.
 Every new field is optional: a client that sends none of them registers and
 is listed as before.
 
+### Account headroom and personal reserve (HAI-16421)
+
+An optional account report on the check-in and a personal reserve, shown to the
+owner and administrators. The contract is in `docs/worker-pool-headroom.md`. No
+upstream file is edited.
+
+- `src/mira/registry/workstation_pool.py` (new): report validation, storage,
+  the reserve and who may read them;
+- `src/mira/registry/migrations/035_workstation_pools.sql` (new): one additive
+  table;
+- `src/mira/registry/workstations.py`, `workstation_stream.py` and
+  `agents_api.py`: the check-in field, two directory flags and two routes;
+- `ui/mira/src/pages/agents-pool.tsx` (new), `agents.tsx`, `agents-model.ts` and
+  `ui/mira/src/lib/api/agents.ts`;
+- `tests/test_workstation_pool.py` (new) and `ui/mira/src/pages/agents.test.tsx`.
+
 ## Decision wording privacy (HAI-15390)
 
 A decision's hand-typed wording reaches only the person who typed it. Each
