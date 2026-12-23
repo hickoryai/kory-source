@@ -9,7 +9,7 @@ function SignOut() {
   return user ? <button onClick={() => void logout()}>Sign out</button> : <p>signed out</p>
 }
 
-function serve(logout: unknown) {
+function serve(logout: unknown, logoutStatus = 200) {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string) => {
@@ -18,7 +18,8 @@ function serve(logout: unknown) {
         : url.endsWith("/api/auth/config")
           ? { provider: "iap", configured: true }
           : logout
-      return new Response(JSON.stringify(body), { status: 200 })
+      const status = url.endsWith("/api/auth/logout") ? logoutStatus : 200
+      return new Response(JSON.stringify(body), { status })
     }),
   )
 }
@@ -43,7 +44,18 @@ it("signs out of IAP through IAP's own sign-out URL", async () => {
   )
 })
 
-it.each(["//other.example.com/", "https://other.example.com/", "/\\other.example.com"])(
+it("signs out, rather than renewing the session, when IAP's session has expired", async () => {
+  const reload = vi.spyOn(navigation, "reload").mockImplementation(() => {})
+  serve({}, 401)
+  render(<AuthProvider><SignOut /></AuthProvider>)
+  fireEvent.click(await screen.findByText("Sign out"))
+  await waitFor(() =>
+    expect(navigation.assign).toHaveBeenCalledWith("/?gcp-iap-mode=CLEAR_LOGIN_COOKIE"),
+  )
+  expect(reload).not.toHaveBeenCalled()
+})
+
+it.each(["/\t/other.example.com", "/\n/other.example.com", "//other.example.com/", "https://other.example.com/", "/\\other.example.com"])(
   "never follows a sign-out redirect off this site: %s",
   async (redirect) => {
     serve({ ok: true, redirect })

@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { apiFetch, fetchJson, loadAuthConfig, navigation, postJson, resetAuthConfig } from "./http"
+import {
+  apiFetch,
+  fetchJson,
+  leaveForIapSignOut,
+  loadAuthConfig,
+  navigation,
+  postJson,
+  resetAuthConfig,
+} from "./http"
 import { reposApi } from "./repos"
 import type { RepoListItem } from "./types"
 
@@ -53,10 +61,39 @@ describe("apiFetch", () => {
     expect(calls.filter((call) => call.url.endsWith("/api/write"))).toHaveLength(1)
   })
 
+  it("reloads once for a burst of 401s and never cancels it with the sign-in page", async () => {
+    serve(IAP, { status: 401 })
+    await Promise.allSettled([fetchJson("/api/a"), fetchJson("/api/b"), postJson("/api/c", {})])
+    await settle()
+    await expect(fetchJson("/api/late")).rejects.toThrow()
+    await settle()
+    expect(navigation.reload).toHaveBeenCalledTimes(1)
+    expect(navigation.assign).not.toHaveBeenCalled()
+  })
+
+  it("does not interrupt sign-out with a reload", async () => {
+    serve(IAP, { status: 401 })
+    leaveForIapSignOut()
+    await expect(fetchJson("/api/poll")).rejects.toThrow()
+    await settle()
+    expect(navigation.reload).not.toHaveBeenCalled()
+    expect(navigation.assign).toHaveBeenCalledTimes(1)
+  })
+
+  it("handles expiry again after the back button restores the page", async () => {
+    serve(IAP, { status: 401 })
+    leaveForIapSignOut()
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }))
+    await expect(fetchJson("/api/a")).rejects.toThrow()
+    await settle()
+    expect(navigation.reload).toHaveBeenCalledTimes(1)
+  })
+
   it("stops reloading and shows the sign-in page if the 401 persists", async () => {
     serve(IAP, { status: 401 })
     await expect(fetchJson("/api/a")).rejects.toThrow()
     await settle()
+    resetAuthConfig() // the reloaded page
     await expect(fetchJson("/api/b")).rejects.toThrow()
     await settle()
     expect(navigation.reload).toHaveBeenCalledTimes(1)

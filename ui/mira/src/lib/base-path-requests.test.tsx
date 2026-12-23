@@ -99,7 +99,7 @@ describe("requests under a base path", () => {
   })
 
   it("reloads for IAP expiry without replaying a prefixed write", async () => {
-    const { fetchJson, navigation, postJson } = await import("@/lib/api/http")
+    const { fetchJson, navigation, postJson, resetAuthConfig } = await import("@/lib/api/http")
     const reload = vi.spyOn(navigation, "reload").mockImplementation(() => {})
     const assign = vi.spyOn(navigation, "assign").mockImplementation(() => {})
     const fetch = vi.fn(async (_url: string) => new Response("expired", { status: 401 }))
@@ -109,6 +109,7 @@ describe("requests under a base path", () => {
     await waitFor(() => expect(reload).toHaveBeenCalledTimes(1))
     expect(fetch.mock.calls.filter(([path]) => path === "/source/api/write")).toHaveLength(1)
 
+    resetAuthConfig() // the reloaded page
     await expect(fetchJson("/api/repos")).rejects.toThrow()
     await waitFor(() => expect(assign).toHaveBeenCalledWith("/source/login"))
     expect(reload).toHaveBeenCalledTimes(1)

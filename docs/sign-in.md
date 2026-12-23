@@ -127,12 +127,13 @@ a redirect: it sends `X-Requested-With: XMLHttpRequest` on its requests. On
 that `401` it reloads the current page once, which takes the browser through
 IAP's sign-in and back. The failed request is not sent again. If requests still
 fail within a minute, the dashboard stops reloading and says the sign-in could
-not be confirmed.
+not be confirmed. "Try again" there ends this site's IAP session, so the person
+can choose another Google account.
 
 Sign out sends the browser to `/?gcp-iap-mode=CLEAR_LOGIN_COOKIE` under the
 configured base path. That ends only this site's IAP session; the Google
 account and other sites stay signed in, and Google shows its account picker
-on the next visit.
+on the next visit. It does the same when the IAP session has already expired.
 
 Health checks, MCP, webhooks, review API tokens and the auto-review worker
 keep their own authentication. If IAP fronts those paths too, configure IAP so

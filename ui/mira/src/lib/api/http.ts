@@ -39,15 +39,33 @@ export function loadAuthConfig(): Promise<AuthConfig> {
   return authConfig.catch(() => UNAVAILABLE)
 }
 
-/** Forget the cached settings. For tests. */
+/** Start over as a newly loaded page does. For tests. */
 export function resetAuthConfig(): void {
   authConfig = null
+  leavingForIap = false
 }
 
 /** Page navigation, kept in one object so tests can observe it. */
 export const navigation = {
   reload: () => window.location.reload(),
   assign: (url: string) => window.location.assign(url),
+}
+
+/** IAP's sign-out: it ends this site's IAP session and shows the account picker. */
+export const IAP_SIGN_OUT = withBase("/?gcp-iap-mode=CLEAR_LOGIN_COOKIE")
+
+// Set once this page is on its way through IAP. Requests that fail with 401
+// after that must not start another navigation, which would cancel the first.
+let leavingForIap = false
+// The browser's back button can restore this page with its state intact.
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) leavingForIap = false
+})
+
+/** Leave for IAP's sign-out. A 401 that arrives meanwhile cannot interrupt it. */
+export function leaveForIapSignOut(url: string = IAP_SIGN_OUT): void {
+  leavingForIap = true
+  navigation.assign(url)
 }
 
 const IAP_RELOAD_KEY = "kory.iap-reload"
@@ -64,12 +82,14 @@ export function reloadForIap(): boolean {
   const last = Number(window.sessionStorage.getItem(IAP_RELOAD_KEY))
   if (last > 0 && Date.now() - last < IAP_RELOAD_WINDOW_MS) return false
   window.sessionStorage.setItem(IAP_RELOAD_KEY, String(Date.now()))
+  leavingForIap = true
   navigation.reload()
   return true
 }
 
 async function unauthorized(toLogin: boolean): Promise<void> {
   const { provider } = await loadAuthConfig()
+  if (leavingForIap) return
   if (provider === "iap" && reloadForIap()) return
   const loginPath = withBase("/login")
   if ((toLogin || provider === "iap") && window.location.pathname !== loginPath) {
@@ -81,17 +101,18 @@ async function unauthorized(toLogin: boolean): Promise<void> {
  * Every dashboard API request goes through here. `X-Requested-With` makes
  * Identity-Aware Proxy answer an expired session with 401 instead of a
  * redirect to Google that `fetch` cannot follow. A 401 behind IAP reloads the
- * page once; `toLogin` also sends other providers to the sign-in page.
+ * page once; `toLogin` also sends other providers to the sign-in page. With
+ * `handle401: false` the caller deals with a 401 itself.
  */
 export async function apiFetch(
   path: string,
   init: RequestInit = {},
-  { toLogin = false }: { toLogin?: boolean } = {},
+  { toLogin = false, handle401 = true }: { toLogin?: boolean; handle401?: boolean } = {},
 ): Promise<Response> {
   const headers = new Headers(init.headers)
   headers.set("X-Requested-With", "XMLHttpRequest")
   const res = await fetch(`${API_BASE}${path}`, { ...init, headers, credentials: "include" })
-  if (res.status === 401) void unauthorized(toLogin)
+  if (res.status === 401 && handle401) void unauthorized(toLogin)
   return res
 }
 

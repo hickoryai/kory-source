@@ -9,7 +9,7 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
-import { loadAuthConfig, type AuthConfig } from "@/lib/api/http"
+import { leaveForIapSignOut, loadAuthConfig, type AuthConfig } from "@/lib/api/http"
 import { useAuth } from "@/lib/auth"
 import { withBase } from "@/lib/base-path"
 import {
@@ -121,12 +121,13 @@ export function LoginPage() {
           ) : config.provider === "iap" ? (
             // Identity-Aware Proxy signs people in before they reach this
             // page, so there is no second sign-in here. Reaching it means the
-            // proxy's sign-in did not arrive; a fresh visit goes through IAP.
+            // proxy's sign-in did not arrive or its account was refused. IAP's
+            // sign-out lets the person choose an account again.
             <div className="space-y-4 text-center">
               <p role="alert" className="text-sm text-muted-foreground">
                 Your Google sign-in could not be confirmed.
               </p>
-              <Button className="w-full" onClick={() => window.location.assign(withBase("/"))}>
+              <Button className="w-full" onClick={() => leaveForIapSignOut()}>
                 Try again
               </Button>
             </div>

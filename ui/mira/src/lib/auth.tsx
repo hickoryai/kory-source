@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react"
 
-import { apiFetch, loadAuthConfig, navigation, type AuthConfig } from "@/lib/api/http"
+import { apiFetch, leaveForIapSignOut, loadAuthConfig, type AuthConfig } from "@/lib/api/http"
 
 export interface AuthUser {
   id: number
@@ -37,6 +37,16 @@ function errorMessage(data: unknown): string {
     if (typeof detail === "string" && detail) return detail
   }
   return "Login failed"
+}
+
+// Compare the parsed origin, because the URL parser drops tabs and newlines
+// and so reads "/<tab>/host" as another site.
+function isSameSite(url: string): boolean {
+  try {
+    return new URL(url, window.location.href).origin === window.location.origin
+  } catch {
+    return false
+  }
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -83,13 +93,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   const logout = async () => {
-    const res = await apiFetch("/api/auth/logout", { method: "POST" })
+    const res = await apiFetch("/api/auth/logout", { method: "POST" }, { handle401: false })
+    // An expired IAP session cannot reach the server. Reloading would renew it
+    // and sign the person back in, so go straight to IAP's sign-out.
+    if (res.status === 401 && (await loadAuthConfig()).provider === "iap") {
+      leaveForIapSignOut()
+      return
+    }
     const data: unknown = await res.json().catch(() => null)
     const redirect = (data as { redirect?: unknown } | null)?.redirect
     // Behind IAP only IAP can end the session: it clears this site's IAP
     // sign-in and shows Google's account picker on the next visit.
-    if (typeof redirect === "string" && /^\/(?![/\\])/.test(redirect)) {
-      navigation.assign(redirect)
+    if (typeof redirect === "string" && isSameSite(redirect)) {
+      leaveForIapSignOut(redirect)
       return
     }
     setUser(null)
