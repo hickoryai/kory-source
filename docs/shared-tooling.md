@@ -18,6 +18,7 @@ Commit the result. The script
   other file;
 - in settings files and `AGENTS.md`, changes only the Kory Source entries and
   the one marked section;
+- leaves a repository's own Kory Source server entry as it is;
 - changes nothing on a second run;
 - writes nothing at all if a settings file is not valid JSON, a path is ignored
   by git, a folder link leads out of the repository, or the repository has its
@@ -39,6 +40,9 @@ be listed, and it must hold nothing about one organization.
 | `.codex/hooks.json` | Codex |
 | `.agents/hooks.json` | Antigravity (`agy`) |
 | `.agents/plugins/kory-source/` | the kory CLI |
+| `.mcp.json`, the `kory` server | Claude Code, Grok and the kory CLI |
+| `.codex/config.toml`, one marked block | Codex |
+| `.agents/plugins/kory-source/mcp_config.json` | Antigravity (`agy`) |
 | `AGENTS.md`, one marked section | every client |
 | `.claude/skills/<name>/` | Claude Code, and Grok through its Claude Code support |
 | `.agents/skills/<name>`, a link to the folder above | Codex, Antigravity and the kory CLI |
@@ -72,6 +76,51 @@ the Kory Code install, and there is no fallback.
 **Review outage.** Set `KORY_SOURCE_URL` to the address of your Kory Source
 service to let `ship-pr` confirm that it is down. Without it, a missing review
 always holds the merge.
+
+## MCP server entry
+
+Each client gets a server named `kory`, so an agent can reach `put_decision` and
+the other tools. The entries hold the server's address and no token or header:
+each person signs in once per client. The originals are `.mcp.json`,
+`.codex/config.toml` and `.agents/plugins/kory-source/mcp_config.json` here. An
+organization that runs its own Kory Source changes the address in those three
+files. A test allows that one address there and no other organization text.
+
+An existing server stays exactly as it is. If `.mcp.json` or
+`.codex/config.toml` already has a server named `kory`, or any server at the
+same address, the script adds nothing to that file, and the guard does not
+protect the entry. The session-start report tells a client when its file has no
+entry.
+
+In `.codex/config.toml`, a key below the end marker still belongs to the marked
+table, because the markers are only comments. The guard refuses an edit that
+changes the server from outside the block. If the file already has one, the
+installer writes nothing and the session-start report says what to delete.
+
+**The address must be exactly the gateway address that the kory router
+trusts**, which is `gateway_url` under `agent_networks` in its configuration.
+The router joins its agent network from a checkout that has no `.mcp.json`. Once
+that file exists, it joins only if the file has a server with the network's name
+(here `kory`) at that exact address. Measured with kory 1.55.0:
+
+| `.mcp.json` in the checkout | Joins the agent network |
+|---|---|
+| no file | yes |
+| `kory` at the gateway address | yes |
+| `kory` at another address | no |
+| `kory` with a variable that is not set and has no default | no |
+| only a server with another name | no |
+
+| Client | Asks before it uses the entry |
+|---|---|
+| Claude Code 2.1.354 | yes, the person approves the server |
+| Grok 1.0.116 | yes, the person trusts the folder |
+| Codex 0.179.0 | yes, the person trusts the project |
+| kory CLI 1.55.0 | no |
+| Antigravity (`agy`) 1.5.28 | not known |
+
+For `agy`, its plugin validator accepts the entry, but nobody has confirmed that
+a live session loads it.
 
 ## Saved-rule check
 
@@ -124,7 +173,8 @@ It does not catch
   the path, such as `xargs rm` with names from a pipe.
 
 When a session starts, the hook compares the installed files with
-`installed.json` and reports any that are missing or differ. It makes no network
+`installed.json` and reports any that are missing or differ, including the MCP
+server entry. It makes no network
 call, so it cannot tell that Kory Source has a newer version.
 
 ## Trust

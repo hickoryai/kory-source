@@ -125,6 +125,7 @@ above.
 
 New fork-owned files, with no upstream source edited: `.agents/`,
 `.claude/settings.json`, `.claude/skills/`, `.codex/hooks.json`,
+`.codex/config.toml`, `.mcp.json`,
 `scripts/install_shared_tooling.py`, `docs/shared-tooling.md`,
 `tests/test_shared_tooling.py`, `tests/test_shared_skills.py` and the marked
 section of `AGENTS.md`. `.gitignore` lets `.claude/settings.json` and
