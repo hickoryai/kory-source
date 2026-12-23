@@ -91,7 +91,59 @@ export interface Workstation {
   // Empty unless the viewer may start a session on it.
   repositories: WorkstationRepository[]
   capacity: { free: number; total: number } | null
+  // Whether the viewer may open its accounts and personal reserve.
+  can_manage: boolean
+  // A dedicated pool has no personal reserve.
+  dedicated: boolean
   ticket_execution?: TicketExecution
+}
+
+export type ReserveKind = "session" | "weekly"
+
+export interface PoolWindow {
+  id: string
+  label: string
+  percent: number
+  window_minutes: number | null
+  resets_at: number | null
+  scope: string | null
+  // Which reserve holds part of this window back; null for a spend meter.
+  reserve_kind: ReserveKind | null
+}
+
+export interface PoolAccount {
+  provider: string
+  id: string
+  label: string
+  plan: string
+  signed_in: boolean
+  models: string[]
+  reserve: Record<ReserveKind, number>
+  windows: PoolWindow[]
+}
+
+export interface PoolTotal {
+  percent: number
+  estimated: boolean
+}
+
+// The last headroom report a workstation sent, and its owner's reserve. Only
+// the owner and administrators can read it.
+export interface WorkstationPool {
+  workstation_id: string
+  dedicated: boolean
+  // null on a dedicated pool.
+  reserve_percent: number | null
+  report: {
+    version: number
+    // The workstation's clock when it read the numbers.
+    read_at: number
+    // The server's clock when the report arrived.
+    received_at: number
+    overall: { session: PoolTotal | null; week: PoolTotal | null }
+    accounts: PoolAccount[]
+  } | null
+  now: number
 }
 
 export type StartStatus =
@@ -229,6 +281,15 @@ export const agentsApi = {
     putJson<TicketExecution>(
       `/api/registry/workstations/${encodeURIComponent(workstationId)}/ticket-execution`,
       body
+    ),
+  getWorkstationPool: (workstationId: string) =>
+    fetchJson<WorkstationPool>(
+      `/api/registry/workstations/${encodeURIComponent(workstationId)}/pool`
+    ),
+  setWorkstationReserve: (workstationId: string, percent: number) =>
+    putJson<WorkstationPool>(
+      `/api/registry/workstations/${encodeURIComponent(workstationId)}/reserve`,
+      { percent }
     ),
   getAgentSettings: () =>
     fetchJson<AgentSettings>("/api/registry/agent-settings"),

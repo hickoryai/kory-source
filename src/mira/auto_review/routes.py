@@ -143,6 +143,11 @@ class PollBody(BaseModel):
     import_capacity: int = Field(default=0, ge=0, le=1)
     # False renews this worker's claims and takes no new call.
     claim: bool = True
+    # False when the worker's machine is full. It is then offered only work that
+    # starts no review process: conversation closes, the next turns of the
+    # conversations it lists, standalone calls and imports.
+    new_reviews: bool = True
+    conversations: list[str] = []
 
 
 @router.post("/work")
@@ -150,7 +155,8 @@ async def poll_work(request: Request) -> Response:
     """The seat worker's next relay body, or 204 when there is nothing to run.
 
     The worker sends its in-flight work ids in the body. The list has no
-    length cap, because review calls have no concurrency cap.
+    length cap, because the service does not cap a worker's calls. A worker
+    with its own limit says when it is full.
     """
     if not getattr(request.state, "auto_review_worker", False):
         return _error(401, "worker_token_required", "The seat worker token is required.")
@@ -158,7 +164,10 @@ async def poll_work(request: Request) -> Response:
         body = PollBody.model_validate(await request.json())
     except (ValidationError, ValueError):
         return _error(
-            422, "invalid_request", "Body must be {exclude: [...], import_capacity, claim}."
+            422,
+            "invalid_request",
+            "Body must be {exclude: [...], import_capacity, claim, new_reviews, "
+            "conversations: [...]}.",
         )
     return await asyncio.to_thread(_poll_work, body, worker_id(request))
 
@@ -168,7 +177,8 @@ def _poll_work(body: PollBody, worker: str) -> Response:
     if not body.claim:
         _store().claim_work(worker, exclude, claim=False)
         return Response(status_code=204)
-    return _next_work(exclude, body.import_capacity, worker)
+    held = None if body.new_reviews else tuple(body.conversations)
+    return _next_work(exclude, body.import_capacity, worker, held)
 
 
 @router.get("/work")
@@ -183,12 +193,20 @@ def poll_work_query(
     return _next_work(tuple(exclude or ()), import_capacity, worker_id(request))
 
 
-def _next_work(exclude: tuple[str, ...], import_capacity: int, worker: str = "") -> Response:
+def _next_work(
+    exclude: tuple[str, ...],
+    import_capacity: int,
+    worker: str = "",
+    held: tuple[str, ...] | None = None,
+) -> Response:
     # Review work this worker is not already running still comes first.
     # In-flight review rows stay pending until answered, so the worker's own
     # ids are excluded. The claim keeps a call another worker took out of
     # this answer, and renews this worker's claims on the excluded ids.
-    work = _store().claim_work(worker, exclude)
+    if held is None:
+        work = _store().claim_work(worker, exclude)
+    else:
+        work = _store().claim_work(worker, exclude, only_conversations=held)
     if work is None and import_capacity:
         # Workers that omit import_capacity never receive an import envelope.
         imports = _import_store()

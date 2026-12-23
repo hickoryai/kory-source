@@ -3,7 +3,13 @@
 
 import { createContext } from "react"
 
-import type { AgentSession, StartRequest, Workstation } from "@/lib/api/agents"
+import type {
+  AgentSession,
+  PoolWindow,
+  StartRequest,
+  Workstation,
+  WorkstationPool,
+} from "@/lib/api/agents"
 
 export const ALL = "__all__"
 export const UNKNOWN_OWNER = "unknown"
@@ -99,6 +105,17 @@ export function groupOwnerValues(group: Group): Set<string> {
   return values
 }
 
+export type StatusFilter = "online" | "inactive" | typeof ALL
+
+/**
+ * A registered workstation follows its status badge, even while an inactive one
+ * still has live sessions. Unverified groups exist only while their sessions
+ * are live, so they count as online.
+ */
+export function matchesStatus(group: Group, status: StatusFilter): boolean {
+  return status === ALL || (group.workstation?.status ?? "online") === status
+}
+
 export function ago(seconds: number): string {
   const s = Math.max(0, seconds)
   if (s < 90) return `${Math.max(1, Math.round(s))} s ago`
@@ -179,6 +196,47 @@ export const PHASE_LABELS: Record<StartPhase, string> = {
   starting: "Starting…",
   awaiting: "Awaiting confirmation",
   unconfirmed: "Not confirmed",
+}
+
+// ── account headroom ────────────────────────────────────────────────────
+
+/** "in 3 h" for a time ahead of `now`, on the server's clock. */
+export function until(seconds: number): string {
+  if (seconds < 90) return "in a minute"
+  if (seconds < 5400) return `in ${Math.round(seconds / 60)} min`
+  if (seconds < 129600) return `in ${Math.round(seconds / 3600)} h`
+  return `in ${Math.round(seconds / 86400)} d`
+}
+
+/**
+ * The part of an account's window to hatch: the larger of the personal reserve
+ * and the account's own. A spend meter has none.
+ */
+export function windowReserve(
+  window: PoolWindow,
+  accountReserve: Record<"session" | "weekly", number>,
+  personal: number | null
+): number {
+  if (!window.reserve_kind) return 0
+  return Math.max(personal ?? 0, accountReserve[window.reserve_kind])
+}
+
+/** A window that has reset since it was read no longer describes current use. */
+export function windowIsStale(window: PoolWindow, now: number): boolean {
+  return window.resets_at !== null && window.resets_at <= now
+}
+
+/** When the numbers were read, never later than when they arrived. */
+export function readingTime(
+  report: NonNullable<WorkstationPool["report"]>
+): number {
+  return Math.min(report.read_at, report.received_at)
+}
+
+/** A whole number from 0 to 100, or null. */
+export function parseReserve(text: string): number | null {
+  const t = text.trim()
+  return /^\d{1,3}$/.test(t) && Number(t) <= 100 ? Number(t) : null
 }
 
 // ── ticket dispatcher ───────────────────────────────────────────────────
@@ -275,12 +333,19 @@ export interface AgentsPrefs {
   open: Record<string, boolean>
   owner: string
   box: string
+  status: StatusFilter
   // Start requests still in flight, by workstation id, so a reload reconciles
   // the same request instead of losing track of it. Never the message.
   starts: Record<string, string>
 }
 
-const EMPTY_PREFS: AgentsPrefs = { open: {}, owner: ALL, box: ALL, starts: {} }
+const EMPTY_PREFS: AgentsPrefs = {
+  open: {},
+  owner: ALL,
+  box: ALL,
+  status: "online",
+  starts: {},
+}
 
 function record<T>(
   value: unknown,
@@ -302,6 +367,10 @@ function storedPrefs(): AgentsPrefs {
       open: record(saved.open, (v): v is boolean => typeof v === "boolean"),
       owner: typeof saved.owner === "string" ? saved.owner : ALL,
       box: typeof saved.box === "string" ? saved.box : ALL,
+      status:
+        saved.status === "inactive" || saved.status === ALL
+          ? saved.status
+          : "online",
       starts: record(saved.starts, (v): v is string => typeof v === "string"),
     }
   } catch {

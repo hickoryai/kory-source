@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Agents page status filter, accounts and personal reserve.** The page opens on
+  online workstations; choose Inactive or All to see the rest. The gear on a
+  workstation, for its owner and administrators, shows how much of each coding
+  account is used and sets the owner's personal reserve (50% until changed). A
+  workstation reports its accounts in its check-in (migration 035).
+  `KORY_SOURCE_DEDICATED_WORKSTATIONS` names pools that have no reserve. See
+  `docs/worker-pool-headroom.md`.
 - **Agents can see where a review stands.** The read-only MCP tool
   `get_review_status` takes a repository and up to 100 pull requests. It
   returns each one's state, reviewer roles, start time, attempt, reason, next
@@ -25,6 +32,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A seat worker runs only the review calls its machine has memory for.** The
+  worker that uses a relay takes one call for each 2 GiB of memory, and the
+  others wait in the queue. Set `KORY_SOURCE_WORKER_REVIEW_LIMIT` to choose the
+  number. Upgrade the service before its workers: an older service rejects a
+  newer worker's polls. See `docs/review-pipeline.md`.
 - **A search with Jev on ranks the word matches once.** It used to rank them
   again after Jev answered. The answer is the same, except that a decision
   written while Jev is scoring is not ranked until the next search. Each
@@ -38,6 +50,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A new tab opens the current dashboard after a release.** The page shell now
+  carries `Cache-Control: no-cache`, so a browser asks the server before it
+  reuses a saved copy. A tab that is already open still needs a reload.
 - **The judge of a ticket or plan check reads exact wording and can always
   rule.** `check_text_decisions` used to hide some decisions from its judge,
   give it 60 seconds between answers, and end on one malformed answer or a large
@@ -60,6 +75,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   wording hidden from the reader, they now take under 1.5 seconds on a machine
   that is not overloaded. With about half hidden they can still pass two
   seconds. With Jev on, a search also waits for Jev and reads a second time.
+- **A review that loses its kept model session twice now finishes.** When more
+  reviews were live than the relay keeps sessions for, a review could lose its
+  session, reopen it once, and lose it again. It then failed, and its decision
+  check ended as `model_failure`. The first loss still reopens one kept session
+  with the whole transcript. After a second loss, the review sends its whole
+  transcript with each remaining step and opens no more kept sessions. The
+  reply from a lost session is still discarded. Call logs mark those steps
+  `unkept_after_loss`.
 - **A waiting automatic review no longer starts on a commit that is already
   final.** When every posted review of the commit is 5/5, the waiting review is
   skipped with `final_review_posted`, and Activity shows the pull request as
