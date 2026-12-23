@@ -448,7 +448,8 @@ def install(app: Any) -> None:
     ``POST /api/registry/token`` (agent API key, when a keys file is configured),
     ``POST /api/registry/observe-merge`` (repo-scoped registry JWT), and the
     agent receive stream at ``/mcp/agent-stream`` (registry JWT and lease), and the
-    workstation stream at ``/mcp/workstation-stream`` (registry JWT and secret)."""
+    workstation stream at ``/mcp/workstation-stream`` (registry JWT and secret).
+    Also makes browsers revalidate the dashboard's page shell (``shell_cache``)."""
     from fastapi import APIRouter
 
     from mira.registry import jev_settings
@@ -459,6 +460,7 @@ def install(app: Any) -> None:
     from mira.registry.merge_api import router as merge_router
     from mira.registry.process_map_api import router as process_map_router
     from mira.registry.process_map_api import work_router as process_map_work_router
+    from mira.registry.shell_cache import ShellRevalidationMiddleware
     from mira.registry.slack_events import router as slack_events_router
     from mira.registry.ticket_api import router as ticket_router
     from mira.registry.token_api import router as token_router
@@ -478,3 +480,4 @@ def install(app: Any) -> None:
     app.include_router(workstation_stream_router)
     app.include_router(workstation_recovery_router)
     app.include_router(slack_events_router)
+    app.add_middleware(ShellRevalidationMiddleware)

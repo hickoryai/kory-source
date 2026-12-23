@@ -1235,3 +1235,14 @@ An optional `BASE_PATH` lets one image run under a URL prefix such as
   cap moves by exactly those 4 lines, to 35.
 - `src/mira/dashboard/auth.py`: the session cookie takes the prefix as its path.
 - `ui/mira`: the page reads `window.__BASE_PATH__`; the server fills it in.
+
+## Page shell revalidation (HAI-16176)
+
+A browser could reuse a saved page shell after a release and open the previous
+dashboard in a new tab. The shell now carries `Cache-Control: no-cache`. Assets,
+API answers, docs, redirects and errors keep their own headers.
+
+- `src/mira/registry/shell_cache.py` (new): marks a 200 HTML answer from the
+  dashboard's catch-all page route, named by `mira.dashboard.route_timing`.
+- `src/mira/registry/__init__.py`: `install` adds it. No upstream file changes.
+- `tests/test_shell_cache.py` (new): with and without a base path.
