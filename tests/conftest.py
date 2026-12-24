@@ -35,6 +35,12 @@ def _no_host_router_config(tmp_path_factory: pytest.TempPathFactory, monkeypatch
 
 
 @pytest.fixture(autouse=True)
+def _no_host_workstation_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a real workstation token on this machine out of every test."""
+    monkeypatch.delenv("KORY_CODE_ROOT", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_deprecation_warnings() -> None:
     """Let each test see the one-time warning for a deprecated name."""
     from mira import legacy_names

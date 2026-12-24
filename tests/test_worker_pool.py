@@ -14,10 +14,12 @@ from contextlib import closing, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 import mira.auto_review.store as store_module
 from mira.auto_review import runner
+from mira.auto_review import worker as seat_worker
 from mira.auto_review.reviewer_routing import prompt_models
 from mira.auto_review.routes import router as review_router
 from mira.auto_review.store import MAX_INTERRUPTIONS, AutoReviewStore
@@ -1197,3 +1199,190 @@ def test_a_call_a_lost_box_had_keeps_its_deadline(fleet):
     read(fleet.net, dee, 0)
     assert fleet.poll(dee)["work_id"] == work
     assert fleet.store.get_work(work).deadline_at == due
+
+
+# ── the seat worker names its workstation (HAI-16468) ───────────────────
+
+
+@pytest.fixture
+def seat(tmp_path, monkeypatch):
+    """A seat worker with a relay data folder, and what each of its polls sent."""
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
+    monkeypatch.setenv("KORY_SOURCE_URL", "https://source.test")
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", TOKEN)
+    monkeypatch.setenv("KORY_CODE_ROOT", str(tmp_path))
+    monkeypatch.setattr(seat_worker, "POLL_SECONDS", 0)
+    path = tmp_path / "workstation" / "association.json"
+    path.parent.mkdir()
+
+    def save(token="box-token", expires_at=None, raw=None):
+        saved = {"token": token, "expires_at": expires_at or time.time() + 900}
+        path.write_text(json.dumps(saved) if raw is None else raw)
+
+    async def run(steps, *, answer=None, follow=False, **options):
+        """Poll once per step, after running it. Returns every request sent."""
+        steps, sent, done = list(steps), [], asyncio.Event()
+        steps.pop(0)()
+
+        async def handle(request):
+            sent.append(request)
+            if request.url.path != "/api/auto-review/work":
+                return httpx.Response(200, json={"text": "ok", "actual_model": "example"})
+            reply = answer(request) if answer else httpx.Response(204)
+            if steps:
+                steps.pop(0)()
+                return reply
+            done.set()
+            return reply
+
+        transport = httpx.MockTransport(handle)
+        async with httpx.AsyncClient(transport=transport, follow_redirects=follow) as client:
+            task = asyncio.create_task(seat_worker.run_worker(client=client, **options))
+            try:
+                await asyncio.wait_for(done.wait(), 5)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        return sent
+
+    return SimpleNamespace(path=path, save=save, run=run)
+
+
+def nothing():
+    pass
+
+
+def named(requests):
+    return [request.headers.get(ASSOCIATION_HEADER) for request in requests]
+
+
+def warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+
+
+async def test_each_poll_names_the_workstation_with_the_newest_token(seat, caplog):
+    sent = await seat.run([seat.save, nothing, lambda: seat.save("next-token")])
+    assert named(sent)[:3] == ["box-token", "box-token", "next-token"]
+    assert sent[0].headers["Authorization"] == f"Bearer {TOKEN}"
+    assert warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "reason"),
+    [
+        (None, "missing"),
+        ("folder", "cannot be read"),
+        ("{", "malformed"),
+        ("\u00ff", "malformed"),
+        ("[]", "malformed"),
+        ('{"token": "box-token"}', "malformed"),
+        ('{"token": "", "expires_at": 9e12}', "malformed"),
+        ('{"token": 5, "expires_at": 9e12}', "malformed"),
+        ('{"token": "box-token\\n", "expires_at": 9e12}', "malformed"),
+        ('{"token": "box-token\\u00e9", "expires_at": 9e12}', "malformed"),
+        ('{"token": "box-token", "expires_at": "9e12"}', "malformed"),
+        ('{"token": "box-token", "expires_at": true}', "malformed"),
+        ('{"token": "box-token", "expires_at": 1}', "expired"),
+        ('{"token": "box-token", "expires_at": NaN}', "expired"),
+    ],
+)
+async def test_a_file_it_cannot_use_never_stops_the_polls(seat, caplog, raw, reason):
+    def damage():
+        if raw == "folder":
+            seat.path.mkdir()
+        elif raw is not None:
+            seat.path.write_text(raw, encoding="latin-1")
+
+    sent = await seat.run([damage, nothing, nothing])
+    assert set(named(sent)) == {None}
+    assert len(sent) >= 3
+    (warning,) = warnings(caplog)
+    assert reason in warning
+    assert str(seat.path) in warning
+    assert "box-token" not in caplog.text
+
+
+async def test_a_problem_is_logged_again_only_when_it_changes_or_returns(seat, caplog):
+    def expire():
+        seat.save(expires_at=1)
+
+    sent = await seat.run([nothing, nothing, expire, expire, seat.save, expire, nothing])
+    assert named(sent)[:7] == [None, None, None, None, "box-token", None, None]
+    said = warnings(caplog)
+    assert ["missing" in line for line in said] == [True, False, False]
+    assert ["expired" in line for line in said] == [False, True, True]
+    assert "box-token" not in caplog.text
+
+
+@pytest.mark.parametrize("root", [None, "", " "])
+async def test_without_a_relay_folder_it_polls_as_before_and_says_nothing(
+    seat, caplog, monkeypatch, root
+):
+    if root is None:
+        monkeypatch.delenv("KORY_CODE_ROOT")
+    else:
+        monkeypatch.setenv("KORY_CODE_ROOT", root)
+    assert set(named(await seat.run([seat.save, nothing]))) == {None}
+    assert warnings(caplog) == []
+
+
+async def test_the_token_never_follows_a_redirect(seat, caplog):
+    def redirect(request):
+        return httpx.Response(307, headers={"Location": "https://other.test" + request.url.path})
+
+    # Even a client that follows redirects elsewhere does not follow this one.
+    sent = await seat.run([seat.save, nothing], answer=redirect, follow=True)
+    assert {request.url.host for request in sent} == {"source.test"}
+    assert set(named(sent)) == {"box-token"}
+    assert "box-token" not in caplog.text
+
+
+async def test_only_the_poll_carries_the_token(seat):
+    def offer(request):
+        if "c1" in json.loads(request.content)["exclude"] or offer.given:
+            return httpx.Response(204)
+        offer.given = True
+        return httpx.Response(
+            200, json={"work_id": "c1", "request_id": "r1", "body": {"prompt": "x"}}
+        )
+
+    offer.given = False
+    sent = await seat.run([seat.save, *[nothing] * 20], answer=offer)
+    others = [request for request in sent if request.url.path != "/api/auto-review/work"]
+    assert {request.url.path for request in others} == {
+        "/api/agent/llm-complete",
+        "/api/auto-review/work/c1",
+    }
+    assert set(named(others)) == {None}
+
+
+async def test_the_in_process_reviewer_names_no_workstation(seat, caplog):
+    async def complete(_body, _timeout):
+        raise AssertionError("no call was offered")
+
+    sent = await seat.run([seat.save, nothing], source="http://local-reviewer", complete=complete)
+    assert set(named(sent)) == {None}
+    assert warnings(caplog) == []
+
+
+@pytest.mark.parametrize("dedicated", [True, False])
+async def test_source_ranks_the_worker_by_the_dedicated_box_it_names(fleet, seat, dedicated):
+    dee, ann = join(fleet.net, "dee", used=60), join(fleet.net, "ann", used=20)
+    fleet.dedicate(*([dee] if dedicated else []))
+    # Both boxes are ready, so the reading alone decides.
+    fleet.poll(dee)
+    fleet.poll(ann)
+    queue_review(fleet.store)
+    replies = []
+
+    def answer(request):
+        reply = fleet.client.post(
+            "/api/auto-review/work", headers=dict(request.headers), content=request.content
+        )
+        replies.append(reply.status_code)
+        return httpx.Response(204)
+
+    await seat.run([lambda: seat.save(dee["token"])], answer=answer)
+    # 40 points against 30 when the name counts. An undedicated name is ignored,
+    # so the worker has no reading and ann's known room comes first.
+    assert replies[0] == (200 if dedicated else 204)

@@ -16,6 +16,12 @@ worker runs only as many as that machine's memory holds (see
 ``mira.auto_review.capacity``). The rest wait in the service's queue. Set
 ``KORY_SOURCE_WORKER_REVIEW_LIMIT`` to choose the number.
 
+Set ``KORY_CODE_ROOT`` to the relay's data folder and each poll also names this
+workstation, with the short-lived token the relay keeps in
+``workstation/association.json`` there. The service can then rank this worker
+by its workstation's room. Unset, or without a usable token, polls work as
+before and name no workstation.
+
 The service can also run this loop itself (``start_local_reviewer``) when the
 host holds a router configuration with at least one account. It then answers
 review calls and history-import batches through ``mira.auto_review.local_seat``
@@ -25,11 +31,14 @@ instead of a relay. Without that configuration nothing starts.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -52,6 +61,10 @@ logger = logging.getLogger(__name__)
 POLL_SECONDS = 2.0
 _DETAIL_CHARS = 500
 WORKER_HEADER = "X-Kory-Source-Worker"
+ASSOCIATION_HEADER = "X-Kory-Source-Workstation-Association"
+ENV_CODE_ROOT = "KORY_CODE_ROOT"
+# Anything else is not a valid header value, and the client's error would quote it.
+_ASSOCIATION_TOKEN = re.compile(r"[\x21-\x7e]+")
 # One seat call: the relay request body and how long to wait, answered with
 # the relay's status code and JSON payload.
 Completer = Callable[[dict[str, Any], float], Awaitable[tuple[int, dict[str, Any]]]]
@@ -105,6 +118,54 @@ def _source_headers(worker: str = "") -> dict[str, str]:
     if worker:
         headers[WORKER_HEADER] = worker
     return headers
+
+
+class _Association:
+    """The token that names this workstation, from the file the relay keeps fresh.
+
+    The relay replaces the file about once a minute, so every poll reads it
+    again. A problem is logged when it starts or changes, never with the token.
+    """
+
+    def __init__(self) -> None:
+        root = os.environ.get(ENV_CODE_ROOT, "").strip()
+        self._path = Path(root, "workstation", "association.json") if root else None
+        self._problem = ""
+
+    def headers(self) -> dict[str, str]:
+        if self._path is None:
+            return {}
+        token, problem = self._read(self._path)
+        if problem and problem != self._problem:
+            logger.warning(
+                "polling without a workstation association: %s (%s)", problem, self._path
+            )
+        self._problem = problem
+        return {ASSOCIATION_HEADER: token} if token else {}
+
+    @staticmethod
+    def _read(path: Path) -> tuple[str, str]:
+        """The token and "", or "" and what is wrong."""
+        try:
+            saved = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return "", "the file is missing"
+        except OSError as exc:
+            return "", f"the file cannot be read ({type(exc).__name__})"
+        except ValueError:
+            return "", "the file is malformed"
+        token = saved.get("token") if isinstance(saved, dict) else None
+        expires_at = saved.get("expires_at") if isinstance(saved, dict) else None
+        if (
+            not isinstance(token, str)
+            or not _ASSOCIATION_TOKEN.fullmatch(token)
+            or not isinstance(expires_at, (int, float))
+            or isinstance(expires_at, bool)
+        ):
+            return "", "the file is malformed"
+        if not expires_at > time.time():
+            return "", "the token has expired"
+        return token, ""
 
 
 def relay_completer(http: httpx.AsyncClient, relay: str) -> Completer:
@@ -189,6 +250,8 @@ async def run_worker(
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=httpx.Timeout(CALL_TIMEOUT, connect=10.0))
     places: ReviewPlaces | None = None
+    # Only a worker that sends the shared token to a service names its workstation.
+    association = _Association() if complete is None and not in_process else None
     if complete is None:
         relay = _relay_url()
         complete = relay_completer(http, relay)
@@ -237,8 +300,13 @@ async def run_worker(
                     poll.update(places.poll_fields())
                 response = await http.post(
                     f"{source}/api/auto-review/work",
-                    headers=_source_headers(worker),
+                    headers={
+                        **_source_headers(worker),
+                        **(association.headers() if association else {}),
+                    },
                     json=poll,
+                    # The tokens go to the configured service and nowhere else.
+                    follow_redirects=False,
                 )
                 if response.status_code != 204:
                     response.raise_for_status()

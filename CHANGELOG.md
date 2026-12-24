@@ -18,6 +18,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dedicated workstation takes one ticket for each free checkout, and any other
   takes one once its owner allows it. Unset, dispatch works as before (migration
   036). See `docs/worker-pool.md`.
+- **A seat worker can name its workstation.** Set `KORY_CODE_ROOT` in the seat
+  worker's environment to the relay's data folder. Each poll then carries the
+  workstation's short-lived association token beside the shared one, so a
+  dedicated workstation's reading ranks that worker. Unset, nothing changes.
 - **Agents page status filter, accounts and personal reserve.** The page opens on
   online workstations; choose Inactive or All to see the rest. The gear on a
   workstation, for its owner and administrators, shows how much of each coding
