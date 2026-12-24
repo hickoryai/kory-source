@@ -116,6 +116,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are judged once. A new `reasons` list names everything that left a check
   incomplete. `wording_unavailable`, `request_too_large`, `no_judge` and the
   `timeout_seconds` field are gone.
+- **Decision searches with common words answer sooner.** When a query's words
+  matched most of the decisions, the search read every match's row, and
+  hid people's words in up to 200 records to return five. It now counts
+  matches in the word index alone and starts with a small batch. The
+  results, their order and paging are unchanged. On PostgreSQL 16 with 76,169
+  synthetic decisions that all match, 13- and 16-word searches reached the
+  three-second statement limit before. With Jev off and 7% of the decisions'
+  wording hidden from the reader, they now take under 1.5 seconds on a machine
+  that is not overloaded. With about half hidden they can still pass two
+  seconds. With Jev on, a search also waits for Jev and reads a second time.
 - **A review that loses its kept model session twice now finishes.** When more
   reviews were live than the relay keeps sessions for, a review could lose its
   session, reopen it once, and lose it again. It then failed, and its decision

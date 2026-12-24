@@ -952,7 +952,7 @@ def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypa
         assert bool(page["next_cursor"]) is page["has_more"]
         arguments["cursor"] = page["next_cursor"]
         if page_number == 0:
-            assert [len(batch) for batch in selections] == [200, 200]
+            assert [len(batch) for batch in selections] == [14, 200, 186]
             discarded = set().union(*selections)
         else:
             assert len(selections) == 1

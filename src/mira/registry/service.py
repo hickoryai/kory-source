@@ -199,7 +199,7 @@ def _search_words_readable(viewer: _wording.Viewer | None) -> tuple[str, list[st
     The same rule as the word predicate of ``Registry._search_where``.
     """
     if viewer is None:
-        return "1 = 1", []
+        return _search_words.EVERYTHING, []
     mine = sorted(viewer.identities)
     typist = f"typed_by IN ({', '.join('?' for _ in mine)})" if mine else "1 = 0"
     return (
@@ -5054,8 +5054,11 @@ class Registry:
         end = min(len(candidates), offset + (2 * batch_size if redact else limit))
         records: list[dict] = []
         next_offset = end if end < len(candidates) else None
-        for start in range(offset, end, batch_size):
-            ids = candidates[start : min(end, start + batch_size)]
+        # Hiding a person's words is the slow part of a page, and most matches
+        # are readable, so the first batch is only a little over one page.
+        start, size = offset, min(batch_size, 2 * limit + 10)
+        while start < end:
+            ids = candidates[start : min(end, start + size)]
             marks = ", ".join("?" for _ in ids)
             by_id = {
                 row["id"]: row
@@ -5077,6 +5080,7 @@ class Registry:
                 records.extend(rows[:remaining])
                 break
             records.extend(rows)
+            start, size = start + len(ids), batch_size
         has_more = next_offset is not None
         if grouped:
             return (
@@ -5110,8 +5114,17 @@ class Registry:
         """
         readable, readable_params = _search_words_readable(viewer)
         timer = _search_words.Timer()
+        total, stale = _search_words.scope_counts(self.db, where, params)
+        timer.mark("count")
         found = _search_words.candidates(
-            self.db, terms, where, params, readable, readable_params, _search_rank.CANDIDATE_CAP
+            self.db,
+            terms,
+            where,
+            params,
+            readable,
+            readable_params,
+            _search_rank.CANDIDATE_CAP,
+            stale=stale,
         )
         timer.mark("candidates")
         rows = [
@@ -5125,12 +5138,6 @@ class Registry:
             )
             for row in found
         ]
-        counted = self.db.execute(
-            f"SELECT COUNT(*) FROM registry_decisions WHERE {where}",  # noqa: S608
-            params,
-        )
-        timer.mark("count")
-        total = int(counted[0][0]) if counted else len(rows)
         ranked = _search_rank.rank(rows, terms, total)
         timer.mark("rank")
         timer.log(terms=len(terms), candidates=len(rows), ranked=len(ranked), total=total)
