@@ -357,7 +357,8 @@ The server logs the length and age of the review queue once a minute, and one
 line per finished review. See `docs/review-queue-metrics.md`.
 
 Decision saves have fixed time limits, and each writes one line with the time of
-every step. See `docs/decision-save-limits.md`.
+every step. An MCP call that takes over 3 seconds or is refused as busy writes one
+too. See `docs/decision-save-limits.md`.
 
 Run one service process and one or more seat workers. A worker polls with
 `POST /api/auto-review/work`, sending its in-flight work IDs in the JSON body

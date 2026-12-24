@@ -60,3 +60,30 @@ The line is on by default. Set `KORY_SOURCE_DECISION_SAVE_LOG` to `off`, `0`,
 
 A step the save never reached is `null`. The line never holds a decision's text,
 id, repository or author.
+
+## `mcp_call`: one line per slow or refused call
+
+An MCP call that takes over 3 seconds, or that is refused because the server is
+busy, writes one JSON object in the same way, through the same thread. The switch
+above stops both lines. A slow `put_decision` writes both.
+
+```json
+{"event":"mcp_call","trace_id":"77","tool":"get_context","outcome":"ok","reply_bytes":8307,"heavy_calls":4,"total_seconds":3.412,"slot_wait_seconds":null,"thread_wait_seconds":2.91,"connection_wait_seconds":0.0,"database_seconds":0.214,"reply_seconds":0.031}
+```
+
+| Field | Meaning |
+|---|---|
+| `tool` | The tool's name. |
+| `outcome` | `ok`, `error` (the answer is an error), or `busy` (the call, or a search inside it, was turned away). |
+| `reply_bytes` | The size of the answer. `null` when a heavy call was refused before it ran. |
+| `heavy_calls` | Heavy calls that held a slot when this one started, itself included. |
+| `slot_wait_seconds` | Waiting for a decision search or read slot. Heavy calls never wait for a slot: they are refused at once. |
+| `thread_wait_seconds` | Waiting for a worker thread, added up over every step that needs one. |
+| `connection_wait_seconds` | Waiting for the shared connection, and getting a read connection. |
+| `database_seconds` | Running statements. |
+| `reply_seconds` | Building the answer once its data is read, without the steps above. |
+
+A step's time leaves out the steps inside it. What is left of `total_seconds` is
+other work, such as computing in Python, a model call, or a BEGIN or COMMIT. A
+step the call never reached is `null`. The line never holds an argument, a record
+id, a ticket or a word of the answer.

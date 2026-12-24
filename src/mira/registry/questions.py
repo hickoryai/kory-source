@@ -53,6 +53,7 @@ from threading import BoundedSemaphore
 from typing import Any
 
 from mira.registry import access as _access
+from mira.registry import call_timing
 from mira.registry.access import AccessContext, AccessDenied
 from mira.registry.db import DecisionSearchTimeout
 from mira.registry.history_graph import walk
@@ -208,6 +209,7 @@ class QuestionService:
     async def _off_loop(self, budget: _Budget, answer: Callable[[QuestionService], dict]) -> dict:
         budget.check("worker admission")
         if not _question_slots.acquire(blocking=False):
+            call_timing.refused_busy()
             raise QuestionTimeout("worker admission (all question workers are busy)")
 
         def work() -> dict:
