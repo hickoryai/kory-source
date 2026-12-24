@@ -75,6 +75,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The shared skills say how to request a review.** Use the `request_review`
   tool or a comment that says only `@kory-source re-review`. They used to rely
   on a push for that. A push only to get a review is now ruled out.
+- **A cut-off title no longer shows part of a person's hidden words.** A bot's
+  title that is the start of its own text now hides whatever that text hides at
+  the same place: half a word, a few whole words, or the start of a quotation.
+  Search does not match them. See `docs/decision-wording.md`.
 - **A decision whose words are all hidden shows neutral text.** Its plain title
   and plain summary were only the hidden marker, and its wording was reported as
   visible. They now show the usual placeholders, also for a title that is just

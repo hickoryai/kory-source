@@ -163,9 +163,21 @@ def scrub(text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None 
     shorter) or found in ``index``, compared word by word without case or
     punctuation.
     """
-    if not isinstance(text, str) or not text.strip():
+    if not isinstance(text, str):
         return text
-    spans: list[tuple[int, int]] = []
+    return _mask(text, _hidden_spans(text, hidden, index))
+
+
+Spans = list[tuple[int, int]]
+
+
+def _hidden_spans(
+    text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None = None
+) -> Spans:
+    """The parts of ``text`` that ``scrub`` hides, in order and not overlapping."""
+    if not text.strip():
+        return []
+    spans: Spans = []
     for match in _QUOTED.finditer(text):
         inner = next(g for g in match.groups() if g is not None)
         if len(_tokens(inner)) >= MIN_WORDS:
@@ -195,22 +207,62 @@ def scrub(text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None 
                 i = j + 1
             else:
                 i += 1
-    if not spans:
-        return text
-    spans.sort()
-    merged = [list(spans[0])]
-    for start, end in spans[1:]:
-        if start <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], end)
+    return _merged(spans)
+
+
+def _merged(spans: Spans) -> Spans:
+    out: Spans = []
+    for start, end in sorted(spans):
+        if out and start <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
         else:
-            merged.append([start, end])
+            out.append((start, end))
+    return out
+
+
+def _mask(text: str, spans: Spans) -> str:
     out, last = [], 0
-    for start, end in merged:
+    for start, end in spans:
         out.append(text[last:start])
         out.append(HIDDEN)
         last = end
     out.append(text[last:])
     return "".join(out)
+
+
+# (position in the title, the same position in the text, length) of each word
+_Start = list[tuple[int, int, int]]
+
+
+def _start_of(title: str, text: str) -> _Start:
+    """How the words of ``title`` line up with the start of ``text``, else empty.
+
+    Whitespace is ignored, and the last word of ``title`` may be cut short.
+    """
+    words: _Start = []
+    rest = _WORD.finditer(text)
+    cut = False
+    for match in _WORD.finditer(title):
+        word, whole = match.group(), next(rest, None)
+        if cut or whole is None or not whole.group().startswith(word):
+            return []
+        cut = whole.group() != word
+        words.append((match.start(), whole.start(), len(word)))
+    return words
+
+
+def _spans_in_start(words: _Start, spans: Spans) -> Spans:
+    """Where ``spans`` of a text fall in the title that ``words`` lines up with it."""
+    out: Spans = []
+    for begin, end in spans:
+        held = [
+            (at + max(begin - source, 0), at + min(end - source, size))
+            for at, source, size in words
+            if begin < source + size and end > source
+        ]
+        if held:
+            out.append((held[0][0], held[-1][1]))
+    return out
 
 
 # ── what is stored ───────────────────────────────────────────────────────
@@ -831,7 +883,8 @@ class Redactor:
         self.revs: dict[str, dict] = {}
         self.sections: dict[tuple[str, int, int], str] = {}
         self._index: HandRuns | None = None
-        self._scrubbed: dict[tuple[str, str], str] = {}
+        self._spans: dict[tuple[str, str], Spans] = {}
+        self._titles: dict[tuple[str, str], str] = {}
 
     @property
     def index(self) -> HandRuns:
@@ -879,7 +932,8 @@ class Redactor:
         if not ids and not evidence:
             return payload
         self.infos = self.store.infos(ids)
-        self._scrubbed = {}
+        self._spans = {}
+        self._titles = {}
         self.store.hidden_texts(self.infos)
         self.revs = self.store.revisions(evidence)
         for eid, start, end in spans:
@@ -918,11 +972,14 @@ class Redactor:
             return [self._scrub(info, t) for t in text]
         if not isinstance(text, str):
             return text
-        # One response shows the same text in several fields: scrub it once.
+        return _mask(text, self._spans_of(info, text))
+
+    def _spans_of(self, info: _Info, text: str) -> Spans:
+        # One response shows the same text in several fields: search it once.
         key = (info.id, text)
-        if key not in self._scrubbed:
-            self._scrubbed[key] = scrub(text, self._hidden(info), self.index)
-        return self._scrubbed[key]
+        if key not in self._spans:
+            self._spans[key] = _hidden_spans(text, self._hidden(info), self.index)
+        return self._spans[key]
 
     def _plain(self, info: _Info, text: str) -> str:
         """Written plain text, with any of a person's exact words it repeats hidden.
@@ -937,21 +994,25 @@ class Redactor:
             hidden += info.words
         return scrub(text, hidden, self.index)
 
-    def _cut_from_hidden(self, info: _Info) -> bool:
-        """A bot's title that is only the start of its text, none of which is readable.
+    def _scrub_title(self, info: _Info, title: Any) -> Any:
+        """A bot's title, also hiding what its own summary or body hides at the same place.
 
-        Imports cut a title from the text at a fixed length. A word cut in half
-        no longer matches the person's, so a scrap of it, or a whole title too
-        short to match, would stay readable.
+        Imports cut a title from the text at a fixed length. A person's words
+        cut short, or a quotation with no closing mark, no longer match, so
+        what is left of them would stay readable.
         """
-        title = info.title.strip()
-        texts = [t for t in (info.summary, info.body) if t]
-        if info.wording_source != BOT_STEERING or not title:
-            return False
-        if not any(" ".join(t.split()).startswith(title) for t in texts):
-            return False
-        shown = [self._scrub(info, t) for t in texts]
-        return any(HIDDEN in s for s in shown) and not any(written(s, s) for s in shown)
+        if info.wording_source != BOT_STEERING or not isinstance(title, str) or not title.strip():
+            return self._scrub(info, title)
+        key = (info.id, title)
+        if key in self._titles:
+            return self._titles[key]
+        spans = list(self._spans_of(info, title))
+        for text in (info.summary, info.body):
+            words = _start_of(title, text)
+            if words:
+                spans += _spans_in_start(words, self._spans_of(info, text))
+        self._titles[key] = _mask(title, _merged(spans))
+        return self._titles[key]
 
     def _title(self, info: _Info) -> tuple[str, bool]:
         """The plain title to show, and whether it is a written one (not a stand-in)."""
@@ -960,7 +1021,7 @@ class Redactor:
             if written(info.plain_title, shown):
                 return shown, True
         elif info.wording_source != HAND_TYPED:
-            shown = HIDDEN if self._cut_from_hidden(info) else self._scrub(info, info.title)
+            shown = self._scrub_title(info, info.title)
         else:
             shown = info.title if self._own(info) else HIDDEN
         return (placeholder_title(vars(info)) if only_hidden(shown) else shown), False
@@ -999,8 +1060,8 @@ class Redactor:
         if self._own(info) or info.wording_source == PROMPT_ANSWER:
             return value
         if info.wording_source == BOT_STEERING:
-            if key == "title" and self._cut_from_hidden(info):
-                return HIDDEN
+            if key == "title":
+                return self._scrub_title(info, value)
             return self._scrub(info, value)
         if key == "title":
             return self.plain_title(info)
