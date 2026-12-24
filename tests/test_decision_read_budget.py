@@ -345,6 +345,84 @@ def test_a_wide_scope_and_a_narrow_one_rank_the_same_way(backend, tmp_path, monk
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+def test_a_scope_just_over_half_of_the_index_settles_in_one_read(backend, tmp_path, monkeypatch):
+    """The wide read allows for the matches that the scope then drops."""
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+        texts = ["quokka zeppelin lantern orchard violet"] * 40
+        with reg.db.transaction():
+            for n, title in enumerate(texts):
+                row = reg._blank("decision", AGENT)
+                # Each number of matching words has decisions in and out of the scope.
+                row.update(
+                    title=" ".join(title.split()[: 5 - n // 8]),
+                    wording_source="bot_steering",
+                    ticket="ENG-1" if n % 2 or n == 0 else "ENG-2",
+                )
+                reg._write(row, insert=True)
+        where, terms = "ticket = 'ENG-1'", texts[0].split()
+        reads = []
+        read = search_words._top_matches
+        monkeypatch.setattr(
+            search_words, "_top_matches", lambda *a, **k: reads.append(k["wide"]) or read(*a, **k)
+        )
+        for cap in range(1, 20):
+            plain = _candidates(reg, terms, "1 = 1", [], cap, where=where, wide=False)
+            reads.clear()
+            assert _candidates(reg, terms, "1 = 1", [], cap, where=where) == plain, cap
+            assert len(plain) == cap
+            assert reads == [reg.db.postgres], cap
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_matches_cut_off_by_the_read_limit_are_still_found(backend, tmp_path, monkeypatch):
+    """All matches are counted, but hidden ones fill the first read of a wide scope."""
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+
+        def write(count, **fields):
+            for _ in range(count):
+                row = reg._blank("decision", HUMAN if "typed_by" in fields else AGENT)
+                row.update(fields)
+                reg._write(row, insert=True)
+
+        typed = {"wording_source": "hand_typed", "typed_by": corpus.PERSON}
+        agent = {"wording_source": "bot_steering"}
+        with reg.db.transaction():
+            write(10, title="Quokka zeppelin", plain_title="Private", ticket="ENG-1", **typed)
+            write(5, title="Quokka", ticket="ENG-1", **agent)
+            write(40, title="Nothing alike", ticket="ENG-1", **agent)
+            write(45, title="Nothing alike", ticket="ENG-2", **agent)
+        reads = []
+        read = search_words._top_matches
+
+        def top(*args, **kwargs):
+            rows, more = read(*args, **kwargs)
+            reads.append((kwargs["wide"], args[-1], kwargs["inner"], len(rows), more))
+            return rows, more
+
+        monkeypatch.setattr(search_words, "_top_matches", top)
+        readable, params = registry_service._search_words_readable(VIEWERS["nobody"])
+        got, plain = (
+            _candidates(
+                reg,
+                ["quokka", "zeppelin"],
+                readable,
+                params,
+                5,
+                where="ticket = 'ENG-1'",
+                wide=wide,
+            )
+            for wide in (True, False)
+        )
+        assert got == plain
+        assert [row["words"] for row in got] == [["quokka"]] * 5
+        if reg.db.postgres:
+            # 15 matches: more than the 10 read, fewer than the 19 the cutoff allows for.
+            assert reads[0] == (True, 10, 19, 10, True)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(("ahead", "chunk"), [(2, 1), (2, 500), (10, 4)])
 def test_hidden_words_near_the_top_never_push_out_a_readable_match(
     backend, ahead, chunk, tmp_path, monkeypatch

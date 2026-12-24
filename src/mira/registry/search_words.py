@@ -285,12 +285,16 @@ def candidates(
         return []
     test = (readable, readable_params)
     # On the same data MySQL took about twice as long this way and SQLite slightly longer.
-    wide = db.postgres and total > 0 and total * 2 >= _indexed_decisions(db)
+    indexed = _indexed_decisions(db) if db.postgres and total > 0 else 0
+    wide = indexed > 0 and total * 2 >= indexed
     ahead = 1 if readable == EVERYTHING else _READ_AHEAD
     if wide and hidden <= total * _FEW_HIDDEN:
         ahead = min(ahead, _READ_AHEAD_FEW_HIDDEN)
+    limit = ahead * cap
+    # The wide read counts every indexed decision, so allow for those the scope drops.
+    inner = max(limit, -(-limit * indexed // total)) if wide else limit
     top, found = _best_matches(
-        db, terms, test, (where, params, stale), cap, wide=wide, limit=ahead * cap
+        db, terms, test, (where, params, stale), cap, wide=wide, limit=limit, inner=inner
     )
     hits = {row[0]: row[1] for row in top}
     found.update(_details(db, [i for i in hits if i not in found], terms, test))
@@ -313,7 +317,15 @@ def _indexed_decisions(db: Any) -> int:
 
 
 def _best_matches(
-    db: Any, terms: Sequence[str], test: tuple, scope: tuple, cap: int, *, wide: bool, limit: int
+    db: Any,
+    terms: Sequence[str],
+    test: tuple,
+    scope: tuple,
+    cap: int,
+    *,
+    wide: bool,
+    limit: int,
+    inner: int,
 ) -> tuple[list[tuple], dict[str, dict]]:
     """The best ``cap`` matches, and the details read on the way.
 
@@ -326,14 +338,14 @@ def _best_matches(
 
     ``wide`` says the scope holds most decisions, on Postgres. Then the first read
     looks up only the decisions that match the most stems, not every match
-    (``_top_matches``).
+    (``_top_matches``, which also explains ``inner``).
     """
     ranges = [word_range(term) for term in terms]
     details: dict[str, dict] = {}
     best: list[tuple] = []
     done = 0
     while True:
-        rows, more = _top_matches(db, terms, test, scope, limit, wide=wide)
+        rows, more = _top_matches(db, terms, test, scope, limit, wide=wide, inner=inner)
         while done < len(rows):
             if len(best) == cap and _match_order(best[-1]) <= _match_order(rows[done]):
                 return best, details
@@ -408,7 +420,14 @@ def _match_order(row: tuple) -> tuple:
 
 
 def _top_matches(
-    db: Any, terms: Sequence[str], test: tuple, scope: tuple, limit: int, *, wide: bool
+    db: Any,
+    terms: Sequence[str],
+    test: tuple,
+    scope: tuple,
+    limit: int,
+    *,
+    wide: bool,
+    inner: int,
 ) -> tuple[list[tuple], bool]:
     """``(id, stems matched, confidence, created_at, readable)`` of the best matches.
 
@@ -419,8 +438,9 @@ def _top_matches(
     each one up took longer than counting its words. The word index alone says how
     many stems a decision matches, which is what the order starts with. So with
     ``wide`` the index rows are grouped first, and only the decisions that match as
-    many stems as the ``limit``-th best are looked up. All others match fewer, so
-    they come later. A narrow scope drops most matches, so there the scope is
+    many stems as the ``inner``-th best are looked up. All others match fewer, so
+    they come later. ``inner`` is ``limit`` scaled up for the decisions that the scope
+    then drops. A narrow scope drops most matches, so there the scope is
     applied before the grouping.
     """
     readable, readable_params = test
@@ -450,10 +470,12 @@ def _top_matches(
             "(SELECT hits FROM counted ORDER BY hits DESC LIMIT ?) t) "
             f"AND ({where}) {current}"
             "ORDER BY c.hits DESC, confidence DESC, created_at DESC, c.object_id LIMIT ?",
-            [*union_params, *readable_params, limit, *params, limit],
+            [*union_params, *readable_params, inner, *params, limit],
         )
-        # Every match was looked up when there are no more than ``limit`` of them.
-        return [row[:5] for row in rows], not rows or int(rows[0][5]) > limit
+        # These are all the matches only when none fell below the ``inner``-th best and
+        # ``limit`` cut none off.
+        more = not rows or int(rows[0][5]) > inner or len(rows) == limit
+        return [row[:5] for row in rows], more
     current = ""
     if stale:
         # After the grouping: inside it, planners take the updated_at match for
