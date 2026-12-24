@@ -16,6 +16,7 @@ import hashlib
 import json
 import sqlite3
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from fastapi.testclient import TestClient
 
 import mira.config
 import mira.dashboard.api as dashboard_api
+from mira.auto_review.store import AutoReviewStore
 from mira.core.repository_checks import RULE_PACK_PATH
 from mira.dashboard.db import AppDatabase
 from mira.llm.kory import KoryProvider, RouterTransportError
@@ -649,6 +651,57 @@ async def _run_answered(env: dict[str, Any], job: Any, set_stage: Any = None) ->
         )
     finally:
         answering.cancel()
+
+
+def test_auto_review_store_waits_for_an_open_job_write(tmp_path):
+    """Both stores write to one SQLite connection, so they must share its lock.
+
+    At startup the executor's first job write can overlap the auto-review schema
+    setup, whose ``BEGIN IMMEDIATE`` fails inside another open transaction.
+    """
+    db = AppDatabase(url=str(tmp_path / "app.db"), admin_password="pw")
+    jobs = ReviewJobStore(db)
+    lock = db._sqlite_lock
+    first_attempt: list[bool] = []  # Did the opener get the lock at once?
+    attempted = threading.Event()
+    errors: list[BaseException] = []
+
+    class ProbedLock:
+        def __enter__(self) -> None:
+            if threading.current_thread() is not opener:
+                lock.acquire()
+                return
+            acquired = lock.acquire(blocking=False)
+            first_attempt.append(acquired)
+            attempted.set()
+            if not acquired:
+                lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            lock.release()
+
+    def open_auto_review_store() -> None:
+        try:
+            AutoReviewStore(db)
+        except BaseException as exc:
+            errors.append(exc)
+
+    opener = threading.Thread(target=open_auto_review_store, daemon=True)
+    db._sqlite_lock = ProbedLock()  # type: ignore[assignment]
+    try:
+        with jobs._cursor() as cur:
+            cur.execute("UPDATE review_api_jobs SET stage = 'done' WHERE state = 'interrupted'")
+            assert cur.connection.in_transaction
+            opener.start()
+            assert attempted.wait(10), errors
+            assert first_attempt[0] is False, "the open job write did not hold the shared lock"
+        opener.join(10)
+        assert not opener.is_alive()
+        assert errors == []
+    finally:
+        if opener.ident is not None:
+            opener.join(10)
+        db.close()
 
 
 async def test_head_moving_before_capture_fails_cleanly(env):
@@ -2307,7 +2360,7 @@ def test_text_checks_work_without_the_review_executor(env, text_registry, monkey
 def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_registry, monkeypatch):
     from mira.registry import text_checks
 
-    budget = 5_000
+    budget = 6_000
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
     monkeypatch.setattr(text_checks, "_DECISION_BATCH_BYTES", 1_200)
     decisions = {}

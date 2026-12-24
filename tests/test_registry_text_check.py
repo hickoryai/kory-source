@@ -316,6 +316,22 @@ async def test_a_returned_task_keeps_its_valid_verdicts_and_takes_the_correction
     assert {hit["decision_id"] for hit in check["contradictions"]} == {wrong, right}
 
 
+async def test_an_answer_in_a_code_fence_comes_back_once_and_then_counts(reg):
+    ruling = await record(reg)
+    job = start(reg)
+    [item] = job["pending_work"]
+    answer = respond(item, {ruling: reverse()})
+    fenced = {**answer, "text": f"```json\n{answer['text']}\n```"}
+    page = complete(reg, job, [fenced])
+    assert page["state"] == "running"
+    [returned] = page["pending_work"]
+    assert returned["work_id"] == item["work_id"]
+    assert "the answer is not a JSON object" in returned["fault"]
+    check = complete(reg, job, [answer])["decision_check"]
+    assert (check["reasons"], check["checked"]) == (["no_ticket"], 1)
+    assert [hit["decision_id"] for hit in check["contradictions"]] == [ruling]
+
+
 async def test_repeated_wording_is_judged_once_and_every_decision_gets_the_verdict(reg):
     first = await record(reg)
     other = await record(reg, body="Encrypt backups.")
@@ -1090,3 +1106,26 @@ async def test_a_result_stored_by_an_earlier_release_can_still_be_read(reg):
     reg.db.execute("UPDATE registry_text_checks SET payload = ?", (json.dumps({"result": stored}),))
     page = complete(reg, job, [])
     assert page["decision_check"] == {**stored, "agent_requirements": []}
+
+
+async def test_the_judge_is_told_that_a_ruling_s_reason_reaches_other_cases(reg):
+    """A ruling about one feature is a finding for another one with the same reason."""
+    rule = "The mailer must not wait for the archive. It would tie the two services together."
+    plan = "The scheduler waits for the archive before it runs a job."
+    existing = await record(reg, body=rule)
+    job = start(reg, text=plan)
+    [item] = job["pending_work"]
+    instructions = " ".join(item["prompt"].partition("\n\n{")[0].split())
+    assert "the same reason applies" in instructions
+    assert "Another feature name is no ground for none" in instructions
+    assert "A shared topic alone is no contradiction" in instructions
+    clause = "It would tie the two services together."
+    verdict = {
+        "relation": "reverses",
+        "new_clause": "waits for the archive",
+        "existing_clause": clause,
+        "confidence": 0.9,
+    }
+    done = complete(reg, job, [respond(item, {existing: verdict})])
+    [found] = done["decision_check"]["contradictions"]
+    assert (found["decision_id"], found["decision_clause"]) == (existing, clause)

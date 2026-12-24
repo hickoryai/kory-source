@@ -1,0 +1,96 @@
+"""Google Identity-Aware Proxy (IAP) assertion verification for the dashboard.
+
+IAP signs every request it forwards with an ES256 JWT in the
+``x-goog-iap-jwt-assertion`` header. Kory Source verifies that assertion on each
+dashboard API request against Google's rotating IAP key set and the deployment's
+configured audience. No cookie or unsigned header is ever accepted in its place.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import os
+import re
+from dataclasses import dataclass
+
+import jwt
+
+from mira.dashboard.google_auth import GoogleKeys, _fetch_keys
+
+logger = logging.getLogger(__name__)
+
+ASSERTION_HEADER = "x-goog-iap-jwt-assertion"
+ISSUER = "https://cloud.google.com/iap"
+# IAP's documented sign-out: it clears this site's IAP login cookie only, so the
+# next visit returns to Google's account picker. Other sites and the Google
+# account stay signed in.
+LOGOUT_PATH = "/?gcp-iap-mode=CLEAR_LOGIN_COOKIE"
+_KEYS_ENDPOINT = "https://www.gstatic.com/iap/verify/public_key-jwk"
+# A Google account's subject is "accounts.google.com:" followed by the same
+# numeric Google account ID that Google Sign-In reports as ``sub``. Other
+# identity sources, such as Identity Platform, are refused.
+_GOOGLE_SUBJECT = re.compile(r"accounts[.]google[.]com:([0-9]+)")
+# Backend service, App Engine and Cloud Run audiences all start this way.
+_AUDIENCE = re.compile(r"/projects/[0-9]+/[A-Za-z0-9._:/-]+")
+_EMAIL = re.compile(r"[^@\s:]+@[^@\s]+")
+# Google's allowance for clock differences when checking ``iat`` and ``exp``.
+_CLOCK_SKEW_SECONDS = 30
+
+_KEYS = GoogleKeys(functools.partial(_fetch_keys, _KEYS_ENDPOINT), name="iap-signing-keys")
+
+
+def start_key_refresh() -> None:
+    _KEYS.start()
+
+
+def _setting(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
+@dataclass(frozen=True)
+class IapSettings:
+    audience: str
+    admins: frozenset[str]
+
+    @classmethod
+    def load(cls) -> IapSettings | None:
+        audience = _setting("AUTH_IAP_AUDIENCE")
+        admins = frozenset(
+            value.strip().lower()
+            for value in _setting("AUTH_ADMIN_EMAILS").split(",")
+            if value.strip()
+        )
+        if _setting("AUTH_IAP_ALLOWED_DOMAINS"):
+            # IAP's access policy decides who reaches the dashboard. A domain
+            # list here would look like a second gate while restricting nothing,
+            # so refuse to start rather than imply it.
+            logger.error("AUTH_IAP_ALLOWED_DOMAINS is not supported; grant access in IAP instead")
+            return None
+        if not (_AUDIENCE.fullmatch(audience) and all(_EMAIL.fullmatch(a) for a in admins)):
+            return None
+        return cls(audience, admins)
+
+    def identity(self, assertion: str) -> tuple[str, str, bool]:
+        """Verify an IAP assertion; return (Google account ID, email, admin)."""
+        if jwt.get_unverified_header(assertion).get("alg") != "ES256":
+            raise ValueError("Invalid IAP signature algorithm")
+        signing_key = _KEYS.signing_key(assertion)
+        claims = jwt.decode(
+            assertion,
+            signing_key.key,
+            algorithms=["ES256"],
+            audience=self.audience,
+            issuer=ISSUER,
+            options={"require": ["iss", "aud", "exp", "iat", "sub", "email"]},
+            leeway=_CLOCK_SKEW_SECONDS,
+        )
+        subject = claims["sub"]
+        match = _GOOGLE_SUBJECT.fullmatch(subject) if isinstance(subject, str) else None
+        if match is None:
+            raise ValueError("IAP identity is not a Google account")
+        email = claims["email"]
+        if not isinstance(email, str) or not _EMAIL.fullmatch(email):
+            raise ValueError("Invalid IAP email")
+        email = email.lower()
+        return match.group(1), email, email in self.admins

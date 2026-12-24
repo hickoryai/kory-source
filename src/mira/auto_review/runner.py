@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -19,6 +20,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
 
+from mira import __version__
 from mira.auto_review import queue_metrics
 from mira.auto_review.activity import changed_lines
 from mira.auto_review.author_self_review import (
@@ -45,7 +47,7 @@ from mira.auto_review.poster import (
     post_if_current,
     review_routing_context,
 )
-from mira.auto_review.result_codec import load_result
+from mira.auto_review.result_codec import load_result, needs_recheck
 from mira.auto_review.reviewer_routing import commit_companies, legacy_company, review_routing
 from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
@@ -57,6 +59,7 @@ from mira.auto_review.store import (
     AutoReviewWork,
 )
 from mira.exceptions import LLMError, MiraError
+from mira.models import ReviewResult
 from mira.registry.review_decisions import attach_review_decisions, without_decision_pass
 from mira.review_api.snapshot import (
     FrozenSnapshot,
@@ -74,6 +77,13 @@ LEASE_SECONDS = 120.0
 # shutdown can requeue the head itself. Measured rollouts overlap for about
 # 15 seconds; the lease itself is 120 seconds.
 ROLLOUT_GRACE_SECONDS = 60.0
+# How often an executor renews its row in the list of live executors.
+RUNNER_BEAT_SECONDS = 10.0
+# On shutdown, cancelled reviews get this long to close their model sessions.
+# Then their heads are requeued anyway. The platform may allow only 10 seconds
+# after the stop signal, and the web server takes up to 5 of them first.
+STOP_CLEANUP_SECONDS = 2.0
+STOP_EXIT_SECONDS = 0.5
 DEADLINE_SECONDS = 3 * 60 * 60
 POLL_SECONDS = 2.0
 # How often the worker retries publishing accepted decision resolutions.
@@ -457,13 +467,15 @@ async def execute_request(
         from mira.core.engine import _restrict_diff_to_paths
 
         # A head queued again after a transient GitHub write failure posts the
-        # review it already finished instead of reviewing again.
+        # review it already finished instead of reviewing again. One whose
+        # decision check failed repeats that check on the finished review.
         result = None
         resumed = load_result(fresh.retry_result_json)
         if resumed is not None:
             logger.info(
                 "auto review resuming post request=%s attempt=%d", req.id, fresh.post_attempts + 1
             )
+        recheck = needs_recheck(resumed)
         carried = None
         diff_text = snapshot.diff_text
         comparison_base = snapshot.merge_base_sha
@@ -510,6 +522,12 @@ async def execute_request(
             )
             if resumed is not None:
                 result, resumed = resumed, None
+                if recheck:
+                    result = await _recheck_decisions(
+                        store, req, reader, snapshot, provider, engine_factory, result
+                    )
+                    if result is None:
+                        return
             else:
                 result = await _review(
                     store,
@@ -705,12 +723,18 @@ def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exce
     """Queue a retrying head again after GitHub could not be read.
 
     A head with a saved review waits on the transient post schedule and
-    fails once its window is spent. A seat retry uses one of its retries.
+    fails once its window is spent. A seat retry uses one of its retries, and
+    one that repeats a decision check keeps its saved review.
     """
     message = f"{type(exc).__name__}: {exc}"
     logger.warning("auto review retry could not read GitHub request=%s: %s", row.id, message)
-    if not (row.verify_pending_post or row.retry_result_json):
-        store.retry_seat_failure(row, f"pull_unavailable: {message}")
+    recheck = needs_recheck(load_result(row.retry_result_json))
+    if recheck or not (row.verify_pending_post or row.retry_result_json):
+        store.retry_seat_failure(
+            row,
+            f"pull_unavailable: {message}",
+            result_json=row.retry_result_json if recheck else "",
+        )
         return
     now = time.time()
     attempt = int(row.post_attempts or 0) + 1
@@ -830,17 +854,47 @@ async def _review(
         await attach_review_decisions(
             engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
         )
-        if provider.write_attempts:
-            store.mark_skipped(
-                req.id,
-                "write_blocked",
-                "review tried to write to GitHub: " + ", ".join(provider.write_attempts),
-            )
-            return None
-        return result
+        return None if _write_blocked(store, req, provider) else result
     finally:
         # Close before checking the head: cleanup can itself take a seat call.
         await _close_seats(engine)
+
+
+async def _recheck_decisions(
+    store: AutoReviewStore,
+    req: AutoReviewRequest,
+    reader: SnapshotReader,
+    snapshot: FrozenSnapshot,
+    provider: ReadOnlySnapshotProvider,
+    engine_factory: Callable[..., Any],
+    finished: ReviewResult,
+) -> ReviewResult | None:
+    """Repeat only the decision check of a finished review of this same head."""
+    logger.info("auto review repeating decision check request=%s", req.id)
+    engine = engine_factory(provider, seat_transport(store, req.id))
+    try:
+        # The check was the only incomplete one, so a pass completes the review.
+        result = replace(without_decision_pass(finished), required_check_incomplete=False)
+        await attach_review_decisions(
+            engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
+        )
+        return None if _write_blocked(store, req, provider) else result
+    finally:
+        await _close_seats(engine)
+
+
+def _write_blocked(
+    store: AutoReviewStore, req: AutoReviewRequest, provider: ReadOnlySnapshotProvider
+) -> bool:
+    """Skip a review that tried to write to GitHub."""
+    if not provider.write_attempts:
+        return False
+    store.mark_skipped(
+        req.id,
+        "write_blocked",
+        "review tried to write to GitHub: " + ", ".join(provider.write_attempts),
+    )
+    return True
 
 
 def _installation_provider(installation_id: int) -> Any:
@@ -869,11 +923,20 @@ def _posting_provider(req: AutoReviewRequest) -> Any:
 _app_auth: Any = None
 
 
+def running_release() -> str:
+    """What this process runs: its version, and its Cloud Run revision if it has one."""
+    return f"{__version__} {os.environ.get('K_REVISION', '')}".strip()
+
+
 class AutoReviewExecutor:
     """Claims queued heads. Starts only when the operator sets the flag."""
 
     def __init__(self, store: AutoReviewStore, reader_factory: ReaderFactory) -> None:
         self.store = store
+        self.release = running_release()
+        self._started_at: float | None = None
+        self._next_beat = 0.0
+        self._replaced = False
         self.reader_factory = reader_factory
         self.worker_id = "arw_" + uuid.uuid4().hex[:12]
         self._wake = asyncio.Event()
@@ -895,15 +958,80 @@ class AutoReviewExecutor:
         self._wake.set()
 
     async def stop(self) -> None:
+        """Requeue the running reviews, then leave the list of live executors.
+
+        No step may keep a later one from running, and the waits are bounded,
+        because the platform kills the process soon after the stop signal.
+        """
         self._stopping = True
         if self._loop_task is not None:
             self._loop_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._loop_task
+        running: list[tuple[str, float]] = []
+        try:
+            running = self.store.forgive_shutdown(self.worker_id)
+        except Exception:
+            logger.exception("auto review: this shutdown counts as an interruption")
         tasks = list(self._tasks)
-        for task in tasks:
+        await self._cancel(tasks, STOP_CLEANUP_SECONDS)
+        for request_id, started_at in running:
+            try:
+                self.store.requeue_unposted(request_id, lease_owner=self.worker_id)
+                self._log_shutdown_requeue(request_id, started_at)
+            except Exception:
+                logger.exception("auto review: requeue at shutdown failed for %s", request_id)
+        await self._cancel(tasks, STOP_EXIT_SECONDS)
+        try:
+            self.store.remove_runner(self.worker_id)
+        except Exception:
+            logger.warning("auto review: executor row not removed", exc_info=True)
+
+    @staticmethod
+    async def _cancel(tasks: list[asyncio.Task[None]], seconds: float) -> None:
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if pending:
+            await asyncio.wait(pending, timeout=seconds)
+
+    def _log_shutdown_requeue(self, request_id: str, started_at: float) -> None:
+        """One line per review that this shutdown makes start again, so they can be counted."""
+        row = self.store.get(request_id)
+        if row is None or row.state not in ("queued", "running"):
+            return
+        # A post in flight keeps its lease and is checked on GitHub, not reviewed again.
+        if row.lease_owner == self.worker_id:
+            return
+        logger.info(
+            "auto review requeued at shutdown request=%s ran_seconds=%.0f",
+            request_id,
+            max(0.0, time.time() - started_at),
+        )
+
+    def _may_claim(self) -> bool:
+        """False while a newer release runs. A failed check keeps the last answer."""
+        try:
+            now = time.monotonic()
+            if now >= self._next_beat:
+                self._started_at = self.store.register_runner(
+                    self.worker_id, self.release, self._started_at
+                )
+                self._next_beat = now + RUNNER_BEAT_SECONDS
+            replaced = self.store.runner_replaced(self.worker_id)
+        except Exception:
+            logger.warning("auto review: live executor check failed", exc_info=True)
+            return not self._replaced
+        if replaced != self._replaced:
+            self._replaced = replaced
+            logger.info(
+                "auto review executor %s %s",
+                self.worker_id,
+                "was replaced by a newer release and claims no new reviews"
+                if replaced
+                else "claims reviews again; no newer release is running",
+            )
+        return not replaced
 
     async def _loop(self) -> None:
         while not self._stopping:
@@ -913,7 +1041,7 @@ class AutoReviewExecutor:
                     self.store.interrupt_expired, grace_seconds=ROLLOUT_GRACE_SECONDS
                 )
                 # Every claimable head starts now. Reviews have no concurrency cap.
-                while True:
+                while self._may_claim():
                     job = self.store.claim_next(
                         self.worker_id,
                         lease_seconds=LEASE_SECONDS,
@@ -1083,6 +1211,9 @@ async def stop_auto_review() -> None:
     _app_auth = None
     from mira.auto_review.worker import stop_local_reviewer
 
-    await stop_local_reviewer()
-    if executor is not None:
-        await executor.stop()
+    # The requeue goes first: stopping the local reviewer has no time limit.
+    try:
+        if executor is not None:
+            await executor.stop()
+    finally:
+        await stop_local_reviewer()

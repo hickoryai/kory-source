@@ -217,6 +217,10 @@ The seat worker reads its host from `KORY_SOURCE_WORKER_HOST`. Leave that variab
 unset and logs, operator steps, and the admin switch stay generic
 ("the workstation with the logged-in router account pool"). Set it only in the
 worker process environment.
+Set `KORY_CODE_ROOT` there too, to the data folder of the relay on that machine, and
+the worker names its workstation when it polls, so the service can rank it by that
+workstation's room. There is no default: unset, the worker names none. See
+`docs/worker-pool.md`.
 `mira index-repos` requires one or more explicit `--repo owner/repo` arguments
 (or `--repo owner/repo=/checkout` for local rename detection). A deployment that
 relied on a built-in list sets `MIRA_INDEX_REPOS="owner/one owner/two"` instead;
@@ -352,6 +356,9 @@ are no longer read.
 The server logs the length and age of the review queue once a minute, and one
 line per finished review. See `docs/review-queue-metrics.md`.
 
+Decision saves have fixed time limits, and each writes one line with the time of
+every step. See `docs/decision-save-limits.md`.
+
 Run one service process and one or more seat workers. A worker polls with
 `POST /api/auto-review/work`, sending its in-flight work IDs in the JSON body
 (`{"exclude": [...], "import_capacity": 0|1}`), so the list has no length limit.
@@ -456,8 +463,9 @@ router or agent CLI and installs only the Codex CLI.
 A newer push does not cancel a review that is already running. That review
 posts on the head it started, and at most one newer head of the same pull
 request stays queued behind it. A later push replaces that queued head.
-Shutdown puts an unposted running head back on the queue. A head that has
-started posting is left alone.
+Shutdown puts an unposted running head back on the queue, in its earlier place.
+A head that has started posting is left alone. An orderly shutdown does not
+count as an interruption; a crash does.
 The third interruption skips the head with error code `interrupted_retry_cap`
 instead of queueing it again, so a head that keeps stopping the service is not
 retried forever.

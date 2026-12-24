@@ -22,7 +22,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from mira.auto_review.config import ENV_TOKEN, set_paused, switch_view
+from mira.auto_review.config import ENV_TOKEN, MAX_ASSOCIATION_CHARS, set_paused, switch_view
 from mira.auto_review.reviewer_routing import prompt_models
 from mira.auto_review.store import AutoReviewStore, AutoReviewWork
 from mira.dashboard.auth import ASSOCIATION_HEADER
@@ -68,7 +68,7 @@ class SeatWorker:
             return None
         boxes = get_network().workstations
         workstation = self.box
-        if not workstation and 0 < len(self.association) < 256:
+        if not workstation and 0 < len(self.association) <= MAX_ASSOCIATION_CHARS:
             try:
                 named = boxes.verified_workstation(self.association)
             except Exception:

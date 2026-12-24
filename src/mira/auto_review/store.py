@@ -15,6 +15,8 @@ A posted head is left on the commit it reviewed. A running head whose lease
 lapses goes back to ``queued``. A post interrupted during shutdown waits for
 lease expiry before checking GitHub for the outcome. After three interruptions
 the head is skipped, so a head that keeps stopping the service is not retried forever.
+An orderly shutdown is not one of the three. ``auto_review_runners`` lists the live
+executors, so one that a newer release has replaced claims nothing new.
 A waiting automatic review is skipped when every posted review of its head is 5/5.
 """
 
@@ -99,8 +101,12 @@ _WORK_ACTIVE = (
     "WHERE r.id = auto_review_work.request_id AND r.state = 'running')) "
 )
 
-# One shutdown or lapsed lease is one interruption. The third skip is terminal.
+# One lapsed lease is one interruption, and the third skips the head. An orderly
+# shutdown gives its interruption back; see ``forgive_shutdown``.
 MAX_INTERRUPTIONS = 3
+# An executor not seen for this long no longer holds older ones back.
+RUNNER_LIVE_SECONDS = 60.0
+_RUNNER_KEPT_SECONDS = 24 * 3600.0
 INTERRUPT_CAP_CODE = "interrupted_retry_cap"
 INTERRUPT_CAP_MESSAGE = (
     f"skipped after {MAX_INTERRUPTIONS} interrupted attempts; this head is not retried again"
@@ -219,6 +225,12 @@ CREATE INDEX IF NOT EXISTS auto_review_work_request_idx
     ON auto_review_work (request_id, state);
 CREATE TABLE IF NOT EXISTS auto_review_workers (
     id TEXT PRIMARY KEY,
+    seen_at DOUBLE PRECISION NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auto_review_runners (
+    id TEXT PRIMARY KEY,
+    release_name TEXT NOT NULL,
+    started_at DOUBLE PRECISION NOT NULL,
     seen_at DOUBLE PRECISION NOT NULL
 );
 CREATE TABLE IF NOT EXISTS auto_review_seat_owners (
@@ -1095,7 +1107,8 @@ class AutoReviewStore:
         another review of that head, so one lower or unverified score keeps
         this review. A review someone asked for runs, including one that was
         already queued when they asked. So does one that finished and only
-        waits to post, because skipping it would drop its findings.
+        waits to post or to repeat its decision check, because skipping it
+        would drop its findings.
         """
         head = (
             waiting.platform,
@@ -1206,6 +1219,80 @@ class AutoReviewStore:
                 (now + lease_seconds, now, request_id, worker),
             )
             return cur.rowcount == 1
+
+    @property
+    def _db_now(self) -> str:
+        """Seconds since 1970 on the database's clock, which every instance shares."""
+        if self._db._backend == "sqlite":
+            return "((julianday('now') - 2440587.5) * 86400.0)"
+        now = "NOW(6)" if self._db._backend == "mysql" else "clock_timestamp()"
+        return f"EXTRACT(EPOCH FROM {now})"
+
+    def register_runner(self, runner: str, release: str, started_at: float | None = None) -> float:
+        """List this executor as live and return its start time.
+
+        The first call takes the start time from the database. A later call
+        passes that time back, so an executor whose row was removed keeps its
+        place in the start order.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                f"DELETE FROM auto_review_runners WHERE seen_at < {self._db_now} - ?",  # noqa: S608
+                (_RUNNER_KEPT_SECONDS,),
+            )
+            cur.execute(
+                "INSERT INTO auto_review_runners (id, release_name, started_at, seen_at) "  # noqa: S608
+                f"VALUES (?, ?, COALESCE(?, {self._db_now}), {self._db_now}) "
+                "ON CONFLICT (id) DO UPDATE SET seen_at = excluded.seen_at",
+                (runner, release, started_at),
+            )
+            cur.execute("SELECT started_at FROM auto_review_runners WHERE id = ?", (runner,))
+            return float(cur.fetchone()[0])
+
+    def runner_replaced(self, runner: str) -> bool:
+        """True while a live executor of another release started after this one.
+
+        Start order decides, not the version number, so a rollback that starts
+        an older version takes over. The larger id breaks an equal start time.
+        That order is total, so exactly one of two releases is the newer one.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM auto_review_runners AS mine "  # noqa: S608
+                "JOIN auto_review_runners AS newer ON newer.release_name <> mine.release_name "
+                "AND (newer.started_at > mine.started_at "
+                "OR (newer.started_at = mine.started_at AND newer.id > mine.id)) "
+                f"WHERE mine.id = ? AND newer.seen_at >= {self._db_now} - ? LIMIT 1",
+                (runner, RUNNER_LIVE_SECONDS),
+            )
+            return cur.fetchone() is not None
+
+    def remove_runner(self, runner: str) -> None:
+        with self._cursor() as cur:
+            cur.execute("DELETE FROM auto_review_runners WHERE id = ?", (runner,))
+
+    def forgive_shutdown(self, worker: str) -> list[tuple[str, float]]:
+        """Give each unposted review of a stopping executor one interruption back.
+
+        The requeue that follows counts one, whoever makes it: this executor,
+        or the lease sweep when it had no time left. The total stays the same.
+        Returns each review's id and start time.
+        """
+        where = (
+            "WHERE state = 'running' AND posted_review_id IN ('', 'pending') AND lease_owner = ?"
+        )
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT id, started_at FROM auto_review_requests {where}",  # noqa: S608
+                (worker,),
+            )
+            rows = [(str(request_id), float(started)) for request_id, started in cur.fetchall()]
+            cur.execute(
+                "UPDATE auto_review_requests SET interrupt_count = interrupt_count - 1 "  # noqa: S608
+                + where,
+                (worker,),
+            )
+        return rows
 
     def _ensure_work_columns(self, cur: Any) -> None:
         """Add seat claim and failure metadata to existing databases."""
@@ -1742,8 +1829,14 @@ class AutoReviewStore:
                 (now, now, req.id, req.lease_owner),
             )
 
-    def retry_seat_failure(self, req: AutoReviewRequest, reason: str) -> None:
-        """Defer a failed seat attempt under its current lease, or record exhaustion."""
+    def retry_seat_failure(
+        self, req: AutoReviewRequest, reason: str, *, result_json: str = ""
+    ) -> None:
+        """Defer a failed seat attempt under its current lease, or record exhaustion.
+
+        ``result_json`` is a finished review whose decision check alone is
+        repeated. Without it, the retry reviews the head again.
+        """
         if req.seat_retry_count >= len(SEAT_RETRY_DELAYS):
             self.mark_skipped(
                 req.id,
@@ -1759,13 +1852,14 @@ class AutoReviewStore:
                 "UPDATE auto_review_requests SET state = 'queued', "
                 "seat_retry_count = seat_retry_count + 1, error_code = ?, error_message = ?, "
                 "lease_owner = '', lease_expires_at = 0, started_at = 0, finished_at = 0, "
-                "retry_result_json = '', verify_pending_post = 0, "
+                "retry_result_json = ?, verify_pending_post = 0, "
                 "post_attempts = 0, post_retry_since = 0, "
                 "retry_at = ?, updated_at = ? WHERE id = ? AND state = 'running' "
                 "AND posted_review_id = '' AND lease_owner = ? AND seat_retry_count = ?",
                 (
                     PROVIDER_ERROR_CODE,
                     reason[:1000],
+                    result_json,
                     now + SEAT_RETRY_DELAYS[req.seat_retry_count],
                     now,
                     req.id,

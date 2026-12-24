@@ -13,7 +13,7 @@ PR, object and evidence id.
 | HTTP | `GET /api/registry/prs/{owner}/{repo}/{number}/decisions[?expected_head_sha=]` |
 | HTTP | `POST /api/registry/questions` `{question, repo?, pr_number?, paths?, symbols?, as_of_commit?}` |
 | HTTP | `GET /api/registry/objects/{id}/evidence`, `/objects/{id}/history`, `/evidence/{evidence_id}`, `/coverage` |
-| MCP | `explain_pr_decisions(repo, pr_number, expected_head_sha?)`, `ask_source_question(question, repo?, pr_number?, paths?, symbols?, as_of_commit?, detail?)`: short by default, see [decision-search.md](decision-search.md) |
+| MCP | `explain_pr_decisions(repo, pr_number, expected_head_sha?)`, `ask_source_question(question, repo?, pr_number?, paths?, symbols?, as_of_commit?, detail?, judge?, judgment_token?, judgments?)`: short by default, see [decision-search.md](decision-search.md) |
 
 Dashboard calls derive access from the session's account id; MCP calls from the
 verified JWT `sub`, re-checked against the current policy on every call. The
@@ -82,7 +82,68 @@ necessary to reach the tool but never sufficient for corpus data.
   presented as what held at that commit.
 - Anything else, or a PR number without a repository: `needs_context`, naming
   what is missing. The service never guesses a repository and never runs an
-  open-ended agent task.
+  open-ended agent task. Over MCP the reply also has the best decision matches,
+  and the caller can judge them.
+
+## Judge the matches of a question
+
+A decision that no code anchor points at is found by its words, not by its
+paths. Over MCP the calling agent can judge those matches on its own seat. The
+service runs no model for it.
+
+**First call.** Pass `judge: true` and a `repo`.
+
+- Without paths or symbols the answer is `needs_context` with up to 8 `matches`
+  and a `judge_task`.
+- With paths or symbols the search runs beside the file history. The history's
+  answer is unchanged, and the hits are in `unjudged_matches`.
+- `matches_left_out` is `{count, at_least}`: the readable matches among the ranked
+  ones that were not offered. The count stops at 200 matches, offered ones
+  included, and `at_least` says that it did.
+- With `as_of_commit`, `judge_task.limits` and the cited answer say that the
+  matches are current records, not what held at that commit.
+- Without `judge`, a question with paths or symbols does no search. Without a
+  repository there are matches but no task.
+
+`repo` is not a filter. Matches come from every repository the caller may read,
+and each shows its own. The asked repository's and organization-wide records are
+listed first. When a person's ruling would be left out, it takes the place of
+the weakest agent record that matches the words less well.
+
+**Second call.** Answer `judge_task` and call again with the same `question`,
+its `judgment_token`, and `judgments`: a list of `{decision_id, relation,
+question_clause, decision_clause}`. `relation` is `reverses`, `narrows`,
+`widens`, `compatible` or `unrelated`. The clauses are exact quotes. The token is
+signed for that caller, question and set of decisions, and lasts two hours.
+
+The service reads each decision again as the caller may read it now, checks the
+quotes, and returns a `decision_judgment` with `judged_by: "caller"`. It checked
+the quotes, not the reasoning.
+
+| `decisions[].judgment` | Means |
+|---|---|
+| `conflict` | A person's record that the question goes against. Only this makes the verdict `conflict`. |
+| `differs_from_agent_record` | The question goes against an agent's record. It settles nothing. |
+| `compatible` | The record applies and agrees. |
+
+`unrelated_matches` and `unjudged_matches` are never citations. A false quote,
+or a decision whose words, author or scope changed since the offer, leaves that
+decision unjudged with a `fault`. An offered decision that the caller can no
+longer read keeps the answer partial and is not named. The verdict is `compatible` only when a person's record agrees, no
+judged record differs, and nothing is left unjudged.
+
+| `judgment_status` | Means |
+|---|---|
+| `unjudged` | There are matches, and nobody judged them. |
+| `partly_judged`, `judged` | Some or all of the offered matches were judged. |
+| `no_match` | The search found nothing. |
+| `search_failed` | The search did not finish. It is not evidence that nothing exists. |
+| `judgment_expired` | The token is too old. Ask the question again. |
+
+No question, task or judgment is stored. The signing key is one random value in
+the dashboard's `settings` table, made on first use, so every replica accepts
+the same tokens. If it cannot be read, or `repo` is too long for
+a token, the reply has the matches and no task.
 
 ## Check a ticket or plan
 

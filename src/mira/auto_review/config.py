@@ -16,6 +16,8 @@ from mira.config import FilterConfig, LLMConfig, MiraConfig, OverlapConfig, Revi
 
 ENV_FLAG = "KORY_SOURCE_AUTO_REVIEW"
 ENV_TOKEN = "KORY_SOURCE_AUTO_REVIEW_TOKEN"
+# The longest workstation association token a poll can carry.
+MAX_ASSOCIATION_CHARS = 255
 ENV_SOURCE_URL = "KORY_SOURCE_URL"
 ENV_WORKER_HOST = "KORY_SOURCE_WORKER_HOST"
 PAUSE_SETTING = "auto_review_paused"

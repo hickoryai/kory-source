@@ -1,4 +1,4 @@
-import { API_BASE, fetchJson, fetchPage, postJson } from "./http"
+import { apiFetch, fetchJson, fetchPage, postJson } from "./http"
 
 // Kory Source work and decision registry (fork-owned; see FORK.md).
 
@@ -163,10 +163,9 @@ async function putWorkText(
   workId: string,
   body: { title: string; text: string; base_title: string; base_text: string },
 ): Promise<{ work: WorkItem }> {
-  const res = await fetch(`${API_BASE}/api/registry/work/${encodeURIComponent(workId)}/text`, {
+  const res = await apiFetch(`/api/registry/work/${encodeURIComponent(workId)}/text`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     body: JSON.stringify(body),
   })
   if (res.ok) return res.json()

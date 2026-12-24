@@ -1,15 +1,12 @@
+import { apiFetch } from "@/lib/api/http"
 import { withBase } from "@/lib/base-path"
-import { API_BASE } from "@/lib/api/http"
 
 const STATE_KEY = "mira.google-state"
 const NONCE_KEY = "mira.google-nonce"
 
 /** A one-time nonce from the server. Google must put it in the ID token's `nonce` claim. */
 export async function requestGoogleNonce(): Promise<string> {
-  const res = await fetch(`${API_BASE}/api/auth/google/nonce`, {
-    method: "POST",
-    credentials: "include",
-  })
+  const res = await apiFetch("/api/auth/google/nonce", { method: "POST" })
   const data: unknown = res.ok ? await res.json() : null
   const nonce = (data as { nonce?: unknown } | null)?.nonce
   if (typeof nonce !== "string" || !nonce) throw new Error("Google sign-in is unavailable")

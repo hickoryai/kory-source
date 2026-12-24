@@ -202,3 +202,11 @@ Nothing changes for a worker that sends the shared token. It may add
 `X-Kory-Source-Workstation-Association`: when that names a dedicated workstation,
 its reading ranks the worker. Any other workstation there is ignored. A worker
 that names none has no reading, so it comes after every known room.
+
+`python -m mira.auto_review.worker` sends that header with each poll when
+`KORY_CODE_ROOT` names the relay's data folder. It reads the token from
+`workstation/association.json` there before every poll, because the relay
+replaces it about once a minute. If the file is missing, unreadable, malformed
+or expired, the worker logs the reason once and polls without the header. With
+`KORY_CODE_ROOT` unset it sends no header and logs nothing. The token goes only
+to `KORY_SOURCE_URL`: a poll never follows a redirect, and answers do not carry it.
