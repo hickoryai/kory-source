@@ -1286,7 +1286,7 @@ and queued for one connection.
   `src/mira/registry/db.py`: the waits and steps it reports. No upstream file and
   no schema changes.
 
-## Lock waits off the shared connection (HAI-16517)
+## Lock waits off the shared connection (HAI-16517, HAI-16536)
 
 A write that waited for a lock held the connection that every other registry
 call of its process needs.
@@ -1305,8 +1305,8 @@ call of its process needs.
   for how long, and the "busy" answer (HTTP 503 with `Retry-After`).
 - `src/mira/registry/agent_network.py`, `src/mira/registry/agent_stream.py`,
   `src/mira/registry/workstations.py`, `src/mira/registry/workstation_stream.py`
-  and `src/mira/poll_threads.py`: the streams' own connection and threads, and
-  the log line for slow polls.
+  and `src/mira/poll_threads.py`: the streams' own connection and threads,
+  polls that never wait for a second try, and the log line for slow polls.
 - `src/mira/registry/provenance.py`, `src/mira/registry/imports.py` and
   `src/mira/registry/session_history.py`: quotes checked in memory, and a
   transcript that lost a deadlock stored again.

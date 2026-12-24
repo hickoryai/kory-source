@@ -364,7 +364,7 @@ async def agent_stream(ws: WebSocket) -> None:
                 elif pending:
                     # Resuming a batch selected earlier: the lease and the session
                     # must still be current, or this connection stops here.
-                    await poll_threads.stream_poll(net.bound, actor, row["id"], lease)
+                    await poll_threads.stream_poll(net.stream_recheck, actor, row["id"], lease)
                 delivered = 0
                 while pending and now >= blocked_until:
                     # Between messages, stop for a client frame (an ack for one
