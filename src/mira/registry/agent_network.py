@@ -44,10 +44,11 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from mira.registry import busy
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,10 @@ MESSAGING_UNAVAILABLE = (
 # Serializes every agent-network write across service instances (PostgreSQL
 # advisory lock, MySQL named lock); SQLite writers already serialize.
 LOCK_KEY = 1530_9001
+# How long a registration or another write here keeps trying for a held lock.
+WRITE_SECONDS = 5.0
+# The longest statement on the streams' own connection.
+STREAM_STATEMENT_SECONDS = 5.0
 METADATA_FIELDS = ("task", "repo", "workstation", "ticket", "pr", "client", "parent_session")
 _ADDRESS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _WORKSTATION_PRINCIPAL = "verified-workstation"
@@ -370,6 +375,10 @@ class AgentNetwork:
         self._own_renewals: AgentNetwork | None = None
         self._own_renewals_lock = threading.Lock()
         self._own_renewals_used = 0.0
+        self._own_streams: AgentNetwork | None = None
+        self._own_streams_lock = threading.Lock()
+        # Until then no poll asks for the write lock again: one poll just failed to get it.
+        self._polls_blocked_until = 0.0
 
     @property
     def workstations(self) -> Any:
@@ -389,15 +398,13 @@ class AgentNetwork:
         cannot change that state between the check and the write. A nested
         call joins the outer transaction and its lock.
         """
-        # The depth is read under the connection lock that transaction() takes,
-        # so it only counts this thread's own transaction: a writer that waited
-        # for another thread's transaction on the same connection still locks.
-        with getattr(self.db, "_lock", None) or contextlib.nullcontext():
-            outer = bool(getattr(self.db, "_depth", 0))
-            with self.db.transaction():
-                if self.db.server and not outer:
-                    self.db.execute("SELECT pg_advisory_xact_lock(?)", (LOCK_KEY,))
-                yield
+        with self.db.transaction_holding(
+            "SELECT pg_advisory_xact_lock(?)",
+            (LOCK_KEY,),
+            nested=False,
+            seconds=WRITE_SECONDS,
+        ):
+            yield
 
     # ── rows ──────────────────────────────────────────────────────────
 
@@ -598,6 +605,7 @@ class AgentNetwork:
             return f"{GENERATED_PREFIX}{uuid.uuid4().hex}"
         return _address(requested)
 
+    @busy.retried(WRITE_SECONDS)
     def register(self, actor: Actor, args: dict) -> dict:
         """Register or re-register a session. Returns its address and a new lease.
 
@@ -913,6 +921,60 @@ class AgentNetwork:
         if own is not None:
             own.db.close_quietly()
 
+    def for_streams(self) -> AgentNetwork:
+        """The same directory over one more connection, for every open stream of this process.
+
+        A save or an import that holds up the shared connection then holds up no
+        stream. On SQLite, and when the connection cannot be opened, it is this
+        directory itself. Opening it can block: call this off the event loop.
+        """
+        if not self.db.server:
+            return self
+        with self._own_streams_lock:
+            if self._own_streams is None:
+                db = None
+                try:
+                    db = self.db.sibling()
+                    db.limit_lock_waits(
+                        busy.LOCK_WAIT_SECONDS, statement_seconds=STREAM_STATEMENT_SECONDS
+                    )
+                except Exception as exc:
+                    if db is not None:
+                        db.close_quietly()
+                    logger.warning(
+                        "Streams use the shared connection; opening their own failed: %s",
+                        type(exc).__name__,
+                    )
+                    return self
+                self._own_streams = AgentNetwork(
+                    db, clock=self.clock, members=self.members, notifier=self.notifier
+                )
+            return self._own_streams
+
+    def close_streams(self) -> None:
+        """Close the streams' own connection. The next stream opens a new one."""
+        with self._own_streams_lock:
+            own, self._own_streams = self._own_streams, None
+        if own is not None:
+            own.db.close_quietly()
+
+    @contextlib.contextmanager
+    def polling(self) -> Iterator[None]:
+        """One poll of an open stream: it asks for a held lock once and never waits its turn.
+
+        Every open stream polls each second on one connection. While somebody
+        holds the write lock, one of them tries it each second and the others
+        raise ``RegistryBusy`` at once, so a check-in still finds the connection.
+        """
+        if time.monotonic() < self._polls_blocked_until:
+            raise busy.RegistryBusy()
+        try:
+            with busy.patience(0):
+                yield
+        except busy.RegistryBusy:
+            self._polls_blocked_until = time.monotonic() + 1.0
+            raise
+
     @staticmethod
     def _renewed_fields(args: dict) -> dict:
         changes = {name: _text(args, name) for name in METADATA_FIELDS if name in args}
@@ -997,6 +1059,7 @@ class AgentNetwork:
                 return False
         return True
 
+    @busy.retried(WRITE_SECONDS)
     def renew(self, actor: Actor, args: dict) -> dict:
         """Extend the session and refresh any metadata field that is present."""
         if not self.cleanup_job_running:
@@ -1051,13 +1114,14 @@ class AgentNetwork:
         Optionally renews, then returns up to a batch of queued messages not in
         ``exclude`` and the ids of every message still queued for the session.
         """
-        # An idle stream may be the only traffic driving periodic pruning.
-        if renew and self.clock() - self._pruned_at >= PRUNE_INTERVAL_SECONDS:
-            self.expire_stale()
-        with self._locked():
-            row = self.bound(actor, session_id, lease)
-            expires = self._extend(row) if renew else None
-            queued, messages = self._deliver(row["id"], exclude)
+        with self.polling():
+            # An idle stream may be the only traffic driving periodic pruning.
+            if renew and self.clock() - self._pruned_at >= PRUNE_INTERVAL_SECONDS:
+                self.expire_stale()
+            with self._locked():
+                row = self.bound(actor, session_id, lease)
+                expires = self._extend(row) if renew else None
+                queued, messages = self._deliver(row["id"], exclude)
         return {"expires_at": expires, "messages": messages, "queued": queued}
 
     def close(self, actor: Actor, args: dict) -> dict:

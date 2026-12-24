@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -26,6 +27,7 @@ from mira.registry.access import (
     session_subject,
 )
 from mira.registry.attribution import Attribution, tool_attribution
+from mira.registry.busy import RegistryBusy
 from mira.registry.decision_passages import Passage, nominate
 from mira.registry.imports import (
     IMPORT_ACTOR_SUB,
@@ -60,6 +62,9 @@ else:
 
 IMPORTER = "session_history"
 VERSION = "1"
+# Attempts to store one transcript when the database ends a deadlock.
+STORE_ATTEMPTS = 3
+logger = logging.getLogger(__name__)
 SYSTEMS = ("kory_code_session", "agent_memory", "offbox_session")
 EVENT_TYPES = ("user", "text")
 FILE_DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -954,24 +959,15 @@ class SessionHistoryImporter:
                         for passage in passages
                     )
                 self.failure_position = (index, len(pending), "record")
-                with self._lock(namespace):
-                    if not self._new_files([entry], namespace):
-                        continue
-                    run = self.runs.get(run["run_id"])
-                    with self.runs.page(run, self.access) as page_counts:
-                        page_counts["files_read"] += 1
-                        page_counts["excluded_events"] += file.excluded
-                        if unresolved_count:
-                            page_counts["passages_unresolved"] += unresolved_count
-                            page_counts["transcripts_deferred"] += 1
-                        else:
-                            self._record(run, file, candidates, page_counts)
-                            run["next_checkpoint"] = {"evidence_id": file.revision.evidence_id}
-                    counts.update(page_counts)
-                    if unresolved_count and "failure" not in out:
-                        out["failure"] = _failure(
-                            next(iter(unresolved.values())), classify_position
-                        )
+                stored = self._store_file(
+                    namespace, run["run_id"], entry, file, candidates, unresolved_count
+                )
+                if stored is None:
+                    continue
+                run, page_counts = stored
+                counts.update(page_counts)
+                if unresolved_count and "failure" not in out:
+                    out["failure"] = _failure(next(iter(unresolved.values())), classify_position)
             self.failure_position = None
             self.failure_source = ""
             with self._lock(namespace):
@@ -1009,6 +1005,42 @@ class SessionHistoryImporter:
                             errors=[self._interrupted(exc)],
                         )
             raise
+
+    def _store_file(
+        self,
+        namespace: str,
+        run_id: str,
+        entry: BundleEntry,
+        file: BundleFile,
+        candidates: list,
+        unresolved: int,
+    ) -> tuple[dict, Counter[str]] | None:
+        """Store one transcript, all of it or nothing. None when it is already stored.
+
+        The database can end this transaction to break a deadlock with another
+        importer. Nothing of the transcript is stored then, so it starts again.
+        """
+        for attempt in range(1, STORE_ATTEMPTS + 1):
+            try:
+                with self._lock(namespace):
+                    if not self._new_files([entry], namespace):
+                        return None
+                    run = self.runs.get(run_id)
+                    with self.runs.page(run, self.access) as page_counts:
+                        page_counts["files_read"] += 1
+                        page_counts["excluded_events"] += file.excluded
+                        if unresolved:
+                            page_counts["passages_unresolved"] += unresolved
+                            page_counts["transcripts_deferred"] += 1
+                        else:
+                            self._record(run, file, candidates, page_counts)
+                            run["next_checkpoint"] = {"evidence_id": file.revision.evidence_id}
+                return run, page_counts
+            except RegistryBusy:
+                if attempt == STORE_ATTEMPTS:
+                    raise
+                logger.warning("A transcript met a deadlock and starts again (%d)", attempt)
+        return None
 
     def _interrupted(self, exc: BaseException) -> str:
         """The run's error: the redacted exception chain and the transcript it stopped on."""
@@ -1066,6 +1098,7 @@ class SessionHistoryImporter:
                 ticket=file.meta.get("ticket", ""),
                 session_history=True,
                 touch_text=touch,
+                store=self.store,
             )
             if not ids:
                 raise RegistryError("could not materialize a session decision")

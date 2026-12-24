@@ -53,6 +53,7 @@ from mira.registry.auth import (
     ReceiveOnlyToken,
     verify_mcp_header,
 )
+from mira.registry.busy import RegistryBusy
 from mira.registry.db import SEARCH_SECONDS, DecisionSearchTimeout
 from mira.registry.decision_evidence import (
     CLAIM,
@@ -1364,11 +1365,11 @@ async def _tool_reply(
             value = await _call_tool(name, args, actor, evidence, save=save)
         else:
             value = await _call_tool(name, args, actor, evidence)
-    except (RegistryError, KeyError, ValueError) as exc:
+    except (RegistryError, RegistryBusy, KeyError, ValueError) as exc:
         save.outcome = _refused_outcome(exc)
         if isinstance(exc, AccessDenied):
             text = "not found"  # uniform: says nothing about what exists
-        elif isinstance(exc, RegistryError):
+        elif isinstance(exc, (RegistryError, RegistryBusy)):
             text = str(exc)
         else:
             text = f"invalid or missing argument {exc}"
@@ -1442,6 +1443,8 @@ async def _ticket_tool_reply(
         code, message = "forbidden", str(exc)
     except RegistryError as exc:
         code, message = "invalid_request", str(exc)
+    except RegistryBusy as exc:
+        code, message = "busy", str(exc)
     return _tool_error(msg_id, _text({"code": code, "message": message}))
 
 

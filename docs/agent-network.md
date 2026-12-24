@@ -169,6 +169,11 @@ used for permissions is resolved again against the current accounts.
   renewal that changes the repository, its platform, the workstation link or
   the start request still takes the lock, as every renewal does on SQLite.
   Traces tag the call `mira.kind` `renew_alone` or `renew_locked`.
+- **A held lock ends in "busy", not in silence.** On PostgreSQL and MySQL a
+  write here waits half a second for a lock (one second on MySQL). Then it gives
+  the database connection up, pauses and tries again. After 5 seconds it answers
+  "The registry is busy with another write. Try again in a moment." Nothing was
+  changed, so the caller keeps its lease and can send the same call again.
 - **Retention.** Finished messages are deleted 7 days after they were sent.
   An ended session's details (task, repository, workstation and the other
   metadata) are cleared 7 days after it ends. An address the caller chose,
@@ -276,6 +281,15 @@ write the client does not take within 10 seconds ends the stream.
 | `4403` | The token cannot act for this session. | Stop; check the token's `sub`, `owner` and `session`. |
 | `4409` | A newer registration replaced this lease. | Stop. This connection is obsolete. |
 | `4410` | The session ended (closed or expired). | Register the same address, then reconnect. |
+| `1013` | The database was busy while the stream opened. | Reconnect with the same token and lease. |
+
+On PostgreSQL and MySQL all open streams of a process share one database
+connection of their own, so a long save or import does not hold up a stream. A
+poll that finds a lock held delivers nothing, keeps the stream open and is
+repeated a second later. Client frames are answered in the meantime. When polls
+take over 5 seconds, the log says so at most every 30 seconds, with counts and
+times only: `Stream polls are slow: 3 of 12 open polls have waited over 5 s, the
+longest 8.2 s`.
 
 A message on another instance that shares the database arrives within one
 second. A message on the same instance arrives at once.
@@ -494,6 +508,10 @@ check-in. `headroom` is the optional account report in
 | `4403` | The token or secret cannot act for this workstation. | Stop; check the id, secret and the token's person. |
 | `4408` | No check-in for 60 seconds. | Reconnect and check in. |
 | `4409` | A newer connection replaced this one. | Stop. This connection is obsolete. |
+| `1013` | The database was busy while the stream opened. | Reconnect. |
+
+A frame that finds the database busy for 5 seconds gets an `error` frame and the
+connection stays open. Send the frame again.
 
 ### Presence
 

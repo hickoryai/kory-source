@@ -9,6 +9,7 @@ import pytest
 
 from mira.llm.kory import RouterTransportError
 from mira.registry.access import AccessDenied
+from mira.registry.busy import RegistryBusy
 from mira.registry.db import RegistryDB
 from mira.registry.decision_llm import ClassificationTimeout, DecisionClassifier
 from mira.registry.imports import Candidate, ImportRuns
@@ -1533,3 +1534,55 @@ def test_change_request_as_a_spawned_sessions_first_prompt_keeps_owner_words(set
         "We decided the middle note is binding.": "agent",
     }
     assert rows["We decided the export stays weekly."]["authority_tier"] == "explicit_human"
+
+
+def test_quotes_are_checked_without_reading_the_transcript_back(setup, monkeypatch):
+    """A long transcript has thousands of passages, and one read of it is slow."""
+    tmp_path, _, registry, sources, transcript, classifier = setup
+    _write(transcript)
+    bundle = _bundle(tmp_path / "bundle", sources)
+
+    def read_back(*_):
+        raise AssertionError("read the stored transcript")
+
+    monkeypatch.setattr(ProvenanceStore, "revision", read_back)
+    report = _importer(registry, bundle, classifier).run(apply=True)
+    assert report["counts"]["by_agent"] == 1
+
+
+def test_a_transcript_that_loses_a_deadlock_is_stored_whole(setup, monkeypatch):
+    tmp_path, _, registry, sources, transcript, classifier = setup
+    _write(transcript)
+    bundle = _bundle(tmp_path / "bundle", sources)
+    importer = _importer(registry, bundle, classifier)
+    record, lost = importer._record, []
+
+    def lose(*args):
+        record(*args)
+        if len(lost) < 2:
+            lost.append(1)
+            raise RegistryBusy()
+
+    monkeypatch.setattr(importer, "_record", lose)
+    report = importer.run(apply=True)
+    assert len(lost) == 2 and classifier.calls == 1  # the model is not asked again
+    assert report["counts"]["files_read"] == report["counts"]["stored_evidence"] == 1
+    assert registry.db.execute("SELECT COUNT(*) FROM registry_decisions") == [(1,)]
+
+
+def test_a_transcript_that_keeps_losing_is_left_for_the_next_run(setup, monkeypatch):
+    tmp_path, _, registry, sources, transcript, classifier = setup
+    _write(transcript)
+    bundle = _bundle(tmp_path / "bundle", sources)
+    importer = _importer(registry, bundle, classifier)
+
+    def lose(*_):
+        raise RegistryBusy()
+
+    monkeypatch.setattr(importer, "_record", lose)
+    with pytest.raises(RegistryBusy):
+        importer.run(apply=True)
+    assert registry.db.execute("SELECT status FROM registry_import_runs") == [("incomplete",)]
+    assert registry.db.execute("SELECT 1 FROM registry_source_revisions") == []
+    report = _importer(registry, bundle, classifier).run(apply=True)
+    assert report["counts"]["by_agent"] == 1

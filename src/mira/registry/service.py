@@ -19,6 +19,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -52,6 +53,7 @@ from mira.registry.authority import (
     check_symmetric,
     pair_key,
 )
+from mira.registry.busy import RegistryBusy, Retry, patience, retried
 from mira.registry.conflicts import (
     MAX_CANDIDATES,
     RECHECK_JUDGE_TIMEOUT_SECONDS,
@@ -1128,9 +1130,7 @@ class Registry:
         a transaction-scoped advisory lock on the object id, so two writers
         cannot both allocate the same decision revision.
         """
-        with self.db.transaction():
-            if self.db.server:
-                self.db.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (object_id,))
+        with self.db.transaction_holding("SELECT pg_advisory_xact_lock(hashtext(?))", (object_id,)):
             yield
 
     @contextmanager
@@ -1139,9 +1139,7 @@ class Registry:
         if type not in ANCESTRY_TYPES:
             yield
             return
-        with self.db.transaction():
-            if self.db.server:
-                self.db.execute("SELECT pg_advisory_xact_lock(?)", (_ANCESTRY_LOCK,))
+        with self.db.transaction_holding("SELECT pg_advisory_xact_lock(?)", (_ANCESTRY_LOCK,)):
             yield
 
     def _ancestry_out(self, node: str) -> list[str]:
@@ -1735,7 +1733,19 @@ class Registry:
                 raise SaveUnconfirmed(save.object_id)
         return save.record
 
-    def _record_object(
+    def _record_object(self, save: SaveBudget, *args: Any) -> tuple[dict, list[str], bool]:
+        """Store the record. Start again, off the connection, while a lock it needs is held."""
+        retry = Retry()
+        retry.until = save.deadline
+        while True:
+            try:
+                return self._record_once(save, *args)
+            except RegistryBusy as exc:
+                save.step("db_lock")
+                if save.expired or not retry.wait():
+                    raise SaveTimedOut() from exc
+
+    def _record_once(
         self,
         save: SaveBudget,
         kind: str,
@@ -1887,6 +1897,7 @@ class Registry:
     ) -> dict:
         return (await self.put_object({**fields, "kind": "work"}, actor, access=access))["object"]
 
+    @retried()
     def update_work(
         self, work_id: str, fields: dict, actor: Actor, access: AccessContext | None = None
     ) -> dict:
@@ -2511,6 +2522,7 @@ class Registry:
                 (c["id"], c["id"].lower(), obj["corpus_id"]),
             )
 
+    @retried()
     def owner_supersede(
         self,
         new_id: str,
@@ -2547,6 +2559,7 @@ class Registry:
                 self._replace(old, actor)
         return "superseded"
 
+    @retried()
     def owner_conflict(
         self,
         new_id: str,
@@ -2756,6 +2769,7 @@ class Registry:
             )
         return (None, reason) if reason else (judgment, "")
 
+    @retried()
     def _save_conflict_check(
         self,
         object_id: str,
@@ -2805,6 +2819,7 @@ class Registry:
                 existing_clause=judgment["existing_clause"],
             )
 
+    @retried()
     def _set_conflict_check(self, object_id: str, value: str, reason: str = "") -> dict:
         """Write only the check result onto the current row (the judge may take a while)."""
         with self._object_lock(object_id):
@@ -3162,9 +3177,9 @@ class Registry:
         """
         from mira.registry.repository_scope import try_ownership_lock
 
-        # Saving the check needs the ownership lock too. A save holds that lock
-        # when it asks for a row, or for this record's lock, so waiting for it
-        # here could deadlock. When it is taken, the next pass finishes the check.
+        # Saving the check needs the ownership lock too. While a repository switch
+        # holds it (on MySQL, any save), waiting for it with these rows held
+        # could deadlock, so the next pass finishes the check.
         if not try_ownership_lock(self.db) or not self._hold_rows((now["id"], *answered)):
             return False
         now = self.get(now["id"])
@@ -3179,6 +3194,7 @@ class Registry:
         ]
         return self._judge_inputs(now, live) == answered
 
+    @retried()
     def _put_off(self, run: _RecheckPass, object_id: str, same_turn: bool) -> bool:
         """Save a failed record's retry time, unless another pass took over."""
         with self.db.transaction():
@@ -3187,6 +3203,7 @@ class Registry:
             _recheck_state.put_off(self.db, object_id, self.clock(), same_turn=same_turn)
         return True
 
+    @retried()
     def _keep_verdict(
         self, run: _RecheckPass, obj: dict, cand: dict, judgment: dict, digest: str
     ) -> bool:
@@ -3974,6 +3991,7 @@ class Registry:
             created_by=f"{actor.kind}:{actor.sub}",
         )
 
+    @retried()
     def confirm(self, object_id: str, actor: Actor, access: AccessContext | None = None) -> dict:
         """A person takes an agent's record as their own.
 
@@ -4038,6 +4056,7 @@ class Registry:
                 results.append({"id": object_id, "ok": True, "status": obj["status"]})
         return results
 
+    @retried()
     def retire(
         self,
         object_id: str,
@@ -4230,6 +4249,7 @@ class Registry:
                 return True
         return False
 
+    @retried()
     def resolve_conflict(
         self,
         object_id: str,
@@ -4325,6 +4345,7 @@ class Registry:
     _EXPIRED = "status IN ('rejected', 'retired') AND status_reason = 'expired'"
     _RECOVERED_EVENT = "recovered_from_expiry"
 
+    @retried()
     def recover_expired(self, batch: int = 500) -> dict:
         """Give every claim the former 14-day expiry rejected the state it would have had.
 
@@ -4428,6 +4449,7 @@ class Registry:
     _PERSON_APPROVAL_EVENTS = ("approved", "approved_supersede")
     _TIER_EVENT = "tier_from_person_approval"
 
+    @retried()
     def settle_approved_tiers(self, batch: int = 500) -> dict:
         """Give the explicit_human tier to claims a person approved before records.
 
@@ -4553,15 +4575,19 @@ class Registry:
     def on_push(self, repo: str, branch: str) -> list[str]:
         changed = []
         for listed in self._on_branch(repo, branch):
-            with self._object_lock(listed["id"]):
-                obj = self.get(listed["id"])  # re-read and recheck under the lock
-                if not self._on_this_branch(obj, repo, branch) or obj["realization"] != "stated":
-                    continue
-                obj["realization"] = "in_progress"
-                self._write(obj)
-                self._lifecycle(obj, "realization_in_progress", None)
-                changed.append(obj["id"])
+            changed += self._push_event(listed["id"], repo, branch)
         return changed
+
+    @retried()
+    def _push_event(self, object_id: str, repo: str, branch: str) -> list[str]:
+        with self._object_lock(object_id):
+            obj = self.get(object_id)  # re-read and recheck under the lock
+            if not self._on_this_branch(obj, repo, branch) or obj["realization"] != "stated":
+                return []
+            obj["realization"] = "in_progress"
+            self._write(obj)
+            self._lifecycle(obj, "realization_in_progress", None)
+            return [obj["id"]]
 
     @staticmethod
     def _on_this_branch(obj: dict, repo: str, branch: str) -> bool:
@@ -4592,16 +4618,35 @@ class Registry:
         for listed in self._on_branch(repo, branch):
             if listed["realization"] in ("merged", "merged_with_conflict"):
                 continue
-            with self._object_lock(listed["id"]):
-                obj = self.get(listed["id"])
-                if not self._on_this_branch(obj, repo, branch):
-                    continue
-                changed += self._pull_request_event(
-                    obj, action, merged, pr_url, merge_commit, merged_at=merged_at
-                )
+            changed += self._locked_pull_request_event(
+                listed["id"],
+                lambda obj: self._on_this_branch(obj, repo, branch),
+                (action, merged, pr_url, merge_commit),
+                merged_at,
+            )
         # The same ticket's other decisions in this repository follow this PR.
         return changed + self.follow_tickets_of(changed, repo=repo)
 
+    @retried()
+    def _locked_pull_request_event(
+        self,
+        object_id: str,
+        applies: Callable[[dict], bool],
+        event: tuple[str, bool, str, str],
+        merged_at: float | None,
+    ) -> list[str]:
+        """``_pull_request_event`` for a record that still matches once it is locked.
+
+        Each record starts again by itself, so the ones already changed stay in
+        their caller's list and their tickets follow.
+        """
+        with self._object_lock(object_id):
+            obj = self.get(object_id)
+            if not applies(obj):
+                return []
+            return self._pull_request_event(obj, *event, merged_at=merged_at)
+
+    @patience(math.inf)  # a merge is reported once, as a webhook is
     def observe_merge(
         self,
         repo: str,
@@ -4652,13 +4697,12 @@ class Registry:
                 (repo.lower(), *chunk),
             )
         for listed in listed_rows:
-            with self._object_lock(listed["id"]):
-                obj = self.get(listed["id"])  # re-read and recheck under the lock
-                if not self._merge_candidate(obj, repo, sessions):
-                    continue
-                changed += self._pull_request_event(
-                    obj, "closed", True, "", merge_sha, merged_at=merged_at
-                )
+            changed += self._locked_pull_request_event(
+                listed["id"],
+                lambda obj: self._merge_candidate(obj, repo, sessions),
+                ("closed", True, "", merge_sha),
+                merged_at,
+            )
         changed += self._record_work_merge(repo, sessions, merge_sha)
         # The tickets' other decisions in this repository follow this merge.
         changed += self.follow_tickets_of(changed, repo=repo)
@@ -4679,19 +4723,25 @@ class Registry:
                 kind="work",
             )
             for listed in listed_rows:
-                with self._object_lock(listed["id"]):
-                    obj = self.get(listed["id"])  # re-read and recheck under the lock
-                    if (
-                        obj["kind"] != "work"
-                        or obj["merge_commit"]
-                        or obj["repo"].lower() != repo.lower()
-                        or obj["session"] not in sessions
-                    ):
-                        continue
-                    obj["merge_commit"] = merge_sha
-                    self._write(obj)
-                    changed.append(obj["id"])
+                changed += self._record_one_work_merge(listed["id"], repo, sessions, merge_sha)
         return changed
+
+    @retried()
+    def _record_one_work_merge(
+        self, work_id: str, repo: str, sessions: set[str], merge_sha: str
+    ) -> list[str]:
+        with self._object_lock(work_id):
+            obj = self.get(work_id)  # re-read and recheck under the lock
+            if (
+                obj["kind"] != "work"
+                or obj["merge_commit"]
+                or obj["repo"].lower() != repo.lower()
+                or obj["session"] not in sessions
+            ):
+                return []
+            obj["merge_commit"] = merge_sha
+            self._write(obj)
+            return [obj["id"]]
 
     @staticmethod
     def _merge_candidate(obj: dict, repo: str, sessions: set[str]) -> bool:
@@ -4977,7 +5027,6 @@ class Registry:
             return
         merged = found["state"] == "merged"
         moves = ("stated", "in_progress", "submitted") if merged else ("stated", "in_progress")
-        action = "closed" if merged else "opened"
         for listed in group:
             if listed["realization"] not in moves or listed["kind"] not in CLAIM_KINDS:
                 continue
@@ -5001,30 +5050,35 @@ class Registry:
                     after = "merged_with_conflict" if self.unresolved(listed) else "merged"
                 out["changes"].append(self._follow_change(key, listed, after, found))
                 continue
-            with self._object_lock(listed["id"]):
-                obj = self.get(listed["id"])  # re-read and recheck under the lock
-                if (
-                    obj["repo"].lower() != scope
-                    or obj["realization"] not in moves
-                    or obj["status"] not in LIVE_STATUSES
-                    or obj["kind"] not in CLAIM_KINDS
-                    or self._not_followed(obj, found)
-                ):
-                    continue
-                before = dict(obj)
-                pr = found["pr"] if found["pr"] and not obj["pr"] else ""
-                if self._pull_request_event(
-                    obj,
-                    action,
-                    merged,
-                    pr,
-                    found["merge_commit"],
-                    merged_at=found["merged_at"] if merged else None,
-                    via_ticket=key,
-                ):
-                    out["changes"].append(
-                        self._follow_change(key, before, obj["realization"], found)
-                    )
+            out["changes"] += self._follow_one(key, listed["id"], scope, moves, found)
+
+    @retried()
+    def _follow_one(
+        self, key: str, object_id: str, scope: str, moves: tuple[str, ...], found: dict
+    ) -> list[dict]:
+        merged = found["state"] == "merged"
+        with self._object_lock(object_id):
+            obj = self.get(object_id)  # re-read and recheck under the lock
+            if (
+                obj["repo"].lower() != scope
+                or obj["realization"] not in moves
+                or obj["status"] not in LIVE_STATUSES
+                or obj["kind"] not in CLAIM_KINDS
+                or self._not_followed(obj, found)
+            ):
+                return []
+            before = dict(obj)
+            if not self._pull_request_event(
+                obj,
+                "closed" if merged else "opened",
+                merged,
+                found["pr"] if found["pr"] and not obj["pr"] else "",
+                found["merge_commit"],
+                merged_at=found["merged_at"] if merged else None,
+                via_ticket=key,
+            ):
+                return []
+            return [self._follow_change(key, before, obj["realization"], found)]
 
     @classmethod
     def _not_followed(cls, obj: dict, found: dict) -> str:
@@ -6638,25 +6692,31 @@ class Registry:
         An item with links is written as ``pending_links`` and only marked
         ``synced`` once its links are in, so a crash between the two passes is
         retried by the next run instead of being skipped as unchanged.
+
+        Each item has its own time to wait for a held lock. When one runs out of
+        it, the items stored before it get their links and ``RegistryBusy`` is
+        raised; sending the batch again goes on from there.
         """
         if not source_system or ":" in source_system:
             raise RegistryError("source_system is required and may not contain ':'")
         results: list[dict] = []
         touched: list[tuple[dict, dict]] = []
+        gave_up: RegistryBusy | None = None
         for item in items:
             try:
                 try:
-                    with self.db.transaction():
-                        outcome, obj = self._upsert_import(
-                            source_system, item, actor, status, basis, corpus
-                        )
-                        self._classify_import(obj, outcome, item)
+                    outcome, obj = self._import_item(
+                        source_system, item, actor, status, basis, corpus
+                    )
                 except _ConcurrentInsert:
-                    with self.db.transaction():
-                        outcome, obj = self._upsert_import(
-                            source_system, item, actor, status, basis, corpus
-                        )
-                        self._classify_import(obj, outcome, item)
+                    outcome, obj = self._import_item(
+                        source_system, item, actor, status, basis, corpus
+                    )
+            except RegistryBusy as exc:
+                if self.db.held_by_this_thread:
+                    raise  # the caller's transaction, and every item in it, is undone
+                gave_up = exc
+                break
             except RegistryError as exc:
                 results.append(
                     {"source_id": item.get("source_id"), "outcome": "error", "error": str(exc)}
@@ -6671,8 +6731,7 @@ class Registry:
             ):
                 touched.append((item, obj))
         for item, obj in touched:
-            with self.db.transaction():
-                sync, errors = self._import_links(source_system, item, obj, actor)
+            sync, errors = self._import_item_links(source_system, item, obj, actor)
             for res in results:
                 if res.get("object_id") == obj["id"]:
                     res["sync_status"] = sync
@@ -6684,7 +6743,21 @@ class Registry:
         if any(r.get("outcome") == "created" for r in results):
             # Comments that arrived before their parent attach to it now.
             _split.fill_comment_parents(self.db)
+        if gave_up is not None:
+            raise gave_up
         return results
+
+    @retried()
+    def _import_item(self, source_system: str, item: dict, *args: Any) -> tuple[str, dict]:
+        with self.db.transaction():
+            outcome, obj = self._upsert_import(source_system, item, *args)
+            self._classify_import(obj, outcome, item)
+        return outcome, obj
+
+    @retried()
+    def _import_item_links(self, *args: Any) -> tuple[str, list]:
+        with self.db.transaction():
+            return self._import_links(*args)
 
     def _classify_import(self, obj: dict, outcome: str, item: dict) -> None:
         """Say again whose words an imported decision is: its text or author may have changed."""
@@ -7011,8 +7084,7 @@ class Registry:
                 )
                 continue
             before = obj["sync_status"]
-            with self.db.transaction():
-                sync, errors = self._import_links(source_system, item, obj, actor)
+            sync, errors = self._import_item_links(source_system, item, obj, actor)
             # A link the registry refuses again leaves the same links and status:
             # the item was re-checked, not changed, so it is not counted as a write.
             same = (
@@ -7073,6 +7145,7 @@ class Registry:
             f"UPDATE {_tables.table(kind)} SET {sets} WHERE id = ?", [*fields.values(), object_id]
         )
 
+    @retried()
     def retire_source_deleted(self, source_system: str, source_id: str) -> bool:
         """Retire an imported row its source confirmed deleted. True if it changed.
 
@@ -7277,11 +7350,15 @@ class Registry:
                 self.clock(),
                 corpus_id,
             )
-            with self.db.transaction():
-                outcome = self._upsert_comment(source_system, source_id, parent, version, values)
+            outcome = self._import_comment(source_system, source_id, parent, version, values)
             results.append({"source_id": source_id, "outcome": outcome})
         _split.fill_comment_parents(self.db)
         return results
+
+    @retried()
+    def _import_comment(self, *args: Any) -> str:
+        with self.db.transaction():
+            return self._upsert_comment(*args)
 
     def _upsert_comment(
         self, source_system: str, source_id: str, parent: str, version: int, values: tuple
