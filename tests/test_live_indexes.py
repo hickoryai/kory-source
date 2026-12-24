@@ -302,3 +302,25 @@ def test_a_failed_build_is_logged_and_raises_nothing(monkeypatch, caplog):
         if thread.name == "live-indexes":
             thread.join(5)
     assert "live indexes failed" in caplog.text
+
+
+def test_a_build_that_lost_its_connection_is_tried_again(monkeypatch, caplog):
+    import psycopg
+
+    # The lock is taken, then the database restarts, then the build succeeds.
+    outcomes = [None, psycopg.OperationalError("synthetic lost connection"), []]
+    done = threading.Event()
+
+    def build(db):
+        outcome = outcomes.pop(0)
+        if not outcomes:
+            done.set()
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(live_indexes, "build", build)
+    monkeypatch.setattr(live_indexes, "RETRY_S", 0.05)
+    live_indexes.build_in_background(None)
+    assert done.wait(5), "the build was not tried again"
+    assert "trying again" in caplog.text

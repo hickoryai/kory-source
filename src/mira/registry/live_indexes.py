@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 # Arbitrary constant: the advisory lock that lets one server build at a time.
 LOCK_KEY = 1282_5039
 
-# How long a server waits before it asks for that lock again.
+# How long a server waits before it asks for that lock, or tries a failed build, again.
 RETRY_S = 30.0
 
 # Index name -> what it covers.
@@ -54,17 +54,38 @@ def build_in_background(db: Any) -> None:
     not hold a thread that requests share, or a shutdown.
 
     While another server builds, this one keeps asking: a restart may stop that
-    server halfway, and then no one else would finish the index.
+    server halfway, and then no one else would finish the index. It also tries
+    again after an error that passes, such as a lost connection or a deadlock.
     """
 
     def run() -> None:
-        try:
-            while build(db) is None:
-                time.sleep(RETRY_S)
-        except Exception:  # noqa: BLE001 - searches work without it; the next start tries again
-            logger.warning("Building the registry's live indexes failed", exc_info=True)
+        while True:
+            try:
+                if build(db) is not None:
+                    return
+            except Exception as exc:  # noqa: BLE001 - searches work without the indexes
+                if not _may_pass(exc):
+                    logger.warning("Building the registry's live indexes failed", exc_info=True)
+                    return
+                logger.warning(
+                    "Building the registry's live indexes failed; trying again in %.0fs",
+                    RETRY_S,
+                    exc_info=True,
+                )
+            time.sleep(RETRY_S)
 
     threading.Thread(target=run, name="live-indexes", daemon=True).start()
+
+
+def _may_pass(exc: Exception) -> bool:
+    """True for a lost or refused connection, a deadlock and the like. A wrong
+    column or a missing permission fails the same way every time.
+    """
+    try:
+        import psycopg
+    except ImportError:  # pragma: no cover - MySQL-only install
+        return False
+    return isinstance(exc, psycopg.OperationalError)
 
 
 def _build(url: str) -> list[str] | None:
