@@ -2360,7 +2360,7 @@ def test_text_checks_work_without_the_review_executor(env, text_registry, monkey
 def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_registry, monkeypatch):
     from mira.registry import text_checks
 
-    budget = 5_000
+    budget = 6_000
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
     monkeypatch.setattr(text_checks, "_DECISION_BATCH_BYTES", 1_200)
     decisions = {}

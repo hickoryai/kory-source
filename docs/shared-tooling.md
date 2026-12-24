@@ -242,7 +242,88 @@ It does not catch
 
 A clean verdict shows that the client reported a clean check of that text. It is
 not a signature. The hook makes no network call. Its state holds hashes, job ids,
-verdicts and decision ids, never plan or ticket text.
+verdicts and decision ids, never plan or ticket text. The only text it keeps is a
+judge's prompt, for a short time. See "Worker plan check".
+
+## Worker plan check
+
+A worker that reports its plan, instead of offering `Create EPIC`, checks the plan
+first. The `create-plan` skill has the steps. The report starts with a
+`Plan check:` line that says `clean`, `findings` or `not checked`, with how many
+decisions were compared out of the total.
+
+After the agent sent a report to `/api/agent/report` with `curl`, the hook tells it when
+
+- the line is missing, or says `not checked` with no reason;
+- the line, or its counts, are not what the last check of that exact text said;
+- the report cannot be read, for example because the shell builds it.
+
+**It refuses nothing.** A report that links a pull request is skipped. The hook
+cannot tell another report from a plan, so its note starts with "If".
+
+**Prompt files.** A judge must be a separate agent and must read each prompt word for
+word. So the hook saves the prompt that a check hands out, which holds decision
+wording, and names the file to the agent.
+
+- The file is in `kory-source-hooks/judge-prompts/` under `$XDG_STATE_HOME`, or under
+  `~/.local/state` when that is not set. The folder has mode 0700 and the file is created with
+  mode 0600.
+- Nothing is saved if that folder is open to others, is a link, or is inside a git
+  checkout or `KORY_CODE_ROOT`. The hook cannot tell whether a folder is synced, so do
+  not sync the state folder. The agent then passes the prompt itself.
+- The file is deleted when the check hands out its next prompt, ends or fails, when a
+  new check of the text starts, and when the turn ends. Any later hook event of any
+  session deletes one that is two hours old. If no session runs, it stays until one does.
+- Claude Code may not tell this hook about a failed tool call. The file then goes
+  when the turn ends.
+- A prompt that Kory Source sends in fragments, for a very long text, gets no file.
+
+Kory Source hands out one prompt at a time.
+
+| Client | Prompt file and comparison | The note reaches the agent | A separate judge |
+|---|---|---|---|
+| Claude Code 2.1.357 | file seen live, comparison tested with fixtures | seen live | not proved |
+| Codex | tested with fixtures in the captured format | not proved | not proved |
+| Grok, Antigravity (`agy`) | tested with fixtures only | not proved | not proved |
+| kory CLI 1.55.0 | no, it sends its hooks no tool result | not proved | not proved |
+
+**Which kory router sessions get a judge.** `delegate_task` lends only a model that the
+router ranks cheaper than the session's own, from the planning and implementation pools of
+its planner. A model hint does not change that. The reply `started` means queued: a refusal
+comes with the result, so start one judge and wait for its answer before you start more.
+
+| Session model | A separate judge |
+|---|---|
+| Claude Opus 5.6 | no. Refused each time: no cheaper model in the pools |
+| Any model ranked no dearer than Opus 5.6 | no, by the same rule. Not tried |
+| GPT-6.2 Sol, ranked above Opus | the rule allows an Opus judge. Not tried, the account was at its limit |
+| Claude Fable 5.2, ranked above Opus | yes, an Opus 5.6 judge. Proved with six judges |
+
+A worker that builds cannot be moved to Fable to get a judge: Kory Code refuses Fable for
+such a worker. A model whose account is at its limit falls back to another model, and that
+model's row then applies. With no judge, the report says `not checked`.
+
+The result line is the agent's own statement, and Kory Source cannot prove who judged a
+prompt.
+
+**Results with a real judge.** A Fable 5.2 session gave six prompts to six separate Opus 5.6
+judges. Each prompt held one plan and the same 59 decisions.
+
+| Plan | Runs | Result |
+|---|---|---|
+| Does in another step what one ruling rules out | 3 | that ruling found 3 of 3 times, confidence 0.85 to 0.88 |
+| The same plan, a second ruling | 3 | found 3 of 3 times, confidence 0.60 to 0.62. Not expected |
+| Meant to have no conflict | 3 | no conflict with any decision, 3 of 3 times |
+
+The second finding is fair but weak, not a false alarm. That ruling is about a related case,
+and the plan leaves open what happens in it. A person has to decide.
+
+Every clause was an exact quote. One of the six answers was in a Markdown code fence. A
+check refuses that and hands the prompt back with the fault, so it costs one more answer.
+
+These runs are a small sample: two plans that the authors of this check wrote, three runs
+each, one batch of decisions and one judge model. The prompts were built from this judge
+text outside a live check. They do not give a rate of missed conflicts or false alarms.
 
 ## Guard
 
