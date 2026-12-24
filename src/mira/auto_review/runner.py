@@ -57,6 +57,7 @@ from mira.auto_review.store import (
     AutoReviewWork,
 )
 from mira.exceptions import LLMError, MiraError
+from mira.models import ReviewResult
 from mira.registry.review_decisions import attach_review_decisions, without_decision_pass
 from mira.review_api.snapshot import (
     FrozenSnapshot,
@@ -457,13 +458,15 @@ async def execute_request(
         from mira.core.engine import _restrict_diff_to_paths
 
         # A head queued again after a transient GitHub write failure posts the
-        # review it already finished instead of reviewing again.
+        # review it already finished instead of reviewing again. One whose
+        # decision check failed repeats that check on the finished review.
         result = None
         resumed = load_result(fresh.retry_result_json)
         if resumed is not None:
             logger.info(
                 "auto review resuming post request=%s attempt=%d", req.id, fresh.post_attempts + 1
             )
+        recheck = bool(resumed and resumed.decision_review and resumed.decision_review.recheck)
         carried = None
         diff_text = snapshot.diff_text
         comparison_base = snapshot.merge_base_sha
@@ -510,6 +513,12 @@ async def execute_request(
             )
             if resumed is not None:
                 result, resumed = resumed, None
+                if recheck:
+                    result = await _recheck_decisions(
+                        store, req, reader, snapshot, provider, engine_factory, result
+                    )
+                    if result is None:
+                        return
             else:
                 result = await _review(
                     store,
@@ -830,17 +839,47 @@ async def _review(
         await attach_review_decisions(
             engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
         )
-        if provider.write_attempts:
-            store.mark_skipped(
-                req.id,
-                "write_blocked",
-                "review tried to write to GitHub: " + ", ".join(provider.write_attempts),
-            )
-            return None
-        return result
+        return None if _write_blocked(store, req, provider) else result
     finally:
         # Close before checking the head: cleanup can itself take a seat call.
         await _close_seats(engine)
+
+
+async def _recheck_decisions(
+    store: AutoReviewStore,
+    req: AutoReviewRequest,
+    reader: SnapshotReader,
+    snapshot: FrozenSnapshot,
+    provider: ReadOnlySnapshotProvider,
+    engine_factory: Callable[..., Any],
+    finished: ReviewResult,
+) -> ReviewResult | None:
+    """Repeat only the decision check of a finished review of this same head."""
+    logger.info("auto review repeating decision check request=%s", req.id)
+    engine = engine_factory(provider, seat_transport(store, req.id))
+    try:
+        # The check was the only incomplete one, so a pass completes the review.
+        result = replace(without_decision_pass(finished), required_check_incomplete=False)
+        await attach_review_decisions(
+            engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
+        )
+        return None if _write_blocked(store, req, provider) else result
+    finally:
+        await _close_seats(engine)
+
+
+def _write_blocked(
+    store: AutoReviewStore, req: AutoReviewRequest, provider: ReadOnlySnapshotProvider
+) -> bool:
+    """Skip a review that tried to write to GitHub."""
+    if not provider.write_attempts:
+        return False
+    store.mark_skipped(
+        req.id,
+        "write_blocked",
+        "review tried to write to GitHub: " + ", ".join(provider.write_attempts),
+    )
+    return True
 
 
 def _installation_provider(installation_id: int) -> Any:

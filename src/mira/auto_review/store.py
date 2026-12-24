@@ -1095,7 +1095,8 @@ class AutoReviewStore:
         another review of that head, so one lower or unverified score keeps
         this review. A review someone asked for runs, including one that was
         already queued when they asked. So does one that finished and only
-        waits to post, because skipping it would drop its findings.
+        waits to post or to repeat its decision check, because skipping it
+        would drop its findings.
         """
         head = (
             waiting.platform,
@@ -1742,8 +1743,14 @@ class AutoReviewStore:
                 (now, now, req.id, req.lease_owner),
             )
 
-    def retry_seat_failure(self, req: AutoReviewRequest, reason: str) -> None:
-        """Defer a failed seat attempt under its current lease, or record exhaustion."""
+    def retry_seat_failure(
+        self, req: AutoReviewRequest, reason: str, *, result_json: str = ""
+    ) -> None:
+        """Defer a failed seat attempt under its current lease, or record exhaustion.
+
+        ``result_json`` is a finished review whose decision check alone is
+        repeated. Without it, the retry reviews the head again.
+        """
         if req.seat_retry_count >= len(SEAT_RETRY_DELAYS):
             self.mark_skipped(
                 req.id,
@@ -1759,13 +1766,14 @@ class AutoReviewStore:
                 "UPDATE auto_review_requests SET state = 'queued', "
                 "seat_retry_count = seat_retry_count + 1, error_code = ?, error_message = ?, "
                 "lease_owner = '', lease_expires_at = 0, started_at = 0, finished_at = 0, "
-                "retry_result_json = '', verify_pending_post = 0, "
+                "retry_result_json = ?, verify_pending_post = 0, "
                 "post_attempts = 0, post_retry_since = 0, "
                 "retry_at = ?, updated_at = ? WHERE id = ? AND state = 'running' "
                 "AND posted_review_id = '' AND lease_owner = ? AND seat_retry_count = ?",
                 (
                     PROVIDER_ERROR_CODE,
                     reason[:1000],
+                    result_json,
                     now + SEAT_RETRY_DELAYS[req.seat_retry_count],
                     now,
                     req.id,

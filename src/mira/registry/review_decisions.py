@@ -225,7 +225,13 @@ async def attach_review_decisions(
         logger.warning("decision pass failed", exc_info=True)
         reason = "internal_error"
     outcome = "unchecked" if reason else "checked"
-    result.decision_review = DecisionReviewReceipt(PACKAGE_REVISION, head, outcome, reason)
+    result.decision_review = DecisionReviewReceipt(
+        PACKAGE_REVISION,
+        head,
+        outcome,
+        reason,
+        only_incomplete=bool(reason and required and not result.required_check_incomplete),
+    )
     if reason and required:
         result.required_check_incomplete = True
     logger.info(
