@@ -325,6 +325,7 @@ def test_advisory_locks():
     hashed = one("SELECT pg_advisory_xact_lock(hashtext(%s))")
     assert "'mira:h:'" in hashed.sql
     assert one("SELECT pg_try_advisory_lock(%s)").action == "try_lock"
+    assert one("SELECT pg_try_advisory_xact_lock(%s)").action == "try_xact_lock"
 
 
 def test_read_only_session():

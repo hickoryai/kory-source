@@ -26,7 +26,8 @@ What the translation covers:
   errors). ``INSERT .. RETURNING`` returns the supplied key, or the new
   ``AUTO_INCREMENT`` id.
 - ``pg_advisory_xact_lock`` becomes ``GET_LOCK``, released when the
-  transaction ends; ``pg_try_advisory_lock`` becomes ``GET_LOCK(.., 0)``.
+  transaction ends; ``pg_try_advisory_lock`` and ``pg_try_advisory_xact_lock``
+  become ``GET_LOCK(.., 0)``.
 - ``ILIKE``, ``EXTRACT(EPOCH FROM ..)``, ``to_timestamp`` and ``NOW()`` are
   rewritten.
   ``||`` concatenates through the session's ``PIPES_AS_CONCAT`` mode.
@@ -610,7 +611,7 @@ class MySQLCursor:
                 return
         if step.action == "index":
             sql = _index_sql(cur, step.index)
-        elif step.action in ("xact_lock", "try_lock"):
+        elif step.action in ("xact_lock", "try_lock", "try_xact_lock"):
             self._lock(cur, step, params)
             return
         else:
@@ -661,12 +662,16 @@ class MySQLCursor:
     def _lock(self, cur: Any, step: Step, params: tuple[Any, ...] | None) -> None:
         cur.execute(step.sql, params if step.uses_params else None)
         (name,) = cur.fetchone()
-        if step.action == "try_lock":
+        if step.action in ("try_lock", "try_xact_lock"):
             cur.execute("SELECT GET_LOCK(%s, 0)", (name,))
             (got,) = cur.fetchone()
-            if got == 1:
+            if got == 1 and step.action == "try_lock":
                 # Held until the session ends; a reconnect would lose it.
                 self.connection._session_locks += 1
+            elif got == 1 and self.connection.in_transaction:
+                self.connection.hold_transaction_lock(name)
+            elif got == 1:
+                cur.execute("SELECT RELEASE_LOCK(%s)", (name,))
             self.description = (("pg_try_advisory_lock", None, None, None, None, None, None),)
             self._rows = [(got == 1,)]
             self.rowcount = 1
@@ -740,7 +745,7 @@ class IndexSpec:
 class Step:
     sql: str = ""
     uses_params: bool = False
-    action: str = "sql"  # sql | index | xact_lock | try_lock
+    action: str = "sql"  # sql | index | xact_lock | try_lock | try_xact_lock
     guard: str | None = None
     guard_args: tuple[Any, ...] = ()
     ignore_duplicate: bool = False
@@ -823,7 +828,7 @@ def _translate_one(sql: str, single: bool) -> list[Step]:
     if re.fullmatch(r"SET SESSION (MAX_EXECUTION_TIME|LOCK_WAIT_TIMEOUT) = [0-9]+", head):
         return [Step(sql=sql)]
     lock = re.fullmatch(
-        r"SELECT\s+(pg_advisory_xact_lock|pg_try_advisory_lock)\((.*)\)",
+        r"SELECT\s+(pg_advisory_xact_lock|pg_try_advisory_lock|pg_try_advisory_xact_lock)\((.*)\)",
         sql.strip(),
         flags=re.S | re.I,
     )
@@ -842,7 +847,7 @@ def _lock_step(kind: str, arg: str) -> Step:
         namespace = "h:"
     else:
         namespace = "k:"
-    action = "xact_lock" if kind == "pg_advisory_xact_lock" else "try_lock"
+    action = kind.removeprefix("pg_").replace("advisory_", "")
     return _named_lock_step(namespace, inner, action)
 
 

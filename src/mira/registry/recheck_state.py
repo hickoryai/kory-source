@@ -29,9 +29,21 @@ FIRST_RETRY_SECONDS = 300.0
 RECHECK_BACKOFF_SECONDS = 3600.0
 
 
-def claim_lease(db: Any, now: float) -> str | None:
+def _database_now(db: Any) -> str:
+    """SQL for seconds since 1970 on the database's clock, which every server shares.
+
+    A lease timed by the servers' own clocks could be taken over early by one
+    whose clock runs ahead.
+    """
+    if not db.server:
+        return "((julianday('now') - 2440587.5) * 86400.0)"
+    return f"EXTRACT(EPOCH FROM {'NOW(6)' if db.mysql else 'clock_timestamp()'})"
+
+
+def claim_lease(db: Any) -> str | None:
     """The new lease owner, or None while another pass holds an unexpired lease."""
     owner = uuid4().hex
+    now = float(db.execute(f"SELECT {_database_now(db)}")[0][0])  # noqa: S608
     if db.mysql:
         won = upsert_sync_state_if(
             db,
@@ -51,12 +63,12 @@ def claim_lease(db: Any, now: float) -> str | None:
     return owner if claimed else None
 
 
-def renew_lease(db: Any, owner: str, now: float) -> bool:
+def renew_lease(db: Any, owner: str) -> bool:
     """Extend the lease. False when another pass took it over."""
     renewed = db.execute_rowcount(
-        "UPDATE registry_sync_state SET updated_at = ? "
+        f"UPDATE registry_sync_state SET updated_at = {_database_now(db)} "  # noqa: S608
         "WHERE source_system = ? AND stream = ? AND after_cursor = ?",
-        (now, *_LEASE, owner),
+        (*_LEASE, owner),
     )
     return renewed == 1
 

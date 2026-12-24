@@ -255,13 +255,18 @@ saved before reasons were stored have an empty reason and are retried too.
   link, so a conflict a person answered stays answered.
 - **One pass runs at a time across all servers**, with one judgment open. It holds a
   3-minute lease in `registry_sync_state` and renews it before each candidate, so a
-  crashed server's lease runs out. Every save and cleanup renews it in the same
-  transaction: a pass that lost its lease changes nothing and ends as `lease_lost`.
-  The lease, the limit and both records are checked once more in the transaction
-  that records a call, right before the judge is asked. It starts no
-  judgment once all servers together made 300 calls in the last hour
-  (`RECHECK_CALLS_PER_HOUR`). The calls of a write's own in-process judge count, but
-  the limit never holds a write back.
+  crashed server's lease runs out. The database's clock times it, so a server whose
+  own clock is wrong cannot take it early. Every save and cleanup renews it in the
+  same transaction: a pass that lost its lease changes nothing and ends as
+  `lease_lost`. The lease, the limit, both records and foreground work are checked
+  once more in the transaction that records a call, right before the judge is asked.
+- **A verdict is saved only about the text it was given.** Both records' rows stay
+  locked from that check until the verdict, or the finished check, is saved. The pass
+  does not wait for a save that is in the way: it leaves the record for the next pass.
+- **It starts no judgment once all servers together made 300 calls in the last hour**
+  (`RECHECK_CALLS_PER_HOUR`). A record that needs no further call still finishes. The
+  calls of a write's own in-process judge count, but the limit never holds a write
+  back.
 - Before every candidate it checks whether a decision write is judging or a decision
   search is reading, and yields if so. Nothing already judged is lost. The record goes
   on in the next pass, unless one of its candidates already failed in this one: then

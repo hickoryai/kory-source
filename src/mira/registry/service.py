@@ -2869,9 +2869,7 @@ class Registry:
         }
         if self.judge is None or not self.db.can_write:
             return counts
-        claim = asyncio.create_task(
-            asyncio.to_thread(_recheck_state.claim_lease, self.db, self.clock())
-        )
+        claim = asyncio.create_task(asyncio.to_thread(_recheck_state.claim_lease, self.db))
         try:
             owner = await asyncio.shield(claim)
         except asyncio.CancelledError:
@@ -2894,7 +2892,8 @@ class Registry:
                 outcome = await self._recheck_one(object_id, run)
                 if outcome in counts:
                     counts[outcome] += 1
-                if run.stopped:
+                # At the hourly limit, a record that needs no call can still finish.
+                if run.stopped not in ("", "hourly_limit"):
                     break
             counts["waiting"] = await asyncio.to_thread(self._recheck_waiting)
         finally:
@@ -2917,15 +2916,21 @@ class Registry:
                 counts["stopped"] or "no",
             )
 
-    async def _recheck_must_stop(self, run: _RecheckPass) -> bool:
-        """Checked before every candidate. Sets ``run.stopped`` when the pass must end."""
+    async def _recheck_must_stop(self, run: _RecheckPass, *, judging: bool = False) -> bool:
+        """Checked before every record, and with ``judging`` before every judge call.
+
+        Sets ``run.stopped`` when it must not go on. Only a judge call needs
+        room under the hourly limit.
+        """
         if _foreground_busy():
             run.stopped = "foreground"
-        elif not await asyncio.to_thread(self._holds_lease, run):
-            pass
-        elif await asyncio.to_thread(_recheck_state.limit_reached, self.db, self.clock()):
+            return True
+        if not await asyncio.to_thread(self._holds_lease, run):
+            return True
+        if judging and await asyncio.to_thread(_recheck_state.limit_reached, self.db, self.clock()):
             run.stopped = "hourly_limit"
-        return bool(run.stopped)
+            return True
+        return False
 
     def _judge_inputs(self, obj: dict, candidates: list[dict]) -> dict[str, str]:
         """Each candidate's digest of what the judge would read for it now."""
@@ -2951,7 +2956,7 @@ class Registry:
         Inside a transaction the renewal locks the lease until the commit, so no
         other pass can take over between this check and the writes that follow.
         """
-        if _recheck_state.renew_lease(self.db, run.owner, self.clock()):
+        if _recheck_state.renew_lease(self.db, run.owner):
             return True
         run.stopped = "lease_lost"
         return False
@@ -2990,18 +2995,40 @@ class Registry:
             and _same_statement(cand, candidate)
         )
 
+    def _hold_rows(self, ids: Iterable[str]) -> bool:
+        """Lock these decisions' rows until the commit. False when one is gone or in use.
+
+        A row lock stops every writer, also an import that takes no
+        ``_object_lock``. It never waits: a save can hold one of these rows and
+        want the other, so waiting here could deadlock with it. SQLite allows
+        one writer at a time and needs no lock.
+        """
+        wanted = sorted(set(ids))
+        if not self.db.server or not wanted:
+            return True
+        marks = ", ".join("?" for _ in wanted)
+        rows = self.db.execute(
+            f"SELECT id FROM registry_decisions WHERE id IN ({marks}) "  # noqa: S608
+            "ORDER BY id FOR UPDATE SKIP LOCKED",
+            wanted,
+        )
+        return len(rows) == len(wanted)
+
     def _still_reads(self, obj: dict, cand: dict, digest: str) -> bool:
-        """Whether the judge would read the same text for this pair now."""
+        """Whether the judge would read the same text for this pair now, and until the commit."""
         return (
-            self._pair_unchanged(obj, cand)
+            self._hold_rows((obj["id"], cand["id"]))
+            and self._pair_unchanged(obj, cand)
             and self._judge_inputs(obj, [cand])[cand["id"]] == digest
         )
 
     def _admit_call(self, run: _RecheckPass, obj: dict, cand: dict, digest: str) -> bool:
         """Record one judge call, unless it must not start any more.
 
-        The last check before the text leaves: the lease, the hourly limit and
-        the pair are read in the transaction that records the call.
+        The last check before the text leaves: the lease, the hourly limit, the
+        pair and foreground work are read in the transaction that records the
+        call. The pair is locked, so an edit or a corpus move lands before this
+        check, which then refuses the call, or after the call was recorded.
         """
         with self.db.transaction():
             if not self._holds_lease(run):
@@ -3010,6 +3037,9 @@ class Registry:
                 run.stopped = "hourly_limit"
                 return False
             if not self._still_reads(obj, cand, digest):
+                return False
+            if _foreground_busy():
+                run.stopped = "foreground"
                 return False
             self._record_prompt(str(obj.get("session") or ""), obj["id"], cand["id"])
         return True
@@ -3043,7 +3073,7 @@ class Registry:
         for cand in candidates:
             if cand["id"] in answered:
                 continue
-            if await self._recheck_must_stop(run):
+            if await self._recheck_must_stop(run, judging=True):
                 return "unfinished" if reason else "skipped"
             pair = await asyncio.to_thread(self._prepare_pair, obj, cand)
             if pair is None:
@@ -3103,10 +3133,18 @@ class Registry:
         return {"": "finished", "candidate_limit": "over_cap"}.get(reason, "unfinished")
 
     def _answers_hold(self, obj: dict, answered: dict[str, str], now: dict) -> bool:
-        """Whether every verdict still fits what both records say, under the record's lock.
+        """Whether every verdict still fits what both records say, until the commit.
 
         Not when a candidate left the live records or the record's corpus.
         """
+        from mira.registry.repository_scope import try_ownership_lock
+
+        # Saving the check needs the ownership lock too. A save holds that lock
+        # when it asks for a row, or for this record's lock, so waiting for it
+        # here could deadlock. When it is taken, the next pass finishes the check.
+        if not try_ownership_lock(self.db) or not self._hold_rows((now["id"], *answered)):
+            return False
+        now = self.get(now["id"])
         if not _same_check(obj, now):
             return False
         access = self._recheck_access(now)

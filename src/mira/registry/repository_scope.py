@@ -15,12 +15,22 @@ GITHUB_SOURCES = ("github", "agents_md_rule")
 LEARNED_SOURCE = "mira_learned_rule"
 
 
+_OWNERSHIP_LOCK = 1282_5022
+
+
 @contextmanager
 def ownership_transaction(db):
     with db.transaction():
         if db.server:
-            db.execute("SELECT pg_advisory_xact_lock(?)", (1282_5022,))
+            db.execute("SELECT pg_advisory_xact_lock(?)", (_OWNERSHIP_LOCK,))
         yield
+
+
+def try_ownership_lock(db) -> bool:
+    """The lock of ``ownership_transaction`` for the open transaction, or False when it is held."""
+    if not db.server:
+        return True
+    return bool(db.execute("SELECT pg_try_advisory_xact_lock(?)", (_OWNERSHIP_LOCK,))[0][0])
 
 
 def app_db():
