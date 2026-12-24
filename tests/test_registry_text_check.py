@@ -1090,3 +1090,26 @@ async def test_a_result_stored_by_an_earlier_release_can_still_be_read(reg):
     reg.db.execute("UPDATE registry_text_checks SET payload = ?", (json.dumps({"result": stored}),))
     page = complete(reg, job, [])
     assert page["decision_check"] == {**stored, "agent_requirements": []}
+
+
+async def test_the_judge_is_told_that_a_ruling_s_reason_reaches_other_cases(reg):
+    """A ruling about one feature is a finding for another one with the same reason."""
+    rule = "The mailer must not wait for the archive. It would tie the two services together."
+    plan = "The scheduler waits for the archive before it runs a job."
+    existing = await record(reg, body=rule)
+    job = start(reg, text=plan)
+    [item] = job["pending_work"]
+    instructions = " ".join(item["prompt"].partition("\n\n{")[0].split())
+    assert "the same reason applies" in instructions
+    assert "Another feature name is no ground for none" in instructions
+    assert "A shared topic alone is no contradiction" in instructions
+    clause = "It would tie the two services together."
+    verdict = {
+        "relation": "reverses",
+        "new_clause": "waits for the archive",
+        "existing_clause": clause,
+        "confidence": 0.9,
+    }
+    done = complete(reg, job, [respond(item, {existing: verdict})])
+    [found] = done["decision_check"]["contradictions"]
+    assert (found["decision_id"], found["decision_clause"]) == (existing, clause)

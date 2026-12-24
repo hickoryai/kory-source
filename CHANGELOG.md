@@ -43,6 +43,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Create EPIC` or file a ticket until Kory Source checked that exact text and
   found nothing. If the check cannot finish, only the owner's pick on a question
   that shows the full text lets it through. See `docs/shared-tooling.md`.
+- **Workers check their own plan before they report it.** The `create-plan` skill has
+  a separate delegate judge the plan, and the report starts with the result. The shared
+  hook notes a missing or wrong result and refuses nothing. It keeps each judge prompt in
+  a private file until the check moves on. The judge now applies a ruling's reason to
+  other features too, which also makes `Create EPIC` and ticket checks stricter. See
+  `docs/shared-tooling.md`.
 
 ### Changed
 
