@@ -556,6 +556,9 @@ review_execution_unavailable`.
 | `MIRA_REVIEW_API_PUBLIC_URL` | request host | Base URL for `status_url` and `report_url`. |
 | `MIRA_REVIEW_API_TOKENS` / `MIRA_REVIEW_API_TOKENS_FILE` | unset | Token digests (above). |
 
+These jobs do not use the [worker pool](worker-pool.md). They never run on a
+personal workstation.
+
 A job is claimed with one conditional update that also enforces the running
 cap. A worker renews its lease while the job runs. Running jobs whose lease
 lapsed are marked `interrupted` at startup and on every poll. On shutdown a

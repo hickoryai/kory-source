@@ -8,6 +8,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **One pool for reviews and dispatched tickets.** Each goes to the workstation
+  whose coding accounts have the most room above their reserve. A workstation
+  takes reviews with its own association token and can hand one back. A personal
+  workstation never reviews its owner's pull request, so an administrator must
+  save the owner's GitHub login first. Until personal workstations report and
+  poll, reviews stay on the shared-token workers. When
+  `KORY_SOURCE_DEDICATED_WORKSTATIONS` is set, dispatch uses the pool too: a
+  dedicated workstation takes one ticket for each free checkout, and any other
+  takes one once its owner allows it. Unset, dispatch works as before (migration
+  036). See `docs/worker-pool.md`.
 - **Agents page status filter, accounts and personal reserve.** The page opens on
   online workstations; choose Inactive or All to see the rest. The gear on a
   workstation, for its owner and administrators, shows how much of each coding
