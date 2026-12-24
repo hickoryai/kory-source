@@ -8,6 +8,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A workstation can retry a registration whose reply was lost.**
+  `register_workstation` takes an optional `registration_key` that the caller
+  saves before its first call. The same key from the same person returns the same
+  workstation, with its secret until it first connects or 24 hours pass, instead
+  of making a second entry. Callers that send no key see no change (migration
+  038). See `docs/agent-network.md`.
 - **One pool for reviews and dispatched tickets.** Each goes to the workstation
   whose coding accounts have the most room above their reserve. A workstation
   takes reviews with its own association token and can hand one back. A personal
@@ -96,6 +102,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Open streams and waiting reviews no longer slow every other request.** Each
+  open agent or workstation stream, and each review call waiting for a seat, polls
+  the database. The polls queued for one connection on the threads that all
+  requests share, so ticket reads and checks waited for a thread. Each kind of
+  poll now has two threads of its own. Poll rates, message order and answers are
+  unchanged. An MCP call that takes over 3 seconds, or is refused as busy, writes
+  one `mcp_call` JSON line with the time of each step;
+  `KORY_SOURCE_DECISION_SAVE_LOG=off` stops it too. See
+  `docs/decision-save-limits.md`.
 - **Review jobs and automatic reviews share one SQLite lock.** On SQLite the two
   stores wrote to the same connection under separate locks, so startup could fail
   with `cannot start a transaction within a transaction`. PostgreSQL and MySQL
@@ -165,7 +180,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The background conflict check keeps what it already judged.** One timeout used
   to end a decision's check and drop every "no conflict" verdict, so the next try
   asked all of them again. Each verdict is now saved as it lands, the check goes on
-  past a timeout, and a retry asks only the candidates still open (migration 038).
+  past a timeout, and a retry asks only the candidates still open (migration 039).
   Retry times and the one-at-a-time limit are in the database, so they survive a
   restart and hold across servers. It starts no call once 300 ran in the last hour.
   The log line now counts finished, over-the-cap and waiting decisions apart, and

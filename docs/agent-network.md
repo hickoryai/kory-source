@@ -368,7 +368,9 @@ registered workstation and as an unverified group.
   issuer vouches for, by the same rule as a session's owner. A token that
   names no person cannot register a workstation. Nothing in a request body or
   a display name decides the owner.
-- **Credential.** Registration returns a `secret` once. Source stores only its
+- **Credential.** Registration returns a `secret` once, or again to a
+  [retry with the same key](#retrying-a-lost-reply) before the workstation
+  first connects. Source stores only its
   SHA-256. Re-registering and connecting need the `workstation_id`, the
   `secret` and an ordinary registry JWT for the same person. An unknown id and
   a wrong secret get the same answer. The secret alone opens nothing: it sends
@@ -394,12 +396,38 @@ registered workstation and as an unverified group.
 |----------|---------|
 | `name` | Required. The display name, at most 120 characters. Two workstations may share one. |
 | `workstation_id`, `secret` | Optional, together: reuse the workstation registered earlier, after a restart. |
+| `registration_key` | Optional, on a call without `workstation_id`: finds the same workstation again if the first reply was lost. See [Retrying a lost reply](#retrying-a-lost-reply). Ignored with `workstation_id`. |
 | `client` | Optional. The program registering it. |
 
 It returns `workstation_id`, `name`, `owner`, `checkin_interval_seconds`
 (20), `inactive_after_seconds` (60), `stream_path`, and, only when a new
-workstation was created, `secret`. Store the id and the secret where they
-survive a restart. A person holds at most 200 workstations.
+workstation was created or a lost reply is repeated, `secret`. Store the id and
+the secret where they survive a restart. A person holds at most 200 workstations.
+
+#### Retrying a lost reply
+
+The first call can create the workstation and its reply still get lost. Without
+the id and the secret, another call would create a second workstation. To avoid
+that, make a random key, save it, and only then make the first call. Send it as
+`registration_key` on every call that has no `workstation_id`. Use 32 random
+bytes in URL-safe base64 (43 characters). A key is 43 to 128 characters of
+`A-Z a-z 0-9 _ -`; anything else is refused. Keep it as private as the secret:
+until the workstation connects, the key and a token for its owner return the
+secret.
+
+A call with a key adds `registration` to the reply:
+
+| `registration` | Meaning |
+|----------------|---------|
+| `created` | A new workstation, with its `secret`. |
+| `resumed` | The workstation this key made earlier, with the same `secret`. Nothing was changed, so a new `name` or `client` is not saved. |
+| `closed` | The same `workstation_id`, without a `secret`. The workstation has connected or been recovered, or 24 hours have passed. If the secret is lost, use [workstation recovery](workstation-recovery.md). |
+
+A key belongs to the owner in the token. The same key from another person makes
+a separate workstation, and a display name never finds one. Source stores a
+SHA-256 of the owner and the key, never the key. A key does not merge
+workstations that already exist, and a machine that loses its key still
+registers a second one. Repeats do not count against the 200.
 
 ### Workstation stream
 

@@ -11,6 +11,7 @@ import logging
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -26,6 +27,7 @@ from mira.registry.workstations import (
     ASSOCIATION_TTL_SECONDS,
     CHECKIN_INTERVAL_SECONDS,
     INACTIVE_AFTER_SECONDS,
+    REGISTRATION_KEY_SECONDS,
     START_CLAIM_SECONDS,
     UNCONFIRMED_AFTER_SECONDS,
 )
@@ -258,6 +260,143 @@ def test_two_workstations_with_one_name_stay_two_and_an_empty_one_is_listed(sour
     # Never connected: listed, inactive, and no session anywhere.
     assert {w["status"] for w in listed.values()} == {"inactive"}
     assert directory(people["owner"])["items"] == []
+
+
+KEY = "k" * 43
+OTHER_KEY = "K" * 43
+
+
+def box_count(src: Source) -> int:
+    return src.reg.db.execute("SELECT COUNT(*) FROM registry_workstations")[0][0]
+
+
+def test_a_retry_after_a_lost_reply_gets_the_same_workstation_and_secret(source, people):
+    tok = box_token(source)
+    lost = register_box(source, tok, registration_key=KEY)
+    assert lost["registration"] == "created"
+    before = source.reg.db.execute("SELECT * FROM registry_workstations")
+
+    source.clock.now += 5
+    retry = register_box(source, tok, name="renamed", registration_key=KEY)
+    assert retry == {**lost, "registration": "resumed"}
+    # The retry changed nothing, and one entry is listed.
+    assert source.reg.db.execute("SELECT * FROM registry_workstations") == before
+    assert list(boxes(people["owner"])) == [lost["workstation_id"]]
+    with open_box(source, tok, retry) as ws:
+        ready(ws)
+    # Neither the key nor the secret is stored.
+    stored = str(before) + str(
+        source.reg.db.execute("SELECT * FROM registry_workstation_registration_keys")
+    )
+    assert KEY not in stored and lost["secret"] not in stored
+
+
+def test_concurrent_first_calls_with_one_key_make_one_workstation(source):
+    tok = box_token(source)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        replies = list(
+            pool.map(lambda _: register_box(source, tok, registration_key=KEY), range(8))
+        )
+    assert len({(r["workstation_id"], r["secret"]) for r in replies}) == 1
+    assert sorted(r["registration"] for r in replies) == ["created"] + ["resumed"] * 7
+    assert box_count(source) == 1
+
+
+def test_two_machines_with_one_name_and_their_own_keys_stay_two(source):
+    tok = box_token(source)
+    one = register_box(source, tok, name="shared-name", registration_key=KEY)
+    two = register_box(source, tok, name="shared-name", registration_key=OTHER_KEY)
+    assert one["workstation_id"] != two["workstation_id"] and one["secret"] != two["secret"]
+    again = register_box(source, tok, name="shared-name", registration_key=OTHER_KEY)
+    assert again["workstation_id"] == two["workstation_id"]
+    # The name alone finds neither.
+    assert register_box(source, tok, name="shared-name")["workstation_id"] not in {
+        one["workstation_id"],
+        two["workstation_id"],
+    }
+
+
+def test_another_person_with_the_same_key_gets_a_separate_workstation(source, people):
+    mine = register_box(source, box_token(source), registration_key=KEY)
+    theirs = register_box(source, box_token(source, OTHER, "relay-2"), registration_key=KEY)
+    assert theirs["registration"] == "created" and theirs["owner"] == OTHER
+    assert theirs["workstation_id"] != mine["workstation_id"]
+    assert theirs["secret"] != mine["secret"]
+
+
+def test_a_replay_after_connecting_gives_no_secret_and_keeps_the_connection(source):
+    tok = box_token(source)
+    box = register_box(source, tok, registration_key=KEY)
+    with open_box(source, tok, box) as ws:
+        ready(ws)
+        replay = register_box(source, tok, registration_key=KEY)
+        assert replay["registration"] == "closed" and "secret" not in replay
+        assert replay["workstation_id"] == box["workstation_id"]
+        assert checkin(ws)["type"] == "checkin_result"
+        # A connection that went stale or dropped does not reopen the key.
+        source.clock.now += INACTIVE_AFTER_SECONDS + 1
+        assert "secret" not in register_box(source, tok, registration_key=KEY)
+    eventually(lambda: not source.net.workstations._get(box["workstation_id"])["connection_id"])
+    assert "secret" not in register_box(source, tok, registration_key=KEY)
+    assert box_count(source) == 1
+    # The original secret still works.
+    with open_box(source, tok, box) as ws:
+        ready(ws)
+
+
+def test_an_old_key_names_the_workstation_without_its_secret(source):
+    tok = box_token(source)
+    box = register_box(source, tok, registration_key=KEY)
+    source.clock.now += REGISTRATION_KEY_SECONDS - 1
+    assert register_box(source, tok, registration_key=KEY)["secret"] == box["secret"]
+    source.clock.now += 1
+    late = register_box(source, tok, registration_key=KEY)
+    assert late["registration"] == "closed" and "secret" not in late
+    assert late["workstation_id"] == box["workstation_id"] and box_count(source) == 1
+
+
+@pytest.mark.parametrize(
+    "key", ["", "k" * 42, "k" * 129, "k" * 42 + " ", KEY + "\n", "k" * 42 + "é", 7, [KEY]]
+)
+def test_a_malformed_registration_key_is_refused(source, key):
+    error = register_err(source, box_token(source), name="devbox", registration_key=key)
+    assert "registration_key" in error and box_count(source) == 0
+
+
+def test_callers_without_a_key_or_with_an_id_see_no_change(source):
+    tok = box_token(source)
+    plain = register_box(source, tok)
+    assert "registration" not in plain
+    assert register_box(source, tok, registration_key=None)["secret"]
+    # With an id the key is ignored, even a malformed one.
+    again = register_box(
+        source,
+        tok,
+        workstation_id=plain["workstation_id"],
+        secret=plain["secret"],
+        registration_key="short",
+    )
+    assert again["workstation_id"] == plain["workstation_id"]
+    assert "secret" not in again and "registration" not in again
+    # A key does not stand in for the secret.
+    keyed = register_box(source, tok, registration_key=KEY)
+    refused = register_err(
+        source,
+        tok,
+        name="devbox",
+        workstation_id=keyed["workstation_id"],
+        registration_key=KEY,
+    )
+    assert "wrong secret" in refused
+
+
+def test_a_retry_works_at_the_workstation_limit_and_a_new_key_does_not(source, monkeypatch):
+    monkeypatch.setattr(workstations, "MAX_WORKSTATIONS_PER_OWNER", 1)
+    tok = box_token(source)
+    box = register_box(source, tok, registration_key=KEY)
+    assert register_box(source, tok, registration_key=KEY)["secret"] == box["secret"]
+    error = register_err(source, tok, name="devbox", registration_key=OTHER_KEY)
+    assert "too many workstations" in error
 
 
 def test_a_forged_workstation_gets_nothing(source):

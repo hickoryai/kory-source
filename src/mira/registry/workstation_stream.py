@@ -54,6 +54,7 @@ from typing import Any
 from anyio import CancelScope
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from mira import poll_threads
 from mira.registry.agent_network import get_network
 from mira.registry.auth import AuthError, verify_workstation_header
 from mira.registry.model import RegistryError
@@ -278,7 +279,7 @@ async def _serve(
                     break
                 if woken.is_set() or time.monotonic() >= next_poll:
                     woken.clear()
-                    step = await asyncio.to_thread(
+                    step = await poll_threads.stream_poll(
                         service.stream_poll, workstation_id, connection_id, offered
                     )
                     next_poll = time.monotonic() + POLL_SECONDS

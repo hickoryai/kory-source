@@ -20,7 +20,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
 
-from mira import __version__
+from mira import __version__, poll_threads
 from mira.auto_review import queue_metrics
 from mira.auto_review.activity import changed_lines
 from mira.auto_review.author_self_review import (
@@ -247,13 +247,13 @@ def seat_transport(
         try:
             while True:
                 if request_id:
-                    parent = await asyncio.to_thread(store.get, request_id)
+                    parent = await poll_threads.seat_poll(store.get, request_id)
                     if parent is None or parent.state != "running":
                         await asyncio.to_thread(store.expire_work, work_id)
                         raise RouterTransportError(
                             "auto review is no longer running", kind="router_failed"
                         )
-                work = await asyncio.to_thread(store.get_work, work_id)
+                work = await poll_threads.seat_poll(store.get_work, work_id)
                 if work is None or work.state == "expired":
                     raise RouterTransportError("work item expired", kind="router_failed")
                 if work.state == "answered":

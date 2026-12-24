@@ -1262,3 +1262,18 @@ lock of a save in any process.
 - `src/mira/registry/__init__.py`: the job that cleans up expired sessions.
 - `src/mira/registry/db.py`: `sibling`, a second connection that skips the
   schema step. No upstream file and no schema changes.
+
+## Polling loops off the shared threads (HAI-16463)
+
+Requests waited for a thread while stream and review polls held the shared pool
+and queued for one connection.
+
+- `src/mira/poll_threads.py` (new): two threads for stream polls and two for
+  review calls that wait for a seat.
+- `src/mira/registry/agent_stream.py`, `src/mira/registry/workstation_stream.py`
+  and `src/mira/auto_review/runner.py`: their loops poll there.
+- `src/mira/registry/call_timing.py` (new): the `mcp_call` line of a slow or
+  refused MCP call, written by `src/mira/registry/save_budget.py`.
+- `src/mira/registry/mcp.py`, `src/mira/registry/questions.py` and
+  `src/mira/registry/db.py`: the waits and steps it reports. No upstream file and
+  no schema changes.

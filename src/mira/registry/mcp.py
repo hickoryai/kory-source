@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse
 
 from mira.registry import (
     agent_network,
+    call_timing,
     compact_results,
     guidance,
     jev,
@@ -800,10 +801,26 @@ def _timed_read(submitted: float, fn, *args, **kwargs):
     return fn(*args, **kwargs)
 
 
-async def _on_renew_thread(fn, *args) -> Any:
+def _started(submitted: float, fn, *args, **kwargs):
+    """Run ``fn`` on its worker thread, counting the wait for that thread."""
+    call_timing.waited("thread_wait", submitted)
+    return fn(*args, **kwargs)
+
+
+async def _on_thread(fn, *args, **kwargs) -> Any:
+    """``asyncio.to_thread``, with the wait for a thread counted."""
+    return await asyncio.to_thread(_started, time.monotonic(), fn, *args, **kwargs)
+
+
+async def _in_pool(executor: ThreadPoolExecutor, fn, *args) -> Any:
+    """``_on_thread`` on ``executor``."""
     return await asyncio.get_running_loop().run_in_executor(
-        _renew_executor, copy_context().run, _timed_read, time.time(), fn, *args
+        executor, copy_context().run, _started, time.monotonic(), fn, *args
     )
+
+
+async def _on_renew_thread(fn, *args) -> Any:
+    return await _in_pool(_renew_executor, _timed_read, time.time(), fn, *args)
 
 
 async def _renew(args: dict, actor: Actor) -> dict:
@@ -812,7 +829,7 @@ async def _renew(args: dict, actor: Actor) -> dict:
     datadog.tag_current({"mira.kind": "renew_locked" if renewed is None else "renew_alone"})
     if renewed is not None:
         return renewed
-    return await asyncio.to_thread(agent_network.call_tool, agent_network.RENEW_TOOL, args, actor)
+    return await _on_thread(agent_network.call_tool, agent_network.RENEW_TOOL, args, actor)
 
 
 def _reader_call(reg, fn, *args, **kwargs):
@@ -837,15 +854,20 @@ async def _bounded_read(
     while not slots.acquire(blocking=False):
         remaining = admission_deadline - time.monotonic()
         if remaining <= 0:
+            call_timing.refused_busy()
             raise RegistryError(busy)
         # The worker releases the process-wide slot. Suspend this caller without
         # using a thread or adding work to the executor.
         await asyncio.sleep(min(remaining, 0.025))
         if time.monotonic() >= admission_deadline:
+            call_timing.refused_busy()
             raise RegistryError(busy)
     try:
         datadog.record_wait("mira.mcp.admission_wait", admitted_at)
-        future = executor.submit(copy_context().run, _timed_read, time.time(), work)
+        call_timing.waited("slot_wait", started)
+        future = executor.submit(
+            copy_context().run, _started, time.monotonic(), _timed_read, time.time(), work
+        )
     except BaseException:
         slots.release()
         raise
@@ -1037,13 +1059,13 @@ async def _call_tool(
         # Blocking database work runs off the event loop that serves the streams.
         if name == agent_network.RENEW_TOOL:
             return await _renew(args, actor)
-        return await asyncio.to_thread(agent_network.call_tool, name, args, actor)
+        return await _on_thread(agent_network.call_tool, name, args, actor)
     if actor.verified_workstation:
         raise Forbidden("this token is scoped to agent messaging")
     if name in workstations.TOOL_NAMES:
-        return await asyncio.to_thread(workstations.call_tool, name, args, actor)
+        return await _on_thread(workstations.call_tool, name, args, actor)
     if name in ticket_tools.TOOL_NAMES:
-        return await asyncio.to_thread(ticket_tools.call_tool, name, args, actor)
+        return await _on_thread(ticket_tools.call_tool, name, args, actor)
     reg = get_registry()
     assert reg is not None
     if name in _BACKFILL_TOOLS:
@@ -1052,22 +1074,20 @@ async def _call_tool(
         # The signed token's subject must be named by the live operator policy.
         operator = operator_context(actor.sub)
         if name == "list_missing_plain_summaries":
-            return await asyncio.to_thread(
+            return await _on_thread(
                 decision_backfill.list_missing,
                 reg,
                 operator,
                 after=args.get("after", ""),
                 limit=args.get("limit", decision_backfill.MAX_PAGE),
             )
-        return await asyncio.to_thread(
+        return await _on_thread(
             decision_backfill.set_plain, reg, operator, args["decision_id"], args
         )
     # Re-derived per call from current policy, so a removed member's old token stops working.
     access = context_for_actor(actor)
     if name in process_map_tools.TOOL_NAMES:
-        payload = await asyncio.to_thread(
-            process_map_tools.call_tool, reg, name, args, actor, access
-        )
+        payload = await _on_thread(process_map_tools.call_tool, reg, name, args, actor, access)
         return _Presented(_present_for(reg, payload, actor))
     if name == "ask_source_question":
         return _Presented(await _ask_source_question(reg, args, actor, access))
@@ -1097,9 +1117,7 @@ async def _call_tool(
         from mira.registry import text_checks
 
         handler = text_checks.submit if name == "check_text_decisions" else text_checks.work
-        return await asyncio.to_thread(
-            handler, reg, args, actor, evidence, access, bytes_left=bytes_left
-        )
+        return await _on_thread(handler, reg, args, actor, evidence, access, bytes_left=bytes_left)
     if name in ("search_decisions", "get_live_decisions"):
         grouped = name == "get_live_decisions"
         if grouped and args.get("ids") is not None:
@@ -1108,7 +1126,7 @@ async def _call_tool(
         if _wants_work(args):
             # These paths return dicts. The standard MCP reply presents them
             # to the viewer; ranked pages are presented on their read connection.
-            return await asyncio.to_thread(
+            return await _on_thread(
                 _timed_read,
                 time.time(),
                 _reader_call,
@@ -1121,27 +1139,25 @@ async def _call_tool(
             )
         return await _bounded_decision_search(reg, args, actor, access, grouped=grouped)
     if name == "get_pair_comparisons":
-        return await asyncio.to_thread(get_pair_comparisons, reg, args.get("pairs"), access)
+        return await _on_thread(get_pair_comparisons, reg, args.get("pairs"), access)
     if name == "save_pair_comparison":
-        return await asyncio.to_thread(save_pair_comparison, reg, args, actor, access)
+        return await _on_thread(save_pair_comparison, reg, args, actor, access)
     if name == "supersede_decision":
-        return await asyncio.to_thread(
+        return await _on_thread(
             functools.partial(
                 reg.supersede, args["new_id"], args["old_id"], actor, access, owner=evidence
             )
         )
     if name == "get_decision_chain":
-        return await asyncio.to_thread(
-            _reader_call, reg, lambda reader: reader.chain(args["id"], access)
-        )
+        return await _on_thread(_reader_call, reg, lambda reader: reader.chain(args["id"], access))
     if name == "link_anchor":
         anchor = {k: v for k, v in args.items() if k != "id"}
-        return await asyncio.to_thread(
+        return await _on_thread(
             functools.partial(reg.link_anchor, args["id"], anchor, actor, access, owner=evidence)
         )
     if name == "get_context":
         if args.get("work_id") or args.get("ticket"):
-            return await asyncio.to_thread(
+            return await _on_thread(
                 _timed_read,
                 time.time(),
                 _work_context,
@@ -1151,11 +1167,9 @@ async def _call_tool(
                 actor,
                 present_work=present_work,
             )
-        return await asyncio.to_thread(
-            _timed_read, time.time(), _reader_call, reg, _context, args, access
-        )
+        return await _on_thread(_timed_read, time.time(), _reader_call, reg, _context, args, access)
     if name == "resolve_conflict":
-        return await asyncio.to_thread(
+        return await _on_thread(
             functools.partial(
                 reg.resolve_conflict,
                 args["id"],
@@ -1166,19 +1180,17 @@ async def _call_tool(
             )
         )
     if name == "session_conflicts":
-        return await asyncio.to_thread(
-            reg.session_conflicts, str(args.get("session") or ""), access
-        )
+        return await _on_thread(reg.session_conflicts, str(args.get("session") or ""), access)
     if name == "conflict_prompt_counts":
-        return await asyncio.to_thread(reg.conflict_prompt_counts)
+        return await _on_thread(reg.conflict_prompt_counts)
     if name == "put_work":
         if args.get("id"):
-            return await asyncio.to_thread(reg.update_work, args["id"], args, actor, access)
+            return await _on_thread(reg.update_work, args["id"], args, actor, access)
         written = await reg.put_object({**args, "kind": "work"}, actor, access=access, save=save)
         work = written["object"]
         return {**work, "existing": True} if written.get("existing") else work
     if name == "link_work":
-        return await asyncio.to_thread(
+        return await _on_thread(
             functools.partial(
                 reg.link_work,
                 args["work_id"],
@@ -1190,7 +1202,7 @@ async def _call_tool(
             )
         )
     if name == "put_evidence":
-        return await asyncio.to_thread(reg.put_evidence, args, actor, access)
+        return await _on_thread(reg.put_evidence, args, actor, access)
     raise RegistryError(f"unknown tool {name}")
 
 
@@ -1293,7 +1305,7 @@ async def _present_saved(name: str, payload: dict, actor: Actor, save: SaveBudge
     save.request_step("reply")
     try:
         async with asyncio.timeout(REPLY_SECONDS):
-            return await asyncio.to_thread(_present, payload, actor)
+            return await _on_thread(_present, payload, actor)
     except Exception as exc:
         logger.warning("%s reply sent without its text: %s", name, type(exc).__name__)
         return _saved_without_text(name, payload)
@@ -1361,10 +1373,9 @@ async def _tool_reply(
         else:
             text = f"invalid or missing argument {exc}"
         return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+    call_timing.reply_begins()
     if isinstance(value, _DecisionPage):
-        return await asyncio.get_running_loop().run_in_executor(
-            _reply_executor, _decision_page_reply, msg_id, value, limit
-        )
+        return await _in_pool(_reply_executor, _decision_page_reply, msg_id, value, limit)
     if isinstance(value, _Presented):
         payload = _shape(name, args, value.payload)
         if name == "get_context":
@@ -1381,14 +1392,14 @@ async def _tool_reply(
         from mira.registry import freshness, get_registry
 
         payload.update(
-            await asyncio.to_thread(
+            await _on_thread(
                 _reader_call, get_registry(), freshness.for_context, context_for_actor(actor)
             )
         )
     if name == agent_network.RENEW_TOOL:
         payload = await _on_renew_thread(_present, payload, actor)
     elif name != "list_missing_plain_summaries" and name not in _TEXT_CHECK_TOOLS:
-        payload = await asyncio.to_thread(_present, payload, actor)
+        payload = await _on_thread(_present, payload, actor)
     payload = _shape(name, params.get("arguments") or {}, payload)
     if name == "get_context":
         return await _context_reply(msg_id, args, payload, actor, claims, limit)
@@ -1403,7 +1414,7 @@ async def _context_reply(
 
     reply = _tool_success(msg_id, payload)
     try:
-        summary = await asyncio.to_thread(
+        summary = await _on_thread(
             guidance.for_context, get_registry(), args, payload, actor, claims
         )
     except Exception as exc:
@@ -1673,7 +1684,8 @@ def _tool_error(msg_id: Any, text: str) -> dict:
 async def _bounded_tool_reply(
     msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None
 ) -> dict:
-    with tool_memory.measured(name) as measured:
+    heavy = mcp_limits.heavy_slots.in_flight
+    with call_timing.timed_call(name, heavy) as timer, tool_memory.measured(name) as measured:
         limit = mcp_limits.max_response_bytes()
         reply = await _call_tool_reply(msg_id, name, params, actor, claims, limit)
         with datadog.span("mira.mcp.serialize"):
@@ -1682,7 +1694,9 @@ async def _bounded_tool_reply(
             logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
             reply = _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
             size = len(JSONResponse(reply).body)
-        measured.response_bytes = size
+        measured.response_bytes = timer.reply_bytes = size
+        if timer.outcome != "busy":
+            timer.outcome = "error" if reply["result"]["isError"] else "ok"
     return reply
 
 
@@ -1692,6 +1706,8 @@ async def _heavy_tool_reply(
     slots = mcp_limits.heavy_slots
     if not slots.try_acquire():
         logger.warning("MCP tool %s refused: heavy call slots full", name)
+        with call_timing.timed_call(name, slots.in_flight):
+            call_timing.refused_busy()
         return _tool_error(msg_id, mcp_limits.busy_text(name))
 
     # Some heavy reads use a worker thread, which keeps running after cancellation.
