@@ -1,4 +1,4 @@
-import { API_BASE, deleteJson, fetchJson, postJson } from "./http"
+import { apiFetch, deleteJson, fetchJson, postJson } from "./http"
 import type {
   DependencyGraph,
   ExternalRefModel,
@@ -22,9 +22,8 @@ export const reposApi = {
   setRepoEnabled: async (record: RepoListItem, enabled: boolean) => {
     const owner = record.owner.split("/").map(encodeURIComponent).join("/")
     const repo = encodeURIComponent(record.repo)
-    const response = await fetch(`${API_BASE}/api/repos/${owner}/${repo}/enabled`, {
+    const response = await apiFetch(`/api/repos/${owner}/${repo}/enabled`, {
       method: "PUT",
-      credentials: "include",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ platform: record.platform, enabled }),
     })
