@@ -284,7 +284,8 @@ def candidates(
     if not terms:
         return []
     test = (readable, readable_params)
-    wide = total > 0 and total * 2 >= _indexed_decisions(db)
+    # On the same data MySQL took about twice as long this way and SQLite slightly longer.
+    wide = db.postgres and total > 0 and total * 2 >= _indexed_decisions(db)
     ahead = 1 if readable == EVERYTHING else _READ_AHEAD
     if wide and hidden <= total * _FEW_HIDDEN:
         ahead = min(ahead, _READ_AHEAD_FEW_HIDDEN)
@@ -323,8 +324,9 @@ def _best_matches(
     least its true count. So walk the matches in that order, count the hidden
     ones exactly, and stop when no later one can still be among the best.
 
-    ``wide`` says the scope holds most decisions. Then the first read looks up only
-    the decisions that match the most stems, not every match (``_top_matches``).
+    ``wide`` says the scope holds most decisions, on Postgres. Then the first read
+    looks up only the decisions that match the most stems, not every match
+    (``_top_matches``).
     """
     ranges = [word_range(term) for term in terms]
     details: dict[str, dict] = {}

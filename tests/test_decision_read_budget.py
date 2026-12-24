@@ -336,6 +336,10 @@ def test_a_wide_scope_and_a_narrow_one_rank_the_same_way(backend, tmp_path, monk
                         for wide in (True, False)
                     )
                     assert got == plain, (where, cap)
+        if not reg.db.postgres:
+            # The other databases answer sooner when every match is looked up.
+            assert True not in modes
+            return
         # Both ways ran, and a short wide read went on to the plain one.
         assert True in modes and any(a and not b for a, b in zip(modes, modes[1:], strict=False))
 
@@ -498,9 +502,11 @@ def big_reg(big):
     set_registry(None)
 
 
-@pytest.fixture(scope="module", params=BACKENDS)
+# Not MySQL: its long searches are no faster than they were, and 25 words come near
+# the three-second statement limit on a small server.
+@pytest.fixture(scope="module", params=[b for b in BACKENDS if b.id != "mysql"])
 def big_on(request, big):
-    """The same corpus on each configured database: ``(backend, registry, ids)``."""
+    """The same corpus on SQLite and Postgres: ``(backend, registry, ids)``."""
     source, ids = big
     if request.param == "sqlite":
         yield request.param, source, ids
@@ -509,8 +515,7 @@ def big_on(request, big):
         reg = Registry(RegistryDB(url=url))
         for table in ("registry_decisions", search_words.WORDS, search_words.DOCS):
             _copy_rows(source.db, reg.db, table)
-            verb = "ANALYZE" if reg.db.postgres else "ANALYZE TABLE"
-            reg.db.execute(f"{verb} {table}")
+            reg.db.execute(f"ANALYZE {table}")
         assert search_words.ready(reg.db)
         yield request.param, reg, ids
         reg.db.close()
