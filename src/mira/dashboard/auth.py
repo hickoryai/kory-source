@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -24,6 +25,8 @@ def _provider() -> str:
 
 
 SESSION_COOKIE = "mira_session"
+# Carries the short-lived token a workstation gets at each check-in.
+ASSOCIATION_HEADER = "X-Kory-Source-Workstation-Association"
 # How long a Google sign-in nonce stays redeemable. It covers the round trip
 # through Google's sign-in, including the shared login page.
 GOOGLE_NONCE_SECONDS = 600
@@ -43,8 +46,10 @@ _PUBLIC_SVG = re.compile(r"/api/repos/[^/]+/[^/]+/blast-radius\.svg")
 _REVIEW_API = re.compile(r"/api/reviews(?:/[^/]+(?:/report|/work/[^/]+)?)?")
 # Seat-worker bearer. It does not authenticate any other dashboard route.
 _AUTO_REVIEW_WORK = re.compile(
-    r"/api/auto-review/(?:work(?:/[^/]+)?|tickets(?:/[^/]+/(?:claim|launch-policy|receipt|progress))?)"
+    r"/api/auto-review/(?:work(?:/[^/]+(?:/hand-back)?)?|tickets(?:/[^/]+/(?:claim|launch-policy|receipt|progress))?)"
 )
+# The part of it a workstation reaches with its own association token instead.
+_BOX_REVIEW_WORK = re.compile(r"/api/auto-review/work(?:/[^/]+(?:/hand-back)?)?")
 # Agent API key exchange. The route authenticates the key itself and never
 # accepts a session; no other route accepts an agent API key.
 _REGISTRY_TOKEN = "/api/registry/token"
@@ -288,6 +293,16 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
     return router
 
 
+def _verified_workstation(token: str) -> str:
+    """The workstation an association token was issued for, or ""."""
+    from mira.registry import get_registry
+    from mira.registry.agent_network import get_network
+
+    if len(token) >= 256 or get_registry() is None:
+        return ""
+    return get_network().workstations.verified_workstation(token)
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, db: AppDatabase) -> None:  # type: ignore[no-untyped-def]
         super().__init__(app)
@@ -341,6 +356,22 @@ class AuthMiddleware(BaseHTTPMiddleware):
             if principal is None:
                 return JSONResponse(status_code=401, content={"error": "Invalid review token"})
             request.state.review_principal = principal
+            return await call_next(request)
+
+        association = request.headers.get(ASSOCIATION_HEADER, "")
+        if association and not authorization and _BOX_REVIEW_WORK.fullmatch(request.url.path):
+            from mira.review_api.tokens import transport_allowed
+
+            if not transport_allowed(request):
+                return JSONResponse(
+                    status_code=403, content={"error": "Workstation tokens require HTTPS"}
+                )
+            workstation = await asyncio.to_thread(_verified_workstation, association)
+            if not workstation:
+                return JSONResponse(
+                    status_code=401, content={"error": "A live workstation association is required"}
+                )
+            request.state.review_workstation = workstation
             return await call_next(request)
 
         token = request.cookies.get(SESSION_COOKIE)

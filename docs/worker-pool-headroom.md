@@ -124,8 +124,8 @@ A window's bar is hatched for the larger of the personal reserve and the
 account's own reserve of that kind. The overall bars are hatched for the personal
 reserve.
 
-This setting is stored and shown. It does not yet change which workstation gets
-work.
+The reserve and the report decide which workstation gets shared work. See
+[Worker pool](worker-pool.md).
 
 ### Dedicated pools
 

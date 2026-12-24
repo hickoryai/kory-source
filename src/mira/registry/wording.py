@@ -675,12 +675,19 @@ class Store:
         return self._subjects[key]
 
     def revisions(self, evidence_ids: Iterable[str]) -> dict[str, dict]:
+        """The facts that say whose words each source revision holds.
+
+        ``original_text`` is filled for ``owner_message`` revisions only, the one
+        type whose text is read (``hidden_texts``). Any other source's text can be
+        megabytes, and reading it made the server unpack and send all of it.
+        """
         wanted = sorted({e for e in evidence_ids if e})
         out: dict[str, dict] = {}
         for chunk in _chunks(wanted):
             for eid, system, kind, source_id, labels, text, corpus in self.db.execute(
                 "SELECT evidence_id, source_system, source_type, source_id, source_labels, "
-                "original_text, corpus_id FROM registry_source_revisions "
+                "CASE WHEN source_type = 'owner_message' THEN original_text ELSE '' END, "
+                "corpus_id FROM registry_source_revisions "
                 f"WHERE evidence_id IN ({_marks(len(chunk))})",
                 chunk,
             ):

@@ -518,6 +518,14 @@ def test_a_merged_pull_request_ends_the_wait(shell, ship):
     assert ship.wait(shell) == "FEEDBACK merged pr=7"
 
 
+def test_a_closed_pull_request_never_completes(shell, ship):
+    ship.state["reviews"] = [ship.review()]
+    closed = f"CLOSED {ship.head} false"
+    for heads in ([closed], [f"OPEN {ship.head} false", closed]):
+        ship.state["heads"] = heads
+        assert ship.wait(shell) == "FEEDBACK closed pr=7"
+
+
 def test_a_clean_gate_review_and_green_ci_complete_the_wait(shell, ship):
     ship.state["reviews"] = [ship.review()]
     for args in (("7",), ("--ship", "7")):
@@ -530,7 +538,9 @@ def test_a_clean_gate_review_and_green_ci_complete_the_wait(shell, ship):
 
 def test_the_branch_s_own_gate_does_not_judge_it(shell, ship):
     """The branch holds a helper that always passes. The merge base holds the real one."""
-    assert ship.wait(shell).startswith("FEEDBACK waiting-for-kory ")
+    line = ship.wait(shell)
+    assert line.startswith("FEEDBACK waiting-for-kory ")
+    assert "only `@kory-source re-review`; never push to get one." in line
     ship.state["reviews"] = [ship.review(sha="2" * 40), ship.review(role="opinion")]
     assert "kory_head=absent" in ship.wait(shell)
 
@@ -598,6 +608,16 @@ def test_a_push_during_the_poll_discards_it(shell, ship):
     assert ship.wait(shell).startswith("FEEDBACK sha-changed ")
 
 
+def test_a_push_between_polls_is_reported(shell, ship):
+    ship.state["checks"] = [{"bucket": "pending"}]
+    first, second = f"OPEN {ship.head} false", f"OPEN {'3' * 40} false"
+    changed = f"FEEDBACK sha-changed old={ship.head[:9]} new=333333333 "
+    # The second case has one unreadable poll between the two heads.
+    for heads, polls in (([first, first, second], 2), ([first, first, "", second], 3)):
+        ship.state["heads"] = heads
+        assert ship.wait(shell, polls=polls).startswith(changed)
+
+
 @pytest.mark.parametrize(
     ("change", "what"),
     [
@@ -649,6 +669,86 @@ def test_the_head_clock_holds_the_missing_review_note(shell, ship):
     assert ship.wait(shell).startswith("FEEDBACK none ")
 
 
+def test_a_review_is_requested_and_never_pushed_for():
+    pages = [SHIP / "SKILL.md", SKILLS / "finalize-pr/SKILL.md"]
+    pages += [SHIP / "references/kory-source-gate.md", SHIP / "references/ci-wait.md"]
+    for page in pages:
+        text = " ".join(page.read_text().split())
+        assert "`request_review`" in text and "only `@kory-source re-review`" in text, page
+        assert "Never push to get a review" in text, page
+    wrong = re.compile(
+        r"push(es)? (is|are) (the|kory's|a) re-?review"
+        r"|push(es)? (re-?reviews|re-?enqueues|triggers (a )?re-?review)"
+        r"|(do not|don't|never) (@-?mention|ping) @?kory\b",
+        re.IGNORECASE,
+    )
+    for name in (n for n in _listed() if (ROOT / n).is_file()):
+        # Line wraps, comment marks and quotes can split a phrase.
+        text = re.sub(r"[\s#*\"`]+", " ", (ROOT / name).read_text())
+        assert not wrong.search(text), name
+
+
+def test_the_gate_read_example_reports_only_the_pinned_head(shell, tmp_path):
+    page = (SHIP / "references/kory-source-gate.md").read_text()
+    example = page.split("## Read it")[1].split("```bash\n")[1].split("```")[0]
+    for name, value in (
+        ("<full sha>", "a" * 40),
+        ("<owner/repo>", REPO),
+        ("<n>", "7"),
+        ("<support>", "support"),
+    ):
+        assert name in example
+        example = example.replace(name, value)
+    # Each head read takes the next line of `heads`: what it prints, then its exit status.
+    stubs = """
+gh() {
+  case "$1 $2" in
+    "pr view")
+      read -r sha status < heads; sed 1d heads > rest; mv rest heads
+      echo "$sha"; return "$status" ;;
+    *) echo "[]"; return "$(cat api)" ;;
+  esac
+}
+python3() { echo "report $3"; }
+"""
+    pinned, moved, failed = f"{'a' * 40} 0", f"{'b' * 40} 0", f"{'a' * 40} 1"
+    stop = "No report: the head moved or a read failed."
+    for heads, api, reported in (
+        ([pinned, pinned], 0, True),
+        ([pinned, moved], 0, False),
+        ([moved, moved], 0, False),
+        # A failed read does not count, even when it printed the pinned head.
+        ([failed, pinned], 0, False),
+        ([pinned, failed], 0, False),
+        ([pinned, pinned], 1, False),
+    ):
+        (tmp_path / "heads").write_text("\n".join(heads) + "\n")
+        (tmp_path / "api").write_text(f"{api}\n")
+        done = subprocess.run(
+            [shell, "-c", stubs + example],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+            env=_env(tmp_path),
+        )
+        said = (done.returncode, done.stdout.strip(), done.stderr.strip())
+        want = (0, f"report {'a' * 40}", "") if reported else (1, "", stop)
+        assert said == want, (heads, api)
+
+
+def test_a_push_after_a_complete_verdict_needs_a_new_verdict():
+    page = " ".join((SHIP / "references/kory-source-gate.md").read_text().split())
+    assert "that verdict no longer holds. Start the waiter again" in page
+    assert "take `head=` from its next `complete` verdict" in page
+
+
+def test_the_wait_examples_leave_the_waiver_out():
+    """finalize-pr links to this page, and only an authorized ship may pass --ship."""
+    page = (SHIP / "references/ci-wait.md").read_text()
+    assert '- `args`: `["<pr>"]`' in page
+    assert "\n.claude/skills/ship-pr/scripts/wait-for-pr-feedback.sh <pr>\n" in page
+
+
 # --- review-pr ----------------------------------------------------------------
 
 
@@ -681,6 +781,8 @@ def test_the_author_pass_is_recorded_for_this_commit_only(laptop):
         section.replace("Role: self-review", "Role: gate"),
         section.replace("🤖 ", ""),
         section + section,
+        section.split("No findings.")[0] + section,
+        section + section.split("\n---\n")[0],
     ):
         assert _record(laptop.repo, bad).returncode == 1
         assert not record.exists()

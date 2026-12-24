@@ -36,6 +36,35 @@ _LEGACY_MODEL = re.compile(
 )
 
 
+_ROUTER_LINE = re.compile(r"\A\s*\[router:([^\]\n]*)\]")
+
+
+def prompt_models(prompt: str, model: str) -> tuple[str, ...]:
+    """A review call's model choices, in order. Empty when the router picks freely.
+
+    A named model is the only choice. Otherwise they are the ``prefer=`` list of
+    the router line that starts the prompt, which is what the router follows.
+    """
+    from mira.llm.kory import UNPINNED_MODELS
+
+    if model not in UNPINNED_MODELS:
+        return (model,)
+    line = _ROUTER_LINE.match(prompt)
+    for directive in line[1].split(",") if line else ():
+        key, _, value = directive.strip().partition("=")
+        if key == "prefer":
+            return tuple(name for name in value.split("|") if name)
+    return ()
+
+
+def router_line_cut(head: str) -> bool:
+    """Whether the start of a prompt ends inside its router line."""
+    head = head.lstrip()
+    return (head.startswith("[router:") or "[router:".startswith(head)) and not re.search(
+        r"[\]\n]", head
+    )
+
+
 def companies(text: str) -> set[str]:
     return {company for company, pattern in _COMPANY_TOKENS.items() if pattern.search(text)}
 
