@@ -221,12 +221,44 @@ def test_saves_go_on_while_a_build_waits_and_only_one_server_builds(registry):
                 time.sleep(0.02)
             registry.db.limit_lock_waits(1.0)
             _seed(registry, 5)
-            assert live_indexes.build(registry.db) == []
+            assert live_indexes.build(registry.db) is None
             assert thread.is_alive()
         finally:
             holder.rollback()
             thread.join(10)
     assert built == [BUILT]
+    assert _valid(url) == [True]
+
+
+@pytest.mark.parametrize("registry", [POSTGRES], indirect=True)
+def test_a_server_that_found_the_lock_taken_builds_once_it_is_free(registry, monkeypatch):
+    import psycopg
+
+    url = registry.db._url
+    build, answers = live_indexes.build, []
+
+    def recorded(db):
+        answers.append(build(db))
+        return answers[-1]
+
+    monkeypatch.setattr(live_indexes, "build", recorded)
+    monkeypatch.setattr(live_indexes, "RETRY_S", 0.05)
+
+    def wait_for(done, what: str) -> None:
+        deadline = time.monotonic() + 10
+        while not done():
+            assert time.monotonic() < deadline, what
+            time.sleep(0.02)
+
+    with closing(psycopg.connect(url, autocommit=True)) as other:
+        other.execute("SELECT pg_advisory_lock(%s)", (live_indexes.LOCK_KEY,))
+        live_indexes.build_in_background(registry.db)
+        wait_for(lambda: len(answers) >= 2, "the lock was not asked for again")
+        assert set(answers) == {None}
+        assert _valid(url) == []
+    # The other server is gone, and this one was not started again.
+    wait_for(lambda: answers[-1] is not None, "the index was never built")
+    assert answers[-1] == BUILT
     assert _valid(url) == [True]
 
 
@@ -238,6 +270,7 @@ async def test_the_jobs_build_at_startup_without_waiting(tmp_path, monkeypatch):
     def slow(db):
         started.set()
         release.wait(10)
+        return []
 
     monkeypatch.setattr(live_indexes, "build", slow)
     reg = Registry(RegistryDB(path=str(tmp_path / "registry.db")))

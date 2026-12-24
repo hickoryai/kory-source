@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 # Arbitrary constant: the advisory lock that lets one server build at a time.
 LOCK_KEY = 1282_5039
 
+# How long a server waits before it asks for that lock again.
+RETRY_S = 30.0
+
 # Index name -> what it covers.
 INDEXES = {
     # The newest, most trusted decisions, which every wide search reads first.
@@ -34,8 +37,9 @@ STATISTICS = "registry_decisions_repo_lower"
 STATISTICS_ON = "(lower(repo))"
 
 
-def build(db: Any) -> list[str]:
-    """Build what is missing on PostgreSQL. Returns the names built by this call.
+def build(db: Any) -> list[str] | None:
+    """Build what is missing on PostgreSQL. Returns the names built by this call,
+    or None when another server holds the lock, so nothing was checked.
 
     MySQL and SQLite get none: for this read both keep to an index on the
     filter, so they would pay for a new one on every save and never use it.
@@ -47,18 +51,23 @@ def build(db: Any) -> list[str]:
 
 def build_in_background(db: Any) -> None:
     """``build`` on a daemon thread: a build that waits for a long import must
-    not hold a thread that requests share, or a shutdown."""
+    not hold a thread that requests share, or a shutdown.
+
+    While another server builds, this one keeps asking: a restart may stop that
+    server halfway, and then no one else would finish the index.
+    """
 
     def run() -> None:
         try:
-            build(db)
+            while build(db) is None:
+                time.sleep(RETRY_S)
         except Exception:  # noqa: BLE001 - searches work without it; the next start tries again
             logger.warning("Building the registry's live indexes failed", exc_info=True)
 
     threading.Thread(target=run, name="live-indexes", daemon=True).start()
 
 
-def _build(url: str) -> list[str]:
+def _build(url: str) -> list[str] | None:
     from mira.db.postgres import connect
 
     built = []
@@ -68,8 +77,10 @@ def _build(url: str) -> list[str]:
         # The build waits for open transactions to end, however long an import takes.
         conn.execute("SET statement_timeout = 0")
         conn.execute("SET lock_timeout = 0")
+        # Never wait inside PostgreSQL for the lock: the other server's build waits
+        # for every open statement, so the two would wait for each other.
         if not conn.execute("SELECT pg_try_advisory_lock(%s)", (LOCK_KEY,)).fetchone()[0]:
-            return []
+            return None
         if _add_statistics(conn):
             built.append(STATISTICS)
         for name, target in INDEXES.items():
