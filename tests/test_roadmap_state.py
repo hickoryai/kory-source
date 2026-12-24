@@ -561,3 +561,15 @@ def test_a_shipped_item_gets_no_planning_row_before_the_start():
     made = roadmap(shipped, starts_on=date(2031, 1, 1), initiatives=[initiative()])
     kinds = {r["type"] for r in made.needs_you()}
     assert not kinds & {"Briefs", "Proof", "Dates", "First due"}
+
+
+@pytest.mark.parametrize("today", [date(2030, 6, 10), date(2030, 6, 11), date(2030, 6, 30)])
+def test_track_does_not_improve_once_a_missed_milestone_passes(today):
+    stones = [
+        rs.Milestone(key="M1", name="One", due_on=date(2030, 6, 10)),
+        rs.Milestone(key="M2", name="Two", due_on=date(2030, 9, 1)),
+    ]
+    missed = item("d", due=date(2030, 6, 5), kind=rs.DELIVERABLE, milestone="M1")
+    made = roadmap(missed, today=today, milestones=stones)
+    assert made.track("i").word == "Off track"
+    assert made.track("i").fact.startswith(("moves M1", "1 late"))

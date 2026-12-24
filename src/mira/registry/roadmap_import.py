@@ -43,6 +43,9 @@ LOCK_KEY = 1282_5030  # one load at a time, on a server database
 LOCK_WAIT_SECONDS = 60.0
 
 
+_UNSTORABLE = re.compile("[\\x00\\ud800-\\udfff]")
+
+
 class _Rollback(Exception):
     """Ends a dry run: everything it did is undone."""
 
@@ -75,6 +78,8 @@ def _text(value: Any, where: str, *, required: bool = False) -> str:
         value = ""
     if not isinstance(value, str) or len(value) > MAX_TEXT:
         raise RegistryError(f"{where} must be text of at most {MAX_TEXT} characters")
+    if _UNSTORABLE.search(value):
+        raise RegistryError(f"{where} holds a character that cannot be stored")
     value = value.strip()
     if required and not value:
         raise RegistryError(f"{where} is required")
@@ -661,6 +666,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "proposed",
         "shipped_at",
         "sort_order",
+        "dropped",
     )
     have = {
         row["item_key"]: row
@@ -675,6 +681,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             "exit_sentence": item["exit"],
             "milestone_key": item["milestone"],
             "sort_order": item["order"],
+            "dropped": 0,
         }
         if old is None:
             values |= {
@@ -728,8 +735,23 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
     # ── rows the file no longer lists ──
     holding: set[str] = set()
     for key, row in have.items():
-        if _has_history(db, row):
+        kept = _has_history(db, row)
+        # Another roadmap may be waiting for this item: say which of its items.
+        if not (kept and row["dropped"]):
+            for road, other in db.execute(
+                "SELECT r.roadmap_key, i.item_key FROM roadmap_needs n "
+                "JOIN roadmap_items i ON i.id = n.target_item_id "
+                "JOIN roadmap_roadmaps r ON r.id = i.roadmap_id "
+                "WHERE n.source_item_id = ? AND i.roadmap_id <> ? AND i.dropped = 0 "
+                "ORDER BY 1, 2",
+                [row["id"], roadmap_id],
+            ):
+                report["removed_needs"].append({"item": key, "needed_by": f"{road}/{other}"})
+        if kept:
             report["kept_items"].append(key)
+            if not row["dropped"]:
+                _update(db, "roadmap_items", row["id"], {"dropped": 1})
+                counts["items"]["changed"] += 1
             holding.add(row["initiative_id"])
             # The file can no longer name this item, so no later load could clear its note.
             if db.execute(
@@ -742,15 +764,6 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
                 )
                 counts["conflicts"]["removed"] += 1
             continue
-        # Another roadmap may be waiting for this item: say which of its items.
-        for road, other in db.execute(
-            "SELECT r.roadmap_key, i.item_key FROM roadmap_needs n "
-            "JOIN roadmap_items i ON i.id = n.target_item_id "
-            "JOIN roadmap_roadmaps r ON r.id = i.roadmap_id "
-            "WHERE n.source_item_id = ? AND i.roadmap_id <> ? ORDER BY 1, 2",
-            [row["id"], roadmap_id],
-        ):
-            report["removed_needs"].append({"item": key, "needed_by": f"{road}/{other}"})
         _delete(db, "roadmap_needs", "source_item_id", row["id"])
         _delete(db, "roadmap_needs", "target_item_id", row["id"])
         _delete(db, "roadmap_map_links", "owner_id", row["id"])
@@ -892,7 +905,7 @@ def _load_needs(db: RegistryDB, data: dict, report: dict) -> None:
         for need in item["needs"]:
             found = db.execute(
                 "SELECT i.id FROM roadmap_items i JOIN roadmap_roadmaps r ON r.id = i.roadmap_id "
-                "WHERE r.roadmap_key = ? AND i.item_key = ?",
+                "WHERE r.roadmap_key = ? AND i.item_key = ? AND i.dropped = 0",
                 [need["roadmap"], need["item"]],
             )
             if not found:
@@ -915,7 +928,12 @@ def _load_needs(db: RegistryDB, data: dict, report: dict) -> None:
 
 def _check_cycles(db: RegistryDB) -> None:
     edges: dict[str, list[str]] = {}
-    for source, target in db.execute("SELECT source_item_id, target_item_id FROM roadmap_needs"):
+    for source, target in db.execute(
+        "SELECT n.source_item_id, n.target_item_id FROM roadmap_needs n "
+        "JOIN roadmap_items s ON s.id = n.source_item_id "
+        "JOIN roadmap_items t ON t.id = n.target_item_id "
+        "WHERE s.dropped = 0 AND t.dropped = 0"
+    ):
         edges.setdefault(source, []).append(target)
     for source, targets in edges.items():
         for target in targets:

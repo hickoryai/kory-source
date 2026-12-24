@@ -100,6 +100,8 @@ CREATE TABLE IF NOT EXISTS roadmap_items (
     proposed BIGINT NOT NULL DEFAULT 0,
     shipped_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     sort_order BIGINT NOT NULL DEFAULT 0,
+    -- 1 = the file no longer lists it: kept for its history, off the plan.
+    dropped BIGINT NOT NULL DEFAULT 0,
     UNIQUE (roadmap_id, item_key)
 );
 CREATE INDEX IF NOT EXISTS roadmap_items_initiative ON roadmap_items (initiative_id);

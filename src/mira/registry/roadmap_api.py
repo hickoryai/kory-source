@@ -42,8 +42,14 @@ def _fleet(request: Request) -> dict:
 def _view(request: Request, key: str, build: Callable[[roadmap_read.View], Any]) -> Any:
     _actor(request)
     reg = _reg()
+    access = _access(request)
     with reg.work_reader() as reader, reader.db.transaction(snapshot=True):
-        return _call(lambda: build(roadmap_read.View(reader.db, key, reg.clock())))
+
+        def read() -> Any:
+            view = roadmap_read.View(reader.db, key, reg.clock())
+            return view.readable_text(build(view), access)
+
+        return _call(read)
 
 
 @router.get("")
@@ -117,7 +123,10 @@ def calendar(
 ) -> dict:
     def build(view: roadmap_read.View) -> dict:
         first = start or view.today.replace(day=1)
-        last = end or first + timedelta(days=41)
+        try:
+            last = end or first + timedelta(days=41)
+        except OverflowError:
+            raise HTTPException(400, "start is too late a date") from None
         if not 0 <= (last - first).days <= MAX_RANGE_DAYS:
             raise HTTPException(400, f"end must be within {MAX_RANGE_DAYS} days after start")
         return roadmap_read.calendar(view, first, last)

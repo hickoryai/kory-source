@@ -641,12 +641,16 @@ class Roadmap:
 
     def _own_track(self, key: str) -> Verdict:
         extra = ""
-        ms = self.next_milestone()
-        if ms is not None and ms.due_on:
-            mine = set(self.own_items(key))
+        mine = set(self.own_items(key))
+        upcoming = self.next_milestone()
+        # A passed milestone counts until what it waits for has shipped.
+        for ms in self.milestones:
+            if not ms.due_on or not (ms.due_on < self.today or ms is upcoming):
+                continue
             latest = self._latest_forecast(k for k in self.deliverables(ms.key) if k in mine)
             if latest and latest > ms.due_on:
                 extra = f"moves {ms.key} to {self.day(latest)}"
+                break
         return self.pace(self._own_counted(key), extra)
 
     def track(self, key: str) -> Verdict:

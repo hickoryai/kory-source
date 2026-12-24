@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -30,6 +31,25 @@ from mira.registry.tables import work_key
 logger = logging.getLogger(__name__)
 
 HIDDEN = "[hidden]"
+# Response fields that hold words a person or a file wrote. Ids and keys are not here.
+_FREE_TEXT = frozenset(
+    [
+        "check",
+        "detail",
+        "exit",
+        "fact",
+        "goal",
+        "name",
+        "proposes",
+        "question",
+        "result",
+        "source",
+        "summary",
+        "text",
+        "title",
+        "used_by",
+    ]
+)
 _DECISION_ID = re.compile(r"\b(?:dec|reg)_[0-9a-f]{6,}\b")
 _TICKET_KEY = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+\b")
 
@@ -179,7 +199,14 @@ class View:
             outside=outside,
             outside_initiatives=outside_initiatives,
             milestones=milestones,
-            needs=[rs.Need(keys[n["source"]], keys[n["target"]], n["result"]) for n in need_rows],
+            needs=[
+                rs.Need(keys[source], keys[target], n["result"])
+                # One need can be read from both its ends; a dropped item has no key.
+                for (source, target), n in {
+                    (n["source"], n["target"]): n for n in need_rows
+                }.items()
+                if source in keys and target in keys
+            ],
             conflict_notes=notes,
             leader=leader,
         )
@@ -300,7 +327,7 @@ class View:
             "SELECT i.id, i.roadmap_id, r.roadmap_key, i.initiative_id, i.item_key, i.item_kind, "
             "i.title, i.exit_sentence, i.milestone_key, i.owner, i.plan_on, i.due_on, "
             "i.proposed, i.shipped_at, i.sort_order FROM roadmap_items i "
-            f"JOIN roadmap_roadmaps r ON r.id = i.roadmap_id WHERE {where}",
+            f"JOIN roadmap_roadmaps r ON r.id = i.roadmap_id WHERE i.dropped = 0 AND {where}",
             ids,
             cols,
         )
@@ -563,10 +590,39 @@ class View:
             return text
 
         walk(value, collect)
+        clean = self._cleaner(texts, access)
+        return value if clean is None else walk(value, clean)
+
+    def readable_text(self, value: Any, access: AccessContext) -> Any:
+        """A response with ``readable`` applied to its free-text fields only."""
+        texts: list[str] = []
+
+        def walk(v: Any, change, free: bool = False) -> Any:
+            if isinstance(v, str):
+                return change(v) if free else v
+            if isinstance(v, dict):
+                return {k: walk(x, change, k in _FREE_TEXT) for k, x in v.items()}
+            if isinstance(v, list):
+                return [walk(x, change, free) for x in v]
+            return v
+
+        def collect(text: str) -> str:
+            texts.append(text)
+            return text
+
+        walk(value, collect)
+        # A name like "box-1" is only a key in shape, so an unknown one stays.
+        clean = self._cleaner(texts, access, known_only=True)
+        return value if clean is None else walk(value, clean)
+
+    def _cleaner(
+        self, texts: list[str], access: AccessContext, *, known_only: bool = False
+    ) -> Callable[[str], str] | None:
+        """What ``readable`` does to each of ``texts``; ``None`` when nothing to hide."""
         tickets = {m.lower() for t in texts for m in _TICKET_KEY.findall(t)}
         decisions = {m for t in texts for m in _DECISION_ID.findall(t)}
         if not tickets and not decisions:
-            return value
+            return None
         marks = sorted(tickets)
         known = {
             r["id"]
@@ -579,19 +635,21 @@ class View:
 
         def clean(text: str) -> str:
             alone = work_key(text)
-            if alone and alone not in open_tickets:
+            if alone and alone not in open_tickets and (alone in known or not known_only):
                 return HIDDEN
             text = _DECISION_ID.sub(lambda m: m[0] if m[0] in open_decisions else HIDDEN, text)
             return _TICKET_KEY.sub(
                 lambda m: HIDDEN if m[0].lower() in known - open_tickets else m[0], text
             )
 
-        return walk(value, clean)
+        return clean
 
     def readable_fleet(self, fleet: dict, access: AccessContext) -> dict:
         """The fleet with no ticket, PR or task of a ticket the reader may not read."""
         sessions = fleet.get("sessions", [])
-        keys = {work_key(str(s.get("ticket") or "")) for s in sessions} - {""}
+        keys = {
+            work_key(str(s.get(name) or "")) for s in sessions for name in ("ticket", "pr", "task")
+        } - {""}
         known = {
             r["id"]
             for r in _rows(
@@ -608,8 +666,12 @@ class View:
                 # A task or PR text can name another ticket.
                 for name in ("pr", "task"):
                     text = row.get(name)
-                    if isinstance(text, str) and text and not work_key(text):
+                    if not isinstance(text, str) or not text:
+                        continue
+                    if not work_key(text):
                         row[name] = self.readable(text, access)
+                    elif work_key(text) in hidden:
+                        row[name] = ""
             out.append(row)
         return {**fleet, "sessions": out}
 

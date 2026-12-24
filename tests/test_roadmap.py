@@ -785,3 +785,110 @@ def test_a_kept_item_loses_the_conflict_note_the_file_made(reg, origin, left):
     report = load(reg, changed)[1]
     assert report["kept_items"] == ["dl-holds"]
     assert one(reg, "SELECT COUNT(*) FROM roadmap_conflict_notes WHERE item_id = ?", holds) == left
+
+
+def without(payloads: list[dict], key: str) -> list[dict]:
+    """``payloads`` with one library item gone from the plan."""
+    changed = copy.deepcopy(payloads)
+    for top in changed[1]["initiatives"]:
+        for initiative in top.get("initiatives", []):
+            initiative["items"] = [i for i in initiative.get("items", []) if i["key"] != key]
+            for item in initiative["items"]:
+                item["needs"] = [n for n in item.get("needs", []) if n["item"] != key]
+    for milestone in changed[1]["milestones"]:
+        for step in milestone.get("journey", []):
+            step["items"] = [k for k in step.get("items", []) if k != key]
+    changed[1]["conflicts"] = [c for c in changed[1].get("conflicts", []) if c["item"] != key]
+    return changed
+
+
+def test_a_dropped_item_with_history_leaves_the_plan_until_listed_again(reg):
+    load(reg)
+    moved = files()
+    next(
+        i
+        for top in moved[1]["initiatives"]
+        for ini in top.get("initiatives", [])
+        for i in ini["items"]
+        if i["key"] == "dl-shelf"
+    )["date"] = "2031-03-01"
+    load(reg, moved)
+    assert "dl-shelf" in roadmap_read.View(reg.db, "library", NOW[0]).rm.items
+
+    report = load(reg, without(moved, "dl-shelf"))[1]
+    assert report["kept_items"] == ["dl-shelf"]
+    assert one(reg, "SELECT dropped FROM roadmap_items WHERE item_key = 'dl-shelf'") == 1
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    assert "dl-shelf" not in view.rm.all_items
+    assert "dl-shelf" not in [r.get("item") for r in view.rm.needs_you()]
+    assert count(reg, "date_moves") >= 1 and row_id(reg, "dl-shelf")
+    api = client(reg)
+    assert api.get("/api/registry/roadmaps/library/items/dl-shelf/packet").status_code == 404
+    for path in ("overview", "graph", "calendar", "initiatives/desk", "milestones/M1"):
+        response = api.get(f"/api/registry/roadmaps/library/{path}")
+        assert response.status_code == 200 and "dl-shelf" not in response.text, path
+
+    again = load(reg, without(moved, "dl-shelf"))[1]
+    assert again["kept_items"] == ["dl-shelf"]
+    assert again["counts"]["items"]["changed"] == 0
+    load(reg, moved)
+    assert "dl-shelf" in roadmap_read.View(reg.db, "library", NOW[0]).rm.items
+
+
+def test_hidden_ticket_keys_are_not_named_in_free_text(reg):
+    work(reg, "LIB-1", "Done")
+    changed = files()
+    changed[1]["conflicts"][0]["text"] = "waits for LIB-1, then UTF-8"
+    load(reg, changed)
+    reg.db.execute("UPDATE roadmap_items SET exit_sentence = 'LIB-1' WHERE item_key = 'dl-holds'")
+    reg.db.execute("UPDATE registry_work SET corpus_id = 'private'")
+    api = client(reg)
+    for path in ("today", "overview"):
+        rows = api.get(f"/api/registry/roadmaps/library/{path}").json()["needs_you"]
+        [row] = [r for r in rows if r["type"] == "Conflict" and r["item"] == "dl-holds"]
+        assert row["detail"] == "waits for [hidden], then UTF-8", path
+    found = api.get("/api/registry/roadmaps/library/items/dl-holds/packet").json()["item"]
+    assert found["exit"] == "[hidden]" and found["key"] == "dl-holds"
+
+
+@pytest.mark.parametrize(("hidden", "task"), [(True, ""), (False, "LIB-2")])
+def test_a_session_task_that_is_only_a_hidden_key_is_blank(reg, monkeypatch, hidden, task):
+    work(reg, "LIB-1", "In Progress")
+    work(reg, "LIB-2", "Done")
+    load(reg)
+    if hidden:
+        reg.db.execute("UPDATE registry_work SET corpus_id = 'private' WHERE id = 'lib-2'")
+    fake_agents(monkeypatch, SESSION | {"task": "LIB-2"})
+    page = client(reg).get("/api/registry/roadmaps/library/initiatives/desk").json()
+    assert [(s["ticket"], s["task"]) for s in page["sessions"]] == [("LIB-1", task)]
+
+
+def test_a_need_through_another_roadmap_appears_once(reg):
+    changed = files()
+    card = next(
+        i
+        for ini in changed[0]["initiatives"]
+        for i in ini.get("items", [])
+        + [i for below in ini.get("initiatives", []) for i in below.get("items", [])]
+        if i["key"] == "dl-card"
+    )
+    card["needs"] = [{"item": "library/dl-shelf"}]
+    load(reg, changed)
+    needs = roadmap_read.View(reg.db, "library", NOW[0]).rm.needs
+    pairs = [(n.source, n.target) for n in needs]
+    assert ("dl-shelf", "shared/dl-card") in pairs
+    assert len(pairs) == len(set(pairs))
+
+
+@pytest.mark.parametrize("bad", ["a\x00b", "a\ud800b", "\udfff"])
+def test_text_that_cannot_be_stored_is_refused(bad):
+    library = files()[1]
+    library["roadmap"]["name"] = bad
+    with pytest.raises(RegistryError, match="cannot be stored"):
+        roadmap_import.parse_file(library)
+
+
+def test_a_calendar_past_the_last_day_is_refused(reg):
+    load(reg)
+    response = client(reg).get("/api/registry/roadmaps/library/calendar?start=9999-12-31")
+    assert response.status_code == 400
