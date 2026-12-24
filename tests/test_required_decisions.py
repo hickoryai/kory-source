@@ -1062,6 +1062,45 @@ async def test_citation_judge_can_continue_a_decision_search(
     assert search.call_count == 2
 
 
+async def test_a_citation_answer_with_no_room_in_the_request_is_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence = {
+        "revision_bound": True,
+        "pr": {"head_sha": HEAD, "base_sha": BASE},
+        "findings": ["x" * 6_000],
+    }
+    explain = AsyncMock(return_value=evidence)
+    monkeypatch.setattr("mira.registry.questions.QuestionService.explain_pr_decisions", explain)
+    # Room for one answer in each request, not two.
+    monkeypatch.setattr("mira.auto_review.store.MAX_SEAT_BODY_BYTES", 256 * 1024 + 10_000)
+    seen: list[list[str]] = []
+
+    class _TwiceSeat(_Seat):
+        async def complete_agentic(self, messages, tools):
+            answers = [m["content"] for m in messages if m["role"] == "tool"]
+            seen.append(["Not sent" if "Not sent" in a else "sent" for a in answers])
+            if len(seen) == 1:
+                call = (await super().complete_agentic(messages, tools))["tool_calls"][0]
+                return {"tool_calls": [call, {**call, "id": "explain-2"}]}
+            return await super().complete_agentic(messages, tools)
+
+    refusal = await rd.judge_citation(
+        _TwiceSeat([_approved()]),
+        _Registry(_record()),
+        _GitHub(),
+        repo=f"{OWNER}/{REPO}",
+        pr_number=NUMBER,
+        base=BASE,
+        head=HEAD,
+        finding={},
+        decision_id=DECISION,
+        reason="The owner ruled on this order.",
+    )
+    assert refusal == ""
+    assert seen == [[], ["sent", "Not sent"]]
+
+
 async def test_t8_no_seat_means_unjudged_and_still_blocked(
     db: AppDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -2316,7 +2316,7 @@ async def test_poll_claim_and_renewal_leave_the_loop(db, monkeypatch, claim):
     loop_thread = threading.get_ident()
     claims = []
 
-    def claim_work(self, worker, exclude, *, claim=True):
+    def claim_work(self, worker, exclude, *, claim=True, **_pool):
         claims.append((threading.get_ident(), worker, exclude, claim))
 
     monkeypatch.setattr(AutoReviewStore, "claim_work", claim_work)

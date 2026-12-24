@@ -13,6 +13,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from mira.dashboard.auth import ASSOCIATION_HEADER
 from mira.registry.agent_network import get_network
 from mira.registry.agents_api import _call, _user
 from mira.registry.shared_tooling_jobs import SCAN_SECONDS
@@ -118,7 +119,7 @@ def _worker(request: Request) -> str:
     _secure(request)
     if not getattr(request.state, "auto_review_worker", False):
         raise HTTPException(status_code=401, detail="Review worker token required")
-    token = request.headers.get("X-Kory-Source-Workstation-Association", "")
+    token = request.headers.get(ASSOCIATION_HEADER, "")
     workstation = get_network().workstations.verified_workstation(token) if len(token) < 256 else ""
     if not workstation:
         raise HTTPException(status_code=403, detail="A live workstation association is required")

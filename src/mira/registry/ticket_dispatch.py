@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from mira.registry import worker_pool
 from mira.registry.agent_network import MessagingUnavailable, claimed_owner, resolve_person
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.repo_rules.mirror import RulesReadError
@@ -22,6 +23,7 @@ from mira.registry.shared_tooling_jobs import (
     source_version,
 )
 from mira.registry.ticket_evidence import EvidenceUnavailable, TicketEvidence, pr_number, pr_url
+from mira.registry.workstation_pool import dedicated_workstations
 from mira.registry.workstations import StartRefused
 
 if TYPE_CHECKING:
@@ -216,7 +218,7 @@ class TicketDispatch:
             self.config.enabled
             and self.config.organization
             and self.config.repositories
-            and self.config.candidates
+            and (self.config.candidates or dedicated_workstations())
             and not self.db.execute(
                 "SELECT id FROM registry_ticket_dispatch_switch WHERE id = 1 AND paused = 1"
             )
@@ -247,7 +249,19 @@ class TicketDispatch:
         )
         return grants[0] if grants else None
 
+    def _listed(self, workstation_id: str) -> bool:
+        """Whether this box may take tickets once its owner allows it.
+
+        With a dedicated pool configured, every registered box may. Without one,
+        only the boxes in ``KORY_SOURCE_TICKET_WORKSTATIONS``.
+        """
+        if dedicated_workstations():
+            return bool(self.config.repositories)
+        return workstation_id in self.config.candidates
+
     def authorization_workstations(self) -> set[str]:
+        if dedicated_workstations():
+            return {key for (key,) in self.db.execute("SELECT id FROM registry_workstations")}
         previous = self.db.execute(
             "SELECT DISTINCT workstation_id FROM registry_ticket_authorizations"
         )
@@ -263,10 +277,10 @@ class TicketDispatch:
             "WHERE workstation_id = ? ORDER BY repository",
             (box["id"],),
         )
-        if not rows and box["id"] not in self.config.candidates:
+        if not rows and not self._listed(box["id"]):
             return None
         return {
-            "can_enable": is_owner and box["id"] in self.config.candidates,
+            "can_enable": is_owner and self._listed(box["id"]),
             "can_revoke": True,
             "repositories": [repo for (repo,) in rows],
             "eligible_repositories": [
@@ -550,9 +564,16 @@ class TicketDispatch:
         return self._grant(box, repo)
 
     def candidate(self, row: dict) -> tuple[str, str, str] | None:
-        """Find the first suitable configured registration. Claim rechecks under lock."""
+        """The box for this ticket now. Claim rechecks under lock.
+
+        With a dedicated pool configured, it is the box with the most overall
+        room (``worker_pool.choose``). Without one, it is the first suitable
+        box in the configured list.
+        """
         if self.jobs.blocked(row["id"]):
             return None
+        if dedicated_workstations():
+            return self._pool_candidate(row)
         for workstation_id in self.config.candidates:
             if not (grant := self._eligible_grant(workstation_id, row)):
                 continue
@@ -573,6 +594,41 @@ class TicketDispatch:
             if active < self.config.seats and active + starts < free - self.config.review_reserve:
                 return workstation_id, *grant
         return None
+
+    def _pool_candidate(self, row: dict) -> tuple[str, str, str] | None:
+        grants = {}
+        for (workstation_id,) in self.db.execute(
+            "SELECT workstation_id FROM registry_ticket_authorizations WHERE repository = ?",
+            (row["repository"],),
+        ):
+            grant = self._eligible_grant(workstation_id, row)
+            if grant and self._free_checkout(workstation_id):
+                grants[workstation_id] = grant
+        choice = worker_pool.choose(worker_pool.load_boxes(self.boxes, grants))
+        return (choice.box.id, *grants[choice.box.id]) if choice else None
+
+    def _free_checkout(self, workstation_id: str) -> bool:
+        """Room for one more ticket, apart from the accounts."""
+        box = self.boxes._get(workstation_id)
+        if not box:
+            return False
+        free = min(box["capacity_free"], box["capacity_total"])
+        ((starts,),) = self.db.execute(
+            "SELECT COUNT(*) FROM registry_workstation_starts "
+            "WHERE workstation_id = ? AND status IN ('pending', 'claimed', 'unconfirmed')",
+            (workstation_id,),
+        )
+        ((active, unseen),) = self.db.execute(
+            # A session the last check-in already counted is not counted twice.
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'claimed' OR started_at >= ? "
+            "THEN 1 ELSE 0 END), 0) FROM registry_ticket_assignments "
+            "WHERE workstation_id = ? AND status IN (?, ?, ?)",
+            (box["last_seen_at"], workstation_id, *ACTIVE),
+        )
+        if workstation_id in dedicated_workstations():
+            return int(unseen) + starts < free
+        # A personal box runs one ticket, and keeps the slot held for reviews.
+        return active == 0 and starts < free - self.config.review_reserve
 
     def _worker_owner(self, workstation_id: str, identity: Actor | None) -> str:
         if identity is None:
@@ -606,7 +662,7 @@ class TicketDispatch:
             (workstation_id,),
         )
         offers = []
-        if self.enabled() and workstation_id in self.config.candidates:
+        if self.enabled() and self._listed(workstation_id):
             for row in self._rows("status IN ('queued', 'released') ORDER BY created_at, id"):
                 candidate = self.candidate(row)
                 if (
@@ -628,7 +684,7 @@ class TicketDispatch:
     def _launch_allowed(self, workstation_id: str, row: dict) -> bool:
         return bool(
             self.enabled()
-            and workstation_id in self.config.candidates
+            and self._listed(workstation_id)
             and self._eligible_grant(workstation_id, row)
             == (row["authorized_owner"], row["authorization_id"])
         )
@@ -688,6 +744,7 @@ class TicketDispatch:
                 ticket_url=issue["url"],
                 stall_reason="",
             )
+            worker_pool.record_start(self.boxes, f"ticket:{row['claim_id']}", workstation_id)
             return {**self._worker_view(row), "launch_allowed": True}
 
     def _claim_candidate(self, row: dict, workstation_id: str, owner: str) -> tuple[str, str, str]:
@@ -842,6 +899,7 @@ class TicketDispatch:
                 row,
                 status="started",
                 session_id=session_id,
+                started_at=self.net.clock(),
                 progress_at=self.net.clock(),
                 stall_reason="",
             )

@@ -8,6 +8,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **One pool for reviews and dispatched tickets.** Each goes to the workstation
+  whose coding accounts have the most room above their reserve. A workstation
+  takes reviews with its own association token and can hand one back. A personal
+  workstation never reviews its owner's pull request, so an administrator must
+  save the owner's GitHub login first. Until personal workstations report and
+  poll, reviews stay on the shared-token workers. When
+  `KORY_SOURCE_DEDICATED_WORKSTATIONS` is set, dispatch uses the pool too: a
+  dedicated workstation takes one ticket for each free checkout, and any other
+  takes one once its owner allows it. Unset, dispatch works as before (migration
+  036). See `docs/worker-pool.md`.
 - **Agents page status filter, accounts and personal reserve.** The page opens on
   online workstations; choose Inactive or All to see the rest. The gear on a
   workstation, for its owner and administrators, shows how much of each coding
@@ -50,12 +60,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The shared pull request waiter notices a push between two polls and a closed
+  pull request.** `wait-for-pr-feedback.sh` now ends with `sha-changed` when the
+  head differs from the last poll, and with `closed` when the pull request was
+  closed without a merge. Before, a closed one could print `complete`. The
+  author self-review recorder refuses a text with two markers, even when only
+  one section is finished. The waiter examples no longer pass `--ship`.
 - **Renewing an agent session no longer waits behind other registry writes.** On
   PostgreSQL and MySQL a renewal uses its own database connection and threads,
   and takes no shared lock unless it changes the repository, workstation link or
   start request. Expired sessions are now cleaned up by a job every 10 seconds,
   not by each renewal. Allow one more database connection for each server
   process that handles renewals. See `docs/agent-network.md`.
+- **The shared skills say how to request a review.** Use the `request_review`
+  tool or a comment that says only `@kory-source re-review`. They used to rely
+  on a push for that. A push only to get a review is now ruled out.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.
@@ -99,6 +118,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that asks for a narrower query, and does not count as evidence. The log names
   each lookup's tool and size. A timed-out model call reports how long it
   waited, not the configured limit.
+- **Many large lookups no longer end a decision check.** Each lookup answer had
+  a size limit, but one request could carry more of them than the 8 MiB request
+  limit, so the check ended with `prompt_too_large` and the review was queued
+  again. Kory Source now sends the answers that fit and tells the seat to ask
+  for the others again. An answer that was not sent does not count as evidence,
+  and no answer is cut short.
 - **The decision check asks again when a seat replies with no usable answer.**
   One reply of plain narration, or one lookup with a wrong argument, used to
   end the whole check, and a gate review then could not post. Kory Source now

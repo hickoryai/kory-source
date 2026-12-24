@@ -15,6 +15,7 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
 
@@ -80,6 +81,47 @@ RESOLUTION_SWEEP_SECONDS = 60.0
 POST_RETRY_MAX_ATTEMPTS = 5
 POST_RETRY_TIMEOUT_SECONDS = 60.0
 POST_RETRY_BACKOFF_SECONDS = 2.0
+
+
+class ReviewBudget:
+    """One review's time limit, which does not run while it waits for room."""
+
+    def __init__(self, seconds: float) -> None:
+        self._timeout = asyncio.timeout(seconds)
+        self._running = False
+        # The calls that wait for room now, and the time left when the first began.
+        self._holds = 0
+        self._left = 0.0
+
+    async def __aenter__(self) -> ReviewBudget:
+        await self._timeout.__aenter__()
+        self._token = _review_budget.set(self)
+        self._running = True
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        self._running = False
+        _review_budget.reset(self._token)
+        await self._timeout.__aexit__(*exc)
+
+    def hold(self) -> None:
+        """Stop the limit. Parallel calls each hold it, and the last release restarts it."""
+        self._holds += 1
+        when = self._timeout.when()
+        if self._holds == 1 and when is not None and self._adjustable():
+            self._left = when - asyncio.get_running_loop().time()
+            self._timeout.reschedule(None)
+
+    def release(self) -> None:
+        self._holds -= 1
+        if self._holds == 0 and self._timeout.when() is None and self._adjustable():
+            self._timeout.reschedule(asyncio.get_running_loop().time() + self._left)
+
+    def _adjustable(self) -> bool:
+        return self._running and not self._timeout.expired()
+
+
+_review_budget: ContextVar[ReviewBudget | None] = ContextVar("mira_review_budget", default=None)
 
 ReaderFactory = Callable[[str, str, int], Awaitable[SnapshotReader]]
 _executor: AutoReviewExecutor | None = None
@@ -191,6 +233,7 @@ def seat_transport(
                 await asyncio.to_thread(store.expire_work, work_id)
             raise
         started = time.monotonic()
+        budget, holding = _review_budget.get(), False
         try:
             while True:
                 if request_id:
@@ -220,6 +263,15 @@ def seat_transport(
                         kind=work.error_code or "router_failed",
                         body={"actual_model": work.actual_model},
                     )
+                waiting = work.room_wait_until > time.time()
+                if budget is not None and waiting != holding:
+                    # Set at each dedicated poll while only room is missing, and
+                    # cleared by the claim. It lapses when those polls stop.
+                    holding = waiting
+                    if waiting:
+                        budget.hold()
+                    else:
+                        budget.release()
                 if time.time() > work.deadline_at and await asyncio.to_thread(
                     store.time_out_work, work_id
                 ):
@@ -233,6 +285,8 @@ def seat_transport(
                 await asyncio.to_thread(store.expire_work, work_id)
             raise
         finally:
+            if budget is not None and holding:
+                budget.release()
             logger.info(
                 "auto review seat call request=%s work=%s close=%s seconds=%.3f",
                 request_id,
@@ -365,6 +419,7 @@ async def execute_request(
             if live is None or live.head_sha == req.head_sha:
                 fetch_started = time.monotonic()
                 snapshot = await capture(reader, req)
+                await asyncio.to_thread(store.set_author, req.id, snapshot.meta.author)
         except Exception as exc:
             if not (
                 current.seat_retry_count or current.verify_pending_post or current.retry_result_json
@@ -948,12 +1003,10 @@ class AutoReviewExecutor:
             ) as run_span:
                 waited = datadog.record_wait("mira.review.queue_wait", job.created_at)
                 datadog.set_tags(run_span, {"mira.queue_wait_ms": waited})
-                await asyncio.wait_for(
-                    execute_request(
+                async with ReviewBudget(DEADLINE_SECONDS):
+                    await execute_request(
                         self.store, job, self.reader_factory, on_request_changed=request_changed
-                    ),
-                    timeout=DEADLINE_SECONDS,
-                )
+                    )
         except TimeoutError:
             self.store.mark_skipped(
                 job.id,
