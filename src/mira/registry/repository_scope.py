@@ -15,14 +15,21 @@ GITHUB_SOURCES = ("github", "agents_md_rule")
 LEARNED_SOURCE = "mira_learned_rule"
 
 
-_OWNERSHIP_LOCK = 1282_5022
+# Every writer of a repository's records shares this lock, so a long import and
+# an agent's registration never wait for each other. Only a repository switch
+# excludes them all: it decides from the stored records who owns a repository.
+# MySQL has no shared named lock, so writers there still take turns.
+_OWNERSHIP_LOCK = 1282_5023
+# Releases before the shared lock took this one, alone, for every write. An
+# import on such a release can still be running after an upgrade. Writers ignore
+# it, so they do not wait for that import; a switch takes it too.
+_FORMER_OWNERSHIP_LOCK = 1282_5022
 
 
 @contextmanager
 def ownership_transaction(db):
-    with db.transaction():
-        if db.server:
-            db.execute("SELECT pg_advisory_xact_lock(?)", (_OWNERSHIP_LOCK,))
+    """A transaction that writes records, which no repository switch can overlap."""
+    with db.transaction_holding("SELECT pg_advisory_xact_lock_shared(?)", (_OWNERSHIP_LOCK,)):
         yield
 
 
@@ -30,7 +37,20 @@ def try_ownership_lock(db) -> bool:
     """The lock of ``ownership_transaction`` for the open transaction, or False when it is held."""
     if not db.server:
         return True
-    return bool(db.execute("SELECT pg_try_advisory_xact_lock(?)", (_OWNERSHIP_LOCK,))[0][0])
+    return bool(db.execute("SELECT pg_try_advisory_xact_lock_shared(?)", (_OWNERSHIP_LOCK,))[0][0])
+
+
+@contextmanager
+def try_exclude_writers(db):
+    """A transaction with no record writer beside it. Yields False, at once, if there is one.
+
+    It never queues: a waiting exclusive lock would stop every new writer.
+    """
+    with db.transaction():
+        yield not db.server or all(
+            db.execute("SELECT pg_try_advisory_xact_lock(?)", (key,))[0][0]
+            for key in (_OWNERSHIP_LOCK, _FORMER_OWNERSHIP_LOCK)
+        )
 
 
 def app_db():

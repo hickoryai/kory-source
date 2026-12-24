@@ -47,11 +47,13 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from mira import poll_threads
 from mira.registry.agent_network import (
     RENEW_INTERVAL_SECONDS,
+    AgentNetwork,
     SessionEnded,
     SessionFenced,
     get_network,
 )
 from mira.registry.auth import AuthError, is_receive_only, verify_agent_stream_header
+from mira.registry.busy import RegistryBusy
 from mira.registry.model import Actor, RegistryError
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,7 @@ CLOSE_TOKEN_EXPIRED = 4401
 CLOSE_FORBIDDEN = 4403
 CLOSE_REPLACED = 4409
 CLOSE_ENDED = 4410
+CLOSE_BUSY = 1013  # the standard "try again later"
 # Client frames are read into a bounded queue. Answering them never waits for
 # the database poll, which runs on its own schedule (a send notification, the
 # poll interval or the heartbeat), so pings cannot drive database writes.
@@ -135,6 +138,8 @@ def _frame_id(value: Any) -> str | None:
 
 
 def _close_for(exc: Exception) -> tuple[int, str]:
+    if isinstance(exc, RegistryBusy):
+        return CLOSE_BUSY, "busy"
     if isinstance(exc, SessionFenced):
         return CLOSE_REPLACED, "replaced"
     if isinstance(exc, SessionEnded):
@@ -143,6 +148,7 @@ def _close_for(exc: Exception) -> tuple[int, str]:
 
 
 async def _handle_frame(
+    net: AgentNetwork,
     send: Callable[[dict], Awaitable[None]],
     actor: Actor,
     session_id: str,
@@ -183,10 +189,10 @@ async def _handle_frame(
         "reason": raw.get("reason"),
     }
     try:
-        message = await asyncio.to_thread(get_network().ack, actor, args)
+        message = await poll_threads.stream_frame(net.ack, actor, args)
     except (SessionFenced, SessionEnded):
         raise
-    except RegistryError as exc:
+    except (RegistryError, RegistryBusy) as exc:
         await send({"type": "error", "message_id": _frame_id(message_id), "error": str(exc)})
         return None
     if delivered is not None and message.get("status") != "queued":
@@ -210,7 +216,7 @@ async def agent_stream(ws: WebSocket) -> None:
     stream_delivered = _Deliveries() if is_receive_only(claims) else None
     session_id = ws.headers.get(SESSION_HEADER, "").strip()
     lease = ws.headers.get(LEASE_HEADER, "").strip()
-    net = get_network()
+    net = await asyncio.to_thread(lambda: get_network().for_streams())
     token_exp = float(claims.get("exp") or 0)
 
     async def send(frame: dict) -> None:
@@ -232,8 +238,8 @@ async def agent_stream(ws: WebSocket) -> None:
 
     await ws.accept()
     try:
-        row = await asyncio.to_thread(net.bound, actor, session_id, lease)
-    except RegistryError as exc:
+        row = await poll_threads.stream_frame(net.bound, actor, session_id, lease)
+    except (RegistryError, RegistryBusy) as exc:
         code, reason = _close_for(exc)
         try:
             await send({"type": "error", "error": str(exc), "code": reason})
@@ -284,8 +290,10 @@ async def agent_stream(ws: WebSocket) -> None:
         stopped = end
         wake.set()
 
-    async def wait_for_work(timeout: float) -> None:
-        waits = [asyncio.ensure_future(inbox.wait()), asyncio.ensure_future(wake.wait())]
+    async def wait_for_work(timeout: float, *, polling: bool = True) -> None:
+        waits = [asyncio.ensure_future(wake.wait())]
+        if polling:  # else the inbox may stay set until the next poll clears it
+            waits.append(asyncio.ensure_future(inbox.wait()))
         try:
             await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -305,6 +313,8 @@ async def agent_stream(ws: WebSocket) -> None:
         )
         last_beat = time.monotonic()
         next_poll = 0.0  # deliver what is already queued at once
+        # A poll that found the database busy: none until then, whatever is due.
+        blocked_until = 0.0
         # Messages selected by the last poll and not sent yet. Delivery pauses
         # for client frames and resumes from here instead of selecting again,
         # after checking the lease is still current (one read, no write lock).
@@ -319,7 +329,7 @@ async def agent_stream(ws: WebSocket) -> None:
                     if frames.empty():
                         break
                     settled = await _handle_frame(
-                        send, actor, row["id"], lease, frames.get_nowait(), stream_delivered
+                        net, send, actor, row["id"], lease, frames.get_nowait(), stream_delivered
                     )
                     if settled is not None and settled.get("status") != "queued":
                         queued.discard(settled["id"])
@@ -332,7 +342,9 @@ async def agent_stream(ws: WebSocket) -> None:
                 now = time.monotonic()
                 beat = now - last_beat >= HEARTBEAT_SECONDS
                 backlog = any(message_id not in sent for message_id in queued)
-                if beat or inbox.is_set() or now >= next_poll or (backlog and not pending):
+                if now < blocked_until:
+                    pass  # client frames are still answered
+                elif beat or inbox.is_set() or now >= next_poll or (backlog and not pending):
                     inbox.clear()
                     # Fencing: the lease is checked in the same locked transaction
                     # that renews and selects messages, so an obsolete lease gets nothing.
@@ -354,7 +366,7 @@ async def agent_stream(ws: WebSocket) -> None:
                     # must still be current, or this connection stops here.
                     await poll_threads.stream_poll(net.bound, actor, row["id"], lease)
                 delivered = 0
-                while pending:
+                while pending and now >= blocked_until:
                     # Between messages, stop for a client frame (an ack for one
                     # just sent) or a due heartbeat, after at least one message
                     # so frames cannot starve delivery.
@@ -370,16 +382,23 @@ async def agent_stream(ws: WebSocket) -> None:
                     if stream_delivered is not None:
                         stream_delivered.delivered(message["id"])
                     delivered += 1
+            except RegistryBusy:
+                # Nothing was read or delivered. Renewal, inbox and messages stay due.
+                blocked_until = time.monotonic() + POLL_SECONDS
             except RegistryError as exc:  # fenced, ended, or no longer this caller's
                 close = _close_for(exc)
                 break
             backlog = any(message_id not in sent for message_id in queued)
-            if pending or backlog or not frames.empty():
+            blocked = time.monotonic() < blocked_until
+            if not frames.empty() or ((pending or backlog) and not blocked):
                 await asyncio.sleep(0)  # more work waits; let the reader run, then go on
                 continue
-            due = min(next_poll, last_beat + HEARTBEAT_SECONDS) - time.monotonic()
+            if blocked:
+                due = blocked_until - time.monotonic()
+            else:
+                due = min(next_poll, last_beat + HEARTBEAT_SECONDS) - time.monotonic()
             if due > 0:
-                await wait_for_work(due)
+                await wait_for_work(due, polling=not blocked)
     except _TokenExpired:
         close = (CLOSE_TOKEN_EXPIRED, "token expired")
     except WebSocketDisconnect:

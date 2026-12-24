@@ -1,10 +1,12 @@
 """Repository controls preserve platform ownership across a disable and re-enable."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from mira.auto_review.store import AutoReviewStore
@@ -12,15 +14,21 @@ from mira.core.repository_control import RepositoryKey
 from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.repository_scope import change_repository_control
+from mira.dashboard.routers import repos
 from mira.index.relationships import RelationshipStore
 from mira.index.status import tracker
 from mira.index.store import ExternalRef, FileSummary, IndexStore
-from mira.registry import Registry
+from mira.registry import Registry, busy
+from mira.registry.busy import RegistryBusy
 from mira.registry.db import RegistryDB
 from mira.registry.model import NotFound
-from mira.registry.repository_scope import AmbiguousRepository
+from mira.registry.repository_scope import (
+    AmbiguousRepository,
+    ownership_transaction,
+    try_exclude_writers,
+)
 from mira.review_api.store import ReviewJobStore
-from tests.server_db import BACKENDS, app_database
+from tests.server_db import BACKENDS, SERVERS, app_database, fresh_database
 
 RECORDS = {"github": "dec_000000000001", "gitlab": "dec_000000000002"}
 
@@ -388,3 +396,90 @@ def test_empty_repo_anchors_respect_platform_tags(installation):
     # The slug is registered on more than one platform, so an untagged
     # repo-bound anchor cannot be attributed to GitHub.
     assert "unbound-object" not in found
+
+
+@pytest.fixture(params=SERVERS)
+def shared_registry(request, installation, monkeypatch):
+    """The same installation with its registry on a server, and an import job beside it."""
+    db, _, client, _ = installation
+    db.register_repo("example", "alone")
+    with fresh_database(request.param) as url:
+        registry = Registry(RegistryDB(url=url))
+        registry.db.limit_lock_waits(0.5)
+        job = RegistryDB(url=url, migrate_schema=False)
+        monkeypatch.setattr("mira.registry._registry", registry)
+        try:
+            yield db, registry, client, job
+        finally:
+            job.close()
+            registry.db.close()
+
+
+def _switch(client, enabled):
+    return client.put(
+        "/api/repos/example/alone/enabled",
+        headers={"X-Fixture-Admin": "1"},
+        json={"platform": "github", "enabled": enabled},
+    )
+
+
+def test_a_switch_waits_for_an_import_and_holds_nothing_meanwhile(shared_registry):
+    db, registry, client, job = shared_registry
+    key = RepositoryKey("github", "example", "alone")
+    held, release = Event(), Event()
+
+    def write():
+        with ownership_transaction(job):
+            held.set()
+            release.wait(30)
+
+    with ThreadPoolExecutor(2) as pool:
+        importing = pool.submit(write)
+        try:
+            assert held.wait(10)
+            switching = pool.submit(_switch, client, False)
+            for _ in range(5):
+                time.sleep(0.2)
+                started = time.monotonic()
+                registry.db.execute("SELECT 1")
+                db.register_repo("example", "app")  # takes the lock every catalog change takes
+                if registry.db.postgres:  # writers share the lock there
+                    with ownership_transaction(registry.db):
+                        pass
+                assert time.monotonic() - started < 1
+            assert not switching.done()
+            assert db.repository_control(key).enabled
+        finally:
+            release.set()
+        assert switching.result(10).json() == {"enabled": False}
+        importing.result(10)
+    assert not db.repository_control(key).enabled
+
+
+@pytest.mark.parametrize("lock", ["this release", "former release"])
+def test_a_switch_and_a_writer_exclude_each_other(shared_registry, lock):
+    _, registry, _, job = shared_registry
+    keys = {"this release": 1282_5023, "former release": 1282_5022}
+    with job.transaction():
+        job.execute("SELECT pg_advisory_xact_lock_shared(?)", (keys[lock],))
+        with try_exclude_writers(registry.db) as alone:
+            assert not alone
+    with try_exclude_writers(job) as alone, busy.patience(0):
+        assert alone
+        with pytest.raises(RegistryBusy), ownership_transaction(registry.db):
+            pytest.fail("wrote during a switch")
+
+
+async def test_a_switch_whose_request_ended_changes_nothing(shared_registry):
+    db, _, _, job = shared_registry
+
+    async def ended():
+        return True
+
+    request = SimpleNamespace(
+        state=SimpleNamespace(user=SimpleNamespace(is_admin=True)), is_disconnected=ended
+    )
+    body = repos.RepositoryEnabledUpdate(platform="github", enabled=False)
+    with ownership_transaction(job), pytest.raises(HTTPException):
+        await repos.set_repo_enabled("example", "alone", body, request)
+    assert db.repository_control(RepositoryKey("github", "example", "alone")).enabled

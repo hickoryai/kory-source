@@ -57,6 +57,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from mira import poll_threads
 from mira.registry.agent_network import get_network
 from mira.registry.auth import AuthError, verify_workstation_header
+from mira.registry.busy import RegistryBusy
 from mira.registry.model import RegistryError
 from mira.registry.workstations import (
     CHECKIN_INTERVAL_SECONDS,
@@ -84,6 +85,7 @@ CLOSE_TOKEN_EXPIRED = 4401
 CLOSE_FORBIDDEN = 4403
 CLOSE_CHECKIN_TIMEOUT = 4408
 CLOSE_REPLACED = 4409
+CLOSE_BUSY = 1013  # the standard "try again later"
 
 _DISCONNECTED = object()
 _NOT_JSON = object()
@@ -108,7 +110,7 @@ async def workstation_stream(ws: WebSocket) -> None:
         await ws.close(code=1008)  # refused before accept: the handshake gets 403
         return
     secret = ws.headers.get(SECRET_HEADER, "").strip()
-    service = get_network().workstations
+    service = await asyncio.to_thread(lambda: get_network().for_streams().workstations)
     token_exp = float(claims.get("exp") or 0)
 
     async def send(frame: dict) -> None:
@@ -131,14 +133,16 @@ async def workstation_stream(ws: WebSocket) -> None:
     # Cancelling an asyncio waiter cannot stop a thread that is already
     # committing the connection. Keep its result for the matching disconnect.
     connecting = asyncio.create_task(
-        asyncio.to_thread(service.connect, actor, workstation_id, secret)
+        poll_threads.stream_frame(service.connect, actor, workstation_id, secret)
     )
     try:
         try:
             with CancelScope(shield=True):
                 opened = await asyncio.shield(connecting)
-        except RegistryError as exc:
+        except (RegistryError, RegistryBusy) as exc:
             code, reason = CLOSE_FORBIDDEN, "forbidden"
+            if isinstance(exc, RegistryBusy):
+                code, reason = CLOSE_BUSY, "busy"
             try:
                 await send({"type": "error", "error": str(exc), "code": reason})
             except _TokenExpired:
@@ -149,10 +153,10 @@ async def workstation_stream(ws: WebSocket) -> None:
             return
         close = await _serve(ws, service, opened, token_exp, send)
     finally:
-        with CancelScope(shield=True), contextlib.suppress(RegistryError):
+        with CancelScope(shield=True), contextlib.suppress(RegistryError, RegistryBusy):
             opened = await connecting
             try:
-                await asyncio.to_thread(
+                await poll_threads.stream_frame(
                     service.disconnect, opened["workstation_id"], opened["connection_id"]
                 )
             except Exception:
@@ -216,33 +220,35 @@ async def _serve(
         request_id = _echo(raw.get("request_id"))
         try:
             if kind == "checkin":
-                result = await asyncio.to_thread(
+                result = await poll_threads.stream_frame(
                     service.checkin, workstation_id, connection_id, raw
                 )
                 await send({"type": "checkin_result", **result})
                 return True
             if kind == "claim":
-                result = await asyncio.to_thread(
+                result = await poll_threads.stream_frame(
                     service.claim, workstation_id, connection_id, raw.get("request_id")
                 )
                 await send({"type": "claim_result", **result})
                 return False
             if kind == "outcome":
-                result = await asyncio.to_thread(
+                result = await poll_threads.stream_frame(
                     service.outcome, workstation_id, connection_id, raw
                 )
                 await send({"type": "outcome_result", **result})
                 return False
         except ConnectionReplaced:
             raise
-        except RegistryError as exc:
+        except (RegistryError, RegistryBusy) as exc:
             await send({"type": "error", "request_id": request_id, "error": str(exc)})
             return False
         await send({"type": "error", "error": f"unknown frame type {kind!r}"})
         return False
 
-    async def wait_for_work(timeout: float) -> None:
-        waits = [asyncio.ensure_future(woken.wait()), asyncio.ensure_future(wake.wait())]
+    async def wait_for_work(timeout: float, *, polling: bool = True) -> None:
+        waits = [asyncio.ensure_future(wake.wait())]
+        if polling:  # else ``woken`` may stay set until the next poll clears it
+            waits.append(asyncio.ensure_future(woken.wait()))
         try:
             await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -265,6 +271,7 @@ async def _serve(
             }
         )
         next_poll = 0.0
+        blocked_until = 0.0  # a poll found the database busy: none until then
         while True:
             if token_exp and time.time() >= token_exp:
                 raise _TokenExpired
@@ -277,7 +284,8 @@ async def _serve(
                     break
                 if stopped is _DISCONNECTED:
                     break
-                if woken.is_set() or time.monotonic() >= next_poll:
+                now = time.monotonic()
+                if now >= blocked_until and (woken.is_set() or now >= next_poll):
                     woken.clear()
                     step = await poll_threads.stream_poll(
                         service.stream_poll, workstation_id, connection_id, offered
@@ -290,15 +298,19 @@ async def _serve(
                     for offer in step["offers"]:
                         await send({"type": "start_request", "request": offer})
                         offered.add(offer["id"])
+            except RegistryBusy:
+                # Nothing was read or offered. The same poll is due again shortly.
+                blocked_until = time.monotonic() + POLL_SECONDS
             except ConnectionReplaced:
                 close = (CLOSE_REPLACED, "replaced")
                 break
             if not frames.empty() or stopped is not None:
                 await asyncio.sleep(0)
                 continue
-            due = next_poll - time.monotonic()
+            now = time.monotonic()
+            due = max(next_poll, blocked_until) - now
             if due > 0:
-                await wait_for_work(due)
+                await wait_for_work(due, polling=now >= blocked_until)
     except _TokenExpired:
         close = (CLOSE_TOKEN_EXPIRED, "token expired")
     except WebSocketDisconnect:

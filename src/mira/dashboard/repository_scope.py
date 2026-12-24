@@ -11,7 +11,7 @@ from mira.index.repository_identity import RepositoryIdentities
 from mira.index.store import IndexStore, _iter_repo_dbs
 from mira.registry.repository_scope import (
     AmbiguousRepository,
-    ownership_transaction,
+    try_exclude_writers,
     verify_repository_ownership,
 )
 
@@ -204,8 +204,12 @@ def _stop_repository_jobs(execute, backend: str, key: RepositoryKey, at: float) 
 
 def change_repository_control(
     app, key: RepositoryKey, enabled: bool, index_dir: str
-) -> RepositoryControl:
-    """Check the affected ownership before committing a catalog state change."""
+) -> RepositoryControl | None:
+    """Check the affected ownership before committing a catalog state change.
+
+    None when a registry write is under way: nothing changed and nothing is
+    held, so ask again shortly.
+    """
     from mira.registry import get_registry
 
     with app.repository_transaction() as execute:
@@ -221,7 +225,9 @@ def change_repository_control(
         if current.enabled == enabled:
             return current
         registry = get_registry(create=False)
-        with ownership_transaction(registry.db) if registry else nullcontext():
+        with try_exclude_writers(registry.db) if registry else nullcontext(True) as alone:
+            if not alone:
+                return None
             known, references = _catalog_snapshot(execute, app._backend, index_dir)
             if registry:
                 platforms = {repo.platform for repo in known if repo.slug == key.slug}

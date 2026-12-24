@@ -1285,3 +1285,30 @@ and queued for one connection.
 - `src/mira/registry/mcp.py`, `src/mira/registry/questions.py` and
   `src/mira/registry/db.py`: the waits and steps it reports. No upstream file and
   no schema changes.
+
+## Lock waits off the shared connection (HAI-16517)
+
+A write that waited for a lock held the connection that every other registry
+call of its process needs.
+
+- `src/mira/registry/busy.py` (new): `RegistryBusy`, and how long a caller tries
+  again. `src/mira/registry/db.py` limits each lock wait and starts a refused
+  transaction again; it also skips indexes that exist, whose check locks a table.
+- `src/mira/registry/repository_scope.py`: record writers share a new ownership
+  lock. A repository switch takes it alone, and the former lock too, for writers
+  on an older release.
+- `src/mira/dashboard/repository_scope.py` and
+  `src/mira/dashboard/routers/repos.py`: the switch tries, and holds nothing
+  between two attempts.
+- `src/mira/registry/service.py`, `src/mira/registry/realization.py`,
+  `src/mira/registry/__init__.py`, `src/mira/registry/mcp.py`: who tries again,
+  for how long, and the "busy" answer (HTTP 503 with `Retry-After`).
+- `src/mira/registry/agent_network.py`, `src/mira/registry/agent_stream.py`,
+  `src/mira/registry/workstations.py`, `src/mira/registry/workstation_stream.py`
+  and `src/mira/poll_threads.py`: the streams' own connection and threads, and
+  the log line for slow polls.
+- `src/mira/registry/provenance.py`, `src/mira/registry/imports.py` and
+  `src/mira/registry/session_history.py`: quotes checked in memory, and a
+  transcript that lost a deadlock stored again.
+- `src/mira/db/postgres.py`: a refused lock is not a lost connection.
+  `src/mira/db/mysql.py`: the same limits and errors on MySQL. No schema changes.

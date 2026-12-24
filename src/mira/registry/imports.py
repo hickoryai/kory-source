@@ -25,10 +25,13 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mira.registry.access import AccessContext, AccessDenied, require_import
 from mira.registry.model import RegistryError
+
+if TYPE_CHECKING:
+    from mira.registry.provenance import ProvenanceStore
 
 RUN_STATUSES = ("running", "complete", "incomplete", "failed")
 COVERAGE_KEYS = (
@@ -596,6 +599,7 @@ def materialize(
     ticket: str = "",
     session_history: bool = False,
     touch_text: str = "",
+    store: ProvenanceStore | None = None,
 ) -> list[str]:
     """Turn extracted candidates into cited decisions.
 
@@ -610,7 +614,8 @@ def materialize(
     existing decision instead of a duplicate. Session history takes time from
     event metadata and keeps the first occurrence on the decision row.
     ``touch_text`` names paths and concepts to attach. It does not replace
-    the stored quote.
+    the stored quote. Pass the ``store`` that wrote the evidence, so that quotes
+    are checked without reading its text back.
     """
     from mira.registry import plain_text, search_words, wording
     from mira.registry.attribution import tool_attribution
@@ -618,7 +623,7 @@ def materialize(
     from mira.registry.model import Actor
     from mira.registry.provenance import ProvenanceStore
 
-    store = ProvenanceStore(registry)
+    store = store or ProvenanceStore(registry)
     corpus = (run["corpus_id"], run["policy_version"])
     author = next((a for a in attributions if a.role == "decision_author"), None)
     director = next((a for a in attributions if a.role == "director"), None)

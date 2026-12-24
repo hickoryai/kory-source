@@ -26,7 +26,8 @@ What the translation covers:
   errors). ``INSERT .. RETURNING`` returns the supplied key, or the new
   ``AUTO_INCREMENT`` id.
 - ``pg_advisory_xact_lock`` becomes ``GET_LOCK``, released when the
-  transaction ends; ``pg_try_advisory_lock`` and ``pg_try_advisory_xact_lock``
+  transaction ends (MySQL has no shared named lock, so the ``_shared`` form
+  takes the same exclusive one); ``pg_try_advisory_lock`` and ``pg_try_advisory_xact_lock``
   become ``GET_LOCK(.., 0)``.
 - ``ILIKE``, ``EXTRACT(EPOCH FROM ..)``, ``to_timestamp`` and ``NOW()`` are
   rewritten.
@@ -74,12 +75,19 @@ MAX_PREFIX_CHARS = 255
 RESERVED_COLUMNS = ("key", "signal")
 
 DUPLICATE_KEY = 1062
+# A lock wait that ran out, a deadlock, and a deadlock between named locks.
+REFUSED_LOCK = frozenset({1205, 1213, 3058})
+STATEMENT_TIMEOUT = 3024
 LOST_CONNECTION = frozenset({0, 2006, 2013, 2055})
 
 _LOCK_PREFIX = "mira:"
 _WAIT_SETTINGS = ("innodb_lock_wait_timeout", "lock_wait_timeout", "max_execution_time")
 _SESSION_READ_ONLY = "SET SESSION TRANSACTION READ ONLY"
 _TEXT_TYPES = frozenset({"TEXT", "LONGTEXT"})
+
+
+class NamedLockTimeout(RuntimeError):
+    """A named lock was not free within the connection's limit."""
 
 
 class UnsupportedSQL(ValueError):
@@ -386,6 +394,24 @@ def is_lost_connection(exc: BaseException) -> bool:
     return isinstance(exc, pymysql.err.OperationalError) and _errno(exc) in LOST_CONNECTION
 
 
+def is_refused_lock(exc: BaseException) -> bool:
+    """True when the server ended a lock wait or a deadlock with ``exc``."""
+    return isinstance(exc, NamedLockTimeout) or _mysql_errno(exc) in REFUSED_LOCK
+
+
+def is_statement_timeout(exc: BaseException) -> bool:
+    return _mysql_errno(exc) == STATEMENT_TIMEOUT
+
+
+def _mysql_errno(exc: BaseException) -> int:
+    """The server's error number, or 0 for an error that is not PyMySQL's."""
+    try:
+        import pymysql
+    except ImportError:  # pragma: no cover
+        return 0
+    return _errno(exc) if isinstance(exc, pymysql.err.MySQLError) else 0
+
+
 def _errno(exc: BaseException) -> int:
     args = getattr(exc, "args", ())
     return args[0] if args and isinstance(args[0], int) else 0
@@ -420,10 +446,31 @@ class MySQLConnection:
         self._closed = False
         # Longest wait for a named lock, in seconds; -1 waits without limit.
         self.lock_wait = -1
+        # The owner's own limits, which outlast a save's: (locks, statements).
+        self._own_limits: tuple[int, int] | None = None
         self._waits_limited = False
         # False: a statement that finds the connection lost raises, so the owner
         # can open a new one within its own time limit.
         self.reconnects = True
+
+    def limit_session(self, lock_seconds: int, statement_seconds: int = 0) -> None:
+        """End every lock wait after ``lock_seconds``, for as long as the connection lives.
+
+        With ``statement_seconds``, also end a read that runs longer than that.
+        """
+        self._own_limits = (lock_seconds, statement_seconds)
+        self._apply_own_limits()
+
+    def _apply_own_limits(self) -> None:
+        if self._own_limits is None:
+            return
+        lock_seconds, statement_seconds = self._own_limits
+        sets = [f"SESSION {name} = {lock_seconds}" for name in _WAIT_SETTINGS[:2]]
+        if statement_seconds:
+            sets.append(f"SESSION {_WAIT_SETTINGS[2]} = {statement_seconds * 1000}")
+        with self.raw.cursor() as cur:
+            cur.execute("SET " + ", ".join(sets))
+        self.lock_wait = lock_seconds
 
     def limit_waits(self, seconds: int) -> None:
         """End lock waits and reads after ``seconds``, until ``unlimit_waits``.
@@ -431,13 +478,15 @@ class MySQLConnection:
         These are session settings: MySQL has none that end with a transaction.
         The session keeps its own values in user variables until then.
         """
-        limits = (seconds, seconds, seconds * 1000)
+        # A save never waits longer for one lock than this connection may.
+        locks = min(seconds, self._own_limits[0]) if self._own_limits else seconds
+        limits = (locks, locks, seconds * 1000)
         sets = [f"SESSION {name} = {n}" for name, n in zip(_WAIT_SETTINGS, limits, strict=True)]
         if not self._waits_limited:
             sets = [f"@mira_{name} = @@SESSION.{name}" for name in _WAIT_SETTINGS] + sets
         with self.raw.cursor() as cur:
             cur.execute("SET " + ", ".join(sets))
-        self.lock_wait, self._waits_limited = seconds, True
+        self.lock_wait, self._waits_limited = locks, True
 
     def unlimit_waits(self) -> None:
         """Give the session back the values it had. Nothing to do without limits."""
@@ -447,7 +496,8 @@ class MySQLConnection:
             cur.execute(
                 "SET " + ", ".join(f"SESSION {name} = @mira_{name}" for name in _WAIT_SETTINGS)
             )
-        self.lock_wait, self._waits_limited = -1, False
+        self.lock_wait = self._own_limits[0] if self._own_limits else -1
+        self._waits_limited = False
 
     def can_reconnect(self) -> bool:
         return not (self._closed or self._in_transaction or self._session_locks)
@@ -462,6 +512,7 @@ class MySQLConnection:
         self._session_locks = 0
         try:
             _configure_session(self.raw, read_only=self._read_only)
+            self._apply_own_limits()
         except BaseException:
             with suppress(Exception):
                 self.raw.close()
@@ -679,7 +730,7 @@ class MySQLCursor:
         cur.execute(f"SELECT GET_LOCK(%s, {self.connection.lock_wait:d})", (name,))
         (got,) = cur.fetchone()
         if got != 1:
-            raise RuntimeError(f"could not take MySQL lock {name}")
+            raise NamedLockTimeout(f"could not take MySQL lock {name}")
         if self.connection.in_transaction:
             self.connection.hold_transaction_lock(name)
         else:
@@ -828,7 +879,8 @@ def _translate_one(sql: str, single: bool) -> list[Step]:
     if re.fullmatch(r"SET SESSION (MAX_EXECUTION_TIME|LOCK_WAIT_TIMEOUT) = [0-9]+", head):
         return [Step(sql=sql)]
     lock = re.fullmatch(
-        r"SELECT\s+(pg_advisory_xact_lock|pg_try_advisory_lock|pg_try_advisory_xact_lock)\((.*)\)",
+        r"SELECT\s+(pg_advisory_xact_lock|pg_try_advisory_lock|pg_try_advisory_xact_lock)"
+        r"(?:_shared)?\((.*)\)",
         sql.strip(),
         flags=re.S | re.I,
     )

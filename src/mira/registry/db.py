@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -19,7 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from mira.db.url import backend, is_server
-from mira.registry import call_timing
+from mira.registry import busy, call_timing
+from mira.registry.busy import RegistryBusy
 from mira.registry.model import RegistryError
 from mira.registry.save_budget import (
     COMMIT_SECONDS,
@@ -43,6 +45,7 @@ READER_POOL_SIZE = 4
 # before reuse; one that fails is replaced.
 READER_PING_AFTER_SECONDS = 30.0
 _SQLITE_BUSY_MS = 30_000
+_CREATE_INDEX = re.compile(r"\s*CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+)")
 
 
 class DecisionSearchTimeout(RegistryError):
@@ -250,6 +253,9 @@ class RegistryDB:
     _limit_at = 0.0
     # The connection was given up: open a new one before the next statement.
     _discarded = False
+    # The longest wait for one lock, and for one statement, in seconds. None: no limit.
+    _lock_limit: float | None = None
+    _statement_limit: float | None = None
 
     def __init__(
         self,
@@ -337,8 +343,54 @@ class RegistryDB:
             if self.server:
                 self.execute("SELECT pg_advisory_xact_lock(?)", (ADVISORY_LOCK_KEY,))
             for stmt in SCHEMA:
-                self.execute(stmt)
+                if not self._index_exists(stmt):
+                    self.execute(stmt)
             migrate(self)
+
+    def _index_exists(self, stmt: str) -> bool:
+        """Whether ``stmt`` would create an index that PostgreSQL already has.
+
+        ``CREATE INDEX IF NOT EXISTS`` locks the table before it looks. Behind a
+        long import it waits, and every later write to that table waits behind it.
+        """
+        index = _CREATE_INDEX.match(stmt) if self.postgres else None
+        return bool(index and self.execute("SELECT to_regclass(?)", (index[1],))[0][0])
+
+    # ── limits of every wait ──────────────────────────────────────────
+
+    def limit_lock_waits(self, seconds: float, *, statement_seconds: float | None = None) -> None:
+        """End any wait for a lock after ``seconds`` with ``RegistryBusy``.
+
+        For a connection that many callers share. ``statement_seconds`` also
+        ends a statement that runs longer. Lasts until the connection closes.
+        """
+        with self._lock:
+            self._lock_limit, self._statement_limit = seconds, statement_seconds
+            self._apply_limits()
+
+    def _apply_limits(self) -> None:
+        if self._lock_limit is None or not self.server:
+            return
+        statement = self._statement_limit or 0
+        if self.mysql:
+            # Whole seconds are the least MySQL can wait.
+            self._conn.limit_session(math.ceil(self._lock_limit), math.ceil(statement))
+            return
+        self._conn.execute(f"SET lock_timeout = {math.ceil(self._lock_limit * 1000)}")
+        if statement:
+            self._conn.execute(f"SET statement_timeout = {math.ceil(statement * 1000)}")
+
+    def _raise_if_busy(self, exc: Exception) -> None:
+        # A search has its own deadline and its own error for it.
+        if self.search_deadline is None and busy.is_refused_lock(
+            exc, statement_limit=self._statement_limit is not None
+        ):
+            raise RegistryBusy() from exc
+
+    @property
+    def held_by_this_thread(self) -> bool:
+        """Whether this thread has a transaction or a save open on the connection."""
+        return bool(self._lock._is_owned())  # type: ignore[attr-defined]
 
     def _enable_wal(self) -> None:
         """Switching to WAL can fail fast while another opener holds the file; retry."""
@@ -462,6 +514,7 @@ class RegistryDB:
             self._hold_connection(save)
         if self._read_only:
             self._conn.execute(_READ_ONLY)
+        self._apply_limits()
         self._discarded = False
 
     def _limit_statements(self, *, begin: bool = False) -> None:
@@ -624,6 +677,19 @@ class RegistryDB:
         return self._run_locked(sql, params)
 
     def _run_locked(self, sql: str, params: tuple | list) -> tuple[list[tuple], int]:
+        """Run one statement. Alone, it starts again while a lock it needs is held."""
+        if self.server and not self.held_by_this_thread:
+            return busy.call(self, self._run_once, sql, params)
+        return self._run_once(sql, params)
+
+    def _run_once(self, sql: str, params: tuple | list) -> tuple[list[tuple], int]:
+        try:
+            return self._run_statement(sql, params)
+        except Exception as exc:
+            self._raise_if_busy(exc)
+            raise
+
+    def _run_statement(self, sql: str, params: tuple | list) -> tuple[list[tuple], int]:
         with self._locked(), call_timing.step("database"):
             self.check_search_deadline()
             if self._discarded:
@@ -695,6 +761,40 @@ class RegistryDB:
                 self._commit_sqlite()
             finally:
                 self._depth, self._snapshot = 0, False
+
+    @contextmanager
+    def transaction_holding(
+        self,
+        lock: str,
+        params: tuple = (),
+        *,
+        nested: bool = True,
+        seconds: float = busy.REQUEST_SECONDS,
+    ) -> Iterator[None]:
+        """``transaction`` whose first statement is ``lock``, on a server.
+
+        While someone else holds that lock, this gives the connection up between
+        attempts, for ``seconds`` or as long as the caller's ``busy.patience``
+        lasts. Nothing in the block has run yet, so starting again is safe. In an
+        open transaction there is one attempt, or none with ``nested=False``.
+        """
+        retry: busy.Retry | None = None
+        while True:
+            entered = outermost = False
+            try:
+                with self.transaction():
+                    outermost = self._depth == 1 and self._save is None
+                    if self.server and (nested or self._depth == 1):
+                        self.execute(lock, params)
+                    entered = True
+                    yield
+                    return
+            except RegistryBusy:
+                if entered or not outermost:
+                    raise
+                retry = retry or busy.Retry(seconds)
+                if not retry.wait():
+                    raise
 
     def _begin_sqlite_save(self, save: SaveBudget) -> None:
         """BEGIN for a save: wait for another process's write only until its deadline."""

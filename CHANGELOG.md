@@ -120,6 +120,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A long import no longer silences open streams or other saves.** An import of
+  one long transcript kept a lock for many minutes. The first save that needed
+  this lock waited on the connection that all other work of the process shares,
+  so check-ins, stream messages and reads waited too. Now a save waits half a
+  second for a lock (one second on MySQL), lets the others go first and tries
+  again. A request that cannot save in time answers "busy" and changes nothing;
+  a GitHub event or background job tries until it is saved. Imports and saves no
+  longer exclude each other on PostgreSQL, streams have a database connection of
+  their own, and a log line tells when stream polls wait too long. Switching a
+  repository on or off waits for running saves without holding up new ones. See
+  `docs/agent-network.md`.
+- **Long transcripts import faster.** Each passage read the whole transcript
+  back from the database twice to check its quote. The check now uses the text
+  the import has just stored.
 - **Questions about decision history read in batches.** `ask_source_question` and
   `explain_pr_decisions` read each linked decision, its links, its quotes and its
   attributions with queries of their own, so a question about 40 decisions made

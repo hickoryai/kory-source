@@ -1294,9 +1294,15 @@ async def test_finishing_a_check_does_not_deadlock_with_a_save(db, monkeypatch, 
 
     monkeypatch.setattr(reg, "_answers_hold", save_first)
     try:
-        assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1)
+        first = await reg.recheck_conflicts()
         await asyncio.to_thread(saving.join, 20)
         assert failed == []
+        if db.postgres:
+            # Writers share the lock: the check finishes, and the save lands after it.
+            assert first == _counts(picked=1, finished=1)
+            assert reg.get(new)["conflict_check"] == "done"
+            return
+        assert first == _counts(picked=1, waiting=1)
         assert reg.get(new)["conflict_check"] == "pending"
         # The next pass finishes it, and asks again only about an edited candidate.
         monkeypatch.setattr(reg, "_answers_hold", answers_hold)

@@ -36,7 +36,7 @@ AGENT = Actor("agent", rp.READER_SUB, model="m")
 PERSON = Actor("human", "person@example.com")
 TIMED_OUT = "The save timed out. Nothing was saved. Retry."
 # ``bind_record`` takes this lock in every write (``ownership_transaction``).
-OWNERSHIP_LOCK = 1282_5022
+OWNERSHIP_LOCK = 1282_5023
 
 
 class Setup:
