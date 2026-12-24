@@ -99,10 +99,12 @@ reader. Before any text is scrubbed, a reader checks a one-row stamp of the
 hand rows (count, newest `updated_at`, total text length). When the stamp has
 changed, the reader compares each hand row's signature (typist, kind,
 `updated_at`, and the length of each text) and reads again only the rows that
-changed. A full rebuild runs at startup and in the background every four
-minutes. A reader waits for one only when the index is five minutes old, so a
-change that alters no signature is still caught within five minutes, as
-before.
+changed. The index is built at startup. Every four minutes a background pass
+reads every hand row again, but works out word runs only for rows whose content
+differs. Building every run again kept the interpreter busy long enough to delay
+each search on the server. A reader waits for the pass only when the index is
+five minutes old, so a change that alters no signature is still caught within
+five minutes, as before.
 
 Hand-typed text includes:
 
