@@ -3,7 +3,7 @@
 IAP signs every request it forwards with an ES256 JWT in the
 ``x-goog-iap-jwt-assertion`` header. Kory Source verifies that assertion on each
 dashboard API request against Google's rotating IAP key set and the deployment's
-configured audience. No cookie or unsigned header is ever accepted in its place.
+configured audiences. No cookie or unsigned header is ever accepted in its place.
 """
 
 from __future__ import annotations
@@ -52,10 +52,18 @@ def _setting(name: str) -> str:
 class IapSettings:
     audience: str
     admins: frozenset[str]
+    # Further audiences this deployment trusts, such as a proxy that forwards
+    # the assertion its own IAP backend issued.
+    extra_audiences: tuple[str, ...] = ()
 
     @classmethod
     def load(cls) -> IapSettings | None:
         audience = _setting("AUTH_IAP_AUDIENCE")
+        extra_audiences = tuple(
+            value.strip()
+            for value in _setting("AUTH_IAP_EXTRA_AUDIENCES").split(",")
+            if value.strip()
+        )
         admins = frozenset(
             value.strip().lower()
             for value in _setting("AUTH_ADMIN_EMAILS").split(",")
@@ -67,9 +75,13 @@ class IapSettings:
             # so refuse to start rather than imply it.
             logger.error("AUTH_IAP_ALLOWED_DOMAINS is not supported; grant access in IAP instead")
             return None
-        if not (_AUDIENCE.fullmatch(audience) and all(_EMAIL.fullmatch(a) for a in admins)):
+        # One malformed entry closes sign-in rather than being skipped.
+        if not (
+            all(_AUDIENCE.fullmatch(a) for a in (audience, *extra_audiences))
+            and all(_EMAIL.fullmatch(a) for a in admins)
+        ):
             return None
-        return cls(audience, admins)
+        return cls(audience, admins, extra_audiences)
 
     def identity(self, assertion: str) -> tuple[str, str, bool]:
         """Verify an IAP assertion; return (Google account ID, email, admin)."""
@@ -80,7 +92,7 @@ class IapSettings:
             assertion,
             signing_key.key,
             algorithms=["ES256"],
-            audience=self.audience,
+            audience=[self.audience, *self.extra_audiences],
             issuer=ISSUER,
             options={"require": ["iss", "aud", "exp", "iat", "sub", "email"]},
             leeway=_CLOCK_SKEW_SECONDS,

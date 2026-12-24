@@ -207,16 +207,14 @@ async def test_a_recheck_with_human_matches_past_the_cap_ends_partial(reg):
         "conflict_check_reason = 'timeout', corpus_id = ? WHERE id = ?",
         (reg.get(humans[0])["corpus_id"], obj["id"]),
     )
-    svc._recheck_skip_until.clear()
     reg.judge = _none
     counts = await reg.recheck_conflicts()
-    assert (counts["pending"], counts["still_pending"]) == (1, 1)
+    assert (counts["picked"], counts["over_cap"], counts["waiting"]) == (1, 1, 0)
     row = reg.get(obj["id"])
     assert (row["conflict_check"], reg.conflict_check_reason(row["id"])) == (
         "partial",
         "candidate_limit",
     )
-    svc._recheck_skip_until.clear()
 
 
 def _statements(reg: Registry) -> list[str]:

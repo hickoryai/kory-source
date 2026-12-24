@@ -142,6 +142,19 @@ def test_no_reconnect_while_a_session_lock_is_held() -> None:
     assert raw.pings == []
 
 
+def test_a_tried_transaction_lock_ends_with_its_transaction() -> None:
+    conn, raw = _conn()
+    with conn.transaction():
+        (locked,) = conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (7,)).fetchone()
+        assert locked is True
+        assert len(conn._xact_locks) == 1
+    assert conn._xact_locks == []
+    # Unlike a session lock, it does not stop a later reconnect.
+    raw.fail_next = [True]
+    conn.execute("SELECT 1")
+    assert raw.pings
+
+
 def test_no_reconnect_after_close() -> None:
     conn, raw = _conn()
     conn.close()

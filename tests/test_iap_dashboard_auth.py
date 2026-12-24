@@ -31,12 +31,18 @@ from tests.server_db import BACKENDS, app_database
 
 ORIGIN = "https://source.example.com"
 AUDIENCE = "/projects/123456789/global/backendServices/987654321"
+LISTED = (
+    "/projects/123456789/global/backendServices/111",
+    "/projects/555/global/backendServices/222",
+)
+UNLISTED = "/projects/123456789/global/backendServices/333"
+EXTRA = "AUTH_IAP_EXTRA_AUDIENCES"
 CONFIG = {
     "AUTH_PROVIDER": "iap",
     "AUTH_IAP_AUDIENCE": AUDIENCE,
     "AUTH_ADMIN_EMAILS": "owner@example.com",
 }
-ENV = (*CONFIG, "AUTH_IAP_ALLOWED_DOMAINS", "AUTH_GOOGLE_CLIENT_ID")
+ENV = (*CONFIG, EXTRA, "AUTH_IAP_ALLOWED_DOMAINS", "AUTH_GOOGLE_CLIENT_ID")
 HEADER = iap_auth.ASSERTION_HEADER
 OMIT = object()
 ADMIN_PASSWORD = secrets.token_urlsafe(16)
@@ -379,6 +385,10 @@ def test_prefixed_iap_sign_in_and_sign_out(iap_client, db, signing_key, monkeypa
         ("AUTH_IAP_AUDIENCE", "/projects/example/global/backendServices/1"),
         ("AUTH_IAP_AUDIENCE", "/projects/1/global/backend services/1"),
         ("AUTH_ADMIN_EMAILS", "owner"),
+        (EXTRA, "12345-example.apps.googleusercontent.com"),
+        (EXTRA, f"{LISTED[0]},/projects/example/global/backendServices/1"),
+        (EXTRA, f"{LISTED[0]} {LISTED[1]}"),
+        (EXTRA, f"{LISTED[0]},*"),
         ("AUTH_IAP_ALLOWED_DOMAINS", "example.com"),
     ],
 )
@@ -388,6 +398,63 @@ def test_incomplete_settings_fail_closed(db, iap_client, signing_key, monkeypatc
     assert client.get("/api/auth/config").json() == {"provider": "iap", "configured": False}
     assert me(client, assertion(signing_key)).status_code == 503
     assert client.get("/health").status_code == 200
+
+
+@pytest.fixture
+def listed_client(db, iap_client, monkeypatch):
+    monkeypatch.setenv(EXTRA, f" {LISTED[0]} , {LISTED[1]},")
+    return make_client(db)
+
+
+@pytest.mark.parametrize("audience", [AUDIENCE, *LISTED])
+def test_own_and_listed_audiences_are_accepted(listed_client, signing_key, audience):
+    admin = me(listed_client, assertion(signing_key, aud=audience))
+    assert admin.status_code == 200
+    assert admin.json()["is_admin"] is True
+    member = assertion(
+        signing_key, aud=audience, sub="accounts.google.com:1002", email="member@example.com"
+    )
+    response = me(listed_client, member)
+    assert response.status_code == 200
+    assert response.json()["is_admin"] is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"aud": UNLISTED},
+        {"aud": OMIT},
+        {"aud": LISTED[0], "iss": "https://accounts.google.com"},
+        {"aud": LISTED[0], "exp": int(time.time()) - 60},
+        {"aud": LISTED[0], "sub": "securetoken.google.com/example-project:1001"},
+    ],
+)
+def test_extra_audiences_relax_no_other_check(listed_client, signing_key, overrides):
+    assert me(listed_client, assertion(signing_key, **overrides)).status_code == 401
+
+
+def test_listed_audience_keeps_signature_and_cross_site_checks(listed_client, db, signing_key):
+    assert me(listed_client, assertion(ec_key(), aud=LISTED[0])).status_code == 401
+    signed = {HEADER: assertion(signing_key, aud=LISTED[0])}
+    assert listed_client.post("/api/auth/logout", headers=signed).status_code == 403
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", " , "])
+def test_unset_or_empty_list_accepts_only_the_own_audience(
+    db, iap_client, signing_key, monkeypatch, value
+):
+    if value is not None:
+        monkeypatch.setenv(EXTRA, value)
+    client = make_client(db)
+    assert me(client, assertion(signing_key)).status_code == 200
+    assert me(client, assertion(signing_key, aud=LISTED[0])).status_code == 401
+
+
+def test_listed_audiences_do_not_replace_the_own_audience(db, iap_client, signing_key, monkeypatch):
+    monkeypatch.setenv(EXTRA, LISTED[0])
+    monkeypatch.delenv("AUTH_IAP_AUDIENCE")
+    client = make_client(db)
+    assert me(client, assertion(signing_key, aud=LISTED[0])).status_code == 503
 
 
 @pytest.mark.parametrize(

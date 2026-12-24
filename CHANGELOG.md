@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **IAP sign-in can trust more than one audience.** `AUTH_IAP_EXTRA_AUDIENCES`
+  lists further IAP audiences, for a proxy that forwards the assertion its own
+  IAP resource issued. Unset, sign-in works as before. Such a proxy can replay a
+  person's assertion until it expires. See `docs/sign-in.md`.
 - **A workstation can retry a registration whose reply was lost.**
   `register_workstation` takes an optional `registration_key` that the caller
   saves before its first call. The same key from the same person returns the same
@@ -214,6 +218,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are judged once. A new `reasons` list names everything that left a check
   incomplete. `wording_unavailable`, `request_too_large`, `no_judge` and the
   `timeout_seconds` field are gone.
+- **The background conflict check keeps what it already judged.** One timeout used
+  to end a decision's check and drop every "no conflict" verdict, so the next try
+  asked all of them again. Each verdict is now saved as it lands, the check goes on
+  past a timeout, and a retry asks only the candidates still open (migration 039).
+  Retry times and the one-at-a-time limit are in the database, so they survive a
+  restart and hold across servers. It starts no call once 300 ran in the last hour.
+  The log line now counts finished, over-the-cap and waiting decisions apart, and
+  says why a pass stopped. See `docs/decision-provenance.md`.
 - **Decision searches with common words answer sooner.** When a query's words
   matched most of the decisions, the search read every match's row, and
   hid people's words in up to 200 records to return five. It now counts

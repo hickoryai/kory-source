@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import Iterator
 from threading import BoundedSemaphore
 
 import pytest
 
-from mira.registry import mcp
+from mira.exceptions import LLMError
+from mira.registry import mcp, recheck_state
 from mira.registry import service as registry_service
 from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
@@ -43,9 +45,37 @@ def db(request, tmp_path) -> Iterator[RegistryDB]:
 @pytest.fixture(autouse=True)
 def fresh_slots(monkeypatch):
     monkeypatch.setattr(registry_service, "_write_judge_slots", BoundedSemaphore(2))
-    monkeypatch.setattr(registry_service, "_recheck_slot", BoundedSemaphore(1))
     monkeypatch.setattr(mcp, "_search_slots", BoundedSemaphore(mcp._SEARCH_CONCURRENCY))
-    monkeypatch.setattr(registry_service, "_recheck_skip_until", {})
+
+
+def _counts(**changed) -> dict:
+    """A pass that found nothing, with ``changed``."""
+    return {
+        "picked": 0,
+        "finished": 0,
+        "over_cap": 0,
+        "unfinished": 0,
+        "waiting": 0,
+        "stopped": "",
+        **changed,
+    }
+
+
+def _later(reg: Registry, seconds: float) -> None:
+    clock = reg.clock
+    reg.clock = lambda: clock() + seconds
+
+
+def _take_over(db: RegistryDB) -> str:
+    """Another pass claims the lease of one that stopped renewing it."""
+    db.execute(
+        "UPDATE registry_sync_state SET updated_at = updated_at - ? "
+        "WHERE stream = 'conflict_recheck'",
+        (recheck_state.LEASE_SECONDS + 1,),
+    )
+    owner = recheck_state.claim_lease(db)
+    assert owner
+    return owner
 
 
 class Judge:
@@ -96,7 +126,7 @@ async def test_skipped_check_is_judged_and_gains_its_conflict(db):
 
     counts = await reg.recheck_conflicts()
 
-    assert counts == {"pending": 1, "judged": 1, "still_pending": 0, "yielded": False}
+    assert counts == _counts(picked=1, finished=1)
     assert judge.calls == [(new_id, old_id)]
     row = reg.get(new_id)
     assert row["conflict_check"] == "done"
@@ -118,7 +148,7 @@ async def test_finished_checks_are_not_judged_again(db):
     judge.calls.clear()
     counts = await reg.recheck_conflicts()
     assert judge.calls == []
-    assert counts["pending"] == 0
+    assert counts == _counts()
 
 
 @pytest.mark.parametrize("busy", ["write", "search"])
@@ -132,7 +162,7 @@ async def test_recheck_yields_to_foreground_work(db, busy):
     finally:
         slots.release()
     assert judge.calls == []
-    assert counts["yielded"] is True
+    assert counts == _counts(waiting=1, stopped="foreground")
     assert reg.get(new_id)["conflict_check"] == "not_run"
     assert registry_service._write_judge_slots._value == 2
 
@@ -141,42 +171,37 @@ async def test_recheck_yields_to_foreground_work(db, busy):
 
 
 @pytest.mark.parametrize("busy", ["write", "search"])
-async def test_recheck_saves_an_admitted_record_before_yielding(db, busy):
-    """HAI-15659: foreground work mid-record no longer discards that record's verdicts."""
+async def test_recheck_yields_between_candidates_and_keeps_the_verdict(db, busy):
     reg, judge, old_id = await _registry(db)
     other = await reg.put_object(
         {**FIELDS, "scope": "org", "title": "Each shelf holds widgets."}, PERSON
     )
-    first_id = await _skipped_write(reg)
-    second_id = await _skipped_write(reg, "Only the top shelf is painted.")
+    new_id = await _skipped_write(reg)
     judge.calls.clear()
-    original = judge.__call__
     slots = registry_service._write_judge_slots if busy == "write" else mcp._search_slots
 
-    async def foreground_starts_during_first(new, existing):
-        if not judge.calls:
-            assert slots.acquire(blocking=False)
-        return await original(new, existing)
+    async def foreground_starts(new, existing):
+        assert slots.acquire(blocking=False)
+        return await judge(new, existing)
 
-    reg.judge = foreground_starts_during_first
+    reg.judge = foreground_starts
     try:
         counts = await reg.recheck_conflicts()
     finally:
         slots.release()
+    assert counts == _counts(picked=1, waiting=1, stopped="foreground")
+    assert len(judge.calls) == 1
+    assert reg.get(new_id)["conflict_check"] == "not_run"
 
-    # The admitted record was judged against every candidate and saved.
-    assert {call[1] for call in judge.calls} == {old_id, other["object"]["id"]}
-    assert {call[0] for call in judge.calls} == {first_id}
-    assert reg.get(first_id)["conflict_check"] == "done"
-    links = reg.relationships(first_id, direction="out", type="conflicts_with")
+    # Nothing failed, so the next pass goes on at once with the other candidate.
+    reg.judge = judge
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert sorted(existing for _, existing in judge.calls) == sorted(
+        [old_id, other["object"]["id"]]
+    )
+    assert reg.get(new_id)["conflict_check"] == "done"
+    links = reg.relationships(new_id, direction="out", type="conflicts_with")
     assert [link["target_id"] for link in links] == [old_id]
-    # The next record waited for the next pass.
-    assert counts == {"pending": 2, "judged": 1, "still_pending": 0, "yielded": True}
-    assert reg.get(second_id)["conflict_check"] == "not_run"
-    assert registry_service._write_judge_slots._value == 2
-
-    await reg.recheck_conflicts()
-    assert reg.get(second_id)["conflict_check"] == "done"
 
 
 @pytest.mark.parametrize("reason", ["disabled", "candidate_limit"])
@@ -188,7 +213,7 @@ async def test_reasons_that_would_repeat_are_never_retried(db, reason):
 
     counts = await reg.recheck_conflicts()
     assert judge.calls == []
-    assert counts["pending"] == 0
+    assert counts == _counts()
     assert reg.get(new_id)["conflict_check"] == status
 
 
@@ -198,14 +223,21 @@ async def test_failed_retry_backs_off(db):
     judge.fail = True
 
     counts = await reg.recheck_conflicts()
-    assert counts == {"pending": 1, "judged": 0, "still_pending": 1, "yielded": False}
+    assert counts == _counts(picked=1, unfinished=1, waiting=1)
     assert reg.get(new_id)["conflict_check"] == "failed"
     assert reg.conflict_check_reason(new_id) == "judge_error"
     calls = len(judge.calls)
     await reg.recheck_conflicts()
     assert len(judge.calls) == calls
 
-    registry_service._recheck_skip_until[new_id] = 0
+    # A failure waits five minutes the first time, and an hour after that.
+    _later(reg, recheck_state.FIRST_RETRY_SECONDS + 1)
+    await reg.recheck_conflicts()
+    assert len(judge.calls) == calls + 1
+    _later(reg, recheck_state.FIRST_RETRY_SECONDS + 1)
+    await reg.recheck_conflicts()
+    assert len(judge.calls) == calls + 1
+    _later(reg, recheck_state.RECHECK_BACKOFF_SECONDS)
     judge.fail = False
     await reg.recheck_conflicts()
     assert reg.get(new_id)["conflict_check"] == "done"
@@ -241,7 +273,7 @@ async def test_edited_record_is_not_overwritten(db):
 
     reg.judge = edit_during_judgment
     counts = await reg.recheck_conflicts()
-    assert counts["judged"] == 0
+    assert counts["finished"] == 0
     assert reg.get(new_id)["conflict_check"] == "failed"
     assert reg.relationships(new_id, direction="out", type="conflicts_with") == []
 
@@ -276,12 +308,7 @@ async def test_background_pass_runs_only_with_judging_enabled(monkeypatch, tmp_p
     assert await registry_pkg._recheck_conflicts_once() is None
 
     monkeypatch.setenv(conflicts._WORKER_FLAG, "1")
-    assert await registry_pkg._recheck_conflicts_once() == {
-        "pending": 0,
-        "judged": 0,
-        "still_pending": 0,
-        "yielded": False,
-    }
+    assert await registry_pkg._recheck_conflicts_once() == _counts()
 
 
 async def test_slow_judge_write_returns_pending_and_recheck_stores_the_verdict(db, monkeypatch):
@@ -313,7 +340,7 @@ async def test_slow_judge_write_returns_pending_and_recheck_stores_the_verdict(d
     slow.clear()
     counts = await reg.recheck_conflicts()
 
-    assert counts == {"pending": 1, "judged": 1, "still_pending": 0, "yielded": False}
+    assert counts == _counts(picked=1, finished=1)
     stored = reg.detail(new_id)
     assert stored["conflict_check"] == "done"
     (conflict,) = stored["conflicts"]
@@ -341,7 +368,7 @@ async def test_write_never_calls_a_seat_judge(db, monkeypatch):
     assert judge.calls == []
 
     counts = await reg.recheck_conflicts()
-    assert counts["judged"] == 1
+    assert counts["finished"] == 1
     assert [existing for _, existing in judge.calls] == [old_id]
     assert reg.get(written["object"]["id"])["conflict_check"] == "done"
 
@@ -352,7 +379,7 @@ async def test_queued_checks_are_rechecked_before_older_retries(db):
     reg.judge = None
     queued = (await reg.put_object({**FIELDS, "title": NEW}, AGENT))["object"]["id"]
     reg._set_conflict_check(queued, "pending", "queued")
-    assert [obj["id"] for obj in reg._recheck_queue(2)] == [queued, older]
+    assert reg._recheck_queue(2) == [queued, older]
 
 
 async def test_a_queued_write_wakes_the_recheck_loop(monkeypatch):
@@ -392,9 +419,9 @@ async def test_recheck_slower_than_its_own_budget_stays_pending(db, monkeypatch)
     new_id = written["object"]["id"]
     assert written["conflict_check_reason"] == "queued"
     counts = await reg.recheck_conflicts()
-    assert counts == {"pending": 1, "judged": 0, "still_pending": 1, "yielded": False}
+    assert counts == _counts(picked=1, unfinished=1, waiting=1)
     assert reg.conflict_check_reason(new_id) == "timeout"
-    assert new_id in registry_service._recheck_skip_until
+    assert reg._recheck_queue(5) == []
 
 
 def test_writes_stay_fast_and_the_recheck_fits_measured_worker_latency():
@@ -460,11 +487,11 @@ async def test_a_never_saved_pending_check_is_rechecked_once_stale(db):
     clock = reg.clock
     reg.clock = lambda: clock() + registry_service.STALE_PENDING_SECONDS + 1
     try:
-        assert [obj["id"] for obj in reg._recheck_queue(5)] == [new_id]
+        assert reg._recheck_queue(5) == [new_id]
         counts = await reg.recheck_conflicts()
     finally:
         reg.clock = clock
-    assert counts["judged"] == 1
+    assert counts["finished"] == 1
     assert reg.get(new_id)["conflict_check"] == "done"
 
 
@@ -488,9 +515,17 @@ def test_late_worker_answers_outlive_the_recheck_wait_and_its_backoff():
 
     # The seat call stays open past the recheck's wait, so a late answer is stored.
     assert conflicts.SEAT_JUDGE_TIMEOUT_SECONDS >= conflicts.RECHECK_JUDGE_TIMEOUT_SECONDS + 10
+    # The first retry comes after a late answer can no longer be on its way.
+    assert recheck_state.FIRST_RETRY_SECONDS > (
+        2 * conflicts.SEAT_JUDGE_TIMEOUT_SECONDS + auto_store.LATE_ANSWER_GRACE_SECONDS
+    )
+    # So does the lease a crashed pass leaves behind.
+    assert recheck_state.LEASE_SECONDS > (
+        2 * conflicts.SEAT_JUDGE_TIMEOUT_SECONDS + auto_store.LATE_ANSWER_GRACE_SECONDS
+    )
     # The stored answer survives until the backed-off retry reuses it.
     assert auto_store.LATE_ANSWER_KEEP_SECONDS > (
-        registry_service.RECHECK_BACKOFF_SECONDS + registry_pkg.RECHECK_INTERVAL_SECONDS
+        recheck_state.RECHECK_BACKOFF_SECONDS + registry_pkg.RECHECK_INTERVAL_SECONDS
     )
 
 
@@ -525,3 +560,813 @@ async def test_jev_flags_without_word_overlap_but_judge_decides(db, monkeypatch,
     assert not reg.relationships(oid, direction="out", type="conflicts_with")
     monkeypatch.setattr(jev, "key", lambda: "")
     assert reg.conflict_candidates(reg.get(oid), None) == ([], 0)
+
+
+async def _many(db: RegistryDB, count: int) -> tuple[Registry, list[str], str]:
+    """A registry with ``count`` org rules and one unchecked decision they all match."""
+    reg = Registry(db, judge=None)
+    old = [
+        (await reg.put_object({**FIELDS, "scope": "org", "title": f"Shelf rule {n}."}, PERSON))[
+            "object"
+        ]["id"]
+        for n in range(count)
+    ]
+    db.execute("UPDATE registry_decisions SET conflict_check = 'done'")
+    new = (await reg.put_object({**FIELDS, "title": "No shelf rule."}, AGENT))["object"]["id"]
+    reg._set_conflict_check(new, "pending", "queued")
+    return reg, old, new
+
+
+class Scripted:
+    """Answers each candidate with a relation, or hangs on those in ``stuck``."""
+
+    def __init__(self, stuck: set[str] = frozenset(), conflicts: set[str] = frozenset()) -> None:
+        self.stuck, self.conflicts = set(stuck), set(conflicts)
+        self.calls: list[str] = []
+
+    async def __call__(self, new: dict, existing: dict) -> dict:
+        self.calls.append(existing["id"])
+        if existing["id"] in self.stuck:
+            await asyncio.Event().wait()
+        if existing["id"] in self.conflicts:
+            clauses = {"new_clause": "No shelf rule", "existing_clause": "Shelf rule"}
+            return {"relation": "reverses", **clauses, "confidence": 0.9}
+        return {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
+
+
+def _rows(db: RegistryDB, table: str) -> int:
+    return db.execute(f"SELECT COUNT(*) FROM {table}")[0][0]
+
+
+def _nothing_kept(db: RegistryDB) -> bool:
+    return not _rows(db, "registry_conflict_verdicts") and not _rows(
+        db, "registry_conflict_rechecks"
+    )
+
+
+async def test_a_timeout_costs_only_its_own_candidate(db, monkeypatch):
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, old, new = await _many(db, 4)
+    reg.judge = judge = Scripted(stuck={old[1]}, conflicts={old[3]})
+
+    assert await reg.recheck_conflicts() == _counts(picked=1, unfinished=1, waiting=1)
+    # The one after the timeout was asked, and its conflict is already visible.
+    assert sorted(judge.calls) == sorted(old)
+    row = reg.get(new)
+    assert (row["conflict_check"], reg.conflict_check_reason(new)) == ("partial", "timeout")
+    assert [link["target_id"] for link in reg._open_conflicts(new)] == [old[3]]
+
+    # A restart keeps both the wait and the verdicts.
+    judge = Scripted()
+    reg = Registry(db, judge=judge)
+    assert await reg.recheck_conflicts() == _counts(waiting=1)
+    _later(reg, recheck_state.FIRST_RETRY_SECONDS + 1)
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert judge.calls == [old[1]]
+    assert reg.get(new)["conflict_check"] == "done"
+    assert _nothing_kept(db)
+
+
+async def test_a_reused_verdict_never_reopens_an_answered_link(db, monkeypatch):
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, old, new = await _many(db, 2)
+    reg.judge = Scripted(stuck={old[1]}, conflicts={old[0]})
+    await reg.recheck_conflicts()
+    reg._set_rel_status(new, old[0], "conflicts_with", "kept_existing", PERSON.sub)
+
+    reg.judge = Scripted()
+    _later(reg, recheck_state.FIRST_RETRY_SECONDS + 1)
+    assert (await reg.recheck_conflicts())["finished"] == 1
+    assert reg._open_conflicts(new) == []
+
+
+@pytest.mark.parametrize("edited", ["record", "candidate"])
+async def test_an_edit_asks_again_and_a_status_change_does_not(db, monkeypatch, edited):
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, old, new = await _many(db, 3)
+    reg.judge = Scripted(stuck={old[2]})
+    await reg.recheck_conflicts()
+
+    target = new if edited == "record" else old[0]
+    db.execute(
+        "UPDATE registry_decisions SET decision_revision = decision_revision + 1, "
+        "realization = 'merged' WHERE id = ?",
+        (old[1],),
+    )
+    db.execute("UPDATE registry_decisions SET body = 'Shelf rule edit.' WHERE id = ?", (target,))
+    reg.judge = judge = Scripted()
+    _later(reg, recheck_state.FIRST_RETRY_SECONDS + 1)
+    await reg.recheck_conflicts()
+    assert sorted(judge.calls) == sorted(old if edited == "record" else [old[0], old[2]])
+
+
+async def test_a_candidate_that_changes_while_judged_saves_nothing(db):
+    reg, old, new = await _many(db, 1)
+    judge = Scripted(conflicts={old[0]})
+
+    async def edit_then_answer(record, existing):
+        db.execute("UPDATE registry_decisions SET body = 'Other.' WHERE id = ?", (old[0],))
+        return await judge(record, existing)
+
+    reg.judge = edit_then_answer
+    assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1)
+    assert reg._open_conflicts(new) == []
+    assert _nothing_kept(db)
+
+
+@pytest.mark.parametrize("retired", ["record", "candidate"])
+async def test_a_superseded_decision_leaves_no_rows_behind(db, monkeypatch, retired):
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, old, new = await _many(db, 3)
+    reg.judge = Scripted(stuck={old[2]})
+    await reg.recheck_conflicts()
+    assert _rows(db, "registry_conflict_verdicts") == 2
+
+    target = new if retired == "record" else old[0]
+    db.execute("UPDATE registry_decisions SET status = 'superseded' WHERE id = ?", (target,))
+    reg.judge = judge = Scripted()
+    _later(reg, recheck_state.FIRST_RETRY_SECONDS + 1)
+    counts = await reg.recheck_conflicts()
+    if retired == "record":
+        assert (counts, judge.calls) == (_counts(), [])
+    else:
+        assert (counts, judge.calls) == (_counts(picked=1, finished=1), [old[2]])
+    assert _nothing_kept(db)
+
+
+async def test_over_the_cap_is_counted_apart_and_not_judged_again(db, caplog):
+    reg, _, new = await _many(db, 11)
+    reg.judge = judge = Scripted()
+    with caplog.at_level("INFO"):
+        assert await reg.recheck_conflicts() == _counts(picked=1, over_cap=1)
+    assert len(judge.calls) == 8
+    assert reg.conflict_check_reason(new) == "candidate_limit"
+    assert (
+        "Registry conflict recheck picked=1 finished=0 over_cap=1 unfinished=0 "
+        "waiting=0 stopped=no" in caplog.text
+    )
+    assert await reg.recheck_conflicts() == _counts()
+    assert _nothing_kept(db)
+
+
+async def test_three_timeouts_in_a_row_stop_the_pass_and_say_so(db, monkeypatch, caplog):
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, old, _ = await _many(db, 5)
+    reg.judge = judge = Scripted(stuck=set(old))
+    with caplog.at_level("INFO"):
+        counts = await reg.recheck_conflicts()
+    assert counts == _counts(picked=1, unfinished=1, waiting=1, stopped="repeated_timeout")
+    assert len(judge.calls) == 3
+    assert "waiting=1 stopped=repeated_timeout" in caplog.text
+
+
+@pytest.mark.parametrize("ending", ["foreground", "hourly_limit", "edited"])
+async def test_a_failed_candidate_waits_however_the_pass_ends(db, monkeypatch, ending):
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, old, first = await _many(db, 2)
+    second = (await reg.put_object({**FIELDS, "title": "No other shelf rule."}, AGENT))["object"][
+        "id"
+    ]
+    reg._set_conflict_check(second, "pending", "queued")
+    judge = Scripted()
+    slots = registry_service._write_judge_slots
+    asked: list[tuple[str, str]] = []
+
+    async def first_call_hangs(new, existing):
+        asked.append((new["id"], existing["id"]))
+        if len(asked) == 1:
+            if ending == "foreground":
+                assert slots.acquire(blocking=False)
+            elif ending == "hourly_limit":
+                monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 1)
+            await asyncio.Event().wait()
+        if len(asked) == 2 and ending == "edited":
+            db.execute("UPDATE registry_decisions SET body = 'Edit.' WHERE id = ?", (first,))
+        return await judge(new, existing)
+
+    reg.judge = first_call_hangs
+    counts = await reg.recheck_conflicts()
+    assert counts["unfinished"] == 1
+    if ending == "foreground":
+        slots.release()
+    if ending != "edited":
+        # At the limit the pass still looks for records that need no call.
+        picked = 2 if ending == "hourly_limit" else 1
+        assert counts == _counts(picked=picked, unfinished=1, waiting=2, stopped=ending)
+        assert len(asked) == 1
+        monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 300)
+        # The next pass leaves the slow candidate alone and takes the other record.
+        assert await reg.recheck_conflicts() == _counts(picked=1, finished=1, waiting=1)
+    assert [record for record, _ in asked].count(second) == 2
+    slow = asked[0]
+    assert asked.count(slow) == 1
+
+    _later(reg, recheck_state.FIRST_RETRY_SECONDS + 1)
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert asked.count(slow) == 2
+
+
+async def test_the_hourly_limit_stops_the_pass_and_says_so(db, monkeypatch, caplog):
+    monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 2)
+    reg, old, new = await _many(db, 3)
+    reg.judge = judge = Scripted()
+    limited = _counts(picked=1, waiting=1, stopped="hourly_limit")
+    assert await reg.recheck_conflicts() == limited
+    assert len(judge.calls) == 2
+    # A pass that could not ask anything still reports the queue.
+    with caplog.at_level("INFO"):
+        assert await reg.recheck_conflicts() == limited
+    assert len(judge.calls) == 2
+    assert "finished=0" in caplog.text and "waiting=1 stopped=hourly_limit" in caplog.text
+
+    db.execute("UPDATE registry_conflict_prompts SET created_at = created_at - 3601")
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert sorted(judge.calls) == sorted(old)
+    assert reg.get(new)["conflict_check"] == "done"
+
+
+async def test_one_pass_runs_at_a_time_across_servers(db):
+    reg, old, _ = await _many(db, 1)
+    second = Registry(db, judge=Scripted())
+    during: list[dict] = []
+    judge = Scripted()
+
+    async def other_server_tries(new, existing):
+        during.append(await second.recheck_conflicts())
+        return await judge(new, existing)
+
+    reg.judge = other_server_tries
+    assert (await reg.recheck_conflicts())["finished"] == 1
+    assert during == [_counts(waiting=1, stopped="other_pass")]
+    assert second.judge.calls == []
+
+
+async def test_a_crashed_pass_frees_its_lease(db):
+    first = recheck_state.claim_lease(db)
+    assert first
+    assert recheck_state.renew_lease(db, first)
+    assert recheck_state.claim_lease(db) is None
+    second = _take_over(db)
+    # The first pass finds out at its next candidate, and cannot free the second's.
+    assert not recheck_state.renew_lease(db, first)
+    recheck_state.release_lease(db, first)
+    assert recheck_state.renew_lease(db, second)
+
+
+async def test_a_server_with_a_fast_clock_cannot_take_over_a_running_pass(db):
+    reg, _, _ = await _many(db, 1)
+    ahead = 2 * recheck_state.LEASE_SECONDS
+    second = Registry(db, judge=Scripted(), clock=lambda: time.time() + ahead)
+    during: list[dict] = []
+    judge = Scripted()
+
+    async def other_server_tries(new, existing):
+        during.append(await second.recheck_conflicts())
+        return await judge(new, existing)
+
+    reg.judge = other_server_tries
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert during == [_counts(waiting=1, stopped="other_pass")]
+    assert second.judge.calls == []
+
+
+@pytest.mark.parametrize("ahead", [7200, -7200])
+async def test_a_server_with_a_wrong_clock_keeps_the_shared_hourly_limit(db, monkeypatch, ahead):
+    monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 2)
+    reg, _, _ = await _many(db, 3)
+    wrong = Registry(db, judge=Scripted(), clock=lambda: time.time() + ahead)
+    limited = _counts(picked=1, waiting=1, stopped="hourly_limit")
+    reg.judge = Scripted()
+    assert await reg.recheck_conflicts() == limited
+    assert len(reg.judge.calls) == 2
+    assert await wrong.recheck_conflicts() == limited
+    assert wrong.judge.calls == []
+
+    # Its own calls count for the other servers, and only for an hour.
+    db.execute("DELETE FROM registry_conflict_prompts")
+    wrong._record_prompt("", "dec_a", "dec_b")
+    monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 1)
+    assert recheck_state.limit_reached(db)
+    db.execute("UPDATE registry_conflict_prompts SET created_at = created_at - 3601")
+    assert not recheck_state.limit_reached(db)
+
+
+async def test_an_unreachable_seat_stops_after_one_call(db):
+    reg, _, _ = await _many(db, 4)
+    calls = []
+
+    async def no_seat(new, existing):
+        calls.append(1)
+        raise LLMError("seat_provider_unconfigured", detail="no seat")
+
+    reg.judge = no_seat
+    counts = await reg.recheck_conflicts()
+    assert counts == _counts(picked=1, unfinished=1, waiting=1, stopped="no_model_available")
+    assert calls == [1]
+
+
+async def test_a_new_plain_summary_asks_a_seat_judge_again(db, monkeypatch):
+    """A seat reads public wording, so its verdict follows that wording."""
+    from mira.registry import conflicts
+
+    reg, old, new = await _many(db, 1)
+    reg.judge = conflicts.public_judge(Scripted(), db)
+    obj, cand = reg.get(new), reg.get(old[0])
+    before = reg._judge_inputs(obj, [cand])
+    public = registry_service._wording.public_records
+    monkeypatch.setattr(
+        registry_service._wording,
+        "public_records",
+        lambda source, rows: [{**r, "summary": "Written later."} for r in public(source, rows)],
+    )
+    assert reg._judge_inputs(obj, [cand]) != before
+
+
+@pytest.mark.parametrize(
+    ("stopped", "wait"), [("foreground", 5.0), ("repeated_timeout", 60.0), ("hourly_limit", 300.0)]
+)
+async def test_the_loop_waits_by_why_the_pass_stopped(monkeypatch, stopped, wait):
+    from mira import registry as registry_pkg
+
+    waits: list[float] = []
+
+    async def once():
+        return _counts(stopped=stopped)
+
+    def timeout(seconds):
+        waits.append(seconds)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(registry_pkg, "_recheck_conflicts_once", once)
+    monkeypatch.setattr(registry_pkg.asyncio, "timeout", timeout)
+    with pytest.raises(asyncio.CancelledError):
+        await registry_pkg._recheck_conflicts_loop()
+    assert waits == [wait]
+
+
+async def test_an_answered_candidate_edited_later_in_the_turn_is_asked_again(db):
+    reg, old, new = await _many(db, 2)
+    judge = Scripted()
+
+    async def edit_the_first_during_the_last(record, existing):
+        if judge.calls:
+            db.execute(
+                "UPDATE registry_decisions SET body = 'Edited.' WHERE id = ?", (judge.calls[0],)
+            )
+        return await judge(record, existing)
+
+    reg.judge = edit_the_first_during_the_last
+    assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1)
+    edited = judge.calls[0]
+    reg.judge = judge = Scripted()
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert judge.calls == [edited]
+
+
+async def test_a_record_settled_after_the_pass_chose_it_is_left_alone(db):
+    reg, _, first = await _many(db, 1)
+    second = (await reg.put_object({**FIELDS, "title": "No other shelf rule."}, AGENT))["object"][
+        "id"
+    ]
+    reg._set_conflict_check(second, "pending", "queued")
+    asked = []
+    judge = Scripted()
+
+    async def settle_the_other(record, existing):
+        asked.append(record["id"])
+        other = {first: second, second: first}[record["id"]]
+        reg._set_conflict_check(other, "done", "")
+        return await judge(record, existing)
+
+    reg.judge = settle_the_other
+    assert (await reg.recheck_conflicts())["finished"] == 1
+    assert len(asked) == 1
+
+
+async def test_a_verdict_about_replaced_public_wording_is_not_saved(db, monkeypatch):
+    from mira.registry import conflicts
+
+    reg, old, new = await _many(db, 1)
+    wording = {"text": "before"}
+    seen: list[str] = []
+    monkeypatch.setattr(
+        registry_service._wording,
+        "public_records",
+        lambda source, rows: [{**r, "summary": wording["text"]} for r in rows],
+    )
+    judge = Scripted(conflicts={old[0]})
+
+    async def inner(record, existing):
+        seen.append(existing["summary"])
+        answer = await judge(record, existing)
+        wording["text"] = "after"  # a plain summary written while the judge reads
+        return answer
+
+    reg.judge = conflicts.public_judge(inner, db)
+    assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1)
+    assert reg._open_conflicts(new) == []
+    assert _nothing_kept(db)
+
+    # The next pass asks about the new wording, and only then shows the conflict.
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert seen == ["before", "after"]
+    assert [link["target_id"] for link in reg._open_conflicts(new)] == old
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+async def test_a_candidate_that_leaves_the_corpus_is_not_judged_or_linked(db, when):
+    reg, old, new = await _many(db, 1)
+    judge = Scripted(conflicts={old[0]})
+
+    def leave() -> None:
+        db.execute(
+            "UPDATE registry_decisions SET corpus_id = 'example-corpus' WHERE id = ?", (old[0],)
+        )
+
+    async def leave_then_answer(record, existing):
+        if when == "during":
+            leave()
+        return await judge(record, existing)
+
+    reg.judge = leave_then_answer
+    if when == "before":
+        inputs = reg._judge_inputs
+
+        def leave_after_lookup(*args):
+            reg._judge_inputs = inputs
+            leave()
+            return inputs(*args)
+
+        reg._judge_inputs = leave_after_lookup
+    assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1)
+    assert len(judge.calls) == (when == "during")
+    assert reg._open_conflicts(new) == []
+    assert _nothing_kept(db)
+
+
+async def test_a_pass_cut_off_after_a_timeout_still_waits(db, monkeypatch):
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, _, _ = await _many(db, 2)
+    calls = []
+    second = asyncio.Event()
+
+    async def hang(record, existing):
+        calls.append(existing["id"])
+        if len(calls) == 2:
+            monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 60)
+            second.set()
+        await asyncio.Event().wait()
+
+    reg.judge = hang
+    running = asyncio.create_task(reg.recheck_conflicts())
+    await asyncio.wait_for(second.wait(), 20)
+    running.cancel()
+    await asyncio.gather(running, return_exceptions=True)
+    assert await reg.recheck_conflicts() == _counts(waiting=1)
+    # Two failures of one turn count once.
+    recheck_state.put_off(db, "dec_x", 0.0)
+    recheck_state.put_off(db, "dec_x", 10.0, same_turn=True)
+    assert db.execute(
+        "SELECT attempts, retry_at FROM registry_conflict_rechecks WHERE object_id = 'dec_x'"
+    ) == [(1, 10.0 + recheck_state.FIRST_RETRY_SECONDS)]
+
+
+async def test_a_pass_cancelled_while_claiming_frees_the_lease(db, monkeypatch):
+    reg, _, _ = await _many(db, 1)
+    reg.judge = Scripted()
+    claiming, go = threading.Event(), threading.Event()
+    claim = recheck_state.claim_lease
+
+    def slow_claim(*args):
+        claiming.set()
+        assert go.wait(20)
+        return claim(*args)
+
+    monkeypatch.setattr(recheck_state, "claim_lease", slow_claim)
+    running = asyncio.create_task(reg.recheck_conflicts())
+    assert await asyncio.to_thread(claiming.wait, 20)
+    running.cancel()
+    await asyncio.sleep(0.05)
+    go.set()
+    await asyncio.gather(running, return_exceptions=True)
+    assert running.cancelled()
+    assert claim(db)
+
+
+async def test_an_unhashable_judge_can_answer(db):
+    from dataclasses import dataclass, field
+
+    @dataclass
+    class Plain:
+        calls: list = field(default_factory=list)
+
+        async def __call__(self, new, existing):
+            self.calls.append(existing["id"])
+            return {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
+
+    reg, old, _ = await _many(db, 1)
+    reg.judge = judge = Plain()
+    assert (await reg.recheck_conflicts())["finished"] == 1
+    assert judge.calls == old
+
+
+@pytest.mark.parametrize("answer", ["conflict", "timeout"])
+async def test_a_pass_that_lost_its_lease_saves_nothing(db, monkeypatch, answer):
+    """A server that slept past its lease wakes up with the last answer."""
+    reg, old, new = await _many(db, 1)
+    judge = Scripted(conflicts={old[0]})
+    taken = []
+
+    async def other_pass_takes_over(record, existing):
+        taken.append(_take_over(db))
+        if answer == "timeout":
+            raise TimeoutError
+        return await judge(record, existing)
+
+    reg.judge = other_pass_takes_over
+    counts = await reg.recheck_conflicts()
+    assert (counts["finished"], counts["waiting"], counts["stopped"]) == (0, 1, "lease_lost")
+    assert taken[0]
+    assert reg.relationships(new, direction="out", type="conflicts_with") == []
+    assert _nothing_kept(db)
+    assert reg.get(new)["conflict_check"] == "pending"
+    # The new owner keeps its lease.
+    assert recheck_state.renew_lease(db, taken[0])
+
+
+async def test_a_pass_that_lost_its_lease_does_not_finish_the_check(db, monkeypatch):
+    reg, _, new = await _many(db, 1)
+    reg.judge = Scripted()
+    keep = reg._keep_verdict
+
+    def lose_the_lease_after(*args):
+        kept = keep(*args)
+        _take_over(db)
+        return kept
+
+    monkeypatch.setattr(reg, "_keep_verdict", lose_the_lease_after)
+    counts = await reg.recheck_conflicts()
+    assert (counts["finished"], counts["waiting"], counts["stopped"]) == (0, 1, "lease_lost")
+    assert reg.get(new)["conflict_check"] == "pending"
+
+
+async def test_a_pass_cancelled_with_its_retry_time_still_queued_saves_it(db):
+    from concurrent.futures import ThreadPoolExecutor
+
+    reg, _, _ = await _many(db, 1)
+    free = threading.Event()
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    failed = asyncio.Event()
+
+    async def fail_with_every_worker_busy(record, existing):
+        loop.run_in_executor(None, free.wait, 20)
+        failed.set()
+        raise TimeoutError
+
+    reg.judge = fail_with_every_worker_busy
+    running = asyncio.create_task(reg.recheck_conflicts())
+    await asyncio.wait_for(failed.wait(), 20)
+    await asyncio.sleep(0.05)
+    running.cancel()
+    await asyncio.sleep(0.05)
+    free.set()
+    await asyncio.gather(running, return_exceptions=True)
+    assert running.cancelled()
+    assert await reg.recheck_conflicts() == _counts(waiting=1)
+
+
+@pytest.mark.parametrize("change", ["lease", "corpus", "limit"])
+async def test_a_call_that_may_no_longer_start_never_reaches_the_judge(db, monkeypatch, change):
+    """The last check runs in the transaction that records the call."""
+    reg, old, new = await _many(db, 1)
+    reg.judge = judge = Scripted(conflicts={old[0]})
+    admit = reg._admit_call
+
+    def change_first(*args):
+        if change == "lease":
+            _take_over(db)
+        elif change == "corpus":
+            db.execute(
+                "UPDATE registry_decisions SET corpus_id = 'example-corpus' WHERE id = ?",
+                (old[0],),
+            )
+        else:
+            monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 0)
+        return admit(*args)
+
+    monkeypatch.setattr(reg, "_admit_call", change_first)
+    before = _rows(db, "registry_conflict_prompts")
+    stopped = {"lease": "lease_lost", "corpus": "", "limit": "hourly_limit"}[change]
+    assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1, stopped=stopped)
+    assert judge.calls == []
+    assert _rows(db, "registry_conflict_prompts") == before
+    assert reg._open_conflicts(new) == []
+    assert _nothing_kept(db)
+
+
+async def test_a_pass_that_lost_its_lease_sweeps_nothing(db, monkeypatch):
+    reg, _, _ = await _many(db, 1)
+    reg.judge = judge = Scripted()
+    claim = recheck_state.claim_lease
+
+    def claim_then_lose(db):
+        owner = claim(db)
+        monkeypatch.setattr(recheck_state, "claim_lease", claim)
+        _take_over(db)
+        recheck_state.put_off(db, "dec_x", reg.clock())  # the new owner's row
+        return owner
+
+    monkeypatch.setattr(recheck_state, "claim_lease", claim_then_lose)
+    assert await reg.recheck_conflicts() == _counts(waiting=1, stopped="lease_lost")
+    assert judge.calls == []
+    assert _rows(db, "registry_conflict_rechecks") == 1
+
+
+async def test_a_finished_check_and_its_cleanup_are_saved_together(db, monkeypatch):
+    """Cleaning up later could delete what a newer pass has saved by then."""
+    reg, _, new = await _many(db, 1)
+    reg.judge = judge = Scripted()
+    forget = recheck_state.forget
+
+    def fail(*args):
+        forget(*args)
+        raise RuntimeError("lost the database")
+
+    monkeypatch.setattr(recheck_state, "forget", fail)
+    with pytest.raises(RuntimeError, match="lost the database"):
+        await reg.recheck_conflicts()
+    assert reg.get(new)["conflict_check"] == "pending"
+    assert _rows(db, "registry_conflict_verdicts") == 1
+
+    monkeypatch.setattr(recheck_state, "forget", forget)
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert len(judge.calls) == 1
+    assert _nothing_kept(db)
+
+
+async def test_an_answered_candidate_that_leaves_the_corpus_reopens_the_lookup(db):
+    reg, _, new = await _many(db, 2)
+    judge = Scripted()
+
+    async def move_the_first_during_the_last(record, existing):
+        if judge.calls:
+            db.execute(
+                "UPDATE registry_decisions SET corpus_id = 'example-corpus' WHERE id = ?",
+                (judge.calls[0],),
+            )
+        return await judge(record, existing)
+
+    reg.judge = move_the_first_during_the_last
+    assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1)
+    assert reg.get(new)["conflict_check"] == "pending"
+    reg.judge = judge = Scripted()
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert judge.calls == []
+
+
+@pytest.mark.parametrize("write", ["_link_conflict", "_set_conflict_check"])
+async def test_an_edit_of_the_candidate_waits_for_the_checked_write(db, monkeypatch, write):
+    """A verdict, or the finished check, is saved about the text that was checked."""
+    reg, old, new = await _many(db, 1)
+    reg.judge = Scripted(conflicts={old[0]})
+    other = RegistryDB(url=db._url, path=db._path, migrate_schema=False)
+    edit = threading.Thread(
+        target=other.execute,
+        args=("UPDATE registry_decisions SET body = 'Edit.' WHERE id = ?", (old[0],)),
+    )
+    original = getattr(reg, write)
+    waited: list[bool] = []
+
+    def edit_meanwhile(*args, **kwargs):
+        if not waited:
+            edit.start()
+            edit.join(0.5)
+            waited.append(edit.is_alive())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(reg, write, edit_meanwhile)
+    try:
+        await reg.recheck_conflicts()
+        await asyncio.to_thread(edit.join, 20)
+        assert waited == [True]
+        assert not edit.is_alive()
+        assert reg.get(old[0])["body"] == "Edit."
+        assert [link["target_id"] for link in reg._open_conflicts(new)] == old
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("wants", ["candidate_row", "record_lock"])
+async def test_finishing_a_check_does_not_deadlock_with_a_save(db, monkeypatch, wants):
+    """A save holds the ownership lock when it asks for a row or a record's lock."""
+    from mira.registry.repository_scope import ownership_transaction
+
+    if not db.server:
+        pytest.skip("SQLite has one writer at a time")
+    reg, old, new = await _many(db, 1)
+    reg.judge = Scripted()
+    other = RegistryDB(url=db._url, migrate_schema=False)
+    holds, failed = threading.Event(), []
+
+    def save() -> None:
+        try:
+            with ownership_transaction(other):
+                holds.set()
+                time.sleep(0.5)  # the recheck reaches its own locks meanwhile
+                if wants == "candidate_row":
+                    other.execute(
+                        "UPDATE registry_decisions SET body = 'Edit.' WHERE id = ?", (old[0],)
+                    )
+                else:
+                    other.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (new,))
+        except Exception as exc:
+            failed.append(exc)
+
+    saving = threading.Thread(target=save)
+    answers_hold = reg._answers_hold
+
+    def save_first(*args):
+        saving.start()
+        assert holds.wait(20)
+        return answers_hold(*args)
+
+    monkeypatch.setattr(reg, "_answers_hold", save_first)
+    try:
+        assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1)
+        await asyncio.to_thread(saving.join, 20)
+        assert failed == []
+        assert reg.get(new)["conflict_check"] == "pending"
+        # The next pass finishes it, and asks again only about an edited candidate.
+        monkeypatch.setattr(reg, "_answers_hold", answers_hold)
+        assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+        assert len(reg.judge.calls) == (2 if wants == "candidate_row" else 1)
+    finally:
+        other.close()
+
+
+async def test_a_record_with_every_verdict_saved_finishes_at_the_hourly_limit(db, monkeypatch):
+    reg, _, unanswered = await _many(db, 1)
+    answered = (await reg.put_object({**FIELDS, "title": "No other shelf rule."}, AGENT))["object"][
+        "id"
+    ]
+    reg._set_conflict_check(unanswered, "done")
+    reg._set_conflict_check(answered, "pending", "queued")
+    reg.judge = judge = Scripted()
+    save = reg._save_conflict_check
+
+    def lose_the_database(*args, **kwargs):
+        raise RuntimeError("lost the database")
+
+    monkeypatch.setattr(reg, "_save_conflict_check", lose_the_database)
+    with pytest.raises(RuntimeError, match="lost the database"):
+        await reg.recheck_conflicts()
+    monkeypatch.setattr(reg, "_save_conflict_check", save)
+    calls = len(judge.calls)
+    assert calls
+
+    # The older record still needs a call, so it waits and does not hold up the other.
+    # The newest has no verdict either: at the limit its candidates are not searched.
+    reg._set_conflict_check(unanswered, "pending", "queued")
+    reg.judge = None
+    newest = (await reg.put_object({**FIELDS, "title": "Never a shelf rule."}, AGENT))["object"][
+        "id"
+    ]
+    reg.judge = judge
+    reg._set_conflict_check(newest, "pending", "queued")
+    assert reg._recheck_queue(20) == [unanswered, answered, newest]
+    searched: list[str] = []
+    search = reg._conflict_candidates_async
+
+    async def count_searches(obj, *args):
+        searched.append(obj["id"])
+        return await search(obj, *args)
+
+    monkeypatch.setattr(reg, "_conflict_candidates_async", count_searches)
+    monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 0)
+    assert await reg.recheck_conflicts() == _counts(
+        picked=3, finished=1, waiting=2, stopped="hourly_limit"
+    )
+    assert searched == [unanswered, answered]
+    assert len(judge.calls) == calls
+    assert reg.get(answered)["conflict_check"] == "done"
+    assert reg.get(unanswered)["conflict_check"] == "pending"
+
+
+@pytest.mark.parametrize("busy", ["write", "search"])
+async def test_foreground_work_that_starts_during_admission_stops_the_call(db, monkeypatch, busy):
+    reg, _, _ = await _many(db, 1)
+    reg.judge = judge = Scripted()
+    slots = registry_service._write_judge_slots if busy == "write" else mcp._search_slots
+    still_reads = reg._still_reads
+
+    def start_foreground_work(*args):
+        assert slots.acquire(blocking=False)
+        return still_reads(*args)
+
+    monkeypatch.setattr(reg, "_still_reads", start_foreground_work)
+    before = _rows(db, "registry_conflict_prompts")
+    assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1, stopped="foreground")
+    assert judge.calls == []
+    assert _rows(db, "registry_conflict_prompts") == before
