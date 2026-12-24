@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse
 
 from mira.registry import (
     agent_network,
+    call_timing,
     compact_results,
     guidance,
     jev,
@@ -39,6 +40,7 @@ from mira.registry import (
     mcp_limits,
     process_map_place,
     process_map_tools,
+    question_judgments,
     search_rank,
     ticket_tools,
     tool_memory,
@@ -463,8 +465,11 @@ TOOLS = [
         "marked. The answer is short: the verdict, its sentences, and each decision's "
         'title, page link and one quote. Pass detail="full" for the graph and every '
         "citation. Returns needs_context instead of guessing a repository, with the best "
-        "decision matches for the question. Never imports or writes. Needs approved "
-        "complete-corpus access.",
+        "decision matches for the question, from any repository. Those matches are "
+        "unjudged: nothing says yet that they answer the question. With a repo, judge=true "
+        "adds judge_task: judge up to 8 matches yourself, then call again with the same "
+        "question, judgment_token and judgments for a cited answer. Never imports or "
+        "writes. Needs approved complete-corpus access.",
         {
             "question": _STR,
             "detail": _DETAIL,
@@ -473,6 +478,28 @@ TOOLS = [
             "paths": _STRS,
             "symbols": _STRS,
             "as_of_commit": _STR,
+            "judge": {
+                "type": "boolean",
+                "default": False,
+                "description": "Also return the matches as a task for you to judge.",
+            },
+            "judgment_token": {"type": "string", "description": "From judge_task."},
+            "judgments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "decision_id": _STR,
+                        "relation": {
+                            "type": "string",
+                            "enum": list(question_judgments.RELATIONS),
+                        },
+                        "question_clause": _STR,
+                        "decision_clause": _STR,
+                    },
+                    "required": ["decision_id", "relation"],
+                },
+            },
         },
         ["question"],
     ),
@@ -647,6 +674,8 @@ class _DecisionPage:
     grouped: bool = False
     replaced_by: dict[str, list[str]] = field(default_factory=dict)
     promoted: list[str] = field(default_factory=list)
+    # Readable matches of a ``keep_rulings`` search (``Registry.search_total``).
+    total: int = 0
 
     def cursor(self, offset: int) -> str:
         return _encode_cursor(offset, self.filters_hash, self.view, self.promoted)
@@ -685,6 +714,7 @@ def _decision_search(
     grouped: bool,
     picks: list[str] | None = None,
     ranked: list[str] | None = None,
+    keep_rulings: bool = False,
 ) -> dict | _DecisionPage | jev.SearchPool:
     if grouped and (ids := args.get("ids")) is not None:
         if not isinstance(ids, list) or not all(isinstance(record_id, str) for record_id in ids):
@@ -751,6 +781,7 @@ def _decision_search(
         viewer=viewer,
         expected_view=expected_view,
         grouped=grouped,
+        keep_rulings=keep_rulings,
     )
     if isinstance(found, jev.SearchPool):
         return found
@@ -770,10 +801,26 @@ def _timed_read(submitted: float, fn, *args, **kwargs):
     return fn(*args, **kwargs)
 
 
-async def _on_renew_thread(fn, *args) -> Any:
+def _started(submitted: float, fn, *args, **kwargs):
+    """Run ``fn`` on its worker thread, counting the wait for that thread."""
+    call_timing.waited("thread_wait", submitted)
+    return fn(*args, **kwargs)
+
+
+async def _on_thread(fn, *args, **kwargs) -> Any:
+    """``asyncio.to_thread``, with the wait for a thread counted."""
+    return await asyncio.to_thread(_started, time.monotonic(), fn, *args, **kwargs)
+
+
+async def _in_pool(executor: ThreadPoolExecutor, fn, *args) -> Any:
+    """``_on_thread`` on ``executor``."""
     return await asyncio.get_running_loop().run_in_executor(
-        _renew_executor, copy_context().run, _timed_read, time.time(), fn, *args
+        executor, copy_context().run, _started, time.monotonic(), fn, *args
     )
+
+
+async def _on_renew_thread(fn, *args) -> Any:
+    return await _in_pool(_renew_executor, _timed_read, time.time(), fn, *args)
 
 
 async def _renew(args: dict, actor: Actor) -> dict:
@@ -782,7 +829,7 @@ async def _renew(args: dict, actor: Actor) -> dict:
     datadog.tag_current({"mira.kind": "renew_locked" if renewed is None else "renew_alone"})
     if renewed is not None:
         return renewed
-    return await asyncio.to_thread(agent_network.call_tool, agent_network.RENEW_TOOL, args, actor)
+    return await _on_thread(agent_network.call_tool, agent_network.RENEW_TOOL, args, actor)
 
 
 def _reader_call(reg, fn, *args, **kwargs):
@@ -807,15 +854,20 @@ async def _bounded_read(
     while not slots.acquire(blocking=False):
         remaining = admission_deadline - time.monotonic()
         if remaining <= 0:
+            call_timing.refused_busy()
             raise RegistryError(busy)
         # The worker releases the process-wide slot. Suspend this caller without
         # using a thread or adding work to the executor.
         await asyncio.sleep(min(remaining, 0.025))
         if time.monotonic() >= admission_deadline:
+            call_timing.refused_busy()
             raise RegistryError(busy)
     try:
         datadog.record_wait("mira.mcp.admission_wait", admitted_at)
-        future = executor.submit(copy_context().run, _timed_read, time.time(), work)
+        call_timing.waited("slot_wait", started)
+        future = executor.submit(
+            copy_context().run, _started, time.monotonic(), _timed_read, time.time(), work
+        )
     except BaseException:
         slots.release()
         raise
@@ -845,7 +897,13 @@ def _jev_state(args: dict) -> str:
 
 
 async def _bounded_decision_search(
-    reg: Any, args: dict, actor: Actor, access: Any, *, grouped: bool
+    reg: Any,
+    args: dict,
+    actor: Actor,
+    access: Any,
+    *,
+    grouped: bool,
+    keep_rulings: bool = False,
 ) -> _DecisionPage:
     began = time.monotonic()
     deadline = began + SEARCH_SECONDS
@@ -866,10 +924,12 @@ async def _bounded_decision_search(
                 grouped=grouped,
                 picks=picks if token else [],
                 ranked=word_ids,
+                keep_rulings=keep_rulings,
             )
             if isinstance(page, jev.SearchPool):
                 return page
             assert isinstance(page, _DecisionPage)
+            page.total = reader.search_total
             page.payload = present(reader.db, page.payload, viewer_for_actor(actor))
             if not page.full and not grouped:
                 ids = [
@@ -999,13 +1059,13 @@ async def _call_tool(
         # Blocking database work runs off the event loop that serves the streams.
         if name == agent_network.RENEW_TOOL:
             return await _renew(args, actor)
-        return await asyncio.to_thread(agent_network.call_tool, name, args, actor)
+        return await _on_thread(agent_network.call_tool, name, args, actor)
     if actor.verified_workstation:
         raise Forbidden("this token is scoped to agent messaging")
     if name in workstations.TOOL_NAMES:
-        return await asyncio.to_thread(workstations.call_tool, name, args, actor)
+        return await _on_thread(workstations.call_tool, name, args, actor)
     if name in ticket_tools.TOOL_NAMES:
-        return await asyncio.to_thread(ticket_tools.call_tool, name, args, actor)
+        return await _on_thread(ticket_tools.call_tool, name, args, actor)
     reg = get_registry()
     assert reg is not None
     if name in _BACKFILL_TOOLS:
@@ -1014,38 +1074,23 @@ async def _call_tool(
         # The signed token's subject must be named by the live operator policy.
         operator = operator_context(actor.sub)
         if name == "list_missing_plain_summaries":
-            return await asyncio.to_thread(
+            return await _on_thread(
                 decision_backfill.list_missing,
                 reg,
                 operator,
                 after=args.get("after", ""),
                 limit=args.get("limit", decision_backfill.MAX_PAGE),
             )
-        return await asyncio.to_thread(
+        return await _on_thread(
             decision_backfill.set_plain, reg, operator, args["decision_id"], args
         )
     # Re-derived per call from current policy, so a removed member's old token stops working.
     access = context_for_actor(actor)
     if name in process_map_tools.TOOL_NAMES:
-        payload = await asyncio.to_thread(
-            process_map_tools.call_tool, reg, name, args, actor, access
-        )
+        payload = await _on_thread(process_map_tools.call_tool, reg, name, args, actor, access)
         return _Presented(_present_for(reg, payload, actor))
     if name == "ask_source_question":
-        from mira.registry.questions import QuestionService
-
-        answer = await QuestionService(
-            reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
-        ).ask(
-            str(args.get("question") or ""),
-            access,
-            repo=args.get("repo") or None,
-            pr_number=int(args["pr_number"]) if args.get("pr_number") is not None else None,
-            paths=list(args.get("paths") or []),
-            symbols=list(args.get("symbols") or []),
-            as_of_commit=args.get("as_of_commit") or None,
-        )
-        return _Presented(answer)
+        return _Presented(await _ask_source_question(reg, args, actor, access))
     if name == "request_review":
         from mira.auto_review.requests import from_mcp
 
@@ -1072,9 +1117,7 @@ async def _call_tool(
         from mira.registry import text_checks
 
         handler = text_checks.submit if name == "check_text_decisions" else text_checks.work
-        return await asyncio.to_thread(
-            handler, reg, args, actor, evidence, access, bytes_left=bytes_left
-        )
+        return await _on_thread(handler, reg, args, actor, evidence, access, bytes_left=bytes_left)
     if name in ("search_decisions", "get_live_decisions"):
         grouped = name == "get_live_decisions"
         if grouped and args.get("ids") is not None:
@@ -1083,7 +1126,7 @@ async def _call_tool(
         if _wants_work(args):
             # These paths return dicts. The standard MCP reply presents them
             # to the viewer; ranked pages are presented on their read connection.
-            return await asyncio.to_thread(
+            return await _on_thread(
                 _timed_read,
                 time.time(),
                 _reader_call,
@@ -1096,27 +1139,25 @@ async def _call_tool(
             )
         return await _bounded_decision_search(reg, args, actor, access, grouped=grouped)
     if name == "get_pair_comparisons":
-        return await asyncio.to_thread(get_pair_comparisons, reg, args.get("pairs"), access)
+        return await _on_thread(get_pair_comparisons, reg, args.get("pairs"), access)
     if name == "save_pair_comparison":
-        return await asyncio.to_thread(save_pair_comparison, reg, args, actor, access)
+        return await _on_thread(save_pair_comparison, reg, args, actor, access)
     if name == "supersede_decision":
-        return await asyncio.to_thread(
+        return await _on_thread(
             functools.partial(
                 reg.supersede, args["new_id"], args["old_id"], actor, access, owner=evidence
             )
         )
     if name == "get_decision_chain":
-        return await asyncio.to_thread(
-            _reader_call, reg, lambda reader: reader.chain(args["id"], access)
-        )
+        return await _on_thread(_reader_call, reg, lambda reader: reader.chain(args["id"], access))
     if name == "link_anchor":
         anchor = {k: v for k, v in args.items() if k != "id"}
-        return await asyncio.to_thread(
+        return await _on_thread(
             functools.partial(reg.link_anchor, args["id"], anchor, actor, access, owner=evidence)
         )
     if name == "get_context":
         if args.get("work_id") or args.get("ticket"):
-            return await asyncio.to_thread(
+            return await _on_thread(
                 _timed_read,
                 time.time(),
                 _work_context,
@@ -1126,11 +1167,9 @@ async def _call_tool(
                 actor,
                 present_work=present_work,
             )
-        return await asyncio.to_thread(
-            _timed_read, time.time(), _reader_call, reg, _context, args, access
-        )
+        return await _on_thread(_timed_read, time.time(), _reader_call, reg, _context, args, access)
     if name == "resolve_conflict":
-        return await asyncio.to_thread(
+        return await _on_thread(
             functools.partial(
                 reg.resolve_conflict,
                 args["id"],
@@ -1141,19 +1180,17 @@ async def _call_tool(
             )
         )
     if name == "session_conflicts":
-        return await asyncio.to_thread(
-            reg.session_conflicts, str(args.get("session") or ""), access
-        )
+        return await _on_thread(reg.session_conflicts, str(args.get("session") or ""), access)
     if name == "conflict_prompt_counts":
-        return await asyncio.to_thread(reg.conflict_prompt_counts)
+        return await _on_thread(reg.conflict_prompt_counts)
     if name == "put_work":
         if args.get("id"):
-            return await asyncio.to_thread(reg.update_work, args["id"], args, actor, access)
+            return await _on_thread(reg.update_work, args["id"], args, actor, access)
         written = await reg.put_object({**args, "kind": "work"}, actor, access=access, save=save)
         work = written["object"]
         return {**work, "existing": True} if written.get("existing") else work
     if name == "link_work":
-        return await asyncio.to_thread(
+        return await _on_thread(
             functools.partial(
                 reg.link_work,
                 args["work_id"],
@@ -1165,7 +1202,7 @@ async def _call_tool(
             )
         )
     if name == "put_evidence":
-        return await asyncio.to_thread(reg.put_evidence, args, actor, access)
+        return await _on_thread(reg.put_evidence, args, actor, access)
     raise RegistryError(f"unknown tool {name}")
 
 
@@ -1268,7 +1305,7 @@ async def _present_saved(name: str, payload: dict, actor: Actor, save: SaveBudge
     save.request_step("reply")
     try:
         async with asyncio.timeout(REPLY_SECONDS):
-            return await asyncio.to_thread(_present, payload, actor)
+            return await _on_thread(_present, payload, actor)
     except Exception as exc:
         logger.warning("%s reply sent without its text: %s", name, type(exc).__name__)
         return _saved_without_text(name, payload)
@@ -1336,15 +1373,11 @@ async def _tool_reply(
         else:
             text = f"invalid or missing argument {exc}"
         return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+    call_timing.reply_begins()
     if isinstance(value, _DecisionPage):
-        return await asyncio.get_running_loop().run_in_executor(
-            _reply_executor, _decision_page_reply, msg_id, value, limit
-        )
+        return await _in_pool(_reply_executor, _decision_page_reply, msg_id, value, limit)
     if isinstance(value, _Presented):
-        payload = value.payload
-        if name == "ask_source_question" and payload.get("kind") == "needs_context":
-            payload = await _with_matches(payload, args, actor)
-        payload = _shape(name, args, payload)
+        payload = _shape(name, args, value.payload)
         if name == "get_context":
             return await _context_reply(msg_id, args, payload, actor, claims, limit)
         return _tool_success(msg_id, payload)
@@ -1359,14 +1392,14 @@ async def _tool_reply(
         from mira.registry import freshness, get_registry
 
         payload.update(
-            await asyncio.to_thread(
+            await _on_thread(
                 _reader_call, get_registry(), freshness.for_context, context_for_actor(actor)
             )
         )
     if name == agent_network.RENEW_TOOL:
         payload = await _on_renew_thread(_present, payload, actor)
     elif name != "list_missing_plain_summaries" and name not in _TEXT_CHECK_TOOLS:
-        payload = await asyncio.to_thread(_present, payload, actor)
+        payload = await _on_thread(_present, payload, actor)
     payload = _shape(name, params.get("arguments") or {}, payload)
     if name == "get_context":
         return await _context_reply(msg_id, args, payload, actor, claims, limit)
@@ -1381,7 +1414,7 @@ async def _context_reply(
 
     reply = _tool_success(msg_id, payload)
     try:
-        summary = await asyncio.to_thread(
+        summary = await _on_thread(
             guidance.for_context, get_registry(), args, payload, actor, claims
         )
     except Exception as exc:
@@ -1430,30 +1463,154 @@ def _shape(name: str, args: dict, payload: dict) -> dict:
     return payload
 
 
-async def _with_matches(payload: dict, args: dict, actor: Actor) -> dict:
-    """A question with no repository still gets the best decision matches for its words."""
-    from mira.registry import get_registry
+async def _ask_source_question(reg: Any, args: dict, actor: Actor, access: Any) -> dict:
+    """Answer a source question, with its decision matches and judging where asked."""
+    from mira.registry.questions import QuestionService
 
-    question = str(args.get("question") or "")
+    question = str(args.get("question") or "").strip()
+    if args.get("judgment_token") is not None or args.get("judgments") is not None:
+        QuestionService._require(access)
+        return await _judged_question(reg, args, question, actor, access)
+    judge = args.get("judge") is True
+    service = QuestionService(
+        reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
+    )
+    repo, pr_number = service.resolve(
+        question,
+        args.get("repo") or None,
+        int(args["pr_number"]) if args.get("pr_number") is not None else None,
+    )
+    as_of = str(args.get("as_of_commit") or "")
+    paths, symbols = list(args.get("paths") or []), list(args.get("symbols") or [])
+    ask = service.ask(
+        question,
+        access,
+        repo=repo,
+        pr_number=pr_number,
+        paths=paths,
+        symbols=symbols,
+        as_of_commit=as_of or None,
+    )
+    history = service.reads_history(question, repo, pr_number, paths, symbols)
+    if judge and history and access is not None and access.has_corpus:
+        # Together, so the reply takes as long as the slower one, not both.
+        answer, found = await asyncio.gather(
+            ask, _question_matches(reg, question, repo, actor, access, judge=True, as_of=as_of)
+        )
+        # Not ``matches``: a reader may take those ids for part of this answer.
+        found["unjudged_matches"] = found.pop("matches", [])
+        return {**answer, **found}
+    answer = await ask
+    if answer.get("kind") != "needs_context":
+        return answer
+    found = await _question_matches(
+        reg, question, repo, actor, access, judge=judge and repo is not None, as_of=as_of
+    )
+    return {**answer, **found, "detail": compact_results.DETAIL_SHORT}
+
+
+async def _question_matches(
+    reg: Any,
+    question: str,
+    repo: str | None,
+    actor: Actor,
+    access: Any,
+    *,
+    judge: bool,
+    as_of: str = "",
+) -> dict:
+    """The best readable decisions for a question's words, from any repository.
+
+    ``repo`` only puts its own and organization-wide matches first. With
+    ``judge`` the caller also gets the task of judging them. A failed search says
+    so and never fails the answer it is added to.
+    """
     if not search_rank.query_terms(question):
-        return payload  # no words to match: no arbitrary records
-    reg = get_registry()
-    if reg is None:
-        return payload
+        # No words to match: no arbitrary records.
+        return {"judgment_status": question_judgments.NO_MATCH, "matches": []}
     try:
         page = await _bounded_decision_search(
             reg,
-            {"query": question, "limit": QUESTION_MATCHES},
+            {
+                "query": question,
+                "limit": question_judgments.MAX_OFFERED if judge else QUESTION_MATCHES,
+            },
             actor,
-            context_for_actor(actor),
+            access,
             grouped=False,
+            keep_rulings=judge,
         )
-        rows = page.payload["items"]
-    except (RegistryError, KeyError, ValueError):
-        # The matches are an extra; the needs_context answer still stands.
+        rows = question_judgments.own_repo_first(page.payload["items"], repo or "")
+        if not rows:
+            return {"judgment_status": question_judgments.NO_MATCH, "matches": []}
+        out: dict[str, Any] = {
+            "judgment_status": question_judgments.UNJUDGED,
+            "matches": [question_judgments.match_row(row) for row in rows],
+        }
+        if judge:
+            left_out = {
+                "count": max(0, page.total - len(rows)),
+                "at_least": page.total >= question_judgments.COUNTED,
+            }
+            out["matches_left_out"] = left_out
+            try:
+                key = await asyncio.to_thread(question_judgments.signing_key)
+            except Exception:
+                # Another database holds the key. Its outage costs the task only.
+                logger.warning("source question judging task not offered", exc_info=True)
+                return out
+            task = question_judgments.task(key, actor, question, repo or "", rows, left_out, as_of)
+            if task is not None:
+                out["judge_task"] = task
+        return out
+    except Exception:
+        # The matches are an extra; the answer they join still stands.
         logger.warning("ask_source_question matches failed", exc_info=True)
-        return payload
-    return {**payload, "matches": [compact_results.decision_row(row) for row in rows]}
+        return {"judgment_status": question_judgments.SEARCH_FAILED}
+
+
+async def _judged_question(reg: Any, args: dict, question: str, actor: Actor, access: Any) -> dict:
+    """The cited answer for a caller's judgments, from the decisions as they are now."""
+    key = await asyncio.to_thread(question_judgments.signing_key)
+    try:
+        payload = question_judgments.read_token(
+            key, args.get("judgment_token"), actor, question, time.time()
+        )
+    except question_judgments.TokenExpired:
+        return question_judgments.expired(question)
+    offered = payload["offered"]
+    judgments = question_judgments.parse_judgments(args.get("judgments"), offered)
+    deadline = time.monotonic() + ID_READ_SECONDS
+
+    def read() -> list[dict]:
+        try:
+            with reg.decision_search_reader(deadline) as reader:
+                rows = []
+                for record_id in offered:
+                    try:
+                        rows.append(reader.get_visible(record_id, access))
+                    except NotFound:
+                        continue
+                shown = present(
+                    reader.db, json.loads(json.dumps(rows, default=str)), viewer_for_actor(actor)
+                )
+                shown = _with_agent_names(reader, shown, actor)
+                reader.db.check_search_deadline()
+                return shown
+        except DecisionSearchTimeout as exc:
+            raise DecisionReadTimeout() from exc
+
+    rows = await _bounded_read(
+        read,
+        deadline=deadline,
+        admission_seconds=_ID_READ_SLOT_WAIT_SECONDS,
+        slots=_id_read_slots,
+        executor=_id_read_executor,
+        busy="Decision reads are busy. Retry the read.",
+        timeout=DecisionReadTimeout,
+    )
+    # Off the loop: the quotes are checked against whole statements.
+    return await asyncio.to_thread(question_judgments.judged, payload, question, judgments, rows)
 
 
 def _decision_page_reply(msg_id: Any, page: _DecisionPage, limit: int) -> dict:
@@ -1527,7 +1684,8 @@ def _tool_error(msg_id: Any, text: str) -> dict:
 async def _bounded_tool_reply(
     msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None
 ) -> dict:
-    with tool_memory.measured(name) as measured:
+    heavy = mcp_limits.heavy_slots.in_flight
+    with call_timing.timed_call(name, heavy) as timer, tool_memory.measured(name) as measured:
         limit = mcp_limits.max_response_bytes()
         reply = await _call_tool_reply(msg_id, name, params, actor, claims, limit)
         with datadog.span("mira.mcp.serialize"):
@@ -1536,7 +1694,9 @@ async def _bounded_tool_reply(
             logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
             reply = _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
             size = len(JSONResponse(reply).body)
-        measured.response_bytes = size
+        measured.response_bytes = timer.reply_bytes = size
+        if timer.outcome != "busy":
+            timer.outcome = "error" if reply["result"]["isError"] else "ok"
     return reply
 
 
@@ -1546,6 +1706,8 @@ async def _heavy_tool_reply(
     slots = mcp_limits.heavy_slots
     if not slots.try_acquire():
         logger.warning("MCP tool %s refused: heavy call slots full", name)
+        with call_timing.timed_call(name, slots.in_flight):
+            call_timing.refused_busy()
         return _tool_error(msg_id, mcp_limits.busy_text(name))
 
     # Some heavy reads use a worker thread, which keeps running after cancellation.

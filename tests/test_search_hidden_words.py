@@ -8,6 +8,7 @@ is a leak. Every person and phrase here is synthetic.
 from __future__ import annotations
 
 import random
+import time
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ import pytest
 from mira.registry import Actor, readable_words, search_rank, search_words, wording
 from mira.registry.db import RegistryDB
 from mira.registry.prompt import search_approved
+from mira.registry.question_judgments import COUNTED
 from mira.registry.review_decisions import _DecisionReads
 from mira.registry.service import Registry
 from mira.registry.wording import BOT_STEERING, HAND_TYPED, HIDDEN, NOBODY, Viewer
@@ -85,7 +87,7 @@ def add(reg: Registry, number: int, title: str, body: str, **fields) -> str:
     return row["id"]
 
 
-def ranked(reg: Registry, query: str, viewer: Viewer, limit: int = 10) -> tuple:
+def ranked(reg: Registry, query: str, viewer: Viewer, limit: int = 10, **options) -> tuple:
     page, next_offset, view, offsets, _ = reg.decision_search_page(
         query,
         concept=None,
@@ -100,6 +102,7 @@ def ranked(reg: Registry, query: str, viewer: Viewer, limit: int = 10) -> tuple:
         expected_view=None,
         grouped=False,
         promoted=[],
+        **options,
     )
     return [r["title"] for r in page["items"]], page["has_more"], next_offset, view, offsets
 
@@ -134,6 +137,26 @@ def test_hidden_words_change_nothing_for_another_reader(make, case, indexed):
     if case == "order, unquoted copy":
         assert ranked(said, query, READERS["typist"])[0][0] == "Gauge B"
         assert listed(said, query, READERS["typist"])[0][0] == "Gauge B"
+
+
+def question_total(reg: Registry, query: str, viewer: Viewer) -> tuple:
+    """The page and match total an asking agent is given to judge."""
+    with reg.decision_search_reader(time.monotonic() + 60) as reader:
+        page = ranked(reader, query, viewer, limit=8, keep_rulings=True)
+        return page, reader.search_total
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "scan"])
+@pytest.mark.parametrize("plain, total", [(12, 12), (COUNTED + 5, COUNTED)])
+def test_hidden_words_do_not_change_a_questions_match_total(make, plain, total, indexed):
+    """Hidden matches neither add to the total nor push it to "at least"."""
+    rows = [(f"Gauge release {i}", "Plain.") for i in range(plain)]
+    rows += [(f"Note {i}", 'Pat: "{said}".') for i in range(COUNTED + 30)]
+    said, other = make(rows, SAID, indexed=indexed), make(rows, ELSE, indexed=indexed)
+    for viewer in (OTHER, NOBODY):
+        found = question_total(said, "gauge release zeppelin", viewer)
+        assert found == question_total(other, "gauge release zeppelin", viewer)
+        assert found[1] == total
 
 
 @pytest.mark.parametrize("indexed", [True, False], ids=["index", "scan"])

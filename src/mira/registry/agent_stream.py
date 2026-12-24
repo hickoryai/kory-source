@@ -44,6 +44,7 @@ from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from mira import poll_threads
 from mira.registry.agent_network import (
     RENEW_INTERVAL_SECONDS,
     SessionEnded,
@@ -335,7 +336,7 @@ async def agent_stream(ws: WebSocket) -> None:
                     inbox.clear()
                     # Fencing: the lease is checked in the same locked transaction
                     # that renews and selects messages, so an obsolete lease gets nothing.
-                    step = await asyncio.to_thread(
+                    step = await poll_threads.stream_poll(
                         net.stream_poll, actor, row["id"], lease, renew=beat, exclude=sent
                     )
                     next_poll = time.monotonic() + POLL_SECONDS
@@ -351,7 +352,7 @@ async def agent_stream(ws: WebSocket) -> None:
                 elif pending:
                     # Resuming a batch selected earlier: the lease and the session
                     # must still be current, or this connection stops here.
-                    await asyncio.to_thread(net.bound, actor, row["id"], lease)
+                    await poll_threads.stream_poll(net.bound, actor, row["id"], lease)
                 delivered = 0
                 while pending:
                     # Between messages, stop for a client frame (an ack for one

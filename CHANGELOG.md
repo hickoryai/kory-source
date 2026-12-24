@@ -18,6 +18,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dedicated workstation takes one ticket for each free checkout, and any other
   takes one once its owner allows it. Unset, dispatch works as before (migration
   036). See `docs/worker-pool.md`.
+- **An agent can judge a question's decision matches and get a cited answer.**
+  With `judge: true` and a `repo`, `ask_source_question` returns up to 8 matches
+  as a task. The agent judges them on its own seat and calls again with exact
+  quotes. Only a person's record can give the verdict `conflict`. With `judge`, a
+  question with paths gets the search too, so a ruling is found whatever paths it names.
+  Matches show their repository, and `judgment_status` tells unjudged matches, no
+  match and a failed search apart. Without `judge`, a question with paths is
+  unchanged. See `docs/source-questions.md`.
 - **A seat worker can name its workstation.** Set `KORY_CODE_ROOT` in the seat
   worker's environment to the relay's data folder. Each poll then carries the
   workstation's short-lived association token beside the shared one, so a
@@ -68,6 +76,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   others wait in the queue. Set `KORY_SOURCE_WORKER_REVIEW_LIMIT` to choose the
   number. Upgrade the service before its workers: an older service rejects a
   newer worker's polls. See `docs/review-pipeline.md`.
+- **A release no longer uses up a review's three interruptions.** An orderly
+  shutdown puts running reviews back in their place and does not count toward
+  the limit. A crash still counts. An instance that a newer release has replaced
+  takes no new reviews and keeps the ones it runs. The server now waits at most
+  5 seconds for open connections when it stops, so an open dashboard tab cannot
+  keep the review shutdown from running. The first release with this change is
+  replaced as before. See `docs/review-pipeline.md`.
 - **A search with Jev on ranks the word matches once.** It used to rank them
   again after Jev answered. The answer is the same, except that a decision
   written while Jev is scoring is not ranked until the next search. Each
@@ -88,6 +103,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   MCP searches and on the Decisions page. A reader's first broad search after
   private wording is saved, or after a restart, takes longer. A review's own
   searches keep their matches and order. See `docs/decision-search.md`.
+- **Open streams and waiting reviews no longer slow every other request.** Each
+  open agent or workstation stream, and each review call waiting for a seat, polls
+  the database. The polls queued for one connection on the threads that all
+  requests share, so ticket reads and checks waited for a thread. Each kind of
+  poll now has two threads of its own. Poll rates, message order and answers are
+  unchanged. An MCP call that takes over 3 seconds, or is refused as busy, writes
+  one `mcp_call` JSON line with the time of each step;
+  `KORY_SOURCE_DECISION_SAVE_LOG=off` stops it too. See
+  `docs/decision-save-limits.md`.
 - **Review jobs and automatic reviews share one SQLite lock.** On SQLite the two
   stores wrote to the same connection under separate locks, so startup could fail
   with `cannot start a transaction within a transaction`. PostgreSQL and MySQL

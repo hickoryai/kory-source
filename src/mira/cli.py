@@ -19,6 +19,10 @@ from mira.models import ReviewResult, Severity
 from mira.review_text import any_ci_config, is_ci_config_path, strip_check_status
 from mira.tracing import datadog
 
+# How long shutdown waits for open connections. A dashboard tab holds a stream
+# that never ends, so without a limit the review shutdown might never run.
+SHUTDOWN_CONNECTION_SECONDS = 5
+
 
 def _format_text(result: ReviewResult) -> str:
     """Format review result as human-readable text."""
@@ -494,7 +498,7 @@ def serve(
         if on
     )
     click.echo(f"Starting Mira webhook server ({platforms}) on {host}:{port}")
-    uvicorn.run(app, host=host, port=port)
+    uvicorn.run(app, host=host, port=port, timeout_graceful_shutdown=SHUTDOWN_CONNECTION_SECONDS)
 
 
 @main.command("backfill-contributors")
