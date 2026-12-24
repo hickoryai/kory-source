@@ -179,6 +179,17 @@ URL = "https://git.example.com/acme/lib.git"
         "git archive -o /dev/stdout HEAD > /tmp/copy.tar",
         "git archive -o /dev/fd/1 HEAD | tar x -C /tmp/copy",
         "mkdir -p @TEMP/toy/sub; git init -q @TEMP/toy; git -C @TEMP/toy/sub fetch ../../work/lib",
+        "tar -cf /tmp/source.tar src",
+        "tar czf $TMPDIR/source.tgz -C @LIB src",
+        "cd /tmp && tar --create --file=source.tar @ROOT/src",
+        "git -C /tmp --git-dir=@ROOT/.git checkout HEAD -- .",
+        "cd /tmp && git --git-dir @LIB/.git reset --hard",
+        "cd /tmp && git --git-dir=$SOMEWHERE/.git checkout HEAD -- .",
+        "cd /tmp && git archive --remote=@ROOT -o /tmp/copy.tar HEAD",
+        "cd /tmp && git archive --remote @ROOT HEAD | tar x",
+        "git archive HEAD 3>/tmp/copy.tar 1>&3",
+        "git archive HEAD 3>/tmp/copy.tar >&3-",
+        "git archive HEAD 2>/tmp/copy.tar >&2",
     ],
 )
 def test_refuses_each_way_to_make_a_copy(box, command):
@@ -249,6 +260,14 @@ def test_the_refusal_names_the_approved_way(box):
         "(cd /tmp && git -C @ROOT archive HEAD) > build/app.tar",
         "git archive HEAD | pv -b README.md > /tmp/log.txt",
         "git archive HEAD | tar -xf - -C /tmp/tool 3</tmp/tool.tar 0<&3",
+        "tar -cf build/source.tar src",
+        "tar -cf /tmp/build.tar build",
+        "tar -tf /tmp/source.tar src; tar -xf /tmp/tool.tar -C /tmp/tool",
+        "git --git-dir=.git checkout main",
+        "git -C @LIB --git-dir=.git checkout main",
+        "git init -q /tmp/o && cd /tmp && git archive --remote=/tmp/o -o /tmp/o.tar HEAD",
+        "git archive HEAD 3>/tmp/log.txt | wc -c",
+        "git archive HEAD 3>/tmp/log.txt 1>&3 >build/app.tar",
     ],
 )
 def test_allows_reads_temporary_files_and_repositories_a_test_makes(box, command):
@@ -292,6 +311,31 @@ def _packed(box: Box) -> Path:
     return copy
 
 
+def _tag(box: Box) -> Path:
+    """Of one tag, so with no branch of its remote."""
+    _git(box.other, "tag", "v1")
+    copy = box.temp / "copy"
+    _git(box.root, "clone", "-q", "--depth=1", "--branch=v1", f"file://{box.other}", str(copy))
+    return copy
+
+
+def _revision(box: Box) -> Path:
+    """What ``git clone --revision`` leaves. Older versions of git do not have it."""
+    copy = _tag(box)
+    _git(copy, "config", "--unset", "remote.origin.fetch")
+    _git(copy, "tag", "--delete", "v1")
+    return copy
+
+
+def _spaced(box: Box) -> Path:
+    real = box.other.rename(box.root.parent / "shared lib")
+    (box.temp / "copy").mkdir()
+    _git(box.temp / "copy", "init", "-q")
+    _git(real, "branch", "it's")
+    _git(box.temp / "copy", "fetch", "-q", str(real), "it's")
+    return box.temp / "copy"
+
+
 def _relative(box: Box) -> Path:
     copy = _worktree(box)
     pointer = (copy / ".git").read_text().partition("gitdir:")[2].strip()
@@ -300,7 +344,11 @@ def _relative(box: Box) -> Path:
 
 
 @pytest.mark.parametrize(
-    "make", [_clone, _worktree, _bare, _fetched, _unpacked, _packed, _relative]
+    "make",
+    [
+        *(_clone, _worktree, _bare, _fetched, _unpacked, _packed),
+        *(_relative, _tag, _revision, _spaced),
+    ],
 )
 def test_a_copy_that_is_already_there_can_only_be_read_or_deleted(box, make):
     copy = make(box)
@@ -309,6 +357,8 @@ def test_a_copy_that_is_already_there_can_only_be_read_or_deleted(box, make):
     for command in (
         f"cd {copy} && git commit -am x",
         f"git -C {copy} push",
+        f"git -C {copy} rm --cached src/a.py",
+        f"git -C {copy} mv src/a.py src/b.py",
         f"git --git-dir={copy}/.git --work-tree={copy} commit -m x",
         f"sed -i s/1/2/ {copy}/src/a.py",
         f"echo x >> {copy}/README.md",
@@ -338,6 +388,13 @@ def test_a_temporary_repository_of_a_test_stays_editable(box):
     _git(toy, "fetch", "-q", "origin")
     assert box.edit(toy / "a.py") is None
     assert box.shell(f"git -C {toy} commit -m x") is None
+    # A real remote that nothing was fetched from does not make it a copy.
+    _git(toy, "remote", "add", "real", URL)
+    _git(toy, "checkout", "-q", "--detach")
+    _git(toy, "update-ref", "-d", "refs/remotes/origin/HEAD")
+    for ref in (toy / ".git/refs/remotes/origin").glob("*"):
+        ref.unlink()
+    assert box.edit(toy / "a.py") is None
 
 
 def test_a_worktree_of_a_test_repository_stays_editable(box):
@@ -403,6 +460,13 @@ def test_a_repository_that_git_cannot_answer_for_counts_as_real(box):
     (box.temp / "bad").mkdir()
     (box.temp / "bad/.git").write_bytes(b"\xff\xfe")
     assert "scratch copy" in box.edit(box.temp / "bad/a.py")
+    # A named pipe has no end, and a very large file takes all memory.
+    assert box.edit(toy / "a.py") is None
+    os.mkfifo(toy / ".git/FETCH_HEAD")
+    assert "scratch copy" in box.edit(toy / "a.py")
+    (toy / ".git/FETCH_HEAD").unlink()
+    (toy / ".git/FETCH_HEAD").write_bytes(b"x" * (2 << 20))
+    assert "scratch copy" in box.edit(toy / "a.py")
 
 
 def test_checkouts_below_a_temporary_folder_are_real(box):

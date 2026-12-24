@@ -43,7 +43,8 @@ class Command:
     def __init__(self) -> None:
         self.words: list[str] = []
         self.writes: list[tuple[str, str]] = []  # (mode, path) of each output redirect
-        self.output: list[str] = []  # Those of them that take standard output.
+        self.output: list[str] = []  # The one of them that takes standard output, if any.
+        self.onto_file: dict[str, str] = {}  # Its descriptors that write to a file.
         self.stdin = ""
         # The operators around it, the subshells it is in, and the one before the innermost.
         self.before = self.after = self.outer = ""
@@ -262,10 +263,16 @@ class _Reader:
             self.heredocs.append((target, self.now))
         elif op == "<<<":
             self.now.stdin = target
-        elif op.startswith(("&>", ">")) and not re.fullmatch(r"\d+|-|", target):
-            self.now.writes.append(("append" if op.endswith(">>") else "write", target))
-            if number in ("", "1"):
-                self.now.output.append(target)
+        elif op.startswith(("&>", ">")):
+            files = self.now.onto_file
+            if re.fullmatch(r"\d*-?", target):  # ``1>&3``: the same file as 3 has now.
+                files[number or "1"] = files.get(target.rstrip("-"), "") if op == ">&" else ""
+            else:
+                self.now.writes.append(("append" if op.endswith(">>") else "write", target))
+                files[number or "1"] = target
+                if op.startswith("&") or op == ">&":
+                    files["2"] = target
+            self.now.output = [files["1"]] if files.get("1") else []
 
     def read(self) -> list[Command]:
         text = self.text
