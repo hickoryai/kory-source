@@ -1117,11 +1117,13 @@ def test_a_title_cut_inside_a_word_of_a_hidden_text_is_neutral(world):
         return present(reg.db, [dict(reg.get(_bot_row(reg, **fields)))], other)[0]
 
     hidden = seen(title=cut, body=TYPED)
-    assert hidden["title"] == f"{HIDDEN} o"
+    assert hidden["title"] == HIDDEN  # no scrap of the cut word in any field
     assert hidden["plain_title"] == "A decision recorded on January 15, 2027"
     assert hidden["plain_title_written"] is False
     assert hidden["plain_summary"] == PLACEHOLDER_SUMMARY
     assert hidden["wording"]["visible"] is False
+    # Punctuation alone in the other field is nothing to read.
+    assert seen(title=cut, summary="...", body=TYPED)["title"] == HIDDEN
     # One readable word in the text, and the record stays as it is.
     partly = seen(title=cut, body=f"{TYPED} Weekly.")
     assert partly["plain_title"] == f"{HIDDEN} o"
@@ -1135,21 +1137,63 @@ def test_a_title_cut_inside_a_word_of_a_hidden_text_is_neutral(world):
     assert seen(title=cut, body=TYPED, plain_title="Release rule")["plain_title"] == "Release rule"
 
 
+def test_a_cut_title_too_short_to_match_is_neutral_and_not_searchable(world):
+    """Six words match as one run. Cut inside the sixth, the title matches nothing."""
+    reg = world["reg"]
+    other, typist = Viewer(frozenset({OTHER})), Viewer(frozenset({TYPIST}))
+    said = "Always store amber gauges beside thermoregulators"
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (said, world["spare"]),
+    )
+    cut = said.removesuffix("regulators")
+    oid = _bot_row(reg, title=cut, body=said)
+    [seen] = present(reg.db, [dict(reg.get(oid))], other)
+    assert seen["title"] == seen["body"] == HIDDEN
+    assert seen["plain_title"].startswith("A decision recorded on ")
+    assert "amber" not in json.dumps(seen) and "thermo" not in json.dumps(seen)
+    [mine] = present(reg.db, [dict(reg.get(oid))], typist)
+    assert mine["title"] == mine["plain_title"] == cut
+    for word in ("thermo", "amber"):
+        assert reg.search_count(word, viewer=other) == 0
+        assert reg.search_page(word, viewer=other) == ([], False)
+        found, _ = reg.search_page(word, viewer=typist)
+        assert oid in {row["id"] for row in found}
+
+
+def test_each_written_plain_field_is_scrubbed_once(world, monkeypatch):
+    reg = world["reg"]
+    oid = _bot_row(
+        reg, title="Rule", body="Weekly.", plain_title="Release rule", plain_summary=TYPED
+    )
+    calls = []
+    plain = wording.Redactor._plain
+    monkeypatch.setattr(
+        wording.Redactor,
+        "_plain",
+        lambda self, info, text: calls.append(text) or plain(self, info, text),
+    )
+    [seen] = present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
+    assert calls == ["Release rule", TYPED]
+    assert (seen["plain_title_written"], seen["plain_summary_written"]) == (True, False)
+    assert seen["plain_summary"] == PLACEHOLDER_SUMMARY
+
+
 @pytest.mark.parametrize("match", ["all", "any"])
 def test_search_never_matches_a_placeholder(world, match):
     """A placeholder word that a hidden text also holds must not confirm it."""
     reg = world["reg"]
     other = Viewer(frozenset({OTHER}))
-    secret = "Every decision recorded about the amber gauge stays with pat"
+    said = "Every decision recorded about the amber gauge stays with pat"
     reg.db.execute(
         "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
-        (secret, world["spare"]),
+        (said, world["spare"]),
     )
-    copied = _bot_row(reg, title=secret, body=secret)
+    copied = _bot_row(reg, title=said, body=said)
     # The same words, repeated by the written plain text of a hand-typed record.
     reg.db.execute(
         "UPDATE registry_decisions SET plain_title = ?, plain_summary = ? WHERE id = ?",
-        (secret, secret, world["hand"]),
+        (said, said, world["hand"]),
     )
     for word in ("decision", "recorded"):
         assert reg.search_count(word, match=match, viewer=other) == 0

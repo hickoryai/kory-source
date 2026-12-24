@@ -29,12 +29,13 @@ They never see the hand-typed wording instead.
 
 The same two placeholders replace a plain title or plain summary when hiding a
 person's words leaves nothing readable in it. Each field is judged alone, and a
-field with any readable word stays as it is, with one exception: a title that is
-only the cut-off start of a fully hidden text also gets the placeholder, because
-the scrap left of its last word tells nobody anything. When nothing readable is
-left of a bot's original text, `wording.visible` is false and `wording.text` is
-only the hidden marker. The `title`, `summary` and `body` fields keep the
-marker.
+field with any readable word stays as it is. The one exception is a title that
+is only the start of a text with nothing readable left. It gets the placeholder,
+and `title` is only the hidden marker, because a word cut in half no longer
+matches and would leave a scrap. When nothing readable is left of a bot's
+original text, `wording.visible` is false and `wording.text` is the scrubbed
+text: hidden markers and any punctuation around them. The `title`, `summary` and
+`body` fields keep their markers.
 
 Every presented decision also carries `plain_title_written` and
 `plain_summary_written`. Each is false when no plain text is stored, or when
