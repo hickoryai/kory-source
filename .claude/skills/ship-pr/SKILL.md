@@ -42,10 +42,12 @@ repository's default branch.
      Optional checks are informational. Never wait for them, rerun them or start
      a fix cycle for them.
    - **Batch every fix into one push.** Collect the Blockers, the Warnings and
-     every failed required check. Fix, test, record the pass, then push once. The
-     push is the re-review. Do not @-mention Kory.
+     every failed required check. Fix, test, record the pass, then push once.
    - Post one PR-level summary per batch that starts with `🤖`. Do not reply inline.
      A kept deviation names the finding, the code and the reason there.
+   - Then request the re-review with Kory Source's `request_review` MCP tool or a
+     separate PR comment that says only `@kory-source re-review`. Never push to get
+     a review.
    - Fix nits and clear bugs. Take design feedback to the user.
 4. **Merge on green required CI and the review bar**, both on this exact head.
    Read the gate reference again on the final head.
@@ -127,11 +129,12 @@ something to read.
 
 | Verdict | Do |
 | --- | --- |
-| `kory` | Fix a Blocker and push. A Warning gets one fix cycle. |
+| `kory` | Fix a Blocker, push and request the re-review. A Warning gets one fix cycle. |
 | `ci-failure` | Fix and push. |
-| `waiting-for-kory` | Post one comment for that head. Start the waiter again. |
+| `waiting-for-kory` | Request the review. Post one comment for that head. Start the waiter again. |
 | `outage-draft` | Mark the PR ready. Start the waiter again. |
 | `sha-changed` | Read the new head, then start again. |
+| `closed` | Stop and report it. Do not reopen the PR. |
 | `none` | Start the waiter again. |
 | `complete` | Apply step 4. |
 
