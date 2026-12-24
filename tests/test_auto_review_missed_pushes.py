@@ -34,6 +34,7 @@ class GitHub:
     def __init__(self) -> None:
         self.pulls: dict[tuple[str, int], dict] = {}
         self.down: set[str] = set()
+        self.unreadable: set[int] = set()
         self.lists: list[str] = []
         self.on_get: Callable[[], None] = lambda: None
 
@@ -58,6 +59,8 @@ class GitHub:
             return Response(502)
         if number:
             self.on_get()
+            if int(number[0]) in self.unreadable:
+                return Response(502)
             return Response(200, json=self.pulls[repo, int(number[0])])
         self.lists.append(repo)
         params = request.url.params
@@ -255,6 +258,16 @@ async def test_one_failing_repository_does_not_stop_the_others(db, store, github
     github.pull(MISSED)
     await sweep.run()
     assert "missed push sweep skipped example/broken" in caplog.text
+    assert _states(store, MISSED) == _queued(has_posted=False)
+
+
+async def test_one_failing_pull_request_does_not_stop_the_others(store, github, sweep, caplog):
+    github.pull(NEWER, number=8, age=HOUR / 2)
+    github.unreadable.add(8)
+    github.pull(MISSED)
+    await sweep.run()
+    assert "missed push sweep skipped example/project#8" in caplog.text
+    assert not _states(store, NEWER, pr_number=8)
     assert _states(store, MISSED) == _queued(has_posted=False)
 
 

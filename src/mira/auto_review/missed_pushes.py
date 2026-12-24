@@ -107,7 +107,20 @@ class MissedPushSweep:
                     async with asyncio.timeout(REPOSITORY_SECONDS):
                         reader = await self._reader_factory(owner, repo, installation_id)
                         for pull in await self._missed(reader, started):
-                            recovered += await self._queue(reader, pull, installation_id, started)
+                            # One failing pull request must not hold up the others.
+                            try:
+                                recovered += await self._queue(
+                                    reader, pull, installation_id, started
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "missed push sweep skipped %s/%s#%s: %s: %s",
+                                    owner,
+                                    repo,
+                                    pull.number,
+                                    type(exc).__name__,
+                                    exc,
+                                )
                 except Exception as exc:
                     logger.warning(
                         "missed push sweep skipped %s/%s: %s: %s",
