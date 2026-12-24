@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Any
@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     created_at REAL NOT NULL DEFAULT 0,
     expires_at REAL NOT NULL DEFAULT 0
+);
+
+-- Every email a Google account has presented through IAP. The first account
+-- keeps it. Claimed before the user exists, so keyed by Google account ID.
+CREATE TABLE IF NOT EXISTS google_emails (
+    email TEXT PRIMARY KEY,
+    google_sub TEXT NOT NULL
 );
 
 -- Spent Google sign-in nonces (SHA-256 hashes), kept until they expire.
@@ -313,6 +320,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at TIMESTAMPTZ NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS google_emails (
+    email TEXT PRIMARY KEY,
+    google_sub TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS google_nonces (
     nonce_hash TEXT PRIMARY KEY,
     expires_at DOUBLE PRECISION NOT NULL
@@ -496,6 +508,9 @@ CREATE TABLE IF NOT EXISTS custom_edges (
 _RELATIONSHIPS_IMPORTED = "relationships_imported"
 
 SESSION_DURATION = 86400 * 7  # 7 days
+# How often an IAP user's last sign-in time is rewritten. IAP verifies every
+# request, so this bounds the writes to one per user per interval.
+IAP_SEEN_SECONDS = 600
 
 
 @dataclass
@@ -976,7 +991,9 @@ class AppDatabase:
             row = cur.fetchone()
             return User(id=row[0], username=username, is_admin=is_admin, created_at=now)
 
-    def google_user(self, subject: str, email: str, is_admin: bool) -> User | None:
+    def google_user(
+        self, subject: str, email: str, is_admin: bool, *, claim_email: bool = False
+    ) -> User | None:
         """Return the account bound to a Google subject, binding it on first sign-in.
 
         The first Google sign-in records the subject on the account whose
@@ -984,10 +1001,13 @@ class AppDatabase:
         resolve by subject alone, so an address reassigned to a different Google
         account, or a password account already bound to another subject, is not
         taken over: the result is ``None``.
+
+        An email claimed by another Google account is refused, whichever account
+        presents it. ``claim_email`` also claims an unclaimed one.
         """
         for _ in range(2):
             try:
-                return self._google_user(subject, email, is_admin)
+                return self._google_user(subject, email, is_admin, claim_email)
             except Exception as exc:
                 from mira.registry.db import is_unique_violation
 
@@ -996,7 +1016,46 @@ class AppDatabase:
                     raise
         return None
 
-    def _google_user(self, subject: str, email: str, is_admin: bool) -> User | None:
+    def iap_user(self, subject: str, email: str, is_admin: bool) -> User | None:
+        """Resolve an IAP-verified Google account on each request.
+
+        IAP's Google account ID is the Google ``sub``, so it binds and resolves
+        as :meth:`google_user` does. Admin access follows the email, so each
+        email an account presents is also claimed for it: a renamed account
+        keeps its old and new addresses, and no other account can use either.
+        An account whose email is claimed, whose admin flag is current and
+        whose last sign-in was recorded within ``IAP_SEEN_SECONDS`` is read
+        without writing.
+        """
+        sql = (
+            "SELECT u.id, u.username, u.is_admin, u.theme, u.last_login_at "
+            "FROM users u JOIN google_emails e ON e.google_sub = u.google_sub "
+            "WHERE u.google_sub = ? AND e.email = ?"
+        )
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            row = self._sqlite_conn.execute(sql, (subject, email)).fetchone()
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute(sql.replace("?", "%s"), (subject, email))
+                row = cur.fetchone()
+        if (
+            row is not None
+            and bool(row[2]) == is_admin
+            and time.time() - float(row[4] or 0) < IAP_SEEN_SECONDS
+        ):
+            return User(
+                id=row[0],
+                username=row[1],
+                is_admin=is_admin,
+                theme=row[3],
+                last_login_at=float(row[4] or 0),
+            )
+        return self.google_user(subject, email, is_admin, claim_email=True)
+
+    def _google_user(
+        self, subject: str, email: str, is_admin: bool, claim_email: bool
+    ) -> User | None:
         now = time.time()
 
         def resolve(cur: Any, placeholder: str) -> User | None:
@@ -1009,6 +1068,24 @@ class AppDatabase:
                     "SELECT id, username, theme FROM users WHERE google_sub = ?", (subject,)
                 ).fetchone()
 
+            if claim_email:
+                # Accounts older than google_emails own the email they are named by.
+                named = execute(
+                    "SELECT google_sub FROM users WHERE username = ?", (email,)
+                ).fetchone()
+                if named is None or named[0] in (None, subject):
+                    execute(
+                        "INSERT INTO google_emails (email, google_sub) VALUES (?, ?) "
+                        "ON CONFLICT(email) DO NOTHING",
+                        (email, subject),
+                    )
+            # Settle who owns the email before changing any user, so that a
+            # refused account leaves nothing behind.
+            owner = execute(
+                "SELECT google_sub FROM google_emails WHERE email = ?", (email,)
+            ).fetchone()
+            if owner[0] != subject if owner else claim_email:
+                return None
             row = find_subject()
             if row is None:
                 existing = execute(
@@ -1033,7 +1110,9 @@ class AppDatabase:
                 "UPDATE users SET is_admin = ?, last_login_at = ? WHERE id = ?",
                 (is_admin, now, row[0]),
             )
-            return User(id=row[0], username=row[1], theme=row[2], is_admin=is_admin)
+            return User(
+                id=row[0], username=row[1], theme=row[2], is_admin=is_admin, last_login_at=now
+            )
 
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
@@ -1264,13 +1343,25 @@ class AppDatabase:
             ]
 
     def delete_user(self, user_id: int) -> None:
+        """Delete a user and release the emails its Google account claimed, or do neither."""
+        emails = (
+            "DELETE FROM google_emails "
+            "WHERE google_sub = (SELECT google_sub FROM users WHERE id = ?)"
+        )
+        user = "DELETE FROM users WHERE id = ?"
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
-            self._sqlite_conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
-            self._sqlite_conn.commit()
-        else:
-            with self._pg_cursor() as cur:
-                cur.execute("DELETE FROM users WHERE id = %s", (user_id,))
+            with self._sqlite_conn:
+                self._sqlite_conn.execute(emails, (user_id,))
+                self._sqlite_conn.execute(user, (user_id,))
+            return
+        from mira.db.postgres import connect
+
+        # Its own connection: other threads share the main one, and a reconnect
+        # there could release the emails without deleting the user.
+        with closing(connect(self._url)) as conn, conn.transaction():
+            conn.execute(emails.replace("?", "%s"), (user_id,))
+            conn.execute(user.replace("?", "%s"), (user_id,))
 
     def delete_session(self, token: str) -> None:
         if self._backend == "sqlite":

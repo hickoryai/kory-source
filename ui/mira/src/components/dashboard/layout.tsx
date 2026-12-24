@@ -12,6 +12,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router"
 
 import { useTheme } from "@/components/theme-provider"
 import { api } from "@/lib/api"
+import { apiFetch } from "@/lib/api/http"
 import { useAuth } from "@/lib/auth"
 import { workKeyLabel } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
@@ -65,7 +66,6 @@ import {
 import { UserAvatar } from "@/components/ui/user-avatar"
 
 import { ProductMenu } from "./product-menu"
-import { API_BASE } from "@/lib/api/http"
 
 // Settings is rendered as a collapsible group with these children rather than
 // a flat nav item. Members see only their own Agent Settings.
@@ -224,7 +224,7 @@ export function DashboardLayout() {
   const [version, setVersion] = useState<string | null>(null)
   const [productUrl, setProductUrl] = useState<string | null>(null)
   useEffect(() => {
-    fetch(`${API_BASE}/api/version`, { credentials: "include" })
+    apiFetch("/api/version")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.version) setVersion(data.version)
@@ -335,7 +335,7 @@ export function DashboardLayout() {
 }
 
 function UserMenu() {
-  const { user, logout } = useAuth()
+  const { user, provider, logout } = useAuth()
   const { theme, setTheme } = useTheme()
   const navigate = useNavigate()
   if (!user) return null
@@ -350,10 +350,9 @@ function UserMenu() {
     const newTheme = isDark ? "light" : "dark"
     setTheme(newTheme)
     // Persist to the user profile in the DB.
-    fetch(`${API_BASE}/api/auth/theme`, {
+    apiFetch("/api/auth/theme", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      credentials: "include",
       body: JSON.stringify({ theme: newTheme }),
     }).catch(() => {})
   }
@@ -376,12 +375,14 @@ function UserMenu() {
             {isDark ? <Sun /> : <Moon />}
             {isDark ? "Light mode" : "Dark mode"}
           </DropdownMenuItem>
-          <DropdownMenuItem
-            onClick={() => navigate("/account/password")}
-            className="gap-2 py-1 text-xs [&_svg]:size-3.5"
-          >
-            <KeyRound /> Change password
-          </DropdownMenuItem>
+          {provider !== "iap" && (
+            <DropdownMenuItem
+              onClick={() => navigate("/account/password")}
+              className="gap-2 py-1 text-xs [&_svg]:size-3.5"
+            >
+              <KeyRound /> Change password
+            </DropdownMenuItem>
+          )}
           <DropdownMenuSeparator />
           <DropdownMenuItem
             variant="destructive"

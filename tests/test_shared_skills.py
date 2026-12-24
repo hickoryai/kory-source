@@ -391,6 +391,10 @@ if args.startswith("pr checks"):
         sys.exit(1)
     bad = any(c["bucket"] != "pass" and c["bucket"] != "skipping" for c in state["checks"])
     out(state["checks"], 1 if bad else 0)
+if args.startswith("api graphql"):
+    assert "user: author { login type: __typename }" in args
+    assert "owner=example-org" in sys.argv and "name=example-repo" in sys.argv
+    out(state["fleet"], 1 if "fleet" in state["fail"] else 0)
 if args.startswith("pr comment"):
     out("posted")
 if "/compare/" in args:
@@ -448,6 +452,7 @@ class Ship:
             "reviews": [],
             "comments": [],
             "committed": "2020-01-01T00:00:00Z",
+            "fleet": "",
             "fail": [],
         }
 
@@ -661,6 +666,152 @@ def test_only_a_ship_can_waive_a_review_and_only_in_a_confirmed_outage(shell, sh
     ship.state["comments"] = []
     ship.state["heads"] = [f"OPEN {ship.head} true"]
     assert ship.wait(shell, "--ship", "7", **down).startswith("FEEDBACK outage-draft ")
+
+
+def _ago(minutes: float) -> str:
+    at = datetime.now(timezone.utc) - timedelta(minutes=minutes)  # noqa: UP017
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pull(age: float = 90, state: str = "OPEN", **more) -> dict:
+    """One pull request of the stall query. ``role`` "five" is a 5/5 opinion."""
+    role, reviewed = more.get("role"), more.get("reviewed", 0)
+    head = f"{more.get('number', 1):040x}"
+    body = f"Reviewed head `{head}`\nRole: {'opinion' if role == 'five' else role}\n"
+    body += "Confidence: 5/5\n" if role == "five" else ""
+    review = {"user": {"login": "kory-source"}, "submittedAt": _ago(reviewed), "body": body}
+    return {
+        "state": state,
+        "createdAt": _ago(more.get("opened", age)),
+        "updatedAt": _ago(reviewed if role else age),
+        "headRefOid": head,
+        "commits": {"nodes": [{"commit": {"committedDate": _ago(age)}}]},
+        "reviews": {
+            "pageInfo": {"hasPreviousPage": more.get("earlier", False)},
+            "nodes": [review] if role else [],
+        },
+    }
+
+
+def _untimed(pull: dict) -> dict:
+    pull["reviews"]["nodes"][0]["submittedAt"] = None
+    return pull
+
+
+def _renamed(pull: dict) -> dict:
+    """GraphQL has no "[bot]" in a login, so the label and the type identify the app."""
+    review = pull["reviews"]["nodes"][0]
+    review["user"] = {"login": "example-reviewer", "type": "Bot"}
+    review["body"] = f"**Kory Source (secondary reviewer)**\n\n{review['body']}"
+    return pull
+
+
+def _fleet(*pulls: dict, more: bool = False) -> dict:
+    page = {"pageInfo": {"hasNextPage": more}, "nodes": list(pulls)}
+    return {"data": {"repository": {"pullRequests": page}}}
+
+
+def test_stalled_reviews_waive_the_gate_without_a_service_address(shell, ship):
+    advisory = _pull(role="opinion", reviewed=5)
+    old_gate = _pull(200, "MERGED", role="gate", reviewed=62)
+    ship.state["fleet"] = _fleet(advisory, _pull(), _pull(), old_gate, more=True)
+    line = ship.wait(shell, "--ship", "7")
+    assert line.endswith(f"head={ship.head} bar=outage-waiver")
+    assert f"review for {ship.head} was skipped because Kory Source reviews had stalled at " in (
+        ship.calls
+    )
+    # The service being down keeps its own reason.
+    ship.wait(shell, "--ship", "7", KORY_SOURCE_URL=_dead_service())
+    assert "was skipped because Kory Source was down at " in ship.calls
+    ship.state["heads"] = [f"OPEN {ship.head} true"]
+    assert ship.wait(shell, "--ship", "7").startswith("FEEDBACK outage-draft ")
+    assert "pr comment" not in ship.calls
+
+
+def test_a_stall_still_needs_a_ship_an_old_head_green_ci_and_no_blocker(shell, ship):
+    ship.state["fleet"] = _fleet(_pull(), _pull(), _pull())
+    assert ship.wait(shell, "7").startswith("FEEDBACK waiting-for-kory ")
+    ship.state["checks"] = [{"bucket": "pending"}]
+    assert ship.wait(shell, "--ship", "7").startswith("FEEDBACK none ")
+    ship.state["checks"] = [{"bucket": "pass"}]
+    ship.state["committed"] = _ago(5)
+    assert ship.wait(shell, "--ship", "7").startswith("FEEDBACK none ")
+    ship.state["committed"] = _ago(90)
+    ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge", role="opinion")]
+    assert ship.wait(shell, "--ship", "7").startswith("FEEDBACK kory ")
+    assert "pr comment" not in ship.calls
+
+
+NOT_A_STALL = {
+    "a recent gate review": lambda: _fleet(
+        _pull(), _pull(), _pull(), _pull(state="MERGED", role="gate", reviewed=58)
+    ),
+    "a recent 5/5": lambda: _fleet(_pull(), _pull(), _pull(), _pull(role="five", reviewed=58)),
+    "a recent gate review from an app with another name": lambda: _fleet(
+        _pull(), _pull(), _pull(), _renamed(_pull(role="gate", reviewed=58))
+    ),
+    "two waiting heads": lambda: _fleet(_pull(), _pull()),
+    "a young head": lambda: _fleet(_pull(), _pull(), _pull(28)),
+    "an old commit in a new pull request": lambda: _fleet(_pull(), _pull(), _pull(90, opened=5)),
+    "an abandoned head": lambda: _fleet(_pull(), _pull(), _pull(13 * 60)),
+    "an abandoned head in a newer pull request": lambda: _fleet(
+        _pull(), _pull(), _pull(13 * 60, opened=90)
+    ),
+    "a closed pull request": lambda: _fleet(_pull(), _pull(), _pull(state="CLOSED")),
+    "a reviewed head": lambda: _fleet(_pull(), _pull(), _pull(role="gate", reviewed=62)),
+    "a page that ends too early": lambda: _fleet(*[_pull(50)] * 3, more=True),
+    "a review list that ends too early": lambda: _fleet(
+        _pull(), _pull(), _pull(), _pull(role="opinion", reviewed=5, earlier=True)
+    ),
+    "a head whose earlier reviews are cut off": lambda: _fleet(
+        _pull(), _pull(), _pull(role="opinion", reviewed=62, earlier=True)
+    ),
+    "partial errors": lambda: (
+        _fleet(_pull(), _pull(), _pull()) | {"errors": [{"message": "timeout"}]}
+    ),
+    "no repository": lambda: {"data": {"repository": None}},
+    "a pull request without commits": lambda: _fleet(
+        _pull(), _pull(), _pull(), _pull() | {"commits": {"nodes": []}}
+    ),
+    "a gate review without a time": lambda: _fleet(
+        _pull(), _pull(), _pull(), _untimed(_pull(role="gate", reviewed=62))
+    ),
+    "a missing pull request": lambda: _fleet(_pull(), _pull(), _pull(), None),
+    "a list": list,
+    "not json": lambda: "not json",
+    "nothing": lambda: "",
+}
+
+
+def _stalled(ship) -> int:
+    """The exit code of the helper alone. The waiter needs 0."""
+    ship.state_file.write_text(json.dumps(ship.state))
+    helper = SHIP / "support/kory_source_ship_outage.py"
+    done = subprocess.run(
+        [sys.executable, "-B", str(helper), "stalled", REPO],
+        capture_output=True,
+        text=True,
+        env=_env(ship.bin, ship.bin, GH_STATE=str(ship.state_file)),
+        timeout=60,
+    )
+    assert not done.stderr, done.stderr
+    assert "api graphql" in Path(f"{ship.state_file}.log").read_text()
+    return done.returncode
+
+
+@pytest.mark.parametrize("why", NOT_A_STALL)
+def test_anything_less_than_proof_is_not_a_stall(ship, why):
+    ship.state["fleet"] = NOT_A_STALL[why]()
+    assert _stalled(ship) == 1
+
+
+def test_a_failed_read_is_not_a_stall(shell, ship):
+    ship.state["fleet"] = _fleet(_pull(), _pull(), _pull())
+    assert _stalled(ship) == 0
+    ship.state["fail"] = ["fleet"]
+    assert _stalled(ship) == 1
+    assert ship.wait(shell, "--ship", "7").startswith("FEEDBACK waiting-for-kory ")
+    assert "pr comment" not in ship.calls
 
 
 def test_the_head_clock_holds_the_missing_review_note(shell, ship):

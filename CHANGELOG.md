@@ -18,6 +18,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dedicated workstation takes one ticket for each free checkout, and any other
   takes one once its owner allows it. Unset, dispatch works as before (migration
   036). See `docs/worker-pool.md`.
+- **A seat worker can name its workstation.** Set `KORY_CODE_ROOT` in the seat
+  worker's environment to the relay's data folder. Each poll then carries the
+  workstation's short-lived association token beside the shared one, so a
+  dedicated workstation's reading ranks that worker. Unset, nothing changes.
 - **Agents page status filter, accounts and personal reserve.** The page opens on
   online workstations; choose Inactive or All to see the rest. The gear on a
   workstation, for its owner and administrators, shows how much of each coding
@@ -43,9 +47,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Create EPIC` or file a ticket until Kory Source checked that exact text and
   found nothing. If the check cannot finish, only the owner's pick on a question
   that shows the full text lets it through. See `docs/shared-tooling.md`.
+- **Workers check their own plan before they report it.** The `create-plan` skill has
+  a separate delegate judge the plan, and the report starts with the result. The shared
+  hook notes a missing or wrong result and refuses nothing. It keeps each judge prompt in
+  a private file until the check moves on. The judge now applies a ruling's reason to
+  other features too, which also makes `Create EPIC` and ticket checks stricter. See
+  `docs/shared-tooling.md`.
 
 ### Changed
 
+- **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
+  could skip a missing review only when Kory Source failed its health check. It
+  now also counts stalled reviews as an outage: no gate or 5/5 review on any pull
+  request of the repository for 60 minutes, while at least 3 open heads from the
+  last 12 hours have waited 30 minutes or more. The other conditions stay: green
+  required checks, ship authorization, no Blocker on the head, and a comment that
+  records the skip and its reason.
 - **A seat worker runs only the review calls its machine has memory for.** The
   worker that uses a relay takes one call for each 2 GiB of memory, and the
   others wait in the queue. Set `KORY_SOURCE_WORKER_REVIEW_LIMIT` to choose the
@@ -66,16 +83,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **A decision search no longer reacts to words the reader may not see.** A
   person's words that a bot's record quotes or copies could move another
-  reader's results, add one, or make a page claim there were more. The words of
-  the "[their exact words are hidden]" marker matched too. Results, order,
-  counts and paging now depend only on what that reader may read, in the MCP
-  searches and on the Decisions page. The first broad search after private
-  wording is saved, or after a restart, takes longer. A review's own searches
-  keep their matches and order. See `docs/decision-search.md`.
+  reader's results, add one, or make a page claim there were more. Results,
+  order, counts and paging now depend only on what that reader may read, in the
+  MCP searches and on the Decisions page. A reader's first broad search after
+  private wording is saved, or after a restart, takes longer. A review's own
+  searches keep their matches and order. See `docs/decision-search.md`.
 - **Review jobs and automatic reviews share one SQLite lock.** On SQLite the two
   stores wrote to the same connection under separate locks, so startup could fail
   with `cannot start a transaction within a transaction`. PostgreSQL and MySQL
   were not affected.
+- **A failed decision check no longer repeats the whole review.** When it is the
+  only required check of a gate review that did not finish, the retry keeps the
+  finished review and repeats only that check. The limits are unchanged: after
+  30 seconds, after 60 seconds, then the review is skipped as incomplete. A
+  posted 5/5 from another review no longer cancels a review that waits for this
+  retry. See `docs/review-pipeline.md`.
 - **The shared pull request waiter notices a push between two polls and a closed
   pull request.** `wait-for-pr-feedback.sh` now ends with `sha-changed` when the
   head differs from the last poll, and with `closed` when the pull request was
@@ -91,11 +113,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The shared skills say how to request a review.** Use the `request_review`
   tool or a comment that says only `@kory-source re-review`. They used to rely
   on a push for that. A push only to get a review is now ruled out.
+- **A cut-off title no longer shows part of a person's hidden words.** A bot's
+  title that is the start of its own text now hides whatever that text hides at
+  the same place: half a word, a few whole words, or the start of a quotation.
+  A stored plain title follows the same rule. Search does not match them. See `docs/decision-wording.md`.
 - **A decision whose words are all hidden shows neutral text.** Its plain title
   and plain summary were only the hidden marker, and its wording was reported as
   visible. They now show the usual placeholders, also for a title that is just
   the cut-off start of a hidden text, and `wording.visible` is false. A search
   never matches placeholder words. See `docs/decision-wording.md`.
+- **Decision search no longer matches the words of the hidden-words notice**, so
+  a search cannot confirm a word in another person's hidden text through that
+  notice.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.
@@ -115,6 +144,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are judged once. A new `reasons` list names everything that left a check
   incomplete. `wording_unavailable`, `request_too_large`, `no_judge` and the
   `timeout_seconds` field are gone.
+- **Decision searches with common words answer sooner.** When a query's words
+  matched most of the decisions, the search read every match's row, and
+  hid people's words in up to 200 records to return five. It now counts
+  matches in the word index alone and starts with a small batch. The
+  results, their order and paging are unchanged. On PostgreSQL 16 with 76,169
+  synthetic decisions that all match, 13- and 16-word searches reached the
+  three-second statement limit before. With Jev off and 7% of the decisions'
+  wording hidden from the reader, they now take under 1.5 seconds on a machine
+  that is not overloaded. With about half hidden they can still pass two
+  seconds. With Jev on, a search also waits for Jev and reads a second time.
 - **A review that loses its kept model session twice now finishes.** When more
   reviews were live than the relay keeps sessions for, a review could lose its
   session, reopen it once, and lose it again. It then failed, and its decision
@@ -339,6 +378,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every link or section it left unread. Reviews print stale or unavailable
   rules and coverage gaps. Budgets: `MIRA_REPOSITORY_RULE_CHARS` and
   `MIRA_REPOSITORY_RULE_LINK_CHARS`. See `docs/repository-rules.md`.
+
+- **The dashboard can sign in through Google Identity-Aware Proxy.** With
+  `AUTH_PROVIDER=iap` and `AUTH_IAP_AUDIENCE`, Kory Source verifies IAP's
+  signed assertion on every dashboard API request (ES256, Google's rotating
+  IAP keys, the exact audience) and shows no sign-in page of its own. Only
+  Google accounts are accepted, and an account that already signed in with
+  Google keeps its dashboard user. `AUTH_ADMIN_EMAILS` still grants admin.
+  Session cookies and IAP's unsigned identity headers are never accepted in
+  place of the assertion. When IAP's session expires the page reloads once
+  through IAP; a failed write is not sent again. Writes that another site
+  makes the browser send are refused. A Google account keeps every address it
+  has signed in with. Deleting the dashboard user releases its addresses.
+  Sign out ends only this site's IAP session. Password stays the default, and
+  health checks, MCP, webhooks and API tokens are unchanged. See
+  "Identity-Aware Proxy" in `docs/sign-in.md`.
 
 - **Every request writes a route timing line.** The server prints one JSON
   line to stdout per HTTP request (`event` `route_timing`, with `route` as the

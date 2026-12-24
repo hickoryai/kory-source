@@ -200,7 +200,7 @@ def _search_words_readable(viewer: _wording.Viewer | None) -> tuple[str, list[st
     The same rule as the word predicate of ``Registry._search_where``.
     """
     if viewer is None:
-        return "1 = 1", []
+        return _search_words.EVERYTHING, []
     mine = sorted(viewer.identities)
     typist = f"typed_by IN ({', '.join('?' for _ in mine)})" if mine else "1 = 0"
     return (
@@ -4876,9 +4876,8 @@ class Registry:
         that person, so a search never confirms someone else's exact words.
         Hidden words change neither the matches nor their order.
 
-        ``for_judge`` is for a review's decision judge, which must not lose a
-        candidate: a match on the hidden marker stays, and the order counts
-        every word. The caller still hides the words before anyone reads them.
+        ``for_judge`` is for a review's decision judge: the order still counts
+        every word. The caller hides the words before anyone reads them.
         """
         built = self._search_where(
             query,
@@ -5129,6 +5128,8 @@ class Registry:
         """
         readable, readable_params = _search_words_readable(viewer)
         timer = _search_words.Timer()
+        total, stale = _search_words.scope_counts(self.db, where, params)
+        timer.mark("count")
         found = _search_words.candidates(
             self.db,
             terms,
@@ -5137,6 +5138,7 @@ class Registry:
             readable,
             readable_params,
             _search_rank.CANDIDATE_CAP,
+            stale=stale,
             recount=reader.recount if reader else None,
         )
         timer.mark("candidates")
@@ -5151,12 +5153,6 @@ class Registry:
             )
             for row in found
         ]
-        counted = self.db.execute(
-            f"SELECT COUNT(*) FROM registry_decisions WHERE {where}",  # noqa: S608
-            params,
-        )
-        timer.mark("count")
-        total = int(counted[0][0]) if counted else len(rows)
         ranked = _search_rank.rank(rows, terms, total)
         timer.mark("rank")
         timer.log(terms=len(terms), candidates=len(rows), ranked=len(ranked), total=total)
@@ -5256,9 +5252,7 @@ class Registry:
             fields = ["title", "summary", "body"] if shows_original else []
             fields += [k for k in ("plain_title", "plain_summary") if view[f"{k}_written"]]
             text = " ".join(str(view.get(k) or "") for k in fields)
-            if not for_judge:
-                text = text.replace(_wording.HIDDEN, " ")
-            text = text.lower()
+            text = text.replace(_wording.HIDDEN, " ").lower()
             hits = [w in text for w in words]
             if all(hits) if match == "all" else any(hits):
                 kept.append((sum(hits), row))

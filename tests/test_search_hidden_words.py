@@ -335,7 +335,3 @@ def test_a_reviews_judge_keeps_its_rows_and_order(make):
     # The prompt's search needs every word, so it finds none, as before.
     assert judged(reg, "gauge zeppelin") == (["Gauge B", "Gauge C", "Gauge A"], [])
     assert judged(reg, "gauge") == (["Gauge C", "Gauge B", "Gauge A"],) * 2
-    # A candidate found by the hidden marker's own words stays one.
-    quoted = make([("Rule", 'Pat: "the exact words are ours".')])
-    assert listed(quoted, "exact", OTHER)[0] == []
-    assert judged(quoted, "exact") == (["Rule"], ["Rule"])

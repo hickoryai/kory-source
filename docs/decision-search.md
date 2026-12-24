@@ -66,9 +66,12 @@ A word search ranks by relevance:
 The word index (`registry_search_words`) holds each decision's words once,
 with where each appears: title, summary or body, plain title, plain summary.
 A stem's matches are a range read on that index, not a scan of every
-decision's text. SQL lists the decisions in scope that match the most stems.
-The service counts each one again in the words this reader may read, keeps the
-best 1,000, and ranks them in Python from those words, the same way on SQLite, Postgres and MySQL. Cursors work
+decision's text. One read of the word index alone counts every match. That is
+exact for a decision that hides nothing from the reader, and at least the true
+count for any other. So the search walks the matches in that order, counts each
+one again in the words the reader may read, and stops when no later one can
+still be among the best 1,000. The service then ranks those in Python from
+their matching words, the same way on SQLite, Postgres and MySQL. Cursors work
 as before. If the ranked results change between pages, restart the search.
 
 Every write of a decision's text reindexes it in the same transaction. The
@@ -111,8 +114,8 @@ instance wrote them. So the first broad search after a person's wording is
 saved, or after a restart, is slower than the ones that follow.
 
 A review's own searches (its decision check and its prompt tool) are the
-exception. They keep every match and the order that counts all words, so the
-judge loses no candidate. The hidden words are still never in the answer.
+exception. They find the same matches, in the order that counts all words, so
+the judge loses no candidate. The hidden words are still never in the answer.
 
 ## Filters
 

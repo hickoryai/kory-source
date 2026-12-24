@@ -14,8 +14,10 @@ from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from mira.base_path import base_path_from_env
+from mira.dashboard import iap_auth
 from mira.dashboard.db import SESSION_DURATION, AppDatabase
 from mira.dashboard.google_auth import GoogleSettings, start_key_refresh
+from mira.dashboard.iap_auth import IapSettings
 
 logger = logging.getLogger(__name__)
 
@@ -102,11 +104,18 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
     google = GoogleSettings.load() if provider == "google" else None
     if google is not None:
         start_key_refresh()
+    iap = IapSettings.load() if provider == "iap" else None
 
     def require_password() -> None:
-        if provider == "google":
+        if provider in {"google", "iap"}:
             raise HTTPException(404)
         if provider != "password":
+            raise HTTPException(503, "Sign-in is unavailable")
+
+    def require_google() -> None:
+        if provider in {"password", "iap"}:
+            raise HTTPException(404)
+        if google is None:
             raise HTTPException(503, "Sign-in is unavailable")
 
     def issue_session(response: Response, user_id: int, *, secure: bool) -> None:
@@ -125,27 +134,20 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
         response.headers["Cache-Control"] = "no-store"
         result = {
             "provider": provider if provider in {"password", "google", "iap"} else "unavailable",
-            "configured": provider == "password" or google is not None,
+            "configured": provider == "password" or google is not None or iap is not None,
         }
         if google:
             result.update(google_client_id=google.client_id, google_login_url=google.login_url)
         return result
 
-    @router.post("/google/nonce")
+    @router.post("/google/nonce", dependencies=[Depends(require_google)])
     def google_nonce(response: Response) -> dict:
-        if provider == "password":
-            raise HTTPException(404)
-        if google is None:
-            raise HTTPException(503, "Sign-in is unavailable")
         response.headers["Cache-Control"] = "no-store"
         return {"nonce": db.issue_google_nonce(GOOGLE_NONCE_SECONDS)}
 
-    @router.post("/google")
+    @router.post("/google", dependencies=[Depends(require_google)])
     def google_login(body: GoogleLoginRequest, request: Request, response: Response) -> dict:
-        if provider == "password":
-            raise HTTPException(404)
-        if google is None:
-            raise HTTPException(503, "Sign-in is unavailable")
+        assert google is not None
         response.headers["Cache-Control"] = "no-store"
         token = request.cookies.get(SESSION_COOKIE, "")
         if token.startswith("google.") and db.validate_session(token):
@@ -202,7 +204,11 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
         token = request.cookies.get(SESSION_COOKIE)
         if token:
             db.delete_session(token)
-        response.delete_cookie(SESSION_COOKIE, path=base_path_from_env() or "/")
+        base_path = base_path_from_env()
+        response.delete_cookie(SESSION_COOKIE, path=base_path or "/")
+        if provider == "iap":
+            # Only IAP can end an IAP session; the browser follows this URL.
+            return {"ok": True, "redirect": base_path + iap_auth.LOGOUT_PATH}
         return {"ok": True}
 
     @router.get("/me", response_model=UserResponse)
@@ -308,6 +314,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
         self.db = db
         self.provider = _provider()
+        self.iap = IapSettings.load() if self.provider == "iap" else None
+        if self.iap is not None:
+            iap_auth.start_key_refresh()
 
     async def dispatch(self, request: Request, call_next):  # type: ignore[no-untyped-def]
         # Skip auth for public paths and OPTIONS (CORS preflight)
@@ -374,6 +383,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
             request.state.review_workstation = workstation
             return await call_next(request)
 
+        if self.provider == "iap":
+            return await self._dispatch_iap(request, call_next)
+
         token = request.cookies.get(SESSION_COOKIE)
         if not token:
             return JSONResponse(status_code=401, content={"error": "Not authenticated"})
@@ -387,5 +399,40 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if not user:
             return JSONResponse(status_code=401, content={"error": "Session expired"})
 
+        request.state.user = user
+        return await call_next(request)
+
+    async def _dispatch_iap(self, request: Request, call_next):  # type: ignore[no-untyped-def]
+        """Authenticate a dashboard request by its IAP assertion alone.
+
+        Session cookies and IAP's unsigned identity headers are ignored, so a
+        request that bypasses IAP, or one from a password or Google session,
+        is refused.
+        """
+        if self.iap is None:
+            return JSONResponse(status_code=503, content={"error": "Sign-in is unavailable"})
+        assertion = request.headers.get(iap_auth.ASSERTION_HEADER, "")
+        if not assertion:
+            return JSONResponse(status_code=401, content={"error": "Not authenticated"})
+        try:
+            subject, email, is_admin = self.iap.identity(assertion)
+        except jwt.PyJWKClientConnectionError:
+            return JSONResponse(status_code=503, content={"error": "Sign-in is unavailable"})
+        except (jwt.PyJWTError, ValueError, KeyError, TypeError):
+            return JSONResponse(status_code=401, content={"error": "Invalid IAP assertion"})
+        # IAP signs any request that carries its cookie, including one another
+        # site started. Another site cannot send this header without a CORS
+        # preflight, and the dashboard sends it on every request.
+        if (
+            request.method not in ("GET", "HEAD")
+            and request.headers.get("x-requested-with") != "XMLHttpRequest"
+        ):
+            return JSONResponse(status_code=403, content={"error": "Cross-site request refused"})
+        user = self.db.iap_user(subject, email, is_admin)
+        if user is None:
+            return JSONResponse(
+                status_code=403,
+                content={"error": "This email belongs to a different Google account"},
+            )
         request.state.user = user
         return await call_next(request)

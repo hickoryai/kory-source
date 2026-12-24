@@ -9,7 +9,9 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { leaveForIapSignOut } from "@/lib/api/http"
 import { useAuth } from "@/lib/auth"
+import { withBase } from "@/lib/base-path"
 import {
   consumeSharedCredential,
   loadGoogleIdentity,
@@ -17,22 +19,12 @@ import {
   sharedGoogleLoginUrl,
 } from "@/lib/google-login"
 import { useDocumentTitle } from "@/lib/hooks"
-import { withBase } from "@/lib/base-path"
-import { API_BASE } from "@/lib/api/http"
-
-type LoginConfig = {
-  provider: "password" | "google" | "iap" | "unavailable"
-  configured: boolean
-  google_client_id?: string
-  google_login_url?: string
-}
 
 export function LoginPage() {
   useDocumentTitle("Sign in")
-  const { user, loading, login, loginWithGoogle } = useAuth()
+  const { user, loading, config, login, loginWithGoogle } = useAuth()
   const pendingCredential = useRef<ReturnType<typeof consumeSharedCredential> | null>(null)
   const resumed = useRef(false)
-  const [config, setConfig] = useState<LoginConfig>()
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
   const [error, setError] = useState<string | null>(null)
@@ -66,22 +58,6 @@ export function LoginPage() {
       setError("Start Google sign-in again from this page.")
     }
   }, [config, loading, submitGoogle, user])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    fetch(`${API_BASE}/api/auth/config`, { signal: controller.signal })
-      .then((res) => {
-        if (!res.ok) throw new Error("Sign-in configuration unavailable")
-        return res.json()
-      })
-      .then(setConfig)
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setConfig({ provider: "unavailable", configured: false })
-        }
-      })
-    return () => controller.abort()
-  }, [])
 
   if (user) {
     return <Navigate to="/" replace />
@@ -131,6 +107,19 @@ export function LoginPage() {
             <p role="alert" className="text-center text-sm text-destructive">
               Sign-in is unavailable. Contact your administrator.
             </p>
+          ) : config.provider === "iap" ? (
+            // Identity-Aware Proxy signs people in before they reach this
+            // page, so there is no second sign-in here. Reaching it means the
+            // proxy's sign-in did not arrive or its account was refused. IAP's
+            // sign-out lets the person choose an account again.
+            <div className="space-y-4 text-center">
+              <p role="alert" className="text-sm text-muted-foreground">
+                Your Google sign-in could not be confirmed.
+              </p>
+              <Button className="w-full" onClick={() => leaveForIapSignOut()}>
+                Try again
+              </Button>
+            </div>
           ) : config.provider === "google" ? (
             <div className="space-y-4">
               {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
