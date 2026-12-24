@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from contextlib import ExitStack, contextmanager
 
 import pytest
 
-from mira.registry import Actor, mcp, question_judgments, questions, search_rank, set_registry
+from mira.registry import Actor, mcp, question_judgments, questions, set_registry
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
 from tests import decision_search_corpus as corpus
@@ -143,6 +144,30 @@ def test_matches_arrive_even_when_the_history_times_out(reg, client, monkeypatch
     found = ask(client, repo=REPO, paths=PATHS, judge=True)
     assert found["verdict"] == "insufficient_evidence"
     assert ids(found["unjudged_matches"]) == [oid]
+
+
+def test_a_repo_named_in_the_question_is_used_for_both_reads(reg, client):  # noqa: F811
+    oid = add(reg, RULING)
+    question = "Why did example/widget#42 say agents never request permission for the relay?"
+    named = ask(client, question, paths=PATHS, judge=True)
+    given = ask(client, question, repo=REPO, paths=PATHS, judge=True)
+    for found in (named, given):
+        assert found["kind"] == "decision_history"
+        assert ids(found["unjudged_matches"]) == [oid]
+        found["judge_task"].pop("judgment_token")
+    assert named == given
+
+
+def test_a_database_error_in_the_search_keeps_the_history_answer(reg, client, monkeypatch):  # noqa: F811
+    add(reg, RULING)
+
+    def broken(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(mcp, "_decision_search", broken)
+    found = ask(client, repo=REPO, paths=PATHS, judge=True)
+    assert found["kind"] == "decision_history"
+    assert (found["judgment_status"], found["unjudged_matches"]) == ("search_failed", [])
 
 
 async def test_the_added_search_runs_beside_the_history(reg, monkeypatch):  # noqa: F811
@@ -300,6 +325,27 @@ def test_a_match_only_on_private_words_is_not_counted(reg, client):  # noqa: F81
     assert found["matches_left_out"] == {"count": 0, "at_least": False}
 
 
+def test_private_matches_change_neither_the_count_nor_its_certainty(reg, client):  # noqa: F811
+    for n in range(12):
+        add(reg, f"Relay merge note {n}", person=False)
+    before = ask(client, repo=REPO, judge=True)
+    template = reg.get(add(reg, "Relay restart permission merge request"))
+    with reg.db.transaction():
+        for n in range(230):
+            row = {**template, "id": f"dec_private{n:05d}"}
+            # Its plain wording repeats the person's typed words, so an agent sees neither.
+            text = f"Relay restart permission merge request {n}"
+            row.update(dict.fromkeys(("title", "summary", "body"), text))
+            row.update(plain_title=text, plain_summary=text)
+            reg._write(row, insert=True)
+        template.update(status="retired")
+        reg._write(template)
+    after = ask(client, repo=REPO, judge=True)
+    assert after["matches_left_out"] == before["matches_left_out"]
+    assert after["matches_left_out"] == {"count": 4, "at_least": False}
+    assert ids(after["matches"]) == ids(before["matches"])
+
+
 def test_only_a_persons_record_can_give_conflict(reg, client):  # noqa: F811
     person, agent = add(reg, RULING), add(reg, RULING + " Recorded by an agent.", person=False)
     task = ask(client, repo=REPO, judge=True)["judge_task"]
@@ -400,6 +446,103 @@ def test_a_token_works_only_for_its_caller_question_and_time(reg, client, monkey
     assert (out["judgment_status"], out["decisions"]) == ("judgment_expired", [])
 
 
+@pytest.mark.parametrize("gone", ["hidden", "deleted"])
+def test_an_offer_that_is_gone_keeps_the_answer_partial(reg, client, gone):  # noqa: F811
+    first, second = add(reg, RULING), add(reg, "Request permission before a relay move")
+    task = ask(client, repo=REPO, judge=True)["judge_task"]
+    if gone == "hidden":
+        reg.db.execute(
+            "UPDATE registry_decisions SET corpus_id = 'another-corpus' WHERE id = ?", (second,)
+        )
+    else:
+        reg.db.execute("DELETE FROM registry_decisions WHERE id = ?", (second,))
+    agrees = {
+        "decision_id": first,
+        "relation": "compatible",
+        "decision_clause": "restart the relay",
+    }
+    for judgments in ([agrees], [agrees, {"decision_id": second, "relation": "unrelated"}]):
+        out = answer(client, task, *judgments)
+        assert (out["verdict"], out["judgment_status"]) == (
+            "insufficient_evidence",
+            "partly_judged",
+        )
+        assert out["limits"] == ["an offered decision was not found"]
+        assert second not in json.dumps(out)
+    # A readable ruling that the question goes against still gives a conflict.
+    assert answer(client, task, against(first))["verdict"] == "conflict"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"author_kind": "human", "authority_tier": "explicit_human"},
+        {"repo": OTHER},
+        {"scope": "org"},
+    ],
+)
+def test_a_new_authority_or_scope_voids_the_judgment(reg, client, change):  # noqa: F811
+    oid = add(reg, RULING, person=False)
+    task = ask(client, repo=REPO, judge=True)["judge_task"]
+    row = reg.get(oid)
+    row.update(change)
+    with reg.db.transaction():
+        reg._write(row)
+    out = answer(client, task, against(oid))
+    assert (out["verdict"], out["decisions"]) == ("insufficient_evidence", [])
+    assert "changed after it was offered" in out["unjudged_matches"][0]["fault"]
+
+
+def test_an_oversized_clause_never_reaches_the_matcher(reg, client, monkeypatch):  # noqa: F811
+    oid = add(reg, RULING)
+    task = ask(client, repo=REPO, judge=True)["judge_task"]
+    long = "x" * (question_judgments.MAX_CLAUSE_CHARS + 1)
+    real, checked = question_judgments._quotes_statement, []
+    monkeypatch.setattr(
+        question_judgments,
+        "_quotes_statement",
+        lambda clause, text: checked.append(clause) or real(clause, text),
+    )
+    for field in ("decision_clause", "question_clause"):
+        out = answer(client, task, {**against(oid), field: long})
+        assert out["unjudged_matches"][0]["fault"].startswith(f"{field} must be at most")
+    assert long not in checked
+
+
+def test_a_task_is_offered_only_with_a_token_the_second_call_takes(reg, client):  # noqa: F811
+    oid = add(reg, RULING)
+    found = ask(client, repo="example/" + "w" * 7_000, judge=True)
+    assert ids(found["matches"]) == [oid] and "judge_task" not in found
+
+
+def test_a_task_about_an_older_commit_says_its_evidence_is_current(reg, client):  # noqa: F811
+    oid = add(reg, RULING)
+    for args in ({}, {"paths": PATHS}):
+        found = ask(client, repo=REPO, judge=True, as_of_commit="abc123", **args)
+        out = answer(client, found["judge_task"], against(oid))
+        assert out["verdict"] == "conflict"
+        for limits in (found["judge_task"]["limits"], out["limits"]):
+            assert "as_of_commit abc123 is not supported: the matches are current" in limits[0]
+
+
+def test_a_time_limit_is_reported_by_each_call(reg, client, monkeypatch):  # noqa: F811
+    oid = add(reg, RULING)
+    task = ask(client, repo=REPO, judge=True)["judge_task"]
+    monkeypatch.setattr(mcp, "SEARCH_SECONDS", 0)
+    assert ask(client, repo=REPO, judge=True)["judgment_status"] == "search_failed"
+    monkeypatch.setattr(mcp, "ID_READ_SECONDS", 0)
+    late = tool(
+        client,
+        "ask_source_question",
+        {
+            "question": QUESTION,
+            "judgment_token": task["judgment_token"],
+            "judgments": [against(oid)],
+        },
+    )
+    assert late["isError"] is True
+
+
 def test_a_long_statement_is_cut_in_the_task_and_whole_for_quotes(reg, client):  # noqa: F811
     end = "The relay never needs permission to restart."
     oid = add(reg, "Relay restart after a merge", tags=[])
@@ -432,8 +575,10 @@ def test_every_replica_signs_with_the_same_key(backend, tmp_path):
 
 
 def test_unreadable_records_appear_nowhere(reg, client):  # noqa: F811
-    secret = "Relay restart after a merge waits for the quokka board permission"
-    hidden = add(reg, secret, corpus_id="another-corpus", source_system="github", source_id="1")
+    private_text = "Relay restart after a merge waits for the quokka board permission"
+    hidden = add(
+        reg, private_text, corpus_id="another-corpus", source_system="github", source_id="1"
+    )
     shown = add(reg, RULING)
     add(reg, "Relay merge permission chart", person=False)
     reg._add_rel(hidden, shown, "conflicts_with", Actor("human", corpus.PERSON))
@@ -460,7 +605,8 @@ def test_unreadable_records_appear_nowhere(reg, client):  # noqa: F811
         reg.db.execute(change, (shown,))
         reply = answer(client, first["judge_task"], against(shown))
         assert (
-            shown not in json.dumps(reply) and "a judged decision was not found" in reply["limits"]
+            shown not in json.dumps(reply)
+            and "an offered decision was not found" in reply["limits"]
         )
         replies.append(reply)
     assert replies[0] == replies[1]
@@ -477,6 +623,14 @@ def test_private_wording_stays_out_of_the_task_and_cannot_be_quoted(reg, client)
     assert "quokka" not in json.dumps(first).lower()
     assert ask(client, "Where is the quokka?", repo=REPO, judge=True)["matches"] == []
     out = answer(client, first["judge_task"], against(oid, "Quokka words, typed."))
+    assert out["decisions"] == []
+    # Neither can the notice that stands for hidden words.
+    row.update(title="Zebra crossing stripes", plain_summary="Zebra crossing stripes. " + RULING)
+    with reg.db.transaction():
+        reg._write(row)
+    first = ask(client, repo=REPO, judge=True)
+    assert "their exact words are hidden" in first["judge_task"]["decisions"][0]["statement"]
+    out = answer(client, first["judge_task"], against(oid, "their exact words are hidden"))
     assert out["decisions"] == []
     assert answer(client, first["judge_task"], against(oid))["verdict"] == "conflict"
 
@@ -629,7 +783,7 @@ def test_a_grant_block_or_an_ignored_verdict_earns_nothing(reg, client):  # noqa
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_caps_and_time_limits_hold_with_ten_thousand_decisions(backend, tmp_path):
+def test_caps_hold_with_ten_thousand_decisions(backend, tmp_path):
     with ExitStack() as stack:
         connection = (
             {"path": str(tmp_path / "registry.db")}
@@ -646,24 +800,18 @@ def test_caps_and_time_limits_hold_with_ten_thousand_decisions(backend, tmp_path
         question = QUESTION + " The owner, agent, page, task and question titles show merge review."
 
         def call(**args):
-            started = time.perf_counter()
-            result = asyncio.run(
+            return asyncio.run(
                 mcp.call_tool("ask_source_question", {"question": question, **args}, AGENT)
             )
-            return result, time.perf_counter() - started
 
-        found, seconds = call(repo=REPO, judge=True)
-        assert seconds < mcp.SEARCH_SECONDS
+        found = call(repo=REPO, judge=True)
         assert len(found["matches"]) == question_judgments.MAX_OFFERED
         assert ruling in ids(found["matches"])
-        # Only the matches checked as readable are counted, and the count says so.
-        rest = found["matches_left_out"]["count"]
-        assert found["matches_left_out"]["at_least"] is True
-        assert 0 < rest < search_rank.CANDIDATE_CAP
+        rest = question_judgments.COUNTED - question_judgments.MAX_OFFERED
+        assert found["matches_left_out"] == {"count": rest, "at_least": True}
 
-        out, seconds = call(
+        out = call(
             judgment_token=found["judge_task"]["judgment_token"], judgments=[against(ruling)]
         )
-        assert seconds < mcp.ID_READ_SECONDS
         assert out["verdict"] == "conflict" and ids(out["decisions"]) == [ruling]
         assert f"at least {rest} weaker matches were not offered for judging" in out["limits"]

@@ -741,10 +741,9 @@ class Registry:
         self.judge = judge
         self.anchor_lookup = anchor_lookup
         self.clock = clock
-        # The last decision search on this reader: the matches it checked as
-        # readable, and whether it ranked or left more than it checked.
+        # Matches of the last ``keep_rulings`` search that the viewer may read,
+        # counted up to ``question_judgments.COUNTED``.
         self.search_total = 0
-        self.search_capped = False
 
     # ── rows ──────────────────────────────────────────────────────────
 
@@ -5050,7 +5049,6 @@ class Registry:
             # Alternate with the word matches. The best word match stays first.
             mixed = [oid for pair in zip_longest(candidates, promoted) for oid in pair if oid]
             candidates = list(dict.fromkeys(mixed))
-        self.search_total = 0
         if keep_rulings and len(candidates) > limit:
             from mira.registry.question_judgments import keep_rulings as fair
 
@@ -5069,8 +5067,8 @@ class Registry:
         end = min(len(candidates), offset + (2 * batch_size if redact else limit))
         records: list[dict] = []
         next_offset = end if end < len(candidates) else None
-        for start in range(offset, end, batch_size):
-            ids = candidates[start : min(end, start + batch_size)]
+
+        def load(ids: list[str]) -> list[dict]:
             marks = ", ".join("?" for _ in ids)
             by_id = {
                 row["id"]: row
@@ -5086,16 +5084,30 @@ class Registry:
                 readable = self._readable_matches(lexical, query, "any", viewer, "decision")
                 allowed = set(promoted).union(r["id"] for r in readable)
                 rows = [r for r in rows if r["id"] in allowed]
-            # A match only on words the viewer may not read is not counted.
+            return rows
+
+        checked = offset
+        self.search_total = 0
+        for start in range(offset, end, batch_size):
+            ids = candidates[start : min(end, start + batch_size)]
+            rows = load(ids)
+            checked = start + len(ids)
             self.search_total += len(rows)
-            if start + len(ids) < len(candidates):
-                self.search_capped = True
             if len(records) + len(rows) > limit:
                 remaining = limit - len(records)
                 next_offset = start + ids.index(rows[remaining]["id"])
                 records.extend(rows[:remaining])
                 break
             records.extend(rows)
+        if keep_rulings:
+            from mira.registry.question_judgments import COUNTED
+
+            # A match only on words the viewer may not read is never counted, and
+            # neither ends the count nor shows in it.
+            while self.search_total < COUNTED and checked < len(candidates):
+                self.search_total += len(load(candidates[checked : checked + batch_size]))
+                checked += batch_size
+            self.search_total = min(self.search_total, COUNTED)
         has_more = next_offset is not None
         if grouped:
             return (
@@ -5149,7 +5161,6 @@ class Registry:
             self.db, terms, where, params, readable, readable_params, _search_rank.CANDIDATE_CAP
         )
         timer.mark("candidates")
-        self.search_capped = len(found) >= _search_rank.CANDIDATE_CAP
         rows = [
             _search_rank.Candidate(
                 id=row["id"],
@@ -5188,7 +5199,6 @@ class Registry:
             f"FROM registry_decisions WHERE {where} {order} LIMIT ?",  # noqa: S608
             [*params, _search_rank.CANDIDATE_CAP],
         )
-        self.search_capped = len(rows) >= _search_rank.CANDIDATE_CAP
         mine = set(viewer.identities) if viewer is not None else None
         candidates = []
         for row in rows:

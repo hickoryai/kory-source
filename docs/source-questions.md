@@ -97,8 +97,11 @@ service runs no model for it.
   and a `judge_task`.
 - With paths or symbols the search runs beside the file history. The history's
   answer is unchanged, and the hits are in `unjudged_matches`.
-- `matches_left_out` is `{count, at_least}`: the readable matches that were not
-  offered. `at_least` says that there may be more.
+- `matches_left_out` is `{count, at_least}`: the readable matches among the ranked
+  ones that were not offered. The count stops at 200 matches, offered ones
+  included, and `at_least` says that it did.
+- With `as_of_commit`, `judge_task.limits` and the cited answer say that the
+  matches are current records, not what held at that commit.
 - Without `judge`, a question with paths or symbols does no search. Without a
   repository there are matches but no task.
 
@@ -124,8 +127,9 @@ the quotes, not the reasoning.
 | `compatible` | The record applies and agrees. |
 
 `unrelated_matches` and `unjudged_matches` are never citations. A false quote,
-or a decision that changed since the offer, leaves that decision unjudged with a
-`fault`. The verdict is `compatible` only when a person's record agrees, no
+or a decision whose words, author or scope changed since the offer, leaves that
+decision unjudged with a `fault`. An offered decision that the caller can no
+longer read keeps the answer partial and is not named. The verdict is `compatible` only when a person's record agrees, no
 judged record differs, and nothing is left unjudged.
 
 | `judgment_status` | Means |
@@ -138,7 +142,8 @@ judged record differs, and nothing is left unjudged.
 
 No question, task or judgment is stored. The signing key is one random value in
 the dashboard's `settings` table, made on first use, so every replica accepts
-the same tokens. If it cannot be read, the reply has the matches and no task.
+the same tokens. If it cannot be read, or `repo` is too long for
+a token, the reply has the matches and no task.
 
 ## Check a ticket or plan
 

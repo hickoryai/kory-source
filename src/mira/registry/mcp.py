@@ -662,9 +662,8 @@ class _DecisionPage:
     grouped: bool = False
     replaced_by: dict[str, list[str]] = field(default_factory=dict)
     promoted: list[str] = field(default_factory=list)
-    # The matches checked as readable, and whether there may be more.
+    # Readable matches of a ``keep_rulings`` search (``Registry.search_total``).
     total: int = 0
-    capped: bool = False
 
     def cursor(self, offset: int) -> str:
         return _encode_cursor(offset, self.filters_hash, self.view, self.promoted)
@@ -863,10 +862,9 @@ async def _bounded_decision_search(
     token = ""
     picks: list[str] | None = None
     word_ids: list[str] | None = None
-    capped = False
 
     def read() -> _DecisionPage | jev.SearchPool:
-        nonlocal token, capped
+        nonlocal token
         if picks is None and args.get("query") and args.get("cursor") is None:
             token = jev.key()
         with reg.decision_search_reader(deadline) as reader:
@@ -880,12 +878,10 @@ async def _bounded_decision_search(
                 ranked=word_ids,
                 keep_rulings=keep_rulings,
             )
-            # The words are ranked on the first read only.
-            capped = capped or reader.search_capped
             if isinstance(page, jev.SearchPool):
                 return page
             assert isinstance(page, _DecisionPage)
-            page.total, page.capped = reader.search_total, capped
+            page.total = reader.search_total
             page.payload = present(reader.db, page.payload, viewer_for_actor(actor))
             if not page.full and not grouped:
                 ids = [
@@ -1371,16 +1367,20 @@ async def _ask_source_question(reg: Any, args: dict, actor: Actor, access: Any) 
     """Answer a source question, with its decision matches and judging where asked."""
     from mira.registry.questions import QuestionService
 
-    question = str(args.get("question") or "")
+    question = str(args.get("question") or "").strip()
     if args.get("judgment_token") is not None or args.get("judgments") is not None:
         QuestionService._require(access)
-        return await _judged_question(reg, args, question.strip(), actor, access)
+        return await _judged_question(reg, args, question, actor, access)
     judge = args.get("judge") is True
     service = QuestionService(
         reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
     )
-    repo = args.get("repo") or None
-    pr_number = int(args["pr_number"]) if args.get("pr_number") is not None else None
+    repo, pr_number = service.resolve(
+        question,
+        args.get("repo") or None,
+        int(args["pr_number"]) if args.get("pr_number") is not None else None,
+    )
+    as_of = str(args.get("as_of_commit") or "")
     paths, symbols = list(args.get("paths") or []), list(args.get("symbols") or [])
     ask = service.ask(
         question,
@@ -1389,13 +1389,13 @@ async def _ask_source_question(reg: Any, args: dict, actor: Actor, access: Any) 
         pr_number=pr_number,
         paths=paths,
         symbols=symbols,
-        as_of_commit=args.get("as_of_commit") or None,
+        as_of_commit=as_of or None,
     )
     history = service.reads_history(question, repo, pr_number, paths, symbols)
     if judge and history and access is not None and access.has_corpus:
         # Together, so the reply takes as long as the slower one, not both.
         answer, found = await asyncio.gather(
-            ask, _question_matches(reg, question, repo, actor, access, judge=True)
+            ask, _question_matches(reg, question, repo, actor, access, judge=True, as_of=as_of)
         )
         # Not ``matches``: a reader may take those ids for part of this answer.
         found["unjudged_matches"] = found.pop("matches", [])
@@ -1404,13 +1404,20 @@ async def _ask_source_question(reg: Any, args: dict, actor: Actor, access: Any) 
     if answer.get("kind") != "needs_context":
         return answer
     found = await _question_matches(
-        reg, question, repo, actor, access, judge=judge and repo is not None
+        reg, question, repo, actor, access, judge=judge and repo is not None, as_of=as_of
     )
     return {**answer, **found, "detail": compact_results.DETAIL_SHORT}
 
 
 async def _question_matches(
-    reg: Any, question: str, repo: str | None, actor: Actor, access: Any, *, judge: bool
+    reg: Any,
+    question: str,
+    repo: str | None,
+    actor: Actor,
+    access: Any,
+    *,
+    judge: bool,
+    as_of: str = "",
 ) -> dict:
     """The best readable decisions for a question's words, from any repository.
 
@@ -1441,7 +1448,10 @@ async def _question_matches(
             "matches": [question_judgments.match_row(row) for row in rows],
         }
         if judge:
-            left_out = {"count": max(0, page.total - len(rows)), "at_least": page.capped}
+            left_out = {
+                "count": max(0, page.total - len(rows)),
+                "at_least": page.total >= question_judgments.COUNTED,
+            }
             out["matches_left_out"] = left_out
             try:
                 key = await asyncio.to_thread(question_judgments.signing_key)
@@ -1449,11 +1459,11 @@ async def _question_matches(
                 # Another database holds the key. Its outage costs the task only.
                 logger.warning("source question judging task not offered", exc_info=True)
                 return out
-            out["judge_task"] = question_judgments.task(
-                key, actor, question.strip(), repo or "", rows, left_out
-            )
+            task = question_judgments.task(key, actor, question, repo or "", rows, left_out, as_of)
+            if task is not None:
+                out["judge_task"] = task
         return out
-    except (RegistryError, KeyError, ValueError):
+    except Exception:
         # The matches are an extra; the answer they join still stands.
         logger.warning("ask_source_question matches failed", exc_info=True)
         return {"judgment_status": question_judgments.SEARCH_FAILED}
@@ -1499,7 +1509,8 @@ async def _judged_question(reg: Any, args: dict, question: str, actor: Actor, ac
         busy="Decision reads are busy. Retry the read.",
         timeout=DecisionReadTimeout,
     )
-    return question_judgments.judged(payload, question, judgments, rows)
+    # Off the loop: the quotes are checked against whole statements.
+    return await asyncio.to_thread(question_judgments.judged, payload, question, judgments, rows)
 
 
 def _decision_page_reply(msg_id: Any, page: _DecisionPage, limit: int) -> dict:

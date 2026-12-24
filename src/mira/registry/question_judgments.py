@@ -34,11 +34,14 @@ logger = logging.getLogger(__name__)
 
 # Decisions offered in one task.
 MAX_OFFERED = 8
+# Readable matches counted before the count says "at least".
+COUNTED = 200
 TOKEN_SECONDS = 2 * 60 * 60
 MAX_TOKEN_CHARS = 8_000
 # Characters of one decision's statement in the task. Quotes are checked
 # against the whole statement.
 STATEMENT_CHARS = 4_000
+MAX_CLAUSE_CHARS = 2_000
 ORGANIZATION = "organization-wide"
 
 UNJUDGED = "unjudged"
@@ -141,7 +144,15 @@ def statement(row: dict) -> str:
 
 
 def _version(row: dict) -> str:
-    return hashlib.sha256(statement(row).encode()).hexdigest()[:16]
+    """Changes with anything a judgment rests on: the words, whose they are, and where they apply."""
+    seen = [
+        statement(row),
+        is_person_record(row),
+        compact_results.who(row)["kind"],
+        record_repo(row),
+        row.get("repo_platform") or "",
+    ]
+    return hashlib.sha256(json.dumps(seen).encode()).hexdigest()[:16]
 
 
 def _question_hash(question: str) -> str:
@@ -171,6 +182,7 @@ def issue_token(
     offered: dict[str, str],
     left_out: dict[str, Any],
     now: float,
+    as_of: str = "",
 ) -> str:
     payload = {
         "who": [actor.kind, actor.sub],
@@ -178,6 +190,7 @@ def issue_token(
         "repo": repo,
         "offered": offered,
         "left_out": left_out,
+        "as_of": as_of,
         "exp": int(now + TOKEN_SECONDS),
     }
     body = base64.urlsafe_b64encode(json.dumps(payload, sort_keys=True).encode()).decode()
@@ -202,10 +215,33 @@ def read_token(key: bytes, token: Any, actor: Actor, question: str, now: float) 
     return payload
 
 
+def current_only(as_of: str) -> list[str]:
+    """The limit on a question about an older commit: the matches are today's records."""
+    if not as_of:
+        return []
+    return [
+        f"as_of_commit {as_of[:12]} is not supported: the matches are current records, "
+        "not what held at that commit"
+    ]
+
+
 def task(
-    key: bytes, actor: Actor, question: str, repo: str, rows: list[dict], left_out: dict[str, Any]
-) -> dict:
-    """The one judging task for ``rows``, already presented to ``actor``."""
+    key: bytes,
+    actor: Actor,
+    question: str,
+    repo: str,
+    rows: list[dict],
+    left_out: dict[str, Any],
+    as_of: str = "",
+) -> dict | None:
+    """The one judging task for ``rows``, already presented to ``actor``.
+
+    None when the caller's own long words would make a token the second call refuses.
+    """
+    offered = {row["id"]: _version(row) for row in rows}
+    token = issue_token(key, actor, question, repo, offered, left_out, time.time(), as_of)
+    if len(token) > MAX_TOKEN_CHARS:
+        return None
     decisions = []
     for row in rows:
         text = statement(row)
@@ -218,13 +254,13 @@ def task(
         if len(text) > STATEMENT_CHARS:
             item["cut"] = True
         decisions.append(item)
-    offered = {row["id"]: _version(row) for row in rows}
     logger.info("Source question judging task offered: decisions=%d", len(rows))
     return {
         "instructions": INSTRUCTIONS,
         "question": question,
         "decisions": decisions,
-        "judgment_token": issue_token(key, actor, question, repo, offered, left_out, time.time()),
+        "limits": current_only(as_of),
+        "judgment_token": token,
     }
 
 
@@ -247,6 +283,14 @@ def parse_judgments(raw: Any, offered: Iterable[str]) -> dict[str, dict]:
     return out
 
 
+def _clause_fault(clause: Any, source: str) -> str:
+    if not isinstance(clause, str) or not clause.strip():
+        return f"{source}_clause must quote the {source}"
+    if len(clause) > MAX_CLAUSE_CHARS:
+        return f"{source}_clause must be at most {MAX_CLAUSE_CHARS} characters"
+    return ""
+
+
 def _fault(judgment: dict, question: str, text: str) -> str:
     """Why a judgment does not count, or ``""``."""
     relation = judgment.get("relation")
@@ -255,17 +299,17 @@ def _fault(judgment: dict, question: str, text: str) -> str:
     if relation == "unrelated":
         return ""
     clause = judgment.get("decision_clause")
+    if fault := _clause_fault(clause, "decision"):
+        return fault
     # The marker for hidden words is ours, not the decision's.
-    if not isinstance(clause, str) or not clause.strip() or HIDDEN in clause:
-        return "decision_clause must quote the decision"
-    if not _quotes_statement(clause.strip(), text):
+    if not any(_quotes_statement(str(clause).strip(), part) for part in text.split(HIDDEN)):
         return "decision_clause is not in the decision"
     if relation == "compatible":
         return ""
     clause = judgment.get("question_clause")
-    if not isinstance(clause, str) or not clause.strip():
-        return "question_clause must quote the question"
-    if not _quotes_statement(clause.strip(), question):
+    if fault := _clause_fault(clause, "question"):
+        return fault
+    if not _quotes_statement(str(clause).strip(), question):
         return "question_clause is not in the question"
     return ""
 
@@ -287,12 +331,12 @@ def _cited(row: dict, judgment: dict) -> dict:
     return out
 
 
-def _verdict(decisions: list[dict], unjudged: list[dict]) -> str:
+def _verdict(decisions: list[dict], open_offers: int) -> str:
     """What the judged records settle. An agent's record settles nothing."""
     outcomes = {(d["judgment"], d["who"]["kind"]) for d in decisions}
     if any(outcome == "conflict" for outcome, _ in outcomes):
         return "conflict"
-    if unjudged or any(outcome == "differs_from_agent_record" for outcome, _ in outcomes):
+    if open_offers or any(outcome == "differs_from_agent_record" for outcome, _ in outcomes):
         return "insufficient_evidence"
     return "compatible" if ("compatible", "person") in outcomes else "insufficient_evidence"
 
@@ -309,7 +353,8 @@ def judged(payload: dict, question: str, judgments: dict[str, dict], rows: list[
     """The cited answer. ``rows`` are the offered decisions the caller can read now.
 
     A decision that changed or stopped holding since it was offered is unjudged,
-    whatever the caller said. One the caller can no longer read is not named.
+    whatever the caller said. One the caller can no longer read is not named, and
+    counts as unjudged too: nobody can say that it agrees.
     """
     decisions, unjudged, unrelated = [], [], []
     for row in own_repo_first(rows, payload["repo"]):
@@ -326,23 +371,24 @@ def judged(payload: dict, question: str, judgments: dict[str, dict], rows: list[
         else:
             decisions.append(_cited(row, judgment))
     counted = len(decisions) + len(unrelated)
-    status = (JUDGED if not unjudged else PARTLY_JUDGED) if counted else UNJUDGED
-    limits = left_out_limit(payload["left_out"])
-    readable = {row["id"] for row in rows}
-    # The same words for an id that never existed and one the caller may not read.
-    if any(oid not in readable for oid in judgments):
-        limits.append("a judged decision was not found")
+    gone = len(payload["offered"]) - len(rows)
+    open_offers = len(unjudged) + gone
+    status = (JUDGED if not open_offers else PARTLY_JUDGED) if counted else UNJUDGED
+    limits = [*current_only(payload["as_of"]), *left_out_limit(payload["left_out"])]
+    # The same words for a deleted decision and one the caller may not read.
+    if gone:
+        limits.append("an offered decision was not found")
     logger.info(
         "Source question judging task answered: status=%s judged=%d unjudged=%d",
         status,
         counted,
-        len(unjudged),
+        open_offers,
     )
     return {
         "kind": "decision_judgment",
         "question": question,
         "repo": payload["repo"],
-        "verdict": _verdict(decisions, unjudged),
+        "verdict": _verdict(decisions, open_offers),
         "judgment_status": status,
         "judged_by": "caller",
         "decisions": decisions,
