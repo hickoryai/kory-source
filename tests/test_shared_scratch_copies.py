@@ -199,6 +199,15 @@ URL = "https://git.example.com/acme/lib.git"
         "git -c core.worktree=/tmp/copy checkout HEAD -- .",
         "git --work-tree=/tmp/copy restore --staged --worktree src",
         "cd /tmp && git --git-dir=@ROOT/.git read-tree -mu HEAD",
+        "git --work-tree=/tmp/copy restore --staged -qW src",
+        "git --work-tree=/tmp/copy restore -SW src",
+        "git --work-tree=/tmp/copy restore --stag --work src",
+        "git --work-tree=/tmp/copy reset --har",
+        "git archive HEAD > build/a.tar && tar xf - -C /tmp/copy 3<build/a.tar 0<&3",
+        "git archive -o build/a.tar HEAD; gzip build/a.tar; tar xzf build/a.tar.gz -C /tmp/copy",
+        "tar -czf build/a.tar.gz src; gunzip build/a.tar.gz; tar xf build/a.tar -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; (cd /tmp/copy && tar x) < build/a.tar",
+        "git archive -o build/a.tar HEAD; bash -c 'tar x -C /tmp/copy' < build/a.tar",
     ],
 )
 def test_refuses_each_way_to_make_a_copy(box, command):
@@ -275,6 +284,12 @@ def test_the_refusal_names_the_approved_way(box):
         "tar -cf build/a.tar src && tar -tf build/a.tar && tar -xf build/a.tar -C build",
         "cd /tmp && git --git-dir=@ROOT/.git reset --soft HEAD",
         "cd /tmp && git --git-dir=@ROOT/.git restore --staged .",
+        "git --work-tree=/tmp/copy restore --staged -- --worktree",
+        "git archive -o build/a.tar HEAD && gzip -9 build/a.tar > /tmp/log.txt",
+        "tar -cf build/a.tar src; tar -cf build/a.tar build/out.js; tar xf build/a.tar -C /tmp/t",
+        "tar -cf build/a.tar src; curl -s https://example.com/t > build/a.tar"
+        " && tar xf build/a.tar -C /tmp/t",
+        "git archive -o build/a.tar HEAD; (cd build && tar x -C /tmp/tool) < a.tar",
         "git reset -q --hard && git restore src && git switch main",
         "git -C @LIB reset -q --hard && git -C @LIB/src checkout main",
         "tar -tf /tmp/source.tar src; tar -xf /tmp/tool.tar -C /tmp/tool",
@@ -417,6 +432,8 @@ def test_a_temporary_repository_of_a_test_stays_editable(box):
     _git(toy, "update-ref", "-d", "refs/remotes/origin/HEAD")
     for ref in (toy / ".git/refs/remotes/origin").glob("*"):
         ref.unlink()
+    with (toy / ".git/config").open("a") as config:
+        config.write(f'[submodule "fixture"]\n\turl = {URL}\n')
     assert box.edit(toy / "a.py") is None
 
 
@@ -475,6 +492,8 @@ def test_a_configured_work_tree_is_where_the_files_go(box):
     for command in ("git --git-dir=.git checkout HEAD -- .", "git checkout HEAD -- ."):
         assert "put a copy" in box.shell(command)
     _git(box.root, "config", "core.worktree", "../../../temp/copy")
+    assert "put a copy" in box.shell("git reset --hard")
+    _git(box.root, "config", "core.worktree", str(box.root.parent))
     assert "put a copy" in box.shell("git reset --hard")
     # That of a submodule names the folder it is in.
     _git(box.root, "config", "core.worktree", "..")

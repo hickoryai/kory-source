@@ -68,6 +68,12 @@ _FILTERS: dict[str, set[str]] = {
     **dict.fromkeys(("zstd", "unzstd"), _ZSTD),
     "pv": _PV,
 }
+_SUFFIXES = {
+    **dict.fromkeys(("gzip", "gunzip", "pigz", "unpigz"), ".gz"),
+    **dict.fromkeys(("bzip2", "bunzip2"), ".bz2"),
+    **dict.fromkeys(("xz", "unxz"), ".xz"),
+    **dict.fromkeys(("zstd", "unzstd"), ".zst"),
+}
 # A line of FETCH_HEAD ends in its source, after "branch 'main' of " or the like.
 _FETCHED = re.compile(r"^\w+\t[^\t\n]*\t(?:[a-z -]*'.*?' of )?(.+)$", re.M)
 _LARGEST = 1 << 20
@@ -132,10 +138,17 @@ def _read(folder: str, name: str) -> str | None:
 
 def _fills(verb: str, args: list[str]) -> bool:
     """Whether this git command writes files into the work tree, not only refs or the index."""
+    args = args[: args.index("--")] if "--" in args else args
+
+    def has(name: str, letter: str = "") -> bool:
+        """Git also takes the start of a long name, and short options in one word."""
+        short = re.compile(rf"-[^-s]*{letter}") if letter else None
+        return any(len(a) > 2 and name.startswith(a) or short and short.match(a) for a in args)
+
     if verb == "reset":
-        return bool({"--hard", "--merge", "--keep"} & set(args))
+        return has("--hard") or has("--merge") or has("--keep")
     if verb == "restore":
-        return not {"-S", "--staged"} & set(args) or bool({"-W", "--worktree"} & set(args))
+        return has("--worktree", "W") or not has("--staged", "S")
     if verb == "read-tree":
         return any(re.fullmatch(r"-[a-z]*u[a-z]*", a) for a in args)
     return verb in ("checkout", "switch")
@@ -226,7 +239,7 @@ class _Places:
         urls = _FETCHED.findall(fetched)
         # A clone has the branches of its remote. A bare one keeps them as its own.
         cloned = os.path.basename(git) != ".git" or refs.returncode or refs.stdout
-        for section in re.split(r"^\s*\[", config, flags=re.M):
+        for section in re.findall(r"^\s*\[remote\s[^\n]*(?:\n(?!\s*\[).*)*", config, re.M | re.I):
             follows = re.findall(r"^\s*fetch\s*=.*:(\S+)", section, re.M)
             # A clone of one tag or revision has a detached HEAD and follows no branches.
             single = not head.startswith("ref:") and all(
@@ -319,14 +332,15 @@ class _Reading:
 
     def step(self, step: Step) -> str | None:
         for mode, path, folder in step_operations(step):
-            if mode in ("write", "append") and (
-                copy := self.places.copy(self.places.full(path, folder))
-            ):
+            full = self.places.full(path, folder)
+            if mode in ("write", "append") and (copy := self.places.copy(full)):
                 return f"This command would change files in {copy}, a scratch copy of a repository."
+            if mode in ("write", "remove") and full:
+                self.archives.discard(full)  # Until this command writes one there.
         if not step.words:
             return None
         name, args = os.path.basename(step.words[0]), step.words[1:]
-        if step.input and step.source and self.archive(step.input, step.folder):
+        if step.input[0] and step.source and self.archive(*step.input):
             self.packed.add(step.source)
         if name == "git":
             return self.git(args, step)
@@ -341,7 +355,14 @@ class _Reading:
                 return self.pack(step, files) if piped else None
             into = _values(args, "-o") if name in ("zstd", "unzstd") else []
             reads = piped and (not plain or _STDIN & set(plain))
-            reads = reads or any(self.archive(p, step.folder) for p in plain)
+            held = [p for p in plain if self.archive(p, step.folder)]
+            out = any(re.match(r"-[a-z]*c|--(?:stdout|to-stdout)$", a) for a in args)
+            if held and name in _SUFFIXES and not out and not into:
+                # ``gzip a.tar`` makes a.tar.gz beside it, and ``gunzip`` the other way.
+                end = _SUFFIXES[name]
+                made = [p[: -len(end)] if p.endswith(end) else p + end for p in held]
+                return self.pack(step, [(p, step.folder) for p in made])
+            reads = reads or held
             return self.pack(step, [(p, step.folder) for p in into]) if reads else None
         if name in ("cp", "rsync"):
             return self.copied(name, args, step.folder)
@@ -403,7 +424,7 @@ class _Reading:
             own = self.places.full(".git", folder)
             other = repo != "." and self.places.full(repo, folder) != own
             into = tree or self.worktree(repo, folder, config)
-            if tree or other or into and not _within(os.path.realpath(folder), into):
+            if tree or other or into:
                 return self.put(into or ".", folder)
         if verb == "worktree" and args[:1] in (["add"], ["move"]):
             named = _operands(args[1:], {"-b", "-B", "--reason"})
@@ -428,17 +449,23 @@ class _Reading:
         return None
 
     def worktree(self, repo: str, folder: str, config: list[tuple[str, str]]) -> str:
-        """The folder that ``core.worktree`` names for a repository, or nothing."""
+        """The folder that ``core.worktree`` names, if it is not the repository's own."""
         if UNKNOWN in folder or UNKNOWN in repo:
             return ""
         at = ("-C", folder, *(("--git-dir", repo) if repo != "." else ()))
         set_here = [value for key, value in config if key.lower() == "core.worktree"]
         told = None if set_here else _ask(*at, "config", "--get", "core.worktree")
         named = set_here[-1] if set_here else told.stdout.strip("\n") if told else ""
-        if not named or os.path.isabs(named):
-            return os.path.realpath(named) if named else ""
-        git = _ask(*at, "rev-parse", "--absolute-git-dir")  # A relative one starts there.
-        return os.path.realpath(os.path.join(git.stdout.strip("\n"), named)) if git else ""
+        if not named:
+            return ""
+        where = ("rev-parse", "--absolute-git-dir")
+        git = _ask(*at, *where)
+        if git is None:
+            return UNKNOWN
+        # A relative one starts at the git folder. A submodule's own folder is named this way.
+        into = os.path.realpath(os.path.join(git.stdout.strip("\n"), named))
+        back = _ask("-C", into, *where) if os.path.exists(os.path.join(into, ".git")) else None
+        return "" if back and back.stdout == git.stdout else into
 
     def known(self, at: str, new: bool = False) -> str:
         """The top folder of a repository. Its settings are then in ``config``."""
@@ -528,6 +555,8 @@ class _Reading:
             holds = step.source in self.packed if piped else self.archive(tar.file, step.folder)
             unpacks = holds and "O" not in tar.letters
             return self.put(tar.folder, step.folder) if unpacks else None
+        if "c" in tar.letters and not piped:
+            self.archives.discard(self.places.full(tar.file, step.folder) or "")
         if "c" in tar.letters and any(
             self.places.holds_source(member, os.path.join(step.folder, at))
             for at, member in tar.members

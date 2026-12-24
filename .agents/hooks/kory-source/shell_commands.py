@@ -53,8 +53,9 @@ class Command:
         self.depth = 0  # How many such blocks the operator before it is in.
         self.source: object | None = None  # The pipe it reads, and the one it writes to.
         self.pipe: object | None = None
-        self.opened: set[str] = set()  # Its descriptors that read a file.
+        self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
         self.input = ""  # The file that its standard input reads, if any.
+        self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
 
 
@@ -98,7 +99,7 @@ class _Reader:
             if by.output and not command.output and command.pipe is None:
                 command.onto = command.onto or by
             if by.source and command.source is self.source:
-                command.source, command.input = by.source, by.input
+                command.source, command.input, command.fed = by.source, by.input, by
 
     def enter(self) -> tuple[int, ...]:
         self.groups += 1
@@ -257,10 +258,12 @@ class _Reader:
         target = self.word() if self.at < len(self.text) else ""
         opens = op in ("<", "<>", "<<", "<<-", "<<<") or op == "<&" and target in self.now.opened
         if opens:
-            self.now.opened.add(number or "0")
-        if opens and number in ("", "0"):
-            self.now.source = object()  # Its input is not the pipe before it.
-            self.now.input = target if op in ("<", "<>") else ""
+            files = self.now.opened
+            file = files[target] if op == "<&" else target if op in ("<", "<>") else ""
+            files[number or "0"] = file
+            if number in ("", "0"):
+                self.now.source = object()  # Its input is not the pipe before it.
+                self.now.input = file
         if op in ("<<", "<<-"):
             self.heredocs.append((target, self.now))
         elif op == "<<<":
@@ -535,7 +538,8 @@ class Step:
         self.words, self.folder = words, folder
         self.writes = command.writes
         self.output = [(path, folder) for path in command.output]  # Where its output goes.
-        self.source, self.pipe, self.input = command.source, command.pipe, command.input
+        self.source, self.pipe = command.source, command.pipe
+        self.input = (command.input, folder)  # The file it reads, empty if there is none.
 
 
 def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int = 0) -> list[Step]:
@@ -551,15 +555,18 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
         while group not in folders:
             group = group[:-1]
         folder = starts.get(id(command), folders[group])
-        if (onto := command.onto) and id(onto) not in starts:
-            near = onto.group
-            while near not in folders:
-                near = near[:-1]
-            starts[id(onto)] = folders[near]
+        for by in (command.onto, command.fed):
+            if by and id(by) not in starts:
+                near = by.group
+                while near not in folders:
+                    near = near[:-1]
+                starts[id(by)] = folders[near]
         words = _unwrap(command.words)
         this = Step(words, command, folder)
         if command.onto and not command.output:
             this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
+        if command.fed:
+            this.input = (command.input, starts[id(command.fed)])
         found.append(this)
         name = os.path.basename(words[0]) if words else ""
         inner: list[Step] = []
@@ -575,7 +582,8 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
             inner = steps(script, folder, names, depth + 1)
         for step in inner:
-            step.source = step.source or this.source
+            if not step.source:
+                step.source, step.input = this.source, this.input
             if not step.pipe and not step.output:
                 step.pipe, step.output = this.pipe, this.output
         found += inner
