@@ -699,24 +699,31 @@ def test_the_gate_read_example_reports_only_the_pinned_head(shell, tmp_path):
     ):
         assert name in example
         example = example.replace(name, value)
-    # Each head read takes the next line of `heads`. An empty line is a failed read.
+    # Each head read takes the next line of `heads`: what it prints, then its exit status.
     stubs = """
 gh() {
   case "$1 $2" in
-    "pr view") sed -n 1p heads; sed 1d heads > rest; mv rest heads ;;
-    *) echo "[]" ;;
+    "pr view")
+      read -r sha status < heads; sed 1d heads > rest; mv rest heads
+      echo "$sha"; return "$status" ;;
+    *) echo "[]"; return "$(cat api)" ;;
   esac
 }
 python3() { echo "report $3"; }
 """
-    pinned, moved, stop = "a" * 40, "b" * 40, "No report: the head moved or a read failed."
-    for heads, said in (
-        ([pinned, pinned], f"report {pinned}"),
-        ([pinned, moved], stop),
-        ([pinned, ""], stop),
-        ([moved, moved], stop),
+    pinned, moved, failed = f"{'a' * 40} 0", f"{'b' * 40} 0", f"{'a' * 40} 1"
+    stop = "No report: the head moved or a read failed."
+    for heads, api, reported in (
+        ([pinned, pinned], 0, True),
+        ([pinned, moved], 0, False),
+        ([moved, moved], 0, False),
+        # A failed read does not count, even when it printed the pinned head.
+        ([failed, pinned], 0, False),
+        ([pinned, failed], 0, False),
+        ([pinned, pinned], 1, False),
     ):
         (tmp_path / "heads").write_text("\n".join(heads) + "\n")
+        (tmp_path / "api").write_text(f"{api}\n")
         done = subprocess.run(
             [shell, "-c", stubs + example],
             capture_output=True,
@@ -724,7 +731,15 @@ python3() { echo "report $3"; }
             cwd=tmp_path,
             env=_env(tmp_path),
         )
-        assert done.stdout.strip() == said, (heads, done.stderr)
+        said = (done.returncode, done.stdout.strip(), done.stderr.strip())
+        want = (0, f"report {'a' * 40}", "") if reported else (1, "", stop)
+        assert said == want, (heads, api)
+
+
+def test_a_push_after_a_complete_verdict_needs_a_new_verdict():
+    page = " ".join((SHIP / "references/kory-source-gate.md").read_text().split())
+    assert "that verdict no longer holds. Start the waiter again" in page
+    assert "take `head=` from its next `complete` verdict" in page
 
 
 def test_the_wait_examples_leave_the_waiver_out():

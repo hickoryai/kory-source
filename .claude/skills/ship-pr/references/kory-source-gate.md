@@ -113,18 +113,26 @@ separate comment or with the tool. Do not ask for another reviewer.
 
 ```bash
 SHA=<full sha>
-live() { gh pr view <n> --repo <owner/repo> --json headRefOid -q .headRefOid; }
-[ "$(live)" = "$SHA" ] &&
+same_head() {
+  LIVE=$(gh pr view <n> --repo <owner/repo> --json headRefOid -q .headRefOid) &&
+  [ "$LIVE" = "$SHA" ]
+}
+same_head &&
 gh api --paginate "repos/<owner/repo>/pulls/<n>/reviews" > reviews.json &&
 gh api --paginate "repos/<owner/repo>/pulls/<n>/comments" > comments.json &&
 gh api "repos/<owner/repo>/commits/$SHA" > commit.json &&
-[ "$(live)" = "$SHA" ] &&
+same_head &&
 python3 <support>/kory_head_review.py --report "$SHA" reviews.json comments.json commit.json ||
-echo "No report: the head moved or a read failed."
+{ echo "No report: the head moved or a read failed." >&2; false; }
 ```
 
 The head is compared before and after the reads, so the report is about the commit it names.
-When the head moved, pin the new one and start again. Request a review if it has none.
+Without a report the example fails. When a read failed, run it again. When the head moved,
+request a review if the new head has none, then:
+
+- **`SHA` came from a `complete` verdict:** that verdict no longer holds. Start the waiter
+  again and take `head=` from its next `complete` verdict.
+- **Otherwise:** pin the new full sha and start again.
 
 A failed `gh api` is an unreadable read, even when it wrote a first page. Pass
 `--incomplete` to look at what arrived. A Blocker there counts. Nothing there proves the
