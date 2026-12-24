@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -48,6 +49,7 @@ from mira.auto_review.config import (
     ENV_FLAG,
     ENV_SOURCE_URL,
     ENV_TOKEN,
+    MAX_ASSOCIATION_CHARS,
     flag_on,
     worker_host,
 )
@@ -152,15 +154,18 @@ class _Association:
             return "", "the file is missing"
         except OSError as exc:
             return "", f"the file cannot be read ({type(exc).__name__})"
-        except ValueError:
+        except (ValueError, RecursionError):
             return "", "the file is malformed"
         token = saved.get("token") if isinstance(saved, dict) else None
         expires_at = saved.get("expires_at") if isinstance(saved, dict) else None
         if (
             not isinstance(token, str)
+            or len(token) > MAX_ASSOCIATION_CHARS
             or not _ASSOCIATION_TOKEN.fullmatch(token)
             or not isinstance(expires_at, (int, float))
             or isinstance(expires_at, bool)
+            # JSON can spell these: NaN, and 1e999 for infinity.
+            or (isinstance(expires_at, float) and not math.isfinite(expires_at))
         ):
             return "", "the file is malformed"
         if not expires_at > time.time():

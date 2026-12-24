@@ -1267,6 +1267,12 @@ async def test_each_poll_names_the_workstation_with_the_newest_token(seat, caplo
     assert warnings(caplog) == []
 
 
+async def test_the_longest_token_the_service_reads_is_sent(seat, caplog):
+    longest = "x" * 255
+    assert set(named(await seat.run([lambda: seat.save(longest), nothing]))) == {longest}
+    assert warnings(caplog) == []
+
+
 @pytest.mark.parametrize(
     ("raw", "reason"),
     [
@@ -1283,7 +1289,10 @@ async def test_each_poll_names_the_workstation_with_the_newest_token(seat, caplo
         ('{"token": "box-token", "expires_at": "9e12"}', "malformed"),
         ('{"token": "box-token", "expires_at": true}', "malformed"),
         ('{"token": "box-token", "expires_at": 1}', "expired"),
-        ('{"token": "box-token", "expires_at": NaN}', "expired"),
+        ('{"token": "box-token", "expires_at": NaN}', "malformed"),
+        ('{"token": "box-token", "expires_at": 1e999}', "malformed"),
+        (json.dumps({"token": "box-token".ljust(256, "x"), "expires_at": 9e12}), "malformed"),
+        pytest.param("[" * 200_000, "malformed", id="nested-too-deep"),
     ],
 )
 async def test_a_file_it_cannot_use_never_stops_the_polls(seat, caplog, raw, reason):
