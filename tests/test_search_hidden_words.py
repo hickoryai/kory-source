@@ -1,0 +1,341 @@
+"""HAI-16480: words a reader may not see change nothing about their search.
+
+Each case builds the same registry twice. Only the words a bot's record quotes
+from a person differ, so any difference in what another reader's search answers
+is a leak. Every person and phrase here is synthetic.
+"""
+
+from __future__ import annotations
+
+import random
+from contextlib import ExitStack
+from types import SimpleNamespace
+
+import pytest
+
+from mira.registry import Actor, readable_words, search_rank, search_words, wording
+from mira.registry.db import RegistryDB
+from mira.registry.prompt import search_approved
+from mira.registry.review_decisions import _DecisionReads
+from mira.registry.service import Registry
+from mira.registry.wording import BOT_STEERING, HAND_TYPED, HIDDEN, NOBODY, Viewer
+from tests import registry_policy as rp
+from tests.server_db import BACKENDS, fresh_database
+
+REPO = "example/widget"
+TYPIST = "pat@example.com"
+READERS = {
+    "typist": Viewer(frozenset({TYPIST})),
+    "someone else": Viewer(frozenset({"sam@example.com"})),
+    "nobody": NOBODY,
+}
+OTHER = READERS["someone else"]
+AGENT = Actor("agent", "example-agent", model="example-model")
+# A person's words, and the words that stand in their place in the twin registry.
+SAID = "always keep the zeppelin lantern beside copper kettles"
+ELSE = "always keep the ordinary bucket beside garden fences"
+FILLER = [(f"Filler {i}", "Nothing to see.") for i in range(150)]
+
+
+@pytest.fixture(params=BACKENDS)
+def make(request, tmp_path):
+    """Build a registry from ``(title, body)`` bot records, newest last."""
+    with ExitStack() as stack:
+        stack.enter_context(rp.policy())
+
+        def build(rows, said=SAID, *, indexed=True) -> Registry:
+            number = build.count = getattr(build, "count", 0) + 1
+            where = (
+                {"path": str(tmp_path / f"{number}.db")}
+                if request.param == "sqlite"
+                else {"url": stack.enter_context(fresh_database(request.param))}
+            )
+            reg = Registry(RegistryDB(**where))
+            stack.callback(reg.db.close)
+            build.where = where
+            with reg.db.transaction():
+                add(reg, 0, "Kept", said, wording_source=HAND_TYPED, typed_by=TYPIST)
+                for i, (title, body) in enumerate(rows, 1):
+                    add(reg, i, title, body.replace("{said}", said))
+            if not indexed:
+                reg.db.execute(
+                    "DELETE FROM registry_split_state WHERE name = ?", (search_words.READY,)
+                )
+                search_words._ready_cache.clear()
+                assert not search_words.ready(reg.db)
+            return reg
+
+        yield build
+
+
+def add(reg: Registry, number: int, title: str, body: str, **fields) -> str:
+    row = reg._blank("decision", AGENT)
+    row.update(
+        {
+            "id": f"dec_{number:012x}",
+            "title": title,
+            "body": body,
+            "repo": REPO,
+            "wording_source": BOT_STEERING,
+            "created_at": 1000.0 + number,
+            **fields,
+        }
+    )
+    reg._write(row, insert=True)
+    return row["id"]
+
+
+def ranked(reg: Registry, query: str, viewer: Viewer, limit: int = 10) -> tuple:
+    page, next_offset, view, offsets, _ = reg.decision_search_page(
+        query,
+        concept=None,
+        repo=None,
+        path=None,
+        symbol=None,
+        statuses=["recorded"],
+        access=None,
+        viewer=viewer,
+        limit=limit,
+        offset=0,
+        expected_view=None,
+        grouped=False,
+        promoted=[],
+    )
+    return [r["title"] for r in page["items"]], page["has_more"], next_offset, view, offsets
+
+
+def listed(reg: Registry, query: str, viewer: Viewer, match: str = "any") -> tuple:
+    rows, more = reg.search_page(query, match=match, viewer=viewer)
+    return [r["title"] for r in rows], more, reg.search_count(query, match=match, viewer=viewer)
+
+
+CASES = {
+    "order": ("gauge zeppelin", [("Gauge A", "Plain."), ("Gauge B", 'Pat: "{said}".')]),
+    "order, unquoted copy": ("gauge zeppelin", [("Gauge A", "Plain."), ("Gauge B", "So {said}.")]),
+    "matches": (
+        "common zeppelin",
+        [*[(f"Common {i}", "Plain.") for i in range(20)], ("Common Q", 'Pat: "{said}".')],
+    ),
+    "count": ("zeppelin", [(f"Note {i}", 'Pat: "{said}".') for i in range(405)]),
+}
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "scan"])
+@pytest.mark.parametrize("case", CASES)
+def test_hidden_words_change_nothing_for_another_reader(make, case, indexed):
+    query, rows = CASES[case]
+    rows = [*rows, *FILLER]
+    said, other = make(rows, SAID, indexed=indexed), make(rows, ELSE, indexed=indexed)
+    for name in ("someone else", "nobody"):
+        viewer = READERS[name]
+        for search in (ranked, listed):
+            assert search(said, query, viewer) == search(other, query, viewer), name
+    # The person who typed them still finds them, in a copy that is not a quotation.
+    if case == "order, unquoted copy":
+        assert ranked(said, query, READERS["typist"])[0][0] == "Gauge B"
+        assert listed(said, query, READERS["typist"])[0][0] == "Gauge B"
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "scan"])
+def test_the_hidden_marker_is_not_searchable(make, indexed):
+    reg = make([("Release rule", 'Pat: "the exact words are ours".')], indexed=indexed)
+    for viewer in (OTHER, NOBODY):
+        for word in ("exact", "words", "hidden"):
+            assert ranked(reg, word, viewer)[0] == []
+            for match in ("all", "any"):
+                assert listed(reg, word, viewer, match) == ([], False, 0)
+
+
+def corpus(seed: int, size: int = 120) -> list[tuple[str, str]]:
+    rng = random.Random(seed)
+    vocabulary = [*SAID.split(), "gauge", "release", "audit", "review", "window", "ledger"]
+    rows = []
+    for _ in range(size):
+        body = " ".join(rng.choices(vocabulary, k=rng.randint(4, 14)))
+        body += rng.choice(["", "", " so {said}", ' Pat: "{said}"', "\n> {said}\n"])
+        rows.append((" ".join(rng.choices(vocabulary, k=3)), body))
+    return rows
+
+
+def expected(reg: Registry, terms: list[str], viewer: Viewer, cap: int, indexed: bool) -> list[str]:
+    """The ranking worked out from every record as this reader is shown it."""
+    rows = reg._select("status = 'recorded'", [], kind="decision")
+    found = []
+    for row, seen in zip(
+        rows, wording.present(reg.db, [dict(r) for r in rows], viewer), strict=True
+    ):
+        readable = seen["wording_source"] != HAND_TYPED or seen["wording"]["visible"]
+        title = seen["title"].replace(HIDDEN, " ") if readable else ""
+        text = f"{title} {seen['body'].replace(HIDDEN, ' ') if readable else ''}".lower()
+        words = search_rank.words(text)
+        hits = sum(any(w.startswith(t) for w in words) if indexed else t in text for t in terms)
+        if hits:
+            key = (-hits, -row["confidence"], -row["created_at"], row["id"])
+            found.append(
+                (
+                    key,
+                    search_rank.Candidate(
+                        row["id"], title, text, False, row["confidence"], row["created_at"]
+                    ),
+                )
+            )
+    found.sort(key=lambda f: f[0])
+    return search_rank.rank([c for _, c in found[:cap]], terms, len(rows))
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "scan"])
+@pytest.mark.parametrize("cap", [7, 40, 1000])
+def test_the_ranking_equals_one_made_from_what_the_reader_is_shown(make, monkeypatch, cap, indexed):
+    """Also when hidden words would have pushed records into the cut."""
+    monkeypatch.setattr(search_rank, "CANDIDATE_CAP", cap)
+    monkeypatch.setattr(search_words, "_CHUNK", 5)
+    reg = make(corpus(cap), indexed=indexed)
+    # Records the index does not hold yet are read from their text.
+    reg.db.execute(f"DELETE FROM {search_words.DOCS} WHERE object_id LIKE ?", ("%5",))
+    for viewer in READERS.values():
+        for query in ("zeppelin", "gauge zeppelin", "copper kettles release audit", "always keep"):
+            terms = search_rank.query_terms(query)
+            reader = readable_words.Reader(reg.db, viewer)
+            scope = {
+                "kind": "decision",
+                "kinds": None,
+                "concept": None,
+                "repo": None,
+                "path": None,
+                "symbol": None,
+                "statuses": ["recorded"],
+                "who": None,
+                "access": None,
+                "match": "any",
+                "viewer": viewer,
+            }
+            where, params, order, order_params, _ = reg._search_where(
+                "" if indexed else " ".join(terms), **scope
+            )
+            got = (
+                reg._indexed_ranked_ids(terms, where, params, viewer, reader)
+                if indexed
+                else reg._ranked_ids(
+                    terms, where, params, (order, order_params), scope, viewer, reader
+                )
+            )
+            assert got == expected(reg, terms, viewer, cap, indexed), query
+
+
+# ── the kept answers ─────────────────────────────────────────────────
+
+
+def kept(reg: Registry) -> dict:
+    return readable_words._KEPT[getattr(reg.db, "wording_cache_key", None) or reg.db]
+
+
+def test_one_readers_answer_is_never_given_to_another(make):
+    reg = make([("Gauge B", "So {said}.")])
+    typist = READERS["typist"]
+    for viewer, titles in [(typist, ["Gauge B", "Kept"]), (OTHER, []), (NOBODY, [])] * 2:
+        assert sorted(ranked(reg, "zeppelin", viewer)[0]) == titles
+    assert {key[0] for key in kept(reg)} == {v.identities for v in (typist, OTHER, NOBODY)}
+
+
+def test_kept_answers_hold_no_hidden_word(make):
+    reg = make([("Gauge B", "So {said}."), ("Gauge C", 'Pat: "{said}".'), ("Gauge D", "Zeppelin.")])
+    for viewer in (OTHER, NOBODY):
+        ranked(reg, "gauge zeppelin", viewer)
+    answers = [answer for _, answer in kept(reg).values()]
+    assert None in answers and len(set(answers)) > 1
+    assert not any(word in repr(answers) for word in ("zeppelin", "lantern", "kettles"))
+
+
+def test_kept_answers_are_bounded_and_reused(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(30)])
+    scrubs = []
+    scrub = wording.Redactor.searchable
+    monkeypatch.setattr(
+        wording.Redactor,
+        "searchable",
+        lambda self, info: scrubs.append(info.id) or scrub(self, info),
+    )
+    first = ranked(reg, "gauge", OTHER)
+    assert len(scrubs) == 30
+    # A full rebuild that finds the same private wording keeps every answer.
+    wording._install(reg.db, wording._full_build(reg.db))
+    assert ranked(reg, "gauge", OTHER) == first and len(scrubs) == 30
+    monkeypatch.setattr(readable_words, "KEPT", 10)
+    assert ranked(reg, "gauge", OTHER) == first
+    assert len(kept(reg)) == 10
+
+
+CHANGES = {
+    # A second person's record now holds the words, so they are private.
+    "private wording": lambda reg: add(
+        reg, 9000, "Typed", ELSE, wording_source=HAND_TYPED, typed_by="lee@example.com"
+    ),
+    # The bot's text now quotes them.
+    "the record": lambda reg: reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE title = ?",
+        (f'Pat: "{ELSE}".', "Gauge B"),
+    ),
+}
+
+
+@pytest.mark.parametrize("instance", ["same server", "another server"])
+@pytest.mark.parametrize("change", CHANGES)
+def test_a_change_is_noticed_by_the_next_search(make, change, instance):
+    reg = make([("Gauge B", f"So {ELSE}."), ("Gauge A", "Plain."), *FILLER])
+    assert ranked(reg, "bucket", OTHER)[0] == ["Gauge B"]
+    writer = reg
+    if instance == "another server":
+        writer = Registry(RegistryDB(**make.where))
+    try:
+        CHANGES[change](writer)
+    finally:
+        if writer is not reg:
+            writer.db.close()
+    assert ranked(reg, "bucket", OTHER)[0] == []
+
+
+def test_a_change_during_a_read_keeps_no_answer(make, monkeypatch):
+    reg = make([("Gauge B", "So {said}.")])
+    reader = readable_words.Reader(reg.db, OTHER)
+    scrub = wording.Redactor.searchable
+
+    def slow(self, info):
+        add(reg, 9000, "Typed", ELSE, wording_source=HAND_TYPED, typed_by="lee@example.com")
+        wording.hand_index(reg.db, OTHER)
+        monkeypatch.setattr(wording.Redactor, "searchable", scrub)
+        return scrub(self, info)
+
+    monkeypatch.setattr(wording.Redactor, "searchable", slow)
+    reader.words(["dec_000000000001"])
+    assert not kept(reg)
+
+
+# ── judges keep every candidate ──────────────────────────────────────
+
+
+def judged(reg: Registry, query: str) -> tuple[list[str], list[str]]:
+    """The titles each of a review's two searches returns, in order."""
+    meta = SimpleNamespace(owner="example", repo="widget", number=1, head_sha="0" * 40)
+    check = _DecisionReads(reg, SimpleNamespace(meta=meta))
+    items = check._search({"query": query})["items"]
+    rows: list[dict] = []
+    search = reg.search
+    reg.search = lambda *a, **k: rows.extend(search(*a, **k)) or rows
+    shown = search_approved(reg, REPO, {"query": query})
+    del reg.search
+    assert "zeppelin lantern" not in shown
+    return [r["title"] for r in items], [r["title"] for r in rows]
+
+
+def test_a_reviews_judge_keeps_its_rows_and_order(make):
+    """What both searches returned before readers' searches stopped counting hidden words."""
+    reg = make([("Gauge A", "Plain."), ("Gauge B", 'Pat: "{said}".'), ("Gauge C", "Plain too.")])
+    # Another reader's search does not lift Gauge B; the judge's still does.
+    assert listed(reg, "gauge zeppelin", OTHER)[0] == ["Gauge C", "Gauge B", "Gauge A"]
+    # The prompt's search needs every word, so it finds none, as before.
+    assert judged(reg, "gauge zeppelin") == (["Gauge B", "Gauge C", "Gauge A"], [])
+    assert judged(reg, "gauge") == (["Gauge C", "Gauge B", "Gauge A"],) * 2
+    # A candidate found by the hidden marker's own words stays one.
+    quoted = make([("Rule", 'Pat: "the exact words are ours".')])
+    assert listed(quoted, "exact", OTHER)[0] == []
+    assert judged(quoted, "exact") == (["Rule"], ["Rule"])

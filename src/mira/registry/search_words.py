@@ -33,8 +33,9 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from heapq import nsmallest
+from itertools import islice
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,10 @@ MAX_WORD = 48
 # The top of a stem's word range: higher than any word that starts with it.
 _TOP = "z" * MAX_WORD
 _WORD = re.compile(r"[a-z0-9]+")
+# Matches read at first for each one wanted, and how many more are checked at a
+# time once hiding words has moved some down.
+_READ_AHEAD = 2
+_CHUNK = 200
 # Decisions reindexed per statement batch, and index rows per INSERT.
 _BATCH = 100
 _ROWS_PER_INSERT = 400
@@ -229,6 +234,7 @@ def candidates(
     readable: str,
     readable_params: Sequence[Any],
     cap: int,
+    recount: Recount | None = None,
 ) -> list[dict]:
     """The best-matching decisions in scope, with the words that matched.
 
@@ -238,9 +244,90 @@ def candidates(
     may read come first, up to ``cap``. Each comes back as a dict with ``id``,
     ``words`` (readable words that match a stem), ``title_words`` (those in a
     title), ``person``, ``confidence`` and ``created_at``.
+
+    ``recount`` takes such rows and returns them with only the words the viewer
+    may read, for text in which someone else's words are hidden. The cut to
+    ``cap`` counts what it returns.
     """
     if not terms:
         return []
+
+    def read(rows: Sequence[Sequence[Any]]) -> list[dict]:
+        found = _details(db, {r[0]: r[1] for r in rows}, terms, readable, readable_params)
+        return recounted(found, terms, recount)
+
+    def top(limit: int) -> list[Sequence[Any]]:
+        return _top_matches(db, terms, where, params, readable, readable_params, limit)
+
+    best = best_matches(top, read, cap, exact=recount is None)
+    # The index and the fallback are disjoint and read in the same snapshot.
+    # Apply the candidate cap across both so stale postings cannot crowd out
+    # stronger current matches or influence the final rank.
+    dirty = _unindexed_matches(db, terms, where, params, readable, readable_params)
+    while batch := list(islice(dirty, cap)):
+        best = nsmallest(cap, (*best, *recounted(batch, terms, recount)), key=_candidate_order)
+    return best
+
+
+Recount = Callable[[list[dict]], list[dict]]
+
+
+def recounted(rows: list[dict], terms: Sequence[str], recount: Recount | None) -> list[dict]:
+    """``rows`` with only readable words, and how many stems those match. Drops the rest."""
+    if recount is None:
+        return rows
+    ranges = [word_range(term) for term in terms]
+    out = []
+    for row in recount(rows):
+        hits = sum(any(low <= word <= high for word in row["words"]) for low, high in ranges)
+        if hits:
+            out.append({**row, "hits": hits})
+    return out
+
+
+def best_matches(
+    top: Callable[[int], Sequence[Sequence[Any]]],
+    read: Callable[[Sequence[Sequence[Any]]], list[dict]],
+    cap: int,
+    *,
+    exact: bool,
+) -> list[dict]:
+    """The best ``cap`` rows, by how many stems match in text the viewer may read.
+
+    ``top(limit)`` returns ``(id, hits, confidence, created_at)`` best first.
+    Those counts may include hidden words, so they are never too low. ``read``
+    returns the rows with their true counts. Walk the matches in that order and
+    stop when no later one can still be among the best. ``exact`` says the
+    first counts are already true.
+    """
+    best: list[dict] = []
+    done, limit = 0, cap if exact else _READ_AHEAD * cap
+    while True:
+        rows = top(limit)
+        while done < len(rows):
+            if len(best) == cap and _candidate_order(best[-1]) <= _match_order(rows[done]):
+                return best
+            chunk = rows[done : done + (_CHUNK if done else cap)]
+            done += len(chunk)
+            best = nsmallest(cap, (*best, *read(chunk)), key=_candidate_order)
+        if exact or len(rows) < limit:
+            return best
+        limit *= 5
+
+
+def _match_order(row: Sequence[Any]) -> tuple:
+    return (-row[1], -float(row[2] or 0), -float(row[3] or 0), row[0])
+
+
+def _top_matches(
+    db: Any,
+    terms: Sequence[str],
+    where: str,
+    params: Sequence[Any],
+    readable: str,
+    readable_params: Sequence[Any],
+    limit: int,
+) -> list[Sequence[Any]]:
     branches: list[str] = []
     branch_params: list[Any] = []
     for i, term in enumerate(terms):
@@ -253,16 +340,26 @@ def candidates(
     union = " UNION ALL ".join(branches)
     # The readable test reads the joined decision row; an unreadable original
     # match counts only where the plain wording has the word too.
-    top = db.execute(
-        "SELECT m.object_id, COUNT(DISTINCT m.term) AS hits "
+    return db.execute(
+        "SELECT m.object_id, COUNT(DISTINCT m.term) AS hits, "
+        "MAX(registry_decisions.confidence), MAX(registry_decisions.created_at) "
         f"FROM ({union}) m JOIN registry_decisions ON registry_decisions.id = m.object_id "  # noqa: S608
         f"WHERE (m.plain > 0 OR (m.original > 0 AND ({readable}))) AND ({where}) "
         f"AND EXISTS ({_CURRENT_DOC}) "
         "GROUP BY m.object_id ORDER BY hits DESC, MAX(registry_decisions.confidence) DESC, "
         "MAX(registry_decisions.created_at) DESC, m.object_id LIMIT ?",
-        [*branch_params, *readable_params, *params, cap],
+        [*branch_params, *readable_params, *params, limit],
     )
-    hits = dict(top)
+
+
+def _details(
+    db: Any,
+    hits: dict[str, int],
+    terms: Sequence[str],
+    readable: str,
+    readable_params: Sequence[Any],
+) -> list[dict]:
+    """Each decision's tie-break fields and the words in it that match a stem."""
     ids = list(hits)
     found: dict[str, dict] = {}
     ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in terms)
@@ -299,15 +396,7 @@ def candidates(
                 row["words"].append(word)
             if original == 2 or plain == 2:
                 row["title_words"].append(word)
-    # The index and the fallback are disjoint and read in the same snapshot.
-    # Apply the candidate cap across both so stale postings cannot crowd out
-    # stronger current matches or influence the final rank.
-    dirty = _unindexed_matches(db, terms, where, params, readable, readable_params)
-    return nsmallest(
-        cap,
-        (*found.values(), *nsmallest(cap, dirty, key=_candidate_order)),
-        key=_candidate_order,
-    )
+    return list(found.values())
 
 
 def _candidate_order(row: dict) -> tuple:

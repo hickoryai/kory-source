@@ -586,7 +586,12 @@ class _DecisionReads:
         # Keep the review's existing search order. The cursor describes the same
         # ordered set that this page is sliced from, even if other writes occur.
         items, _ = self.registry.search_page(
-            **filters, statuses=None, access=self.access, match="any", viewer=NOBODY
+            **filters,
+            statuses=None,
+            access=self.access,
+            match="any",
+            viewer=NOBODY,
+            for_judge=True,
         )
         end = offset + _SEARCH_PAGE_SIZE
         has_more = end < len(items)

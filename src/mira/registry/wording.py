@@ -65,9 +65,12 @@ ANSWER_OPTION = "option"
 
 # One quotation, line breaks included, and one run of ``>`` lines are each one passage.
 _QUOTED = re.compile(r'"([^"]+?)"|“([^”]+?)”|(?<!\w)\x27([^\x27]+?)\x27(?!\w)|‘([^’]+?)’')
+_QUOTE_MARKS = "\"'“‘"
 _BLOCKQUOTE = re.compile(r"^[ \t]*>[^\n]*(?:\n[ \t]*>[^\n]*)*", re.M)
 _WORD = re.compile(r"\S+")
 _PUNCT = re.compile(r"[^\w]+")
+_INNER_PUNCT = re.compile(r"[^\w\s]+")
+_PLAIN_ID = re.compile(r"[A-Za-z0-9_-]+")
 _BATCH = 500
 
 
@@ -134,6 +137,15 @@ def _tokens(text: str) -> list[tuple[int, int, str]]:
         if norm:
             out.append((match.start(), match.end(), norm))
     return out
+
+
+def _norms(text: str) -> list[str]:
+    """The words ``_tokens`` finds, without their places. Many times faster."""
+    return _INNER_PUNCT.sub("", text.casefold()).split()
+
+
+def _runs_of(words: list[str], n: int) -> Iterator[tuple[str, ...]]:
+    return zip(*(words[i:] for i in range(n)), strict=False)
 
 
 Grams = dict[int, set[tuple[str, ...]]]
@@ -220,6 +232,18 @@ def _marks(n: int) -> str:
     return ", ".join("?" for _ in range(n))
 
 
+def _id_list(ids: list[str]) -> tuple[str, list[str]]:
+    """``ids`` for an ``IN`` list, and what to bind.
+
+    Record ids are inlined: hundreds of bound values take a server longer to
+    plan than the read itself. Only letters, digits, ``_`` and ``-`` are
+    inlined, so a literal cannot end early. Any other id binds the whole list.
+    """
+    if all(_PLAIN_ID.fullmatch(i) for i in ids):
+        return ", ".join(f"'{i}'" for i in ids), []
+    return _marks(len(ids)), ids
+
+
 def _chunks(values: list[str], size: int = _BATCH) -> Iterator[list[str]]:
     for start in range(0, len(values), size):
         yield values[start : start + size]
@@ -299,6 +323,9 @@ class _HandState:
     stamp: tuple = ()
     built: float = 0.0
     version: int = 0
+    # A digest of who holds which run. Equal marks mean equal private wording,
+    # also after a full rebuild.
+    mark: int = 0
     rows: dict[str, tuple[tuple, str, frozenset]] = field(default_factory=dict)
     runs: dict[tuple[str, ...], dict[str, int]] = field(default_factory=dict)
 
@@ -326,7 +353,10 @@ class _HandState:
 
     def _count(self, run: tuple[str, ...], who: str, step: int) -> None:
         held = dict(self.runs.get(run) or {})
-        left = held.get(who, 0) + step
+        before = held.get(who, 0)
+        left = before + step
+        if (before > 0) != (left > 0):
+            self.mark ^= hash((run, who))
         if left > 0:
             held[who] = left
         else:
@@ -345,12 +375,22 @@ class HandRuns:
     """
 
     def __init__(self, state: _HandState, viewer: Viewer) -> None:
+        self._state = state
         self._runs = state.runs
         self._viewer = viewer
+        self.mark = state.mark
 
     def __contains__(self, run: object) -> bool:
         held = self._runs.get(run)  # type: ignore[call-overload]
         return bool(held) and any(not self._viewer.typed(who) for who in held)
+
+    def current(self, mark: int) -> bool:
+        """Whether the index still holds exactly what it did at ``mark``."""
+        return self._state.mark == mark
+
+    def may_hide(self, words: list[str]) -> bool:
+        """False only when no run of ``words`` is anyone's private wording."""
+        return not self._runs.keys().isdisjoint(_runs_of(words, COPIED_RUN))
 
     def items(self) -> list[tuple[int, HandRuns]]:
         return [(COPIED_RUN, self)]
@@ -401,6 +441,8 @@ def _full_build(db: Any) -> _HandState:
         state.rows[row_id] = (sig, who, runs)
         for run in runs:
             counts = held.get(run)
+            if counts is None or who not in counts:
+                state.mark ^= hash((run, who))
             if counts is None:
                 held[run] = {who: 1}
             else:
@@ -745,15 +787,15 @@ class Store:
         approvals: list[tuple[str, str]] = []
         related: list[tuple[str, str]] = []
         for chunk in _chunks(ids):
-            m = _marks(len(chunk))
+            m, bound = _id_list(chunk)
             quotes += self.db.execute(
                 "SELECT object_id, evidence_id, quote, section FROM registry_decision_evidence "
                 f"WHERE object_id IN ({m})",
-                chunk,
+                bound,
             )
             for oid, raw in self.db.execute(
                 f"SELECT object_id, approval_evidence FROM registry_decision_versions WHERE object_id IN ({m})",
-                chunk,
+                bound,
             ):
                 try:
                     approvals += [(oid, e) for e in json.loads(raw or "[]") if isinstance(e, str)]
@@ -763,13 +805,13 @@ class Store:
                 "SELECT source_object_id, target_object_id, approving_evidence_id "
                 "FROM registry_relationship_evidence WHERE approving_evidence_id <> '' AND "
                 f"(source_object_id IN ({m}) OR target_object_id IN ({m}))",
-                [*chunk, *chunk],
+                [*bound, *bound],
             ):
                 approvals += [(src, eid), (dst, eid)]
             related += self.db.execute(
                 "SELECT source_id, target_id FROM registry_relationships "
                 f"WHERE source_id IN ({m}) OR target_id IN ({m})",
-                [*chunk, *chunk],
+                [*bound, *bound],
             )
         revs = self.revisions([q[1] for q in quotes] + [a[1] for a in approvals])
         for oid, eid, quote, section in quotes:
@@ -824,13 +866,13 @@ def _is_decision_id(value: Any, kind: Any = None) -> bool:
 class Redactor:
     """Present any registry payload to one viewer. Mutates and returns it."""
 
-    def __init__(self, db: Any, viewer: Viewer = NOBODY) -> None:
+    def __init__(self, db: Any, viewer: Viewer = NOBODY, *, index: HandRuns | None = None) -> None:
         self.store = Store(db)
         self.viewer = viewer
         self.infos: dict[str, _Info] = {}
         self.revs: dict[str, dict] = {}
         self.sections: dict[tuple[str, int, int], str] = {}
-        self._index: HandRuns | None = None
+        self._index = index
         self._scrubbed: dict[tuple[str, str], str] = {}
 
     @property
@@ -892,6 +934,61 @@ class Redactor:
                 self.sections[(eid, start, end)] = rows[0][0] or ""
         self._walk(payload, "")
         return payload
+
+    # ── searching what this viewer may read (``readable_words``) ──
+
+    def load(self, ids: Iterable[str]) -> dict[str, _Info]:
+        self.infos = self.store.infos(ids)
+        self._scrubbed = {}
+        self.store.hidden_texts(self.infos)
+        return self.infos
+
+    def fingerprint(self, info: _Info) -> int:
+        """Changes with anything of this record that decides what ``searchable`` returns."""
+        return hash(
+            (info.source, info.typed_by, info.plain_title, info.plain_summary)
+            + (*info.words, len(info.alternatives), *info.hidden)
+            + (info.title, info.summary, info.body)
+        )
+
+    def searchable(self, info: _Info) -> tuple[list[str], list[str]] | None:
+        """This record's titles and its other texts as the viewer may read them.
+
+        ``None`` when nothing is hidden in the texts they may read. A stand-in
+        is not the record's text and is left out.
+        """
+        original = info.wording_source != HAND_TYPED or self._own(info)
+        if not self._may_hide(info, original):
+            return None
+        titles, texts = [], []
+        if original:
+            titles.append(self._field(info, "title", info.title))
+            texts += [self._field(info, k, getattr(info, k)) for k in ("summary", "body")]
+        for (shown, is_written), place in (
+            (self._title(info), titles),
+            (self._summary(info), texts),
+        ):
+            if is_written:
+                place.append(shown)
+        return titles, texts
+
+    def _may_hide(self, info: _Info, original: bool) -> bool:
+        """A quick test, false only when ``scrub`` would leave every readable text whole."""
+        texts = [info.plain_title, info.plain_summary]
+        if original:
+            texts += [info.title, info.summary, info.body]
+        for text in texts:
+            if any(c in text for c in _QUOTE_MARKS) and _QUOTED.search(text):
+                return True
+            if ">" in text and _BLOCKQUOTE.search(text):
+                return True
+        words = _norms(" ".join(texts))
+        if self.index.may_hide(words):
+            return True
+        hidden = self._hidden(info) + ([] if original else info.words)
+        # Every copy that ``scrub`` hides is at least MIN_WORDS words long.
+        runs = set(_runs_of(words, MIN_WORDS)) if hidden else set()
+        return any(not runs.isdisjoint(_runs_of(_norms(t), MIN_WORDS)) for t in hidden)
 
     # The public view of one record: what anyone may read.
     def _info(self, object_id: str, row: Mapping[str, Any] | None = None) -> _Info:

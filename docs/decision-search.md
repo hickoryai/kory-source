@@ -66,9 +66,9 @@ A word search ranks by relevance:
 The word index (`registry_search_words`) holds each decision's words once,
 with where each appears: title, summary or body, plain title, plain summary.
 A stem's matches are a range read on that index, not a scan of every
-decision's text. SQL picks the 1,000 decisions in scope that match the most
-stems in text the reader may read. The service then ranks them in Python from
-their matching words, the same way on SQLite, Postgres and MySQL. Cursors work
+decision's text. SQL lists the decisions in scope that match the most stems.
+The service counts each one again in the words this reader may read, keeps the
+best 1,000, and ranks them in Python from those words, the same way on SQLite, Postgres and MySQL. Cursors work
 as before. If the ranked results change between pages, restart the search.
 
 Every write of a decision's text reindexes it in the same transaction. The
@@ -92,6 +92,27 @@ Postgres and MySQL statements have a three-second deadline. SQLite reads also
 interrupt statements when the request budget expires. A timed-out read keeps
 its slot until the reader exits so retries cannot build up behind a slow query.
 Their replies are built on their own threads, not the shared pool.
+
+### Words a reader may not see
+
+A bot's text can quote or copy a person's words, and other readers see
+`[their exact words are hidden]` there (see
+[decision-wording.md](decision-wording.md)). Those words never change another
+reader's matches, their order, the count or whether there are more pages. The
+marker's own words do not match either. The person who typed the words still
+finds copies of them.
+
+Most decisions hide nothing, and a quick test clears those. The rest go through
+the same hiding code as every answer. What it leaves is kept in memory for each
+reader and decision (`mira.registry.readable_words`): only words that reader may
+read, or a note that nothing is hidden. It is used again only while the record,
+its linked texts and all private wording are unchanged, whichever server
+instance wrote them. So the first broad search after a person's wording is
+saved, or after a restart, is slower than the ones that follow.
+
+A review's own searches (its decision check and its prompt tool) are the
+exception. They keep every match and the order that counts all words, so the
+judge loses no candidate. The hidden words are still never in the answer.
 
 ## Filters
 

@@ -64,6 +64,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A decision search no longer reacts to words the reader may not see.** A
+  person's words that a bot's record quotes or copies could move another
+  reader's results, add one, or make a page claim there were more. The words of
+  the "[their exact words are hidden]" marker matched too. Results, order,
+  counts and paging now depend only on what that reader may read, in the MCP
+  searches and on the Decisions page. The first broad search after private
+  wording is saved, or after a restart, takes longer. A review's own searches
+  keep their matches and order. See `docs/decision-search.md`.
 - **The shared pull request waiter notices a push between two polls and a closed
   pull request.** `wait-for-pr-feedback.sh` now ends with `sha-changed` when the
   head differs from the last poll, and with `closed` when the pull request was

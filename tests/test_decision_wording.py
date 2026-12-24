@@ -903,7 +903,7 @@ def test_search_counts_and_pages_only_what_the_reader_can_see(world):
     assert reg.search_count("stays fixed", viewer=other) == 1
 
 
-def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypatch):
+def test_decision_cursor_never_spends_a_page_on_hidden_matches(world, monkeypatch):
     reg = world["reg"]
     with reg.db.transaction():
         for index in range(405):
@@ -924,7 +924,7 @@ def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypa
             )
             reg._write(row, insert=True)
 
-    # One word, so every match qualifies and the hidden ones (newer) rank first.
+    # One word, so every match qualifies. The hidden ones are newer and far more.
     query = "harbor"
     viewer = Viewer(frozenset({OTHER}))
     expected, _ = reg.search_page(query, match="any", viewer=viewer)
@@ -941,22 +941,20 @@ def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypa
     _, client = _client(reg)
     arguments = {"query": query, "limit": 2}
     seen = []
-    for page_number, expected_count in enumerate((0, 2, 1)):
+    for page_number, expected_count in enumerate((2, 1)):
         selections.clear()
         result = _tool(client, _token(OTHER), "search_decisions", arguments)
         assert result["isError"] is False and not leaks(result)
         page = result["structuredContent"]
         assert len(page["items"]) == expected_count
         seen.extend(row["id"] for row in page["items"])
-        assert page["has_more"] is (page_number < 2)
+        assert page["has_more"] is (page_number < 1)
         assert bool(page["next_cursor"]) is page["has_more"]
         arguments["cursor"] = page["next_cursor"]
-        if page_number == 0:
-            assert [len(batch) for batch in selections] == [200, 200]
-            discarded = set().union(*selections)
-        else:
-            assert len(selections) == 1
-            assert not discarded.intersection(selections[0])
+        # Only the rows of this page are read: no hidden match fills or lengthens it.
+        assert [sorted(batch) for batch in selections] == [
+            sorted(row["id"] for row in page["items"])
+        ]
     assert seen == [row["id"] for row in expected]
 
 
