@@ -661,28 +661,42 @@ def test_auto_review_store_waits_for_an_open_job_write(tmp_path):
     """
     db = AppDatabase(url=str(tmp_path / "app.db"), admin_password="pw")
     jobs = ReviewJobStore(db)
-    started = threading.Event()
-    finished = threading.Event()
+    lock = db._sqlite_lock
+    first_attempt: list[bool] = []  # Did the opener get the lock at once?
+    attempted = threading.Event()
     errors: list[BaseException] = []
 
+    class ProbedLock:
+        def __enter__(self) -> None:
+            if threading.current_thread() is not opener:
+                lock.acquire()
+                return
+            acquired = lock.acquire(blocking=False)
+            first_attempt.append(acquired)
+            attempted.set()
+            if not acquired:
+                lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            lock.release()
+
     def open_auto_review_store() -> None:
-        started.set()
         try:
             AutoReviewStore(db)
         except BaseException as exc:
             errors.append(exc)
-        finally:
-            finished.set()
 
     opener = threading.Thread(target=open_auto_review_store, daemon=True)
+    db._sqlite_lock = ProbedLock()  # type: ignore[assignment]
     try:
         with jobs._cursor() as cur:
             cur.execute("UPDATE review_api_jobs SET stage = 'done' WHERE state = 'interrupted'")
             assert cur.connection.in_transaction
             opener.start()
-            assert started.wait(5)
-            assert not finished.wait(0.3), f"did not wait for the open write: {errors}"
-        assert finished.wait(10)
+            assert attempted.wait(10), errors
+            assert first_attempt[0] is False, "the open job write did not hold the shared lock"
+        opener.join(10)
+        assert not opener.is_alive()
         assert errors == []
     finally:
         if opener.ident is not None:
