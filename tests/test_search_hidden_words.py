@@ -169,6 +169,31 @@ def test_the_hidden_marker_is_not_searchable(make, indexed):
                 assert listed(reg, word, viewer, match) == ([], False, 0)
 
 
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "scan"])
+def test_a_search_with_no_viewer_reads_every_word(make, indexed):
+    reg = make([("Gauge A", "Plain."), ("Gauge B", "So {said}.")], indexed=indexed)
+    assert set(ranked(reg, "zeppelin", None)[0]) == {"Kept", "Gauge B"}
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "scan"])
+@pytest.mark.parametrize(
+    "text, query",
+    [
+        ("Zürich audit", "zürich"),
+        ("A naïve plan", "naïve"),
+        ("The re-check step", "re-check"),
+        ("x" * search_words.MAX_WORD, "x" * search_words.MAX_WORD),
+    ],
+    ids=["accent", "accent inside", "hyphen", "longest indexed word"],
+)
+def test_hiding_something_else_loses_no_readable_word(make, text, query, indexed):
+    """A record that hides a quote matches its other words as its twin without one does."""
+    rows = [("Twin", f"{text}."), ("Quotes", f'{text}. Pat: "{{said}}".'), (f"{text} Q", "{said}")]
+    reg = make([*rows, *FILLER], indexed=indexed)
+    for viewer in (OTHER, NOBODY):
+        assert set(ranked(reg, query, viewer)[0]) == {"Twin", "Quotes", f"{text} Q"}
+
+
 def corpus(seed: int, size: int = 120) -> list[tuple[str, str]]:
     rng = random.Random(seed)
     vocabulary = [*SAID.split(), "gauge", "release", "audit", "review", "window", "ledger"]

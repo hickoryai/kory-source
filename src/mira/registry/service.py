@@ -5072,7 +5072,12 @@ class Registry:
                 )
         terms = _search_rank.query_terms(query) if query.split() else []
         query = " ".join(terms)
-        readable = _readable_words.Reader(self.db, viewer) if terms and ranked is None else None
+        # No viewer means every word may be read, so there is nothing to recount.
+        readable = (
+            _readable_words.Reader(self.db, viewer)
+            if terms and ranked is None and viewer is not None
+            else None
+        )
         with self.db.transaction(snapshot=True):
             scope: dict[str, Any] = {
                 "kind": "decision",
