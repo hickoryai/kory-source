@@ -351,6 +351,46 @@ It does not catch
 - a folder copied over an installed one with `rsync`, or a command that hides
   the path, such as `xargs rm` with names from a pipe.
 
+### Scratch copies in Kory Code
+
+Inside a Kory Code session, which sets `KORY_CODE_SESSION_ID`, the hooks also stop
+an agent from working in a scratch copy of a repository. A laptop session has no
+checkout switch, so nothing here applies to it.
+
+Refused:
+
+- `git clone`, `gh repo clone`, `git worktree add` or `move`, `git archive` that is
+  unpacked or written to a file, also through a filter such as `gzip`, `git checkout-index --prefix`, and a
+  `git --work-tree` checkout, when the result lands anywhere but the session's own
+  checkout or in a place the check cannot work out;
+- `cp -r`, `rsync` or `tar` of tracked folders into a temporary folder, also as an
+  archive file;
+- a fetch or pull into a temporary repository that has a real remote or is given
+  one. One is enough: which remote git would read is not worked out;
+- file edits, commits and other git writes in a copy that is already in a temporary
+  folder. The copy can still be read and deleted.
+
+The refusal names the approved way: move the session with
+`POST /api/agent/repository`, or start a session in the other repository when work
+has begun. There is no bypass.
+
+Still allowed: notes, logs, patches, caches and untracked build output in a
+temporary folder, reading another checkout with `git -C` or `git show`, and a
+temporary repository that a test makes itself.
+
+A repository counts as a test's own only when it is in a temporary folder and has
+nothing fetched from a real one. A checkout beside the session's own is real,
+also when both are below a temporary folder. When `git` does not answer within
+three seconds, or a file in `.git` cannot be read, the check takes the repository as
+real. It reads what git recorded there, so it does not notice a copy whose remotes and
+fetch records were removed by hand.
+
+It reads the command text. It does not see a copy that a script file or a program
+such as `python3 -c` makes, or one made file by file. It knows an unpacked copy with
+no `.git` only by its `.agents/hooks` or `.agents/skills` folder.
+
+### Report at session start
+
 When a session starts, the hook compares the installed files with
 `installed.json` and reports any that are missing or differ, including the MCP
 server entry. It makes no network
