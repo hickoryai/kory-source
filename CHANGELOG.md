@@ -11,8 +11,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **An agent can judge a question's decision matches and get a cited answer.**
   With `judge: true` and a `repo`, `ask_source_question` returns up to 8 matches
   as a task. The agent judges them on its own seat and calls again with exact
-  quotes. Only a person's record can give the verdict `conflict`. A question with
-  paths gets the search too, so a ruling no longer depends on the paths named.
+  quotes. Only a person's record can give the verdict `conflict`. With `judge`, a
+  question with paths gets the search too, so a ruling is found whatever paths it names.
   Matches show their repository, and `judgment_status` tells unjudged matches, no
   match and a failed search apart. Without `judge`, a question with paths is
   unchanged. See `docs/source-questions.md`.
