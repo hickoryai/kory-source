@@ -299,5 +299,8 @@ def answer(payload: dict) -> dict:
         ]
         out["decisions_total"] = len(order)
     out["limits"] = list(payload.get("limits") or [])
+    for key in ("judgment_status", "unjudged_matches", "matches_left_out", "judge_task"):
+        if key in payload:
+            out[key] = payload[key]
     out["detail"] = DETAIL_SHORT
     return out

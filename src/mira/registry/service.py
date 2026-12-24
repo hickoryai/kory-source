@@ -741,6 +741,10 @@ class Registry:
         self.judge = judge
         self.anchor_lookup = anchor_lookup
         self.clock = clock
+        # The last decision search on this reader: the matches it checked as
+        # readable, and whether it ranked or left more than it checked.
+        self.search_total = 0
+        self.search_capped = False
 
     # ── rows ──────────────────────────────────────────────────────────
 
@@ -4921,6 +4925,7 @@ class Registry:
         ranked: list[str] | None = None,
         tickets: Iterable[str] | None = None,
         session: str | None = None,
+        keep_rulings: bool = False,
     ) -> tuple[dict, int | None, str, list[int], list[str]] | jev.SearchPool:
         """Read one MCP page, with the original rank offsets for ungrouped rows.
 
@@ -4932,6 +4937,9 @@ class Registry:
         the first read's word matches back as ``ranked``, so they are ranked
         once. Later pages pass the returned ``promoted`` ids back, so Jev never
         reorders a search part way through.
+
+        ``keep_rulings`` gives a person's ruling its place on this page before a
+        weaker word match by anyone else (``question_judgments.keep_rulings``).
         """
         if self.db.search_deadline is None:
             with self.decision_search_reader(time.monotonic() + SEARCH_SECONDS) as reader:
@@ -4952,6 +4960,7 @@ class Registry:
                     ranked=ranked,
                     tickets=tickets,
                     session=session,
+                    keep_rulings=keep_rulings,
                 )
         terms = _search_rank.query_terms(query) if query.split() else []
         query = " ".join(terms)
@@ -5035,11 +5044,17 @@ class Registry:
                         return jev.SearchPool(public, candidates)
 
         promoted = reused
+        word_ids = candidates
         if promoted:
             where, params = wide_where, wide_params
             # Alternate with the word matches. The best word match stays first.
             mixed = [oid for pair in zip_longest(candidates, promoted) for oid in pair if oid]
             candidates = list(dict.fromkeys(mixed))
+        self.search_total = 0
+        if keep_rulings and len(candidates) > limit:
+            from mira.registry.question_judgments import keep_rulings as fair
+
+            candidates = fair(candidates, word_ids, self._people_among(candidates), limit)
         view = hashlib.sha256(json.dumps(candidates).encode()).hexdigest()
         if expected_view is not None and expected_view != view:
             raise RegistryError("decision search results changed; restart without a cursor")
@@ -5071,6 +5086,10 @@ class Registry:
                 readable = self._readable_matches(lexical, query, "any", viewer, "decision")
                 allowed = set(promoted).union(r["id"] for r in readable)
                 rows = [r for r in rows if r["id"] in allowed]
+            # A match only on words the viewer may not read is not counted.
+            self.search_total += len(rows)
+            if start + len(ids) < len(candidates):
+                self.search_capped = True
             if len(records) + len(rows) > limit:
                 remaining = limit - len(records)
                 next_offset = start + ids.index(rows[remaining]["id"])
@@ -5095,6 +5114,22 @@ class Registry:
             promoted,
         )
 
+    def _people_among(self, ids: list[str]) -> set[str]:
+        """Which of ``ids`` are a person's records."""
+        found: set[str] = set()
+        for start in range(0, len(ids), 500):
+            batch = ids[start : start + 500]
+            marks = ", ".join("?" for _ in batch)
+            found.update(
+                row[0]
+                for row in self.db.execute(
+                    f"SELECT id FROM registry_decisions WHERE id IN ({marks}) "  # noqa: S608
+                    f"AND {_PERSON_SQL}",
+                    batch,
+                )
+            )
+        return found
+
     def _indexed_ranked_ids(
         self,
         terms: list[str],
@@ -5114,6 +5149,7 @@ class Registry:
             self.db, terms, where, params, readable, readable_params, _search_rank.CANDIDATE_CAP
         )
         timer.mark("candidates")
+        self.search_capped = len(found) >= _search_rank.CANDIDATE_CAP
         rows = [
             _search_rank.Candidate(
                 id=row["id"],
@@ -5152,6 +5188,7 @@ class Registry:
             f"FROM registry_decisions WHERE {where} {order} LIMIT ?",  # noqa: S608
             [*params, _search_rank.CANDIDATE_CAP],
         )
+        self.search_capped = len(rows) >= _search_rank.CANDIDATE_CAP
         mine = set(viewer.identities) if viewer is not None else None
         candidates = []
         for row in rows:

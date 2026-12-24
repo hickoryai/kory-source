@@ -127,7 +127,11 @@ The default answer is short:
 Both lists stop at 20 and report the total. `detail: "full"` returns the
 graph, every citation and every receipt. A free-text question with no
 repository or pull request still answers `needs_context`, and adds
-`matches`: the 5 best short rows for the question's words.
+`matches`: the 5 best short rows for the question's words, each with its `repo`.
+They come from every repository. `judgment_status` is `unjudged`, `no_match` or
+`search_failed`. With `judge: true` and a `repo` the caller gets up to 8 matches
+and a task to judge them: see
+[source-questions.md](source-questions.md#judge-the-matches-of-a-question).
 
 ## Measuring
 

@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **An agent can judge a question's decision matches and get a cited answer.**
+  With `judge: true` and a `repo`, `ask_source_question` returns up to 8 matches
+  as a task. The agent judges them on its own seat and calls again with exact
+  quotes. Only a person's record can give the verdict `conflict`. A question with
+  paths gets the search too, so a ruling no longer depends on the paths named.
+  Matches show their repository, and `judgment_status` tells unjudged matches, no
+  match and a failed search apart. Without `judge`, a question with paths is
+  unchanged. See `docs/source-questions.md`.
 - **Agents page status filter, accounts and personal reserve.** The page opens on
   online workstations; choose Inactive or All to see the rest. The gear on a
   workstation, for its owner and administrators, shows how much of each coding

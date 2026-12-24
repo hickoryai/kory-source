@@ -252,6 +252,16 @@ class QuestionService:
 
     # ── entry points ──────────────────────────────────────────────────
 
+    @staticmethod
+    def reads_history(
+        question: str, repo: str | None, pr_number: int | None, paths: Any, symbols: Any
+    ) -> bool:
+        """Whether ``ask`` answers from the history of these paths or symbols."""
+        if not repo or not (paths or symbols):
+            return False
+        asks_pr = pr_number is not None or _PR_REF.search(question) is not None
+        return not (asks_pr and _OVERRIDE_Q.search(question))
+
     async def ask(
         self,
         question: str,
