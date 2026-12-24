@@ -42,7 +42,8 @@ def is_kory_source_review(comment: object) -> bool:
         return True
     is_bot = str(user.get("type") or "").lower() == "bot"
     # GraphQL gives a bot's login without the "[bot]" that REST adds.
-    if is_bot and login.lower().removesuffix("[bot]") == _app_login().removesuffix("[bot]"):
+    # The setting is the full login, as at the gate, so no comment is lost to both.
+    if is_bot and login.lower().removesuffix("[bot]") + "[bot]" == _app_login():
         return True
     body = str(comment.get("body") or "")
     if LABEL not in body:

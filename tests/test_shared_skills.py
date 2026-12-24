@@ -720,6 +720,9 @@ def test_a_deployments_own_app_is_not_another_author(monkeypatch):
     assert left(*own, *others, default) == [login for login, _ in own + others]
     monkeypatch.setenv("KORY_SOURCE_APP_LOGIN", "Example-Reviewer[bot]")
     assert left(*own, *others, default) == [login for login, _ in others]
+    # The gate counts only the full login, so with less the comments stay visible.
+    monkeypatch.setenv("KORY_SOURCE_APP_LOGIN", "example-reviewer")
+    assert left(*own, *others, default) == [login for login, _ in own + others]
 
 
 def test_only_people_of_the_repository_can_answer_a_finding(ship):
