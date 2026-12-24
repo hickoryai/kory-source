@@ -16,6 +16,7 @@ import hashlib
 import json
 import sqlite3
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from fastapi.testclient import TestClient
 
 import mira.config
 import mira.dashboard.api as dashboard_api
+from mira.auto_review.store import AutoReviewStore
 from mira.core.repository_checks import RULE_PACK_PATH
 from mira.dashboard.db import AppDatabase
 from mira.llm.kory import KoryProvider, RouterTransportError
@@ -649,6 +651,43 @@ async def _run_answered(env: dict[str, Any], job: Any, set_stage: Any = None) ->
         )
     finally:
         answering.cancel()
+
+
+def test_auto_review_store_waits_for_an_open_job_write(tmp_path):
+    """Both stores write to one SQLite connection, so they must share its lock.
+
+    At startup the executor's first job write can overlap the auto-review schema
+    setup, whose ``BEGIN IMMEDIATE`` fails inside another open transaction.
+    """
+    db = AppDatabase(url=str(tmp_path / "app.db"), admin_password="pw")
+    jobs = ReviewJobStore(db)
+    started = threading.Event()
+    finished = threading.Event()
+    errors: list[BaseException] = []
+
+    def open_auto_review_store() -> None:
+        started.set()
+        try:
+            AutoReviewStore(db)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    opener = threading.Thread(target=open_auto_review_store, daemon=True)
+    try:
+        with jobs._cursor() as cur:
+            cur.execute("UPDATE review_api_jobs SET stage = 'done' WHERE state = 'interrupted'")
+            assert cur.connection.in_transaction
+            opener.start()
+            assert started.wait(5)
+            assert not finished.wait(0.3), f"did not wait for the open write: {errors}"
+        assert finished.wait(10)
+        assert errors == []
+    finally:
+        if opener.ident is not None:
+            opener.join(10)
+        db.close()
 
 
 async def test_head_moving_before_capture_fails_cleanly(env):

@@ -60,6 +60,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Review jobs and automatic reviews share one SQLite lock.** On SQLite the two
+  stores wrote to the same connection under separate locks, so startup could fail
+  with `cannot start a transaction within a transaction`. PostgreSQL and MySQL
+  were not affected.
 - **The shared pull request waiter notices a push between two polls and a closed
   pull request.** `wait-for-pr-feedback.sh` now ends with `sha-changed` when the
   head differs from the last poll, and with `closed` when the pull request was
