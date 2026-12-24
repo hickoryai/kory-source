@@ -1,0 +1,45 @@
+name: Datadog alerts
+
+# Creates and updates the alerts in alerts/ after a change to them reaches main.
+# It does nothing until the repository has Datadog keys (docs/datadog-alerts.md).
+# Every setting is a secret, so that the log never shows one.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "alerts/**"
+      - "scripts/sync_datadog_monitors.py"
+      - ".github/workflows/datadog-alerts.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Two runs at once could both create the same alert.
+concurrency:
+  group: datadog-alerts
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Validate, then create or update the alerts
+        env:
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+          DD_SITE: ${{ secrets.DD_SITE }}
+          ALERTS_ENV: ${{ secrets.ALERTS_ENV }}
+          ALERTS_PROJECT_ID: ${{ secrets.ALERTS_PROJECT_ID }}
+          ALERTS_GATEWAY_METRICS: ${{ secrets.ALERTS_GATEWAY_METRICS }}
+          ALERTS_NOTIFY: ${{ secrets.ALERTS_NOTIFY }}
+          ALERTS_NOTIFY_LOW: ${{ secrets.ALERTS_NOTIFY_LOW }}
+          ALERTS_NOTIFY_OWNER: ${{ secrets.ALERTS_NOTIFY_OWNER }}
+          ALERTS_TAGS: ${{ secrets.ALERTS_TAGS }}
+        run: uv run --no-project --with "pyyaml>=6" python scripts/sync_datadog_monitors.py

@@ -1,0 +1,38 @@
+# Dashboard requests. The numbers are log-based counters of the ``route_timing`` lines.
+# default_zero() makes a quiet route read 0, which resolves its alert.
+
+dashboard_slow_request:
+  name: Kory Source dashboard request slower than 3s
+  priority: 3
+  query: >-
+    sum(last_10m):default_zero(sum:gcp.logging.user.kory_source_dashboard_slow_requests{project_id:${PROJECT_ID}} by {route}.as_count()) > 0
+  critical: 0
+  on_missing_data: default
+  evaluation_delay: 900
+  message: >-
+    {{value}} Kory Source dashboard request(s) on {{route.name}} took over 3 s in the last 10m. A slow request is a design flaw to fix, not load to wait out. Check first: route_timing lines for this route in the kory-source Cloud Run stdout log (jsonPayload.event="route_timing", duration_ms > 3000).
+  signal: kory_source_dashboard_slow_request
+
+dashboard_p95:
+  name: Kory Source dashboard p95 request time above 3s / 10m
+  priority: 2
+  query: >-
+    sum(last_10m):default_zero(sum:gcp.logging.user.kory_source_dashboard_slow_requests{project_id:${PROJECT_ID}} by {route}.as_count()) / sum:gcp.logging.user.kory_source_dashboard_requests{project_id:${PROJECT_ID}} by {route}.as_count() > 0.05
+  critical: 0.05
+  on_missing_data: resolve
+  evaluation_delay: 900
+  message: >-
+    Kory Source dashboard route {{route.name}} is slow: a {{value}} share of its requests took over 3 s in the last 10m, so its p95 is above 3 s. Check first: route_timing lines for this route in the kory-source Cloud Run stdout log.
+  signal: kory_source_dashboard_p95
+
+dashboard_timeout:
+  name: Kory Source dashboard request timed out
+  priority: 2
+  query: >-
+    sum(last_10m):default_zero(sum:gcp.logging.user.kory_source_dashboard_timeouts{project_id:${PROJECT_ID}}.as_count()) > 0
+  critical: 0
+  on_missing_data: default
+  evaluation_delay: 900
+  message: >-
+    {{value}} Kory Source dashboard request(s) hit the Cloud Run request deadline in the last 10m and got a 504. The caller got no answer. Check first: 504 entries in the kory-source Cloud Run request log (log_id run.googleapis.com/requests) for the path and latency.
+  signal: kory_source_dashboard_timeout

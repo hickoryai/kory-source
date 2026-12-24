@@ -1,0 +1,35 @@
+# Calls that agents make to Kory Source through an MCP gateway. The gateway sends
+# the numbers, so the first part of the metric name is a setting.
+
+call_slow:
+  name: Kory Source call slower than 3s
+  priority: 3
+  query: >-
+    max(last_10m):max:${GATEWAY_METRICS}.call_ms{env:${ENV} AND operation IN (decision_search,decision_read,decision_save,conflict_check,context,work_read,work_save) AND NOT outcome:timeout} by {operation} > 3000
+  critical: 3000
+  on_missing_data: resolve
+  message: >-
+    A Kory Source {{operation.name}} call took {{value}} ms in the last 10m, over the 3 s budget. A slow lookup is a design flaw to fix, not load to wait out. Check first: the operation and tool tags on ${GATEWAY_METRICS}.call_ms, then upstream_ms for the same tool. If upstream_ms is close to call_ms the time is spent inside Kory Source; otherwise it is in the gateway.
+  signal: kory_source_slow_call
+
+call_p95:
+  name: Kory Source p95 call time above 3s / 10m
+  priority: 2
+  query: >-
+    sum(last_10m):default_zero(sum:${GATEWAY_METRICS}.slow_call{env:${ENV} AND operation IN (decision_search,decision_read,decision_save,conflict_check,context,work_read,work_save)} by {operation}.as_count()) / count:${GATEWAY_METRICS}.call_ms{env:${ENV} AND operation IN (decision_search,decision_read,decision_save,conflict_check,context,work_read,work_save)} by {operation}.as_count() > 0.05
+  critical: 0.05
+  on_missing_data: resolve
+  message: >-
+    Kory Source {{operation.name}} is slow: a {{value}} share of its calls took over 3 s in the last 10m, so its p95 is above 3 s. Check first: the operation and tool tags on ${GATEWAY_METRICS}.call_ms, then upstream_ms for the same tool. If upstream_ms is close to call_ms the time is spent inside Kory Source; otherwise it is in the gateway.
+  signal: kory_source_p95
+
+call_timeout:
+  name: Kory Source call timed out
+  priority: 2
+  query: >-
+    sum(last_10m):default_zero(count:${GATEWAY_METRICS}.call_ms{env:${ENV} AND operation IN (decision_search,decision_read,decision_save,conflict_check,context,work_read,work_save) AND outcome:timeout} by {operation}.as_count()) > 0
+  critical: 0
+  on_missing_data: default
+  message: >-
+    A Kory Source {{operation.name}} call timed out in the last 10m: the gateway's 30 s deadline passed or Kory Source answered 504. The agent got no answer. Check first: the operation and tool tags on ${GATEWAY_METRICS}.call_ms, then upstream_ms for the same tool. If upstream_ms is close to call_ms the time is spent inside Kory Source; otherwise it is in the gateway.
+  signal: kory_source_timeout
