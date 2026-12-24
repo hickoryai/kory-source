@@ -303,6 +303,9 @@ class ProvenanceStore:
         self.registry = registry
         self.db = registry.db
         self.clock = registry.clock
+        # The last revision this store wrote. Revisions never change, so its
+        # quotes are checked here instead of reading a long transcript back.
+        self._written: dict[str, str] = {}
 
     # ── writes ────────────────────────────────────────────────────────
 
@@ -360,6 +363,8 @@ class ProvenanceStore:
                 f"VALUES ({marks}) ON CONFLICT DO NOTHING RETURNING evidence_id",
                 [values[c] for c in REVISION_COLS],
             )
+        if rows:
+            self._written = {rev.evidence_id: rev.original_text}
         return rev.evidence_id, bool(rows)
 
     def tombstone(
@@ -420,10 +425,12 @@ class ProvenanceStore:
         return rev
 
     def validate_quote(self, evidence_id: str, quote: str, start: int, end: int) -> None:
-        rev = self.revision(evidence_id)
-        if rev is None:
-            raise QuoteMismatch("no such source revision")
-        text = rev["original_text"]
+        text = self._written.get(evidence_id)
+        if text is None:
+            rev = self.revision(evidence_id)
+            if rev is None:
+                raise QuoteMismatch("no such source revision")
+            text = rev["original_text"]
         if not quote or start < 0 or end > len(text) or text[start:end] != quote:
             raise QuoteMismatch("quote does not match the frozen source text at its offsets")
 

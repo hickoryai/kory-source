@@ -71,7 +71,9 @@ def reconnect(url: str, conn: Any | None, *, connect_timeout: int | None = None)
 def is_lost_connection(exc: BaseException) -> bool:
     """True when ``exc`` means the server connection is gone and a reconnect may help.
 
-    Postgres keeps its existing rule (any ``OperationalError``). MySQL retries
+    Postgres keeps its existing rule (any ``OperationalError``), except for a
+    refused lock, a deadlock and a cancelled statement: those leave the
+    connection in working order. MySQL retries
     only lost-connection errors, never a deadlock or lock-wait timeout, and
     never one the connection refused to recover from (inside a transaction or
     while it held a session lock).
@@ -81,7 +83,7 @@ def is_lost_connection(exc: BaseException) -> bool:
     except ImportError:  # pragma: no cover - MySQL-only install
         psycopg = None  # type: ignore[assignment]
     if psycopg is not None and isinstance(exc, psycopg.OperationalError):
-        return True
+        return exc.sqlstate not in ("55P03", "40P01", "57014")
     from mira.db import mysql
 
     return mysql.is_lost_connection(exc) and not mysql.refuses_reconnect(exc)

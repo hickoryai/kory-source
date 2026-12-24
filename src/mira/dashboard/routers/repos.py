@@ -10,6 +10,7 @@ from typing import Literal
 
 from fastapi import HTTPException, Request
 from fastapi import Response as FastAPIResponse
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, StrictBool
 
 from mira.core.repository_control import RepositoryControl, RepositoryKey, repository_work_allowed
@@ -53,14 +54,26 @@ class RepositoryEnabledUpdate(BaseModel):
     enabled: StrictBool
 
 
+# Between two attempts to switch a repository while records are being written.
+SWITCH_RETRY_SECONDS = 0.1
+
+
 @router.put("/api/repos/{owner:path}/{repo}/enabled")
-def set_repo_enabled(
+async def set_repo_enabled(
     owner: str, repo: str, body: RepositoryEnabledUpdate, request: Request
 ) -> dict[str, bool]:
-    _require_admin(request)
+    await run_in_threadpool(_require_admin, request)
     key = RepositoryKey(body.platform, owner, repo)
     try:
-        control = change_repository_control(_api._app_db, key, body.enabled, _api._get_index_dir())
+        while (
+            control := await run_in_threadpool(
+                change_repository_control, _api._app_db, key, body.enabled, _api._get_index_dir()
+            )
+        ) is None:
+            # Holds nothing while it waits for the writer, so nobody waits for it.
+            if await request.is_disconnected():
+                raise HTTPException(status_code=499, detail="The request ended; nothing changed")
+            await asyncio.sleep(SWITCH_RETRY_SECONDS)
     except AmbiguousRepository as exc:
         raise HTTPException(
             status_code=409,

@@ -15,6 +15,7 @@ import threading
 import time
 from typing import Any
 
+from mira.registry import busy
 from mira.registry.db import RegistryDB, default_location
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.realization import observe_github
@@ -38,6 +39,9 @@ __all__ = [
 
 _registry: Registry | None = None
 _lock = threading.Lock()
+# True in a server process: its callers share one connection, so none may hold
+# it while it waits for a lock (``mira.registry.busy``).
+_serving = False
 
 
 class IndexAnchorLookup:
@@ -115,6 +119,8 @@ def get_registry(*, create: bool = True) -> Registry | None:
             judge=default_judge(),
             anchor_lookup=IndexAnchorLookup(),
         )
+        if _serving:
+            _registry.db.limit_lock_waits(busy.LOCK_WAIT_SECONDS)
         return _registry
 
 
@@ -213,7 +219,14 @@ def _index_search_words(registry: Any) -> dict | None:
 async def _stage(name: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
     """Run one blocking job stage in a worker thread, as one traced stage."""
     with datadog.span("mira.registry.job_stage", tags={"mira.stage": name}):
-        return await asyncio.to_thread(fn, *args, **kwargs)
+        return await asyncio.to_thread(_until_done, fn, *args, **kwargs)
+
+
+def _until_done(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run a stage again while a lock it needs is held. Each resumes where it was."""
+    if _registry is None:
+        return fn(*args, **kwargs)
+    return busy.call(_registry.db, fn, *args, **kwargs)
 
 
 def _job(name: str) -> Any:
@@ -386,6 +399,19 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
 
 
 async def _run_jobs(interval: float, initial_delay: float) -> None:
+    global _serving
+    _serving = True
+    try:
+        await _run_server_jobs(interval, initial_delay)
+    finally:
+        _serving = False
+
+
+async def _run_server_jobs(interval: float, initial_delay: float) -> None:
+    # Nobody repeats a background job's write, so it waits for its turn.
+    busy.wait_forever()
+    if _registry is not None:
+        await asyncio.to_thread(_registry.db.limit_lock_waits, busy.LOCK_WAIT_SECONDS)
     # Create the registry schema at startup, not on first use, so a deploy's
     # post-service read-only probe finds real registry tables.
     registry = None
@@ -518,8 +544,10 @@ def install(app: Any) -> None:
     ``POST /api/registry/observe-merge`` (repo-scoped registry JWT), and the
     agent receive stream at ``/mcp/agent-stream`` (registry JWT and lease), and the
     workstation stream at ``/mcp/workstation-stream`` (registry JWT and secret).
-    Also makes browsers revalidate the dashboard's page shell (``shell_cache``)."""
+    Also makes browsers revalidate the dashboard's page shell (``shell_cache``)
+    and answers 503 for a request that gave up on a held lock (``busy``)."""
     from fastapi import APIRouter
+    from fastapi.responses import JSONResponse
 
     from mira.registry import jev_settings
     from mira.registry.agent_stream import router as agent_stream_router
@@ -535,6 +563,10 @@ def install(app: Any) -> None:
     from mira.registry.token_api import router as token_router
     from mira.registry.workstation_recovery import router as workstation_recovery_router
     from mira.registry.workstation_stream import router as workstation_stream_router
+
+    @app.exception_handler(busy.RegistryBusy)
+    async def answer_busy(request: Any, exc: busy.RegistryBusy) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "5"})
 
     app.include_router(APIRouter(lifespan=jev_settings.lifespan))
     app.include_router(token_router)

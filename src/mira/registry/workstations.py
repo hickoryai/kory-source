@@ -695,7 +695,8 @@ class Workstations:
         A request is offered without its message, which the
         workstation gets when its claim is accepted.
         """
-        self.expire_stale()
+        with self.net.polling():
+            self.expire_stale()
         row = self._current(workstation_id, connection_id)
         now = self.clock()
         offers = []

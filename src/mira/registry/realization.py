@@ -15,11 +15,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import sys
 from contextlib import closing
 from datetime import UTC, datetime
 from typing import Any
 
+from mira.registry import busy
 from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,7 @@ def merge_time(value: Any) -> float | None:
     return parsed.timestamp()
 
 
+@busy.patience(math.inf)  # GitHub does not send a failed event again
 def observe_github(event: str, payload: dict[str, Any], registry: Any = None) -> list[str]:
     """Apply one GitHub webhook to the registry. Never raises."""
     from mira.registry.repository_scope import record_visible
