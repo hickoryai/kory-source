@@ -19,10 +19,9 @@ _LEASE = ("registry", "conflict_recheck")
 # Renewed before each candidate. Longer than one judgment plus its database
 # work, and than the two minutes a seat call left by a crash can stay open.
 LEASE_SECONDS = 180.0
-# Judge calls per rolling hour, all servers together. A record normally fills
-# its 8 candidates and about 21 decisions an hour were saved on 2026-12-23, so
-# new work needs about 170 an hour. A retry that collects a late answer counts
-# as a call too, which is why this sits well above that.
+# Judge calls in a rolling hour, all servers together, at which the recheck
+# starts no more. A write's own judge calls and a retry that collects a late
+# answer count too.
 RECHECK_CALLS_PER_HOUR = 300
 # A worker's late answer is ready once its call's deadline passed: at most two
 # minutes and ten seconds after the call was queued.
@@ -54,18 +53,12 @@ def claim_lease(db: Any, now: float) -> str | None:
 
 def renew_lease(db: Any, owner: str, now: float) -> bool:
     """Extend the lease. False when another pass took it over."""
-    with db.transaction():
-        held = db.execute(
-            "SELECT 1 FROM registry_sync_state "
-            "WHERE source_system = ? AND stream = ? AND after_cursor = ?",
-            (*_LEASE, owner),
-        )
-        db.execute(
-            "UPDATE registry_sync_state SET updated_at = ? "
-            "WHERE source_system = ? AND stream = ? AND after_cursor = ?",
-            (now, *_LEASE, owner),
-        )
-    return bool(held)
+    renewed = db.execute_rowcount(
+        "UPDATE registry_sync_state SET updated_at = ? "
+        "WHERE source_system = ? AND stream = ? AND after_cursor = ?",
+        (now, *_LEASE, owner),
+    )
+    return renewed == 1
 
 
 def release_lease(db: Any, owner: str) -> None:
@@ -114,13 +107,17 @@ def keep_verdict(
     )
 
 
-def put_off(db: Any, object_id: str, now: float) -> None:
-    """Leave an unfinished record alone: five minutes the first time, then an hour."""
+def put_off(db: Any, object_id: str, now: float, *, same_turn: bool = False) -> None:
+    """Leave an unfinished record alone: five minutes the first time, then an hour.
+
+    Called at every failed candidate, so a crash keeps the wait. ``same_turn``
+    marks a further failure of one turn: it restarts the wait, not the count.
+    """
     rows = db.execute(
         "SELECT attempts FROM registry_conflict_rechecks WHERE object_id = ?", (object_id,)
     )
-    attempts = int(rows[0][0]) + 1 if rows else 1
-    wait = FIRST_RETRY_SECONDS if attempts == 1 else RECHECK_BACKOFF_SECONDS
+    attempts = (int(rows[0][0]) if rows else 0) + (not same_turn)
+    wait = FIRST_RETRY_SECONDS if attempts <= 1 else RECHECK_BACKOFF_SECONDS
     db.execute(
         "INSERT INTO registry_conflict_rechecks (object_id, attempts, retry_at) VALUES (?, ?, ?) "
         "ON CONFLICT (object_id) DO UPDATE SET attempts = excluded.attempts, "

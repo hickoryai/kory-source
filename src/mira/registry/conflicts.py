@@ -15,7 +15,6 @@ import re
 from collections.abc import Awaitable, Callable
 from functools import cache
 from typing import Any
-from weakref import WeakSet
 
 from mira.legacy_names import is_kory_provider
 from mira.registry.model import CONFLICT_RELATIONS
@@ -141,9 +140,6 @@ def seat_judge(llm: Any) -> Judge:
     return _judge
 
 
-_PUBLIC_JUDGES: WeakSet[Judge] = WeakSet()
-
-
 def public_judge(judge: Judge, db: Any = None) -> Judge:
     """``judge`` fed only what anyone may read of both statements (``wording``).
 
@@ -166,13 +162,17 @@ def public_judge(judge: Judge, db: Any = None) -> Judge:
         new, existing = await asyncio.to_thread(public_records, source, [new, existing])
         return await judge(new, existing)
 
-    _PUBLIC_JUDGES.add(_judge)
+    _judge.on_public = judge  # type: ignore[attr-defined]
     return _judge
 
 
-def reads_public_wording(judge: Judge) -> bool:
-    """Whether ``judge`` is a ``public_judge``: it reads the public wording only."""
-    return judge in _PUBLIC_JUDGES
+def judge_of_public(judge: Judge) -> Judge | None:
+    """The judge inside a ``public_judge``, else None.
+
+    For a caller that needs to know the exact public wording that was judged:
+    it reads ``public_records`` itself and passes them to this judge.
+    """
+    return getattr(judge, "on_public", None)
 
 
 @cache

@@ -93,9 +93,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   asked all of them again. Each verdict is now saved as it lands, the check goes on
   past a timeout, and a retry asks only the candidates still open (migration 037).
   Retry times and the one-at-a-time limit are in the database, so they survive a
-  restart and hold across servers. At most 300 calls run in an hour. The log line now
-  counts finished, over-the-cap and waiting decisions apart, and says why a pass
-  stopped. See `docs/decision-provenance.md`.
+  restart and hold across servers. It starts no call once 300 ran in the last hour.
+  The log line now counts finished, over-the-cap and waiting decisions apart, and
+  says why a pass stopped. See `docs/decision-provenance.md`.
 - **A review that loses its kept model session twice now finishes.** When more
   reviews were live than the relay keeps sessions for, a review could lose its
   session, reopen it once, and lose it again. It then failed, and its decision
