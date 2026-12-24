@@ -39,6 +39,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oldest review's age, and the model calls no worker has picked up. Each
   finished review writes one `review_finished` line with its role, outcome and
   times. See `docs/review-queue-metrics.md`.
+- **A shared hook holds unchecked plans and tickets.** An agent cannot offer
+  `Create EPIC` or file a ticket until Kory Source checked that exact text and
+  found nothing. If the check cannot finish, only the owner's pick on a question
+  that shows the full text lets it through. See `docs/shared-tooling.md`.
 
 ### Changed
 
@@ -66,9 +70,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   closed without a merge. Before, a closed one could print `complete`. The
   author self-review recorder refuses a text with two markers, even when only
   one section is finished. The waiter examples no longer pass `--ship`.
+- **Renewing an agent session no longer waits behind other registry writes.** On
+  PostgreSQL and MySQL a renewal uses its own database connection and threads,
+  and takes no shared lock unless it changes the repository, workstation link or
+  start request. Expired sessions are now cleaned up by a job every 10 seconds,
+  not by each renewal. Allow one more database connection for each server
+  process that handles renewals. See `docs/agent-network.md`.
 - **The shared skills say how to request a review.** Use the `request_review`
   tool or a comment that says only `@kory-source re-review`. They used to rely
   on a push for that. A push only to get a review is now ruled out.
+- **A decision whose words are all hidden shows neutral text.** Its plain title
+  and plain summary were only the hidden marker, and its wording was reported as
+  visible. They now show the usual placeholders, also for a title that is just
+  the cut-off start of a hidden text, and `wording.visible` is false. A search
+  never matches placeholder words. See `docs/decision-wording.md`.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.
@@ -91,7 +106,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The background conflict check keeps what it already judged.** One timeout used
   to end a decision's check and drop every "no conflict" verdict, so the next try
   asked all of them again. Each verdict is now saved as it lands, the check goes on
-  past a timeout, and a retry asks only the candidates still open (migration 037).
+  past a timeout, and a retry asks only the candidates still open (migration 038).
   Retry times and the one-at-a-time limit are in the database, so they survive a
   restart and hold across servers. It starts no call once 300 ran in the last hour.
   The log line now counts finished, over-the-cap and waiting decisions apart, and

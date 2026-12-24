@@ -255,9 +255,11 @@ saved before reasons were stored have an empty reason and are retried too.
   link, so a conflict a person answered stays answered.
 - **One pass runs at a time across all servers**, with one judgment open. It holds a
   3-minute lease in `registry_sync_state` and renews it before each candidate, so a
-  crashed server's lease runs out. It starts no judgment once all servers together
-  made 300 calls in the last hour (`RECHECK_CALLS_PER_HOUR`). The calls of a write's
-  own in-process judge count, but the limit never holds a write back.
+  crashed server's lease runs out. Every save renews it in the same transaction: a
+  pass that lost its lease saves nothing and ends as `lease_lost`. It starts no
+  judgment once all servers together made 300 calls in the last hour
+  (`RECHECK_CALLS_PER_HOUR`). The calls of a write's own in-process judge count, but
+  the limit never holds a write back.
 - Before every candidate it checks whether a decision write is judging or a decision
   search is reading, and yields if so. Nothing already judged is lost. The record goes
   on in the next pass, unless one of its candidates already failed in this one: then
@@ -283,7 +285,7 @@ Registry conflict recheck picked=20 finished=3 over_cap=15 unfinished=2 waiting=
 | `waiting` | Every record still in the queue after the pass, including those waiting for their retry time. |
 | `stopped` | `no`, or why the pass ended early: `foreground`, `hourly_limit`, `repeated_timeout` (three candidates in a row; `repeated_` with another reason for other failures), `no_model_available`, `disabled`, `lease_lost`, or `other_pass` (another server's pass is running). |
 
-Migration `037_conflict_rechecks` adds `registry_conflict_verdicts` and
+Migration `038_conflict_rechecks` adds `registry_conflict_verdicts` and
 `registry_conflict_rechecks`. They hold ids, digests, relations and times, never
 decision wording. A record's rows go when its check finishes. Every pass first
 deletes the rows of records that are no longer live and unfinished, which covers a

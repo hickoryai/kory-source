@@ -239,6 +239,46 @@ async def _search_words_loop(interval: float = SEARCH_WORDS_INTERVAL_SECONDS) ->
         await asyncio.sleep(interval)
 
 
+def _clean_up_agents() -> Any:
+    """End expired sessions and messages; returns the network cleaned, if there is one."""
+    from mira.registry.agent_network import RENEWALS_IDLE_SECONDS, get_network
+
+    registry = get_registry(create=False)
+    if registry is None or not registry.db.can_write:
+        return None
+    net = get_network()
+    net.close_renewals(idle_for=RENEWALS_IDLE_SECONDS)
+    net.expire_stale()
+    return net
+
+
+async def _agent_cleanup_loop(interval: float | None = None) -> None:
+    """Clean up the agent network even when nobody calls it.
+
+    Renewals stop cleaning up themselves once a pass has succeeded, and start
+    again when this loop ends. A failed pass is logged and the next one runs.
+    """
+    from mira.registry.agent_network import CLEANUP_INTERVAL_SECONDS
+
+    net = None
+    try:
+        while True:
+            try:
+                with _job("agent_cleanup"):
+                    cleaned = await asyncio.to_thread(_clean_up_agents)
+                if cleaned is not None:
+                    net = cleaned
+                    net.cleanup_job_running = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Agent session clean-up failed: %s", exc)
+            await asyncio.sleep(CLEANUP_INTERVAL_SECONDS if interval is None else interval)
+    finally:
+        if net is not None:
+            net.cleanup_job_running = False
+
+
 async def _split_after_startup(registry: Any) -> None:
     """The split's first pass, then the startup jobs again over the rows it copied."""
     if registry is None:
@@ -346,9 +386,6 @@ async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> Non
 
 
 async def _run_jobs(interval: float, initial_delay: float) -> None:
-    from mira.registry.agent_rules import sync_configured
-    from mira.registry.learned import import_learned_rules
-
     # Create the registry schema at startup, not on first use, so a deploy's
     # post-service read-only probe finds real registry tables.
     registry = None
@@ -356,6 +393,26 @@ async def _run_jobs(interval: float, initial_delay: float) -> None:
         registry = await asyncio.to_thread(get_registry)
     except Exception as exc:
         logger.warning("Registry schema creation at startup failed: %s", exc)
+    # Before the first hourly delay: renewals clean up themselves until it has run.
+    cleanup_task = asyncio.create_task(_agent_cleanup_loop())
+    cleanup_task.add_done_callback(
+        lambda t: (
+            logger.error("Agent session clean-up stopped: %s", t.exception())
+            if not t.cancelled() and t.exception()
+            else None
+        )
+    )
+    try:
+        await _run_registry_jobs(registry, interval, initial_delay)
+    finally:
+        cleanup_task.cancel()
+        await asyncio.gather(cleanup_task, return_exceptions=True)
+
+
+async def _run_registry_jobs(registry: Any, interval: float, initial_delay: float) -> None:
+    from mira.registry.agent_rules import sync_configured
+    from mira.registry.learned import import_learned_rules
+
     # The table split copies in the background; nothing here waits on it.
     split_task = asyncio.create_task(_split_after_startup(registry))
     split_task.add_done_callback(

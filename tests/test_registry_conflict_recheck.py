@@ -1015,3 +1015,72 @@ async def test_an_unhashable_judge_can_answer(db):
     reg.judge = judge = Plain()
     assert (await reg.recheck_conflicts())["finished"] == 1
     assert judge.calls == old
+
+
+@pytest.mark.parametrize("answer", ["conflict", "timeout"])
+async def test_a_pass_that_lost_its_lease_saves_nothing(db, monkeypatch, answer):
+    """A server that slept past its lease wakes up with the last answer."""
+    reg, old, new = await _many(db, 1)
+    judge = Scripted(conflicts={old[0]})
+    taken = []
+
+    async def other_pass_takes_over(record, existing):
+        later = reg.clock() + recheck_state.LEASE_SECONDS + 1
+        taken.append(recheck_state.claim_lease(db, later))
+        if answer == "timeout":
+            raise TimeoutError
+        return await judge(record, existing)
+
+    reg.judge = other_pass_takes_over
+    counts = await reg.recheck_conflicts()
+    assert (counts["finished"], counts["waiting"], counts["stopped"]) == (0, 1, "lease_lost")
+    assert taken[0]
+    assert reg.relationships(new, direction="out", type="conflicts_with") == []
+    assert _nothing_kept(db)
+    assert reg.get(new)["conflict_check"] == "pending"
+    # The new owner keeps its lease.
+    assert recheck_state.renew_lease(db, taken[0], reg.clock())
+
+
+async def test_a_pass_that_lost_its_lease_does_not_finish_the_check(db, monkeypatch):
+    reg, _, new = await _many(db, 1)
+    reg.judge = Scripted()
+    keep = reg._keep_verdict
+
+    def lose_the_lease_after(*args):
+        kept = keep(*args)
+        assert recheck_state.claim_lease(db, reg.clock() + recheck_state.LEASE_SECONDS + 1)
+        return kept
+
+    monkeypatch.setattr(reg, "_keep_verdict", lose_the_lease_after)
+    counts = await reg.recheck_conflicts()
+    assert (counts["finished"], counts["waiting"], counts["stopped"]) == (0, 1, "lease_lost")
+    assert reg.get(new)["conflict_check"] == "pending"
+
+
+async def test_a_pass_cancelled_with_its_retry_time_still_queued_saves_it(db):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    reg, _, _ = await _many(db, 1)
+    free = threading.Event()
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    failed = asyncio.Event()
+
+    async def fail_with_every_worker_busy(record, existing):
+        loop.run_in_executor(None, free.wait, 20)
+        failed.set()
+        raise TimeoutError
+
+    reg.judge = fail_with_every_worker_busy
+    running = asyncio.create_task(reg.recheck_conflicts())
+    await asyncio.wait_for(failed.wait(), 20)
+    await asyncio.sleep(0.05)
+    running.cancel()
+    await asyncio.sleep(0.05)
+    free.set()
+    await asyncio.gather(running, return_exceptions=True)
+    assert running.cancelled()
+    assert await reg.recheck_conflicts() == _counts(waiting=1)

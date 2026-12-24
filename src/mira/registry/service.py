@@ -305,6 +305,16 @@ class _RecheckPass:
     unanswered: int = 0
 
 
+async def _finish_in_thread(func: Callable[..., _T], *args: Any) -> _T:
+    """Run ``func`` in a thread. A cancelled caller still waits for it to end."""
+    work = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.wait([work])
+        raise
+
+
 def _same_statement(before: dict, now: dict) -> bool:
     """Whether a judged record still says the same, in the same status and corpus."""
     fields = ("status", "corpus_id", "kind", "title", "summary", "body")
@@ -2806,10 +2816,8 @@ class Registry:
         """Checked before every candidate. Sets ``run.stopped`` when the pass must end."""
         if _foreground_busy():
             run.stopped = "foreground"
-        elif not await asyncio.to_thread(
-            _recheck_state.renew_lease, self.db, run.owner, self.clock()
-        ):
-            run.stopped = "lease_lost"
+        elif not await asyncio.to_thread(self._holds_lease, run):
+            pass
         elif await asyncio.to_thread(_recheck_state.limit_reached, self.db, self.clock()):
             run.stopped = "hourly_limit"
         return bool(run.stopped)
@@ -2831,6 +2839,17 @@ class Registry:
             (object_id, *params),
         )
         return obj if due else None
+
+    def _holds_lease(self, run: _RecheckPass) -> bool:
+        """Renew the pass's lease, or stop the pass because another one took it over.
+
+        Inside a transaction the renewal locks the lease until the commit, so no
+        other pass can take over between this check and the writes that follow.
+        """
+        if _recheck_state.renew_lease(self.db, run.owner, self.clock()):
+            return True
+        run.stopped = "lease_lost"
+        return False
 
     def _prepare_pair(self, obj: dict, cand: dict) -> tuple[Judge, str] | None:
         """A judge for this one pair and the digest of exactly what it will read.
@@ -2891,25 +2910,27 @@ class Registry:
             if pair is None:
                 # One of the two changed meanwhile: look both up again.
                 return "unfinished" if reason else "skipped"
+            # Preparing may have waited for the database: ask only while still the owner.
+            if not await asyncio.to_thread(self._holds_lease, run):
+                return "unfinished" if reason else "skipped"
             judge, digest = pair
             judgment, failed = await self._judge_candidate(
                 obj, cand, judge, RECHECK_JUDGE_TIMEOUT_SECONDS, asyncio.to_thread
             )
             if judgment is not None:
                 run.unanswered = 0
-                if not await asyncio.to_thread(self._keep_verdict, obj, cand, judgment, digest):
+                if not await _finish_in_thread(
+                    self._keep_verdict, run, obj, cand, judgment, digest
+                ):
                     return "unfinished" if reason else "skipped"
                 answered[cand["id"]] = digest
                 continue
-            if failed in RECHECK_REASONS:
-                # At once, so that neither a crash nor any way out of this turn
-                # lets the next pass ask the same slow candidate first.
-                await asyncio.to_thread(
-                    partial(_recheck_state.put_off, same_turn=bool(reason)),
-                    self.db,
-                    object_id,
-                    self.clock(),
-                )
+            # At once, so that neither a crash nor any way out of this turn lets
+            # the next pass ask the same slow candidate first.
+            if failed in RECHECK_REASONS and not await _finish_in_thread(
+                self._put_off, run, object_id, bool(reason)
+            ):
+                return "unfinished"
             reason = reason or failed
             run.unanswered += 1
             if failed in ("disabled", "no_model_available"):
@@ -2927,7 +2948,7 @@ class Registry:
             status,
             float("inf"),
             reason,
-            partial(self._answers_hold, obj, answered),
+            lambda now: self._holds_lease(run) and self._answers_hold(obj, answered, now),
         )
         if reason in RECHECK_REASONS and status != "done":
             return "unfinished"
@@ -2944,10 +2965,23 @@ class Registry:
         live = [c for c in current if c is not None and c["status"] in LIVE_STATUSES]
         return self._judge_inputs(now, live) == answered
 
-    def _keep_verdict(self, obj: dict, cand: dict, judgment: dict, digest: str) -> bool:
-        """Save one verdict and its conflict link, unless either record changed."""
+    def _put_off(self, run: _RecheckPass, object_id: str, same_turn: bool) -> bool:
+        """Save a failed record's retry time, unless another pass took over."""
+        with self.db.transaction():
+            if not self._holds_lease(run):
+                return False
+            _recheck_state.put_off(self.db, object_id, self.clock(), same_turn=same_turn)
+        return True
+
+    def _keep_verdict(
+        self, run: _RecheckPass, obj: dict, cand: dict, judgment: dict, digest: str
+    ) -> bool:
+        """Save one verdict and its conflict link.
+
+        Not when either record changed, or when another pass took over.
+        """
         with self._object_lock(obj["id"]):
-            if not self._pair_unchanged(obj, cand):
+            if not self._holds_lease(run) or not self._pair_unchanged(obj, cand):
                 return False
             self._link_conflict(obj["id"], judgment, RECHECK_ACTOR)
             _recheck_state.keep_verdict(
@@ -5332,17 +5366,23 @@ class Registry:
         viewer: _wording.Viewer | None,
         table_kind: str,
     ) -> list[dict]:
-        """Drop matches found only in words the viewer may not read (a bot's quote of a person)."""
+        """Drop matches found only in words the viewer may not read (a bot's quote of a person).
+
+        A placeholder is not the record's text: matching its words would confirm
+        that a hidden text holds them.
+        """
         words = list(dict.fromkeys(query.lower().split()))
         if viewer is None or table_kind != "decision" or not words or not rows:
             return rows
         shown = _wording.Redactor(self.db, viewer).present([dict(r) for r in rows])
         kept = []
         for row, view in zip(rows, shown, strict=True):
-            text = " ".join(
-                str(view.get(k) or "")
-                for k in ("title", "summary", "body", "plain_title", "plain_summary")
-            ).lower()
+            hand_typed = view["wording_source"] == _wording.HAND_TYPED
+            # Another person's hand-typed record shows its plain text as title and summary.
+            shows_original = view["wording"]["visible"] or not hand_typed
+            fields = ["title", "summary", "body"] if shows_original else []
+            fields += [k for k in ("plain_title", "plain_summary") if view[f"{k}_written"]]
+            text = " ".join(str(view.get(k) or "") for k in fields).lower()
             hits = [w in text for w in words]
             if all(hits) if match == "all" else any(hits):
                 kept.append(row)

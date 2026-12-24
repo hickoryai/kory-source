@@ -239,6 +239,7 @@ class RegistryDB:
         path: str | None = None,
         read_only: bool = False,
         search_deadline: float | None = None,
+        migrate_schema: bool = True,
     ) -> None:
         self._lock = threading.RLock()
         self._depth = 0
@@ -301,7 +302,7 @@ class RegistryDB:
                 )
             if not read_only:
                 self._enable_wal()
-        if read_only:
+        if read_only or not migrate_schema:
             return
         from mira.registry.migrations import ADVISORY_LOCK_KEY, migrate
 
@@ -449,6 +450,10 @@ class RegistryDB:
                 )
                 reader, _ = self._readers.pop(evict)
         reader.close_quietly()
+
+    def sibling(self) -> RegistryDB:
+        """Another writable connection to this database, whose schema is already current."""
+        return RegistryDB(url=self._url, path=self._path, migrate_schema=False)
 
     def close_quietly(self) -> None:
         # A dead socket has nothing left to close.

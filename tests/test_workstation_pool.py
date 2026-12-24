@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from mira.registry import worker_pool
 from mira.registry import workstation_pool as wp
 from mira.registry.agent_network import AgentNetwork, Notifier
 from mira.registry.db import RegistryDB
@@ -335,3 +337,107 @@ def test_the_reserve_and_the_report_are_saved_on_every_database(database):
     assert saved()["report"] == {**report(read_at=READ_AT + 0.5), "received_at": clock.now}
     with pytest.raises(Forbidden):
         wp.pool(service, OTHER, is_admin=False, workstation_id=wid)
+
+
+# ── a corrected clock ───────────────────────────────────────────────────
+
+
+@pytest.fixture
+def pooled(database):
+    """One workstation: ``send`` a reading and get back what is saved."""
+    clock = Clock()
+    net = AgentNetwork(database, clock=clock, members=lambda: {OWNER}, notifier=Notifier())
+    service = net.workstations
+    actor = Actor("agent", "relay-1", "example-model-1", owner=OWNER)
+    opened = service.register(actor, {"name": "devbox"})
+    wid = opened["workstation_id"]
+    connection = service.connect(actor, wid, opened["secret"])["connection_id"]
+
+    def send(read_at: float, percent: float) -> dict:
+        overall = {"session": {"percent": percent}, "week": None}
+        reply = service.checkin(
+            wid, connection, {"headroom": report(read_at=read_at, overall=overall)}
+        )
+        assert reply["headroom"] == {"accepted": True}
+        saved = wp.pool(service, OWNER, is_admin=False, workstation_id=wid)["report"]
+        # The remembered time stays on the server.
+        assert set(saved) == {*report(), "received_at"}
+        return saved
+
+    def usable() -> bool:
+        return worker_pool.load_boxes(service, [wid])[0].report is not None
+
+    return SimpleNamespace(db=database, clock=clock, send=send, usable=usable)
+
+
+def test_an_old_reading_stays_old_after_the_clock_is_corrected(pooled):
+    ahead = pooled.clock.now + 600
+    assert pooled.send(ahead, 5)["read_at"] == ahead
+    pooled.clock.now += worker_pool.READING_FRESH_SECONDS + 20
+    corrected = pooled.send(pooled.clock.now, 90)
+    assert corrected["overall"]["session"]["percent"] == 90
+    pooled.clock.now += 30
+    assert pooled.send(ahead, 5) == corrected
+    assert pooled.send(ahead - 1, 5) == corrected
+    # A second correction does not forget the first date either.
+    again = pooled.send(pooled.clock.now, 91)
+    assert pooled.send(ahead, 5) == again
+    # The refused reading does not keep the workstation in the pool.
+    pooled.clock.now += worker_pool.READING_FRESH_SECONDS + 1
+    assert pooled.send(ahead, 5) == again
+    assert not pooled.usable()
+
+
+def test_new_readings_are_saved_before_and_after_the_remembered_time(pooled):
+    ahead = pooled.clock.now + 600
+    pooled.send(ahead, 5)
+    pooled.clock.now += 200
+    pooled.send(pooled.clock.now, 90)
+    # The clock runs ahead again, past the remembered time.
+    pooled.clock.now += 30
+    newer = pooled.send(ahead + 60, 40)
+    assert (newer["read_at"], newer["received_at"]) == (ahead + 60, pooled.clock.now)
+    # The server's clock passes it, and a normal reading counts.
+    pooled.clock.now = ahead + 1000
+    normal = pooled.send(pooled.clock.now, 50)
+    assert (normal["read_at"], normal["received_at"]) == (pooled.clock.now, pooled.clock.now)
+    assert pooled.usable()
+
+
+def test_a_reading_saved_before_the_upgrade_is_remembered(pooled):
+    ahead = pooled.clock.now + 600
+    pooled.send(ahead, 5)
+    # A row from before migration 037 has the column's default.
+    pooled.db.execute("UPDATE registry_workstation_pools SET ahead_read_at = 0")
+    pooled.clock.now += 200
+    corrected = pooled.send(pooled.clock.now, 90)
+    pooled.clock.now += 30
+    assert pooled.send(ahead, 5) == corrected
+
+
+@pytest.mark.parametrize("corrected_first", [True, False])
+def test_a_slightly_fast_clock_keeps_reporting_after_a_far_ahead_reading(pooled, corrected_first):
+    ahead = pooled.clock.now + 86400
+    pooled.send(ahead, 5)
+    if corrected_first:
+        pooled.clock.now += 60
+        pooled.send(pooled.clock.now, 20)
+    for percent in range(30, 40):
+        pooled.clock.now += 60
+        saved = pooled.send(pooled.clock.now + 5, percent)
+        assert saved["overall"]["session"]["percent"] == percent
+        assert saved["received_at"] == pooled.clock.now
+    assert pooled.usable()
+    # The far-ahead reading is still refused.
+    assert pooled.send(ahead, 5) == saved
+
+
+@pytest.mark.parametrize("corrected_first", [True, False])
+def test_the_clock_allowance_ends_at_its_limit(pooled, corrected_first):
+    before = pooled.send(pooled.clock.now + 86400, 5)
+    pooled.clock.now += 60
+    if corrected_first:
+        before = pooled.send(pooled.clock.now, 20)
+    limit = pooled.clock.now + wp.CLOCK_ALLOWANCE_SECONDS
+    assert pooled.send(limit + 1, 30) == before
+    assert pooled.send(limit, 40)["read_at"] == limit

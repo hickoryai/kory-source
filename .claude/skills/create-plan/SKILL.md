@@ -43,6 +43,26 @@ self-contained mock, iterate on it with the human, and fold the answers into the
 plan. The mock is the human's choice, never a gate. These questions are not the
 handoff and never use its labels.
 
+## Check the plan before the offer
+
+A shared hook refuses a `Create EPIC` offer until Kory Source checked the exact
+plan text and found nothing. Check each ticket text the same way before you file it.
+
+1. Write the plan to a Markdown file. Name its full path in the handoff question,
+   so the hook reads the same text the check read.
+2. Call `check_text_decisions` with that text, `kind: "plan"` and `ticket` set to
+   the plan's ticket. Without `ticket` the check cannot finish. Answer its work
+   items, then finish with `complete_text_decision_check`.
+3. The check is clean only with `status=ran`, `complete=true`, every decision
+   compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
+   `scope` that ran, no finding and no further page. `not_run` is unchecked,
+   never a pass.
+4. On a finding, fix the text and check it again, or ask the person a question
+   that names both sides. That question does not offer `Create EPIC`.
+5. If the check cannot run or finish, show the person the full plan and every
+   ticket body in one structured question, each marked `Not checked`. The hook's
+   refusal gives the exact form. File only what the person picked there.
+
 ## Hand off
 
 Put a new inline plan or addition under the Markdown heading `Plan to approve`.

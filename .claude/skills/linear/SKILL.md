@@ -29,6 +29,12 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
   linear api '{ projects(filter: { state: { eq: "started" } }, first: 60) { nodes { name teams { nodes { key } } } } }'
   ```
 
+- Check the ticket before you file it. Call the Kory Source `check_text_decisions`
+  tool with `kind: "ticket"`, `ticket` set to the ticket it belongs to, and the
+  title, a blank line and the body as `text`. A shared hook refuses
+  `linear issue create`, and a create mutation through `linear api`, until that
+  exact text has a clean check. Put a long body in a file first and pass
+  `--description-file` in a separate command.
 - The CLI reads `LINEAR_API_KEY` from the environment. An agent shell is not
   interactive, so a key exported only in an interactive shell profile is missing.
 - Never put a key or a customer's data in a ticket.

@@ -154,6 +154,96 @@ the command runs directly, such as `./save.sh`, is not seen.
 Session state is kept in `~/.local/state/kory-source-hooks/`. It holds file
 paths, hashes and times, never memory or reply text.
 
+## Plan and ticket check
+
+Four actions are refused until every text in them has a clean Kory Source check
+in the same session:
+
+| Action | Text that is checked |
+|---|---|
+| a structured question that offers `Create EPIC` | the plan |
+| a `createEpic` request | the epic and every child |
+| a request to the agent tickets route, `/api/agent/tickets` | every ticket |
+| `linear issue create`, or `linear api` with `issueCreate` or `issueBatchCreate` | every ticket |
+
+A ticket's text is its title, a blank line, then its body. The hook reads the
+agent's own `check_text_decisions` and `complete_text_decision_check` calls. Any
+change to a text, apart from blank space around it, needs a new check. Only the
+check tools of the server named `kory` count, and only the newest check of a text
+speaks for it, also while that check is not finished. A verdict belongs to the text
+alone: the hook does not compare the ticket or the kind the check was given.
+
+A check call that fails or returns no job says nothing about the text. An earlier clean
+check of that exact text still counts, so a short outage cannot cancel it.
+
+| Verdict | When | Then |
+|---|---|---|
+| Clean | `status=ran`, `complete=true`, more than zero decisions compared, all of them, the scope comparison ran, and no finding | the action goes on |
+| Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the agent fixes the text and checks it again, or asks the owner with both sides named |
+| Not checked | everything else, such as `not_run`, a timeout, an error or a missing tool | only the owner can let it through |
+
+**Owner's pick.** For text that is not checked, the hook allows one structured
+question that shows every text in full in the question itself, each under its own line
+`### Not checked: plan` or `### Not checked: <ticket title>`. Text in an option's
+`preview` does not count as shown. The owner's pick of
+`Create EPIC` or `File as shown` lets the agent file those exact texts. That
+option must be neither first nor recommended, because some clients answer for an
+absent owner with the first or the recommended option.
+
+**Where the plan is read.** In the question under a `Plan to approve` heading and in
+every Markdown file the question names, or else in this turn's reply. Each question
+that offers `Create EPIC` needs its own plan.
+Claude Code writes its reply to the transcript only after the hook ran, so there
+the plan must be in the question or in a file. A plan that is only in the reply
+counts for one offer, not for two in the same call. A `?preview=` link needs
+`KORY_CODE_ROOT`. Every one of these texts must have a clean check.
+
+**Requests the hook cannot read are refused.** Write the request to a file, then
+send it in a separate command with `curl -d @<file>` or `--description-file`. A
+retry on the tickets route passes only when it carries no title and no body. After a
+`cd` that may not run, such as one after `||`, name the file's full path.
+
+A `curl` whose URL only the shell knows, such as `"$URL"`, is read by its body. A
+body that looks like a ticket needs a clean check. A body that cannot be read is
+refused, so write the URL out. Any other body goes on.
+
+A `curl` config file (`-K`) may hold only options known to be harmless, such as
+headers, sign-in, certificates and time limits. One with any other option is refused,
+and so is one the hook cannot read.
+Write that file in an earlier command and name it by its path.
+
+**Errors.** If this hook breaks or takes too long, it refuses the offer or filing it
+was looking at and names the error. Every other shared hook lets the agent go on.
+If only the Kory Source check fails, such as an error, a timeout or a missing tool,
+the owner's question above always stays open.
+
+| Client | Reads the check | Reads the owner's pick |
+|---|---|---|
+| Claude Code 2.1.354 | yes, also a result it saved to a file because of its size | yes |
+| Codex 0.179.0 | yes | read from its documented answer format |
+| Grok 1.0.116, Antigravity (`agy`) 1.5.28 | tested with fixtures only | tested with fixtures only |
+| kory CLI 1.55.0 | only from build `7b3c716` on; older builds send their hooks no tool result | no |
+
+On an older build, the kory CLI's own agent cannot file a plan or ticket. On a newer
+one it can file text with a clean check, but not text that needs the owner's pick.
+An agent CLI that it runs has its own hooks and is not affected.
+
+It does not catch
+
+- a script file that files a ticket by itself, such as `python3 file.py`;
+- an inline script that hides the route or the call, such as one that builds the
+  route from parts. Only common ways to send a request are recognised;
+- a shell variable that is set in a part of the command that does not run;
+- a file that another process changes between the hook's read and the command's
+  read. The hook checks the content the file has when the hook runs;
+- a direct request to Linear's own API, or a Linear MCP tool;
+- a check made through the command line, such as `kory mcp-call`. That text
+  counts as not checked.
+
+A clean verdict shows that the client reported a clean check of that text. It is
+not a signature. The hook makes no network call. Its state holds hashes, job ids,
+verdicts and decision ids, never plan or ticket text.
+
 ## Guard
 
 In an installed repository, an agent cannot edit or delete the installed files,
@@ -188,5 +278,5 @@ Some clients run a repository's hooks only after the person trusts them:
 - **Codex**: trust the project, then approve its hooks.
 - **Grok**: run `/hooks-trust`, or start it with `--trust`.
 
-Until then those hooks do not run, and nothing reports it. Any error inside a
-hook lets the agent go on.
+Until then those hooks do not run, and nothing reports it. An error inside a
+hook lets the agent go on, except in the plan and ticket check.
