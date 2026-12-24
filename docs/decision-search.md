@@ -67,7 +67,11 @@ The word index (`registry_search_words`) holds each decision's words once,
 with where each appears: title, summary or body, plain title, plain summary.
 A stem's matches are a range read on that index, not a scan of every
 decision's text. SQL picks the 1,000 decisions in scope that match the most
-stems in text the reader may read. The service then ranks them in Python from
+stems in text the reader may read. One read of the word index alone counts
+every match. That is exact for a decision whose wording the reader may read and
+at least the true count for one with hidden wording. So the search walks the
+matches in that order, counts the hidden ones exactly, and stops when no later
+one can still be among the best. The service then ranks them in Python from
 their matching words, the same way on SQLite, Postgres and MySQL. Cursors work
 as before. If the ranked results change between pages, restart the search.
 

@@ -47,9 +47,26 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oldest review's age, and the model calls no worker has picked up. Each
   finished review writes one `review_finished` line with its role, outcome and
   times. See `docs/review-queue-metrics.md`.
+- **A shared hook holds unchecked plans and tickets.** An agent cannot offer
+  `Create EPIC` or file a ticket until Kory Source checked that exact text and
+  found nothing. If the check cannot finish, only the owner's pick on a question
+  that shows the full text lets it through. See `docs/shared-tooling.md`.
+- **Workers check their own plan before they report it.** The `create-plan` skill has
+  a separate delegate judge the plan, and the report starts with the result. The shared
+  hook notes a missing or wrong result and refuses nothing. It keeps each judge prompt in
+  a private file until the check moves on. The judge now applies a ruling's reason to
+  other features too, which also makes `Create EPIC` and ticket checks stricter. See
+  `docs/shared-tooling.md`.
 
 ### Changed
 
+- **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
+  could skip a missing review only when Kory Source failed its health check. It
+  now also counts stalled reviews as an outage: no gate or 5/5 review on any pull
+  request of the repository for 60 minutes, while at least 3 open heads from the
+  last 12 hours have waited 30 minutes or more. The other conditions stay: green
+  required checks, ship authorization, no Blocker on the head, and a comment that
+  records the skip and its reason.
 - **A seat worker runs only the review calls its machine has memory for.** The
   worker that uses a relay takes one call for each 2 GiB of memory, and the
   others wait in the queue. Set `KORY_SOURCE_WORKER_REVIEW_LIMIT` to choose the
@@ -68,15 +85,43 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Review jobs and automatic reviews share one SQLite lock.** On SQLite the two
+  stores wrote to the same connection under separate locks, so startup could fail
+  with `cannot start a transaction within a transaction`. PostgreSQL and MySQL
+  were not affected.
+- **A failed decision check no longer repeats the whole review.** When it is the
+  only required check of a gate review that did not finish, the retry keeps the
+  finished review and repeats only that check. The limits are unchanged: after
+  30 seconds, after 60 seconds, then the review is skipped as incomplete. A
+  posted 5/5 from another review no longer cancels a review that waits for this
+  retry. See `docs/review-pipeline.md`.
 - **The shared pull request waiter notices a push between two polls and a closed
   pull request.** `wait-for-pr-feedback.sh` now ends with `sha-changed` when the
   head differs from the last poll, and with `closed` when the pull request was
   closed without a merge. Before, a closed one could print `complete`. The
   author self-review recorder refuses a text with two markers, even when only
   one section is finished. The waiter examples no longer pass `--ship`.
+- **Renewing an agent session no longer waits behind other registry writes.** On
+  PostgreSQL and MySQL a renewal uses its own database connection and threads,
+  and takes no shared lock unless it changes the repository, workstation link or
+  start request. Expired sessions are now cleaned up by a job every 10 seconds,
+  not by each renewal. Allow one more database connection for each server
+  process that handles renewals. See `docs/agent-network.md`.
 - **The shared skills say how to request a review.** Use the `request_review`
   tool or a comment that says only `@kory-source re-review`. They used to rely
   on a push for that. A push only to get a review is now ruled out.
+- **A cut-off title no longer shows part of a person's hidden words.** A bot's
+  title that is the start of its own text now hides whatever that text hides at
+  the same place: half a word, a few whole words, or the start of a quotation.
+  A stored plain title follows the same rule. Search does not match them. See `docs/decision-wording.md`.
+- **A decision whose words are all hidden shows neutral text.** Its plain title
+  and plain summary were only the hidden marker, and its wording was reported as
+  visible. They now show the usual placeholders, also for a title that is just
+  the cut-off start of a hidden text, and `wording.visible` is false. A search
+  never matches placeholder words. See `docs/decision-wording.md`.
+- **Decision search no longer matches the words of the hidden-words notice**, so
+  a search cannot confirm a word in another person's hidden text through that
+  notice.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.
@@ -96,6 +141,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are judged once. A new `reasons` list names everything that left a check
   incomplete. `wording_unavailable`, `request_too_large`, `no_judge` and the
   `timeout_seconds` field are gone.
+- **Decision searches with common words answer sooner.** When a query's words
+  matched most of the decisions, the search read every match's row, and
+  hid people's words in up to 200 records to return five. It now counts
+  matches in the word index alone and starts with a small batch. The
+  results, their order and paging are unchanged. On PostgreSQL 16 with 76,169
+  synthetic decisions that all match, 13- and 16-word searches reached the
+  three-second statement limit before. With Jev off and 7% of the decisions'
+  wording hidden from the reader, they now take under 1.5 seconds on a machine
+  that is not overloaded. With about half hidden they can still pass two
+  seconds. With Jev on, a search also waits for Jev and reads a second time.
 - **A review that loses its kept model session twice now finishes.** When more
   reviews were live than the relay keeps sessions for, a review could lose its
   session, reopen it once, and lose it again. It then failed, and its decision

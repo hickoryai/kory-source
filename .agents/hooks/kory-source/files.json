@@ -7,6 +7,7 @@
     ".agents/hooks/kory-source/payload.py",
     ".agents/hooks/kory-source/saved_rules.py",
     ".agents/hooks/kory-source/shell_commands.py",
+    ".agents/hooks/kory-source/text_checks.py",
     ".agents/hooks/kory-source/toml_reader.py",
     ".agents/plugins/kory-source/hooks/hooks.json",
     ".agents/plugins/kory-source/mcp_config.json",

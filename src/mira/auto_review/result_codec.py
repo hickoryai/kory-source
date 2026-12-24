@@ -8,7 +8,7 @@ from the database.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from mira.models import (
@@ -38,6 +38,23 @@ def dump_result(result: ReviewResult) -> str:
     return json.dumps(data)
 
 
+def dump_for_recheck(result: ReviewResult) -> str:
+    """The finished review, saved to repeat only its decision check.
+
+    Empty when anything else in the review is also incomplete, so the retry
+    reviews the head again.
+    """
+    receipt = result.decision_review
+    if receipt is None or not receipt.only_incomplete:
+        return ""
+    return dump_result(replace(result, decision_review=replace(receipt, recheck=True)))
+
+
+def needs_recheck(result: ReviewResult | None) -> bool:
+    """Whether a saved review waits only for its decision check to run again."""
+    return bool(result and result.decision_review and result.decision_review.recheck)
+
+
 def _walkthrough(data: dict[str, Any] | None) -> WalkthroughResult | None:
     if data is None:
         return None
@@ -61,6 +78,8 @@ def load_result(text: str) -> ReviewResult | None:
         return None
     try:
         data = json.loads(text)
+        if not isinstance(data, dict):
+            return None
         decision_review = data.get("decision_review")
         return ReviewResult(
             comments=[
