@@ -146,19 +146,33 @@ Then one line per finding: `blocker path:line title`.
 
 ## Confirmed outage waiver
 
-Only an authorized ship with `--ship` can use it. The waiter needs two failed health
-requests to Kory Source, two seconds apart. A refused or lost connection, a timeout or
-HTTP 5xx is a failure. A DNS or TLS error is not. It then reads CI, the head and all
-findings again. A Blocker of any role on that head still blocks.
+Only an authorized ship with `--ship` can use it. Either of these confirms an outage:
 
-On a draft it prints `outage-draft`. On a ready PR it posts one comment with the head and
-the time, then prints `bar=outage-waiver`. That comment is the record of the skip. Before
-the merge, read the reviews again with `--outage --report`. A gate review that arrived
-gets the normal treatment.
+1. **Down.** Two health requests to Kory Source fail, two seconds apart. A refused or
+   lost connection, a timeout or HTTP 5xx is a failure. A DNS or TLS error is not.
+2. **Stalled.** The health requests do not fail, but no reviews arrive. All of these hold
+   for the repository of this PR:
+   - This head is at least 30 minutes old and has no gate or 5/5 review.
+   - No gate or 5/5 review was posted on any PR in the last 60 minutes.
+   - At least 3 open PR heads, committed in the last 12 hours, have waited 30 minutes or
+     more without one.
+
+The next gate or 5/5 review on any PR ends a stall. One missing review while other PRs get
+theirs is not a stall, so keep waiting. A repository with fewer than 3 waiting PRs cannot
+prove one. Missing, partial or malformed GitHub data never proves one.
+
+In both cases the waiter then reads CI, the head and all findings again. A Blocker of any
+role on that head still blocks. The author self-review of that head is still required.
+
+On a draft it prints `outage-draft`. On a ready PR it posts one comment with the head, the
+reason and the time, then prints `bar=outage-waiver`. That comment is the record of the
+skip. Before the merge, read the reviews again with `--outage --report`. A gate review that
+arrived gets the normal treatment.
 
 A Kory Code install knows its service and also checks the ship authorization of the
 session for that sha. Elsewhere, set `KORY_SOURCE_URL` to the address of your Kory Source
-service. Without it an outage cannot be confirmed, and the waiter keeps waiting.
+service. Without it the waiter cannot confirm that the service is down. A stall is read from
+GitHub and does not need it.
 
 ## Opinion findings at merge
 

@@ -52,6 +52,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
+  could skip a missing review only when Kory Source failed its health check. It
+  now also counts stalled reviews as an outage: no gate or 5/5 review on any pull
+  request of the repository for 60 minutes, while at least 3 open heads from the
+  last 12 hours have waited 30 minutes or more. The other conditions stay: green
+  required checks, ship authorization, no Blocker on the head, and a comment that
+  records the skip and its reason.
 - **A seat worker runs only the review calls its machine has memory for.** The
   worker that uses a relay takes one call for each 2 GiB of memory, and the
   others wait in the queue. Set `KORY_SOURCE_WORKER_REVIEW_LIMIT` to choose the
