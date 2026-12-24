@@ -92,6 +92,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A verified workstation and team members can message each other by default.**
+  The workstation counts as a team member for the team messaging rule and for
+  nothing else, and its owner needs no dashboard account. A member who turned
+  team access off still refuses it. Grants and the organization override work as
+  before. See `docs/agent-network.md`.
 - **A full review queue no longer holds an import until it expires.** An import
   batch that has waited 120 seconds goes ahead of the next review call. A waiting
   review call then goes out before another batch can go ahead. See

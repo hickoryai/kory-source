@@ -28,7 +28,9 @@ claim is set can only register, and act for, that one address.
 Recipient policy, one rule for MCP and dashboard sends, checked in this order:
 the organization override; the recipient's owner themselves; an explicit
 grant from the owner; the owner's "all team members" setting, for a sender who
-is a dashboard member. The override never edits a person's saved choices.
+is a dashboard member. For that last rule only, a verified workstation counts as
+a team member, as sender and as recipient, though its owner has no dashboard
+account. The override never edits a person's saved choices.
 """
 
 from __future__ import annotations
@@ -1259,12 +1261,20 @@ class AgentNetwork:
             grants, saved = set(self._grants(owner)), self._saved_allow_team(owner)
         if person in grants:
             return Decision(True, "grant")
-        # The default applies only to an owner with a dashboard account, who can
-        # turn it off; a standalone token's owner without one gets no team access.
-        allow_team = saved if saved is not None else (DEFAULT_ALLOW_TEAM and owner in team)
+        # The default applies to an owner with a dashboard account, who can turn it
+        # off, and to a verified workstation. A standalone token's owner without an
+        # account gets no team access. The stored principal says which it is: Source
+        # wrote it from the verified token, and no caller argument can set it.
+        allow_team = saved
+        if allow_team is None:
+            allow_team = DEFAULT_ALLOW_TEAM and (
+                owner in team or _is_workstation_principal(recipient["principal"])
+            )
         if not allow_team:
             return Decision(False, "denied")
-        if person in team:
+        # A verified workstation is a team member toward members and toward an owner
+        # who saved team access on, never by default toward another workstation.
+        if person in team or (sender.verified_workstation and (owner in team or saved)):
             return Decision(True, "team")
         return Decision(False, "denied")
 

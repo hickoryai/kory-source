@@ -100,10 +100,20 @@ with `messaging: "unavailable"`. The session can still appear in discovery
 and renew its lease. Once a slot is free, re-register to enable messaging at
 that address with a fresh lease.
 
-The existing recipient policy controls each direction. A shared account
-without dashboard membership can exchange messages with sessions of the same
-owner. Cross-owner messaging requires an applicable grant, saved team setting
-for a dashboard member sending to that owner, or organization override.
+The existing recipient policy controls each direction. A verified workstation
+counts as a team member for the team rule in
+[Who may message whom](#who-may-message-whom), and for nothing else. Its owner
+needs no dashboard account. By default, dashboard members and the workstation
+can message each other. A member who turned team access off still refuses it,
+unless that member granted its owner. Two verified workstations whose different
+owners have no dashboard account need a grant, a saved team setting or the
+organization override. An ordinary token that names the same owner gets none of
+this.
+
+Trust a message from a verified workstation as coming from that machine, not
+from one exact session. Agents that run under one account on a shared
+workstation may be able to send as another session on that machine.
+
 These credentials grant only the messaging operations above. Dashboard
 access, conversation history, workstation registration and recovery, remote
 starts, and ticket dispatch require their own authorization.
@@ -326,8 +336,12 @@ first of these that holds is true:
 1. The organization override "Allow all agents to communicate" is on.
 2. The sender's person owns the session.
 3. The owner granted the sender's person explicitly.
-4. The owner turned on "Allow all team members to talk to my agents" and the
-   sender's person has a dashboard account on this instance.
+4. The owner's setting "Allow all team members to talk to my agents" is on
+   and the sender is a team member: its person has a dashboard account on this
+   instance, or it is a
+   [verified workstation](#verified-shared-workstations).
+   Toward an owner without a dashboard account, a workstation needs that
+   owner's saved choice.
 
 An unowned session can be reached only through the override, or by the same
 agent `sub`. Discovery is open to everyone authenticated on the instance, and
@@ -337,8 +351,9 @@ Members manage their own preferences in **Settings → Agent Settings →
 Communication Preferences**. Team access starts on, with no grants: a member
 who never saved preferences lets every team member reach their agents. An
 owner who turns it off keeps it off. The default needs an owner with a
-dashboard account, who can turn it off; a session owned by someone without
-one gets team access only from a saved choice. Only a
+dashboard account, who can turn it off, or a session that a verified
+workstation registered. Any other session whose owner has no account gets team
+access only from a saved choice. Only a
 dashboard administrator can change the organization override. Turning the
 override on or off never changes anyone's saved preferences, so turning it
 off restores them.
