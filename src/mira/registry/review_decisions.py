@@ -37,7 +37,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mira.exceptions import SendBudgetExceeded
 from mira.llm.kory import SendBudget, send_budget
@@ -298,7 +298,7 @@ async def attach_review_decisions(
     if reason and run.proved:
         result.comments = [*result.comments, *run.proved]
         result.decisions_section = f"{UNCHECKED} {_PROVED_NOTE}"
-    outcome = "unchecked" if reason else "checked"
+    outcome: Literal["checked", "unchecked"] = "unchecked" if reason else "checked"
     result.decision_review = DecisionReviewReceipt(PACKAGE_REVISION, head, outcome, reason)
     logger.info(
         "decision pass package=%s head=%s outcome=%s reason=%s sent_bytes=%d limit_bytes=%d",
