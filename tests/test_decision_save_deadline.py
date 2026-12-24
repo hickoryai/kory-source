@@ -355,18 +355,20 @@ async def test_a_request_that_gives_up_first_wins(setup, short, monkeypatch):
 
 
 @every_backend
-async def test_a_commit_claimed_in_time_is_a_success_after_the_deadline(
-    setup, short, capsys, monkeypatch
-):
-    claim = SaveBudget.claim
+async def test_a_commit_claimed_in_time_is_a_success_after_the_deadline(setup, capsys, monkeypatch):
+    # Only the time to reach the COMMIT is short. The COMMIT keeps its 5 seconds.
+    monkeypatch.setattr(save_budget, "RECORD_SECONDS", 0.6)
+    claim, late = SaveBudget.claim, []
 
     def then_slow(self):
         claim(self)
         time.sleep(0.9)
+        late.append(time.monotonic() > self.deadline)
 
     monkeypatch.setattr(SaveBudget, "claim", then_slow)
     result = await _save()
     assert result["isError"] is False
+    assert late == [True]
     assert setup.titles() == ["Use one queue"]
     [line] = _lines(capsys)
     assert line["outcome"] == "saved"
@@ -537,14 +539,16 @@ async def test_a_caller_that_leaves_during_the_commit_does_not_keep_the_connecti
 @servers
 @pytest.mark.parametrize("tool", ["put_decision", "put_work"])
 async def test_a_server_that_accepts_and_says_nothing_does_not_keep_the_worker(
-    setup, proxied, short, tool
+    setup, proxied, monkeypatch, tool
 ):
     proxy, reg = proxied
     work = {"ticket": "ABC-1", "title": "Build the queue", "repo": "acme/widgets"}
     # An existing work item is read outside a transaction.
     assert (await _call("put_work", work))["isError"] is False
     proxy.go_silent()
-    result = await _call(tool, work if tool == "put_work" else _fields())
+    with monkeypatch.context() as patch:
+        patch.setattr(save_budget, "RECORD_SECONDS", 0.6)
+        result = await _call(tool, work if tool == "put_work" else _fields())
     assert _text(result) == TIMED_OUT
     # The shortest time a reconnect gets is 2 seconds; the proxy stays silent.
     assert await asyncio.to_thread(_lock_is_free, reg, 6)
@@ -678,7 +682,7 @@ def test_a_cut_never_reaches_a_socket_that_reused_the_descriptor():
     [("stall after the server", True), ("stall before the server", False), ("drop", False)],
 )
 async def test_an_unknown_commit_says_so_and_frees_the_connection(
-    setup, short, capsys, monkeypatch, mode, stored, quote
+    setup, short_commit, capsys, monkeypatch, mode, stored, quote
 ):
     proxy = Proxy(setup.target["url"])
     reg = Registry(RegistryDB(url=proxy.url))
