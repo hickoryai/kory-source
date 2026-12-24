@@ -147,8 +147,9 @@ on the next visit. It does the same when the sign-out request
 fails, for example because the IAP session has already expired or the server
 does not answer.
 
-Health checks, MCP, webhooks, review API tokens and the auto-review worker
-keep their own authentication. If IAP fronts those paths too, configure IAP so
+Health checks, MCP, webhooks, review API tokens, the auto-review worker and the
+workstations that poll for review work with their own association token keep
+their own authentication. If IAP fronts those paths too, configure IAP so
 they still reach Kory Source.
 
 To roll back, set `AUTH_PROVIDER` to `google` or `password`. Users sign in

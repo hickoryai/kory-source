@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Any
@@ -1343,7 +1343,7 @@ class AppDatabase:
             ]
 
     def delete_user(self, user_id: int) -> None:
-        """Delete a user and release the emails its Google account claimed."""
+        """Delete a user and release the emails its Google account claimed, or do neither."""
         emails = (
             "DELETE FROM google_emails "
             "WHERE google_sub = (SELECT google_sub FROM users WHERE id = ?)"
@@ -1351,13 +1351,17 @@ class AppDatabase:
         user = "DELETE FROM users WHERE id = ?"
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
-            self._sqlite_conn.execute(emails, (user_id,))
-            self._sqlite_conn.execute(user, (user_id,))
-            self._sqlite_conn.commit()
-        else:
-            with self._pg_cursor() as cur:
-                cur.execute(emails.replace("?", "%s"), (user_id,))
-                cur.execute(user.replace("?", "%s"), (user_id,))
+            with self._sqlite_conn:
+                self._sqlite_conn.execute(emails, (user_id,))
+                self._sqlite_conn.execute(user, (user_id,))
+            return
+        from mira.db.postgres import connect
+
+        # Its own connection: other threads share the main one, and a reconnect
+        # there could release the emails without deleting the user.
+        with closing(connect(self._url)) as conn, conn.transaction():
+            conn.execute(emails.replace("?", "%s"), (user_id,))
+            conn.execute(user.replace("?", "%s"), (user_id,))
 
     def delete_session(self, token: str) -> None:
         if self._backend == "sqlite":

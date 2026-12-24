@@ -6,21 +6,26 @@ These tests sign assertions with local keys and never reach Google or IAP.
 from __future__ import annotations
 
 import secrets
+import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import jwt
+import psycopg
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from mira.base_path import install_base_path
+from mira.dashboard import auth as auth_module
 from mira.dashboard import db as db_module
 from mira.dashboard import iap_auth
-from mira.dashboard.auth import AuthMiddleware, create_auth_router
+from mira.dashboard.auth import ASSOCIATION_HEADER, AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase
+from mira.db.postgres import connect
 from mira.registry import ticket_api
 from tests.server_db import BACKENDS, app_database
 
@@ -399,6 +404,30 @@ def test_documented_audience_forms_are_accepted(monkeypatch, audience):
     assert settings is not None and settings.audience == audience
 
 
+def test_workstations_reach_only_review_work_in_iap_mode(iap_client, monkeypatch):
+    verified = {"association": "workstation"}
+    monkeypatch.setattr(auth_module, "_verified_workstation", lambda t: verified.get(t, ""))
+
+    @iap_client.app.post("/api/auto-review/work")
+    @iap_client.app.post("/api/auto-review/work/{work_id}")
+    @iap_client.app.post("/api/auto-review/work/{work_id}/hand-back")
+    def work(request: Request):
+        return {"workstation": request.state.review_workstation}
+
+    live = {ASSOCIATION_HEADER: "association"}
+    for path in ("work", "work/aw_1", "work/aw_1/hand-back"):
+        url = f"/api/auto-review/{path}"
+        assert iap_client.post(url, headers=live).json() == {"workstation": "workstation"}
+        invalid = iap_client.post(url, headers={ASSOCIATION_HEADER: "expired"})
+        assert invalid.status_code == 401
+        assert invalid.json() == {"error": "A live workstation association is required"}
+        assert iap_client.post(url).json() == {"error": "Not authenticated"}
+    for path in ("auth/me", "auth/users", "auto-review/switch", "auto-review/tickets", "repos"):
+        refused = iap_client.get(f"/api/{path}", headers=live)
+        assert refused.status_code == 401
+        assert refused.json() == {"error": "Not authenticated"}
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_iap_user_writes_at_most_once_per_interval(backend, tmp_path, monkeypatch):
     with app_database(backend, str(tmp_path / "app.db")) as db:
@@ -481,6 +510,57 @@ def test_losing_a_concurrent_claim_changes_no_user(db):
     db.delete_user(winner.id)
     bound = db.iap_user("8002", "shared@example.com", False)
     assert bound is not None and bound.id == existing.id
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_failed_user_delete_keeps_the_user_and_its_emails(backend, tmp_path):
+    path = str(tmp_path / "app.db")
+
+    def run(db, sql):
+        """Run one statement on a connection of its own."""
+        if backend == "sqlite":
+            with closing(sqlite3.connect(path)) as conn, conn:
+                return conn.execute(sql).fetchall()
+        with closing(connect(db._url)) as conn, conn.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall() if cur.description else []
+
+    with app_database(backend, path) as db:
+        user = db.iap_user("9001", "old@example.com", False)
+        assert user is not None
+        assert db.iap_user("9001", "new@example.com", False) is not None
+        # A row that still refers to the user makes the server refuse its delete.
+        run(
+            db,
+            "CREATE TABLE user_holds (user_id INTEGER NOT NULL, "
+            "FOREIGN KEY (user_id) REFERENCES users(id))",
+        )
+        run(db, f"INSERT INTO user_holds (user_id) VALUES ({user.id})")
+        with pytest.raises(Exception, match="(?i)foreign key"):
+            db.delete_user(user.id)
+        assert len(run(db, f"SELECT id FROM users WHERE id = {user.id}")) == 1
+        emails = run(db, "SELECT email FROM google_emails WHERE google_sub = '9001'")
+        assert {row[0] for row in emails} == {"old@example.com", "new@example.com"}
+        assert db.iap_user("9002", "new@example.com", True) is None
+        run(db, "DROP TABLE user_holds")
+        db.delete_user(user.id)
+        assert run(db, "SELECT email FROM google_emails WHERE google_sub = '9001'") == []
+        assert user.id not in {u.id for u in db.list_users()}
+
+
+def test_user_delete_never_reconnects_between_its_statements(db, monkeypatch):
+    conn = MagicMock()
+    conn.transaction.return_value.__exit__.return_value = False
+    conn.execute.side_effect = [None, psycopg.OperationalError("connection lost")]
+    opened = Mock(return_value=conn)
+    monkeypatch.setattr("mira.db.postgres.connect", opened)
+    monkeypatch.setattr(db, "_backend", "postgres")
+    with pytest.raises(psycopg.OperationalError):
+        db.delete_user(1)
+    assert opened.call_count == 1 and conn.execute.call_count == 2
+    # The error reached the transaction, which rolls back.
+    assert conn.transaction.return_value.__exit__.call_args.args[0] is psycopg.OperationalError
+    conn.close.assert_called_once_with()
 
 
 def test_sources_and_docs_are_organization_neutral():
