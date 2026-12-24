@@ -4,12 +4,14 @@ import asyncio
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
 from mira.auto_review import routes
+from mira.auto_review.store import AutoReviewStore
 from mira.llm.kory import RouterTransportError
 from mira.registry.db import RegistryDB
 from mira.registry.decision_llm import EXTRACTOR, DecisionClassifier
@@ -17,7 +19,7 @@ from mira.registry.import_work import ImportWorkStore
 from mira.registry.imports import ImportRuns
 from mira.registry.service import Registry
 from tests import registry_policy as rp
-from tests.server_db import SERVERS, server_url
+from tests.server_db import SERVERS, app_database, server_url
 
 
 @pytest.fixture(params=["sqlite", *SERVERS])
@@ -254,9 +256,16 @@ async def test_no_worker_deadline_is_visible(queue):
         )
 
 
-async def test_routes_review_first_opt_in_and_no_unadmitted_answers(queue, monkeypatch):
-    from types import SimpleNamespace
+@pytest.fixture
+def app_settings(monkeypatch):
+    """Keep the import turn out of the app database the test modules share."""
+    kept = {}
+    db = SimpleNamespace(get_setting=kept.get, set_setting=kept.__setitem__)
+    monkeypatch.setattr(routes, "_db", lambda: db)
 
+
+@pytest.mark.usefixtures("app_settings")
+async def test_routes_review_first_opt_in_and_no_unadmitted_answers(queue, monkeypatch):
     store, run = queue
     work_id = enqueue(queue)
     review = SimpleNamespace(
@@ -299,9 +308,8 @@ async def test_routes_review_first_opt_in_and_no_unadmitted_answers(queue, monke
         assert store.get(work_id)["result_json"] == "{}"
 
 
+@pytest.mark.usefixtures("app_settings")
 async def test_route_keeps_worker_detail_on_an_import_failure(queue, monkeypatch):
-    from types import SimpleNamespace
-
     store, _run = queue
     work_id = enqueue(queue)
     reviews = SimpleNamespace(
@@ -332,9 +340,8 @@ async def test_route_keeps_worker_detail_on_an_import_failure(queue, monkeypatch
     assert json.loads(row["result_json"])["detail"] == detail
 
 
+@pytest.mark.usefixtures("app_settings")
 async def test_in_flight_review_does_not_block_an_import_claim(queue, monkeypatch):
-    from types import SimpleNamespace
-
     store, _run = queue
     work_id = enqueue(queue)
     review = SimpleNamespace(
@@ -385,6 +392,176 @@ async def test_in_flight_review_does_not_block_an_import_claim(queue, monkeypatc
             params={"exclude": "aw_review", "import_capacity": 1},
         )
         assert response.status_code == 204
+
+
+@pytest.fixture
+async def busy(queue, tmp_path, monkeypatch):
+    """Polls against a review queue that never empties, unless a test empties it."""
+    imports, _run = queue
+    kind = "sqlite" if not imports.db.server else "mysql" if imports.db.mysql else "postgres"
+    with app_database(kind, str(tmp_path / "app.db")) as db:
+        reviews = AutoReviewStore(db)
+        reviews.enqueue(
+            platform="github",
+            owner="example",
+            repo="project",
+            pr_number=1,
+            head_sha="a" * 40,
+            base_sha="b" * 40,
+            installation_id=1,
+        )
+        job = reviews.claim_next("executor", lease_seconds=600, deadline_seconds=600)
+        monkeypatch.setattr("mira.dashboard.api._app_db", db)
+        monkeypatch.setattr(routes, "_store", lambda: reviews)
+        monkeypatch.setattr(routes, "_import_store", lambda: imports)
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def worker(request, call_next):
+            request.state.auto_review_worker = True
+            return await call_next(request)
+
+        app.include_router(routes.router)
+
+        def review(**fields):
+            return reviews.create_work(
+                job.id, prompt="review", model="", timeout_seconds=1800, **fields
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+
+            async def poll(*running, import_capacity=1):
+                response = await client.post(
+                    "/api/auto-review/work",
+                    json={"exclude": list(running), "import_capacity": import_capacity},
+                )
+                return response.json()["work_id"] if response.status_code == 200 else None
+
+            yield SimpleNamespace(poll=poll, review=review, reviews=reviews, imports=imports)
+
+
+def _age(store, work_id, seconds):
+    store.db.execute(
+        "UPDATE registry_import_work SET created_at = ? WHERE id = ?",
+        (time.time() - seconds, work_id),
+    )
+
+
+async def test_an_overdue_import_goes_ahead_of_a_full_review_queue(queue, busy):
+    for _ in range(3):
+        busy.review()
+    work_id = enqueue(queue)
+    _age(busy.imports, work_id, routes.IMPORT_WAIT_SECONDS)
+    assert await busy.poll() == f"{work_id}:1"
+
+
+async def test_a_fresh_import_waits_behind_reviews(queue, busy):
+    first, second = busy.review(), busy.review()
+    work_id = enqueue(queue)
+    _age(busy.imports, work_id, routes.IMPORT_WAIT_SECONDS - 5)
+    assert await busy.poll() == first
+    assert await busy.poll(first) == second
+    assert await busy.poll(first, second) == f"{work_id}:1"
+
+
+async def test_a_waiting_review_goes_out_between_two_overdue_imports(queue, busy):
+    reviews = [busy.review() for _ in range(2)]
+    imports = [enqueue(queue) for _ in range(3)]
+    for age, work_id in zip((300, 250, 200), imports, strict=True):
+        _age(busy.imports, work_id, age)
+    order = []
+    for _ in range(5):
+        item = await busy.poll(*(name for name in order if name.startswith("aw_")))
+        order.append(item)
+        if item.startswith("iw_"):
+            assert busy.imports.answer(item, {"text": "{}", "actual_model": "grok-4.7"})
+    first, second, third = (f"{work_id}:1" for work_id in imports)
+    assert order == [first, reviews[0], second, reviews[1], third]
+
+
+async def test_an_import_sent_to_an_idle_worker_counts_as_a_turn(queue, busy):
+    first, second = enqueue(queue), enqueue(queue)
+    assert await busy.poll() == f"{first}:1"
+    assert busy.imports.answer(f"{first}:1", {"text": "{}", "actual_model": "grok-4.7"})
+    _age(busy.imports, second, 300)
+    review = busy.review()
+    assert await busy.poll() == review
+    assert await busy.poll(review) == f"{second}:1"
+
+
+async def test_closing_a_conversation_is_not_the_review_between_two_imports(queue, busy):
+    first, second = enqueue(queue), enqueue(queue)
+    assert await busy.poll() == f"{first}:1"
+    assert busy.imports.answer(f"{first}:1", {"text": "{}", "actual_model": "grok-4.7"})
+    _age(busy.imports, second, 300)
+    close = busy.review(conversation_id="conv", close=True)
+    review = busy.review()
+    assert await busy.poll() == close
+    assert await busy.poll(close) == review
+
+
+async def test_a_review_claimed_before_an_import_does_not_end_its_turn(queue, busy, monkeypatch):
+    first, second = enqueue(queue), enqueue(queue)
+    earlier, waiting = busy.review(), busy.review()
+    claim_work = busy.reviews.claim_work
+
+    def claim_then_another_instance_sends_an_import(*args, **kwargs):
+        monkeypatch.setattr(busy.reviews, "claim_work", claim_work)
+        work = claim_work(*args, **kwargs)
+        assert routes._claim_import(busy.imports, "")["work_id"] == f"{first}:1"
+        return work
+
+    monkeypatch.setattr(busy.reviews, "claim_work", claim_then_another_instance_sends_an_import)
+    assert await busy.poll() == earlier
+    assert busy.imports.answer(f"{first}:1", {"text": "{}", "actual_model": "grok-4.7"})
+    _age(busy.imports, second, 300)
+    assert await busy.poll(earlier) == waiting
+    assert await busy.poll(earlier, waiting) == f"{second}:1"
+
+
+async def test_a_poll_that_missed_another_import_sends_the_review(queue, busy, monkeypatch):
+    first, second = enqueue(queue), enqueue(queue)
+    _age(busy.imports, first, 400)
+    _age(busy.imports, second, 300)
+    review = busy.review()
+    claim = busy.imports.claim
+
+    def claim_after_another_instance():
+        # The other instance's import goes out and is answered before this claim.
+        monkeypatch.setattr(busy.imports, "claim", claim)
+        assert routes._claim_import(busy.imports, "")["work_id"] == f"{first}:1"
+        assert busy.imports.answer(f"{first}:1", {"text": "{}", "actual_model": "grok-4.7"})
+        return claim()
+
+    monkeypatch.setattr(busy.imports, "claim", claim_after_another_instance)
+    assert await busy.poll() == review
+    row = busy.imports.get(second)
+    assert (row["state"], row["attempt"]) == ("pending", 0)
+    assert await busy.poll(review) == f"{second}:1"
+
+
+async def test_an_overdue_import_keeps_the_claims_on_running_reviews(queue, busy):
+    running = busy.review()
+    assert await busy.poll() == running
+    busy.review()
+    with busy.reviews._cursor() as cur:
+        cur.execute("UPDATE auto_review_work SET claim_expires_at = 1 WHERE id = ?", (running,))
+    work_id = enqueue(queue)
+    _age(busy.imports, work_id, 300)
+    assert await busy.poll(running) == f"{work_id}:1"
+    with busy.reviews._cursor() as cur:
+        cur.execute("SELECT claim_expires_at FROM auto_review_work WHERE id = ?", (running,))
+        assert cur.fetchone()[0] > time.time()
+
+
+async def test_an_overdue_import_needs_import_capacity_and_admission(queue, busy):
+    first, second = busy.review(), busy.review()
+    _age(busy.imports, enqueue(queue), 300)
+    assert await busy.poll(import_capacity=0) == first
+    rp.install(None)
+    assert await busy.poll(first) == second
 
 
 async def test_worker_reserves_review_capacity_during_import(monkeypatch):

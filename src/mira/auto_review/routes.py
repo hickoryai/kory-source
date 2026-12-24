@@ -24,17 +24,21 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mira.auto_review.config import ENV_TOKEN, MAX_ASSOCIATION_CHARS, set_paused, switch_view
 from mira.auto_review.reviewer_routing import prompt_models
-from mira.auto_review.store import AutoReviewStore, AutoReviewWork
+from mira.auto_review.store import IMPORT_TURN_SETTING, AutoReviewStore, AutoReviewWork
 from mira.dashboard.auth import ASSOCIATION_HEADER
 from mira.llm.kory_model import resolution_fields
 from mira.tracing.review_usage import token_fields
 
 if TYPE_CHECKING:
+    from mira.registry.import_work import ImportWorkStore
     from mira.registry.worker_pool import ReviewPool
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/auto-review", tags=["auto-review"])
+
+# An import request that has waited this long goes ahead of the next review call.
+IMPORT_WAIT_SECONDS = 120
 
 WORK_ERRORS = ("seat_exhausted", "workstation_outage", "model_mismatch", "timeout")
 # A seat worker names itself here on every poll and answer. The first worker
@@ -258,24 +262,61 @@ def poll_work_query(
     return _next_work(tuple(exclude or ()), import_capacity, worker)
 
 
+def _import_overdue(imports: ImportWorkStore) -> bool:
+    """Whether an admitted import has waited past ``IMPORT_WAIT_SECONDS``."""
+    now = time.time()
+    overdue = imports.db.execute(
+        "SELECT id FROM registry_import_work "
+        "WHERE state = 'pending' AND created_at <= ? AND deadline_at > ?",
+        (now - IMPORT_WAIT_SECONDS, now),
+    )
+    rows = (imports.get(work_id) for (work_id,) in overdue)
+    return any(row is not None and imports.admitted(row) for row in rows)
+
+
+def _claim_import(imports: ImportWorkStore, turn: str) -> dict | None:
+    """Claim an import and record its turn. ``turn`` is what this poll read at its start."""
+    item = imports.claim()
+    if item is None:
+        return None
+    # An import records its turn before its worker sees it, and only one is out at
+    # a time. So a new turn here means another instance sent one since this poll
+    # began, and a review call may be due first.
+    if (_db().get_setting(IMPORT_TURN_SETTING) or "") not in ("", turn):
+        imports.hand_back(item["work_id"])
+        return None
+    _db().set_setting(IMPORT_TURN_SETTING, item["work_id"])
+    return item
+
+
 def _next_work(
     exclude: tuple[str, ...],
     import_capacity: int,
     worker: SeatWorker,
     held: tuple[str, ...] | None = None,
 ) -> Response:
-    # Review work this worker is not already running still comes first.
+    store = _store()
+    # Workers that omit import_capacity never receive an import envelope.
+    imports = _import_store() if import_capacity and not worker.personal else None
+    # Read before any claim, so a review call ends only a turn that came before it.
+    turn = (_db().get_setting(IMPORT_TURN_SETTING) or "") if imports is not None else ""
+    if imports is not None and not turn and _import_overdue(imports):
+        # This poll claims no review call, so renew the ones in flight here.
+        store.claim_work(worker.id, exclude, claim=False)
+        if (item := _claim_import(imports, turn)) is not None:
+            return JSONResponse(item)
+    # Otherwise review work this worker is not already running comes first.
     # In-flight review rows stay pending until answered, so the worker's own
     # ids are excluded. The claim keeps a call another worker took out of
     # this answer, and renews this worker's claims on the excluded ids.
     pool = worker.pool()
-    work = _store().claim_work(worker.id, exclude, only_conversations=held, pool=pool)
-    if work is None and import_capacity and not worker.personal:
-        # Workers that omit import_capacity never receive an import envelope.
-        imports = _import_store()
-        item = imports.claim() if imports is not None else None
-        if item is not None:
-            return JSONResponse(item)
+    work = store.claim_work(worker.id, exclude, only_conversations=held, pool=pool)
+    if imports is not None:
+        if work is None:
+            if (item := _claim_import(imports, turn)) is not None:
+                return JSONResponse(item)
+        elif turn and not work.is_close:
+            store.end_import_turn(turn)
     if work is None:
         return Response(status_code=204)
     offer: dict[str, Any] = {
