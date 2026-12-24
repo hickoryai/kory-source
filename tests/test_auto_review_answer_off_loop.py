@@ -9,6 +9,7 @@ transaction or lock behind.
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -81,6 +82,22 @@ def _claimed_work(store: AutoReviewStore, number: int = 7, held: tuple[str, ...]
 
 
 @contextmanager
+def _no_gc_pause() -> Iterator[None]:
+    """Hold off automatic garbage collection while the block is timed.
+
+    A full collection stops every thread. Late in the suite it can take longer
+    than ``MAX_LAG``, which reads as a stalled loop when no route blocked it.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@contextmanager
 def _loop_lag() -> Iterator[list[float]]:
     """Record the longest gap between event loop ticks while the block runs."""
     worst = [0.0]
@@ -96,7 +113,8 @@ def _loop_lag() -> Iterator[list[float]]:
 
     task = asyncio.get_running_loop().create_task(beat())
     try:
-        yield worst
+        with _no_gc_pause():
+            yield worst
     finally:
         stop.set()
         task.cancel()
@@ -262,11 +280,13 @@ async def test_cancelled_answer_finishes_its_transaction_and_frees_the_lock(
             await _wait_for(entered)
             await asyncio.sleep(0.05)
             assert not finished.is_set()  # blocked on the held lock
-            answer.cancel()
-            cancelled_at = time.monotonic()
-            with pytest.raises(asyncio.CancelledError):
-                await answer
-            assert time.monotonic() - cancelled_at < MAX_LAG
+            with _no_gc_pause():
+                answer.cancel()
+                cancelled_at = time.monotonic()
+                with pytest.raises(asyncio.CancelledError):
+                    await answer
+                waited = time.monotonic() - cancelled_at
+            assert waited < MAX_LAG
             assert not finished.is_set()
             lock.release()
             released = True
