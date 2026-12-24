@@ -116,6 +116,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Questions about decision history read in batches.** `ask_source_question` and
+  `explain_pr_decisions` read each linked decision, its links, its quotes and its
+  attributions with queries of their own, so a question about 40 decisions made
+  about 800 reads. They now read each level of links, and all the evidence, in
+  one batch, and the number of reads no longer grows with the number of
+  decisions. The answers, their order, the access checks and the limits are
+  unchanged.
 - **Open streams and waiting reviews no longer slow every other request.** Each
   open agent or workstation stream, and each review call waiting for a seat, polls
   the database. The polls queued for one connection on the threads that all
