@@ -413,3 +413,31 @@ def test_a_reading_saved_before_the_upgrade_is_remembered(pooled):
     corrected = pooled.send(pooled.clock.now, 90)
     pooled.clock.now += 30
     assert pooled.send(ahead, 5) == corrected
+
+
+@pytest.mark.parametrize("corrected_first", [True, False])
+def test_a_slightly_fast_clock_keeps_reporting_after_a_far_ahead_reading(pooled, corrected_first):
+    ahead = pooled.clock.now + 86400
+    pooled.send(ahead, 5)
+    if corrected_first:
+        pooled.clock.now += 60
+        pooled.send(pooled.clock.now, 20)
+    for percent in range(30, 40):
+        pooled.clock.now += 60
+        saved = pooled.send(pooled.clock.now + 5, percent)
+        assert saved["overall"]["session"]["percent"] == percent
+        assert saved["received_at"] == pooled.clock.now
+    assert pooled.usable()
+    # The far-ahead reading is still refused.
+    assert pooled.send(ahead, 5) == saved
+
+
+@pytest.mark.parametrize("corrected_first", [True, False])
+def test_the_clock_allowance_ends_at_its_limit(pooled, corrected_first):
+    before = pooled.send(pooled.clock.now + 86400, 5)
+    pooled.clock.now += 60
+    if corrected_first:
+        before = pooled.send(pooled.clock.now, 20)
+    limit = pooled.clock.now + wp.CLOCK_ALLOWANCE_SECONDS
+    assert pooled.send(limit + 1, 30) == before
+    assert pooled.send(limit, 40)["read_at"] == limit

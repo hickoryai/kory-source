@@ -40,6 +40,9 @@ MAX_WINDOW_MINUTES = 10 * 366 * 24 * 60
 # Unix seconds. A time in milliseconds is past this and is refused.
 MAX_TIME = 100_000_000_000
 RESERVE_KINDS = ("session", "weekly")
+# A clock this little ahead still counts as right. Without it, one far-ahead
+# report would shut out a workstation whose corrected clock runs slightly fast.
+CLOCK_ALLOWANCE_SECONDS = 30
 
 _PROVIDER = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 
@@ -205,11 +208,12 @@ def parse_report(value: Any) -> dict:
 def store_report(service: Workstations, workstation_id: str, report: dict, now: float) -> None:
     """Under the lock: replace the workstation's last report. Keeps its reserve.
 
-    A reading dated ahead of this server's clock is saved only when it is newer
-    than every one before it, so a workstation whose clock ran ahead cannot make
-    old numbers look new, even after a corrected reading. A time that is not
-    ahead is always taken: it shows the reading's age, and the clock may have
-    been corrected. The same reading sent again keeps the time it first arrived.
+    A reading dated more than ``CLOCK_ALLOWANCE_SECONDS`` ahead of this server's
+    clock is saved only when it is newer than every one before it, so a
+    workstation whose clock ran ahead cannot make old numbers look new, even
+    after a corrected reading. Any other time is always taken: it shows the
+    reading's age, and the clock may have been corrected. The same reading sent
+    again keeps the time it first arrived.
     """
     rows = service.db.execute(
         "SELECT read_at, received_at, ahead_read_at FROM registry_workstation_pools "
@@ -218,7 +222,7 @@ def store_report(service: Workstations, workstation_id: str, report: dict, now: 
     )
     saved_read_at, first_received_at, ahead_read_at = rows[0] if rows else (0, 0, 0)
     latest = max(saved_read_at, ahead_read_at)
-    if now < report["read_at"] <= latest:
+    if now + CLOCK_ALLOWANCE_SECONDS < report["read_at"] <= latest:
         return
     if report["read_at"] == saved_read_at:
         now = first_received_at
