@@ -456,8 +456,9 @@ router or agent CLI and installs only the Codex CLI.
 A newer push does not cancel a review that is already running. That review
 posts on the head it started, and at most one newer head of the same pull
 request stays queued behind it. A later push replaces that queued head.
-Shutdown puts an unposted running head back on the queue. A head that has
-started posting is left alone.
+Shutdown puts an unposted running head back on the queue, in its earlier place.
+A head that has started posting is left alone. An orderly shutdown does not
+count as an interruption; a crash does.
 The third interruption skips the head with error code `interrupted_retry_cap`
 instead of queueing it again, so a head that keeps stopping the service is not
 retried forever.

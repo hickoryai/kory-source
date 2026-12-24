@@ -51,6 +51,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   others wait in the queue. Set `KORY_SOURCE_WORKER_REVIEW_LIMIT` to choose the
   number. Upgrade the service before its workers: an older service rejects a
   newer worker's polls. See `docs/review-pipeline.md`.
+- **A release no longer uses up a review's three interruptions.** An orderly
+  shutdown puts running reviews back in their place and does not count toward
+  the limit. A crash still counts. An instance that a newer release has replaced
+  takes no new reviews and keeps the ones it runs. The server now waits at most
+  5 seconds for open connections when it stops, so an open dashboard tab cannot
+  keep the review shutdown from running. The first release with this change is
+  replaced as before. See `docs/review-pipeline.md`.
 - **A search with Jev on ranks the word matches once.** It used to rank them
   again after Jev answered. The answer is the same, except that a decision
   written while Jev is scoring is not ranked until the next search. Each
