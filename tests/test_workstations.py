@@ -24,6 +24,7 @@ from mira.registry import set_registry, workstation_stream, workstations
 from mira.registry.auth import STREAM_AUDIENCE, WORKSTATION_STREAM_AUDIENCE
 from mira.registry.workstations import (
     ASSOCIATION_TTL_SECONDS,
+    CHECKIN_INTERVAL_SECONDS,
     INACTIVE_AFTER_SECONDS,
     START_CLAIM_SECONDS,
     UNCONFIRMED_AFTER_SECONDS,
@@ -146,6 +147,21 @@ def checkin(ws, repositories=None, capacity=None) -> dict:
         frame["capacity"] = capacity
     ws.send_json(frame)
     return frames_until(ws, "checkin_result")
+
+
+def pass_time(src: Source, ws, seconds: float) -> dict:
+    """Move the clock on while the workstation keeps checking in. Returns the last result.
+
+    The stream polls all the time, and closes a connection whose last check-in is
+    too old. After one long jump it can do so before the next check-in arrives.
+    """
+    while True:
+        step = min(seconds, CHECKIN_INTERVAL_SECONDS)
+        src.clock.now += step
+        result = checkin(ws)
+        seconds -= step
+        if seconds <= 0:
+            return result
 
 
 def ready(ws) -> dict:
@@ -616,8 +632,7 @@ def test_only_a_valid_association_groups_a_session_under_a_workstation(source, p
         kept = source.ok(agent, "renew_agent_session", session_id="legacy", lease=legacy["lease"])
         assert kept["workstation_id"] == wid
         # Each check-in issues a fresh token; an expired one verifies nothing.
-        source.clock.now += ASSOCIATION_TTL_SECONDS - 30
-        fresh = checkin(ws)["association"]["token"]
+        fresh = pass_time(source, ws, ASSOCIATION_TTL_SECONDS - 30)["association"]["token"]
         source.clock.now += 31
         assert (
             register(source, agent, session_id="late", workstation_association=token)[
@@ -997,8 +1012,7 @@ def test_a_lost_confirmation_is_reconciled_and_never_relaunched(source, people):
         assert ws.receive_json() == {"type": "pong"}
 
         # No outcome for 15 minutes: not confirmed. Source does not send it again.
-        source.clock.now += UNCONFIRMED_AFTER_SECONDS + 1
-        checkin(ws)
+        pass_time(source, ws, UNCONFIRMED_AFTER_SECONDS + 1)
         stored = start_status(owner, request["id"]).json()
         assert (stored["status"], stored["code"]) == ("unconfirmed", "not_confirmed")
         ws.send_json({"type": "ping"})

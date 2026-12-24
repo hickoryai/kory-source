@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
@@ -17,28 +18,54 @@ from mira.tracing import datadog
 logger = logging.getLogger(__name__)
 
 
-def connect(url: str, *, timeout: int | None = None) -> Any:
+def connect(url: str, *, timeout: int | None = None, connect_timeout: int | None = None) -> Any:
+    """Open a connection. ``timeout`` also limits MySQL's later reads and writes;
+    ``connect_timeout`` limits only the connecting."""
     kind = backend(url)
     with datadog.span("mira.db.connect", tags={"mira.backend": kind}):
         if kind == "mysql":
             from mira.db import mysql
 
-            return mysql.connect(url) if timeout is None else mysql.connect(url, timeout=timeout)
+            if timeout is not None:
+                return mysql.connect(url, timeout=timeout)
+            if connect_timeout is not None:
+                return mysql.connect(url, connect_timeout=connect_timeout)
+            return mysql.connect(url)
 
         import psycopg
 
-        kwargs = {} if timeout is None else {"connect_timeout": timeout}
+        limit = timeout if timeout is not None else connect_timeout
+        kwargs = {} if limit is None else {"connect_timeout": limit}
         return psycopg.connect(url, autocommit=True, **kwargs)
 
 
-def reconnect(url: str, conn: Any | None) -> Any:
+def pin_socket(conn: Any) -> socket.socket | None:
+    """A duplicate of ``conn``'s socket, or None when the connection is closed.
+
+    Another thread can shut it down to make a stalled call on ``conn`` fail; the
+    connection object itself is not safe to close while a thread uses it. Only
+    the thread that uses ``conn`` may call this, so the descriptor is still its own.
+    """
+    try:
+        raw = getattr(conn, "raw", None)
+        fd = conn.fileno() if raw is None else raw._sock.fileno()
+        return socket.fromfd(fd, socket.AF_INET, socket.SOCK_STREAM)
+    except Exception:
+        return None
+
+
+def reconnect(url: str, conn: Any | None, *, connect_timeout: int | None = None) -> Any:
     """Close a stale handle and open a fresh connection."""
     logger.warning("Database connection stale, reconnecting")
     with datadog.span("mira.db.reconnect"):
         if conn is not None:
             with suppress(Exception):
                 conn.close()
-        return connect(url)
+        return (
+            connect(url)
+            if connect_timeout is None
+            else connect(url, connect_timeout=connect_timeout)
+        )
 
 
 def is_lost_connection(exc: BaseException) -> bool:
