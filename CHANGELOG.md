@@ -120,6 +120,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Decision searches no longer stall every few minutes.** The server keeps an
+  index of people's private wording and built all of it again every four to five
+  minutes. That kept it busy for most of a second, so a search beside a save
+  could miss its two-second limit. The pass still reads every row, so it finds
+  the same changes, but it works out only the rows that changed. See
+  `docs/decision-wording.md`.
 - **A long import no longer silences open streams or other saves.** An import of
   one long transcript kept a lock for many minutes. The first save that needed
   this lock waited on the connection that all other work of the process shares,
