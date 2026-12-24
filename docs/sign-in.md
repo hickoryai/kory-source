@@ -86,9 +86,12 @@ of its own.
 | `AUTH_PROVIDER` | `iap` |
 | `AUTH_IAP_AUDIENCE` | The IAP JWT audience, such as `/projects/123456789/global/backendServices/987654321` |
 | `AUTH_ADMIN_EMAILS` | Optional comma-separated addresses that receive dashboard admin access |
+| `AUTH_IAP_EXTRA_AUDIENCES` | Optional comma-separated further audiences to accept (see below) |
 
 IAP's access policy decides who reaches the dashboard. Grant access there, to
-Google accounts or groups. `AUTH_IAP_ALLOWED_DOMAINS` is not supported: if it
+Google accounts or groups. With
+[extra audiences](#accepting-assertions-from-another-iap-resource), each listed
+resource's policy also admits people. `AUTH_IAP_ALLOWED_DOMAINS` is not supported: if it
 is set, sign-in is unavailable, so that nobody relies on a second gate that
 restricts nothing.
 
@@ -98,16 +101,47 @@ Engine it is `/projects/PROJECT_NUMBER/apps/PROJECT_ID`. Use the value Google
 Cloud shows for your resource. A missing or malformed audience makes sign-in
 unavailable.
 
+### Accepting assertions from another IAP resource
+
+A proxy that sits behind its own IAP resource can forward the assertion it
+received, so that people do not sign in twice. That assertion carries the
+proxy's audience. List each such audience in `AUTH_IAP_EXTRA_AUDIENCES`,
+separated by commas:
+
+```
+AUTH_IAP_EXTRA_AUDIENCES=/projects/123456789/global/backendServices/111,/projects/123456789/global/backendServices/222
+```
+
+`AUTH_IAP_AUDIENCE` is still required and still accepted. Unset or empty, only
+it is accepted. One malformed entry makes sign-in unavailable. Restart Kory
+Source after changing the list.
+
+Listing an audience has a cost. Weigh it before you add one:
+
+- The proxy, or anyone who controls the machine it runs on, can replay a
+  person's assertion to Kory Source until it expires. IAP assertions last about
+  10 minutes, and Kory Source allows 30 seconds of clock difference. A replay
+  can do anything that person can, including admin actions.
+- For a listed audience, the access policy of that resource decides who reaches
+  the dashboard, not the access policy of Kory Source's own resource. To remove
+  a person's access, remove it from every listed resource as well as from Kory
+  Source's own.
+
+The proxy must reach Kory Source without passing through a Google Cloud load
+balancer. The load balancer removes an `x-goog-iap-jwt-assertion` header that a
+client sends.
+
 On every dashboard API request Kory Source verifies the
 `x-goog-iap-jwt-assertion` header: an ES256 signature from Google's IAP keys,
-the issuer `https://cloud.google.com/iap`, the exact configured audience, the
+the issuer `https://cloud.google.com/iap`, an exact configured audience, the
 issue and expiry times (allowing 30 seconds of clock difference), a Google
 account subject and an email. Kory Source
 fetches the IAP keys in the background and refreshes them when Google's
 `Cache-Control` expiry passes, as it does for Google sign-in. A request without
 a valid assertion is refused. Kory Source never falls back to a session cookie
-or to IAP's unsigned `x-goog-authenticated-user-*` headers, so a request that
-reaches Kory Source without passing through IAP is refused.
+or to IAP's unsigned `x-goog-authenticated-user-*` headers. A request that
+reaches Kory Source directly is therefore refused unless it carries a valid,
+unexpired assertion for an accepted audience, such as one a proxy forwards.
 
 IAP also signs requests that another site makes the browser send. A request
 that changes something is therefore refused with `403` unless it carries
@@ -128,8 +162,9 @@ Platform, are refused.
 
 Admin access follows `AUTH_ADMIN_EMAILS` on every request. Kory Source records
 an IAP user's last sign-in time at most once every ten minutes. To remove a
-person's access, remove it in IAP; deleting the dashboard user does not stop a
-person IAP still admits from signing in again.
+person's access, remove it in IAP, on Kory Source's resource and on every
+resource listed in `AUTH_IAP_EXTRA_AUDIENCES`; deleting the dashboard user does
+not stop a person any of them still admits from signing in again.
 
 The dashboard asks IAP to answer an expired IAP session with `401` rather than
 a redirect: it sends `X-Requested-With: XMLHttpRequest` on its requests. On

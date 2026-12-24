@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **IAP sign-in can trust more than one audience.** `AUTH_IAP_EXTRA_AUDIENCES`
+  lists further IAP audiences, for a proxy that forwards the assertion its own
+  IAP resource issued. Unset, sign-in works as before. Such a proxy can replay a
+  person's assertion until it expires. See `docs/sign-in.md`.
 - **A workstation can retry a registration whose reply was lost.**
   `register_workstation` takes an optional `registration_key` that the caller
   saves before its first call. The same key from the same person returns the same
