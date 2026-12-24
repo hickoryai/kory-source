@@ -133,6 +133,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A lost Linear connection no longer reads as a failed save.** When the
+  connection drops after a ticket edit was sent, the answer now says the edit may
+  have been saved and to check the ticket in Linear. A connection that was never
+  made says nothing was saved.
 - **The review worker asks for work again soon after a lost answer.** Each
   request for work now has its own 90-second limit instead of the 31-minute limit
   of a model call. Calls already running continue. After two unanswered requests

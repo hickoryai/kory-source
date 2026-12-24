@@ -585,12 +585,19 @@ class LinearIssueWriter:
         except (httpx.ConnectTimeout, httpx.PoolTimeout):
             # The request never left.
             raise LinearError("Linear did not answer in time; nothing was saved") from None
+        except httpx.ConnectError as exc:
+            # No connection was made, so the request never left.
+            raise LinearError(f"could not reach Linear: {exc}; nothing was saved") from None
         except (TimeoutError, httpx.TimeoutException):
             raise LinearError(
                 "Linear did not answer in time; check the ticket there before saving again"
             ) from None
         except httpx.TransportError as exc:
-            raise LinearError(f"could not reach Linear: {exc}") from None
+            # The request may have reached Linear before the connection failed.
+            raise LinearError(
+                f"lost the connection to Linear: {exc}; the edit may have been saved, "
+                "so check the ticket there before saving again"
+            ) from None
         if resp.status_code != 200:
             raise LinearError(
                 f"Linear refused the edit: HTTP {resp.status_code}: {resp.text[:200]}"
