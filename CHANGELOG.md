@@ -50,6 +50,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A decision whose words are all hidden shows neutral text.** Its plain title
+  and plain summary were only the hidden marker, and its wording was reported as
+  visible. They now show the usual placeholders, also for a title that is just
+  the cut-off start of a hidden text, and `wording.visible` is false. A search
+  never matches placeholder words. See `docs/decision-wording.md`.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.
