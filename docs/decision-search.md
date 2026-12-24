@@ -66,12 +66,11 @@ A word search ranks by relevance:
 The word index (`registry_search_words`) holds each decision's words once,
 with where each appears: title, summary or body, plain title, plain summary.
 A stem's matches are a range read on that index, not a scan of every
-decision's text. SQL picks the 1,000 decisions in scope that match the most
-stems in text the reader may read. One read of the word index alone counts
-every match. That is exact for a decision whose wording the reader may read and
-at least the true count for one with hidden wording. So the search walks the
-matches in that order, counts the hidden ones exactly, and stops when no later
-one can still be among the best. On Postgres, when the scope holds at least half
+decision's text. One read of the word index alone counts every match. That is
+exact for a decision that hides nothing from the reader, and at least the true
+count for any other. So the search walks the matches in that order, counts each
+one again in the words the reader may read, and stops when no later one can
+still be among the best 1,000. On Postgres, when the scope holds at least half
 of the indexed decisions, the matches are counted per decision first, and only
 the decisions that match as many stems as the last one needed are looked up. A
 topic of 20 words matches most decisions, and looking each one up took longer
@@ -80,8 +79,8 @@ is every scope on SQLite and MySQL, where that is faster. Both ways give the
 same results in the same order. On Postgres a search connection may use 16 MB
 for each sort or grouping (`work_mem`), or the server's own setting if that is
 larger, so that these counts stay out of temporary files. The service then ranks
-them in Python from their matching words, the same way on SQLite, Postgres and
-MySQL. Cursors work as before. If the ranked results change between pages,
+the best in Python from their matching words, the same way on SQLite, Postgres
+and MySQL. Cursors work as before. If the ranked results change between pages,
 restart the search.
 
 Every write of a decision's text reindexes it in the same transaction. The
@@ -105,6 +104,32 @@ Postgres and MySQL statements have a three-second deadline. SQLite reads also
 interrupt statements when the request budget expires. A timed-out read keeps
 its slot until the reader exits so retries cannot build up behind a slow query.
 Their replies are built on their own threads, not the shared pool.
+
+### Words a reader may not see
+
+A bot's text can quote or copy a person's words, and other readers see
+`[their exact words are hidden]` there (see
+[decision-wording.md](decision-wording.md)). Those words never change another
+reader's matches, their order, the count or whether there are more pages. The
+marker's own words do not match either. The person who typed the words still
+finds copies of them.
+
+Most decisions hide nothing, and a quick test clears those. The rest go through
+the same hiding code as every answer. What it leaves is kept in memory
+(`mira.registry.readable_words`): one answer for all readers who typed none of
+the words in the decision, and one apart for a reader who did. An answer holds
+only words its readers may read. It is used again only while the record and its
+linked texts are unchanged, and only if no private wording that changed since
+shares six words in a row with the record. Every search first brings the private
+wording up to date from the database, whichever server instance wrote it.
+
+A server that starts prepares these answers for every decision in the
+background, newest first, on its own thread and for at most about half of one
+core. Until it finishes, a search prepares the ones it needs and is slower.
+
+A review's own searches (its decision check and its prompt tool) are the
+exception. They find the same matches, in the order that counts all words, so
+the judge loses no candidate. The hidden words are still never in the answer.
 
 ## Filters
 

@@ -23,8 +23,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 # Candidates read for one ranked search. SQL orders them by how many stems
@@ -243,23 +242,24 @@ def words(text: str) -> set[str]:
     return set(_WORD.findall(str(text or "").lower()))
 
 
-class _Stems(dict[str, frozenset[str]]):
-    """Word -> the query stems it starts with, worked out once for each word.
+class Stems:
+    """Which stems a set of words matches, as one bit for each stem.
 
-    The candidates of one search share most of their words, so testing every stem
-    against every word of every candidate repeats the same few tests.
+    The same words come back in most records, so each is compared once.
     """
 
-    def __init__(self, terms: Iterable[str]) -> None:
-        super().__init__()
-        self._terms = tuple(terms)
+    def __init__(self, terms: Sequence[str]) -> None:
+        self._stems = [(1 << i, term) for i, term in enumerate(terms)]
+        self._seen: dict[str, int] = {}
 
-    def __missing__(self, word: str) -> frozenset[str]:
-        found = self[word] = frozenset(t for t in self._terms if word.startswith(t))
+    def held(self, words: Iterable[str]) -> int:
+        found = 0
+        for word in words:
+            bits = self._seen.get(word)
+            if bits is None:
+                bits = self._seen[word] = sum(b for b, term in self._stems if word.startswith(term))
+            found |= bits
         return found
-
-    def of(self, words: Iterable[str]) -> set[str]:
-        return set().union(*map(self.__getitem__, words))
 
 
 @dataclass(frozen=True)
@@ -283,25 +283,25 @@ def rank(candidates: Iterable[Candidate], terms: list[str], total: int) -> list[
     rows = list(candidates)
     if not terms:
         return [c.id for c in rows]
-    stems = _Stems(terms)
+    stems = Stems(terms)
+    bits = {t: 1 << i for i, t in enumerate(terms)}
     parsed = []
     for c in rows:
-        in_title = stems.of(words(c.title))
-        parsed.append((c, in_title, in_title | stems.of(words(c.text))))
-    counts = Counter(t for _, _, found in parsed for t in found)
-    df = {t: counts[t] for t in terms}
+        in_title = stems.held(words(c.title))
+        parsed.append((c, in_title, in_title | stems.held(words(c.text))))
+    df = {t: sum(1 for _, _, held in parsed if held & bits[t]) for t in terms}
     total = max(int(total), len(rows), 1)
     rare_df = max(RARE_MIN, int(RARE_SHARE * total))
     idf = {t: math.log((total + 1) / (df[t] + 0.5)) + 0.1 for t in terms}
     need = min(2, len(terms))
     scored = []
-    for c, in_title, found in parsed:
-        matched = [t for t in terms if t in found]
+    for c, in_title, held in parsed:
+        matched = [t for t in terms if held & bits[t]]
         if not matched:
             continue
         if len(matched) < need and not any(df[t] <= rare_df for t in matched):
             continue
-        score = sum(idf[t] * (TITLE_WEIGHT if t in in_title else 1.0) for t in matched)
+        score = sum(idf[t] * (TITLE_WEIGHT if in_title & bits[t] else 1.0) for t in matched)
         scored.append((-round(score, 6), 0 if c.person else 1, -c.confidence, -c.created_at, c.id))
     scored.sort()
     return [row[-1] for row in scored]

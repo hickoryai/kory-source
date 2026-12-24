@@ -37,6 +37,7 @@ import re
 import threading
 import time
 import weakref
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -65,9 +66,13 @@ ANSWER_OPTION = "option"
 
 # One quotation, line breaks included, and one run of ``>`` lines are each one passage.
 _QUOTED = re.compile(r'"([^"]+?)"|“([^”]+?)”|(?<!\w)\x27([^\x27]+?)\x27(?!\w)|‘([^’]+?)’')
+_QUOTE_MARKS = "\"'“‘"
 _BLOCKQUOTE = re.compile(r"^[ \t]*>[^\n]*(?:\n[ \t]*>[^\n]*)*", re.M)
 _WORD = re.compile(r"\S+")
 _PUNCT = re.compile(r"[^\w]+")
+_INNER_PUNCT = re.compile(r"[^\w\s]+")
+_ASCII_PUNCT = bytes(i for i in range(128) if _INNER_PUNCT.match(chr(i)))
+_PLAIN_ID = re.compile(r"[A-Za-z0-9_-]+")
 _BATCH = 500
 
 
@@ -136,6 +141,18 @@ def _tokens(text: str) -> list[tuple[int, int, str]]:
     return out
 
 
+def _norms(text: str) -> list[str]:
+    """The words ``_tokens`` finds, without their places. Many times faster."""
+    # Bytes are much quicker to clear of punctuation, and most text is ASCII.
+    if text.isascii():
+        return text.encode().translate(None, _ASCII_PUNCT).lower().decode().split()
+    return _INNER_PUNCT.sub("", text.casefold()).split()
+
+
+def _runs_of(words: list[str], n: int) -> Iterator[tuple[str, ...]]:
+    return zip(*(words[i:] for i in range(n)), strict=False)
+
+
 Grams = dict[int, set[tuple[str, ...]]]
 
 
@@ -171,6 +188,13 @@ def scrub(text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None 
 Spans = list[tuple[int, int]]
 
 
+def _holds(known: set[tuple[str, ...]] | HandRuns, runs: Iterable[tuple[str, ...]]) -> bool:
+    """False only when none of ``runs`` is in ``known``. Far cheaper than placing them."""
+    if isinstance(known, HandRuns):
+        return known.may_hold(runs)
+    return not known.isdisjoint(runs)
+
+
 def _hidden_spans(
     text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None = None
 ) -> Spans:
@@ -185,10 +209,11 @@ def _hidden_spans(
     for match in _BLOCKQUOTE.finditer(text):
         if len(_tokens(match.group())) >= MIN_WORDS:
             spans.append(match.span())
+    norms = _norms(text)
     # The record's own hidden texts and the corpus index are looked up side by
     # side: copying the corpus index into a union per call costs its whole size.
     lookups = [*grams_of(hidden).items(), *(index or {}).items()]
-    if lookups:
+    if lookups and any(_holds(known, _runs_of(norms, n)) for n, known in lookups):
         tokens = _tokens(text)
         words = [t[2] for t in tokens]
         covered = [False] * len(tokens)
@@ -280,6 +305,18 @@ def _marks(n: int) -> str:
     return ", ".join("?" for _ in range(n))
 
 
+def _id_list(ids: list[str]) -> tuple[str, list[str]]:
+    """``ids`` for an ``IN`` list, and what to bind.
+
+    Record ids are inlined: hundreds of bound values take a server longer to
+    plan than the read itself. Only letters, digits, ``_`` and ``-`` are
+    inlined, so a literal cannot end early. Any other id binds the whole list.
+    """
+    if all(_PLAIN_ID.fullmatch(i) for i in ids):
+        return ", ".join(f"'{i}'" for i in ids), []
+    return _marks(len(ids)), ids
+
+
 def _chunks(values: list[str], size: int = _BATCH) -> Iterator[list[str]]:
     for start in range(0, len(values), size):
         yield values[start : start + size]
@@ -319,6 +356,8 @@ _HAND_ROWS = (
 # so a reader waits for it only when it has not finished by _INDEX_TTL.
 _INDEX_TTL = 300.0
 _INDEX_REFRESH = 240.0
+# Changes to the private wording remembered, so kept answers they cannot touch stay.
+_CHANGES = 500
 _STAMP_SQL = (
     "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(LENGTH(typed_by) "
     "+ LENGTH(wording_source) + LENGTH(title) + LENGTH(summary) + LENGTH(body) "
@@ -359,11 +398,19 @@ class _HandState:
     stamp: tuple = ()
     built: float = 0.0
     version: int = 0
+    # A digest of who holds which run. Equal marks mean equal private wording,
+    # also after a full rebuild.
+    mark: int = 0
+    # The last changes, as ``(mark before, mark after, runs that changed)``.
+    changes: deque[tuple[int, int, frozenset]] = field(
+        default_factory=lambda: deque(maxlen=_CHANGES)
+    )
     rows: dict[str, tuple[tuple, str, frozenset]] = field(default_factory=dict)
     runs: dict[tuple[str, ...], dict[str, int]] = field(default_factory=dict)
 
     def apply(self, fresh: list[tuple[str, tuple, str, frozenset]], gone: Iterable[str]) -> None:
         """Rows read again (``(id, signature, typist, runs)``) and rows that left the hand set."""
+        before = self.mark
         old: list[tuple[str, frozenset]] = []
         for row_id, sig, who, runs in fresh:
             for run in runs:
@@ -383,10 +430,27 @@ class _HandState:
         for who, runs in old:
             for run in runs:
                 self._count(run, who, -1)
+        if self.mark != before:
+            touched = frozenset().union(*(r[3] for r in fresh), *(runs for _, runs in old))
+            self.changes.append((before, self.mark, touched))
+
+    def changed(self, until: int) -> tuple[set[int], frozenset]:
+        """The earlier marks whose changes up to ``until`` are all known, and those changes.
+
+        Every remembered change counts for each of the marks. That can name a
+        run that did not change since a late one, never leave one out.
+        """
+        steps = list(self.changes)
+        while steps and steps[-1][1] != until:
+            steps.pop()
+        return {s[0] for s in steps}, frozenset().union(*(s[2] for s in steps))
 
     def _count(self, run: tuple[str, ...], who: str, step: int) -> None:
         held = dict(self.runs.get(run) or {})
-        left = held.get(who, 0) + step
+        before = held.get(who, 0)
+        left = before + step
+        if (before > 0) != (left > 0):
+            self.mark ^= hash((run, who))
         if left > 0:
             held[who] = left
         else:
@@ -405,12 +469,47 @@ class HandRuns:
     """
 
     def __init__(self, state: _HandState, viewer: Viewer) -> None:
+        self._state = state
         self._runs = state.runs
         self._viewer = viewer
+        self.mark = state.mark
+        self._changes: tuple[set[int], ChangedRuns] | None = None
 
     def __contains__(self, run: object) -> bool:
         held = self._runs.get(run)  # type: ignore[call-overload]
         return bool(held) and any(not self._viewer.typed(who) for who in held)
+
+    def follows(self, mark: int) -> bool:
+        """Whether every run that changed since ``mark`` is known.
+
+        An answer made at ``mark`` while such a change arrived may have seen
+        part of it. That is safe to keep with ``mark``: the next reader looks
+        for the changed runs in the record, and makes the answer again if it
+        holds one. A half-made change is not known yet, so then this is false.
+        """
+        now = self._state.mark
+        return mark == now or mark in self._state.changed(now)[0]
+
+    def changed_since(self, mark: int) -> ChangedRuns | None:
+        """Runs that include every one whose holders changed since ``mark``, if known."""
+        if self._changes is None:
+            marks, runs = self._state.changed(self.mark)
+            self._changes = marks, ChangedRuns(runs)
+        return self._changes[1] if mark in self._changes[0] else None
+
+    def may_hold(self, runs: Iterable[tuple[str, ...]]) -> bool:
+        """False only when none of ``runs`` is anyone's private wording."""
+        return not self._runs.keys().isdisjoint(runs)
+
+    def for_nobody(self) -> HandRuns:
+        """The same runs, at the same mark, for a reader who typed none of them."""
+        runs = HandRuns(self._state, NOBODY)
+        runs.mark = self.mark
+        return runs
+
+    def typists(self, runs: Iterable[tuple[str, ...]]) -> set[str]:
+        """Everyone who typed one of ``runs``."""
+        return {who for run in runs for who in self._runs.get(run) or ()}
 
     def items(self) -> list[tuple[int, HandRuns]]:
         return [(COPIED_RUN, self)]
@@ -461,6 +560,8 @@ def _full_build(db: Any) -> _HandState:
         state.rows[row_id] = (sig, who, runs)
         for run in runs:
             counts = held.get(run)
+            if counts is None or who not in counts:
+                state.mark ^= hash((run, who))
             if counts is None:
                 held[run] = {who: 1}
             else:
@@ -474,6 +575,8 @@ def _install(db: Any, state: _HandState) -> _HandState:
         key = getattr(db, "wording_cache_key", None) or db
         current = _INDEX.get(key)
         if current is None or current.built < state.built:
+            if current is not None and current.mark == state.mark:
+                state.changes = current.changes
             _INDEX[key] = state
             return state
         return current
@@ -685,11 +788,12 @@ class Store:
         lookup = sorted({aliases.get(i, i) for i in wanted})
         rows: dict[str, _Info] = {}
         for chunk in _chunks(lookup):
+            listed, bound = _id_list(chunk)
             for row in self.db.execute(
                 "SELECT id, wording_source, typed_by, plain_title, plain_summary, title, "
                 "summary, body, rationale, decided_at, created_at, alternatives FROM registry_decisions "
-                f"WHERE id IN ({_marks(len(chunk))})",
-                chunk,
+                f"WHERE id IN ({listed})",
+                bound,
             ):
                 info = _Info(
                     id=row[0],
@@ -805,15 +909,15 @@ class Store:
         approvals: list[tuple[str, str]] = []
         related: list[tuple[str, str]] = []
         for chunk in _chunks(ids):
-            m = _marks(len(chunk))
+            m, bound = _id_list(chunk)
             quotes += self.db.execute(
                 "SELECT object_id, evidence_id, quote, section FROM registry_decision_evidence "
                 f"WHERE object_id IN ({m})",
-                chunk,
+                bound,
             )
             for oid, raw in self.db.execute(
                 f"SELECT object_id, approval_evidence FROM registry_decision_versions WHERE object_id IN ({m})",
-                chunk,
+                bound,
             ):
                 try:
                     approvals += [(oid, e) for e in json.loads(raw or "[]") if isinstance(e, str)]
@@ -823,13 +927,13 @@ class Store:
                 "SELECT source_object_id, target_object_id, approving_evidence_id "
                 "FROM registry_relationship_evidence WHERE approving_evidence_id <> '' AND "
                 f"(source_object_id IN ({m}) OR target_object_id IN ({m}))",
-                [*chunk, *chunk],
+                [*bound, *bound],
             ):
                 approvals += [(src, eid), (dst, eid)]
             related += self.db.execute(
                 "SELECT source_id, target_id FROM registry_relationships "
                 f"WHERE source_id IN ({m}) OR target_id IN ({m})",
-                [*chunk, *chunk],
+                [*bound, *bound],
             )
         revs = self.revisions([q[1] for q in quotes] + [a[1] for a in approvals])
         for oid, eid, quote, section in quotes:
@@ -881,16 +985,43 @@ def _is_decision_id(value: Any, kind: Any = None) -> bool:
     )
 
 
+def _public_texts(info: _Info) -> list[str]:
+    """The texts of a record that a reader who did not type it is shown, before hiding."""
+    texts = [info.plain_title, info.plain_summary]
+    if info.wording_source != HAND_TYPED:
+        texts += [info.title, info.summary, info.body]
+    return texts
+
+
+class ChangedRuns:
+    """``COPIED_RUN`` word runs that changed, to look for in many records."""
+
+    def __init__(self, runs: frozenset) -> None:
+        self.runs = runs
+        # One word of each run, the longest as the likeliest to be rare. A text
+        # with none of them holds none of the runs.
+        self._marks = {max(run, key=len) for run in runs}
+
+    def touch(self, info: _Info) -> bool:
+        """Whether any of the runs is in the texts others are shown."""
+        if not self.runs:
+            return False
+        words = _norms(" ".join(_public_texts(info)))
+        return not self._marks.isdisjoint(words) and not self.runs.isdisjoint(
+            _runs_of(words, COPIED_RUN)
+        )
+
+
 class Redactor:
     """Present any registry payload to one viewer. Mutates and returns it."""
 
-    def __init__(self, db: Any, viewer: Viewer = NOBODY) -> None:
+    def __init__(self, db: Any, viewer: Viewer = NOBODY, *, index: HandRuns | None = None) -> None:
         self.store = Store(db)
         self.viewer = viewer
         self.infos: dict[str, _Info] = {}
         self.revs: dict[str, dict] = {}
         self.sections: dict[tuple[str, int, int], str] = {}
-        self._index: HandRuns | None = None
+        self._index = index
         self._spans: dict[tuple[str, str], Spans] = {}
         self._titles: dict[tuple[str, str], str] = {}
 
@@ -954,6 +1085,70 @@ class Redactor:
                 self.sections[(eid, start, end)] = rows[0][0] or ""
         self._walk(payload, "")
         return payload
+
+    # ── searching what this viewer may read (``readable_words``) ──
+
+    def load(self, ids: Iterable[str]) -> dict[str, _Info]:
+        self.infos = self.store.infos(ids)
+        self._spans = {}
+        self._titles = {}
+        self.store.hidden_texts(self.infos)
+        return self.infos
+
+    def fingerprint(self, info: _Info) -> int:
+        """Changes with anything of this record that decides what ``searchable`` returns."""
+        return hash(
+            (info.source, info.typed_by, info.plain_title, info.plain_summary)
+            + (*info.words, len(info.alternatives), *info.hidden)
+            + (info.title, info.summary, info.body)
+        )
+
+    def searchable(self, info: _Info) -> tuple[list[str], list[str]]:
+        """This record's titles and its other texts as the viewer may read them.
+
+        A stand-in is not the record's text and is left out.
+        """
+        titles, texts = [], []
+        if info.wording_source != HAND_TYPED or self._own(info):
+            titles.append(self._field(info, "title", info.title))
+            texts += [self._field(info, k, getattr(info, k)) for k in ("summary", "body")]
+        for (shown, is_written), place in (
+            (self._title(info), titles),
+            (self._summary(info), texts),
+        ):
+            if is_written:
+                place.append(shown)
+        return titles, texts
+
+    def hides_nothing(self, info: _Info) -> bool:
+        """A quick test, true only when no reader has anything hidden in texts they may read.
+
+        A person reads all of a record they typed. Everyone else reads only the
+        plain texts of one, so those are what is tested.
+        """
+        texts = _public_texts(info)
+        for text in texts:
+            if any(c in text for c in _QUOTE_MARKS) and _QUOTED.search(text):
+                return False
+            if ">" in text and _BLOCKQUOTE.search(text):
+                return False
+        words = _norms(" ".join(texts))
+        if self.index.may_hold(_runs_of(words, COPIED_RUN)):
+            return False
+        hidden = [text for text, _ in info.hidden]
+        if info.wording_source == HAND_TYPED:
+            hidden += info.words
+        # Every copy that ``scrub`` hides is at least MIN_WORDS words long.
+        runs = set(_runs_of(words, MIN_WORDS)) if hidden else set()
+        return all(runs.isdisjoint(_runs_of(_norms(t), MIN_WORDS)) for t in hidden)
+
+    def typists(self, info: _Info) -> tuple[str, ...]:
+        """Whose words may be in this record. Every other reader is shown the same text."""
+        words = _norms(" ".join(_public_texts(info)))
+        found = self.index.typists(_runs_of(words, COPIED_RUN))
+        found.update(who for _, who in info.hidden)
+        found.add(info.typed_by)
+        return tuple(sorted(found))
 
     # The public view of one record: what anyone may read.
     def _info(self, object_id: str, row: Mapping[str, Any] | None = None) -> _Info:
