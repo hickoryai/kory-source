@@ -123,6 +123,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one batch, and the number of reads no longer grows with the number of
   decisions. The answers, their order, the access checks and the limits are
   unchanged.
+- **A decision search on a long topic answers sooner.** A topic of 15 to 25 words
+  matches most decisions, and the search looked up every match before it kept the
+  best. It now counts matches from the word index and looks up only the best ones.
+  Results and their order are the same. On Postgres, search connections may use
+  16 MB for each sort (`work_mem`). See `docs/decision-search.md`.
 - **Open streams and waiting reviews no longer slow every other request.** Each
   open agent or workstation stream, and each review call waiting for a seat, polls
   the database. The polls queued for one connection on the threads that all
