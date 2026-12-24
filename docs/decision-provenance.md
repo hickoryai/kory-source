@@ -283,7 +283,7 @@ Registry conflict recheck picked=20 finished=3 over_cap=15 unfinished=2 waiting=
 | `waiting` | Every record still in the queue after the pass, including those waiting for their retry time. |
 | `stopped` | `no`, or why the pass ended early: `foreground`, `hourly_limit`, `repeated_timeout` (three candidates in a row; `repeated_` with another reason for other failures), `no_model_available`, `disabled` or `lease_lost`. |
 
-Migration `036_conflict_rechecks` adds `registry_conflict_verdicts` and
+Migration `037_conflict_rechecks` adds `registry_conflict_verdicts` and
 `registry_conflict_rechecks`. They hold ids, digests, relations and times, never
 decision wording. A record's rows go when its check finishes. Every pass first
 deletes the rows of records that are no longer live and unfinished, which covers a

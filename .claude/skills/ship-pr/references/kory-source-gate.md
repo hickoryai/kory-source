@@ -10,8 +10,8 @@ new head sha
        unreadable                  -> do not ship
        absent, confirmed outage    -> use the outage waiver on green required CI
        absent, head < 30 min old   -> keep waiting
-       absent, head >= 30 min old  -> keep waiting, say so, do not merge
-       present, Blocker            -> fix and push, do not merge
+       absent, head >= 30 min old  -> request it, keep waiting, say so, do not merge
+       present, Blocker            -> fix, push, request the re-review, do not merge
        present, new Warning        -> one fix cycle, then report what is left
        present, clean              -> ship
   -> no gate review, but a 5/5 review of this sha with no Blocker
@@ -72,7 +72,8 @@ not push only to clear such a row, and never ask a person to reply to the bot.
 
 They run from the head commit's committer date, not from the start of the waiter. A
 missing commit time keeps the wait open. After 30 minutes with no gate review the waiter
-prints `waiting-for-kory`. Post this once for that sha, then start the waiter again:
+prints `waiting-for-kory`. Request the review once for that sha ("Re-review" below). Post
+this once for that sha, as its own comment, then start the waiter again:
 
 ```
 🤖 Kory has not reviewed head <full sha>. This ship is waiting for a qualifying review of this head or a confirmed Kory Source outage.
@@ -83,21 +84,55 @@ is absent. Do not ship on an unreadable read.
 
 ## Re-review
 
-A push is the re-review. Kory queues one when a PR is opened, pushed to or marked ready,
-drafts included, once per sha and role. An @-mention does not start one. After a fix
-batch, post one PR-level summary that starts with `🤖`.
+There are two ways to request a review or a re-review:
+
+- Kory Source's `request_review` MCP tool, with `repo` and `pr_number`.
+- A PR comment that says only `@kory-source re-review`. Any other text in that comment
+  makes it a question, not a request. An eyes reaction means the request was accepted.
+  Kory Source ignores comments from bot accounts.
+
+Never push to get a review. That includes an empty commit, a rebase and a merge of `main`.
+The same sha can be reviewed again on request. Requests for the same head share a run that
+is still in progress.
+
+Kory Source also starts a review by itself when a PR is opened, pushed to or marked ready,
+drafts included. That can be late or missing, so do not rely on it. After a fix batch, push
+once, post one PR-level summary that starts with `🤖`, then request the re-review in a
+separate comment or with the tool. Do not ask for another reviewer.
 
 ## Read it
 
-`<support>` is explained in `repository.md`.
+`<support>` is explained in `repository.md`. Pin `SHA` first:
+
+- **A `complete` verdict exists:** its `head=` value. Do not read the head again to fill it
+  in: a later push would replace the commit the verdict judged.
+- **The verdict has only a short `sha=`:** the full sha that starts with it.
+- **No verdict yet**, as in the first read of a draft: the full sha that
+  `gh pr view <n> --repo <owner/repo> --json headRefOid -q .headRefOid` prints. Copy it
+  once and keep it for the whole read.
 
 ```bash
-SHA=$(gh pr view <n> --json headRefOid -q .headRefOid)
+SHA=<full sha>
+same_head() {
+  LIVE=$(gh pr view <n> --repo <owner/repo> --json headRefOid -q .headRefOid) &&
+  [ "$LIVE" = "$SHA" ]
+}
+same_head &&
 gh api --paginate "repos/<owner/repo>/pulls/<n>/reviews" > reviews.json &&
 gh api --paginate "repos/<owner/repo>/pulls/<n>/comments" > comments.json &&
 gh api "repos/<owner/repo>/commits/$SHA" > commit.json &&
-python3 <support>/kory_head_review.py --report "$SHA" reviews.json comments.json commit.json
+same_head &&
+python3 <support>/kory_head_review.py --report "$SHA" reviews.json comments.json commit.json ||
+{ echo "No report: the head moved or a read failed." >&2; false; }
 ```
+
+The head is compared before and after the reads, so the report is about the commit it names.
+Without a report the example fails. When a read failed, run it again. When the head moved,
+request a review if the new head has none, then:
+
+- **`SHA` came from a `complete` verdict:** that verdict no longer holds. Start the waiter
+  again and take `head=` from its next `complete` verdict.
+- **Otherwise:** pin the new full sha and start again.
 
 A failed `gh api` is an unreadable read, even when it wrote a first page. Pass
 `--incomplete` to look at what arrived. A Blocker there counts. Nothing there proves the

@@ -8,6 +8,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **One pool for reviews and dispatched tickets.** Each goes to the workstation
+  whose coding accounts have the most room above their reserve. A workstation
+  takes reviews with its own association token and can hand one back. A personal
+  workstation never reviews its owner's pull request, so an administrator must
+  save the owner's GitHub login first. Until personal workstations report and
+  poll, reviews stay on the shared-token workers. When
+  `KORY_SOURCE_DEDICATED_WORKSTATIONS` is set, dispatch uses the pool too: a
+  dedicated workstation takes one ticket for each free checkout, and any other
+  takes one once its owner allows it. Unset, dispatch works as before (migration
+  036). See `docs/worker-pool.md`.
 - **Agents page status filter, accounts and personal reserve.** The page opens on
   online workstations; choose Inactive or All to see the rest. The gear on a
   workstation, for its owner and administrators, shows how much of each coding
@@ -50,17 +60,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **The background conflict check keeps what it already judged.** One timeout used
-  to end a decision's check and drop every "no conflict" verdict, so the next try
-  asked all of them again. Each verdict is now saved as it lands, the check goes on
-  past a timeout, and a retry asks only the candidates still open (migration 036).
-  Retry times and the one-at-a-time limit are in the database, so they survive a
-  restart and hold across servers. At most 300 calls run in an hour. The log line now
-  counts finished, over-the-cap and waiting decisions apart, and says why a pass
-  stopped. See `docs/decision-provenance.md`.
+- **The shared pull request waiter notices a push between two polls and a closed
+  pull request.** `wait-for-pr-feedback.sh` now ends with `sha-changed` when the
+  head differs from the last poll, and with `closed` when the pull request was
+  closed without a merge. Before, a closed one could print `complete`. The
+  author self-review recorder refuses a text with two markers, even when only
+  one section is finished. The waiter examples no longer pass `--ship`.
+- **The shared skills say how to request a review.** Use the `request_review`
+  tool or a comment that says only `@kory-source re-review`. They used to rely
+  on a push for that. A push only to get a review is now ruled out.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.
+- **Decision reads no longer load source text they do not use.** To decide whose
+  words it may show, a decision search or read by id loaded the full stored text
+  of every source it cites, which can be megabytes. It now loads that text only
+  for a person's approving message. Answers and privacy rules are unchanged.
 - **The judge of a ticket or plan check reads exact wording and can always
   rule.** `check_text_decisions` used to hide some decisions from its judge,
   give it 60 seconds between answers, and end on one malformed answer or a large
@@ -73,6 +88,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are judged once. A new `reasons` list names everything that left a check
   incomplete. `wording_unavailable`, `request_too_large`, `no_judge` and the
   `timeout_seconds` field are gone.
+- **The background conflict check keeps what it already judged.** One timeout used
+  to end a decision's check and drop every "no conflict" verdict, so the next try
+  asked all of them again. Each verdict is now saved as it lands, the check goes on
+  past a timeout, and a retry asks only the candidates still open (migration 037).
+  Retry times and the one-at-a-time limit are in the database, so they survive a
+  restart and hold across servers. At most 300 calls run in an hour. The log line now
+  counts finished, over-the-cap and waiting decisions apart, and says why a pass
+  stopped. See `docs/decision-provenance.md`.
 - **A review that loses its kept model session twice now finishes.** When more
   reviews were live than the relay keeps sessions for, a review could lose its
   session, reopen it once, and lose it again. It then failed, and its decision

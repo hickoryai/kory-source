@@ -5,7 +5,8 @@ Read the entry that a skill points to.
 ## A rebase-only push still needs a review of the new sha
 
 A push that changed no line of the diff is still a new head. A new pass over the same code
-can find something new. Judge it on its merits.
+can find something new. Judge it on its merits. Request the review
+([Re-review](../../ship-pr/references/kory-source-gate.md#re-review)). Never push to get one.
 
 ## Required CI is red on a file you never touched
 

@@ -878,3 +878,152 @@ def test_invalid_dispatch_config_preserves_agents_reads(tmp_path, monkeypatch):
         assert denied.status_code == 400
     finally:
         set_registry(None)
+
+
+# ── the worker pool ─────────────────────────────────────────────────────
+
+
+def reading(net, box, used, *, free=3, week=None):
+    """One check-in with fresh overall numbers."""
+    return net.workstations.checkin(
+        box["workstation_id"],
+        box["connection_id"],
+        {
+            "repositories": [{"key": REPO}],
+            "capacity": {"free": free, "total": 3},
+            "headroom": {
+                "version": 1,
+                "read_at": net.clock(),
+                "overall": {
+                    "session": {"percent": used},
+                    "week": {"percent": used if week is None else week},
+                },
+                "accounts": [],
+            },
+        },
+    )
+
+
+@pytest.fixture
+def pooled(network, monkeypatch):
+    """A dedicated box and two personal ones, none of them in the ticket list."""
+    net, _ = network
+    dedicated, a, b = connect(net, free=3), connect(net, free=3), connect(net, owner=OTHER, free=3)
+    monkeypatch.setenv("KORY_SOURCE_DEDICATED_WORKSTATIONS", dedicated["workstation_id"])
+    service = dispatch(net, Evidence())
+    authorize(service, dedicated)
+    authorize(service, a)
+    authorize(service, b, user=OTHER)
+    return net, service, dedicated, a, b
+
+
+def test_a_ticket_goes_to_the_box_with_the_most_overall_room(pooled):
+    net, service, dedicated, a, b = pooled
+    row = queue(service)
+    offers = lambda: services_offers(service, dedicated, a, b)  # noqa: E731
+    # Nobody has reported, so it stays on the dedicated pool.
+    assert offers() == [[row["id"]], [], []]
+    reading(net, a, 49)
+    assert offers() == [[], [row["id"]], []]
+    reading(net, b, 20)
+    assert offers() == [[], [], [row["id"]]]
+    # The week counts as much as the session, and the line itself is no room.
+    reading(net, b, 0, week=50)
+    assert offers() == [[], [row["id"]], []]
+    reading(net, dedicated, 99)
+    assert offers() == [[row["id"]], [], []]
+    reading(net, dedicated, 100)
+    reading(net, a, 50)
+    assert offers() == [[], [], []]
+
+
+def test_a_personal_box_needs_its_owners_switch_and_takes_one_ticket(pooled):
+    net, service, dedicated, a, b = pooled
+    reading(net, dedicated, 100)
+    reading(net, a, 0)
+    reading(net, b, 0)
+    authorize(service, b, user=OTHER, enabled=False)
+    first = queue(service)
+    net.clock.now += 1
+    second = queue(service, 2)
+    assert services_offers(service, a, b) == [[first["id"]], []]
+    service.claim(first["id"], a["workstation_id"])
+    assert services_offers(service, a, b) == [[], []]
+    # Review work is still held one slot there.
+    authorize(service, b, user=OTHER)
+    reading(net, b, 0, free=1)
+    assert services_offers(service, a, b) == [[], []]
+    reading(net, b, 0, free=2)
+    assert services_offers(service, a, b) == [[], [second["id"]]]
+
+
+def test_the_dedicated_pool_takes_a_ticket_for_each_free_checkout(pooled):
+    net, service, dedicated, a, _ = pooled
+    reading(net, dedicated, 0, free=2)
+    claims = []
+    for number in (1, 2):
+        row = queue(service, number)
+        claims.append(service.claim(row["id"], dedicated["workstation_id"]))
+    third = queue(service, 3)
+    assert services_offers(service, dedicated) == [[]]
+    # Both sessions run and one checkout is free: the check-in already counts them.
+    for number, claim in enumerate(claims):
+        start(service, claim, dedicated, f"session-{number}")
+    assert services_offers(service, dedicated) == [[]]
+    net.clock.now += 1
+    reading(net, dedicated, 0, free=0)
+    assert services_offers(service, dedicated) == [[]]
+    reading(net, dedicated, 0, free=1)
+    assert services_offers(service, dedicated) == [[third["id"]]]
+
+
+def test_a_running_ticket_crosses_the_reserve_and_a_new_one_goes_elsewhere(pooled):
+    net, service, dedicated, a, b = pooled
+    reading(net, dedicated, 100)
+    reading(net, a, 0)
+    claim = service.claim(queue(service)["id"], a["workstation_id"])
+    start(service, claim, a)
+    reading(net, a, 90)
+    allowed = service.launch_policy(
+        claim["id"], a["workstation_id"], claim["claim_id"], privileged=True
+    )
+    assert allowed == {"allowed": True}
+    row = queue(service, 2)
+    assert services_offers(service, a, b) == [[], []]
+    reading(net, b, 40)
+    assert services_offers(service, a, b) == [[], [row["id"]]]
+
+
+def test_a_started_ticket_lowers_its_boxs_room(pooled):
+    net, service, dedicated, a, _ = pooled
+    reading(net, dedicated, 60)
+    reading(net, a, 12)
+    service.claim(queue(service)["id"], dedicated["workstation_id"])
+    row = queue(service, 2)
+    # 40 points became 35 against 38, until the next reading.
+    assert services_offers(service, dedicated, a) == [[], [row["id"]]]
+    net.clock.now += 1
+    reading(net, dedicated, 60)
+    assert services_offers(service, dedicated, a) == [[row["id"]], []]
+
+
+def test_without_a_dedicated_pool_dispatch_ignores_the_accounts(network):
+    net, _ = network
+    listed, other = connect(net), connect(net)
+    service = dispatch(net, Evidence(), listed)
+    authorize(service, listed)
+    with pytest.raises(Forbidden):
+        authorize(service, other)
+    reading(net, listed, 100, free=2)
+    row = queue(service)
+    assert services_offers(service, listed, other) == [[row["id"]], []]
+
+
+def test_the_ticket_switch_is_on_every_owned_box_once_a_pool_is_named(pooled):
+    net, service, dedicated, a, b = pooled
+    ids = {box["workstation_id"] for box in (dedicated, a, b)}
+    assert service.authorization_workstations() == ids
+    row = net.workstations._get(b["workstation_id"])
+    assert service.authorization(row, OTHER, False)["can_enable"] is True
+    assert service.authorization(row, OWNER, False) is None
+    assert service.authorization(row, "admin", True)["can_enable"] is False
