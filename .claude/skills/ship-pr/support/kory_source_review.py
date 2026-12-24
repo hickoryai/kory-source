@@ -8,7 +8,8 @@ The GitHub App posts as ``kory-source[bot]`` (slug ``kory-source``). A review
 body is labelled ``Kory Source (secondary reviewer)``. Inline comments from
 that app may omit the label, so the login is the primary key. A different bot
 login that carries the label is still Kory Source. A person who quotes the
-label is not.
+label is not. ``KORY_SOURCE_APP_LOGIN`` names the app of a deployment that
+registered its own; both filters here honor it.
 """
 
 from __future__ import annotations
@@ -20,6 +21,11 @@ import sys
 
 LABEL = "Kory Source (secondary reviewer)"
 _LOGIN = re.compile(r"^kory-source(?:\[bot\])?$", re.IGNORECASE)
+
+
+def _app_login() -> str:
+    """The login of the Kory Source app, in lower case."""
+    return os.environ.get("KORY_SOURCE_APP_LOGIN", "").strip().lower() or "kory-source[bot]"
 
 
 def is_kory_source_review(comment: object) -> bool:
@@ -34,10 +40,15 @@ def is_kory_source_review(comment: object) -> bool:
         return False
     if _LOGIN.fullmatch(login):
         return True
+    is_bot = str(user.get("type") or "").lower() == "bot"
+    # GraphQL gives a bot's login without the "[bot]" that REST adds.
+    # The setting is the full login, as at the gate, so no comment is lost to both.
+    if is_bot and login.lower().removesuffix("[bot]") + "[bot]" == _app_login():
+        return True
     body = str(comment.get("body") or "")
     if LABEL not in body:
         return False
-    if str(user.get("type") or "").lower() == "bot":
+    if is_bot:
         return True
     return login.lower().endswith("[bot]")
 
@@ -46,14 +57,12 @@ def is_kory_source_app(item: object) -> bool:
     """True only when the Kory Source GitHub App itself posted this comment or review.
 
     The ship gate uses this. A person cannot have a login with brackets, and a bot that
-    quotes the label has its own login. ``KORY_SOURCE_APP_LOGIN`` names the app of a
-    deployment that registered its own.
+    quotes the label has its own login.
     """
     user = item.get("user") if isinstance(item, dict) else None
     if not isinstance(user, dict) or str(user.get("type") or "").lower() != "bot":
         return False
-    app = os.environ.get("KORY_SOURCE_APP_LOGIN", "").strip().lower() or "kory-source[bot]"
-    return str(user.get("login") or "").lower() == app
+    return str(user.get("login") or "").lower() == _app_login()
 
 
 def omit_kory_source_reviews(doc: object) -> object:

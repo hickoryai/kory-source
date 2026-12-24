@@ -700,6 +700,31 @@ def test_a_deployment_can_name_its_own_app_for_the_gate(ship, monkeypatch):
     assert ship.report().startswith("kory_head=present kory_blockers=1 ")
 
 
+def test_a_deployments_own_app_is_not_another_author(monkeypatch):
+    def left(*users):
+        rows = [{"user": {"login": login, "type": kind}, "body": "Note"} for login, kind in users]
+        read = subprocess.run(
+            [sys.executable, str(SHIP / "support/kory_source_review.py")],
+            input=json.dumps([rows]),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return [row["user"]["login"] for row in json.loads(read.stdout)[0]]
+
+    # GraphQL leaves out the "[bot]" of a bot's login.
+    own = [("example-reviewer[bot]", "Bot"), ("example-reviewer", "Bot")]
+    others = [("example-reviewer", "User"), ("other[bot]", "Bot"), ("octocat", "User")]
+    default = ("kory-source[bot]", "Bot")
+    monkeypatch.delenv("KORY_SOURCE_APP_LOGIN", raising=False)
+    assert left(*own, *others, default) == [login for login, _ in own + others]
+    monkeypatch.setenv("KORY_SOURCE_APP_LOGIN", "Example-Reviewer[bot]")
+    assert left(*own, *others, default) == [login for login, _ in others]
+    # The gate counts only the full login, so with less the comments stay visible.
+    monkeypatch.setenv("KORY_SOURCE_APP_LOGIN", "example-reviewer")
+    assert left(*own, *others, default) == [login for login, _ in own + others]
+
+
 def test_only_people_of_the_repository_can_answer_a_finding(ship):
     ship.state["reviews"] = [ship.review(role="opinion")]
     found = ship.finding("⚠️ Warning", "opinion") | {"pull_request_review_id": 1}
