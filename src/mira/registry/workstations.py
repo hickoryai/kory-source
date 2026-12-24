@@ -13,6 +13,11 @@ Identity and rights never come from a request body or a display name:
 - Registration returns a per-workstation secret once. Only its SHA-256 is
   stored. Re-registering and connecting need the id, the secret and a token for
   the same person, so a restart reuses the row and a forged id gets nothing.
+- A caller may save a ``registration_key`` before its first registration. If the
+  reply is lost, the same person's retry with that key gets the same workstation
+  and secret, until the workstation first connects, is recovered, or
+  ``REGISTRATION_KEY_SECONDS`` pass. After that the key only names the
+  workstation. A display name never finds one.
 - The secret only registers and connects its workstation. It never sends a
   message, acts for a session or reads the directory.
 - A start request is accepted only from a signed-in dashboard person who is
@@ -35,6 +40,7 @@ workstation, the repository, the outcome and the session.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -71,6 +77,9 @@ MAX_REPOSITORIES = 200
 MAX_REASON = 500
 MAX_WORKSTATIONS_PER_OWNER = 200
 MAX_OPEN_REQUESTS_PER_WORKSTATION = 20
+# How long a registration key can return the secret of a workstation that has
+# never connected.
+REGISTRATION_KEY_SECONDS = 24 * 3600.0
 RETENTION_SECONDS = 7 * 24 * 3600.0
 PRUNE_INTERVAL_SECONDS = 600.0
 
@@ -82,6 +91,7 @@ STATUSES = ("pending", "claimed", "started", "partial", "failed", "expired", "un
 
 _REPOSITORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}$")
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+_REGISTRATION_KEY = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _CODE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
 _W_COLUMNS = (
@@ -140,6 +150,23 @@ class ConnectionReplaced(Forbidden):
 
 def _sha(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _registration_key(value: Any) -> str:
+    """The caller's registration key, or ``""`` when it sent none."""
+    if value is None:
+        return ""
+    if not isinstance(value, str) or not _REGISTRATION_KEY.fullmatch(value):
+        raise RegistryError(
+            "registration_key must be 43-128 characters of letters, digits, '_' or '-'"
+        )
+    return value
+
+
+def _keyed_secret(key: str, salt: str) -> str:
+    """The secret of a workstation registered with ``key``. Same shape as a random one."""
+    digest = hmac.new(key.encode("utf-8"), salt.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 def _echoes_prompt(message: str, reason: str) -> bool:
@@ -422,6 +449,9 @@ class Workstations:
         Without ``workstation_id`` a new workstation is created and its secret
         is returned, once. With ``workstation_id`` and ``secret`` the same row
         is reused and no secret is returned.
+
+        A new workstation may come with a ``registration_key``. A repeat of that
+        call finds the workstation it made and changes nothing (``_resume``).
         """
         name = _string(args.get("name"), "name", MAX_NAME, required=True)
         client = _string(args.get("client"), "client", 300) or actor.client
@@ -429,10 +459,13 @@ class Workstations:
         if not person:
             raise Forbidden("a workstation needs a token that identifies a person")
         claim = actor.owner or actor.sub
+        returning = args.get("workstation_id") not in (None, "")
+        key = "" if returning else _registration_key(args.get("registration_key"))
+        key_sha256 = _sha(json.dumps([claim, key])) if key else ""
         secret = ""
         with self.net._locked():
             now = self.clock()
-            if args.get("workstation_id") not in (None, ""):
+            if returning:
                 row = self._held(actor, args.get("workstation_id"), args.get("secret"))
                 self.db.execute(
                     "UPDATE registry_workstations SET name = ?, client = ?, owner = ?, "
@@ -441,6 +474,10 @@ class Workstations:
                 )
                 workstation_id = row["id"]
             else:
+                if key:
+                    resumed = self._resume(key, key_sha256, person, now)
+                    if resumed is not None:
+                        return resumed
                 held = self.db.execute(
                     "SELECT COUNT(*) FROM registry_workstations "
                     "WHERE owner_key = ? AND owner_claim = ?",
@@ -452,7 +489,8 @@ class Workstations:
                         "workstation_id and secret"
                     )
                 workstation_id = f"{WORKSTATION_PREFIX}{uuid.uuid4().hex}"
-                secret = secrets.token_urlsafe(32)
+                salt = secrets.token_urlsafe(32)
+                secret = _keyed_secret(key, salt) if key else secrets.token_urlsafe(32)
                 record = {
                     "id": workstation_id,
                     "name": name,
@@ -476,7 +514,47 @@ class Workstations:
                     f"VALUES ({', '.join('?' * len(_W_COLUMNS))})",
                     tuple(record[c] for c in _W_COLUMNS),
                 )
-        return self.registration_response(workstation_id, name, person, secret)
+                if key:
+                    self.db.execute(
+                        "INSERT INTO registry_workstation_registration_keys "
+                        "(key_sha256, owner_key, workstation_id, salt, created_at, closed_at) "
+                        "VALUES (?, ?, ?, ?, ?, 0)",
+                        (key_sha256, _sha(claim), workstation_id, salt, now),
+                    )
+        result = self.registration_response(workstation_id, name, person, secret)
+        if key:
+            result["registration"] = "created"
+        return result
+
+    def _resume(self, key: str, key_sha256: str, person: str, now: float) -> dict | None:
+        """The workstation this owner already registered with ``key``, or None. Writes nothing."""
+        found = self.db.execute(
+            "SELECT workstation_id, salt, created_at, closed_at "
+            "FROM registry_workstation_registration_keys WHERE key_sha256 = ?",
+            (key_sha256,),
+        )
+        if not found:
+            return None
+        workstation_id, salt, created_at, closed_at = found[0]
+        row = self._get(workstation_id)
+        if row is None:
+            raise RegistryError("the workstation registered with this key no longer exists")
+        secret = ""
+        if not float(closed_at) and now - float(created_at) < REGISTRATION_KEY_SECONDS:
+            candidate = _keyed_secret(key, salt)
+            if hmac.compare_digest(row["secret_sha256"], _sha(candidate)):
+                secret = candidate
+        result = self.registration_response(workstation_id, row["name"], person, secret)
+        result["registration"] = "resumed" if secret else "closed"
+        return result
+
+    def _close_registration_key(self, workstation_id: str) -> None:
+        """Under the lock: from now on the key names the workstation but gives no secret."""
+        self.db.execute(
+            "UPDATE registry_workstation_registration_keys SET closed_at = ? "
+            "WHERE workstation_id = ? AND closed_at = 0",
+            (self.clock(), workstation_id),
+        )
 
     @staticmethod
     def registration_response(workstation_id: str, name: str, person: str, secret: str) -> dict:
@@ -496,6 +574,7 @@ class Workstations:
         """Rotate under the network write lock after recovery authorization."""
         secret = secrets.token_urlsafe(32)
         self._drop_connection(row)
+        self._close_registration_key(row["id"])
         self.db.execute(
             "UPDATE registry_workstations SET secret_sha256 = ?, association_key = ?, "
             "connection_id = '', "
@@ -513,6 +592,7 @@ class Workstations:
             now = self.clock()
             if row["connection_id"]:
                 self._drop_connection(row, row["connection_id"])
+            self._close_registration_key(row["id"])
             # What the last connection advertised is forgotten: the new one
             # checks in at once, and a start is refused until it has.
             self.db.execute(
@@ -1146,7 +1226,9 @@ TOOLS = [
             "Register this machine as a workstation so it is listed on the Agents page even "
             "with no session running. The owner comes from your token. The first call returns "
             "a secret once: store it, and pass workstation_id and secret after a restart to "
-            "keep the same workstation. Then open /mcp/workstation-stream and check in."
+            "keep the same workstation. If the first reply may get lost, save a random "
+            "registration_key first and send it on every call without an id: a retry returns the "
+            "same workstation. Then open /mcp/workstation-stream and check in."
         ),
         "inputSchema": {
             "type": "object",
@@ -1154,6 +1236,13 @@ TOOLS = [
                 "name": {"type": "string", "description": "The name people see."},
                 "workstation_id": _STR,
                 "secret": _STR,
+                "registration_key": {
+                    "type": "string",
+                    "description": (
+                        "Optional: 43-128 random characters of A-Z a-z 0-9 _ -, saved before the "
+                        "first call and kept private like the secret."
+                    ),
+                },
                 "client": {"type": "string", "description": "The program registering it."},
             },
             "required": ["name"],

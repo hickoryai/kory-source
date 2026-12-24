@@ -8,6 +8,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A workstation can retry a registration whose reply was lost.**
+  `register_workstation` takes an optional `registration_key` that the caller
+  saves before its first call. The same key from the same person returns the same
+  workstation, with its secret until it first connects or 24 hours pass, instead
+  of making a second entry. Callers that send no key see no change (migration
+  038). See `docs/agent-network.md`.
 - **One pool for reviews and dispatched tickets.** Each goes to the workstation
   whose coding accounts have the most room above their reserve. A workstation
   takes reviews with its own association token and can hand one back. A personal
