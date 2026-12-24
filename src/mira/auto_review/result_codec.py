@@ -50,6 +50,11 @@ def dump_for_recheck(result: ReviewResult) -> str:
     return dump_result(replace(result, decision_review=replace(receipt, recheck=True)))
 
 
+def needs_recheck(result: ReviewResult | None) -> bool:
+    """Whether a saved review waits only for its decision check to run again."""
+    return bool(result and result.decision_review and result.decision_review.recheck)
+
+
 def _walkthrough(data: dict[str, Any] | None) -> WalkthroughResult | None:
     if data is None:
         return None
@@ -73,6 +78,8 @@ def load_result(text: str) -> ReviewResult | None:
         return None
     try:
         data = json.loads(text)
+        if not isinstance(data, dict):
+            return None
         decision_review = data.get("decision_review")
         return ReviewResult(
             comments=[

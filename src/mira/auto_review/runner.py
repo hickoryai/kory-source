@@ -45,7 +45,7 @@ from mira.auto_review.poster import (
     post_if_current,
     review_routing_context,
 )
-from mira.auto_review.result_codec import load_result
+from mira.auto_review.result_codec import load_result, needs_recheck
 from mira.auto_review.reviewer_routing import commit_companies, legacy_company, review_routing
 from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
@@ -466,7 +466,7 @@ async def execute_request(
             logger.info(
                 "auto review resuming post request=%s attempt=%d", req.id, fresh.post_attempts + 1
             )
-        recheck = bool(resumed and resumed.decision_review and resumed.decision_review.recheck)
+        recheck = needs_recheck(resumed)
         carried = None
         diff_text = snapshot.diff_text
         comparison_base = snapshot.merge_base_sha
@@ -714,12 +714,18 @@ def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exce
     """Queue a retrying head again after GitHub could not be read.
 
     A head with a saved review waits on the transient post schedule and
-    fails once its window is spent. A seat retry uses one of its retries.
+    fails once its window is spent. A seat retry uses one of its retries, and
+    one that repeats a decision check keeps its saved review.
     """
     message = f"{type(exc).__name__}: {exc}"
     logger.warning("auto review retry could not read GitHub request=%s: %s", row.id, message)
-    if not (row.verify_pending_post or row.retry_result_json):
-        store.retry_seat_failure(row, f"pull_unavailable: {message}")
+    recheck = needs_recheck(load_result(row.retry_result_json))
+    if recheck or not (row.verify_pending_post or row.retry_result_json):
+        store.retry_seat_failure(
+            row,
+            f"pull_unavailable: {message}",
+            result_json=row.retry_result_json if recheck else "",
+        )
         return
     now = time.time()
     attempt = int(row.post_attempts or 0) + 1

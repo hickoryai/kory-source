@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from mira.auto_review.poster import REQUIRED_CHECK_INCOMPLETE, TRANSIENT_POST_CODE
 from mira.auto_review.result_codec import load_result
+from mira.auto_review.runner import execute_request
 from mira.auto_review.status import review_statuses
 from mira.auto_review.store import SEAT_RETRY_EXHAUSTED_CODE, AutoReviewStore
 from mira.dashboard.db import AppDatabase
@@ -218,7 +220,7 @@ async def test_a_model_failure_inside_the_review_repeats_the_whole_review(
     assert store.get(job.id).state == "posted"
 
 
-@pytest.mark.parametrize("damage", ["text", "unknown_receipt_field"])
+@pytest.mark.parametrize("damage", ["{", "null", "[]", "unknown_receipt_field"])
 async def test_an_unreadable_kept_review_repeats_the_whole_review(
     db: AppDatabase,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
@@ -233,7 +235,7 @@ async def test_an_unreadable_kept_review_repeats_the_whole_review(
     with store._cursor() as cur:
         cur.execute(
             "UPDATE auto_review_requests SET retry_result_json = ? WHERE id = ?",
-            ("{" if damage == "text" else json.dumps(saved), job.id),
+            (json.dumps(saved) if damage == "unknown_receipt_field" else damage, job.id),
         )
     second = await _execute(store, _claim(store, job.id), monkeypatch, provider)
     assert second.snapshot_calls == 1
@@ -255,6 +257,49 @@ async def test_a_restart_during_the_retry_keeps_the_review_and_its_retry_count(
     assert (second.snapshot_calls, check.calls) == (0, 2)
     row = store.get(job.id)
     assert (row.state, row.seat_retry_count, row.interrupt_count) == ("posted", 1, 1)
+
+
+async def test_an_unreadable_github_keeps_the_review_and_uses_the_same_retries(
+    db: AppDatabase,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    check = _Check(monkeypatch, failures=1)
+    store, provider = _store(db), _Provider()
+    job = _gate_running(store)
+    await _execute(store, job, monkeypatch, provider)
+    saved = store.get(job.id).retry_result_json
+
+    async def unreadable(*_args) -> object:
+        return SimpleNamespace(get_pull=AsyncMock(side_effect=_server_error(503)))
+
+    await execute_request(store, _claim(store, job.id), unreadable)
+    waiting = store.get(job.id)
+    assert (waiting.state, waiting.seat_retry_count, waiting.post_attempts) == ("queued", 2, 0)
+    assert waiting.retry_result_json == saved
+
+    retry = _claim(store, job.id)
+    second = await _execute(store, retry, monkeypatch, provider)
+    assert (second.snapshot_calls, check.calls) == (0, 2)
+    assert store.get(job.id).state == "posted"
+
+
+async def test_an_unreadable_github_on_the_last_retry_ends_skipped(
+    db: AppDatabase,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _Check(monkeypatch, failures=99)
+    store, provider = _store(db), _Provider()
+    job = _gate_running(store)
+    await _execute(store, job, monkeypatch, provider)
+    await _execute(store, _claim(store, job.id), monkeypatch, provider)
+
+    async def unreadable(*_args) -> object:
+        return SimpleNamespace(get_pull=AsyncMock(side_effect=_server_error(503)))
+
+    await execute_request(store, _claim(store, job.id), unreadable)
+    final = store.get(job.id)
+    assert (final.state, final.error_code) == ("skipped", SEAT_RETRY_EXHAUSTED_CODE)
+    assert provider.post_calls == 0
 
 
 async def test_a_new_push_replaces_the_waiting_retry(
