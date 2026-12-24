@@ -38,6 +38,8 @@ from heapq import nsmallest
 from itertools import islice
 from typing import Any
 
+from mira.registry.search_rank import Stems
+
 logger = logging.getLogger(__name__)
 
 WORDS = "registry_search_words"
@@ -59,7 +61,7 @@ EVERYTHING = "1 = 1"
 _MAX_BITS = 62
 # Times the wanted matches read at first, to find that many readable ones, and
 # how many of those are checked at a time.
-_READ_AHEAD = 10
+_READ_AHEAD = 5
 _CHUNK = 200
 # Decisions reindexed per statement batch, and index rows per INSERT.
 _BATCH = 100
@@ -277,13 +279,14 @@ def candidates(
 
     test = (readable, readable_params)
     exact = readable == EVERYTHING and recount is None
+    stems = Stems([term[:MAX_WORD] for term in terms])
     hits: dict[str, int] = {}
 
     def read(rows: Sequence[Sequence[Any]]) -> list[dict]:
         found = list(_details(db, [r[0] for r in rows], terms, test).values())
         if exact:
             return [{**f, "hits": hits[f["id"]]} for f in found]
-        return recounted(found, terms, recount)
+        return recounted(found, stems, recount)
 
     def top(limit: int) -> list[tuple]:
         rows = _top_matches(db, terms, test, (where, params, stale), limit)
@@ -300,19 +303,18 @@ def candidates(
         else iter(())
     )
     while batch := list(islice(dirty, cap)):
-        best = nsmallest(cap, (*best, *recounted(batch, terms, recount)), key=_candidate_order)
+        best = nsmallest(cap, (*best, *recounted(batch, stems, recount)), key=_candidate_order)
     return best
 
 
 Recount = Callable[[list[dict]], list[dict]]
 
 
-def recounted(rows: list[dict], terms: Sequence[str], recount: Recount | None) -> list[dict]:
+def recounted(rows: list[dict], stems: Stems, recount: Recount | None) -> list[dict]:
     """``rows`` with only readable words, and how many stems those match. Drops the rest."""
-    ranges = [word_range(term) for term in terms]
     out = []
     for row in recount(rows) if recount else rows:
-        hits = sum(any(low <= word <= high for word in row["words"]) for low, high in ranges)
+        hits = stems.held(row["words"]).bit_count()
         if hits:
             out.append({**row, "hits": hits})
     return out

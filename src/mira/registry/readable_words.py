@@ -52,7 +52,8 @@ class _Kept:
     """The kept answers of one database.
 
     An entry is ``(mark, text, answer, typists)``: the private wording and the
-    texts it was made from, and whose words may be in the decision.
+    texts it was made from, and whose words may be in the decision. It holds only
+    tuples, strings and numbers, which the garbage collector need not visit.
     """
 
     def __init__(self) -> None:
@@ -83,7 +84,6 @@ class Reader:
         self.viewer = viewer
         self.runs = runs or _wording.hand_index(db, viewer)
         self.mark = self.runs.mark
-        self._changed: dict[int, _wording.ChangedRuns | None] = {}
 
     def recount(self, rows: list[dict]) -> list[dict]:
         """``search_words`` candidates with only the words this reader may read."""
@@ -115,7 +115,7 @@ class Reader:
             entry = self._current(known[object_id], info, text)
             if entry is None:
                 if nobody.hides_nothing(info):
-                    entry = (self.mark, text, None, frozenset())
+                    entry = (self.mark, text, None, ())
                 else:
                     entry = (self.mark, text, _answer(nobody, info), nobody.typists(info))
             shared[object_id] = entry
@@ -154,9 +154,7 @@ class Reader:
             return None
         if entry[0] == self.mark:
             return entry
-        if entry[0] not in self._changed:
-            self._changed[entry[0]] = self.runs.changed_since(entry[0])
-        changed = self._changed[entry[0]]
+        changed = self.runs.changed_since(entry[0])
         if changed is None or changed.touch(info):
             return None
         return (self.mark, *entry[1:])

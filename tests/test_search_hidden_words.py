@@ -394,7 +394,7 @@ def test_changes_too_old_to_know_recheck_everything(make, monkeypatch):
         words = " ".join(f"word{i}n{n}" for n in range(8))
         add(reg, 9000 + i, "Typed", words, wording_source=HAND_TYPED, typed_by=TYPIST)
         wording.hand_index(reg.db, OTHER)
-    assert state.changed(before, state.mark) is None
+    assert before not in state.changed(state.mark)[0]
     seen = checks(monkeypatch)
     ranked(reg, "gauge", OTHER)
     assert seen == ["Gauge A"]

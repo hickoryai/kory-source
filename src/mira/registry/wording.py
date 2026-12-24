@@ -434,18 +434,16 @@ class _HandState:
             touched = frozenset().union(*(r[3] for r in fresh), *(runs for _, runs in old))
             self.changes.append((before, self.mark, touched))
 
-    def changed(self, since: int, until: int) -> frozenset | None:
-        """Every run that may differ between two marks. ``None``: not known."""
-        if since == until:
-            return frozenset()
+    def changed(self, until: int) -> tuple[set[int], frozenset]:
+        """The earlier marks whose changes up to ``until`` are all known, and those changes.
+
+        Every remembered change counts for each of the marks. That can name a
+        run that did not change since a late one, never leave one out.
+        """
         steps = list(self.changes)
-        last = next((i for i in reversed(range(len(steps))) if steps[i][1] == until), None)
-        if last is None:
-            return None
-        for first in range(last, -1, -1):
-            if steps[first][0] == since:
-                return frozenset().union(*(s[2] for s in steps[first : last + 1]))
-        return None
+        while steps and steps[-1][1] != until:
+            steps.pop()
+        return {s[0] for s in steps}, frozenset().union(*(s[2] for s in steps))
 
     def _count(self, run: tuple[str, ...], who: str, step: int) -> None:
         held = dict(self.runs.get(run) or {})
@@ -475,6 +473,7 @@ class HandRuns:
         self._runs = state.runs
         self._viewer = viewer
         self.mark = state.mark
+        self._changes: tuple[set[int], ChangedRuns] | None = None
 
     def __contains__(self, run: object) -> bool:
         held = self._runs.get(run)  # type: ignore[call-overload]
@@ -488,12 +487,15 @@ class HandRuns:
         for the changed runs in the record, and makes the answer again if it
         holds one. A half-made change is not known yet, so then this is false.
         """
-        return self._state.changed(mark, self._state.mark) is not None
+        now = self._state.mark
+        return mark == now or mark in self._state.changed(now)[0]
 
     def changed_since(self, mark: int) -> ChangedRuns | None:
-        """Every run whose holders may differ from what they were at ``mark``."""
-        runs = self._state.changed(mark, self.mark)
-        return None if runs is None else ChangedRuns(runs)
+        """Runs that include every one whose holders changed since ``mark``, if known."""
+        if self._changes is None:
+            marks, runs = self._state.changed(self.mark)
+            self._changes = marks, ChangedRuns(runs)
+        return self._changes[1] if mark in self._changes[0] else None
 
     def may_hold(self, runs: Iterable[tuple[str, ...]]) -> bool:
         """False only when none of ``runs`` is anyone's private wording."""
@@ -1139,13 +1141,13 @@ class Redactor:
         runs = set(_runs_of(words, MIN_WORDS)) if hidden else set()
         return all(runs.isdisjoint(_runs_of(_norms(t), MIN_WORDS)) for t in hidden)
 
-    def typists(self, info: _Info) -> frozenset[str]:
+    def typists(self, info: _Info) -> tuple[str, ...]:
         """Whose words may be in this record. Every other reader is shown the same text."""
         words = _norms(" ".join(_public_texts(info)))
         found = self.index.typists(_runs_of(words, COPIED_RUN))
         found.update(who for _, who in info.hidden)
         found.add(info.typed_by)
-        return frozenset(found)
+        return tuple(sorted(found))
 
     # The public view of one record: what anyone may read.
     def _info(self, object_id: str, row: Mapping[str, Any] | None = None) -> _Info:
