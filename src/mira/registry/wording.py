@@ -19,7 +19,8 @@ revisions), a person's quoted messages kept as decision evidence, and the
 stored source text around them are hand-typed too, and are hidden the same way.
 
 Until a plain title and summary are written, others see a neutral placeholder,
-never the hand-typed wording.
+never the hand-typed wording. The same placeholders stand in for a plain title
+or summary that hiding leaves with no readable words.
 
 ``Redactor.present`` applies this to any response payload, by the shape of the
 records in it. ``classify_ids`` and ``classify_pending`` sort stored records
@@ -802,6 +803,11 @@ def written(stored: str, shown: str) -> bool:
     return bool(_PUNCT.sub("", left).strip())
 
 
+def only_hidden(shown: str) -> bool:
+    """A person's words were hidden in this text and nothing readable is left."""
+    return HIDDEN in shown and not written(shown, shown)
+
+
 def _is_decision_id(value: Any, kind: Any = None) -> bool:
     text = str(value or "")
     if _tables.kind_of_id(text) == "decision":
@@ -825,6 +831,7 @@ class Redactor:
         self.revs: dict[str, dict] = {}
         self.sections: dict[tuple[str, int, int], str] = {}
         self._index: HandRuns | None = None
+        self._scrubbed: dict[tuple[str, str], str] = {}
 
     @property
     def index(self) -> HandRuns:
@@ -872,6 +879,7 @@ class Redactor:
         if not ids and not evidence:
             return payload
         self.infos = self.store.infos(ids)
+        self._scrubbed = {}
         self.store.hidden_texts(self.infos)
         self.revs = self.store.revisions(evidence)
         for eid, start, end in spans:
@@ -908,7 +916,13 @@ class Redactor:
     def _scrub(self, info: _Info, text: Any) -> Any:
         if isinstance(text, list):
             return [self._scrub(info, t) for t in text]
-        return scrub(text, self._hidden(info), self.index) if isinstance(text, str) else text
+        if not isinstance(text, str):
+            return text
+        # One response shows the same text in several fields: scrub it once.
+        key = (info.id, text)
+        if key not in self._scrubbed:
+            self._scrubbed[key] = scrub(text, self._hidden(info), self.index)
+        return self._scrubbed[key]
 
     def _plain(self, info: _Info, text: str) -> str:
         """Written plain text, with any of a person's exact words it repeats hidden.
@@ -923,33 +937,70 @@ class Redactor:
             hidden += info.words
         return scrub(text, hidden, self.index)
 
-    def plain_title(self, info: _Info) -> str:
+    def _cut_from_hidden(self, info: _Info) -> bool:
+        """A bot's title that is only the start of its text, none of which is readable.
+
+        Imports cut a title from the text at a fixed length. A word cut in half
+        no longer matches the person's, so a scrap of it, or a whole title too
+        short to match, would stay readable.
+        """
+        title = info.title.strip()
+        texts = [t for t in (info.summary, info.body) if t]
+        if info.wording_source != BOT_STEERING or not title:
+            return False
+        if not any(" ".join(t.split()).startswith(title) for t in texts):
+            return False
+        shown = [self._scrub(info, t) for t in texts]
+        return any(HIDDEN in s for s in shown) and not any(written(s, s) for s in shown)
+
+    def _title(self, info: _Info) -> tuple[str, bool]:
+        """The plain title to show, and whether it is a written one (not a stand-in)."""
         if info.plain_title:
-            return self._plain(info, info.plain_title)
-        if info.wording_source != HAND_TYPED:
-            return self._scrub(info, info.title)
-        return info.title if self._own(info) else placeholder_title(vars(info))
+            shown = self._plain(info, info.plain_title)
+            if written(info.plain_title, shown):
+                return shown, True
+        elif info.wording_source != HAND_TYPED:
+            shown = HIDDEN if self._cut_from_hidden(info) else self._scrub(info, info.title)
+        else:
+            shown = info.title if self._own(info) else HIDDEN
+        return (placeholder_title(vars(info)) if only_hidden(shown) else shown), False
+
+    def _summary(self, info: _Info) -> tuple[str, bool]:
+        """The plain summary to show, and whether it is a written one (not a stand-in)."""
+        original = info.summary or info.body
+        if info.plain_summary:
+            shown = self._plain(info, info.plain_summary)
+            if written(info.plain_summary, shown):
+                return shown, True
+        elif info.wording_source != HAND_TYPED:
+            shown = self._scrub(info, original)
+        else:
+            shown = original if self._own(info) else HIDDEN
+        return (PLACEHOLDER_SUMMARY if only_hidden(shown) else shown), False
+
+    def plain_title(self, info: _Info) -> str:
+        return self._title(info)[0]
 
     def plain_summary(self, info: _Info) -> str:
-        if info.plain_summary:
-            return self._plain(info, info.plain_summary)
-        if info.wording_source != HAND_TYPED:
-            return self._scrub(info, info.summary or info.body)
-        return (info.summary or info.body) if self._own(info) else PLACEHOLDER_SUMMARY
+        return self._summary(info)[0]
 
     def wording(self, info: _Info) -> dict:
         source = info.wording_source
         if source == HAND_TYPED:
             own = self._own(info)
             return {"source": source, "visible": own, "text": info.text if own else ""}
-        text = info.text if source == PROMPT_ANSWER else self._scrub(info, info.text)
-        return {"source": source, "visible": True, "text": text}
+        if source == PROMPT_ANSWER:
+            return {"source": source, "visible": True, "text": info.text}
+        text = self._scrub(info, info.text)
+        return {"source": source, "visible": not only_hidden(text), "text": text}
 
     def _field(self, info: _Info, key: str, value: Any) -> Any:
         """One wording field of a record as this viewer may read it."""
         if self._own(info) or info.wording_source == PROMPT_ANSWER:
             return value
         if info.wording_source == BOT_STEERING:
+            if key == "title" and self._cut_from_hidden(info):
+                return HIDDEN
             return self._scrub(info, value)
         if key == "title":
             return self.plain_title(info)
@@ -973,12 +1024,10 @@ class Redactor:
             if key in row:
                 row[key] = self._field(info, key, row[key])
         if "title" in row:
-            row["plain_title"] = self.plain_title(info)
-            row["plain_summary"] = self.plain_summary(info)
             # Whether each is a written plain text, not a placeholder, a bot's
             # original wording or a person's own words standing in for one.
-            row["plain_title_written"] = written(info.plain_title, row["plain_title"])
-            row["plain_summary_written"] = written(info.plain_summary, row["plain_summary"])
+            row["plain_title"], row["plain_title_written"] = self._title(info)
+            row["plain_summary"], row["plain_summary_written"] = self._summary(info)
             row["wording_source"] = info.wording_source
             row["wording"] = self.wording(info)
         if "typed_by" in row and not self._own(info):

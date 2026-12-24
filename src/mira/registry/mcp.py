@@ -120,6 +120,10 @@ _id_read_executor = ThreadPoolExecutor(
 # Decision replies are sized and serialized here, not on the shared default
 # executor, where threads can wait on the registry connection.
 _reply_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="decision-reply")
+# Session renewals, on one connection of their own: they never wait on a save or
+# on the threads that wait for one. A renewal that must take the shared lock
+# leaves these threads and runs on the default executor.
+_renew_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-renew")
 _DECISION_PAGE = {
     "kind": {"type": "string", "enum": ["decision", "work"]},
     "limit": {
@@ -766,6 +770,21 @@ def _timed_read(submitted: float, fn, *args, **kwargs):
     return fn(*args, **kwargs)
 
 
+async def _on_renew_thread(fn, *args) -> Any:
+    return await asyncio.get_running_loop().run_in_executor(
+        _renew_executor, copy_context().run, _timed_read, time.time(), fn, *args
+    )
+
+
+async def _renew(args: dict, actor: Actor) -> dict:
+    """Renew off the shared lock where possible. The span says which path it took."""
+    renewed = await _on_renew_thread(agent_network.renew_alone, args, actor)
+    datadog.tag_current({"mira.kind": "renew_locked" if renewed is None else "renew_alone"})
+    if renewed is not None:
+        return renewed
+    return await asyncio.to_thread(agent_network.call_tool, agent_network.RENEW_TOOL, args, actor)
+
+
 def _reader_call(reg, fn, *args, **kwargs):
     with reg.work_reader() as reader:
         return fn(reader, *args, **kwargs)
@@ -978,6 +997,8 @@ async def _call_tool(
     if name in agent_network.TOOL_NAMES:
         # Sessions and messages: identity from the token, no corpus access involved.
         # Blocking database work runs off the event loop that serves the streams.
+        if name == agent_network.RENEW_TOOL:
+            return await _renew(args, actor)
         return await asyncio.to_thread(agent_network.call_tool, name, args, actor)
     if actor.verified_workstation:
         raise Forbidden("this token is scoped to agent messaging")
@@ -1342,7 +1363,9 @@ async def _tool_reply(
                 _reader_call, get_registry(), freshness.for_context, context_for_actor(actor)
             )
         )
-    if name != "list_missing_plain_summaries" and name not in _TEXT_CHECK_TOOLS:
+    if name == agent_network.RENEW_TOOL:
+        payload = await _on_renew_thread(_present, payload, actor)
+    elif name != "list_missing_plain_summaries" and name not in _TEXT_CHECK_TOOLS:
         payload = await asyncio.to_thread(_present, payload, actor)
     payload = _shape(name, params.get("arguments") or {}, payload)
     if name == "get_context":

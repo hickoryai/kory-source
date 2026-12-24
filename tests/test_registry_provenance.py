@@ -299,7 +299,9 @@ async def test_run_jobs_creates_the_registry_before_its_first_sleep(monkeypatch)
     import mira.registry as registry_pkg
 
     calls: list[str] = []
-    monkeypatch.setattr(registry_pkg, "get_registry", lambda **k: calls.append("created"))
+    monkeypatch.setattr(
+        registry_pkg, "get_registry", lambda **k: calls.append("created" if not k else "found")
+    )
 
     async def stop(_delay):
         raise asyncio.CancelledError
@@ -307,4 +309,5 @@ async def test_run_jobs_creates_the_registry_before_its_first_sleep(monkeypatch)
     monkeypatch.setattr(registry_pkg.asyncio, "sleep", stop)
     with pytest.raises(asyncio.CancelledError):
         await registry_pkg.run_jobs()
-    assert calls == ["created"]
+    # The clean-up job may look the registry up again; the first call created it.
+    assert calls[0] == "created"
