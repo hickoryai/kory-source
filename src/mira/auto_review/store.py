@@ -26,7 +26,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import astuple, dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -678,6 +678,27 @@ class AutoReviewStore:
             rows = cur.fetchall()
         return [AutoReviewRequest(*row) for row in rows]
 
+    def heads_on_record(
+        self, owner: str, repo: str, pr_numbers: list[int]
+    ) -> dict[int, frozenset[str]]:
+        """Every commit of each GitHub pull request that ever had a review request."""
+        found: dict[int, set[str]] = {number: set() for number in pr_numbers}
+        with self._cursor() as cur:
+            for offset in range(0, len(pr_numbers), _IDS_PER_STATEMENT):
+                chunk = pr_numbers[offset : offset + _IDS_PER_STATEMENT]
+                here = (
+                    "WHERE platform = 'github' AND owner = ? AND repo = ? "
+                    f"AND pr_number IN ({', '.join('?' for _ in chunk)})"
+                )
+                cur.execute(
+                    f"SELECT pr_number, head_sha FROM auto_review_requests {here} "  # noqa: S608
+                    f"UNION SELECT pr_number, head_sha FROM auto_review_history {here}",
+                    (owner, repo, *chunk, owner, repo, *chunk),
+                )
+                for number, head_sha in cur.fetchall():
+                    found[int(number)].add(str(head_sha))
+        return {number: frozenset(heads) for number, heads in found.items()}
+
     def posted_reviews(self, req: AutoReviewRequest) -> list[tuple[str, str]]:
         with self._cursor() as cur:
             cur.execute(
@@ -949,6 +970,54 @@ class AutoReviewStore:
         )
         cur.execute("DELETE FROM auto_review_requests WHERE id = ?", (request_id,))
 
+    def enqueue_head(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        base_sha: str,
+        installation_id: int,
+        title: str,
+        previous_head_sha: str = "",
+        event_at: float = 0.0,
+        unless_final: bool = False,
+        only_after: Collection[str] | None = None,
+    ) -> bool:
+        """Queue every automatic review of one GitHub commit. True when one is new.
+
+        A first head queues an opinion and a gate. A head after a posted review
+        of another head queues a gate and a Grok-only opinion. A posted role of
+        this head does not count.
+        """
+        from mira.auto_review.config import jobs_for
+
+        prior = self.latest_posted_head("github", owner, repo, pr_number, exclude_sha=head_sha)
+        inserted_any = False
+        for role, skill in jobs_for(prior is not None):
+            _row, inserted = self.enqueue(
+                platform="github",
+                owner=owner,
+                repo=repo,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                installation_id=installation_id,
+                title=title,
+                role=role,
+                skill=skill,
+                # A head whose review was skipped without posting gets a fresh
+                # request on the next pull request event instead of staying unreviewed.
+                revive_unposted=True,
+                previous_head_sha=previous_head_sha,
+                event_at=event_at,
+                unless_final=unless_final,
+                only_after=only_after,
+            )
+            inserted_any = inserted_any or inserted
+        return inserted_any
+
     def enqueue(
         self,
         *,
@@ -967,6 +1036,7 @@ class AutoReviewStore:
         event_at: float = 0.0,
         unless_final: bool = False,
         legacy_gate_request_id: str = "",
+        only_after: Collection[str] | None = None,
     ) -> tuple[AutoReviewRequest, bool]:
         """Insert one row per head and role. A duplicate delivery returns that row.
 
@@ -997,6 +1067,11 @@ class AutoReviewStore:
         in any role, is final: nothing is queued or revived for it. This
         role's row is returned, or the final review's row when there is none.
 
+        ``only_after`` is for a caller that no webhook told about this head. It
+        holds the heads on record before the caller read this one from GitHub.
+        When another head has been recorded since, a newer push arrived:
+        nothing is queued, and that head's row is returned.
+
         An operator who verified invalid output in the logs can revive one
         legacy gate request recorded as `review_failed`. Match its original
         ID so a repeated operator request cannot revive a subsequent run.
@@ -1020,6 +1095,16 @@ class AutoReviewStore:
         now = time.time()
         with self._queue_transaction(owner, repo, pr_number) as cur:
             inserted = False
+            if only_after is not None:
+                cur.execute(
+                    f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE platform = ? "  # noqa: S608
+                    "AND owner = ? AND repo = ? AND pr_number = ? AND head_sha != ? "
+                    "ORDER BY created_at DESC, id DESC",
+                    (platform, owner, repo, pr_number, head_sha),
+                )
+                for other in (AutoReviewRequest(*row) for row in cur.fetchall()):
+                    if other.head_sha not in only_after:
+                        return other, False
 
             def insert_current(verify_pending: int = 0, seat_retries: int = 0) -> bool:
                 cur.execute(

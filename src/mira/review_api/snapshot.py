@@ -16,6 +16,7 @@ import os
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -64,6 +65,18 @@ class PullMeta:
     url: str
     author: str
     changed_files: int
+
+
+@dataclass(frozen=True)
+class OpenPull:
+    """One row of GitHub's list of open pull requests."""
+
+    # The repository's current name, as webhooks spell it.
+    owner: str
+    repo: str
+    number: int
+    head_sha: str
+    updated_at: float
 
 
 @dataclass
@@ -152,6 +165,42 @@ class SnapshotReader:
             author=user.get("login") or "",
             changed_files=int(data.get("changed_files") or 0),
         )
+
+    async def recent_open_pulls(self, since: float) -> list[OpenPull]:
+        """Open pull requests, drafts included, that changed after ``since``."""
+        pulls: list[OpenPull] = []
+        page = 1
+        while True:
+            resp = await self._get(
+                "/pulls",
+                params={
+                    "state": "open",
+                    "sort": "updated",
+                    "direction": "desc",
+                    "per_page": 100,
+                    "page": page,
+                },
+            )
+            if resp.status_code >= 400:
+                raise SnapshotError("github_unavailable", f"GitHub returned {resp.status_code}")
+            batch = resp.json()
+            for item in batch:
+                updated_at = datetime.fromisoformat(item["updated_at"]).timestamp()
+                if updated_at < since:
+                    return pulls
+                base_repo = item["base"]["repo"]
+                pulls.append(
+                    OpenPull(
+                        owner=base_repo["owner"]["login"],
+                        repo=base_repo["name"],
+                        number=int(item["number"]),
+                        head_sha=item["head"]["sha"],
+                        updated_at=updated_at,
+                    )
+                )
+            if len(batch) < 100:
+                return pulls
+            page += 1
 
     async def freeze(self, meta: PullMeta) -> FrozenSnapshot:
         """Capture ``base_sha...head_sha`` (three-dot, like the PR's own diff).
