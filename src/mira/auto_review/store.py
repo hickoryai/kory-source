@@ -96,6 +96,30 @@ class StatusFinding(NamedTuple):
     comment_synced: int
 
 
+class ReviewedCommit(NamedTuple):
+    """One commit with review rounds, in every pull request that holds it."""
+
+    owner: str
+    repo: str
+    head_sha: str
+    pr_numbers: tuple[int, ...]
+    installation_id: int
+    # A round is queued or running.
+    live: bool
+    active_at: float
+
+
+class StoredCheck(NamedTuple):
+    """What the GitHub check of one commit last showed."""
+
+    check_run_id: int
+    # Both are empty from the start of a write until GitHub confirms it.
+    posted_state: str
+    posted_digest: str
+    attempts: int
+    retry_at: float
+
+
 # Standalone decision judgments have no pull request or kept conversation.
 _WORK_ACTIVE = (
     "(request_id = '' OR EXISTS (SELECT 1 FROM auto_review_requests r "
@@ -286,6 +310,18 @@ CREATE TABLE IF NOT EXISTS auto_review_publication_locks (
     lock_key TEXT PRIMARY KEY,
     holder TEXT NOT NULL,
     expires_at DOUBLE PRECISION NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auto_review_checks (
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    check_run_id BIGINT NOT NULL DEFAULT 0,
+    posted_state TEXT NOT NULL DEFAULT '',
+    posted_digest TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    updated_at DOUBLE PRECISION NOT NULL,
+    UNIQUE (owner, repo, head_sha)
 );
 """
 
@@ -3018,4 +3054,160 @@ class AutoReviewStore:
             cur.execute(
                 "DELETE FROM auto_review_publication_locks WHERE lock_key = ? AND holder = ?",
                 (lock_key, holder),
+            )
+
+    # ── GitHub checks ─────────────────────────────────────────────────
+
+    def commits_for_checks(
+        self, since: float, final_states: tuple[str, ...], *, unfinished: bool, now: float
+    ) -> list[ReviewedCommit]:
+        """GitHub commits whose check may be out of date.
+
+        A pull request counts when one of its reviews or findings changed after
+        ``since``, or a failed check write on it is due again. ``unfinished``
+        adds each pull request with a live review or a check that is not final.
+        Of those pull requests, a commit is returned when it changed after
+        ``since`` itself, is live, or has a check that is not final.
+        """
+        open_check = f"posted_state NOT IN ({', '.join('?' for _ in final_states)})"
+        with self._cursor() as cur:
+            wanted: set[tuple[str, str, int]] = set()
+            cur.execute(
+                "SELECT DISTINCT owner, repo, pr_number FROM auto_review_requests "
+                "WHERE platform = 'github' AND (updated_at >= ? "
+                "OR (? = 1 AND state IN ('queued', 'running')))",
+                (since, int(unfinished)),
+            )
+            wanted.update((o, r, int(n)) for o, r, n in cur.fetchall())
+            cur.execute(
+                "SELECT DISTINCT owner, repo, pr_number FROM auto_review_dispositions "
+                "WHERE updated_at >= ?",
+                (since,),
+            )
+            wanted.update((o, r, int(n)) for o, r, n in cur.fetchall())
+            cur.execute(
+                "SELECT DISTINCT r.owner, r.repo, r.pr_number FROM auto_review_checks AS c "  # noqa: S608
+                "JOIN auto_review_requests AS r ON r.owner = c.owner AND r.repo = c.repo "
+                f"AND r.head_sha = c.head_sha WHERE r.platform = 'github' AND c.{open_check} "
+                "AND c.retry_at <= ? AND (? = 1 OR c.attempts > 0)",
+                (*final_states, now, int(unfinished)),
+            )
+            wanted.update((o, r, int(n)) for o, r, n in cur.fetchall())
+
+            by_repo: dict[tuple[str, str], list[int]] = {}
+            for owner, repo, number in wanted:
+                by_repo.setdefault((owner, repo), []).append(number)
+            found: list[ReviewedCommit] = []
+            for (owner, repo), numbers in by_repo.items():
+                heads: set[str] = set()
+                for offset in range(0, len(numbers), _IDS_PER_STATEMENT):
+                    chunk = numbers[offset : offset + _IDS_PER_STATEMENT]
+                    marks = ", ".join("?" for _ in chunk)
+                    here = f"owner = ? AND repo = ? AND pr_number IN ({marks})"
+                    cur.execute(
+                        "SELECT head_sha FROM auto_review_requests "  # noqa: S608
+                        f"WHERE platform = 'github' AND {here} "
+                        "AND (updated_at >= ? OR state IN ('queued', 'running')) "
+                        "UNION SELECT head_sha FROM auto_review_dispositions "
+                        f"WHERE {here} AND updated_at >= ? "
+                        "UNION SELECT c.head_sha FROM auto_review_checks AS c "
+                        "JOIN auto_review_requests AS r ON r.owner = c.owner "
+                        "AND r.repo = c.repo AND r.head_sha = c.head_sha "
+                        "WHERE r.platform = 'github' AND r.owner = ? AND r.repo = ? "
+                        f"AND r.pr_number IN ({marks}) AND c.{open_check}",
+                        (
+                            *(owner, repo, *chunk, since),
+                            *(owner, repo, *chunk, since),
+                            *(owner, repo, *chunk, *final_states),
+                        ),
+                    )
+                    heads.update(str(row[0]) for row in cur.fetchall())
+                found += self._reviewed_commits(cur, owner, repo, sorted(heads))
+        return found
+
+    @staticmethod
+    def _reviewed_commits(
+        cur: Any, owner: str, repo: str, heads: list[str]
+    ) -> list[ReviewedCommit]:
+        rounds: dict[str, list[tuple[int, int, int, float]]] = {}
+        settled: dict[str, float] = {}
+        for offset in range(0, len(heads), _IDS_PER_STATEMENT):
+            chunk = heads[offset : offset + _IDS_PER_STATEMENT]
+            marks = ", ".join("?" for _ in chunk)
+            cur.execute(
+                "SELECT head_sha, pr_number, MAX(installation_id), "  # noqa: S608
+                "MAX(CASE WHEN state IN ('queued', 'running') THEN 1 ELSE 0 END), "
+                "MAX(updated_at) FROM auto_review_requests WHERE platform = 'github' "
+                f"AND owner = ? AND repo = ? AND head_sha IN ({marks}) "
+                "GROUP BY head_sha, pr_number",
+                (owner, repo, *chunk),
+            )
+            for sha, number, installation, live, updated in cur.fetchall():
+                rounds.setdefault(str(sha), []).append(
+                    (int(number), int(installation), int(live), float(updated))
+                )
+            cur.execute(
+                "SELECT head_sha, MAX(updated_at) FROM auto_review_dispositions "  # noqa: S608
+                f"WHERE owner = ? AND repo = ? AND head_sha IN ({marks}) GROUP BY head_sha",
+                (owner, repo, *chunk),
+            )
+            settled.update((str(sha), float(updated)) for sha, updated in cur.fetchall())
+        return [
+            ReviewedCommit(
+                owner,
+                repo,
+                sha,
+                tuple(sorted(row[0] for row in rows)),
+                max(row[1] for row in rows),
+                any(row[2] for row in rows),
+                max(settled.get(sha, 0.0), *(row[3] for row in rows)),
+            )
+            for sha, rows in rounds.items()
+        ]
+
+    def stored_checks(self, owner: str, repo: str, heads: list[str]) -> dict[str, StoredCheck]:
+        found: dict[str, StoredCheck] = {}
+        with self._cursor() as cur:
+            for offset in range(0, len(heads), _IDS_PER_STATEMENT):
+                chunk = heads[offset : offset + _IDS_PER_STATEMENT]
+                cur.execute(
+                    f"SELECT head_sha, {', '.join(StoredCheck._fields)} "  # noqa: S608
+                    "FROM auto_review_checks WHERE owner = ? AND repo = ? "
+                    f"AND head_sha IN ({', '.join('?' for _ in chunk)})",
+                    (owner, repo, *chunk),
+                )
+                found.update((str(row[0]), StoredCheck(*row[1:])) for row in cur.fetchall())
+        return found
+
+    def begin_check(self, owner: str, repo: str, head_sha: str) -> None:
+        """Forget what the check shows, before a write whose outcome may be lost."""
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO auto_review_checks (owner, repo, head_sha, updated_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT (owner, repo, head_sha) DO UPDATE SET "
+                "posted_state = '', posted_digest = '', updated_at = excluded.updated_at",
+                (owner, repo, head_sha, time.time()),
+            )
+
+    def record_check(
+        self, owner: str, repo: str, head_sha: str, check_run_id: int, state: str, digest: str
+    ) -> None:
+        """Store what GitHub confirmed the check shows."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_checks SET check_run_id = ?, posted_state = ?, "
+                "posted_digest = ?, attempts = 0, retry_at = 0, updated_at = ? "
+                "WHERE owner = ? AND repo = ? AND head_sha = ?",
+                (check_run_id, state, digest, time.time(), owner, repo, head_sha),
+            )
+
+    def defer_check(
+        self, owner: str, repo: str, head_sha: str, attempts: int, retry_at: float
+    ) -> None:
+        """Try a failed check write again at ``retry_at``."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_checks SET attempts = ?, retry_at = ?, updated_at = ? "
+                "WHERE owner = ? AND repo = ? AND head_sha = ?",
+                (attempts, retry_at, time.time(), owner, repo, head_sha),
             )

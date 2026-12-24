@@ -211,3 +211,18 @@ The review itself is still a `COMMENT`. Kory Source adds no required check;
 whether `kory-source/gate` is required is your branch protection setting. The
 GitHub App needs the **Commit statuses: write** permission. A status that
 cannot be posted is logged and never fails the review.
+
+## GitHub check for each review
+
+With automatic reviews on, each reviewed commit gets one GitHub check named
+`Kory Source review`. It shows where the review stands and changes in place.
+See `docs/review-pipeline.md` for what each state shows.
+
+The GitHub App's **Checks: write** permission is the on switch. There is no
+setting. An organization owner grants it. Kory Source looks for it when it
+starts and every 10 minutes after that, so a grant needs no restart. Without it,
+Kory Source posts no check and writes one log line.
+
+This is separate from the commit status above, which needs its own permission
+and its own setting. Kory Source never makes the check required. Do not require
+it in branch protection: a commit whose review never started has no check.

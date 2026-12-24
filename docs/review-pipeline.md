@@ -60,6 +60,42 @@ the stored records cannot confirm the number.
 `mira.auto_review.status.review_statuses` holds this rule. Use it for every
 display of a review state. It also accepts a named older commit.
 
+## The check on GitHub
+
+When the GitHub App has the **Checks: write** permission, each reviewed commit
+carries one check named `Kory Source review`. Other tools find it by that exact
+name. `mira.auto_review.review_check` takes the state from `review_statuses`:
+
+| Review state | Check |
+| --- | --- |
+| `queued`, `waiting` | Queued |
+| `reviewing`, `retrying` | In progress |
+| `passed` | Success |
+| `blockers` | Failure |
+| `skipped` | Action required |
+| `superseded` | Neutral |
+| `none` | No check |
+
+- **It corrects itself.** The executor compares each commit's state with what
+  the check last showed (`auto_review_checks`) and writes only a difference. This
+  runs every 5 seconds in the background, and a full comparison runs every 5
+  minutes and after a restart. A review never waits for it.
+- **One instance writes.** An instance that a newer release has replaced stops
+  before its next write (see "Releases and shutdowns"). Another one takes over
+  when the writer stops, or after 60 seconds of silence.
+- **A failed write is retried** after 10 seconds, then at growing intervals up to
+  one hour. A GitHub rate limit pauses every write for that installation.
+- **A new check needs recent activity.** A commit without a check gets one only
+  while its review is live or changed in the last 24 hours. An existing check is
+  updated at any age.
+- **Pull requests that share a commit share its check.** It shows the first of
+  these that applies: `blockers`, `skipped`, `reviewing`, `retrying`, `waiting`,
+  `queued`, `passed`, `superseded`.
+- **A repository disabled in Kory Source gets no new check.** One that is already
+  open is still finished.
+- **If GitHub refuses to change a check,** that check becomes neutral and a new
+  one with the same name takes over. Both steps are logged.
+
 ## How many review calls run at once
 
 Each review call runs its own router process on the machine that holds the
