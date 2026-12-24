@@ -38,6 +38,7 @@ from heapq import nsmallest
 from itertools import islice
 from typing import Any
 
+from mira.registry import wording as _wording
 from mira.registry.search_rank import Stems
 
 logger = logging.getLogger(__name__)
@@ -60,12 +61,12 @@ EVERYTHING = "1 = 1"
 # Stems that fit the bits of a signed 64-bit integer.
 _MAX_BITS = 62
 # Times the wanted matches read at first, to find that many readable ones, and
-# how many of those are checked at a time.
+# the fewest of those to check at a time.
 _READ_AHEAD = 5
 # The same when at most this share of the scope is hidden from the viewer.
 _READ_AHEAD_FEW_HIDDEN = 2
 _FEW_HIDDEN = 0.2
-_CHUNK = 200
+_CHUNK = 50
 # Decisions reindexed per statement batch, and index rows per INSERT.
 _BATCH = 100
 _ROWS_PER_INSERT = 400
@@ -373,13 +374,15 @@ def best_matches(
     while True:
         rows, more = top(limit)
         while done < len(rows):
-            if len(best) == cap and _candidate_order(best[-1]) <= _match_order(rows[done]):
+            following = _match_order(rows[done])
+            settled = sum(_candidate_order(row) <= following for row in best)
+            if settled == cap:
                 return best
-            chunk = rows[done : done + (_CHUNK if done else cap)]
+            # At least this many more are needed.
+            chunk = rows[done : done + max(cap - settled, _CHUNK)]
             done += len(chunk)
             best = nsmallest(cap, (*best, *read(chunk)), key=_candidate_order)
-        settled = len(best) == cap and _candidate_order(best[-1]) <= _match_order(rows[-1])
-        if settled or not more:
+        if not more or (len(best) == cap and _candidate_order(best[-1]) <= _match_order(rows[-1])):
             return best
         limit *= _READ_AHEAD
 
@@ -396,12 +399,12 @@ def _details(db: Any, ids: Sequence[str], terms: Sequence[str], test: tuple) -> 
     ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in terms)
     range_params = [v for term in terms for v in word_range(term)]
     for start in range(0, len(ids), 500):
-        batch = ids[start : start + 500]
-        marks = _marks(len(batch))
+        batch = list(ids[start : start + 500])
+        listed, bound = _wording._id_list(batch)
         for rid, may_read, a_kind, tier, confidence, created_at in db.execute(
             f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END, author_kind, "  # noqa: S608
-            f"authority_tier, confidence, created_at FROM registry_decisions WHERE id IN ({marks})",
-            [*readable_params, *batch],
+            f"authority_tier, confidence, created_at FROM registry_decisions WHERE id IN ({listed})",
+            [*readable_params, *bound],
         ):
             found[rid] = {
                 "id": rid,
@@ -414,8 +417,8 @@ def _details(db: Any, ids: Sequence[str], terms: Sequence[str], test: tuple) -> 
             }
         for object_id, word, original, plain in db.execute(
             f"SELECT object_id, word, original, plain FROM {WORDS} "  # noqa: S608
-            f"WHERE object_id IN ({marks}) AND ({ranges})",
-            [*batch, *range_params],
+            f"WHERE object_id IN ({listed}) AND ({ranges})",
+            [*bound, *range_params],
         ):
             row = found.get(object_id)
             if row is None:

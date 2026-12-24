@@ -788,11 +788,12 @@ class Store:
         lookup = sorted({aliases.get(i, i) for i in wanted})
         rows: dict[str, _Info] = {}
         for chunk in _chunks(lookup):
+            listed, bound = _id_list(chunk)
             for row in self.db.execute(
                 "SELECT id, wording_source, typed_by, plain_title, plain_summary, title, "
                 "summary, body, rationale, decided_at, created_at, alternatives FROM registry_decisions "
-                f"WHERE id IN ({_marks(len(chunk))})",
-                chunk,
+                f"WHERE id IN ({listed})",
+                bound,
             ):
                 info = _Info(
                     id=row[0],
