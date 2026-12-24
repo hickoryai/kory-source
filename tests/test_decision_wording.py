@@ -1233,6 +1233,43 @@ def test_search_never_matches_a_placeholder(world, match):
     assert [row["id"] for row in found] == [world["hand"]]
 
 
+@pytest.mark.parametrize("match", ["all", "any"])
+def test_search_never_matches_the_hidden_marker(world, match):
+    """HAI-16479: a marker word that the hidden quote also holds must not confirm it."""
+    reg = world["reg"]
+    other, typist = Viewer(frozenset({OTHER})), Viewer(frozenset({TYPIST}))
+    said = "Always store the exact amber gauge beside hidden thermoregulators"
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (said, world["spare"]),
+    )
+    quoted = f'Pat said "{said}". Review placement weekly.'
+    oid = _bot_row(
+        reg, title="Gauge rule", body=quoted, plain_title="Gauge rule", plain_summary=quoted
+    )
+    [seen] = present(reg.db, [dict(reg.get(oid))], other)
+    assert HIDDEN in seen["body"] and HIDDEN in seen["plain_summary"]
+    assert seen["plain_summary_written"] is True
+    _, client = _client(reg)
+
+    def ranked(word: str) -> list[str]:
+        result = _tool(client, _token(OTHER), "search_decisions", {"query": word})
+        assert result["isError"] is False
+        return [row["id"] for row in result["structuredContent"]["items"]]
+
+    for word in ("exact", "hidden"):
+        assert reg.search_count(word, match=match, viewer=other) == 0
+        assert reg.search_page(word, match=match, viewer=other) == ([], False)
+        assert ranked(word) == []
+        # The person still finds their own record.
+        found, _ = reg.search_page(word, match=match, viewer=typist)
+        assert world["spare"] in {row["id"] for row in found}
+    # A readable word next to the marker still matches.
+    assert reg.search_count("placement", match=match, viewer=other) == 1
+    found, _ = reg.search_page("placement", match=match, viewer=other)
+    assert [row["id"] for row in found] == ranked("placement") == [oid]
+
+
 def test_written_ignores_hidden_markers_and_punctuation():
     from mira.registry.wording import written
 

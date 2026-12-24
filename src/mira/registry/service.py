@@ -5198,8 +5198,8 @@ class Registry:
     ) -> list[dict]:
         """Drop matches found only in words the viewer may not read (a bot's quote of a person).
 
-        A placeholder is not the record's text: matching its words would confirm
-        that a hidden text holds them.
+        A placeholder and the hidden marker are not the record's text: matching
+        their words would confirm that a hidden text holds them.
         """
         words = list(dict.fromkeys(query.lower().split()))
         if viewer is None or table_kind != "decision" or not words or not rows:
@@ -5212,7 +5212,8 @@ class Registry:
             shows_original = view["wording"]["visible"] or not hand_typed
             fields = ["title", "summary", "body"] if shows_original else []
             fields += [k for k in ("plain_title", "plain_summary") if view[f"{k}_written"]]
-            text = " ".join(str(view.get(k) or "") for k in fields).lower()
+            text = " ".join(str(view.get(k) or "") for k in fields)
+            text = text.replace(_wording.HIDDEN, " ").lower()
             hits = [w in text for w in words]
             if all(hits) if match == "all" else any(hits):
                 kept.append(row)
