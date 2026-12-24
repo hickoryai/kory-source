@@ -78,8 +78,12 @@ their checks and review by hand, or update the branch. In a Kory Code session th
 the Kory Code install, and there is no fallback.
 
 **Review outage.** Set `KORY_SOURCE_URL` to the address of your Kory Source
-service to let `ship-pr` confirm that it is down. Without it, a missing review
-always holds the merge.
+service to let `ship-pr` confirm that it is down. A service that answers but
+finishes no reviews also counts as an outage. `ship-pr` reads that from the
+repository's pull requests on GitHub, so it needs no setting: no gate or 5/5
+review on any of them for 60 minutes, while at least 3 open heads from the last
+12 hours have waited 30 minutes or more. Otherwise a missing review holds the
+merge.
 
 ## MCP server entry
 
