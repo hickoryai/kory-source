@@ -150,10 +150,13 @@ def _could_get_room(box: Box, models: Sequence[str]) -> bool:
         return box.dedicated
     if box.reserve >= 100:
         return False
-    return not models or any(
-        account["signed_in"] and any(_serves(served, model) for served in account["models"])
+    return any(
+        account["signed_in"]
+        and (
+            not models
+            or any(_serves(name, model) for name in account["models"] for model in models)
+        )
         for account in box.report["accounts"]
-        for model in models
     )
 
 

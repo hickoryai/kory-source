@@ -322,6 +322,13 @@ _WORK_COLUMNS = (
     "failure_reason, model_resolution_json, claim_id, room_wait_until"
 )
 
+
+def _released_claim() -> str:
+    """The claim id of a released call. A poll that read the call before then
+    finds another id, so its claim fails."""
+    return "ar_" + uuid.uuid4().hex
+
+
 ACTIVE_POST_STATES = ("queued", "running")
 # A posted review of an unchanged head with this confidence is final.
 FINAL_CONFIDENCE = 5
@@ -2391,7 +2398,7 @@ class AutoReviewStore:
                     cur.execute(
                         "UPDATE auto_review_work SET "  # noqa: S608
                         "deadline_at = ? + timeout_seconds, room_wait_until = ? "
-                        "WHERE state = 'pending' AND claim_owner = '' AND hand_backs <= ? "
+                        "WHERE state = 'pending' AND claim_owner = '' AND hand_backs < ? "
                         "AND id IN (" + ",".join("?" for _ in ids) + ")",
                         (current, current + lease_seconds, MAX_FULL_HAND_BACKS, *ids),
                     )
@@ -2424,8 +2431,8 @@ class AutoReviewStore:
             for start in range(0, len(work_ids), _IDS_PER_STATEMENT):
                 ids = work_ids[start : start + _IDS_PER_STATEMENT]
                 cur.execute(
-                    "SELECT w.id, w.request_id, q.platform, q.owner, q.repo, a.author "  # noqa: S608
-                    "FROM auto_review_work w "
+                    "SELECT w.id, w.request_id, w.claim_id, q.platform, q.owner, q.repo, "  # noqa: S608
+                    "a.author FROM auto_review_work w "
                     "LEFT JOIN auto_review_requests q ON q.id = w.request_id "
                     "LEFT JOIN auto_review_authors a ON a.request_id = w.request_id "
                     "WHERE w.state = 'pending' AND w.close = 0 AND w.claim_owner = ? "
@@ -2437,24 +2444,30 @@ class AutoReviewStore:
             return False
         pool.load()
         barred = [
-            (work_id, request_id)
-            for work_id, request_id, platform, owner, repo, author in held
+            (work_id, request_id, claim_id)
+            for work_id, request_id, claim_id, platform, owner, repo, author in held
             if not pool.may_continue(
                 f"{owner}/{repo}" if platform == "github" else "", author or ""
             )
         ]
+        released = False
         with self._cursor() as cur:
-            for work_id, request_id in barred:
+            for work_id, request_id, claim_id in barred:
+                # Only the claim that was checked. A newer one passed the rules.
                 cur.execute(
                     "UPDATE auto_review_work SET claim_owner = '', claim_expires_at = 0, "
-                    "claim_id = '' WHERE id = ? AND state = 'pending' AND claim_owner = ?",
-                    (work_id, worker),
+                    "claim_id = ? WHERE id = ? AND state = 'pending' AND claim_owner = ? "
+                    "AND claim_id = ?",
+                    (_released_claim(), work_id, worker, claim_id),
                 )
+                if cur.rowcount != 1:
+                    continue
+                released = True
                 cur.execute(
                     "DELETE FROM auto_review_seat_owners WHERE request_id = ? AND worker = ?",
                     (request_id, worker),
                 )
-        return bool(barred)
+        return released
 
     def hand_back_work(
         self,
@@ -2477,11 +2490,20 @@ class AutoReviewStore:
             cur.execute(
                 "UPDATE auto_review_work SET deadline_at = CASE WHEN hand_backs < ? "
                 "THEN ? + timeout_seconds ELSE deadline_at END, hand_backs = hand_backs + 1, "
-                "claim_owner = '', claim_expires_at = 0, claim_id = '' "
+                "claim_owner = '', claim_expires_at = 0, claim_id = ? "
                 "WHERE id = ? AND state = 'pending' AND claim_owner = ? AND claim_id = ? "
                 "AND claim_expires_at >= ? AND deadline_at >= ? "
                 f"AND request_id <> '' AND close = 0 AND {_WORK_ACTIVE}",
-                (MAX_FULL_HAND_BACKS, current, work_id, worker, claim_id, current, current),
+                (
+                    MAX_FULL_HAND_BACKS,
+                    current,
+                    _released_claim(),
+                    work_id,
+                    worker,
+                    claim_id,
+                    current,
+                    current,
+                ),
             )
             if cur.rowcount != 1:
                 return ""

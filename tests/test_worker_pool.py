@@ -6,6 +6,7 @@ Every workstation, account and number here is synthetic.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import threading
 import time
@@ -20,10 +21,11 @@ from mira.auto_review import runner
 from mira.auto_review.reviewer_routing import prompt_models
 from mira.auto_review.routes import router as review_router
 from mira.auto_review.store import MAX_INTERRUPTIONS, AutoReviewStore
+from mira.config import LLMConfig
+from mira.core.passes import agentic_review_loop
 from mira.dashboard.auth import ASSOCIATION_HEADER
 from mira.dashboard.db import AppDatabase
-from mira.llm import kory
-from mira.llm.kory import RouterTransportError
+from mira.llm.kory import KoryProvider, RouterTransportError
 from mira.registry import worker_pool as pool
 from mira.registry import workstation_pool as wp
 from mira.registry.agent_network import AgentNetwork
@@ -621,6 +623,23 @@ def test_handing_back_cannot_keep_a_call_open_for_ever(fleet, monkeypatch):
     assert dues[0] < dues[1] < dues[2] == dues[3] == dues[4]
 
 
+def test_waiting_for_room_ends_with_the_last_full_hand_back(fleet, monkeypatch):
+    monkeypatch.setattr(store_module, "MAX_FULL_HAND_BACKS", 1)
+    dee, ann = join(fleet.net, "dee", used=100), join(fleet.net, "ann", used=0)
+    fleet.dedicate(dee)
+    _, work = queue_review(fleet.store)
+    assert fleet.poll(ann)["work_id"] == work
+    fleet.clock.now += 1
+    assert fleet.post(ann, f"{work}/hand-back", {}).status_code == 200
+    due = fleet.store.get_work(work).deadline_at
+    for _ in range(3):
+        fleet.clock.now += 60
+        read(fleet.net, dee, 100)
+        assert fleet.poll(dee) is None
+        waiting = fleet.store.get_work(work)
+        assert (waiting.deadline_at, waiting.room_wait_until) == (due, 0)
+
+
 @pytest.mark.parametrize("why", ["hand-back", "lease"])
 def test_a_kept_conversation_that_moves_starts_again(fleet, why):
     ann = join(fleet.net, "ann", used=0)
@@ -642,11 +661,137 @@ def test_a_kept_conversation_that_moves_starts_again(fleet, why):
     assert fleet.poll("w1") is None
     moved = fleet.store.get_work(second)
     assert (moved.state, moved.error_code) == ("failed", "lost_context")
-    assert kory._STATE_CODE[moved.error_code] in kory._REOPEN_CODES
     fresh = call(fleet.store, review, conversation_id="talk-2")
     assert fleet.poll("w1")["work_id"] == fresh
     row = fleet.store.get(review)
     assert (row.state, row.interrupt_count, row.seat_retry_count) == ("running", 0, 0)
+
+
+@pytest.mark.parametrize("why", ["hand-back", "lease"])
+def test_the_runner_replays_a_moved_conversation(fleet, monkeypatch, why):
+    """The real client, runner and routes: only the two workers are played."""
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.setattr(runner, "time", SimpleNamespace(time=fleet.clock, monotonic=time.monotonic))
+    monkeypatch.setattr(runner, "WORK_POLL_SECONDS", 0.01)
+    ann = join(fleet.net, "ann", used=0)
+    review, first = queue_review(fleet.store)
+    fleet.store.expire_work(first)
+    turns, opened = [], set()
+
+    def answer(who, offer, reply):
+        if offer["close"]:
+            assert fleet.post(who, offer["work_id"], {"state": "closed"}).status_code == 200
+            return
+        talk = offer["body"]["conversation_id"]
+        body = {
+            "text": reply,
+            "actual_model": "example",
+            "conversation": {"id": talk, "opened": talk not in opened},
+        }
+        opened.add(talk)
+        assert fleet.post(who, offer["work_id"], body).status_code == 200
+
+    async def offered(who):
+        for _ in range(500):
+            if offer := await asyncio.to_thread(fleet.poll, who):
+                if not offer["close"]:
+                    turns.append(offer["body"])
+                return offer
+            await asyncio.sleep(0.01)
+        raise AssertionError("no call was offered")
+
+    async def lookup(_name, _args):
+        return "FOUND-IT"
+
+    async def main():
+        config = LLMConfig(provider="kory", model="auto", kory_conversations=True)
+        provider = KoryProvider(
+            config, transport=runner.seat_transport(fleet.store, review), relay=False
+        )
+        executor = SimpleNamespace(execute=lookup, call_log=[])
+        messages = [
+            {"role": "system", "content": "THE-RULES"},
+            {"role": "user", "content": "THE-DIFF"},
+        ]
+        loop = asyncio.create_task(agentic_review_loop(provider, messages, executor))
+        try:
+            read_file = {"tool": "read_file", "arguments": {"path": "a.py"}}
+            answer(ann, await offered(ann), json.dumps({"calls": [read_file]}))
+            second = await offered(ann)
+            if why == "hand-back":
+                assert fleet.post(ann, f"{second['work_id']}/hand-back", {}).status_code == 200
+            else:
+                fleet.clock.now += store_module.WORK_LEASE_SECONDS + 1
+            submit = {"tool": "submit_review", "arguments": {"comments": [], "summary": "ok"}}
+            while not loop.done():
+                if offer := await asyncio.to_thread(fleet.poll, "w1"):
+                    if not offer["close"]:
+                        turns.append(offer["body"])
+                    answer("w1", offer, json.dumps(submit))
+                await asyncio.sleep(0.01)
+            return json.loads(await loop)
+        finally:
+            loop.cancel()
+
+    assert asyncio.run(asyncio.wait_for(main(), 60)) == {"comments": [], "summary": "ok"}
+    start, kept, replay = turns
+    assert start["conversation_id"] == kept["conversation_id"] != replay["conversation_id"]
+    assert "THE-DIFF" not in kept["prompt"]
+    assert all(text in replay["prompt"] for text in ("THE-RULES", "THE-DIFF", "FOUND-IT"))
+    row = fleet.store.get(review)
+    assert (row.state, row.interrupt_count, row.seat_retry_count) == ("running", 0, 0)
+
+
+def test_a_poll_from_before_a_hand_back_cannot_take_the_call(fleet, monkeypatch):
+    ann = join(fleet.net, "ann", used=0)
+    review, work = queue_review(fleet.store)
+    worker, moved = f"workstation/{ann['id']}", AutoReviewStore._conversation_moved
+    once = []
+
+    def claimed_and_handed_back_meanwhile(self, cur, call, who):
+        # The slow poll has read the call. Play the other poll's two writes.
+        if not once:
+            once.append(1)
+            cur.execute(
+                "UPDATE auto_review_work SET claim_owner = ?, claim_id = 'ac_x', "
+                "claim_expires_at = ? WHERE id = ?",
+                (worker, fleet.clock.now + 30, work),
+            )
+            with monkeypatch.context() as same_cursor:
+                same_cursor.setattr(self, "_cursor", lambda: nullcontext(cur))
+                assert self.hand_back_work(work, worker, "ac_x", ann["id"]) == review
+        return moved(self, cur, call, who)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AutoReviewStore, "_conversation_moved", claimed_and_handed_back_meanwhile)
+        view = pool.ReviewPool(fleet.net.workstations, ann["id"])
+        assert fleet.store.claim_work(worker, pool=view, now=fleet.clock.now) is None
+    assert once
+    assert fleet.store.work_claim(work)[0] == ""
+
+
+def test_an_old_eligibility_check_cannot_release_a_newer_claim(fleet, monkeypatch):
+    ann = join(fleet.net, "ann", used=0)
+    review, work = queue_review(fleet.store)
+    assert fleet.poll(ann)["work_id"] == work
+    worker = f"workstation/{ann['id']}"
+    read(fleet.net, ann, 0, repo="example/other")
+    view, check = pool.ReviewPool(fleet.net.workstations, ann["id"]), pool.ReviewPool.may_continue
+
+    def replaced_meanwhile(self, repository, author):
+        allowed = check(self, repository, author)
+        with fleet.store._cursor() as cur:
+            cur.execute("UPDATE auto_review_work SET claim_id = 'ac_new' WHERE id = ?", (work,))
+        return allowed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool.ReviewPool, "may_continue", replaced_meanwhile)
+        assert fleet.store.release_barred(worker, view, (work,)) is False
+    assert fleet.store.work_claim(work)[0] == worker
+    with fleet.store._cursor() as cur:
+        cur.execute("SELECT worker FROM auto_review_seat_owners WHERE request_id = ?", (review,))
+        assert cur.fetchone()[0] == worker
+    assert fleet.store.release_barred(worker, view, (work,)) is True
 
 
 @pytest.mark.parametrize("operation", ["renew", "answer"])
@@ -738,6 +883,20 @@ def test_a_reading_from_a_fast_clock_does_not_stay_new(fleet):
         seen.append((loaded.report is not None, loaded.read_at))
     assert seen[0][0] and seen[0] == seen[1]
     assert not seen[2][0]
+
+    def send(read_at):
+        frame["headroom"]["read_at"] = read_at
+        fleet.net.workstations.checkin(ann["id"], ann["connection"], frame)
+        (loaded,) = pool.load_boxes(fleet.net.workstations, [ann["id"]])
+        return loaded.report is not None
+
+    # A newer reading in between does not make the first one new again.
+    first = frame["headroom"]["read_at"]
+    assert send(first + 60)
+    fleet.clock.now += pool.READING_FRESH_SECONDS + 1
+    assert not send(first)
+    # Once the clock is right, its readings count.
+    assert send(fleet.clock.now)
 
 
 @pytest.mark.parametrize("token", ["", "wsa1.w-x.1.bad", "x" * 300])
@@ -995,6 +1154,26 @@ def test_a_call_for_a_model_no_box_serves_does_not_wait_for_room(fleet):
     assert fleet.poll(dee) is None
     assert fleet.store.get_work(served).deadline_at == fleet.clock.now + 1800
     assert fleet.store.get_work(unserved).deadline_at == due
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+def test_auto_mode_waits_for_room_only_with_a_signed_in_account(fleet, signed_in):
+    dee = join(fleet.net, "dee")
+    fleet.dedicate(dee)
+    _, work = queue_review(fleet.store, prompt="review this")
+    due = fleet.store.get_work(work).deadline_at
+    for _ in range(2):
+        fleet.clock.now += 60
+        headroom = {
+            "version": 1,
+            "read_at": fleet.clock.now,
+            "overall": {"session": {"percent": 100}, "week": {"percent": 100}},
+            "accounts": [account(window(100), signed_in=signed_in)],
+        }
+        fleet.net.workstations.checkin(dee["id"], dee["connection"], {"headroom": headroom})
+        assert fleet.poll(dee) is None
+    found = fleet.store.get_work(work)
+    assert (found.deadline_at > due) == (found.room_wait_until > 0) == signed_in
 
 
 def test_the_review_limit_still_runs_while_nobody_polls(waiting):
