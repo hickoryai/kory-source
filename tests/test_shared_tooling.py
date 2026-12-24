@@ -1372,6 +1372,18 @@ def saved_rules():
         "The check looks for `I saved your rule` in a reply.",
         'The check looks for `"I saved your rule"` in a reply.',
         "Run `echo 'I saved your rule'` to see it.",
+        # A code span ends at a run of as many backticks as opened it.
+        'See ``first ` "I saved your rule"``.',
+        'An escaped \\` and then `"I saved your rule"`.',
+        # A dropped-character apostrophe opens nothing.
+        "We use the '90s format. I saved your rule for the users' team.",
+        "We use the ‘90s format. I saved your rule for the users’ team.",
+        "'Twas quick. I saved your rule for the users' team.",
+        # Escaped marks stay inside their quotation, and the claim after it counts.
+        r'Example: "I saved your rule as \"no squash\"." I also saved your rule.',
+        # Quotes that never close. A slow scan would run for minutes here.
+        "«" * 100_000 + " I saved your rule.",
+        "“ ‘" * 50_000 + " I saved your rule.",
     ],
 )
 def test_claims(saved_rules, reply):
@@ -1403,6 +1415,9 @@ def test_claims(saved_rules, reply):
         "The reply «I saved your rule» is only an example.",
         "The reply « I saved your rule » is only an example.",
         'Held: "I saved your rule", "added to memory" and "I\'ll remember that".',
+        r'Example: "I saved your rule as \"no squash\"."',
+        r"The log has \"I saved your rule\" in it.",
+        "The '90s test sends 'I saved your rule' and expects a hold.",
         # An honest report may quote the error.
         'Your rule is saved to memory, but Kory Source said "the save failed".',
     ],
