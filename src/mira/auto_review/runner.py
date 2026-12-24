@@ -48,6 +48,7 @@ from mira.auto_review.poster import (
     review_routing_context,
 )
 from mira.auto_review.result_codec import load_result
+from mira.auto_review.review_check import ReviewCheckPublisher
 from mira.auto_review.reviewer_routing import commit_companies, legacy_company, review_routing
 from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
@@ -927,6 +928,7 @@ class AutoReviewExecutor:
         self._stopping = False
         self._next_sweep = 0.0
         self._logged_minute = 0
+        self._checks = ReviewCheckPublisher(store, self.worker_id)
 
     async def start(self) -> None:
         interrupted = await asyncio.to_thread(
@@ -955,7 +957,7 @@ class AutoReviewExecutor:
             running = self.store.forgive_shutdown(self.worker_id)
         except Exception:
             logger.exception("auto review: this shutdown counts as an interruption")
-        tasks = list(self._tasks)
+        tasks = [*self._tasks, *self._checks.tasks]
         await self._cancel(tasks, STOP_CLEANUP_SECONDS)
         for request_id, started_at in running:
             try:
@@ -964,6 +966,7 @@ class AutoReviewExecutor:
             except Exception:
                 logger.exception("auto review: requeue at shutdown failed for %s", request_id)
         await self._cancel(tasks, STOP_EXIT_SECONDS)
+        self._checks.release()
         try:
             self.store.remove_runner(self.worker_id)
         except Exception:
@@ -1039,6 +1042,8 @@ class AutoReviewExecutor:
                 await self._publish_resolutions()
             except Exception:
                 logger.exception("auto review executor poll failed")
+            # Runs in the background: a review never waits for a check.
+            self._checks.kick(_app_auth)
             await self._wait()
 
     async def _log_queue(self) -> None:

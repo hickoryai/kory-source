@@ -76,6 +76,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   creates and updates them once the repository has Datadog keys. See
   `docs/datadog-alerts.md`.
 
+- **GitHub shows where a review stands.** Each reviewed commit gets one check named
+  `Kory Source review` that goes from queued to running to its result. It needs
+  the GitHub App's Checks write permission; without it nothing is posted. The
+  check is never required, and it adds no comments or labels. New table
+  `auto_review_checks`. See `docs/review-pipeline.md`.
+
 ### Changed
 
 - **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
