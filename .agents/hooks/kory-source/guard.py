@@ -111,7 +111,7 @@ def _restores(after: str | None, written: list) -> bool:
         return (
             after is not None and state.owned_digest(state.owned("mcp-toml", after)) == written[1]
         )
-    except ValueError:
+    except (IndexError, TypeError, ValueError):
         return False
 
 
@@ -145,10 +145,9 @@ def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
         after = edit.apply(text)
         if after is None:
             # The edit does not match the file as read here, so judge it by the text it replaces.
-            replaced = "\n".join(old for old, _, _ in edit.replacements)
             marks = [state.HOOK_MARK, state.BEGIN, state.END]
             marks += [state.SERVER] if kind.startswith("mcp-") else []
-            kept = not any(m in replaced for m in marks)
+            kept = not any(m in edit.replaced for m in marks)
         else:
             try:
                 kept = state.owned(kind, after) == before

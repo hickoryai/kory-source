@@ -461,6 +461,19 @@ class Ship:
         user = {"login": "kory-source[bot]", "type": "Bot"}
         return {"id": 1, "user": user, "body": f"{body}Role: {role}\n{extra}"}
 
+    def report(self, *args: str, **files: object) -> str:
+        """What the head helper prints for ``self.state`` and more ``files``."""
+        names = []
+        commit = {"sha": self.head, "commit": {"committer": {"date": self.state["committed"]}}}
+        reads = {key: self.state[key] for key in ("reviews", "comments")} | {"commit": commit}
+        for name, value in (reads | files).items():
+            if value is not None:
+                names.append(str(self.bin / f"{name}.json"))
+                Path(names[-1]).write_text(json.dumps(value))
+        helper = SHIP / "support" / HELPERS[0]
+        run = [sys.executable, helper, *args, self.head, *names]
+        return subprocess.run(run, capture_output=True, text=True, check=True).stdout
+
     def finding(self, badge: str, role: str = "gate", at: str = "2026-01-02T00:00:00Z") -> dict:
         found = self.review(f"\n{badge}\n\n**Title**\n", role)
         return found | {"path": "a.py", "line": 3, "created_at": at}
@@ -611,6 +624,63 @@ def test_a_push_during_the_poll_discards_it(shell, ship):
     ship.state["reviews"] = [ship.review()]
     ship.state["heads"] = [f"OPEN {ship.head} false", f"OPEN {'3' * 40} false"]
     assert ship.wait(shell).startswith("FEEDBACK sha-changed ")
+
+
+def test_a_draft_s_green_checks_do_not_pass_the_ready_pull_request(shell, ship):
+    ship.state["reviews"] = [ship.review()]
+    draft, ready = f"OPEN {ship.head} true", f"OPEN {ship.head} false"
+    ship.state["heads"] = [draft, ready]
+    line = ship.wait(shell)
+    assert line.startswith("FEEDBACK none ") and "ci=pending" in line
+    # The next poll reads only the ready pull request. A finding does not wait for it.
+    assert ship.wait(shell, polls=2).startswith("FEEDBACK complete ")
+    ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge")]
+    assert ship.wait(shell).startswith("FEEDBACK kory ")
+
+
+def test_a_blocker_of_an_incomplete_review_counts(shell, ship):
+    blocker = "🛑 Blocker — must fix before merge"
+    ship.state["reviews"] = [ship.review(role="incomplete")]
+    assert ship.wait(shell).startswith("FEEDBACK waiting-for-kory ")
+    ship.state["comments"] = [
+        ship.finding(blocker, "incomplete"),
+        ship.finding("⚠️ Warning", "incomplete"),
+        ship.finding(blocker, "opinion"),
+    ]
+    line = ship.wait(shell)
+    assert line.startswith("FEEDBACK kory ")
+    assert "kory_head=absent kory_blockers=1 kory_warnings=0" in line
+    # A later gate review of the head is the bar. An earlier one is not.
+    for submitted, verdict in (("2026-01-03", "complete"), ("2026-01-01", "kory")):
+        gate = ship.review() | {"submitted_at": f"{submitted}T00:00:00Z"}
+        ship.state["reviews"] = [ship.review(role="incomplete"), gate]
+        assert ship.wait(shell).startswith(f"FEEDBACK {verdict} "), submitted
+
+
+def test_only_the_kory_source_app_counts_for_the_gate(ship):
+    ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge")]
+    ship.state["reviews"] = [ship.review("Confidence: 5/5\n")]
+    assert ship.report().startswith("kory_head=present kory_blockers=1 ")
+    for login, kind in (
+        ("kory-source", "User"),
+        ("other[bot]", "Bot"),
+        ("kory-source[bot]", "User"),
+    ):
+        for item in ship.state["reviews"] + ship.state["comments"]:
+            item["user"] = {"login": login, "type": kind}
+        for args in ((), ("--outage",)):
+            assert ship.report(*args).startswith("kory_head=absent kory_blockers=0 "), login
+
+
+def test_only_people_of_the_repository_can_answer_a_finding(ship):
+    ship.state["reviews"] = [ship.review(role="opinion")]
+    found = ship.finding("⚠️ Warning", "opinion") | {"pull_request_review_id": 1}
+    ship.state["comments"] = [found]
+    answer = f"<!-- kory-opinion-dispositions head={ship.head} -->\n- Declined `a.py:3`: `Title`.\n"
+    for role, left in (("NONE", 1), ("CONTRIBUTOR", 1), (None, 1), ("MEMBER", 0), ("OWNER", 0)):
+        issue = [{"id": 5, "body": answer, "author_association": role}]
+        told = ship.report("--opinion", commit=None, issue=issue)
+        assert told.startswith(f"opinion_findings={left}\n"), role
 
 
 def test_a_push_between_polls_is_reported(shell, ship):
@@ -950,3 +1020,81 @@ def test_the_review_scripts_run_from_the_installed_link(laptop):
     empty = '{"mode":"review","registry":"ok","rows":[]}'
     done = subprocess.run(["node", scripts / "decisions-summary.mjs"], input=empty, **run)
     assert done.stdout == "## Decisions\n\nNo decision changes.\n"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+@pytest.mark.parametrize("fetched", [False, True])
+def test_a_range_review_shows_a_file_that_a_rebase_dropped(tmp_path, fetched):
+    """The file is only in the reviewed head, so a compare from the merge base leaves it out."""
+    work = tmp_path / "work"
+    work.mkdir()
+    repo = _repo(work)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    heads = []
+    for name in ("dropped.txt", "kept.txt"):
+        _git(repo, "checkout", "-q", "--detach", base)
+        (repo / name).write_text(f"The text of {name}\n")
+        _git(repo, "add", name)
+        _git(repo, "commit", "-q", "-m", name)
+        heads.append(_git(repo, "rev-parse", "HEAD"))
+    old, new = heads
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    view = json.dumps({"number": 7, "headRefOid": new, "baseRefOid": base})
+    (bindir / "gh").write_text(f"#!/bin/sh\necho '{view}'\n")
+    (bindir / "gh").chmod(0o755)
+    _git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    cwd = repo
+    if fetched:  # The checkout has neither commit, so they come from GitHub, played by `repo`.
+        (tmp_path / "other").mkdir()
+        cwd = _repo(tmp_path / "other")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    env = _env(repo, bindir) | {
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "TMPDIR": str(scratch),
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.file://{repo}.insteadOf",
+        "GIT_CONFIG_VALUE_0": f"https://github.com/{REPO}.git",
+    }
+    target = ["--pr", f"https://github.com/{REPO}/pull/7"]
+    for args in (target, *([] if fetched else [[]])):
+        script = SKILLS / "review-pr/scripts/diff.mjs"
+        run = ["node", script, *args, "--since", old]
+        done = subprocess.run(run, capture_output=True, text=True, cwd=cwd, env=env)
+        frozen = json.loads(done.stdout)
+        assert frozen["ok"], (args, frozen, done.stderr)
+        assert "deleted file" in frozen["diff"] and "dropped.txt" in frozen["diff"], args
+        assert "kept.txt" in frozen["diff"]
+    assert not list(scratch.iterdir())
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_a_review_of_a_pull_request_with_no_number_fails(laptop):
+    script = SKILLS / "review-pr/scripts/diff.mjs"
+    env = _env(laptop.repo) | {"PATH": os.environ["PATH"]}
+    for args in (["--pr"], ["--pr", ""], ["--pr", "--since", laptop.base]):
+        run = {"capture_output": True, "text": True, "cwd": laptop.repo, "env": env}
+        done = subprocess.run(["node", script, *args], **run)
+        assert done.returncode == 1 and "needs a pull request number" in done.stdout, args
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_a_named_model_outranks_the_plain_agent_label():
+    script = SKILLS / "review-pr/scripts/decisions-summary.mjs"
+    plain = {"kind": "agent"}
+    model = plain | {"model": "Example Model"}
+    person = {"kind": "person", "person": "Example Person"}
+    for verdict in ("contradicted-without-approval", "extrapolates"):
+        for choosers, shown in (
+            ([plain, model], "(Example Model)"),
+            ([model, plain], "(Example Model)"),
+            ([{"kind": "person"}, model], "(Example Model)"),
+            ([model, person], "Example Person"),
+            ([person, model], "Example Person"),
+        ):
+            rows = [{"verdict": verdict, "behavior": "B", "chosen_by": who} for who in choosers]
+            given = json.dumps({"mode": "review", "registry": "ok", "rows": rows})
+            run = {"input": given, "capture_output": True, "text": True}
+            assert shown in subprocess.run(["node", script], **run).stdout, (verdict, choosers)

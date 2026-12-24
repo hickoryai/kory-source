@@ -143,6 +143,10 @@ A memory is never blocked, changed or deleted. After the hold the agent calls
 `put_decision`. If that fails, it says so in one line and the turn ends. There
 is no second hold, so an outage cannot trap a session.
 
+Only a save on a server named `kory`, `kory-source` or `kory_source` counts, also
+through a wrapper tool that names the server or through `kory mcp-call`. A
+`kory mcp-call` with `--url` does not count, because its server name proves nothing.
+
 A decision that covers a memory file names it in its body, on a line
 `Memory file: <file name>`.
 
@@ -173,9 +177,17 @@ in the same session:
 A ticket's text is its title, a blank line, then its body. The hook reads the
 agent's own `check_text_decisions` and `complete_text_decision_check` calls. Any
 change to a text, apart from blank space around it, needs a new check. Only the
-check tools of the server named `kory` count, and only the newest check of a text
-speaks for it, also while that check is not finished. A verdict belongs to the text
-alone: the hook does not compare the ticket or the kind the check was given.
+check tools of the server named `kory`, `kory-source` or `kory_source` count.
+
+A check counts for the text, the `kind` and the `ticket` it was given:
+
+- A plan needs a check with `kind` `plan`, which is also what a check with no kind is. A
+  ticket needs one with `kind` `ticket`.
+- A request that names its parent ticket by its key, in `parentId` or `--parent`, needs a
+  check for that ticket. In any other request the hook cannot see the ticket. Then a clean
+  check for any ticket counts, unless a check for some ticket has a finding.
+- Only the newest check of a text for a kind and ticket speaks for it, also while that check
+  is not finished.
 
 A check call that fails or returns no job says nothing about the text. An earlier clean
 check of that exact text still counts, so a short outage cannot cancel it.
@@ -245,8 +257,8 @@ It does not catch
   counts as not checked.
 
 A clean verdict shows that the client reported a clean check of that text. It is
-not a signature. The hook makes no network call. Its state holds hashes, job ids,
-verdicts and decision ids, never plan or ticket text. The only text it keeps is a
+not a signature. The hook makes no network call. Its state holds hashes, kinds, ticket and
+job ids, verdicts and decision ids, never plan or ticket text. The only text it keeps is a
 judge's prompt, for a short time. See "Worker plan check".
 
 ## Worker plan check

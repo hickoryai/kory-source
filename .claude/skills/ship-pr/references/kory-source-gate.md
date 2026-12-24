@@ -35,6 +35,9 @@ short prefix or a set `line` is not the test: `line` can be empty on a live comm
 
 - A gate review that names this sha and has no inline comments is present and clean.
 - A review of another sha does not count, and neither does its Blocker.
+- An incomplete review (`Role: incomplete`) is not a gate review, so keep waiting for one. Its
+  Blockers count until a later gate review of this sha.
+- Only `kory-source[bot]` itself counts. Another account that quotes the label does not.
 - An opinion review, or a review with no role line, does not count unless the 5/5 rule
   applies. Do not wait for an opinion review that is still running.
 - A review posted while the PR was a draft still counts after it is marked ready.
@@ -200,6 +203,7 @@ needs no push. Do it after `complete` with `bar=kory`, before the merge.
 <!-- /kory-opinion-dispositions -->
 ```
 
-A script reads this format. Each line is `- `, then `Fixed`, `Declined` or `Deferred`, then
+A script reads this format, and only in comments of an owner, member or collaborator of the
+repository. Each line is `- `, then `Fixed`, `Declined` or `Deferred`, then
 the `path:line` in backticks as the list printed it, then `: `, then the whole title in
 backticks, then `.` and the note. Use `(no path)` or `(no title)` when the list prints that.

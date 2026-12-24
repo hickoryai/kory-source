@@ -34,7 +34,9 @@ _KEEP_SECONDS = 14 * 24 * 3600
 _RECENT_SECONDS = 600
 # Generated lists of links to memories, not memories.
 _INDEXES = ("MEMORY.md", "hub-*.md")
-_SAVE_TOOL = re.compile(r"(?:^|[^A-Za-z])put_decision$")
+# Any server can offer a tool of this name, so the name must say that it is Kory's.
+KORY = r"(?:claude_ai_)?kory(?:[-_]source)?"
+_SAVE_TOOL = re.compile(rf"(?:mcp__?)?{KORY}__?put_decision", re.I)
 _RECORD_ID = re.compile(r'"id"\s*:\s*"(?:dec|reg)_[0-9a-f]+"')
 _NAMED = re.compile(r"Memory file:[ \t]*(\S[^\n]*?\.(?:md|txt|json))\b")
 
@@ -199,17 +201,29 @@ def _written(payload: Payload, cwd: str) -> list[str]:
 
 # --- Did a put_decision call succeed? ----------------------------------------
 def save_arguments(payload: Payload) -> str | None:
-    """The text a ``put_decision`` call sent, or None when this call is something else."""
-    if _SAVE_TOOL.search(payload.tool):
+    """The text a ``put_decision`` call sent to Kory Source, or None for any other call."""
+    if _SAVE_TOOL.fullmatch(payload.tool):
         return _strings(payload.input)
     # A client may call every MCP tool through one tool that takes the name as input.
-    named = [payload.input.get(key) for key in ("ToolName", "tool_name", "toolName", "name")]
-    if any(isinstance(name, str) and _SAVE_TOOL.search(name) for name in named):
-        return _strings(payload.input)
+    given = {key.lower().replace("_", ""): value for key, value in payload.input.items()}
+    name = next((given[key] for key in ("toolname", "name") if key in given), None)
+    server = next((given[key] for key in ("servername", "server") if key in given), None)
+    if isinstance(name, str) and (server is None or _is_kory(server)):
+        full = _SAVE_TOOL.fullmatch(name)
+        if full or server is not None and name == "put_decision":
+            return _strings(payload.input)
     for command in parse(payload.command or "", {}):
         if "mcp-call" in command.words[1:4] and "put_decision" in command.words:
-            return "\n".join(command.words)
+            # `kory mcp-call <server> <tool>`. With `--url`, the name says nothing about the server.
+            server = command.words[command.words.index("put_decision") - 1]
+            other = any(re.match(r"--url(?:=|$)", word) for word in command.words)
+            if _is_kory(server) and not other:
+                return "\n".join(command.words)
     return None
+
+
+def _is_kory(server: object) -> bool:
+    return isinstance(server, str) and bool(re.fullmatch(KORY, server, re.I))
 
 
 def _strings(value: object) -> str:

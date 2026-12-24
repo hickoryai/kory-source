@@ -105,6 +105,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one `mcp_call` JSON line with the time of each step;
   `KORY_SOURCE_DECISION_SAVE_LOG=off` stops it too. See
   `docs/decision-save-limits.md`.
+- **The shared checks count only what they can prove.** The saved-rule check counts a
+  `put_decision` save only on a server named `kory`, `kory-source` or `kory_source`; any
+  server's tool of that name used to count. A clean plan or ticket check counts only for
+  its kind and its ticket. The edit guard reads where a patch says it applies, so it judges
+  the lines that change. A damaged entry in `installed.json` is reported at session start.
+  See `docs/shared-tooling.md`.
+- **The pull request waiter no longer misses Blockers or trusts a draft's checks.**
+  Blockers of a `Role: incomplete` review of the head now count and wake it. A pull request
+  that becomes ready during a poll needs a new poll. Only the Kory Source app counts for
+  the gate, and only an owner, member or collaborator can answer an opinion finding.
+- **A review of the changes since a reviewed head compares the two commits.** After a
+  rebase it left out files that only the reviewed head had. `diff.mjs --pr` with no number
+  now fails instead of reviewing the branch, and a merged decision note keeps the name of
+  the model that made the choice.
 - **Review jobs and automatic reviews share one SQLite lock.** On SQLite the two
   stores wrote to the same connection under separate locks, so startup could fail
   with `cannot start a transaction within a transaction`. PostgreSQL and MySQL

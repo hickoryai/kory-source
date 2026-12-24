@@ -41,6 +41,18 @@ def is_kory_source_review(comment: object) -> bool:
     return login.lower().endswith("[bot]")
 
 
+def is_kory_source_app(item: object) -> bool:
+    """True only when the Kory Source GitHub App itself posted this comment or review.
+
+    The ship gate uses this. A person cannot have a login with brackets, and a bot that
+    quotes the label has its own login.
+    """
+    user = item.get("user") if isinstance(item, dict) else None
+    if not isinstance(user, dict) or str(user.get("type") or "").lower() != "bot":
+        return False
+    return str(user.get("login") or "").lower() == "kory-source[bot]"
+
+
 def omit_kory_source_reviews(doc: object) -> object:
     """Drop Kory Source rows from a comment list or a slurped page list.
 

@@ -192,6 +192,9 @@ while :; do
     if [ -n "$after_full" ]; then
       [ "$after_full" = "$full" ] || sha_changed "$full" "$after_full"
       head_ok=1
+      # The checks of a draft say nothing about the ready PR, which can start its own.
+      # The findings of this head still count.
+      [ "${after##* }" = "$draft" ] || ci=pending
     fi
   fi
   outage_head=""
