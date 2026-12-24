@@ -338,6 +338,9 @@ LATE_ANSWER_GRACE_SECONDS = 10.0
 # Polls that name no worker share this identity.
 LEGACY_WORKER = "legacy"
 _CLAIM_ATTEMPTS = 8
+# The work id of the last import sent, until a review call follows it. Kept in the
+# database, because any service instance can answer the next poll.
+IMPORT_TURN_SETTING = "auto_review_import_turn"
 # A handed-back call gets its full time again this many times. After that it
 # keeps the deadline it has, so returning a call cannot keep it open for ever.
 MAX_FULL_HAND_BACKS = 10
@@ -2235,6 +2238,14 @@ class AutoReviewStore:
             )
             row = cur.fetchone()
         return AutoReviewWork(*row) if row else None
+
+    def end_import_turn(self, turn: str) -> None:
+        """Let an overdue import go first again, unless a newer import took the turn."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE settings SET value = '' WHERE key = ? AND value = ?",
+                (IMPORT_TURN_SETTING, turn),
+            )
 
     def claim_work(
         self,

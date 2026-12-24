@@ -490,11 +490,14 @@ has access only to the existing work routes, not corpus read or enqueue APIs.
 Removing admission prevents both fetching prompts and submitting results.
 
 Updated workers advertise `import_capacity=1` only while they have no import
-batch in flight. Old workers receive review work only. The service always
-returns pending review work first, including work excluded because it is already
-in flight, before considering an import. Imports have one global in-flight
-lease and do not consume the worker's configured review concurrency. An import
-already forwarded to the relay is not preempted when a review arrives.
+batch in flight. Old workers receive review work only. The service returns
+pending review work first, with one exception. An import batch that has waited
+120 seconds goes ahead of the next review call, so a full review queue cannot
+hold it until its deadline. After any import batch, a worker that asks for both
+kinds of work gets a waiting review call before another batch can go ahead.
+Closing a conversation does not count as that call. Imports have one global
+in-flight lease and do not consume the worker's configured review concurrency.
+An import already forwarded to the relay is not preempted when a review arrives.
 
 A timed-out lease or worker-reported timeout requeues the batch once. The second
 timeout records a visible terminal failure. Attempt-specific work ids reject

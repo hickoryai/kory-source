@@ -92,6 +92,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A full review queue no longer holds an import until it expires.** An import
+  batch that has waited 120 seconds goes ahead of the next review call. A waiting
+  review call then goes out before another batch can go ahead. See
+  `docs/decision-history-import.md`.
 - **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
   could skip a missing review only when Kory Source failed its health check. It
   now also counts stalled reviews as an outage: no gate or 5/5 review on any pull
