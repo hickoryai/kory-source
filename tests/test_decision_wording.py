@@ -1054,17 +1054,99 @@ def test_the_index_reads_only_changed_rows_after_a_write(world, monkeypatch):
     assert _run(words) not in hand_index(reg.db, viewer)
 
 
-def test_an_old_index_is_rebuilt_in_the_background_before_it_expires(world, monkeypatch):
+def _unsigned_change(reg, oid) -> tuple:
+    """Swap two words of a hand row's text: no signature and no stamp sees it."""
+    body = reg.get(oid)["body"]
+    first, second, *rest = body.split(" ")
+    swapped = " ".join([second, first, *rest])
+    before = wording._signatures(reg.db), wording._stamp(reg.db)
+    reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (swapped, oid))
+    assert (wording._signatures(reg.db), wording._stamp(reg.db)) == before
+    assert _run(swapped) != _run(body)
+    return _run(body), _run(swapped)
+
+
+LONG = "Amber lighthouse keys stay with the keeper on watch."
+
+
+def _hand_body(reg, oid, body) -> None:
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (body, oid),
+    )
+
+
+def test_an_old_index_is_read_again_in_the_background_before_it_expires(world, monkeypatch):
+    reg = world["reg"]
+    viewer = Viewer(frozenset({OTHER}))
+    _hand_body(reg, world["spare"], LONG)
+    hand_index(reg.db, viewer)
+    old, new = _unsigned_change(reg, world["spare"])
+    assert new not in hand_index(reg.db, viewer)
+    monkeypatch.setattr(wording, "_INDEX_REFRESH", 0.0)
+    deadline = time.monotonic() + 5
+    while new not in (index := hand_index(reg.db, viewer)) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert new in index and old not in index
+
+
+def test_an_expired_index_works_out_only_the_rows_that_changed(world, monkeypatch):
+    """HAI-16538: working out every row again stalled each search on the server."""
+    reg = world["reg"]
+    viewer = Viewer(frozenset({OTHER}))
+    _hand_body(reg, world["spare"], LONG)
+    hand_index(reg.db, viewer)
+    parsed = []
+    hand_runs = wording._hand_runs
+    monkeypatch.setattr(
+        wording, "_hand_runs", lambda *row: parsed.append(row[2][2]) or hand_runs(*row)
+    )
+
+    def expire():
+        wording._INDEX[reg.db].built = time.monotonic() - wording._INDEX_TTL
+        return hand_index(reg.db, viewer)
+
+    expire()
+    assert parsed == []
+    assert time.monotonic() - wording._INDEX[reg.db].built < wording._INDEX_TTL / 2
+    old, new = _unsigned_change(reg, world["spare"])
+    index = expire()
+    assert parsed == [reg.get(world["spare"])["body"]]
+    assert new in index and old not in index
+    # A row that left the table takes its runs with it, as a full build would.
+    reg.db.execute("DELETE FROM registry_decisions WHERE id = ?", (world["spare"],))
+    assert new not in expire()
+    kept_index, full = wording._INDEX[reg.db], wording._full_build(reg.db)
+    assert (kept_index.runs, kept_index.rows, kept_index.mark) == (full.runs, full.rows, full.mark)
+
+
+def test_an_older_snapshot_never_takes_newer_private_words_out(world):
+    """Readers share the index, so one with an older view must not undo a newer write."""
     reg = world["reg"]
     viewer = Viewer(frozenset({OTHER}))
     hand_index(reg.db, viewer)
-    first = wording._INDEX[reg.db]
-    monkeypatch.setattr(wording, "_INDEX_REFRESH", 0.0)
-    hand_index(reg.db, viewer)
-    deadline = time.monotonic() + 5
-    while wording._INDEX[reg.db] is first and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert wording._INDEX[reg.db] is not first
+
+    class Snapshot:
+        wording_cache_key, in_transaction, search_deadline = reg.db, True, None
+        stored = {
+            sql: reg.db.execute(sql)
+            for sql in (
+                wording._STAMP_SQL,
+                f"SELECT id, {wording._SIGNATURE}, {wording._TEXTS} FROM registry_decisions "
+                f"WHERE {wording._HAND_ROWS} AND 1 = 1",
+            )
+        }
+
+        def execute(self, sql, params=()):
+            return self.stored[sql]
+
+    _hand_body(reg, world["spare"], LONG)
+    in_use = hand_index(reg.db, viewer)
+    assert _run(LONG) in in_use
+    wording._INDEX[reg.db].built = time.monotonic() - wording._INDEX_TTL
+    wording._build_once(Snapshot())
+    assert _run(LONG) in in_use
+    assert _run(LONG) in hand_index(reg.db, viewer)
 
 
 def test_a_placeholder_or_original_wording_is_never_marked_as_a_written_summary(world):

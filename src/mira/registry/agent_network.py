@@ -1124,6 +1124,11 @@ class AgentNetwork:
                 queued, messages = self._deliver(row["id"], exclude)
         return {"expires_at": expires, "messages": messages, "queued": queued}
 
+    def stream_recheck(self, actor: Actor, session_id: str, lease: str) -> None:
+        """Whether an open stream may still deliver what it selected: ``bound``, as a poll."""
+        with self.polling():
+            self.bound(actor, session_id, lease)
+
     def close(self, actor: Actor, args: dict) -> dict:
         now = self.clock()
         with self._locked():

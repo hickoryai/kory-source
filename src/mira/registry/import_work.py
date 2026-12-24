@@ -264,6 +264,15 @@ class ImportWorkStore:
             }
         return None
 
+    def hand_back(self, wire_id: str) -> None:
+        """Undo a claim that was never sent to a worker. It uses no attempt."""
+        work_id, _, attempt = wire_id.partition(":")
+        self.db.execute(
+            "UPDATE registry_import_work SET state = 'pending', attempt = attempt - 1, "
+            "lease_until = 0 WHERE id = ? AND state = 'leased' AND attempt = ?",
+            (work_id, int(attempt)),
+        )
+
     def answer(self, wire_id: str, payload: dict) -> bool:
         work_id, _, attempt = wire_id.partition(":")
         with self.db.transaction():

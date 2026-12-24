@@ -38,7 +38,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -350,9 +350,9 @@ _HAND_ROWS = (
     "(wording_source < 'bot_steering' OR (wording_source > 'bot_steering' "
     "AND wording_source < 'prompt_answer') OR wording_source > 'prompt_answer')"
 )
-# Rebuilt in full at least this often, whatever the stamp says: a change the
-# stamp and row signatures cannot see (same lengths, no updated_at) is caught
-# within this long. The rebuild starts in the background at _INDEX_REFRESH,
+# Every hand row is read again at least this often, whatever the stamp says: a
+# change the stamp and row signatures cannot see (same lengths, no updated_at) is
+# caught within this long. The read starts in the background at _INDEX_REFRESH,
 # so a reader waits for it only when it has not finished by _INDEX_TTL.
 _INDEX_TTL = 300.0
 _INDEX_REFRESH = 240.0
@@ -381,6 +381,10 @@ def _hand_runs(typed_by: Any, source: Any, texts: list[Any]) -> tuple[str, froze
     return who, frozenset(runs)
 
 
+# A hand row as read: ``(id, signature, typist, runs, digest)``.
+_HandRow = tuple[str, tuple, str, frozenset, bytes]
+
+
 @dataclass
 class _HandState:
     """The hand-typed rows and, for each word run, how many rows of each typist hold it.
@@ -405,20 +409,21 @@ class _HandState:
     changes: deque[tuple[int, int, frozenset]] = field(
         default_factory=lambda: deque(maxlen=_CHANGES)
     )
-    rows: dict[str, tuple[tuple, str, frozenset]] = field(default_factory=dict)
+    # Each row's signature, typist, runs and digest (``_digest``).
+    rows: dict[str, tuple[tuple, str, frozenset, bytes]] = field(default_factory=dict)
     runs: dict[tuple[str, ...], dict[str, int]] = field(default_factory=dict)
 
-    def apply(self, fresh: list[tuple[str, tuple, str, frozenset]], gone: Iterable[str]) -> None:
-        """Rows read again (``(id, signature, typist, runs)``) and rows that left the hand set."""
+    def apply(self, fresh: list[_HandRow], gone: Iterable[str]) -> None:
+        """Rows read again and rows that left the hand set."""
         before = self.mark
         old: list[tuple[str, frozenset]] = []
-        for row_id, sig, who, runs in fresh:
+        for row_id, sig, who, runs, digest in fresh:
             for run in runs:
                 self._count(run, who, 1)
             previous = self.rows.get(row_id)
             if previous is not None:
                 old.append((previous[1], previous[2]))
-            self.rows[row_id] = (sig, who, runs)
+            self.rows[row_id] = (sig, who, runs, digest)
         fresh_ids = {r[0] for r in fresh}
         for row_id in gone:
             if row_id in fresh_ids:
@@ -534,17 +539,21 @@ def _signatures(db: Any) -> dict[str, tuple]:
     }
 
 
-def _hand_rows(
-    db: Any, where: str, params: list[str]
-) -> Iterator[tuple[str, tuple, str, frozenset]]:
-    """``(id, signature, typist, runs)`` for the hand rows matching ``where``."""
-    for row in db.execute(
+def _read_hand_rows(db: Any, where: str = "1 = 1", params: Sequence[str] = ()) -> list[tuple]:
+    return db.execute(
         f"SELECT id, {_SIGNATURE}, {_TEXTS} FROM registry_decisions WHERE {_HAND_ROWS} AND {where}",
         params,
-    ):
-        sig = tuple(row[1:9])
-        who, runs = _hand_runs(row[1], row[2], list(row[9:]))
-        yield str(row[0]), sig, who, runs
+    )
+
+
+def _digest(row: Sequence[Any]) -> bytes:
+    """Changes with anything ``_read_hand_rows`` reads of a row."""
+    return hashlib.sha256(repr(tuple(row)).encode("utf-8", "surrogatepass")).digest()
+
+
+def _hand_row(row: Sequence[Any]) -> _HandRow:
+    who, runs = _hand_runs(row[1], row[2], list(row[9:]))
+    return str(row[0]), tuple(row[1:9]), who, runs, _digest(row)
 
 
 def _full_build(db: Any) -> _HandState:
@@ -556,8 +565,8 @@ def _full_build(db: Any) -> _HandState:
     state = _HandState(stamp=_stamp(db), built=time.monotonic())
     # Nobody reads this state yet, so its counts change in place.
     held = state.runs
-    for row_id, sig, who, runs in _hand_rows(db, "1 = 1", []):
-        state.rows[row_id] = (sig, who, runs)
+    for row_id, sig, who, runs, digest in map(_hand_row, _read_hand_rows(db)):
+        state.rows[row_id] = (sig, who, runs, digest)
         for run in runs:
             counts = held.get(run)
             if counts is None or who not in counts:
@@ -597,7 +606,7 @@ def _catch_up(db: Any, stamp: tuple) -> _HandState:
         fresh = [
             row
             for chunk in _chunks(changed)
-            for row in _hand_rows(db, f"id IN ({_marks(len(chunk))})", chunk)
+            for row in map(_hand_row, _read_hand_rows(db, f"id IN ({_marks(len(chunk))})", chunk))
         ]
         with _INDEX_LOCK:
             if _INDEX.get(key) is not state or state.version != version:
@@ -612,6 +621,43 @@ def _catch_up(db: Any, stamp: tuple) -> _HandState:
     return _install(db, _full_build(db))
 
 
+def _reread(db: Any) -> _HandState | None:
+    """The installed index with every hand row read again, or ``None`` for a full build.
+
+    Finds the same changes as a full build, but works out word runs only for the
+    rows that changed. Building every run again, and freeing the old ones, kept the
+    interpreter busy for most of a second, and every request on the server waited.
+    """
+    key = getattr(db, "wording_cache_key", None) or db
+    for _ in range(5):
+        with _INDEX_LOCK:
+            state = _INDEX.get(key)
+            if state is None:
+                return None
+            version = state.version
+            known = {i: r[3] for i, r in state.rows.items()}
+        # Before the rows, so a write that lands in between moves the next stamp.
+        began, stamp = time.monotonic(), _stamp(db)
+        if db.in_transaction and state.stamp != stamp:
+            # This snapshot may be older than the index. Taking newer private words
+            # out here would show them to a reader who is hiding them right now.
+            return None
+        rows = _read_hand_rows(db)
+        fresh = [_hand_row(row) for row in rows if known.get(str(row[0])) != _digest(row)]
+        with _INDEX_LOCK:
+            if _INDEX.get(key) is not state or state.version != version:
+                continue  # another reader changed the index first: compare again
+            state.apply(fresh, set(known) - {str(row[0]) for row in rows})
+            state.stamp, state.built = stamp, began
+            state.version += 1
+            return state
+    return None
+
+
+def _rebuild(db: Any) -> _HandState:
+    return _reread(db) or _install(db, _full_build(db))
+
+
 def _rebuild_in_background(db: Any) -> None:
     with _INDEX_LOCK:
         if db in _REBUILDING:
@@ -620,7 +666,7 @@ def _rebuild_in_background(db: Any) -> None:
 
     def run() -> None:
         try:
-            _install(db, _full_build(db))
+            _rebuild(db)
         except Exception:  # noqa: BLE001 - the next reader rebuilds in its own thread
             logger.warning("Background rebuild of the wording index failed", exc_info=True)
         finally:
@@ -658,9 +704,9 @@ def _build_once(db: Any) -> _HandState:
                 return state
         if deadline is not None:
             db.check_search_deadline()
-        return _install(db, _full_build(db))
+        return _rebuild(db)
     try:
-        return _install(db, _full_build(db))
+        return _rebuild(db)
     finally:
         with _INDEX_LOCK:
             _BUILDS.pop(key, None)

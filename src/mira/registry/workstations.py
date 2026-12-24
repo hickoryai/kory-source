@@ -697,26 +697,26 @@ class Workstations:
         """
         with self.net.polling():
             self.expire_stale()
-        row = self._current(workstation_id, connection_id)
-        now = self.clock()
-        offers = []
-        for raw in self.db.execute(
-            f"SELECT {_R} FROM registry_workstation_starts WHERE workstation_id = ? "
-            "AND connection_id = ? AND status = 'pending' AND expires_at > ? "
-            "ORDER BY created_at, id",
-            (workstation_id, connection_id, now),
-        ):
-            request = self._r(raw)
-            if request["id"] not in exclude:
-                offers.append(
-                    {
-                        "id": request["id"],
-                        "repository": request["repository"],
-                        "requested_by": request["requester"],
-                        "expires_at": request["expires_at"],
-                    }
-                )
-        return {"offers": offers, "online": self._online(row, now)}
+            row = self._current(workstation_id, connection_id)
+            now = self.clock()
+            offers = []
+            for raw in self.db.execute(
+                f"SELECT {_R} FROM registry_workstation_starts WHERE workstation_id = ? "
+                "AND connection_id = ? AND status = 'pending' AND expires_at > ? "
+                "ORDER BY created_at, id",
+                (workstation_id, connection_id, now),
+            ):
+                request = self._r(raw)
+                if request["id"] not in exclude:
+                    offers.append(
+                        {
+                            "id": request["id"],
+                            "repository": request["repository"],
+                            "requested_by": request["requester"],
+                            "expires_at": request["expires_at"],
+                        }
+                    )
+            return {"offers": offers, "online": self._online(row, now)}
 
     # ── association ───────────────────────────────────────────────────
 

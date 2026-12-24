@@ -47,6 +47,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   workstation reports its accounts in its check-in (migration 035).
   `KORY_SOURCE_DEDICATED_WORKSTATIONS` names pools that have no reserve. See
   `docs/worker-pool-headroom.md`.
+- **Kory Code agents cannot work in a scratch copy of a repository.** In a Kory Code
+  session, the shared hooks refuse a command that copies a repository into a
+  temporary folder, and edits in such a copy. The refusal says how to move the
+  session to the right checkout. See `docs/shared-tooling.md`.
 - **Agents can see where a review stands.** The read-only MCP tool
   `get_review_status` takes a repository and up to 100 pull requests. It
   returns each one's state, reviewer roles, start time, attempt, reason, next
@@ -88,6 +92,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A full review queue no longer holds an import until it expires.** An import
+  batch that has waited 120 seconds goes ahead of the next review call. A waiting
+  review call then goes out before another batch can go ahead. See
+  `docs/decision-history-import.md`.
 - **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
   could skip a missing review only when Kory Source failed its health check. It
   now also counts stalled reviews as an outage: no gate or 5/5 review on any pull
@@ -125,8 +133,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the app opens a new connection in its place. The GitHub and repository
   history imports read GitHub and Git before they open a transaction. A Linear
   ticket edit holds its transaction while it talks to Linear, so its read now
-  ends after 30 seconds and its write after 20. When a save times out on PostgreSQL, one log line names the blocking session's
-  process id, transaction age and state. MySQL has neither.
+  ends after 30 seconds and its write after 20. When a save times out on
+  PostgreSQL, one log line names the blocking session's process id,
+  transaction age and state. MySQL has neither.
+- **Decision searches no longer stall every few minutes.** The server keeps an
+  index of people's private wording and built all of it again every four to five
+  minutes. That kept it busy for most of a second, so a search beside a save
+  could miss its two-second limit. The pass still reads every row, so it finds
+  the same changes, but it works out only the rows that changed. See
+  `docs/decision-wording.md`.
 - **A long import no longer silences open streams or other saves.** An import of
   one long transcript kept a lock for many minutes. The first save that needed
   this lock waited on the connection that all other work of the process shares,
@@ -138,6 +153,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   their own, and a log line tells when stream polls wait too long. Switching a
   repository on or off waits for running saves without holding up new ones. See
   `docs/agent-network.md`.
+- **One stream that finds the database busy no longer delays the others.** Some
+  statements of a workstation poll, and the lease check between two agent
+  messages, tried a refused lock again for up to 15 seconds while other open
+  streams waited. They now give up at once and are repeated a second later.
 - **Long transcripts import faster.** Each passage read the whole transcript
   back from the database twice to check its quote. The check now uses the text
   the import has just stored.

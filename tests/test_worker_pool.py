@@ -513,7 +513,8 @@ def test_only_the_dedicated_pool_gets_calls_without_a_review_and_imports(fleet, 
     dee, ann = join(fleet.net, "dee", used=0), join(fleet.net, "ann", used=0)
     fleet.dedicate(dee)
     asked = []
-    imports = SimpleNamespace(claim=lambda: asked.append(1))
+    nothing_overdue = SimpleNamespace(execute=lambda *_: [])
+    imports = SimpleNamespace(claim=lambda: asked.append(1), db=nothing_overdue)
     monkeypatch.setattr("mira.auto_review.routes._import_store", lambda: imports)
     judgment = fleet.store.create_work("", prompt="judge", model="", timeout_seconds=60)
     assert fleet.poll(ann, import_capacity=1) is None
