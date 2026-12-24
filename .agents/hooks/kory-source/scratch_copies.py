@@ -68,12 +68,8 @@ _FILTERS: dict[str, set[str]] = {
     **dict.fromkeys(("zstd", "unzstd"), _ZSTD),
     "pv": _PV,
 }
-_SUFFIXES = {
-    **dict.fromkeys(("gzip", "gunzip", "pigz", "unpigz"), ".gz"),
-    **dict.fromkeys(("bzip2", "bunzip2"), ".bz2"),
-    **dict.fromkeys(("xz", "unxz"), ".xz"),
-    **dict.fromkeys(("zstd", "unzstd"), ".zst"),
-}
+_COMPRESSORS = set(_FILTERS) - {"cat", "tee", "pv"}
+_SUFFIXES = (".gz", ".zz", ".zip", ".bz2", ".xz", ".lzma", ".zst")
 # A line of FETCH_HEAD ends in its source, after "branch 'main' of " or the like.
 _FETCHED = re.compile(r"^\w+\t[^\t\n]*\t(?:[a-z -]*'.*?' of )?(.+)$", re.M)
 _LARGEST = 1 << 20
@@ -85,6 +81,7 @@ _INIT_VALUES = {
     *("-b", "--initial-branch", "--template", "--separate-git-dir"),
     *("--object-format", "--ref-format"),
 }
+_RESTORE_VALUES = {"-s", "--source", "--conflict", "--pathspec-from-file"}
 _FETCH_VALUES = {
     *("--depth", "--deepen", "-j", "--jobs", "--filter", "--shallow-since", "--shallow-exclude"),
     *("--refmap", "--negotiation-tip", "-o", "--server-option", "--upload-pack"),
@@ -113,6 +110,23 @@ def _operands(args: list[str], values: set[str]) -> list[str]:
     return found
 
 
+def _options(args: list[str], values: set[str]) -> list[str]:
+    """The options, without the words that are the value of one.
+
+    Git also takes the start of a long name, and short options in one word.
+    """
+    found, at = [], 0
+    letters = "".join(v[1] for v in values if len(v) == 2)
+    last = re.compile(rf"-[^-{letters}]*[{letters}]") if letters else None
+    while at < len(args) and args[at] != "--":
+        word = args[at]
+        if word.startswith("-"):
+            found.append(word)
+        long = len(word) > 3 and any(v.startswith(word) for v in values)
+        at += 2 if long or last and last.fullmatch(word) else 1
+    return found
+
+
 def _read(folder: str, name: str) -> str | None:
     """The text of a small file, empty if there is none. None if it cannot be read.
 
@@ -138,10 +152,9 @@ def _read(folder: str, name: str) -> str | None:
 
 def _fills(verb: str, args: list[str]) -> bool:
     """Whether this git command writes files into the work tree, not only refs or the index."""
-    args = args[: args.index("--")] if "--" in args else args
+    args = _options(args, _RESTORE_VALUES if verb == "restore" else {"--pathspec-from-file"})
 
     def has(name: str, letter: str = "") -> bool:
-        """Git also takes the start of a long name, and short options in one word."""
         short = re.compile(rf"-[^-s]*{letter}") if letter else None
         return any(len(a) > 2 and name.startswith(a) or short and short.match(a) for a in args)
 
@@ -239,14 +252,25 @@ class _Places:
         urls = _FETCHED.findall(fetched)
         # A clone has the branches of its remote. A bare one keeps them as its own.
         cloned = os.path.basename(git) != ".git" or refs.returncode or refs.stdout
-        for section in re.findall(r"^\s*\[remote\s[^\n]*(?:\n(?!\s*\[).*)*", config, re.M | re.I):
-            follows = re.findall(r"^\s*fetch\s*=.*:(\S+)", section, re.M)
+        # Git reads its own file, which can name a remote in more than one way.
+        file = os.path.join(git, "config")
+        told = _ask("config", "-z", "--file", file, "--get-regexp", r"^remote\..*\.(url|fetch)$")
+        if told is None or told.returncode > 1:
+            return True
+        remotes: dict[str, dict[str, list[str]]] = {}
+        for pair in told.stdout.split("\0"):
+            key, _, value = pair.partition("\n")
+            name, _, kind = key.rpartition(".")
+            if value:
+                remotes.setdefault(name, {"url": [], "fetch": []})[kind].append(value)
+        for remote in remotes.values():
+            follows = [to for each in remote["fetch"] if (to := each.partition(":")[2])]
             # A clone of one tag or revision has a detached HEAD and follows no branches.
             single = not head.startswith("ref:") and all(
                 f.startswith("refs/tags/") for f in follows
             )
             if cloned or single:
-                urls += re.findall(r"^\s*url\s*=\s*(.+?)\s*$", section, re.M)
+                urls += remote["url"]
         return any(not self.toy(url, os.path.dirname(git)) for url in urls)
 
     def toy(self, source: str, folder: str = "/", full: bool = False) -> bool:
@@ -335,7 +359,7 @@ class _Reading:
             full = self.places.full(path, folder)
             if mode in ("write", "append") and (copy := self.places.copy(full)):
                 return f"This command would change files in {copy}, a scratch copy of a repository."
-            if mode in ("write", "remove") and full:
+            if mode in ("write", "remove") and full and step.sure:
                 self.archives.discard(full)  # Until this command writes one there.
         if not step.words:
             return None
@@ -353,14 +377,22 @@ class _Reading:
             if name == "tee":
                 files = [(p, step.folder) for p in (*plain, "/dev/stdout")]
                 return self.pack(step, files) if piped else None
+            options = _options(args, _FILTERS[name]) if name in _COMPRESSORS else []
+            if any(re.match(r"-[a-z\d]*[tl]|--(?:test|list)$", a) for a in options):
+                return None  # It only reads.
             into = _values(args, "-o") if name in ("zstd", "unzstd") else []
             reads = piped and (not plain or _STDIN & set(plain))
             held = [p for p in plain if self.archive(p, step.folder)]
             out = any(re.match(r"-[a-z]*c|--(?:stdout|to-stdout)$", a) for a in args)
-            if held and name in _SUFFIXES and not out and not into:
-                # ``gzip a.tar`` makes a.tar.gz beside it, and ``gunzip`` the other way.
-                end = _SUFFIXES[name]
-                made = [p[: -len(end)] if p.endswith(end) else p + end for p in held]
+            if held and name in _COMPRESSORS and not out and not into:
+                # ``gzip a.tar`` makes a.tar.gz beside it, and ``gunzip a.tgz`` makes a.tar.
+                # Each name it could get counts: they are all in the same folder.
+                own = _values(args, "-S", "--suffix")
+                own += [a[2:] for a in options if re.match(r"-S.", a)]
+                made = [p + end for p in held for end in (*_SUFFIXES, *own)]
+                made += [p.removesuffix(end) for p in held for end in own if p.endswith(end)]
+                bare = [os.path.splitext(p)[0] for p in held]
+                made += [name for b in bare for name in (b, b + ".tar")]
                 return self.pack(step, [(p, step.folder) for p in made])
             reads = reads or held
             return self.pack(step, [(p, step.folder) for p in into]) if reads else None
@@ -555,7 +587,7 @@ class _Reading:
             holds = step.source in self.packed if piped else self.archive(tar.file, step.folder)
             unpacks = holds and "O" not in tar.letters
             return self.put(tar.folder, step.folder) if unpacks else None
-        if "c" in tar.letters and not piped:
+        if "c" in tar.letters and not piped and step.sure:
             self.archives.discard(self.places.full(tar.file, step.folder) or "")
         if "c" in tar.letters and any(
             self.places.holds_source(member, os.path.join(step.folder, at))

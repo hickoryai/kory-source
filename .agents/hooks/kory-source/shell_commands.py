@@ -51,6 +51,7 @@ class Command:
         self.group: tuple[int, ...] = ()
         self.in_block = False  # In an if, a loop, a case, a function or braces.
         self.depth = 0  # How many such blocks the operator before it is in.
+        self.sure = True  # It runs whatever the commands before it return.
         self.source: object | None = None  # The pipe it reads, and the one it writes to.
         self.pipe: object | None = None
         self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
@@ -72,6 +73,8 @@ class _Reader:
         self.source: object | None = None
         self.first = 0  # Where this part of a pipeline starts in ``done``.
         self.closed = False  # It is a whole group, so what follows are its redirects.
+        self.skips = False  # This pipeline is after ``&&`` or ``||``, so it may not run.
+        self.around: list[bool] = []  # The same for each subshell around it.
 
     def open(self, end: str) -> None:
         self.parts.append((end, len(self.done), self.source))
@@ -101,6 +104,9 @@ class _Reader:
             if by.source and command.source is self.source:
                 command.source, command.input, command.fed = by.source, by.input, by
 
+    def sure(self) -> bool:
+        return not (self.blocks or self.skips or any(self.around))
+
     def enter(self) -> tuple[int, ...]:
         self.groups += 1
         return (*self.group, self.groups)
@@ -118,6 +124,7 @@ class _Reader:
                 break
             words.pop(0)
         last.after, last.group, last.in_block = operator, self.group, self.blocks > 0
+        last.sure = self.sure()
         while words and (found := _ASSIGN.fullmatch(words[0])):
             if len(words) == 1 or words[1:2] and _ASSIGN.fullmatch(words[1]):
                 self.names[found.group(1)] = found.group(2)
@@ -138,12 +145,17 @@ class _Reader:
         self.now.outer = last.outer if empty else ""
         if operator == "(":
             self.group = self.enter()
+            self.around.append(self.skips)
+            self.skips = False
             self.now.outer = last.outer if last.before == "(" else last.before
             self.open(")")
         elif operator == ")":
             self.group = self.group[:-1]
+            self.skips = self.around.pop() if self.around else False
             self.close(")")
         else:
+            if operator not in ("|", "|&") and not (empty and operator == "\n"):
+                self.skips = operator in ("&&", "||")
             self.connect(operator)
 
     def skip_heredocs(self) -> None:
@@ -181,6 +193,7 @@ class _Reader:
             for command in commands:
                 command.outer = command.outer if command.group else self.now.before
                 command.depth += self.now.depth
+                command.sure = command.sure and self.sure()
                 command.group = (*group, *command.group)
                 command.pipe = command.pipe or object()  # Its output becomes a word.
             self.done += commands
@@ -540,6 +553,7 @@ class Step:
         self.output = [(path, folder) for path in command.output]  # Where its output goes.
         self.source, self.pipe = command.source, command.pipe
         self.input = (command.input, folder)  # The file it reads, empty if there is none.
+        self.sure = command.sure
 
 
 def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int = 0) -> list[Step]:
@@ -582,6 +596,7 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
             inner = steps(script, folder, names, depth + 1)
         for step in inner:
+            step.sure = step.sure and this.sure
             if not step.source:
                 step.source, step.input = this.source, this.input
             if not step.pipe and not step.output:

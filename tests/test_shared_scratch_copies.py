@@ -206,6 +206,26 @@ URL = "https://git.example.com/acme/lib.git"
         "git archive HEAD > build/a.tar && tar xf - -C /tmp/copy 3<build/a.tar 0<&3",
         "git archive -o build/a.tar HEAD; gzip build/a.tar; tar xzf build/a.tar.gz -C /tmp/copy",
         "tar -czf build/a.tar.gz src; gunzip build/a.tar.gz; tar xf build/a.tar -C /tmp/copy",
+        "tar -czf build/a.tgz src; gunzip build/a.tgz; tar xf build/a.tar -C /tmp/copy",
+        "tar -cJf build/a.txz src; xz -d build/a.txz; tar xf build/a.tar -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; xz -Flzma build/a.tar"
+        "; tar xf build/a.tar.lzma -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; gzip -S .z build/a.tar; tar xf build/a.tar.z -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; gzip --suffix=.q.z build/a.tar; gunzip -S.q.z"
+        " build/a.tar.q.z; tar xf build/a.tar -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; false && rm build/a.tar; tar xf build/a.tar -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; false && (cd . ; rm build/a.tar)"
+        "; tar xf build/a.tar -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; false && echo x | tee build/a.tar"
+        "; tar xf build/a.tar -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; false && bash -c 'rm build/a.tar'"
+        "; tar xf build/a.tar -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; false && echo $(rm build/a.tar)"
+        "; tar xf build/a.tar -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; if false; then rm build/a.tar; fi"
+        "; tar xf build/a.tar -C /tmp/copy",
+        "tar -cf build/a.tar src; false && tar -cf build/a.tar build/out.js"
+        "; tar xf build/a.tar -C /tmp/copy",
         "git archive -o build/a.tar HEAD; (cd /tmp/copy && tar x) < build/a.tar",
         "git archive -o build/a.tar HEAD; bash -c 'tar x -C /tmp/copy' < build/a.tar",
     ],
@@ -285,7 +305,15 @@ def test_the_refusal_names_the_approved_way(box):
         "cd /tmp && git --git-dir=@ROOT/.git reset --soft HEAD",
         "cd /tmp && git --git-dir=@ROOT/.git restore --staged .",
         "git --work-tree=/tmp/copy restore --staged -- --worktree",
+        "git --work-tree=/tmp/copy restore --staged --pathspec-from-file -qW",
+        "git --work-tree=/tmp/copy restore --staged --pathspec-from -qW",
+        "git --work-tree=/tmp/copy restore -Ss --worktree src",
         "git archive -o build/a.tar HEAD && gzip -9 build/a.tar > /tmp/log.txt",
+        "tar -czf build/a.tgz src && gzip -t build/a.tgz > /tmp/log.txt && gzip -lv build/a.tgz",
+        "git archive -o build/a.tar HEAD; true && ls; rm build/a.tar"
+        "; curl -so build/a.tar https://example.com/t; tar xf build/a.tar -C /tmp/t",
+        "git archive -o build/a.tar HEAD; (true && ls); (rm build/a.tar)"
+        "; curl -so build/a.tar https://example.com/t; tar xf build/a.tar -C /tmp/t",
         "tar -cf build/a.tar src; tar -cf build/a.tar build/out.js; tar xf build/a.tar -C /tmp/t",
         "tar -cf build/a.tar src; curl -s https://example.com/t > build/a.tar"
         " && tar xf build/a.tar -C /tmp/t",
@@ -364,6 +392,15 @@ def _named(box: Box) -> Path:
     return copy
 
 
+def _dotted(box: Box) -> Path:
+    """Its config has the older way to write the section of a remote."""
+    copy = _clone(box)
+    config = copy / ".git/config"
+    config.write_text(config.read_text().replace('[remote "origin"]', "[remote.origin]"))
+    (copy / ".git/FETCH_HEAD").unlink(missing_ok=True)
+    return copy
+
+
 def _spaced(box: Box) -> Path:
     real = box.other.rename(box.root.parent / "shared lib")
     (box.temp / "copy").mkdir()
@@ -384,7 +421,7 @@ def _relative(box: Box) -> Path:
     "make",
     [
         *(_clone, _worktree, _bare, _fetched, _unpacked, _packed),
-        *(_relative, _tag, _revision, _named, _spaced),
+        *(_relative, _tag, _revision, _named, _spaced, _dotted),
     ],
 )
 def test_a_copy_that_is_already_there_can_only_be_read_or_deleted(box, make):
