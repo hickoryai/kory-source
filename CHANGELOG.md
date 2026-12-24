@@ -80,7 +80,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the whole transcript. After a second loss, the review sends its whole
   transcript with each remaining step and opens no more kept sessions. The
   reply from a lost session is still discarded. Call logs mark those steps
-  `unkept_after_loss`.
+  `unkept_after_loss`. A long pause between steps no longer resets that count.
 - **A waiting automatic review no longer starts on a commit that is already
   final.** When every posted review of the commit is 5/5, the waiting review is
   skipped with `final_review_posted`, and Activity shows the pull request as
@@ -101,6 +101,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that asks for a narrower query, and does not count as evidence. The log names
   each lookup's tool and size. A timed-out model call reports how long it
   waited, not the configured limit.
+- **Many large lookups no longer end a decision check.** Each lookup answer had
+  a size limit, but one request could carry more of them than the 8 MiB request
+  limit, so the check ended with `prompt_too_large` and the review was queued
+  again. Kory Source now sends the answers that fit and tells the seat to ask
+  for the others again. An answer that was not sent does not count as evidence,
+  and no answer is cut short.
 - **The decision check asks again when a seat replies with no usable answer.**
   One reply of plain narration, or one lookup with a wrong argument, used to
   end the whole check, and a gate review then could not post. Kory Source now
