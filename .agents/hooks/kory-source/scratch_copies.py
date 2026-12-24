@@ -46,7 +46,6 @@ _CLONE_VALUES = {
     *("--filter", "--shallow-since", "--shallow-exclude", "--server-option", "--bundle-uri"),
     *("--upstream-remote-name", "--revision"),
 }
-_FILLS = {"checkout", "restore", "switch", "reset", "read-tree"}
 _CHANGES = {
     *("add", "am", "apply", "checkout", "cherry-pick", "commit", "fetch", "merge", "mv", "pull"),
     *("push", "read-tree", "rebase", "reset", "restore", "revert", "rm", "stash", "switch"),
@@ -131,6 +130,17 @@ def _read(folder: str, name: str) -> str | None:
         os.close(file)
 
 
+def _fills(verb: str, args: list[str]) -> bool:
+    """Whether this git command writes files into the work tree, not only refs or the index."""
+    if verb == "reset":
+        return bool({"--hard", "--merge", "--keep"} & set(args))
+    if verb == "restore":
+        return not {"-S", "--staged"} & set(args) or bool({"-W", "--worktree"} & set(args))
+    if verb == "read-tree":
+        return any(re.fullmatch(r"-[a-z]*u[a-z]*", a) for a in args)
+    return verb in ("checkout", "switch")
+
+
 def _ask(*args: str) -> subprocess.CompletedProcess[str] | None:
     """What git answers. None if it cannot be asked, which callers take as a real repository."""
     try:
@@ -210,15 +220,20 @@ class _Places:
         config, head, fetched = (_read(git, name) for name in ("config", "HEAD", "FETCH_HEAD"))
         if config is None or head is None or fetched is None:
             return True
-        # A clone has the branches of its remote. A bare one keeps them as its own. A clone of
-        # one tag or revision has neither: its HEAD is detached, and it follows no branches.
-        single = not head.startswith("ref:") and "refs/remotes/" not in config
         refs = _ask("--git-dir", git, "for-each-ref", "--count=1", "refs/remotes")
         if refs is None:
             return True
         urls = _FETCHED.findall(fetched)
-        if os.path.basename(git) != ".git" or refs.returncode or refs.stdout or single:
-            urls += re.findall(r"^\s*url\s*=\s*(.+?)\s*$", config, re.M)
+        # A clone has the branches of its remote. A bare one keeps them as its own.
+        cloned = os.path.basename(git) != ".git" or refs.returncode or refs.stdout
+        for section in re.split(r"^\s*\[", config, flags=re.M):
+            follows = re.findall(r"^\s*fetch\s*=.*:(\S+)", section, re.M)
+            # A clone of one tag or revision has a detached HEAD and follows no branches.
+            single = not head.startswith("ref:") and all(
+                f.startswith("refs/tags/") for f in follows
+            )
+            if cloned or single:
+                urls += re.findall(r"^\s*url\s*=\s*(.+?)\s*$", section, re.M)
         return any(not self.toy(url, os.path.dirname(git)) for url in urls)
 
     def toy(self, source: str, folder: str = "/", full: bool = False) -> bool:
@@ -290,6 +305,7 @@ class _Reading:
     def __init__(self, places: _Places):
         self.places = places
         self.packed: set[object] = set()  # The pipes that carry a repository archive.
+        self.archives: set[str] = set()  # The files that hold one.
         # The remotes and URL rewrites of each repository, as (key, value) pairs of its config
         # and of this text. None if git did not answer.
         self.config: dict[str, list[tuple[str, str]] | None] = {}
@@ -310,22 +326,30 @@ class _Reading:
         if not step.words:
             return None
         name, args = os.path.basename(step.words[0]), step.words[1:]
+        if step.input and step.source and self.archive(step.input, step.folder):
+            self.packed.add(step.source)
         if name == "git":
             return self.git(args, step)
         if name == "gh" and args[:2] == ["repo", "clone"]:
             return self.clone(args[2:], step.folder, github=True)
         if name in _TARS:
             return self.tar(_Tar(args), step)
-        if name in _FILTERS and step.source in self.packed:
-            plain = _operands(args, _FILTERS[name])
+        if name in _FILTERS:
+            plain, piped = _operands(args, _FILTERS[name]), step.source in self.packed
             if name == "tee":
-                return self.pack(step, [(p, step.folder) for p in (*plain, "/dev/stdout")])
+                files = [(p, step.folder) for p in (*plain, "/dev/stdout")]
+                return self.pack(step, files) if piped else None
             into = _values(args, "-o") if name in ("zstd", "unzstd") else []
-            reads = not plain or _STDIN & set(plain)
+            reads = piped and (not plain or _STDIN & set(plain))
+            reads = reads or any(self.archive(p, step.folder) for p in plain)
             return self.pack(step, [(p, step.folder) for p in into]) if reads else None
         if name in ("cp", "rsync"):
             return self.copied(name, args, step.folder)
         return None
+
+    def archive(self, path: str, folder: str) -> bool:
+        """Whether an earlier command of this text wrote a repository archive to ``path``."""
+        return self.places.full(path, folder) in self.archives
 
     def pack(self, step: Step, files: list[tuple[str, str]] | None = None) -> str | None:
         """An archive goes to ``files``. Without any it goes to standard output."""
@@ -337,6 +361,7 @@ class _Reading:
             if step.pipe and not redirects:
                 self.packed.add(step.pipe)
         named = [f for f in named if not _STREAM.fullmatch(f[0])]
+        self.archives |= {full for path, at in named if (full := self.places.full(path, at))}
         return next((why for path, at in named if (why := self.put(path, at))), None)
 
     def git(self, args: list[str], step: Step) -> str | None:
@@ -373,11 +398,13 @@ class _Reading:
                 return None
         elif self.places.toy(repo, folder):
             return self.toy(verb, args, repo, folder, config)
-        if verb in _FILLS:
-            # With only ``--git-dir``, the files go to the current folder.
+        if _fills(verb, args):
+            # With only ``--git-dir``, the files go to the configured or the current folder.
             own = self.places.full(".git", folder)
-            if tree or repo != "." and self.places.full(repo, folder) != own:
-                return self.put(tree or ".", folder)
+            other = repo != "." and self.places.full(repo, folder) != own
+            into = tree or self.worktree(repo, folder, config)
+            if tree or other or into and not _within(os.path.realpath(folder), into):
+                return self.put(into or ".", folder)
         if verb == "worktree" and args[:1] in (["add"], ["move"]):
             named = _operands(args[1:], {"-b", "-B", "--reason"})
             at = 1 if args[0] == "move" else 0
@@ -399,6 +426,19 @@ class _Reading:
                     files.append(into[1])
             return self.pack(step, [(v, folder) for v in files])
         return None
+
+    def worktree(self, repo: str, folder: str, config: list[tuple[str, str]]) -> str:
+        """The folder that ``core.worktree`` names for a repository, or nothing."""
+        if UNKNOWN in folder or UNKNOWN in repo:
+            return ""
+        at = ("-C", folder, *(("--git-dir", repo) if repo != "." else ()))
+        set_here = [value for key, value in config if key.lower() == "core.worktree"]
+        told = None if set_here else _ask(*at, "config", "--get", "core.worktree")
+        named = set_here[-1] if set_here else told.stdout.strip("\n") if told else ""
+        if not named or os.path.isabs(named):
+            return os.path.realpath(named) if named else ""
+        git = _ask(*at, "rev-parse", "--absolute-git-dir")  # A relative one starts there.
+        return os.path.realpath(os.path.join(git.stdout.strip("\n"), named)) if git else ""
 
     def known(self, at: str, new: bool = False) -> str:
         """The top folder of a repository. Its settings are then in ``config``."""
@@ -485,7 +525,8 @@ class _Reading:
     def tar(self, tar: _Tar, step: Step) -> str | None:
         piped = tar.file in ("-", "/dev/stdin", "/dev/stdout")
         if "x" in tar.letters:
-            unpacks = piped and step.source in self.packed and "O" not in tar.letters
+            holds = step.source in self.packed if piped else self.archive(tar.file, step.folder)
+            unpacks = holds and "O" not in tar.letters
             return self.put(tar.folder, step.folder) if unpacks else None
         if "c" in tar.letters and any(
             self.places.holds_source(member, os.path.join(step.folder, at))

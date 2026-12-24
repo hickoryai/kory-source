@@ -54,6 +54,7 @@ class Command:
         self.source: object | None = None  # The pipe it reads, and the one it writes to.
         self.pipe: object | None = None
         self.opened: set[str] = set()  # Its descriptors that read a file.
+        self.input = ""  # The file that its standard input reads, if any.
         self.onto: Command | None = None  # Holds the output redirects of its group.
 
 
@@ -97,7 +98,7 @@ class _Reader:
             if by.output and not command.output and command.pipe is None:
                 command.onto = command.onto or by
             if by.source and command.source is self.source:
-                command.source = by.source
+                command.source, command.input = by.source, by.input
 
     def enter(self) -> tuple[int, ...]:
         self.groups += 1
@@ -259,14 +260,16 @@ class _Reader:
             self.now.opened.add(number or "0")
         if opens and number in ("", "0"):
             self.now.source = object()  # Its input is not the pipe before it.
+            self.now.input = target if op in ("<", "<>") else ""
         if op in ("<<", "<<-"):
             self.heredocs.append((target, self.now))
         elif op == "<<<":
             self.now.stdin = target
         elif op.startswith(("&>", ">")):
             files = self.now.onto_file
-            if re.fullmatch(r"\d*-?", target):  # ``1>&3``: the same file as 3 has now.
-                files[number or "1"] = files.get(target.rstrip("-"), "") if op == ">&" else ""
+            if not target or op == ">&" and re.fullmatch(r"\d*-?", target):
+                # ``1>&3``: the same file as 3 has now.
+                files[number or "1"] = files.get(target.rstrip("-"), "")
             else:
                 self.now.writes.append(("append" if op.endswith(">>") else "write", target))
                 files[number or "1"] = target
@@ -532,7 +535,7 @@ class Step:
         self.words, self.folder = words, folder
         self.writes = command.writes
         self.output = [(path, folder) for path in command.output]  # Where its output goes.
-        self.source, self.pipe = command.source, command.pipe
+        self.source, self.pipe, self.input = command.source, command.pipe, command.input
 
 
 def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int = 0) -> list[Step]:

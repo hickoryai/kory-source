@@ -190,6 +190,15 @@ URL = "https://git.example.com/acme/lib.git"
         "git archive HEAD 3>/tmp/copy.tar 1>&3",
         "git archive HEAD 3>/tmp/copy.tar >&3-",
         "git archive HEAD 2>/tmp/copy.tar >&2",
+        "cd /tmp && git -C @ROOT archive HEAD >123",
+        "tar -cf build/a.tar src && tar -xf build/a.tar -C /tmp/copy",
+        "git archive -o build/a.tar HEAD; cd /tmp/copy; tar xf @ROOT/build/a.tar",
+        "git archive HEAD > build/a.tar && tar x -C /tmp/copy < build/a.tar",
+        "git archive HEAD > build/a.tar && (tar x -C /tmp/copy) < build/a.tar",
+        "git archive HEAD | gzip > build/a.tgz; gunzip -c build/a.tgz | tar x -C /tmp/copy",
+        "git -c core.worktree=/tmp/copy checkout HEAD -- .",
+        "git --work-tree=/tmp/copy restore --staged --worktree src",
+        "cd /tmp && git --git-dir=@ROOT/.git read-tree -mu HEAD",
     ],
 )
 def test_refuses_each_way_to_make_a_copy(box, command):
@@ -262,6 +271,12 @@ def test_the_refusal_names_the_approved_way(box):
         "git archive HEAD | tar -xf - -C /tmp/tool 3</tmp/tool.tar 0<&3",
         "tar -cf build/source.tar src",
         "tar -cf /tmp/build.tar build",
+        "tar -cf build/a.tar src && tar -xf build/b.tar -C /tmp/tool",
+        "tar -cf build/a.tar src && tar -tf build/a.tar && tar -xf build/a.tar -C build",
+        "cd /tmp && git --git-dir=@ROOT/.git reset --soft HEAD",
+        "cd /tmp && git --git-dir=@ROOT/.git restore --staged .",
+        "git reset -q --hard && git restore src && git switch main",
+        "git -C @LIB reset -q --hard && git -C @LIB/src checkout main",
         "tar -tf /tmp/source.tar src; tar -xf /tmp/tool.tar -C /tmp/tool",
         "git --git-dir=.git checkout main",
         "git -C @LIB --git-dir=.git checkout main",
@@ -327,6 +342,13 @@ def _revision(box: Box) -> Path:
     return copy
 
 
+def _named(box: Box) -> Path:
+    """A revision whose URL looks like the name of a remote branch."""
+    copy = _revision(box)
+    _git(copy, "remote", "set-url", "origin", "https://git.example.com/refs/remotes/lib.git")
+    return copy
+
+
 def _spaced(box: Box) -> Path:
     real = box.other.rename(box.root.parent / "shared lib")
     (box.temp / "copy").mkdir()
@@ -347,7 +369,7 @@ def _relative(box: Box) -> Path:
     "make",
     [
         *(_clone, _worktree, _bare, _fetched, _unpacked, _packed),
-        *(_relative, _tag, _revision, _spaced),
+        *(_relative, _tag, _revision, _named, _spaced),
     ],
 )
 def test_a_copy_that_is_already_there_can_only_be_read_or_deleted(box, make):
@@ -390,6 +412,7 @@ def test_a_temporary_repository_of_a_test_stays_editable(box):
     assert box.shell(f"git -C {toy} commit -m x") is None
     # A real remote that nothing was fetched from does not make it a copy.
     _git(toy, "remote", "add", "real", URL)
+    _git(toy, "remote", "add", "--mirror=fetch", "all", URL)
     _git(toy, "checkout", "-q", "--detach")
     _git(toy, "update-ref", "-d", "refs/remotes/origin/HEAD")
     for ref in (toy / ".git/refs/remotes/origin").glob("*"):
@@ -444,6 +467,20 @@ def test_a_rewritten_url_leads_where_git_goes(box):
     home.mkdir(exist_ok=True)
     (home / ".gitconfig").write_text(f'[url "{real}"]\n\tinsteadOf = {none}/lib\n')
     assert "put a copy" in box.shell(other)
+
+
+def test_a_configured_work_tree_is_where_the_files_go(box):
+    (box.temp / "copy").mkdir()
+    _git(box.root, "config", "core.worktree", str(box.temp / "copy"))
+    for command in ("git --git-dir=.git checkout HEAD -- .", "git checkout HEAD -- ."):
+        assert "put a copy" in box.shell(command)
+    _git(box.root, "config", "core.worktree", "../../../temp/copy")
+    assert "put a copy" in box.shell("git reset --hard")
+    # That of a submodule names the folder it is in.
+    _git(box.root, "config", "core.worktree", "..")
+    assert box.shell("git checkout HEAD -- . && git --git-dir=.git checkout main") is None
+    _git(box.other, "config", "core.worktree", "..")
+    assert box.shell("git -C @LIB/src checkout HEAD -- .") is None
 
 
 def test_a_repository_that_git_cannot_answer_for_counts_as_real(box):
