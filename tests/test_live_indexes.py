@@ -18,6 +18,7 @@ from mira.registry.wording import Viewer
 from tests.server_db import BACKENDS, SERVERS, fresh_database
 
 NAME = "registry_decisions_newest"
+BUILT = [live_indexes.STATISTICS, NAME]
 POSTGRES = SERVERS[0]
 
 
@@ -89,9 +90,8 @@ def test_the_wide_read_returns_the_same_rows_with_the_index(registry):
         assert rows == sorted(rows, key=lambda r: (-r[1], -r[2], r[0]))
         assert len({r[1:] for r in rows}) < len(rows)  # ties, settled by id
 
-    assert live_indexes.build(registry.db) == ([NAME] if registry.db.postgres else [])
+    assert live_indexes.build(registry.db) == (BUILT if registry.db.postgres else [])
     if registry.db.postgres:
-        registry.db.execute("ANALYZE registry_decisions")
         # The table is so small that PostgreSQL would rather scan and sort it.
         for method in ("seqscan", "bitmapscan", "sort"):
             registry.db.execute(f"SET enable_{method} = off")
@@ -103,7 +103,7 @@ def test_the_wide_read_returns_the_same_rows_with_the_index(registry):
 
 @pytest.mark.parametrize("registry", [POSTGRES], indirect=True)
 def test_a_second_build_does_nothing(registry):
-    assert live_indexes.build(registry.db) == [NAME]
+    assert live_indexes.build(registry.db) == BUILT
     assert live_indexes.build(registry.db) == []
 
 
@@ -118,6 +118,88 @@ def test_an_interrupted_build_is_replaced(registry):
     assert _valid(url) == [False]
     assert live_indexes.build(registry.db) == [NAME]
     assert _valid(url) == [True]
+
+
+@pytest.mark.parametrize("registry", [POSTGRES], indirect=True)
+def test_only_a_missing_index_is_built_when_the_statistics_exist(registry):
+    live_indexes.build(registry.db)
+    registry.db.execute(f"DROP INDEX {NAME}")
+    assert live_indexes.build(registry.db) == [NAME]
+
+
+@pytest.mark.parametrize("registry", [POSTGRES], indirect=True)
+def test_no_index_is_built_when_the_statistics_fail(registry, monkeypatch):
+    import psycopg
+
+    monkeypatch.setattr(live_indexes, "STATISTICS_ON", "(lower(no_such_column))")
+    with pytest.raises(psycopg.errors.UndefinedColumn):
+        live_indexes.build(registry.db)
+    assert _valid(registry.db._url) == []
+
+
+def _seed_small_and_large(reg: Registry) -> None:
+    """5 decisions in one repository and 19,995 in another.
+
+    PostgreSQL reads every row of a table this size for its statistics, so its
+    estimates, and with them the plans, do not vary between runs.
+    """
+    _seed(reg, 1)
+    columns = [
+        row[0]
+        for row in reg.db.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'registry_decisions'"
+        )
+    ]
+    changed = {
+        "id": "'copy_' || n",
+        "repo": "CASE WHEN n <= 5 THEN 'example/small' ELSE 'example/large' END",
+        "status": "'recorded'",
+        "confidence": "mod(n, 100) / 100.0",
+        "created_at": "n",
+    }
+    reg.db.execute(
+        f"INSERT INTO registry_decisions ({', '.join(columns)}) "  # noqa: S608 - fixed names
+        f"SELECT {', '.join(changed.get(c, c) for c in columns)} "
+        "FROM registry_decisions, generate_series(1, 20000) AS n"
+    )
+
+
+@pytest.mark.parametrize("registry", [POSTGRES], indirect=True)
+def test_a_small_repository_is_not_searched_by_walking_the_index(registry):
+    _seed_small_and_large(registry)
+
+    def walks(repo: str | None) -> bool:
+        sql, params = _wide(registry, repo)
+        return NAME in str(registry.db.execute("EXPLAIN " + sql, params))
+
+    live_indexes.build(registry.db)
+    assert walks(None)
+    assert walks("example/large")
+    assert not walks("example/small")
+    # The statistics are what makes the difference.
+    registry.db.execute(f"DROP STATISTICS {live_indexes.STATISTICS}")
+    assert walks("example/small")
+
+
+@pytest.mark.parametrize("registry", [POSTGRES], indirect=True)
+def test_a_reused_search_connection_still_plans_for_the_small_repository(registry):
+    from psycopg import sql as pg_sql
+
+    _seed_small_and_large(registry)
+    live_indexes.build(registry.db)
+    read, params = _wide(registry, "example/small")
+    with registry.db.search_reader(time.monotonic() + 60) as reader:
+        for _ in range(15):
+            assert len(reader.execute(read, params)) == 5
+        # The driver prepares a repeated read. Ask for the plan of its next run.
+        [(name,)] = reader.execute(
+            "SELECT name FROM pg_prepared_statements WHERE position('LOWER(repo)' in statement) > 0"
+        )
+        values = ", ".join(pg_sql.Literal(value).as_string() for value in params)
+        plan = str(reader.execute(f'EXPLAIN EXECUTE "{name}" ({values})'))
+    assert "registry_decisions" in plan
+    assert NAME not in plan
 
 
 @pytest.mark.parametrize("registry", [POSTGRES], indirect=True)
@@ -144,7 +226,7 @@ def test_saves_go_on_while_a_build_waits_and_only_one_server_builds(registry):
         finally:
             holder.rollback()
             thread.join(10)
-    assert built == [[NAME]]
+    assert built == [BUILT]
     assert _valid(url) == [True]
 
 
