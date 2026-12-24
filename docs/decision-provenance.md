@@ -259,7 +259,9 @@ saved before reasons were stored have an empty reason and are retried too.
   hour (`RECHECK_CALLS_PER_HOUR`). The count includes the calls of a write's own
   in-process judge.
 - Before every candidate it checks whether a decision write is judging or a decision
-  search is reading, and yields if so. Nothing already judged is lost.
+  search is reading, and yields if so. Nothing already judged is lost. The record goes
+  on in the next pass, unless one of its candidates already failed in this one: then
+  it waits for its retry time like any other failure.
 - Each judgment may take 45 seconds, about twice the measured worker p99. The seat
   call stays open 15 seconds longer to be claimed, and 60 seconds from its claim. A
   worker answer that arrives in that window is kept for two hours, and the retry

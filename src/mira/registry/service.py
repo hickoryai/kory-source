@@ -2829,8 +2829,7 @@ class Registry:
             if cand["id"] in answered:
                 continue
             if await self._recheck_must_stop(run):
-                # Nothing failed: the next pass goes on from here.
-                return "skipped"
+                return await self._leave_open(object_id, reason)
             judgment, failed = await self._judge_candidate(
                 obj, cand, RECHECK_JUDGE_TIMEOUT_SECONDS, asyncio.to_thread
             )
@@ -2840,7 +2839,7 @@ class Registry:
                     self._keep_verdict, obj, cand, judgment, inputs[cand["id"]]
                 ):
                     # One of the two changed meanwhile: look both up again.
-                    return "skipped"
+                    return await self._leave_open(object_id, reason)
                 answered.add(cand["id"])
                 continue
             reason = reason or failed
@@ -2862,13 +2861,22 @@ class Registry:
             reason,
             partial(_same_check, obj),
         )
-        if saved is None:
-            return "skipped"
-        if reason in RECHECK_REASONS and status != "done":
-            await asyncio.to_thread(_recheck_state.put_off, self.db, object_id, self.clock())
-            return "unfinished"
+        if saved is None or (reason in RECHECK_REASONS and status != "done"):
+            return await self._leave_open(object_id, reason)
         await asyncio.to_thread(_recheck_state.forget, self.db, object_id)
         return {"": "finished", "candidate_limit": "over_cap"}.get(reason, "unfinished")
+
+    async def _leave_open(self, object_id: str, failed: str) -> str:
+        """End this record's turn without a finished check.
+
+        With no failed candidate it stays due, and the next pass goes on from
+        here. After a failure it waits for its retry time, however the turn
+        ended: otherwise each pass would ask the same slow candidate first.
+        """
+        if not failed:
+            return "skipped"
+        await asyncio.to_thread(_recheck_state.put_off, self.db, object_id, self.clock())
+        return "unfinished"
 
     def _keep_verdict(self, obj: dict, cand: dict, judgment: dict, digest: str) -> bool:
         """Save one verdict and its conflict link, unless either record changed."""

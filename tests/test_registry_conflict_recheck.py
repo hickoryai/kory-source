@@ -707,6 +707,50 @@ async def test_three_timeouts_in_a_row_stop_the_pass_and_say_so(db, monkeypatch,
     assert "waiting=1 stopped=repeated_timeout" in caplog.text
 
 
+@pytest.mark.parametrize("ending", ["foreground", "hourly_limit", "edited"])
+async def test_a_failed_candidate_waits_however_the_pass_ends(db, monkeypatch, ending):
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, old, first = await _many(db, 2)
+    second = (await reg.put_object({**FIELDS, "title": "No other shelf rule."}, AGENT))["object"][
+        "id"
+    ]
+    reg._set_conflict_check(second, "pending", "queued")
+    judge = Scripted()
+    slots = registry_service._write_judge_slots
+    asked: list[tuple[str, str]] = []
+
+    async def first_call_hangs(new, existing):
+        asked.append((new["id"], existing["id"]))
+        if len(asked) == 1:
+            if ending == "foreground":
+                assert slots.acquire(blocking=False)
+            elif ending == "hourly_limit":
+                monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 1)
+            await asyncio.Event().wait()
+        if len(asked) == 2 and ending == "edited":
+            db.execute("UPDATE registry_decisions SET body = 'Edit.' WHERE id = ?", (first,))
+        return await judge(new, existing)
+
+    reg.judge = first_call_hangs
+    counts = await reg.recheck_conflicts()
+    assert counts["unfinished"] == 1
+    if ending == "foreground":
+        slots.release()
+    if ending != "edited":
+        assert counts == _counts(picked=1, unfinished=1, waiting=2, stopped=ending)
+        assert len(asked) == 1
+        monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 300)
+        # The next pass leaves the slow candidate alone and takes the other record.
+        assert await reg.recheck_conflicts() == _counts(picked=1, finished=1, waiting=1)
+    assert [record for record, _ in asked].count(second) == 2
+    slow = asked[0]
+    assert asked.count(slow) == 1
+
+    _later(reg, recheck_state.FIRST_RETRY_SECONDS + 1)
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert asked.count(slow) == 2
+
+
 async def test_the_hourly_limit_stops_the_pass_and_says_so(db, monkeypatch, caplog):
     monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 2)
     reg, old, new = await _many(db, 3)
