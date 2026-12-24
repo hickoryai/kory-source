@@ -12,7 +12,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -572,6 +572,65 @@ async def test_a_stream_outlives_polls_that_find_the_database_busy(server):
             assert client.closed == {}
         await asyncio.to_thread(_message, server.net, client.session, "after")
         assert (await client.next("message"))["message"]["body"] == "after"
+
+
+def _lock_table(db: RegistryDB, table: str) -> None:
+    db.execute(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE")
+
+
+@postgres
+def test_a_workstation_poll_gives_up_at_once_after_its_cleanup(server):
+    """Also when a later statement of the poll, not the clean-up, meets the held lock."""
+    net = server.net.for_streams()
+    boxes = net.workstations
+    person = Actor("human", "o@example.com", owner="o@example.com")
+    box = boxes.register(person, {"name": "bench"})
+    opened = boxes.connect(person, box["workstation_id"], box["secret"])
+    with _open_transaction(
+        server.job.db, lambda: _lock_table(server.job.db, "registry_workstations")
+    ):
+        boxes.expire_stale()  # does not need the locked table
+        started = time.monotonic()
+        with pytest.raises(RegistryBusy):
+            boxes.stream_poll(box["workstation_id"], opened["connection_id"], set())
+        assert time.monotonic() - started < PROMPT
+        # The other open streams do not queue for the same lock.
+        started = time.monotonic()
+        with pytest.raises(RegistryBusy):
+            boxes.stream_poll(box["workstation_id"], opened["connection_id"], set())
+        assert time.monotonic() - started < busy.LOCK_WAIT_SECONDS / 2
+
+
+@postgres
+async def test_an_agent_stream_gives_up_its_lease_check_at_once(server, monkeypatch):
+    """The check between two messages of a batch meets a held lock."""
+    monkeypatch.setattr(agent_stream, "POLL_SECONDS", 2.0)  # no other poll is due
+    with _stream(server.net, "listener") as client, ExitStack() as held:
+        _message(server.net, client.session, "one")
+        _message(server.net, client.session, "two")
+        send = client.send_json
+
+        async def send_json(frame: dict) -> None:
+            await send(frame)
+            if frame["type"] == "message" and frame["message"]["body"] == "one":
+                held.enter_context(
+                    _open_transaction(
+                        server.job.db,
+                        lambda: _lock_table(server.job.db, "registry_agent_sessions"),
+                    )
+                )
+                # A waiting client frame pauses the delivery.
+                client.asks.put_nowait('{"type": "ping"}')
+                await asyncio.sleep(0.05)
+
+        monkeypatch.setattr(client, "send_json", send_json)
+        assert (await client.next("message"))["message"]["body"] == "one"
+        await client.next("pong")
+        client.asks.put_nowait('{"type": "ping"}')
+        await client.next("pong")
+        assert client.frames.empty()
+        held.close()
+        assert (await client.next("message"))["message"]["body"] == "two"
 
 
 async def test_slow_stream_polls_are_logged_with_counts_and_times_only(monkeypatch, caplog):

@@ -131,6 +131,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   their own, and a log line tells when stream polls wait too long. Switching a
   repository on or off waits for running saves without holding up new ones. See
   `docs/agent-network.md`.
+- **One stream that finds the database busy no longer delays the others.** Some
+  statements of a workstation poll, and the lease check between two agent
+  messages, tried a refused lock again for up to 15 seconds while other open
+  streams waited. They now give up at once and are repeated a second later.
 - **Long transcripts import faster.** Each passage read the whole transcript
   back from the database twice to check its quote. The check now uses the text
   the import has just stored.
