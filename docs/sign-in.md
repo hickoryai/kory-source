@@ -86,6 +86,7 @@ of its own.
 | `AUTH_PROVIDER` | `iap` |
 | `AUTH_IAP_AUDIENCE` | The IAP JWT audience, such as `/projects/123456789/global/backendServices/987654321` |
 | `AUTH_ADMIN_EMAILS` | Optional comma-separated addresses that receive dashboard admin access |
+| `AUTH_IAP_EXTRA_AUDIENCES` | Optional comma-separated further audiences to accept (see below) |
 
 IAP's access policy decides who reaches the dashboard. Grant access there, to
 Google accounts or groups. `AUTH_IAP_ALLOWED_DOMAINS` is not supported: if it
@@ -98,9 +99,37 @@ Engine it is `/projects/PROJECT_NUMBER/apps/PROJECT_ID`. Use the value Google
 Cloud shows for your resource. A missing or malformed audience makes sign-in
 unavailable.
 
+### Accepting assertions from another IAP resource
+
+A proxy that sits behind its own IAP resource can forward the assertion it
+received, so that people do not sign in twice. That assertion carries the
+proxy's audience. List each such audience in `AUTH_IAP_EXTRA_AUDIENCES`,
+separated by commas:
+
+```
+AUTH_IAP_EXTRA_AUDIENCES=/projects/123456789/global/backendServices/111,/projects/123456789/global/backendServices/222
+```
+
+`AUTH_IAP_AUDIENCE` is still required and still accepted. Unset or empty, only
+it is accepted. One malformed entry makes sign-in unavailable. Restart Kory
+Source after changing the list.
+
+Listing an audience has a cost. Weigh it before you add one:
+
+- The proxy, or anyone who controls the machine it runs on, can replay a
+  person's assertion to Kory Source until it expires. IAP assertions last about
+  10 minutes, and Kory Source allows 30 seconds of clock difference. A replay
+  can do anything that person can, including admin actions.
+- For a listed audience, the access policy of that resource decides who reaches
+  the dashboard, not the access policy of Kory Source's own resource.
+
+The proxy must reach Kory Source without passing through a Google Cloud load
+balancer. The load balancer removes an `x-goog-iap-jwt-assertion` header that a
+client sends.
+
 On every dashboard API request Kory Source verifies the
 `x-goog-iap-jwt-assertion` header: an ES256 signature from Google's IAP keys,
-the issuer `https://cloud.google.com/iap`, the exact configured audience, the
+the issuer `https://cloud.google.com/iap`, an exact configured audience, the
 issue and expiry times (allowing 30 seconds of clock difference), a Google
 account subject and an email. Kory Source
 fetches the IAP keys in the background and refreshes them when Google's
