@@ -15,6 +15,7 @@ State holds hashes, job ids, verdicts and decision ids, never plan or ticket tex
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -68,6 +69,14 @@ _CURL_LONG = re.compile(
     r"oauth2-bearer|proxy-user|proxy-header|aws-sigv4|capath|cert-type|key-type|pass|ciphers|"
     r"interface|limit-rate|max-redirs|max-filesize|netrc-file|output-dir|dump-header|range|"
     r"etag-save|etag-compare|trace|trace-ascii|stderr|connect-to|noproxy|proto|variable)"
+)
+# The only lines a config file may hold. After a dash, "=" and ":" are part of the option.
+_NAMES = (
+    r"header|user|user-agent|oauth2-bearer|cookie|cacert|cert|key|netrc|netrc-file|insecure|"
+    r"silent|show-error|fail|location|compressed|max-time|connect-timeout|retry|retry-delay"
+)
+_CURL_HARMLESS = re.compile(
+    rf"(?:(?:{_NAMES})(?=[\s=:]|$)|(?:--(?:{_NAMES})|-[HuAbEksSfLm])(?=\s|$))"
 )
 _TICKET_WORDS = ("createEpic", "title", "body", "description", "children", "epic")
 
@@ -271,7 +280,9 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             or verdict == "clean"
             and (before.get("verdict") != "failed" or before.get("job") != job)
             # A new check takes the place of an older clean one before it has finished.
+            # A call that returned no job says nothing about the text.
             or tool == "check_text_decisions"
+            and job
             and before.get("verdict") == "clean"
             and before.get("job") != job
         ):
@@ -558,7 +569,15 @@ def _sent(run: Run, name: str, value: str) -> str:
 
 def _several(run: Run) -> bool:
     """Whether one ``curl`` makes separate requests: ``--next``, or ``-:`` for short."""
-    return any(re.fullmatch(r"--next|-\w*:", word) for word in run.words)
+    for word in run.words:
+        if word == "--next":
+            return True
+        if re.match(r"-[^-]", word):
+            # The rest of a word is the value of the first option that takes one.
+            flags = itertools.takewhile(lambda letter: letter not in _CURL_VALUES, word[1:])
+            if ":" in flags:
+                return True
+    return False
 
 
 def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[tuple[str, str]]:
@@ -586,13 +605,13 @@ def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[tuple[s
 
 
 def _config_sends(run: Run, path: str) -> bool:
-    """Whether a config file of ``curl`` adds a request, a body or another config file."""
+    """Whether a config file of ``curl`` has any option that is not known to be harmless."""
     try:
         text = run.file(path)
     except Unreadable as exc:
         raise Unreadable(f"its config file can add a request, and {exc}") from None
-    adds = r"^\s*(?:-*(?:url|next|json|data|expand|config)|-\w*[K:])|https?://"
-    return bool(re.search(adds, text, re.M))
+    lines = [line.strip() for line in text.split("\n")]
+    return not all(_CURL_HARMLESS.match(line) for line in lines if line and line[0] != "#")
 
 
 def _curl(run: Run) -> list[tuple[str, str]]:

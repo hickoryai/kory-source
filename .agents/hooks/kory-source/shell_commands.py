@@ -393,7 +393,8 @@ class _Folders:
         folder = self.known[command.group][0]
         name, plain = os.path.basename(words[0]), _plain(words[1:])
         to = "".join(plain[:1])
-        if name == "popd" or name == "pushd" and (not to or to[0] == "+" or "-n" in words):
+        dashed = any(w[:1] == "-" for w in words[1:])
+        if name == "popd" or to == "-" or name == "pushd" and (dashed or to[:1] in ("", "+")):
             to = UNKNOWN  # The shell's own list of folders decides.
         # The shell refuses two folders or an unknown option, and stays where it is.
         flags = words[1 : words.index("--") if "--" in words else None]

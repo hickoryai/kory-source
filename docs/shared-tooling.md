@@ -207,8 +207,9 @@ A `curl` whose URL only the shell knows, such as `"$URL"`, is read by its body. 
 body that looks like a ticket needs a clean check. A body that cannot be read is
 refused, so write the URL out. Any other body goes on.
 
-A `curl` config file (`-K`) may hold only options such as headers. One that adds a
-request or names another config file is refused, and so is one the hook cannot read.
+A `curl` config file (`-K`) may hold only options known to be harmless, such as
+headers, sign-in, certificates and time limits. One with any other option is refused,
+and so is one the hook cannot read.
 Write that file in an earlier command and name it by its path.
 
 **Errors.** If this hook breaks or takes too long, it refuses the offer or filing it

@@ -264,6 +264,8 @@ def test_a_check_call_with_no_job_leaves_an_earlier_clean_check(reader):
     tool = reader._server_tool("check_text_decisions", {"text": PLAN, "session": "s"})
     reader._finish(tool, {"error": "unavailable"})
     assert reader.denied(reader.offer()) is None
+    reader._finish(tool, {"state": "failed", "decision_check": None})
+    assert reader.denied(reader.offer()) is None
 
 
 def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
@@ -722,6 +724,8 @@ def test_each_request_is_read_with_its_own_url_and_folder(claude, command):
         "pushd checked; popd; {send}",
         "cd checked checked; {send}",
         "cd -Z checked; {send}",
+        "cd checked; cd -- -; {send}",
+        "pushd -P checked; {send}",
         "pushd checked; pushd; {send}",
         "pushd checked; pushd +1; {send}",
         "cd checked && {{ true; true; }} & {send}",
@@ -731,6 +735,11 @@ def test_each_request_is_read_with_its_own_url_and_folder(claude, command):
         'curl http://h/a -d x --next "$URL" -d \'' + INLINE + "'",
         'curl http://h/a -d x -: "$URL" -d \'' + INLINE + "'",
         'curl http://h/a -d x -s: "$URL" -d \'' + INLINE + "'",
+        'curl http://h/a -d x -#: "$URL" -d \'' + INLINE + "'",
+        'curl http://h/a -d x -s:v "$URL" -d \'' + INLINE + "'",
+        "curl http://h/a -K target.cfg -d @request.json",
+        "curl http://h/a -K short.cfg",
+        "curl http://h/a -K - < auth.cfg",
         "curl http://h/a -K send.cfg",
         "curl http://h/a -K more.cfg",
         "curl http://h/a -K none.cfg",
@@ -741,6 +750,8 @@ def test_each_request_is_read_with_its_own_url_and_folder(claude, command):
 def test_a_folder_or_request_that_is_not_certain_is_refused(claude, moves):
     (claude.root / "request.json").write_text(INLINE)
     (claude.root / "send.cfg").write_text("next\nurl = http://h/api/agent/tickets\n")
+    (claude.root / "target.cfg").write_text('request-target = "/api/agent/tickets"\n')
+    (claude.root / "short.cfg").write_text("-s:\nurl = http://h/api/agent/tickets\n")
     (claude.root / "more.cfg").write_text('config = "send.cfg"\n')
     (claude.root / "auth.cfg").write_text('header = "X-Key: 1"\n')
     (claude.root / "checked").mkdir()
@@ -755,7 +766,15 @@ def test_a_folder_or_request_that_is_not_certain_is_refused(claude, moves):
 
 
 def test_a_curl_config_that_adds_no_request_goes_on(claude):
-    (claude.root / "auth.cfg").write_text('header = "X-Key: 1"\n')
+    lines = (
+        "# a note",
+        'header = "X-Key: 1"',
+        "",
+        "silent",
+        "max-time: 5",
+        '-H "X-Url: https://h/b"',
+    )
+    (claude.root / "auth.cfg").write_text("\n".join(lines))
     assert claude.denied(claude.shell("curl http://h/a -K auth.cfg -d x")) is None
 
 
