@@ -81,6 +81,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so and names the id to read first. Each `put_decision` also writes one
   `decision_save` JSON line with the time of every step. See
   `docs/decision-save-limits.md`.
+- **Decision reads no longer load source text they do not use.** To decide whose
+  words it may show, a decision search or read by id loaded the full stored text
+  of every source it cites, which can be megabytes. It now loads that text only
+  for a person's approving message. Answers and privacy rules are unchanged.
 - **The judge of a ticket or plan check reads exact wording and can always
   rule.** `check_text_decisions` used to hide some decisions from its judge,
   give it 60 seconds between answers, and end on one malformed answer or a large
