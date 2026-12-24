@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, StrictInt
 
-from mira.registry import workstation_pool
+from mira.registry import worker_pool, workstation_pool
 from mira.registry.agent_network import MAX_BODY, MODES, get_network
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.workstations import StartRefused
@@ -59,6 +59,11 @@ class OrganizationBody(BaseModel):
 
 class ReserveBody(BaseModel):
     percent: StrictInt
+
+
+class GitHubLoginBody(BaseModel):
+    # Empty clears it.
+    github_login: str = Field(max_length=101)
 
 
 class TicketExecutionBody(BaseModel):
@@ -239,6 +244,33 @@ def send_message(session_id: str, body: SendBody, request: Request) -> dict:
 @router.get("/agents/{session_id}/messages")
 def sent_messages(session_id: str, request: Request) -> list[dict]:
     return _call(get_network().sent_to, _actor(request), session_id)
+
+
+@router.get("/github-logins")
+def github_logins(request: Request) -> dict:
+    """The GitHub login saved for each dashboard account. Administrators only."""
+    if not _user(request).is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return {"logins": worker_pool.github_logins(get_network().workstations)}
+
+
+@router.put("/github-logins/{person}")
+def set_github_login(person: str, body: GitHubLoginBody, request: Request) -> dict:
+    """Save or clear one account's GitHub login. Administrators only.
+
+    It keeps a pull request's review off its author's own workstation, so its
+    owner cannot set it.
+    """
+    user = _user(request)
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return _call(
+        worker_pool.set_github_login,
+        get_network().workstations,
+        person,
+        body.github_login,
+        by=user.username,
+    )
 
 
 def _members() -> list[str]:

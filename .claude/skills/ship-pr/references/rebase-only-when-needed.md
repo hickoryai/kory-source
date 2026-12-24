@@ -12,8 +12,9 @@ conflict by itself.
 - Run `git fetch origin && git rebase origin/main` as its own command, then push. A
   push hook checks the branch before a combined command would run the rebase.
 - Never push to a green, reviewed PR just to make it current.
-- Batch review fixes into one push. Each push starts a new Kory review of the new
-  sha. The same sha does not start another.
+- Batch review fixes into one push. A push, also a rebase, makes a new sha that needs
+  its own Kory review. Request it ([Re-review](kory-source-gate.md#re-review)). Never
+  push to get a review: the same sha can be reviewed again on request.
 - A known flake gets `gh run rerun <run-id> --failed`. It keeps the sha and the
   review. Rerun at most twice.
 
@@ -37,4 +38,4 @@ git log --oneline "$OLD_BASE..origin/main" -- <the paths your PR touches>
 ```
 
 This covers the patch, not the merged result. It does not replace the review of the
-new sha. Start the ship waiter again.
+new sha. Request that review, then start the ship waiter again.

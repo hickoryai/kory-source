@@ -294,6 +294,8 @@ NO_DECISION_TEXT = {
     ("PUT", "/api/registry/agent-settings/organization"),
     ("GET", "/api/registry/workstations/{workstation_id}/pool"),
     ("PUT", "/api/registry/workstations/{workstation_id}/reserve"),
+    ("GET", "/api/registry/github-logins"),
+    ("PUT", "/api/registry/github-logins/{person}"),
     ("POST", "/api/registry/workstations/{workstation_id}/starts"),
     ("POST", "/api/registry/workstations/{workstation_id}/starts/dismiss-missing"),
     ("GET", "/api/registry/workstation-starts/{request_id}"),

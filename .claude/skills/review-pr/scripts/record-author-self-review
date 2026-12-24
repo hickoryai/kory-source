@@ -20,6 +20,7 @@ MARKER = "\U0001f916 **Author self-review**"
 SECTION = re.compile(
     r"^" + re.escape(MARKER) + r"[ \t]*\n.*?\n---\nModels?:[^\n]*", re.DOTALL | re.MULTILINE
 )
+MARKER_LINE = re.compile(r"^" + re.escape(MARKER) + r"[ \t]*$", re.MULTILINE)
 HEAD = re.compile(r"^Head `([0-9a-f]{40})`$", re.MULTILINE)
 ROLE = re.compile(r"^Role: self-review$", re.MULTILINE)
 BLOCKER = "\U0001f6d1"
@@ -34,7 +35,8 @@ def git(*args: str) -> str:
 
 def record(text: str) -> str:
     sections = SECTION.findall(text)
-    if len(sections) != 1:
+    # An unfinished section runs into the next one and matches as one section.
+    if len(sections) != 1 or len(MARKER_LINE.findall(text)) != 1:
         raise ValueError(f"Expected one section from `{MARKER}` to the model line.")
     section = sections[0].strip()
     if not ROLE.search(section):

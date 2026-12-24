@@ -88,6 +88,13 @@ Upgrade the service before the workers. An older service rejects the new poll
 fields with a 422, so a newer worker gets no work from it. An older worker
 works with a newer service and has no limit.
 
+## Which machine runs a review
+
+A review goes to the machine whose coding accounts have the most room, and its
+later calls stay there. Engineers' own workstations can take reviews with their
+own identity. See [Worker pool](worker-pool.md) for the rules, the polling
+contract and how a review is handed back.
+
 ## Diagnosing a skipped automatic review
 
 A skip with code `final_review_posted` is not a failure. The commit earned a

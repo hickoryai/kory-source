@@ -80,20 +80,21 @@ Each round:
    git show origin/<branch>:<path> | grep -n "<the guard the finding says is missing>"
    ```
 
-4. **Push the batch once**, after step 2 records the commit. The push is the re-review. Do
-   not @-mention Kory and do not ask for another reviewer.
+4. **Push the batch once**, after step 2 records the commit. Never push to get a review.
 5. **Post one PR-level summary** that starts with `🤖`. Do not reply inline. A kept
-   deviation names the finding, the code and the reason.
+   deviation names the finding, the code and the reason. Then request the re-review with
+   Kory Source's `request_review` MCP tool or a separate PR comment that says only
+   `@kory-source re-review`. Do not ask for another reviewer.
 6. **Wait with `<ship-pr>/scripts/wait-for-pr-feedback.sh <n>`** in the background. How to
    start it and what each verdict means: [Waiting on a PR](../ship-pr/references/ci-wait.md).
-   `waiting-for-kory` means keep waiting and say so.
+   `waiting-for-kory` means request the review, keep waiting and say so.
 
 ## 5. Mark ready, then CI and the bar again
 
 1. `gh pr ready <n>` when the draft is clean. It can start another CI run on the same sha.
    Check that the run registered before you trust a green read.
 2. Wait again. On a required CI failure or a finding, fix and push. The PR stays ready.
-3. After every push the new head needs its own gate review.
+3. After every push the new head needs its own gate review. Request it.
 
 Order and edge cases: [Draft-first loop](references/draft-first-loop.md).
 
@@ -111,7 +112,8 @@ When the PR is ready, required CI is green and the gate holds on the head:
 
 - A finding asks for a design or behavior change, or conflicts with the ticket.
 - The same Blocker or Warning comes back for a third round.
-- The gate review is absent 30 minutes after the head commit. Say so and keep waiting.
+- The gate review is absent 30 minutes after the head commit. Request it, say
+  so and keep waiting.
 
 ## Do not
 

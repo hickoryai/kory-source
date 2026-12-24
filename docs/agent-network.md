@@ -323,6 +323,7 @@ These need a dashboard session. The caller is the signed-in person.
 | `POST /api/registry/workstations/{id}/starts` | Ask a workstation to start a session: `{repository, message, request_id}`. Owner or administrator only. |
 | `POST /api/registry/workstations/{id}/starts/dismiss-missing` | Resolve a missing start with `{request_id}`. Returns the signed-in requester’s existing start or records the unused key as expired. |
 | `GET /api/registry/workstations/{id}/pool`, `PUT /api/registry/workstations/{id}/reserve` | A workstation's account headroom and personal reserve. Owner or administrator only. See [Worker pool headroom](worker-pool-headroom.md). |
+| `GET /api/registry/github-logins`, `PUT /api/registry/github-logins/{account}` | The GitHub login of each dashboard account. Administrator only. See [Worker pool](worker-pool.md#saving-github-logins). |
 | `GET /api/registry/workstation-starts/{id}` | One start request, for its requester or an administrator. Use `client:{request_id}` in place of the server ID to recover a lost POST reply using the signed-in requester’s own key. |
 | `GET /api/registry/agents/{id}` | One session, with the caller's messages to it and their status. |
 | `POST /api/registry/agents/{id}/messages` | Send as the signed-in person: `{body, mode, message_id?}`. |
