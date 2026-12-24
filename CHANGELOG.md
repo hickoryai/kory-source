@@ -134,6 +134,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Long transcripts import faster.** Each passage read the whole transcript
   back from the database twice to check its quote. The check now uses the text
   the import has just stored.
+- **A decision search no longer reacts to words the reader may not see.** A
+  person's words that a bot's record quotes or copies could move another
+  reader's results, add one, or make a page claim there were more. Results,
+  order, counts and paging now depend only on what that reader may read, in the
+  MCP searches and on the Decisions page. Searches take somewhat longer for
+  about a minute after a restart, while the server prepares what each decision
+  shows. A review's own searches keep their matches and order. See `docs/decision-search.md`.
 - **Questions about decision history read in batches.** `ask_source_question` and
   `explain_pr_decisions` read each linked decision, its links, its quotes and its
   attributions with queries of their own, so a question about 40 decisions made

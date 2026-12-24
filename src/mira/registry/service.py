@@ -24,7 +24,7 @@ import re
 import secrets
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -37,6 +37,7 @@ from typing import Any, TypeVar
 from mira.exceptions import LLMError
 from mira.registry import access as _access
 from mira.registry import decision_evidence, jev, jev_records, plain_text
+from mira.registry import readable_words as _readable_words
 from mira.registry import recheck_state as _recheck_state
 from mira.registry import search_rank as _search_rank
 from mira.registry import search_words as _search_words
@@ -215,6 +216,25 @@ def _search_words_readable(viewer: _wording.Viewer | None) -> tuple[str, list[st
         f"OR (wording_source = 'hand_typed' AND {typist}))",
         mine,
     )
+
+
+def _scanned_text(row: Sequence[Any], mine: set[str] | None) -> tuple[str, str]:
+    """A scanned row's titles, and all its text: the same text ``_search_where`` matches."""
+    title, summary, body, plain_title, plain_summary, source, typist = row[4:11]
+    if not (
+        mine is None
+        or source in ("bot_steering", "prompt_answer")
+        or (source == "hand_typed" and typist in mine)
+    ):
+        title = summary = body = ""
+    titles = f"{title} {plain_title or ''}"
+    return titles, f"{titles} {summary} {body} {plain_summary or ''}"
+
+
+def _held(terms: Iterable[str], text: str) -> int:
+    """How many stems ``text`` holds, anywhere in a word: as ``_search_where`` counts them."""
+    lowered = text.lower()
+    return sum(term in lowered for term in terms)
 
 
 async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
@@ -5219,6 +5239,7 @@ class Registry:
         who: str | None = None,
         offset: int = 0,
         viewer: _wording.Viewer | None = None,
+        for_judge: bool = False,
     ) -> list[dict]:
         """Return the matching registry items."""
         items, _ = self.search_page(
@@ -5236,6 +5257,7 @@ class Registry:
             access=access,
             match=match,
             viewer=viewer,
+            for_judge=for_judge,
         )
         return items
 
@@ -5258,6 +5280,7 @@ class Registry:
         access: AccessContext | None = None,
         match: str = "all",
         viewer: _wording.Viewer | None = None,
+        for_judge: bool = False,
     ) -> tuple[list[dict], bool]:
         """Return matching registry items and whether more matches exist.
 
@@ -5274,6 +5297,10 @@ class Registry:
         With a ``viewer`` the query matches only the text that reader may
         read (``wording``): a person's hand-typed wording matches only for
         that person, so a search never confirms someone else's exact words.
+        Hidden words change neither the matches nor their order.
+
+        ``for_judge`` is for a review's decision judge: the order still counts
+        every word. The caller hides the words before anyone reads them.
         """
         built = self._search_where(
             query,
@@ -5299,7 +5326,9 @@ class Registry:
             # Which rows still match once hidden words are gone is known only
             # after presenting them, so the page is cut from the filtered set.
             rows = self._select(f"{where} {order}", [*params, *order_params], kind=table_kind)
-            kept = self._readable_matches(rows, query, match, viewer, table_kind)
+            kept = self._readable_matches(
+                rows, query, match, viewer, table_kind, for_judge=for_judge
+            )
             if limit is None:
                 return kept[skip:], False
             limit_n = max(1, int(limit))
@@ -5383,6 +5412,12 @@ class Registry:
                 )
         terms = _search_rank.query_terms(query) if query.split() else []
         query = " ".join(terms)
+        # No viewer means every word may be read, so there is nothing to recount.
+        readable = (
+            _readable_words.Reader(self.db, viewer)
+            if terms and ranked is None and viewer is not None
+            else None
+        )
         with self.db.transaction(snapshot=True):
             scope: dict[str, Any] = {
                 "kind": "decision",
@@ -5411,10 +5446,10 @@ class Registry:
                     # Rows are still loaded through the scope below.
                     candidates = list(ranked)
                 elif indexed:
-                    candidates = self._indexed_ranked_ids(terms, where, params, viewer)
+                    candidates = self._indexed_ranked_ids(terms, where, params, viewer, readable)
                 elif terms:
                     candidates = self._ranked_ids(
-                        terms, where, [*params, *order_params], order, scope, viewer
+                        terms, where, params, (order, order_params), scope, viewer, readable
                     )
                 else:
                     candidates = [
@@ -5469,69 +5504,39 @@ class Registry:
             # Alternate with the word matches. The best word match stays first.
             mixed = [oid for pair in zip_longest(candidates, promoted) for oid in pair if oid]
             candidates = list(dict.fromkeys(mixed))
-        if keep_rulings and len(candidates) > limit:
+        if keep_rulings:
+            from mira.registry.question_judgments import COUNTED
             from mira.registry.question_judgments import keep_rulings as fair
 
-            candidates = fair(candidates, word_ids, self._people_among(candidates), limit)
+            if len(candidates) > limit:
+                candidates = fair(candidates, word_ids, self._people_among(candidates), limit)
         view = hashlib.sha256(json.dumps(candidates).encode()).hexdigest()
         if expected_view is not None and expected_view != view:
             raise RegistryError("decision search results changed; restart without a cursor")
         if offset and offset >= len(candidates):
             raise RegistryError("invalid decision search cursor")
 
-        # Read and redact only the needed batches after the rank snapshot.
-        # Reapply visibility and the other filters in case a row changed
-        # between ranking and loading it.
-        redact = bool(query)
-        batch_size = 200
-        end = min(len(candidates), offset + (2 * batch_size if redact else limit))
-        records: list[dict] = []
+        # Every ranked match is in words the reader may read, so a page is read
+        # without checking again. Reapply visibility and the other filters in
+        # case a row changed between ranking and loading it.
+        end = min(len(candidates), offset + limit)
         next_offset = end if end < len(candidates) else None
-
-        def load(ids: list[str]) -> list[dict]:
-            marks = ", ".join("?" for _ in ids)
-            by_id = {
+        # Counted from the same ranking, so words the viewer may not read never
+        # move the total.
+        self.search_total = min(len(candidates) - offset, COUNTED) if keep_rulings else 0
+        ids = candidates[offset:end]
+        marks = ", ".join("?" for _ in ids)
+        by_id = (
+            {
                 row["id"]: row
                 for row in self._select(
                     f"({where}) AND id IN ({marks})", [*params, *ids], kind="decision"
                 )
             }
-            rows = [by_id[object_id] for object_id in ids if object_id in by_id]
-            if redact and not promoted:
-                rows = self._readable_matches(rows, query, "any", viewer, "decision")
-            elif redact:
-                lexical = [r for r in rows if r["id"] not in promoted]
-                readable = self._readable_matches(lexical, query, "any", viewer, "decision")
-                allowed = set(promoted).union(r["id"] for r in readable)
-                rows = [r for r in rows if r["id"] in allowed]
-            return rows
-
-        checked = offset
-        self.search_total = 0
-        # Hiding a person's words is the slow part of a page, and most matches
-        # are readable, so the first batch is only a little over one page.
-        start, size = offset, min(batch_size, 2 * limit + 10)
-        while start < end:
-            ids = candidates[start : min(end, start + size)]
-            rows = load(ids)
-            checked = start + len(ids)
-            self.search_total += len(rows)
-            if len(records) + len(rows) > limit:
-                remaining = limit - len(records)
-                next_offset = start + ids.index(rows[remaining]["id"])
-                records.extend(rows[:remaining])
-                break
-            records.extend(rows)
-            start, size = start + len(ids), batch_size
-        if keep_rulings:
-            from mira.registry.question_judgments import COUNTED
-
-            # A match only on words the viewer may not read is never counted, and
-            # neither ends the count nor shows in it.
-            while self.search_total < COUNTED and checked < len(candidates):
-                self.search_total += len(load(candidates[checked : checked + batch_size]))
-                checked += batch_size
-            self.search_total = min(self.search_total, COUNTED)
+            if ids
+            else {}
+        )
+        records = [by_id[object_id] for object_id in ids if object_id in by_id]
         has_more = next_offset is not None
         if grouped:
             return (
@@ -5572,6 +5577,7 @@ class Registry:
         where: str,
         params: list,
         viewer: _wording.Viewer | None,
+        reader: _readable_words.Reader | None,
     ) -> list[str]:
         """Candidate ids in relevance order, matched in the word index.
 
@@ -5596,6 +5602,7 @@ class Registry:
             stale=stale,
             total=total,
             hidden=hidden,
+            recount=reader.recount if reader else None,
         )
         timer.mark("candidates")
         rows = [
@@ -5619,38 +5626,52 @@ class Registry:
         terms: list[str],
         where: str,
         params: list,
-        order: str,
+        order: tuple[str, list],
         scope: dict,
         viewer: _wording.Viewer | None,
+        reader: _readable_words.Reader | None,
     ) -> list[str]:
         """Candidate ids in relevance order, read from the text this viewer may read."""
-        rows = self.db.execute(
-            "SELECT id, title, summary, body, plain_title, plain_summary, wording_source, "
-            "typed_by, author_kind, authority_tier, confidence, created_at "
-            f"FROM registry_decisions WHERE {where} {order} LIMIT ?",  # noqa: S608
-            [*params, _search_rank.CANDIDATE_CAP],
-        )
+        by_hits, hit_params = order
         mine = set(viewer.identities) if viewer is not None else None
-        candidates = []
-        for row in rows:
-            (rid, title, summary, body, p_title, p_summary, source, typist, a_kind, tier) = row[:10]
-            # The same text the SQL statement in ``_search_where`` matches.
-            readable = (
-                mine is None
-                or source in ("bot_steering", "prompt_answer")
-                or (source == "hand_typed" and typist in mine)
+
+        def top(limit: int) -> tuple[list, bool]:
+            # The SQL order counts the stems each record holds, hidden or not.
+            rows = self.db.execute(
+                "SELECT id, 0, confidence, created_at, title, summary, body, plain_title, "
+                "plain_summary, wording_source, typed_by, author_kind, authority_tier "
+                f"FROM registry_decisions WHERE {where} {by_hits} LIMIT ?",  # noqa: S608
+                [*params, *hit_params, limit],
             )
-            full = f"{title} {summary} {body}" if readable else ""
-            candidates.append(
-                _search_rank.Candidate(
-                    id=rid,
-                    title=f"{title if readable else ''} {p_title or ''}",
-                    text=f"{full} {p_title or ''} {p_summary or ''}",
-                    person=a_kind == "human" and tier == "explicit_human",
-                    confidence=float(row[10] or 0),
-                    created_at=float(row[11] or 0),
-                )
-            )
+            found = [(row[0], _held(terms, _scanned_text(row, mine)[1]), *row[2:]) for row in rows]
+            return found, len(rows) == limit
+
+        def read(rows: Sequence[Sequence[Any]]) -> list[dict]:
+            shown = reader.words([row[0] for row in rows]) if reader else {}
+            found = []
+            for row in rows:
+                title, text = shown.get(row[0]) or _scanned_text(row, mine)
+                hits = _held(terms, text)
+                if hits:
+                    found.append(
+                        {
+                            "id": row[0],
+                            "hits": hits,
+                            "title": title,
+                            "text": text,
+                            "person": row[11] == "human" and row[12] == "explicit_human",
+                            "confidence": float(row[2] or 0),
+                            "created_at": float(row[3] or 0),
+                        }
+                    )
+            return found
+
+        # With nothing hidden the first counts are true, so no more than the cap are needed.
+        cap = _search_rank.CANDIDATE_CAP
+        best = _search_words.best_matches(top, read, cap, cap if reader is None else None)
+        candidates = [
+            _search_rank.Candidate(**{k: v for k, v in row.items() if k != "hits"}) for row in best
+        ]
         everything = self._search_where("", **scope)
         total = len(candidates)
         if everything is not None:
@@ -5673,11 +5694,15 @@ class Registry:
         match: str,
         viewer: _wording.Viewer | None,
         table_kind: str,
+        *,
+        for_judge: bool = False,
     ) -> list[dict]:
         """Drop matches found only in words the viewer may not read (a bot's quote of a person).
 
         A placeholder and the hidden marker are not the record's text: matching
-        their words would confirm that a hidden text holds them.
+        their words would confirm that a hidden text holds them. The rest are
+        ordered by the words the viewer may read. ``for_judge``: see
+        ``search_page``.
         """
         words = list(dict.fromkeys(query.lower().split()))
         if viewer is None or table_kind != "decision" or not words or not rows:
@@ -5694,8 +5719,11 @@ class Registry:
             text = text.replace(_wording.HIDDEN, " ").lower()
             hits = [w in text for w in words]
             if all(hits) if match == "all" else any(hits):
-                kept.append(row)
-        return kept
+                kept.append((sum(hits), row))
+        if match == "any" and not for_judge:
+            # ``_search_where`` ordered them by every word, hidden ones too.
+            kept.sort(key=lambda m: (-m[0], -m[1]["confidence"], -m[1]["created_at"], m[1]["id"]))
+        return [row for _, row in kept]
 
     def search_count(
         self,

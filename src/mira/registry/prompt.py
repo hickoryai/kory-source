@@ -127,6 +127,7 @@ def search_approved(registry: Any, repo: str, args: dict) -> str:
         statuses=("recorded",),
         access=REVIEW_ACCESS,
         viewer=NOBODY,
+        for_judge=True,
     )
     hits = public_records(registry.db, [h for h in hits if h["kind"] == "decision"])
     if not hits:

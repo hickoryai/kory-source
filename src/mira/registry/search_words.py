@@ -33,9 +33,13 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from heapq import nsmallest
+from itertools import islice
 from typing import Any
+
+from mira.registry import wording as _wording
+from mira.registry.search_rank import Stems
 
 logger = logging.getLogger(__name__)
 
@@ -57,12 +61,12 @@ EVERYTHING = "1 = 1"
 # Stems that fit the bits of a signed 64-bit integer.
 _MAX_BITS = 62
 # Times the wanted matches read at first, to find that many readable ones, and
-# how many of those are checked at a time.
-_READ_AHEAD = 10
+# the fewest of those to check at a time.
+_READ_AHEAD = 5
 # The same when at most this share of the scope is hidden from the viewer.
 _READ_AHEAD_FEW_HIDDEN = 2
 _FEW_HIDDEN = 0.2
-_CHUNK = 500
+_CHUNK = 50
 # Decisions reindexed per statement batch, and index rows per INSERT.
 _BATCH = 100
 _ROWS_PER_INSERT = 400
@@ -267,6 +271,7 @@ def candidates(
     stale: bool,
     total: int = 0,
     hidden: int = 0,
+    recount: Recount | None = None,
 ) -> list[dict]:
     """The best-matching decisions in scope, with the words that matched.
 
@@ -280,35 +285,106 @@ def candidates(
     back as a dict with ``id``,
     ``words`` (readable words that match a stem), ``title_words`` (those in a
     title), ``person``, ``confidence`` and ``created_at``.
+
+    ``recount`` takes such rows and returns them with only the words the viewer
+    may read, for text in which someone else's words are hidden. The cut to
+    ``cap`` counts what it returns.
     """
     if not terms:
         return []
+
     test = (readable, readable_params)
+    exact = readable == EVERYTHING and recount is None
+    stems = Stems([term[:MAX_WORD] for term in terms])
+    hits: dict[str, int] = {}
     # On the same data MySQL took about twice as long this way and SQLite slightly longer.
     indexed = _indexed_decisions(db) if db.postgres and total > 0 else 0
     wide = indexed > 0 and total * 2 >= indexed
-    ahead = 1 if readable == EVERYTHING else _READ_AHEAD
+    ahead = 1 if exact else _READ_AHEAD
     if wide and hidden <= total * _FEW_HIDDEN:
         ahead = min(ahead, _READ_AHEAD_FEW_HIDDEN)
-    limit = ahead * cap
+    first = ahead * cap
     # The wide read counts every indexed decision, so allow for those the scope drops.
-    inner = max(limit, -(-limit * indexed // total)) if wide else limit
-    top, found = _best_matches(
-        db, terms, test, (where, params, stale), cap, wide=wide, limit=limit, inner=inner
-    )
-    hits = {row[0]: row[1] for row in top}
-    found.update(_details(db, [i for i in hits if i not in found], terms, test))
-    for object_id, count in hits.items():
-        found[object_id]["hits"] = count
+    inner = max(first, -(-first * indexed // total)) if wide else first
+
+    def read(rows: Sequence[Sequence[Any]]) -> list[dict]:
+        found = list(_details(db, [r[0] for r in rows], terms, test).values())
+        if exact:
+            return [{**f, "hits": hits[f["id"]]} for f in found]
+        return recounted(found, stems, recount)
+
+    def top(limit: int) -> tuple[list[tuple], bool]:
+        # Only the first read is wide. If the scope or hidden words took too many
+        # of the best, the next one reads every match.
+        rows, more = _top_matches(
+            db,
+            terms,
+            test,
+            (where, params, stale),
+            limit,
+            wide=wide and limit == first,
+            inner=inner,
+        )
+        hits.update((r[0], r[1]) for r in rows)
+        return rows, more
+
+    best = best_matches(top, read, cap, first)
     # The index and the current text are disjoint and read in the same snapshot.
     # Apply the candidate cap across both so stale postings cannot crowd out
     # stronger current matches or influence the final rank.
-    dirty = _unindexed_matches(db, terms, where, params, readable, readable_params) if stale else ()
-    return nsmallest(
-        cap,
-        (*(found[i] for i in hits), *nsmallest(cap, dirty, key=_candidate_order)),
-        key=_candidate_order,
+    dirty = (
+        _unindexed_matches(db, terms, where, params, readable, readable_params)
+        if stale
+        else iter(())
     )
+    while batch := list(islice(dirty, cap)):
+        best = nsmallest(cap, (*best, *recounted(batch, stems, recount)), key=_candidate_order)
+    return best
+
+
+Recount = Callable[[list[dict]], list[dict]]
+
+
+def recounted(rows: list[dict], stems: Stems, recount: Recount | None) -> list[dict]:
+    """``rows`` with only readable words, and how many stems those match. Drops the rest."""
+    out = []
+    for row in recount(rows) if recount else rows:
+        hits = stems.held(row["words"]).bit_count()
+        if hits:
+            out.append({**row, "hits": hits})
+    return out
+
+
+def best_matches(
+    top: Callable[[int], tuple[Sequence[Sequence[Any]], bool]],
+    read: Callable[[Sequence[Sequence[Any]]], list[dict]],
+    cap: int,
+    limit: int | None = None,
+) -> list[dict]:
+    """The best ``cap`` rows, by how many stems match in text the viewer may read.
+
+    ``top(limit)`` returns ``(id, hits, confidence, created_at)`` best first, and
+    whether there may be more after them. Those counts may include hidden words,
+    so they are never too low. ``read`` returns the rows with their true counts.
+    Walk the matches in that order and stop when no later one can still be among
+    the best. ``limit`` is how many to ask for at first, if not a few times ``cap``.
+    """
+    best: list[dict] = []
+    done, limit = 0, limit or _READ_AHEAD * cap
+    while True:
+        rows, more = top(limit)
+        while done < len(rows):
+            following = _match_order(rows[done])
+            settled = sum(_candidate_order(row) <= following for row in best)
+            if settled == cap:
+                return best
+            # At least this many more are needed.
+            chunk = rows[done : done + max(cap - settled, _CHUNK)]
+            done += len(chunk)
+            best = nsmallest(cap, (*best, *read(chunk)), key=_candidate_order)
+        if not more or (len(best) == cap and _candidate_order(best[-1]) <= _match_order(rows[-1])):
+            return best
+        limit *= _READ_AHEAD
 
 
 def _indexed_decisions(db: Any) -> int:
@@ -316,78 +392,19 @@ def _indexed_decisions(db: Any) -> int:
     return int(count)
 
 
-def _best_matches(
-    db: Any,
-    terms: Sequence[str],
-    test: tuple,
-    scope: tuple,
-    cap: int,
-    *,
-    wide: bool,
-    limit: int,
-    inner: int,
-) -> tuple[list[tuple], dict[str, dict]]:
-    """The best ``cap`` matches, and the details read on the way.
-
-    Every index row is in the original or the plain wording, so any match in a
-    readable decision counts, and the word index alone finds it. Reading each
-    row to check would take most of a search: a common word matches most
-    decisions. Counted the same way, a decision with hidden wording gets at
-    least its true count. So walk the matches in that order, count the hidden
-    ones exactly, and stop when no later one can still be among the best.
-
-    ``wide`` says the scope holds most decisions, on Postgres. Then the first read
-    looks up only the decisions that match the most stems, not every match
-    (``_top_matches``, which also explains ``inner``).
-    """
-    ranges = [word_range(term) for term in terms]
-    details: dict[str, dict] = {}
-    best: list[tuple] = []
-    done = 0
-    while True:
-        rows, more = _top_matches(db, terms, test, scope, limit, wide=wide, inner=inner)
-        while done < len(rows):
-            if len(best) == cap and _match_order(best[-1]) <= _match_order(rows[done]):
-                return best, details
-            chunk = rows[done : done + _CHUNK]
-            done += len(chunk)
-            hidden = [row[0] for row in chunk if not row[4]]
-            details.update(_details(db, hidden, terms, test, hidden=True))
-            for row in chunk:
-                count = row[1]
-                if not row[4]:
-                    words = details[row[0]]["words"]
-                    count = sum(any(low <= word <= high for word in words) for low, high in ranges)
-                if count:
-                    best.append((row[0], count, *row[2:]))
-            best = nsmallest(cap, best, key=_match_order)
-        settled = len(best) == cap and _match_order(best[-1]) <= _match_order(rows[-1])
-        if settled or not more:
-            return best, details
-        # The scope or hidden wording took too many of the best: read every match.
-        wide = False
-        limit *= _READ_AHEAD
-
-
-def _details(
-    db: Any, ids: Sequence[str], terms: Sequence[str], test: tuple, *, hidden: bool = False
-) -> dict[str, dict]:
-    """Each decision's tie-break fields and its readable words that match a stem.
-
-    ``hidden`` says the viewer may read only the plain wording of all of them.
-    """
+def _details(db: Any, ids: Sequence[str], terms: Sequence[str], test: tuple) -> dict[str, dict]:
+    """Each decision's tie-break fields and its readable words that match a stem."""
     readable, readable_params = test
     found: dict[str, dict] = {}
     ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in terms)
     range_params = [v for term in terms for v in word_range(term)]
-    plain_only = " AND plain > 0" if hidden else ""
     for start in range(0, len(ids), 500):
-        batch = ids[start : start + 500]
-        marks = _marks(len(batch))
+        batch = list(ids[start : start + 500])
+        listed, bound = _wording._id_list(batch)
         for rid, may_read, a_kind, tier, confidence, created_at in db.execute(
             f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END, author_kind, "  # noqa: S608
-            f"authority_tier, confidence, created_at FROM registry_decisions WHERE id IN ({marks})",
-            [*readable_params, *batch],
+            f"authority_tier, confidence, created_at FROM registry_decisions WHERE id IN ({listed})",
+            [*readable_params, *bound],
         ):
             found[rid] = {
                 "id": rid,
@@ -400,8 +417,8 @@ def _details(
             }
         for object_id, word, original, plain in db.execute(
             f"SELECT object_id, word, original, plain FROM {WORDS} "  # noqa: S608
-            f"WHERE object_id IN ({marks}) AND ({ranges}){plain_only}",
-            [*batch, *range_params],
+            f"WHERE object_id IN ({listed}) AND ({ranges})",
+            [*bound, *range_params],
         ):
             row = found.get(object_id)
             if row is None:
@@ -415,8 +432,8 @@ def _details(
     return found
 
 
-def _match_order(row: tuple) -> tuple:
-    return (-row[1], -row[2], -row[3], row[0])
+def _match_order(row: Sequence[Any]) -> tuple:
+    return (-row[1], -float(row[2] or 0), -float(row[3] or 0), row[0])
 
 
 def _top_matches(
