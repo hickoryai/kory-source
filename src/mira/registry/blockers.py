@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 
 _QUERY_SECONDS = 3.0
 _LIMIT = 3
+# Saves that time out together wait behind the same holder, and the server is
+# then short of sessions: one of them looks at a time.
+_looking = threading.Lock()
 _ADVISORY = re.compile(r"SELECT pg_advisory_xact_lock(_shared)?\((.+)\)$")
 
 # Holders of the one advisory lock the save asked for. ``{modes}`` leaves out the
@@ -42,9 +45,24 @@ def log_later(db: Any, lock_wait: tuple[str, tuple] | None) -> threading.Thread 
     """Write the line on a thread of its own, so the save's answer does not wait."""
     if not db.postgres:
         return None
-    thread = threading.Thread(target=_log, args=(db, lock_wait), name="save-blockers", daemon=True)
-    thread.start()
+    if not _looking.acquire(blocking=False):
+        logger.warning("Save timed out. Blocking session not read: another save is reading it")
+        return None
+    thread = threading.Thread(target=_look, args=(db, lock_wait), name="save-blockers", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:
+        # No thread to be had. The save still answers that it timed out.
+        _looking.release()
+        return None
     return thread
+
+
+def _look(db: Any, lock_wait: tuple[str, tuple] | None) -> None:
+    try:
+        _log(db, lock_wait)
+    finally:
+        _looking.release()
 
 
 def _log(db: Any, lock_wait: tuple[str, tuple] | None) -> None:

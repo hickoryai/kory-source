@@ -582,12 +582,13 @@ class LinearIssueWriter:
         )
         try:
             resp = _answer_within(EDIT_WRITE_SECONDS, send)
-        except TimeoutError:
+        except (httpx.ConnectTimeout, httpx.PoolTimeout):
+            # The request never left.
+            raise LinearError("Linear did not answer in time; nothing was saved") from None
+        except (TimeoutError, httpx.TimeoutException):
             raise LinearError(
                 "Linear did not answer in time; check the ticket there before saving again"
             ) from None
-        except httpx.TimeoutException:
-            raise LinearError("Linear did not answer in time; nothing was saved") from None
         except httpx.TransportError as exc:
             raise LinearError(f"could not reach Linear: {exc}") from None
         if resp.status_code != 200:

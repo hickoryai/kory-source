@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import socket
 import threading
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
@@ -42,9 +43,13 @@ def connect(url: str, *, timeout: int | None = None, connect_timeout: int | None
 
         limit = timeout if timeout is not None else connect_timeout
         kwargs = {} if limit is None else {"connect_timeout": limit}
+        started = time.monotonic()
         conn = psycopg.connect(url, autocommit=True, **kwargs)
         try:
-            _limit_idle_transactions(conn, limit)
+            # One limit covers both. A connection made at its very end still
+            # gets a second for the statement.
+            left = None if limit is None else max(1.0, limit - (time.monotonic() - started))
+            _limit_idle_transactions(conn, left)
         except BaseException:
             conn.close()
             raise

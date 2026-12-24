@@ -192,3 +192,54 @@ def test_a_linear_call_that_would_outlast_the_session_is_given_up(server, short_
     # The transaction was still alive: nothing was ended, and the next write works.
     assert server.reg.get(work["id"])["body"] == work["body"]
     assert _save(server.reg, "next")["title"] == "next"
+
+
+# ── one time limit, one lookup ──────────────────────────────────────────
+
+
+def test_connecting_and_setting_the_limit_share_the_callers_time(monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    given: list[float] = []
+
+    def slow_connect(*args, **kwargs):
+        time.sleep(1.5)
+        return SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr(psycopg, "connect", slow_connect)
+    monkeypatch.setattr(postgres, "_limit_idle_transactions", lambda conn, left: given.append(left))
+    postgres.connect("postgresql://db.invalid/x", connect_timeout=5)
+    postgres.connect("postgresql://db.invalid/x", timeout=1)
+    postgres.connect("postgresql://db.invalid/x")
+    assert 3.0 < given[0] <= 3.5 and given[1] == 1.0 and given[2] is None
+
+
+def test_saves_that_time_out_together_look_for_the_holder_once(monkeypatch, caplog):
+    release = threading.Event()
+    looked: list[int] = []
+
+    def slow_log(db, lock_wait):
+        looked.append(1)
+        release.wait(10)
+
+    monkeypatch.setattr(blockers, "_log", slow_log)
+    db = SimpleNamespace(postgres=True)
+    with caplog.at_level(logging.WARNING):
+        first = blockers.log_later(db, None)
+        assert blockers.log_later(db, None) is None
+    release.set()
+    first.join(10)
+    assert looked == [1]
+    assert "another save is reading it" in caplog.text
+    blockers.log_later(db, None).join(10)
+    assert looked == [1, 1]
+
+
+def test_a_thread_that_cannot_start_leaves_the_save_its_answer(monkeypatch):
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    db = SimpleNamespace(postgres=True)
+    assert blockers.log_later(db, None) is None
+    assert blockers.log_later(db, None) is None
+    assert not blockers._looking.locked()

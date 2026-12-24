@@ -305,10 +305,24 @@ def test_a_linear_failure_stores_nothing(reg, linear_ticket, fault):
     if fault == "refuse":
         assert "Forbidden: the key cannot update issues" in str(err.value)
     else:
-        assert "nothing was saved" in str(err.value)
+        # Linear may have applied a write it did not answer.
+        assert "check the ticket there" in str(err.value)
+        assert "nothing was saved" not in str(err.value)
     assert len(fake.mutations) == 1  # sent once, never retried
     assert reg.get(work["id"])["body"] == work["body"]
     assert reg.work_edits(work["id"]) == []
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectTimeout, httpx.PoolTimeout])
+def test_a_write_that_never_left_says_nothing_was_saved(error):
+    def handler(request):
+        raise error("timed out", request=request)
+
+    writer = lin.LinearIssueWriter(
+        "lin_test_key", http=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    with pytest.raises(lin.LinearError, match="nothing was saved"):
+        writer.update_issue_text("uuid-LIN-1", title="T")
 
 
 def test_text_changed_in_linear_writes_nothing_and_shows_linear_text(reg, linear_ticket):
