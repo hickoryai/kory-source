@@ -85,18 +85,45 @@ _FAILED_SAVE = re.compile(
     re.I,
 )
 
+# Text between a pair of quote marks on one line. A mark inside a word (I've, users') or after
+# a digit (27") opens nothing.
+_QUOTED = re.compile(
+    r"""(?<![\w"“‘'])(?:"(?=\S)[^"\n]*(?<=\S)"|“[^”\n]*”|«[^»\n]*»"""
+    r"""|'(?=\S)(?:[^'\n]|(?<=\w)'(?=\w))*(?<=\S)'|‘(?:[^’\n]|(?<=\w)’(?=\w))*’)(?![\w"”’'])"""
+)
+_MARKS = "\"“”'‘’«»"
+_MASK = {ord(mark): 0xE000 + at for at, mark in enumerate(_MARKS)}
+_UNMASK = {masked: mark for mark, masked in _MASK.items()}
+
+
+def _hide_quoted(text: str) -> str:
+    """``text`` with each quoted phrase as one meaningless word.
+
+    That word is as long as the phrase, so a "not" before the phrase comes no closer to a claim
+    after it. A single quoted word stays: ``I "saved" your rule`` is a claim. Quote marks inside
+    inline code are masked for the search, so they open nothing and the code stays readable.
+    """
+
+    def hide(found: re.Match[str]) -> str:
+        inner = found.group()[1:-1].strip()
+        return "x" * len(found.group()) if re.search(r"\s", inner) else inner
+
+    masked = re.sub(r"`[^`\n]+`", lambda code: code.group().translate(_MASK), text)
+    return _QUOTED.sub(hide, masked).translate(_UNMASK)
+
 
 def claims_saved_rule(reply: str) -> bool:
     """Whether ``reply`` tells the person that a rule or memory was saved.
 
-    Code blocks and quotes are skipped. So is a reply that says the Kory Source
-    save failed, because it is honest about it.
+    Code blocks, block quotes and phrases in quote marks are skipped. Inline code is not.
+    So is a reply that says the Kory Source save failed, because it is honest about it.
     """
     text = re.sub(r"(?ms)^\s*(```|~~~).*?^\s*\1[^\n]*$", "", reply)
     lines = [line for line in text.splitlines() if not line.lstrip().startswith(">")]
-    text = "\n".join(lines).replace("**", "").replace("`", "")
-    if _FAILED_SAVE.search(text):
+    text = "\n".join(lines).replace("**", "")
+    if _FAILED_SAVE.search(text.replace("`", "")):
         return False
+    text = _hide_quoted(text).replace("`", "")
     for sentence in re.split(r"(?<=[.!?;:])\s+|\n+|,\s+(?=but\b)", text):
         for pattern in _CLAIMS:
             found = pattern.search(sentence)

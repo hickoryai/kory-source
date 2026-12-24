@@ -30,6 +30,11 @@ MCP, CODEX = ".mcp.json", ".codex/config.toml"
 AGY = ".agents/plugins/kory-source/mcp_config.json"
 CONNECTIONS = (MCP, CODEX, AGY)
 SAVED_REPLY = "Scored all three. I also saved your rule for future scoring PRs."
+# A real report of the bug the check exists for. It quotes a claim and makes none.
+QUOTED_REPLY = (
+    'The reported bug, replayed: on main, "I\'ve saved your rule for next time." with nothing '
+    "saved ended the turn."
+)
 
 
 def _module(name: str, path: Path):
@@ -1102,6 +1107,16 @@ def test_an_outage_holds_the_turn_only_once(session):
     assert memory.exists()
 
 
+def test_a_quoted_claim_is_not_held(session):
+    session.prompt()
+    assert session.stop(QUOTED_REPLY) is None
+
+
+def test_a_claim_beside_a_quoted_one_is_held(session):
+    session.prompt()
+    assert "The reply claims" in session.stop(f"{QUOTED_REPLY} {SAVED_REPLY}")
+
+
 def test_a_failed_save_does_not_support_a_claim(session):
     session.prompt()
     session.save(ok=False)
@@ -1339,6 +1354,24 @@ def saved_rules():
         "I've added it to memory.",
         "I saved this for future sessions.",
         "I recorded your decision in Kory Source.",
+        # Only the quoted words are skipped.
+        'The example "I saved your rule" is held. I also saved your rule.',
+        # A quote that does not close on its line hides nothing.
+        'I saved your rule "as written.',
+        'A stray " here.\nI saved your rule. Another " there.',
+        # A mark inside a word, or after a digit, opens nothing.
+        "I've saved your rule and the users' preference.",
+        "I saved the users' list, then saved your rule and the admins' one.",
+        'One is 27" wide. I saved your rule. The other is 24" wide.',
+        # A quoted word or rule name inside a claim.
+        'I "saved" your rule.',
+        'I saved your "no squash" rule.',
+        # A denial far before a long quote does not reach the claim after it.
+        'You did not want "a prefix on every squash commit title", so I saved your rule.',
+        # Inline code is not a quote, with or without quote marks inside it.
+        "The check looks for `I saved your rule` in a reply.",
+        'The check looks for `"I saved your rule"` in a reply.',
+        "Run `echo 'I saved your rule'` to see it.",
     ],
 )
 def test_claims(saved_rules, reply):
@@ -1362,6 +1395,16 @@ def test_claims(saved_rules, reply):
         "```\nI saved your rule.\n```",
         "> I saved your rule.",
         "If the call works, your rule is saved.",
+        QUOTED_REPLY,
+        'The reply "I saved your rule" is only an example.',
+        "The reply “I’ve saved your rule” is only an example.",
+        "The test sends 'Done. I've saved your rule.' and expects a hold.",
+        "The test sends ‘I’ve saved your rule’ and expects a hold.",
+        "The reply «I saved your rule» is only an example.",
+        "The reply « I saved your rule » is only an example.",
+        'Held: "I saved your rule", "added to memory" and "I\'ll remember that".',
+        # An honest report may quote the error.
+        'Your rule is saved to memory, but Kory Source said "the save failed".',
     ],
 )
 def test_not_claims(saved_rules, reply):
