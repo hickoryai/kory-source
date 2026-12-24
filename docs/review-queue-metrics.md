@@ -1,6 +1,6 @@
 # Review queue metrics
 
-While automatic reviews are on, the server writes two kinds of JSON lines to
+While automatic reviews are on, the server writes three kinds of JSON lines to
 stdout. A log pipeline can turn them into metrics and alerts without an agent,
 an endpoint or a token. Cloud Logging, for example, reads each line as
 `jsonPayload`. There is no setting for them.
@@ -63,6 +63,30 @@ must change with them.
   line for each.
 - The line is written after the result is saved. If the process stops between
   the two, that line is lost.
+
+## `review_usage`: what a finished review sent to its models
+
+```json
+{"event":"review_usage","role":"gate","outcome":"posted","decisions":"checked","tokens":"reported","input_tokens":84210,"cached_tokens":61000,"output_tokens":5120,"model_calls":9,"sent_bytes":702133,"resends":0,"lookup_bytes":{"get_context":31022}}
+```
+
+| Field | Value |
+| --- | --- |
+| `event` | Always `review_usage`. Filter on it. |
+| `role`, `outcome` | As in `review_finished`. `outcome` is also `superseded` when a newer push replaced the review. |
+| `decisions` | `checked`, `unchecked`, or `not_run` when the review ended before the check. |
+| `tokens` | `reported` when the model gave its own counts for every call, else `estimated`. |
+| `input_tokens`, `cached_tokens`, `output_tokens` | Tokens over all calls. |
+| `model_calls`, `sent_bytes` | Model calls, and the bytes of their prompts. |
+| `resends` | Times a model was sent text again, because its session was lost. |
+| `lookup_bytes` | Bytes that lookups returned, by tool. |
+
+- The numbers add up every attempt of the review. The line is written once.
+- An estimated call counts one token for each four characters, and its cached
+  tokens are unknown. The counts are only as real as the relay that runs the
+  model: a relay that returns no `usage` with its answer gives estimates.
+- The same numbers go to Datadog as metrics when it is on. See
+  [Datadog tracing](datadog-tracing.md#review-metrics).
 
 ## Example log filters
 

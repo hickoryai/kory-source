@@ -31,6 +31,7 @@ from mira.llm.response_parser import (
 from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL, SUBMIT_REVIEW_TOOL
 from mira.models import KeyIssue, ReviewComment, Severity, WalkthroughResult
 from mira.review_text import independent_of_checks_rule, is_ci_config_path, strip_check_status
+from mira.tracing import review_usage
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +169,7 @@ async def _agentic_steps(
                     args = {}
                 lookups += 1
                 tool_result = await executor.execute(name, args)  # type: ignore[attr-defined]
+                review_usage.note_lookup(name, tool_result)
             convo.append(
                 {
                     "role": "tool",

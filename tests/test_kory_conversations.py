@@ -568,6 +568,9 @@ async def test_an_unkept_decision_pass_still_asks_again_after_a_rejected_reply()
     assert "THE-DIFF" in again["prompt"] and "RESULT-1" in again["prompt"]
     assert "RESULT-2" in again["prompt"]
     assert "was rejected" in again["prompt"]
+    # The check can refuse this answer, so the check itself ends the session.
+    assert len(provider._conversations) == 1
+    await provider.end_agentic(messages)
     assert provider._conversations == []
 
 

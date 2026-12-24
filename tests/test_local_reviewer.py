@@ -738,6 +738,7 @@ async def test_reviews_finish_when_more_arrive_than_the_seat_keeps(
                 asked = step["tool_calls"]
                 if asked[0]["function"]["name"] == "submit_decisions":
                     outcomes[index] = "submitted"
+                    await llms[index].close_conversations()  # as the check does
                     continue
                 transcripts[index] += [
                     {"role": "assistant", "content": "", "tool_calls": asked},

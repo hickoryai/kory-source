@@ -57,6 +57,7 @@ from mira.auto_review.diagnostics import RELAY_FAILURE_STATES
 from mira.legacy_names import env as kory_env
 from mira.llm.kory_model import resolution_fields
 from mira.tracing import datadog
+from mira.tracing.review_usage import token_fields
 
 logger = logging.getLogger(__name__)
 
@@ -489,6 +490,7 @@ async def _run_item(complete: Completer, item: dict[str, Any]) -> tuple[str, dic
         "text": str(payload.get("text") or ""),
         "actual_model": str(payload.get("actual_model") or "unknown"),
         "conversation": payload.get("conversation"),
+        "usage": token_fields(payload.get("usage")) or None,
         **resolution_fields(payload),
     }
 

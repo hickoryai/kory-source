@@ -7,34 +7,49 @@ per behavior change, with person names, calendar dates and source links.
 A change that contradicts an earlier decision with no approval also becomes
 a required-decision finding: a Blocker a person must settle
 (``mira.registry.required_decisions``). Other notes never block. It writes
-no registry objects. A failure leaves the exact unchecked line and does not
-raise.
+no registry objects.
+
+The pass never holds a review back. It has a time limit, retries included, and
+a limit on the text it sends. When it cannot finish, for any reason, the review
+posts with its real score and the exact unchecked line. A conflict the pass had
+already proved still posts as a Blocker.
+
+The pass is complete only when the seat was sent every live person's record that
+touches the change, shares one of its concepts, or applies company-wide.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
+import math
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 from calendar import monthrange
-from dataclasses import replace
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from mira.exceptions import SendBudgetExceeded
+from mira.llm.kory import SendBudget, send_budget
 from mira.models import DecisionReviewReceipt, ReviewComment, ReviewResult, Severity
 from mira.registry import compact_results, get_registry, mcp_limits
 from mira.registry.access import AccessDenied, reviewer_context
 from mira.registry.guidance import PACKAGE_REVISION, review_instructions
 from mira.registry.model import NotFound, RegistryError
 from mira.registry.search_cursor import decode_cursor, encode_cursor
+from mira.registry.service import is_person_record
 from mira.registry.wording import NOBODY, present
+from mira.tracing.review_usage import note_lookup
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +60,33 @@ MAX_REASKS = 2
 # Kept free in each request for the tool list, the output rules and short errors.
 _TURN_HEADROOM_BYTES = 256 * 1024
 _SEARCH_PAGE_SIZE = 20
+_CONTEXT_PAGE_SIZE = 20
+
+# An operator can change both limits without a release.
+SECONDS_ENV = "KORY_SOURCE_DECISION_CHECK_SECONDS"
+EXTRA_BYTES_ENV = "KORY_SOURCE_DECISION_CHECK_EXTRA_BYTES"
+DEFAULT_SECONDS = 600
+# Allowed on top of twice the first prompt.
+DEFAULT_EXTRA_BYTES = 400_000
+# How often a gate review runs an unfinished check, inside the one time limit.
+MAX_ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 15.0
+# Kept back from the time limit to close the model session.
+_CLOSE_SECONDS = 10.0
+# Kept free in the text limit for the tool list and output rules of a last step.
+_STEP_OVERHEAD_BYTES = 40_000
+# Trying again cannot help: the input is missing or a limit is used up.
+_FINAL_REASONS = frozenset(
+    {
+        "no_snapshot",
+        "invalid_package",
+        "no_registry",
+        "no_seat",
+        "over_budget",
+        "step_cap",
+        "timed_out",
+    }
+)
 
 INVESTIGATE_PATH = ".claude/skills/investigate/SKILL.md"
 DECISIONS_PATH = ".claude/skills/review-pr/references/decisions.md"
@@ -80,8 +122,16 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
         "function": {
             "name": "get_context",
             "description": (
-                "Claims on a repository's paths, symbols, or concepts, with approval "
-                "status. Pass repo, paths, symbols, and concepts. No count cap."
+                "Live claims that apply to this change, as pages of 20 short rows. Pass "
+                "repo, paths, symbols and concepts, and the same values for every page. "
+                "Records linked to the files and symbols come first, then concept "
+                "matches, then company-wide records. In each group people's records come "
+                "first. The check is complete only after you have been sent every "
+                "person's record, so read all pages with made_by set to person: "
+                "people_left counts what is still missing. Several pages can go in one "
+                "list of lookups. Agents' records stay available with made_by set to "
+                "agent and through search_decisions. Use get_decision_chain with a row's "
+                "id to read the full record."
             ),
             "parameters": {
                 "type": "object",
@@ -90,6 +140,8 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
                     "paths": {"type": "array", "items": {"type": "string"}},
                     "symbols": {"type": "array", "items": {"type": "string"}},
                     "concepts": {"type": "array", "items": {"type": "string"}},
+                    "made_by": {"type": "string", "enum": ["person", "agent"]},
+                    "page": {"type": "integer", "description": "From 1."},
                 },
                 "required": [],
             },
@@ -212,35 +264,91 @@ async def attach_review_decisions(
     *,
     required: bool = True,
 ) -> None:
-    """Attach the pass, recording failure without interrupting the other reviewers."""
+    """Attach the pass, or say plainly that decisions were not checked.
+
+    It always returns inside the time limit and never withholds the review. A
+    ``required`` pass that fails is tried again while time and text remain.
+    """
     result.decisions_section = UNCHECKED
-    meta = getattr(snapshot, "meta", None)
-    head = getattr(meta, "head_sha", "")
+    head = getattr(getattr(snapshot, "meta", None), "head_sha", "")
+    seconds = mcp_limits.positive_int(SECONDS_ENV, DEFAULT_SECONDS)
+    deadline = time.monotonic() + seconds
+    run = _Run(
+        SendBudget(mcp_limits.positive_int(EXTRA_BYTES_ENV, DEFAULT_EXTRA_BYTES)),
+        close_seconds=min(_CLOSE_SECONDS, seconds / 10),
+    )
     reason = ""
+    limited = send_budget.set(run.budget)
     try:
-        await _attach(engine, reader, snapshot, diff_text, result)
+        for attempt in range(1, (MAX_ATTEMPTS if required else 1) + 1):
+            reason = await _attempt(
+                _attach(engine, reader, snapshot, diff_text, result, run),
+                deadline - run.close_seconds - time.monotonic(),
+                run.close_seconds,
+            )
+            if not reason or reason in _FINAL_REASONS:
+                break
+            left = deadline - run.close_seconds - time.monotonic()
+            if attempt == MAX_ATTEMPTS or left <= RETRY_DELAY_SECONDS:
+                break
+            logger.info("decision pass attempt=%d reason=%s; trying again", attempt, reason)
+            await asyncio.sleep(RETRY_DELAY_SECONDS)
+    finally:
+        send_budget.reset(limited)
+    if reason and run.proved:
+        result.comments = [*result.comments, *run.proved]
+        result.decisions_section = f"{UNCHECKED} {_PROVED_NOTE}"
+    outcome: Literal["checked", "unchecked"] = "unchecked" if reason else "checked"
+    result.decision_review = DecisionReviewReceipt(PACKAGE_REVISION, head, outcome, reason)
+    logger.info(
+        "decision pass package=%s head=%s outcome=%s reason=%s sent_bytes=%d limit_bytes=%d",
+        PACKAGE_REVISION,
+        head,
+        outcome,
+        reason,
+        run.budget.sent,
+        run.budget.limit,
+    )
+
+
+async def _attempt(work: Coroutine[Any, Any, None], seconds: float, close_seconds: float) -> str:
+    """Run one attempt. "" when it finished, else why it did not.
+
+    It has its own task, because a cancelled attempt can still wait for its model
+    session to close. The review goes on after ``close_seconds`` of that.
+    """
+    task = asyncio.create_task(work)
+    try:
+        await asyncio.wait({task}, timeout=max(0.0, seconds))
+        if task.done():
+            await task
+            return ""
+        return "timed_out"
     except _Unchecked as exc:
-        reason = str(exc)
+        return str(exc)
     except Exception:
         logger.warning("decision pass failed", exc_info=True)
-        reason = "internal_error"
-    outcome = "unchecked" if reason else "checked"
-    result.decision_review = DecisionReviewReceipt(
-        PACKAGE_REVISION,
-        head,
-        outcome,
-        reason,
-        only_incomplete=bool(reason and required and not result.required_check_incomplete),
-    )
-    if reason and required:
-        result.required_check_incomplete = True
-    logger.info(
-        "decision pass package=%s head=%s outcome=%s reason=%s",
-        PACKAGE_REVISION,
-        head,
-        outcome,
-        reason,
-    )
+        return "internal_error"
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=close_seconds)
+
+
+_PROVED_NOTE = (
+    "The check stopped early. A change it had already found to depart from an earlier "
+    "decision is posted as a Blocker that a person must settle."
+)
+
+
+@dataclass
+class _Run:
+    """What the attempts of one pass share."""
+
+    budget: SendBudget
+    close_seconds: float
+    # Blockers of the last valid answer, kept when the pass then cannot finish.
+    proved: list[ReviewComment] = field(default_factory=list)
 
 
 async def _attach(
@@ -249,6 +357,7 @@ async def _attach(
     snapshot: Any,
     diff_text: str,
     result: ReviewResult,
+    run: _Run,
 ) -> None:
     if snapshot is None or getattr(snapshot, "meta", None) is None:
         raise _Unchecked("no_snapshot")
@@ -271,15 +380,40 @@ async def _attach(
         {"role": "user", "content": _prompt(context, snapshot, diff_text or "")},
     ]
     reads = _DecisionReads(
-        registry, snapshot, frozen_base=meta.base_sha, changed_paths=tuple(snapshot.changed_paths)
+        registry,
+        snapshot,
+        frozen_base=meta.base_sha,
+        changed_paths=tuple(snapshot.changed_paths),
+        list_people=True,
     )
+
+    async def submitted(payload: dict[str, Any]) -> None:
+        """Keep the conflicts of a valid answer, whatever happens to the pass after it."""
+        _check_submission(payload, reads, submit)
+        if reads.context_read:
+            run.proved = required_comments(payload)
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(_add_sources, payload, registry)
+                run.proved = required_comments(payload)
+        _check_verdicts(payload)
+
     try:
-        payload = await _ask(llm, messages, [*_READ_TOOLS, submit], reads)
+        payload = await _ask(
+            llm,
+            messages,
+            [*_READ_TOOLS, submit],
+            reads,
+            submitted=submitted,
+            close_seconds=run.close_seconds,
+        )
     except _Unchecked:
         raise
+    except SendBudgetExceeded as exc:
+        logger.warning("decision pass stopped: %s", exc)
+        raise _Unchecked("over_budget") from exc
     except Exception as exc:
         raise _Unchecked("model_failure") from exc
-    _validate_submission(payload, reads, submit)
+    _check_evidence(reads)
     try:
         await asyncio.to_thread(_add_sources, payload, registry)
     except Exception as exc:
@@ -301,9 +435,10 @@ async def _attach(
     result.decisions_section = section
 
 
-def _validate_submission(
+def _check_submission(
     payload: dict[str, Any], reads: _DecisionReads, submit: dict[str, Any]
 ) -> None:
+    """Refuse an answer that is malformed or is not about this frozen change."""
     if payload.get("head") != reads.head:
         raise _Unchecked("wrong_head")
     if payload.get("base") != reads.base or payload.get("repo") != reads.repo:
@@ -326,6 +461,10 @@ def _validate_submission(
         )
     ):
         raise _Unchecked("invalid_submission")
+
+
+def _check_verdicts(payload: dict[str, Any]) -> None:
+    """Refuse an answer whose rows disagree with its own summary or approvals."""
     rows = payload["rows"]
     if payload["decision_changes"] != any(
         row["verdict"] in _CHANGE_VERDICTS for row in rows
@@ -335,10 +474,16 @@ def _validate_submission(
         for row in rows
     ):
         raise _Unchecked("invalid_submission")
+
+
+def _check_evidence(reads: _DecisionReads) -> None:
+    """Refuse an answer given before the seat was sent all it must compare."""
     if not reads.context_read:
         raise _Unchecked("missing_registry_evidence")
     if not reads.explanation_checked:
         raise _Unchecked("missing_frozen_evidence")
+    if reads.unlisted():
+        raise _Unchecked("records_not_listed")
 
 
 _SOURCE_NAMES = {
@@ -459,6 +604,15 @@ _DEFERRED = (
     "This lookup does not count as read. Ask for it again in your next reply, before "
     "the final answer, with fewer lookups in the list."
 )
+_NO_TEXT_LEFT = (
+    "Not sent: this answer is larger than the text this check may still read. This "
+    "lookup does not count as read. Use the short rows you have, and read no more "
+    "full records."
+)
+_FINISH = (
+    "This check has nearly used the text it may read. Request only pages of people's "
+    "records you have not been sent. If there are none, reply now with the final answer."
+)
 
 
 class _DecisionReads:
@@ -471,6 +625,7 @@ class _DecisionReads:
         *,
         frozen_base: str | None = None,
         changed_paths: tuple[str, ...] = (),
+        list_people: bool = False,
     ) -> None:
         meta = snapshot.meta
         self.registry = registry
@@ -480,11 +635,24 @@ class _DecisionReads:
         self.head = meta.head_sha
         self.base = frozen_base
         self.changed_paths = changed_paths
+        self.list_people = list_people
+        # Ids of people's records this change needs, and of those already sent.
+        self.people: set[str] = set()
+        self.listed: set[str] = set()
+        # Ids of people's records on the last page. None when it was refused.
+        self._page_ids: list[str] | None = None
+        self._groups: dict[str, dict[str, list[dict]]] = {}
         self.context_read = False
         self.explanation_checked = False
         self.failure = ""
         # Encoded bytes of answers the next request can still carry. None is no limit.
         self.room: int | None = None
+        # Bytes the check may still send, after a last step. None is no limit.
+        self.text_left: int | None = None
+
+    def unlisted(self) -> int:
+        """How many people's records the seat still has to be sent."""
+        return len(self.people - self.listed) if self.list_people else 0
 
     async def execute(self, name: str, args: dict[str, Any]) -> str:
         from mira.auto_review.store import encoded_bytes
@@ -495,7 +663,11 @@ class _DecisionReads:
                 answer = _json_lines(payload)
             else:
                 answer = await asyncio.to_thread(self._execute_sync, name, args)
-                checked = name == "get_context" and self._context_repo(args) == self.repo
+                checked = (
+                    name == "get_context"
+                    and self._page_ids is not None
+                    and self._context_repo(args) == self.repo
+                )
             size = len(answer.encode("utf-8", "surrogatepass"))
             limit = mcp_limits.max_response_bytes()
             logger.info("decision check read tool=%s bytes=%d", name, size)
@@ -510,6 +682,17 @@ class _DecisionReads:
                     "decision check read deferred tool=%s bytes=%d room=%d", name, size, self.room
                 )
                 return json.dumps({"error": _DEFERRED})
+            if self.text_left is not None and size > self.text_left:
+                logger.info(
+                    "decision check read over text limit tool=%s bytes=%d left=%d",
+                    name,
+                    size,
+                    self.text_left,
+                )
+                return json.dumps({"error": _NO_TEXT_LEFT})
+            note_lookup(name, answer)
+            if checked and name == "get_context":
+                self.listed.update(self._page_ids or [])
             if checked and name == "explain_pr_decisions":
                 self.explanation_checked = True
             elif checked:
@@ -535,6 +718,8 @@ class _DecisionReads:
             payload = {"error": "UnknownTool"}
         # The seat's answer is posted on the PR: it reads only what anyone may.
         shown = present(self.registry.db, json.loads(json.dumps(payload, default=str)))
+        if name == "get_context" and "items" in shown:
+            return _context_text(shown)
         if name == "search_decisions" and "items" in shown:
             shown = compact_results.search_items(shown)
         return _json_lines(shown)
@@ -622,19 +807,88 @@ class _DecisionReads:
         return self.repo if repo.casefold() == self.repo.casefold() else repo
 
     def _context(self, args: dict[str, Any]) -> Any:
+        """One page of the claims that apply, and what is left of each group."""
+        self._page_ids = None
+        made_by = args.get("made_by") or ""
+        page = 1 if args.get("page") is None else args["page"]
+        if made_by not in ("", "person", "agent"):
+            return {"error": "made_by must be person or agent"}
+        if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+            return {"error": "page must be a whole number from 1"}
+        own = self._context_repo(args) == self.repo
+        groups = self._claims(args)
+        if own:
+            self.people.update(
+                row["id"] for rows in groups.values() for row in rows if is_person_record(row)
+            )
+        entries = [
+            (name, row)
+            for name, rows in groups.items()
+            for row in rows
+            if not made_by or is_person_record(row) == (made_by == "person")
+        ]
+        start = (page - 1) * _CONTEXT_PAGE_SIZE
+        shown = entries[start : start + _CONTEXT_PAGE_SIZE]
+        rest = entries[start + _CONTEXT_PAGE_SIZE :]
+        self._page_ids = [row["id"] for _, row in shown if is_person_record(row)]
+        listed = self.listed.union(self._page_ids)
+        return {
+            "page": page,
+            "pages": max(1, math.ceil(len(entries) / _CONTEXT_PAGE_SIZE)),
+            "after_this_page": {
+                name: {
+                    "people": sum(1 for n, row in rest if n == name and is_person_record(row)),
+                    "agents": sum(1 for n, row in rest if n == name and not is_person_record(row)),
+                }
+                for name in groups
+            },
+            "total": {
+                name: {
+                    "people": sum(1 for row in rows if is_person_record(row)),
+                    "agents": sum(1 for row in rows if not is_person_record(row)),
+                }
+                for name, rows in groups.items()
+            },
+            **({"people_left": len(self.people - listed)} if own else {}),
+            "items": [
+                {**row, "group": name, "unresolved": self.registry.unresolved(row, self.access)}
+                for name, row in shown
+            ],
+        }
+
+    def _claims(self, args: dict[str, Any]) -> dict[str, list[dict]]:
+        """The claims for these arguments, read once so that pages stay in step."""
         repo = self._context_repo(args)
-        paths = args.get("paths") or []
+        paths = [str(path) for path in args.get("paths") or []]
         if repo == self.repo:
             paths = list(dict.fromkeys([*self.changed_paths, *paths]))
-        return self.registry.context_for_paths(
-            repo,
-            paths,
-            platform="github",
-            symbols=args.get("symbols") or [],
-            concepts=args.get("concepts") or [],
-            access=self.access,
-            include_agent_records=True,
-        )
+        symbols = [str(symbol) for symbol in args.get("symbols") or []]
+        concepts = [str(concept) for concept in args.get("concepts") or []]
+        key = json.dumps([repo, sorted(paths), sorted(symbols), sorted(concepts)])
+        if key not in self._groups:
+            self._groups[key] = self.registry.context_groups(
+                repo,
+                paths,
+                platform="github",
+                symbols=symbols,
+                concepts=concepts,
+                access=self.access,
+            )
+        return self._groups[key]
+
+
+def _context_text(payload: dict[str, Any]) -> str:
+    """A page with one row on each line: a seat can read it in parts, in little text."""
+    rows = []
+    for row in payload["items"]:
+        short = compact_results.decision_row(row)
+        short.pop("url", None)
+        if row.get("unresolved"):
+            short["unresolved"] = row["unresolved"]
+        rows.append({"group": row["group"], **{k: v for k, v in short.items() if v}})
+    head = {key: value for key, value in payload.items() if key != "items"}
+    lines = ",\n".join(json.dumps(row, default=str, ensure_ascii=False) for row in rows)
+    return json.dumps(head)[:-1] + ', "items": [\n' + lines + "\n]}"
 
 
 def _turn_room(turn: dict[str, Any]) -> int:
@@ -649,9 +903,13 @@ async def _ask(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     reads: _DecisionReads,
+    *,
+    submitted: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    close_seconds: float = 30.0,
 ) -> dict[str, Any]:
     from mira.auto_review.store import encoded_bytes
 
+    budget = send_budget.get()
     reasks = 0
     try:
         for _step in range(MAX_STEPS):
@@ -669,14 +927,27 @@ async def _ask(
                 payload = _parse_json(submit.get("arguments"))
                 if not isinstance(payload, dict):
                     raise _Unchecked("invalid_submission")
-                return payload
-            turn = {
-                "role": "assistant",
-                "content": message.get("content") or "",
-                "tool_calls": calls,
-            }
+                if submitted is not None:
+                    await submitted(payload)
+                if not (left := reads.unlisted()) or not reads.context_read or reasks >= MAX_REASKS:
+                    return payload
+                reasks += 1
+                # Kept as a turn, so the model's session goes on and nothing is resent.
+                messages.append(_turn(message, calls))
+                messages += [
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.get("id") or "",
+                        "content": _not_listed(left),
+                    }
+                    for call in calls
+                ]
+                continue
+            turn = _turn(message, calls)
             messages.append(turn)
             reads.room = _turn_room(turn)
+            if budget is not None and budget.limit:
+                reads.text_left = budget.left - _STEP_OVERHEAD_BYTES
             for call in calls:
                 function = call.get("function") or {}
                 parsed = _parse_json(function.get("arguments"))
@@ -691,14 +962,31 @@ async def _ask(
                 }
                 messages.append(answer)
                 reads.room -= encoded_bytes(answer)
+                if reads.text_left is not None:
+                    reads.text_left -= len(content.encode("utf-8", "surrogatepass"))
+            if reads.text_left is not None and budget and reads.text_left < budget.extra // 4:
+                messages.append({"role": "user", "content": _FINISH})
         raise _Unchecked("step_cap")
     finally:
         end = getattr(llm, "end_agentic", None)
         if end is not None:
             try:
-                await end(messages)
+                await asyncio.wait_for(end(messages), close_seconds)
             except Exception:
                 logger.warning("decision pass session close failed", exc_info=True)
+
+
+def _turn(message: dict[str, Any], calls: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"role": "assistant", "content": message.get("content") or "", "tool_calls": calls}
+
+
+def _not_listed(left: int) -> str:
+    return (
+        f"The final answer is not accepted yet: {left} people's records that apply to this "
+        "change have not been sent to you. Ask get_context for them with made_by set to "
+        "person, all pages, with the same paths, symbols and concepts as before. Then "
+        "compare them and send the full final answer again."
+    )
 
 
 def _submit_call(calls: list[dict[str, Any]]) -> dict[str, Any] | None:

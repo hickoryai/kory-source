@@ -47,7 +47,7 @@ from mira.auto_review.poster import (
     post_if_current,
     review_routing_context,
 )
-from mira.auto_review.result_codec import load_result, needs_recheck
+from mira.auto_review.result_codec import load_result
 from mira.auto_review.reviewer_routing import commit_companies, legacy_company, review_routing
 from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
@@ -59,7 +59,6 @@ from mira.auto_review.store import (
     AutoReviewWork,
 )
 from mira.exceptions import LLMError, MiraError
-from mira.models import ReviewResult
 from mira.registry.review_decisions import attach_review_decisions, without_decision_pass
 from mira.review_api.snapshot import (
     FrozenSnapshot,
@@ -67,7 +66,7 @@ from mira.review_api.snapshot import (
     SnapshotError,
     SnapshotReader,
 )
-from mira.tracing import datadog
+from mira.tracing import datadog, review_usage
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +241,9 @@ def seat_transport(
                 work_id = await inserting
                 await asyncio.to_thread(store.expire_work, work_id)
             raise
+        usage = review_usage.current.get()
+        if usage is not None and not close:
+            usage.sent(str(body.get("prompt") or ""))
         started = time.monotonic()
         budget, holding = _review_budget.get(), False
         try:
@@ -259,7 +261,12 @@ def seat_transport(
                 if work.state == "answered":
                     if not request_id:
                         await asyncio.to_thread(store.delete_standalone_work, work_id)
-                    return _answered_payload(work)
+                    payload = _answered_payload(work)
+                    if usage is not None and not close:
+                        usage.answered(
+                            str(body.get("prompt") or ""), work.text, payload.get("usage")
+                        )
+                    return payload
                 if work.state == "failed":
                     logger.info(
                         "auto review seat failure request=%s work=%s error=%s reason=%s",
@@ -321,6 +328,8 @@ def _answered_payload(work: AutoReviewWork) -> dict[str, Any]:
             payload.setdefault("conversation_id", work.conversation_id)
         return payload
     payload = {"text": work.text, "actual_model": work.actual_model}
+    if work.usage_json:
+        payload["usage"] = json.loads(work.usage_json)
     if work.model_resolution_json:
         payload.update(json.loads(work.model_resolution_json))
     conversation = work.conversation()
@@ -467,15 +476,13 @@ async def execute_request(
         from mira.core.engine import _restrict_diff_to_paths
 
         # A head queued again after a transient GitHub write failure posts the
-        # review it already finished instead of reviewing again. One whose
-        # decision check failed repeats that check on the finished review.
+        # review it already finished instead of reviewing again.
         result = None
         resumed = load_result(fresh.retry_result_json)
         if resumed is not None:
             logger.info(
                 "auto review resuming post request=%s attempt=%d", req.id, fresh.post_attempts + 1
             )
-        recheck = needs_recheck(resumed)
         carried = None
         diff_text = snapshot.diff_text
         comparison_base = snapshot.merge_base_sha
@@ -522,12 +529,6 @@ async def execute_request(
             )
             if resumed is not None:
                 result, resumed = resumed, None
-                if recheck:
-                    result = await _recheck_decisions(
-                        store, req, reader, snapshot, provider, engine_factory, result
-                    )
-                    if result is None:
-                        return
             else:
                 result = await _review(
                     store,
@@ -621,6 +622,7 @@ async def execute_request(
                         meta.head_sha,
                         carried is not None,
                     )
+                    store.publish_usage(req.id, role=role, outcome="superseded")
                     req = next_req
                     if on_request_changed is not None:
                         on_request_changed(req)
@@ -711,6 +713,8 @@ async def execute_request(
         review_recovery_route.reset(recovery_token)
         review_skill_line.reset(skill_token)
         final = store.get(req.id)
+        if final is not None and final.state == "superseded":
+            store.publish_usage(req.id, role=role, outcome=final.state)
         logger.info(
             "auto review finished request=%s seconds=%.3f state=%s",
             req.id,
@@ -723,18 +727,12 @@ def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exce
     """Queue a retrying head again after GitHub could not be read.
 
     A head with a saved review waits on the transient post schedule and
-    fails once its window is spent. A seat retry uses one of its retries, and
-    one that repeats a decision check keeps its saved review.
+    fails once its window is spent. A seat retry uses one of its retries.
     """
     message = f"{type(exc).__name__}: {exc}"
     logger.warning("auto review retry could not read GitHub request=%s: %s", row.id, message)
-    recheck = needs_recheck(load_result(row.retry_result_json))
-    if recheck or not (row.verify_pending_post or row.retry_result_json):
-        store.retry_seat_failure(
-            row,
-            f"pull_unavailable: {message}",
-            result_json=row.retry_result_json if recheck else "",
-        )
+    if not (row.verify_pending_post or row.retry_result_json):
+        store.retry_seat_failure(row, f"pull_unavailable: {message}")
         return
     now = time.time()
     attempt = int(row.post_attempts or 0) + 1
@@ -834,6 +832,8 @@ async def _review(
 ) -> Any:
     """Run the engine on the frozen head. None when the review tried to write."""
     engine = engine_factory(provider, seat_transport(store, req.id))
+    usage = review_usage.ReviewUsage()
+    counting = review_usage.current.set(usage)
     try:
         kwargs: dict[str, Any] = (
             {"previous_result": carried, "full_diff_text": snapshot.diff_text}
@@ -854,32 +854,14 @@ async def _review(
         await attach_review_decisions(
             engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
         )
+        if result.decision_review is not None:
+            usage.decisions = result.decision_review.outcome
         return None if _write_blocked(store, req, provider) else result
     finally:
+        review_usage.current.reset(counting)
+        # Saved before the review can end, which is when its use is published.
+        store.add_usage(req.id, usage)
         # Close before checking the head: cleanup can itself take a seat call.
-        await _close_seats(engine)
-
-
-async def _recheck_decisions(
-    store: AutoReviewStore,
-    req: AutoReviewRequest,
-    reader: SnapshotReader,
-    snapshot: FrozenSnapshot,
-    provider: ReadOnlySnapshotProvider,
-    engine_factory: Callable[..., Any],
-    finished: ReviewResult,
-) -> ReviewResult | None:
-    """Repeat only the decision check of a finished review of this same head."""
-    logger.info("auto review repeating decision check request=%s", req.id)
-    engine = engine_factory(provider, seat_transport(store, req.id))
-    try:
-        # The check was the only incomplete one, so a pass completes the review.
-        result = replace(without_decision_pass(finished), required_check_incomplete=False)
-        await attach_review_decisions(
-            engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
-        )
-        return None if _write_blocked(store, req, provider) else result
-    finally:
         await _close_seats(engine)
 
 

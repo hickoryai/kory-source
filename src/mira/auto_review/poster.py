@@ -17,7 +17,7 @@ from typing import Any
 
 from mira.auto_review.activity import record_posted_review
 from mira.auto_review.config import REVIEW_EVENT, review_preamble
-from mira.auto_review.result_codec import dump_for_recheck, dump_result
+from mira.auto_review.result_codec import dump_result
 from mira.auto_review.reviewer_routing import ReviewerRouting
 from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
@@ -162,7 +162,7 @@ review_routing_context: ContextVar[ReviewerRouting | None] = ContextVar(
 )
 
 
-REQUIRED_CHECK_INCOMPLETE = "Required decision check incomplete: no verdict after retries"
+REQUIRED_CHECK_INCOMPLETE = "Required review check incomplete: no verdict after retries"
 
 
 def _review_marker(head_sha: str, role: str, incomplete: bool) -> str:
@@ -313,10 +313,10 @@ async def post_if_current(
     and re-raised. The request that records the post also records one
     dashboard review event; ``lines_changed`` is its diff size.
 
-    An incomplete required check uses the seat retry schedule unless there
-    are Blockers to publish. Those findings are labeled as incomplete. When
-    the decision check is the only incomplete one, the retry keeps this
-    result and repeats that check alone.
+    An incomplete required repository rule uses the seat retry schedule unless
+    there are Blockers to publish. Those findings are labeled as incomplete. An
+    unfinished decision check never holds a review back: the review says that
+    decisions were not checked, and posts.
     """
     existing = store.get(request_id)
     if existing is None:
@@ -365,9 +365,7 @@ async def post_if_current(
             except Exception as exc:
                 _defer(store, existing, result, exc)
         store.cancel_post(existing.id, lease_owner=existing.lease_owner)
-        store.retry_seat_failure(
-            existing, REQUIRED_CHECK_INCOMPLETE, result_json=dump_for_recheck(result)
-        )
+        store.retry_seat_failure(existing, REQUIRED_CHECK_INCOMPLETE)
         return None
     try:
         adopted = await find_posted_review(

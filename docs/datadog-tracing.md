@@ -82,6 +82,27 @@ every run. `DD_DBM_PROPAGATION_MODE=service` keeps the comment constant, so
 statements are prepared again, but a query sample no longer links to its
 trace.
 
+## Review metrics
+
+While tracing is on, the server also sends each finished review's model use to
+the Agent, over UDP (DogStatsD). The address is `DD_DOGSTATSD_URL` when set,
+else the host in `DD_AGENT_HOST` or `DD_TRACE_AGENT_URL` with
+`DD_DOGSTATSD_PORT` (8125). The Agent must accept metrics from other hosts
+(`dogstatsd_non_local_traffic`) when it runs on another one. A lost metric never
+delays a review.
+
+| Metric | Type |
+| --- | --- |
+| `kory_source.review.count` | Counter of finished reviews |
+| `kory_source.review.high_input` | Counter of reviews over 300,000 input tokens |
+| `kory_source.review.input_tokens`, `.cached_tokens`, `.output_tokens` | Distribution |
+| `kory_source.review.model_calls`, `.sent_bytes`, `.resends` | Distribution |
+| `kory_source.review.lookup_bytes` | Distribution, with a `tool` tag |
+
+The tags are `role`, `outcome`, `decisions`, `tokens` and the three `DD_` names.
+[Review queue metrics](review-queue-metrics.md) explains the values.
+[Datadog alerts](datadog-alerts.md) are built on them.
+
 ## What leaves the process
 
 One filter runs over every span before export and drops anything outside a

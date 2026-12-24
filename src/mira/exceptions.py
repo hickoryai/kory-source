@@ -60,6 +60,10 @@ class NonRetriableLLMError(LLMError):
     """LLM client error (4xx) that should not be retried."""
 
 
+class SendBudgetExceeded(MiraError):
+    """The next model call would send more text than its caller allows."""
+
+
 class ReviewOutputExhausted(LLMError):
     """No configured recovery route returned a usable review."""
 

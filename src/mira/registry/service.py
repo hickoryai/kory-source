@@ -5764,38 +5764,84 @@ class Registry:
         corpora. Unscoped reads still use normal corpus access. With
         ``include_agent_records`` false, only people's records are returned.
         """
-        from mira.registry.repository_scope import record_visible
-
-        statuses = LIVE_STATUSES
-        ids = list(self.objects_on_paths(repo, paths, symbols, platform=platform)) if repo else []
-        for c in concepts:
-            ids += self.concept_members(c)
-        found: dict[str, dict] = {}
-        for oid in ids:
-            try:
-                obj = self.get(oid)
-            except NotFound:
-                continue
-            touched = obj["authority_tier"] == "explicit_human"
-            if (
-                obj["kind"] in CLAIM_KINDS
-                and obj["status"] in statuses
-                and (include_agent_records or is_person_record(obj))
-                and record_visible(obj)
-                and (_access.visible(obj, access) or touched)
-            ):
-                found[obj["id"]] = obj
-        marks = ", ".join("?" for _ in statuses)
-        for obj in self._select_visible(
-            access, f"scope = 'org' AND source_system = '' AND status IN ({marks})", statuses
-        ):
-            if include_agent_records or is_person_record(obj):
-                found.setdefault(obj["id"], obj)
-        out = sorted(found.values(), key=lambda o: (-o["confidence"], o["created_at"]))
+        groups = self.context_groups(
+            repo, paths, symbols=symbols, platform=platform, concepts=concepts, access=access
+        )
+        out = sorted(
+            (
+                obj
+                for rows in groups.values()
+                for obj in rows
+                if include_agent_records or is_person_record(obj)
+            ),
+            key=lambda o: (-o["confidence"], o["created_at"]),
+        )
         for obj in out:
             obj["anchors"] = self.anchors(obj["id"])
             obj["unresolved"] = self.unresolved(obj, access)
         return out
+
+    def context_groups(
+        self,
+        repo: str,
+        paths: Iterable[str] = (),
+        *,
+        symbols: Iterable[str] = (),
+        platform: str = "",
+        concepts: Iterable[str] = (),
+        access: AccessContext | None = None,
+    ) -> dict[str, list[dict]]:
+        """The claims of ``context_for_paths`` by why they matched, each claim once.
+
+        ``linked`` is anchored to the files or symbols, ``concepts`` shares a
+        concept, and ``company`` is every org-wide decision. In each group
+        people's records come first, then higher confidence. Rows carry no
+        anchors or open conflicts, so thousands of records stay cheap to list.
+        """
+        from mira.registry.repository_scope import record_visible
+
+        linked = (
+            list(self.objects_on_paths(repo, paths, symbols, platform=platform)) if repo else []
+        )
+        named = [oid for concept in concepts for oid in self.concept_members(concept)]
+        records = self._get_many([*linked, *named])
+        seen: set[str] = set()
+
+        def claims(ids: list[str]) -> list[dict]:
+            rows = []
+            for oid in ids:
+                obj = records.get(oid)
+                if (
+                    obj is None
+                    or obj["id"] in seen
+                    or obj["kind"] not in CLAIM_KINDS
+                    or obj["status"] not in LIVE_STATUSES
+                    or not record_visible(obj)
+                    or not (
+                        _access.visible(obj, access) or obj["authority_tier"] == "explicit_human"
+                    )
+                ):
+                    continue
+                seen.add(obj["id"])
+                rows.append(obj)
+            return rows
+
+        groups = {"linked": claims(linked), "concepts": claims(named)}
+        marks = ", ".join("?" for _ in LIVE_STATUSES)
+        groups["company"] = [
+            obj
+            for obj in self._select_visible(
+                access,
+                f"scope = 'org' AND source_system = '' AND status IN ({marks})",
+                LIVE_STATUSES,
+            )
+            if obj["id"] not in seen
+        ]
+        for rows in groups.values():
+            rows.sort(
+                key=lambda o: (not is_person_record(o), -o["confidence"], o["created_at"], o["id"])
+            )
+        return groups
 
     def work_context(self, work_id: str, access: AccessContext | None = None) -> dict:
         """Plan, decisions, children, dependencies, then evidence."""

@@ -67,6 +67,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a private file until the check moves on. The judge now applies a ruling's reason to
   other features too, which also makes `Create EPIC` and ticket checks stricter. See
   `docs/shared-tooling.md`.
+- **Review token use is measured.** Each finished review writes one
+  `review_usage` line with its tokens, model calls, bytes, resends and lookup
+  sizes, and sends the same numbers to Datadog when `MIRA_DATADOG_TRACING` is on.
+  See `docs/review-queue-metrics.md`.
+- **Datadog alerts are defined here.** `alerts/` holds 16 alerts for token use,
+  decision checks, reviews, calls, the dashboard and server errors. A workflow
+  creates and updates them once the repository has Datadog keys. See
+  `docs/datadog-alerts.md`.
 
 ### Changed
 
@@ -115,12 +123,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stores wrote to the same connection under separate locks, so startup could fail
   with `cannot start a transaction within a transaction`. PostgreSQL and MySQL
   were not affected.
-- **A failed decision check no longer repeats the whole review.** When it is the
-  only required check of a gate review that did not finish, the retry keeps the
-  finished review and repeats only that check. The limits are unchanged: after
-  30 seconds, after 60 seconds, then the review is skipped as incomplete. A
-  posted 5/5 from another review no longer cancels a review that waits for this
-  retry. See `docs/review-pipeline.md`.
+- **An unfinished decision check never holds a review back.** The review posts
+  with its own score and findings, says `Decisions were not checked.` and counts
+  as the gate review. The check tries up to three times inside 10 minutes
+  (`KORY_SOURCE_DECISION_CHECK_SECONDS`). Blockers in the code, and conflicts the
+  check had already proved, still block.
+- **The decision check sends far less text.** `get_context` gives pages of 20
+  short rows, with people's records first, in place of every full record. The
+  check is complete only after every person's record was listed. All text it
+  sends has a limit (`KORY_SOURCE_DECISION_CHECK_EXTRA_BYTES`), and a refused
+  answer no longer resends the whole session. See `docs/review-pipeline.md`.
 - **The shared pull request waiter notices a push between two polls and a closed
   pull request.** `wait-for-pr-feedback.sh` now ends with `sha-changed` when the
   head differs from the last poll, and with `closed` when the pull request was

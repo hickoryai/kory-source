@@ -12,7 +12,7 @@ commit itself is then settled in this order:
 2. Otherwise the gate review decides. With no gate review on record, the
    other role's review does.
 
-A review whose required decision check did not finish is never ``passed``.
+A review whose required repository rule did not finish is never ``passed``.
 
 Blocker and warning counts come from stored records: the required-decision
 rows of that review, or else its dashboard event. The event has no request ID,
@@ -70,7 +70,7 @@ _RETRY_OR_REQUEST = (
     "The next pull request event retries this commit. To run it now, request a review."
 )
 _PUSH_OR_REQUEST = "This commit is not retried by itself. Push a new commit or request a review."
-_INCOMPLETE_REASON = "A required decision check did not finish."
+_INCOMPLETE_REASON = "A required review check did not finish."
 
 # Plain words for stored codes. A stored message can hold internal error text,
 # so it is never returned.

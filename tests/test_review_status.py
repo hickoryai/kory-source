@@ -225,7 +225,7 @@ def test_lapsed_lease_is_a_retry(store):
     ("message", "retry_words", "skip_words"),
     [
         (SECRET, "model was unavailable", "stayed unavailable"),
-        (REQUIRED_CHECK_INCOMPLETE, "decision check did not finish", "decision check did not"),
+        (REQUIRED_CHECK_INCOMPLETE, "review check did not finish", "review check did not"),
     ],
 )
 def test_model_failures_retry_then_skip(store, message, retry_words, skip_words):
@@ -389,7 +389,7 @@ def test_incomplete_required_check_is_never_a_pass(store):
     _settle(store, "one")
     found = status(store)
     assert found.state == "skipped"
-    assert "decision check did not finish" in found.reason
+    assert "review check did not finish" in found.reason
 
 
 def test_five_of_five_opinion_settles_a_waiting_or_skipped_gate(store):

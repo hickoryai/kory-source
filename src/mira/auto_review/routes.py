@@ -27,6 +27,7 @@ from mira.auto_review.reviewer_routing import prompt_models
 from mira.auto_review.store import AutoReviewStore, AutoReviewWork
 from mira.dashboard.auth import ASSOCIATION_HEADER
 from mira.llm.kory_model import resolution_fields
+from mira.tracing.review_usage import token_fields
 
 if TYPE_CHECKING:
     from mira.registry.worker_pool import ReviewPool
@@ -432,6 +433,7 @@ async def answer_work(work_id: str, request: Request) -> JSONResponse:
                 actual_model=actual,
                 conversation=conversation,
                 resolution=resolution,
+                usage=token_fields(raw.get("usage")),
                 worker=worker,
                 claim_id=claim_id,
             )
