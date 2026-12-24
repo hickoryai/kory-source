@@ -72,6 +72,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.
+- **Decision reads no longer load source text they do not use.** To decide whose
+  words it may show, a decision search or read by id loaded the full stored text
+  of every source it cites, which can be megabytes. It now loads that text only
+  for a person's approving message. Answers and privacy rules are unchanged.
 - **The judge of a ticket or plan check reads exact wording and can always
   rule.** `check_text_decisions` used to hide some decisions from its judge,
   give it 60 seconds between answers, and end on one malformed answer or a large
