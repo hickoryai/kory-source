@@ -3170,7 +3170,14 @@ def test_the_renewals_hold_one_connection_only_while_they_are_used(kind):
             assert net._own_renewals is own  # in use: kept, and never a second one
             net.close_renewals(idle_for=0)
             assert net._own_renewals is None
-            with pytest.raises(Exception, match="(?i)closed"):
+            # What each driver raises for a connection this side closed.
+            closed = {
+                "postgres": ("psycopg", "OperationalError", "the connection is closed"),
+                "mysql": ("pymysql.err", "InterfaceError", r"^\(0, ''\)$"),
+            }
+            module, name, text = closed[kind]
+            error = getattr(pytest.importorskip(module), name)
+            with pytest.raises(error, match=text):
                 own.db.execute("SELECT 1")
             assert net.renew_alone(RENEWER, args)["session_id"] == "s"
         finally:
